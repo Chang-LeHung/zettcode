@@ -2936,7 +2936,7 @@ wheels = [
 
 [[package]]
 name = "zett-agent"
-version = "0.3.1"
+version = "0.3.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "aiosqlite" },
@@ -2962,9 +2962,9 @@ dependencies = [
     { name = "typing-extensions", marker = "python_full_version < '3.12'" },
     { name = "uuid6" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/1d/20/db70d823dbc98f8d24417bedaba4e5694c62f5f4d6c104d76cd3ddaac581/zett_agent-0.3.1.tar.gz", hash = "sha256:9d28c64271105cdef48b7590609edd198e566f1b673dbb26b75958cc82304071", size = 743952, upload-time = "2026-11-24T15:22:33.499Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/2e/f3/656ad46f0b33832993e43222d02c87476eb8f371129d314b21be6c6648a3/zett_agent-0.3.2.tar.gz", hash = "sha256:0a60b3315508f0649cedffc0032424611106863a1238aab8c197258aeb8dc62f", size = 744341, upload-time = "2026-11-29T10:57:19.581Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/46/6c/1ad33d9cd443050b78c8ba236ade9c927fec63f1fe4ba07b70fc0b045033/zett_agent-0.3.1-py3-none-any.whl", hash = "sha256:42f168511c6b642de6c4646e41c99108359b023f7be3725b54a3aa16ee7d7ab0", size = 830948, upload-time = "2026-11-24T15:22:31.913Z" },
+    { url = "https://files.pythonhosted.org/packages/ff/98/14d0d04e3448f1b3d6eb57eb3daf02473b20ce9bcda630d2893bdb8dc7a0/zett_agent-0.3.2-py3-none-any.whl", hash = "sha256:15f1e33553696e72d2bc09c411fd38cff7a065fa77b0ad7a29d64cbaf37aba54", size = 831344, upload-time = "2026-11-29T10:57:18.251Z" },
 ]
 
 [[package]]
@@ -3082,7 +3082,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "truststore", specifier = ">=0.10,<1" },
-    { name = "zett-agent", specifier = ">=0.3.1,<0.4" },
+    { name = "zett-agent", specifier = ">=0.3.2,<0.4" },
     { name = "zettcode-broker", editable = "packages/zettcode-broker" },
     { name = "zettcode-engine", editable = "packages/zettcode-engine" },
     { name = "zettcode-messaging", editable = "packages/zettcode-messaging" },
@@ -3102,7 +3102,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "zett-agent", specifier = ">=0.3.1,<0.4" },
+    { name = "zett-agent", specifier = ">=0.3.2,<0.4" },
     { name = "zettcode-engine", editable = "packages/zettcode-engine" },
 ]
 
@@ -3197,7 +3197,7 @@ requires-dist = [
     { name = "pydantic", specifier = ">=2,<3" },
     { name = "tiktoken", marker = "extra == 'tiktoken'", specifier = ">=0.12,<1" },
     { name = "tomli", marker = "python_full_version < '3.11'", specifier = ">=2,<3" },
-    { name = "zett-agent", specifier = ">=0.3.1,<0.4" },
+    { name = "zett-agent", specifier = ">=0.3.2,<0.4" },
     { name = "zettcode-tools", editable = "packages/zettcode-tools" },
 ]
 provides-extras = ["tiktoken"]
@@ -3245,7 +3245,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "zett-agent", specifier = ">=0.3.1,<0.4" },
+    { name = "zett-agent", specifier = ">=0.3.2,<0.4" },
     { name = "zettcode-engine", editable = "packages/zettcode-engine" },
 ]
 
@@ -3279,7 +3279,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "zett-agent", specifier = ">=0.3.1,<0.4" },
+    { name = "zett-agent", specifier = ">=0.3.2,<0.4" },
     { name = "zettcode-engine", editable = "packages/zettcode-engine" },
 ]
 
@@ -3295,7 +3295,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "zett-agent", specifier = ">=0.3.1,<0.4" },
+    { name = "zett-agent", specifier = ">=0.3.2,<0.4" },
     { name = "zettcode-engine", editable = "packages/zettcode-engine" },
     { name = "zettcode-plugin-api", editable = "packages/zettcode-plugin-api" },
     { name = "zettcode-tui", editable = "packages/zettcode-tui" },
@@ -3311,7 +3311,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "zett-agent", specifier = ">=0.3.1,<0.4" },
+    { name = "zett-agent", specifier = ">=0.3.2,<0.4" },
     { name = "zettcode-engine", editable = "packages/zettcode-engine" },
 ]
 
@@ -3325,7 +3325,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "zett-agent", specifier = ">=0.3.1,<0.4" },
+    { name = "zett-agent", specifier = ">=0.3.2,<0.4" },
     { name = "zettcode-engine", editable = "packages/zettcode-engine" },
 ]
 
@@ -3340,7 +3340,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "zett-agent", specifier = ">=0.3.1,<0.4" },
+    { name = "zett-agent", specifier = ">=0.3.2,<0.4" },
     { name = "zettcode-broker", editable = "packages/zettcode-broker" },
     { name = "zettcode-engine", editable = "packages/zettcode-engine" },
 ]
@@ -3380,7 +3380,7 @@ dev = [
 
 [package.metadata]
 requires-dist = [
-    { name = "zett-agent", specifier = ">=0.3.1,<0.4" },
+    { name = "zett-agent", specifier = ">=0.3.2,<0.4" },
     { name = "zettcode-plugin-api", editable = "packages/zettcode-plugin-api" },
 ]
 
@@ -3401,7 +3401,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "zett-agent", specifier = ">=0.3.1,<0.4" },
+    { name = "zett-agent", specifier = ">=0.3.2,<0.4" },
     { name = "zettcode-engine", editable = "packages/zettcode-engine" },
 ]
 
@@ -3509,7 +3509,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "httpx", specifier = ">=0.27,<1" },
-    { name = "zett-agent", specifier = ">=0.3.1,<0.4" },
+    { name = "zett-agent", specifier = ">=0.3.2,<0.4" },
     { name = "zettcode-ask-user", editable = "packages/zettcode-ask-user" },
     { name = "zettcode-broker", editable = "packages/zettcode-broker" },
     { name = "zettcode-engine", editable = "packages/zettcode-engine" },
@@ -3560,7 +3560,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "zett-agent", specifier = ">=0.3.1,<0.4" },
+    { name = "zett-agent", specifier = ">=0.3.2,<0.4" },
     { name = "zettcode-engine", editable = "packages/zettcode-engine" },
 ]
 
@@ -3582,7 +3582,7 @@ dev = [
 [package.metadata]
 requires-dist = [
     { name = "pydantic", specifier = ">=2,<3" },
-    { name = "zett-agent", specifier = ">=0.3.1,<0.4" },
+    { name = "zett-agent", specifier = ">=0.3.2,<0.4" },
     { name = "zettcode-plugin-api", editable = "packages/zettcode-plugin-api" },
 ]
 
@@ -3602,7 +3602,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "zett-agent", specifier = ">=0.3.1,<0.4" },
+    { name = "zett-agent", specifier = ">=0.3.2,<0.4" },
     { name = "zettcode-engine", editable = "packages/zettcode-engine" },
 ]
 
@@ -3616,7 +3616,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "zett-agent", specifier = ">=0.3.1,<0.4" },
+    { name = "zett-agent", specifier = ">=0.3.2,<0.4" },
     { name = "zettcode-engine", editable = "packages/zettcode-engine" },
 ]
 
@@ -3631,7 +3631,7 @@ dependencies = [
 [package.metadata]
 requires-dist = [
     { name = "pydantic", specifier = ">=2,<3" },
-    { name = "zett-agent", specifier = ">=0.3.1,<0.4" },
+    { name = "zett-agent", specifier = ">=0.3.2,<0.4" },
 ]
 
 [[package]]
@@ -3645,7 +3645,7 @@ dependencies = [
 
 [package.metadata]
 requires-dist = [
-    { name = "zett-agent", specifier = ">=0.3.1,<0.4" },
+    { name = "zett-agent", specifier = ">=0.3.2,<0.4" },
     { name = "zettcode-engine", editable = "packages/zettcode-engine" },
     { name = "zettcode-tools", editable = "packages/zettcode-tools" },
 ]
