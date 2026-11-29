@@ -81,7 +81,7 @@ A daemon that exits any other way, such as a reboot or Ctrl-C, keeps its record 
 `daemon list`, in `/hub` (Daemons tab) and in the gateway's chats, and can be started again from any of them. Only
 `kill` and `delete` remove it.
 
-![The /hub page on the Daemons tab: three daemons with their state, age, title, model and workspace, and the keys that act on the marked row](/screens/hub.svg)
+![The /hub page on the Daemons tab: three daemons with their state and current-turn duration, uptime, last activity, title, model and workspace, and the keys that act on the marked row](/screens/hub.svg)
 
 `/hub` is the same list without leaving the conversation: `Tab` walks Graph, Sessions, Daemons and History, and the
 row under the mark takes one of four keys.

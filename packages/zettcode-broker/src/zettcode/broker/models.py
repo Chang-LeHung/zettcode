@@ -22,6 +22,8 @@ class SessionInfo:
     status: str = "idle"
     kind: str = KIND_ZETTCODE
     direct: bool = False
+    work_started_at: float | None = None
+    started_at: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

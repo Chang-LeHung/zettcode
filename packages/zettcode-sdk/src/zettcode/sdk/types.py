@@ -401,6 +401,8 @@ class Peer(RosterPeer):
         status: ``"idle"`` or ``"working"``.
         kind: ``"zettcode"`` for a session, ``"external"`` for a program that stands in for one.
         direct: Whether it runs a message sent with ``direct=True`` as its reader's own prompt.
+        work_started_at: Epoch seconds when the current turn began, or ``None`` when idle or unknown.
+        started_at: Epoch seconds when the reporting client was built, or ``None`` for legacy peers.
     """
 
     session_id: str
@@ -410,6 +412,8 @@ class Peer(RosterPeer):
     status: str = "idle"
     kind: str = "zettcode"
     direct: bool = False
+    work_started_at: float | None = None
+    started_at: float | None = None
 
 
 #: What a session sends back for a turn that did not end in an answer, so the sender is not left waiting.
@@ -524,6 +528,7 @@ class DaemonInfo:
             was given none.
         pid: Its process id, or ``0`` when it never recorded one.
         started_at: Seconds since the epoch when it started, or ``0.0``.
+        work_started_at: Epoch seconds when the current turn began, or ``None`` when not working or unknown.
         updated_at: Seconds since the epoch when its record was last written — a status as a turn began or ended, a
             label a reader set, the counters while it works — or ``0.0`` when it never was.
         input_tokens: Everything its session has sent to the model, or ``None`` when it has recorded none.
@@ -556,6 +561,7 @@ class DaemonInfo:
     requested_effort: str | None = None
     requested_error: str | None = None
     broker: bool | None = None
+    work_started_at: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

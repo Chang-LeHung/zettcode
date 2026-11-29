@@ -1309,7 +1309,7 @@ def test_the_tables_have_titles_lined_up_with_their_columns():
     opened._show(SESSIONS)
     rows = _rendered(opened, 110, 24)
     head, first = rows[3], rows[4]
-    assert head.split() == ["NAME", "STATE", "LAST", "TITLE", "WORKSPACE"]
+    assert head.split() == ["NAME", "STATE", "UPTIME", "LAST", "TITLE", "WORKSPACE"]
     assert head.index("STATE") == first.index("\u25cf"), "STATE sits over the dot"
     assert head.index("LAST") == first.index("2m ago"), "LAST sits over the age it says"
     assert head.index("TITLE") == first.index("the parser")
@@ -1318,7 +1318,7 @@ def test_the_tables_have_titles_lined_up_with_their_columns():
 
     opened._show(DAEMONS)
     rows = _rendered(opened, 110, 24)
-    assert rows[3].split() == ["NAME", "STATE", "LAST", "TITLE", "MODEL", "WORKSPACE"]
+    assert rows[3].split() == ["NAME", "STATE", "UPTIME", "LAST", "TITLE", "MODEL", "WORKSPACE"]
     assert rows[3].index("LAST") == rows[4].index("1m ago")
     assert rows[3].index("TITLE") == rows[4].index("the-daemon-title")
     assert rows[3].index("MODEL") == rows[4].index("the-model")
@@ -1438,10 +1438,14 @@ def test_a_long_title_is_cut_so_the_other_columns_keep_their_room():
     for width in (90, 110):
         rows = _rendered(opened, width, 24)
         assert rows[3].index("MODEL") == rows[4].index("the-model")
-        assert rows[3].index("WORKSPACE") == rows[4].index("/work")
+        if width == 110:
+            assert rows[3].index("WORKSPACE") == rows[4].index("/work")
+        else:
+            # At 90 with no LAST age, the value fits although the tail header is ellipsized.
+            assert "/work" in rows[4]
         assert "\u2026" in rows[4]
 
-    assert opened.table.widths[3] <= TABLE_TITLE_WIDTH, "the title column itself is capped"
+    assert opened.table.widths[4] <= TABLE_TITLE_WIDTH, "the title column itself is capped"
     for width in (40, 60):
         rows = _rendered(opened, width, 24)
         assert "NAME" in rows[3] and "STATE" in rows[3], "the first columns survive a narrow page"
@@ -2362,3 +2366,125 @@ def test_a_reading_takes_the_readers_name_from_the_roster_and_falls_back_to_the_
     client.handle = "fallback"
     reading = _read(client)
     assert reading.me_name == "fallback", "without the roster, the client's own handle"
+
+
+@pytest.mark.parametrize("tab", [SESSIONS, DAEMONS])
+def test_working_state_counts_the_current_turn_not_last_activity(tab):
+    opened = page(
+        peers=(Peer("main", "t", "working", "/w", activity=NOW, work_started_at=NOW - 192, started_at=NOW - 3723),),
+        daemons=(Daemon("d", "main", "working", activity=NOW, work_started_at=NOW - 192, started_at=NOW - 3723),),
+    )
+    opened._show(tab)
+    assert "UPTIME" in opened.table.titles
+    assert "1h 2m 3s" in opened.list.items[0].description
+    assert "working(3m 12s)" in opened.list.items[0].description
+    assert "just now" in opened.list.items[0].description
+    opened.set_data(dataclasses.replace(opened.data, now=NOW + 1))
+    assert "working(3m 13s)" in opened.list.items[0].description
+
+
+@pytest.mark.parametrize("started", [None, 0, True, NOW + 10, float("nan"), float("inf"), 10**400])
+def test_working_with_a_legacy_or_unusable_clock_has_no_bogus_duration(started):
+    opened = page(peers=(Peer("main", "t", "working", "/w", work_started_at=started),))
+    opened._show(SESSIONS)
+    assert opened.list.items[0].description.startswith("● working  ")
+
+
+async def test_the_open_page_timer_updates_and_unmount_cancels_it(monkeypatch):
+    import zettcode.commands.hub as module
+
+    opened = page(peers=(Peer("main", "t", "working", "/w", work_started_at=NOW - 192),))
+    opened._show(SESSIONS)
+    monkeypatch.setattr(module.time, "time", lambda: NOW + 1)
+    opened.on_mount()
+    timer = opened._timer
+    callback = timer._callback
+    timer.cancel()
+    callback()
+    assert "working(3m 13s)" in opened.list.items[0].description
+    pending = opened._timer
+    opened.on_unmount()
+    assert pending.cancelled() and opened.closed
+
+
+async def test_automatic_refresh_preserves_action_notes_and_the_stop_warning(monkeypatch):
+    import zettcode.commands.hub as module
+
+    opened = page(peers=(Peer("main", "t", "working", "/w", work_started_at=NOW - 192),))
+    opened.note("press s again to stop this working turn")
+    command = module.HubCommand()
+    command._forced.add("main")
+    calls = []
+
+    async def sleep(seconds):
+        calls.append(seconds)
+        if len(calls) > 1:
+            opened.closed = True
+
+    async def read(client):
+        return dataclasses.replace(opened.data, now=NOW + 5, note="")
+
+    monkeypatch.setattr(module.asyncio, "sleep", sleep)
+    monkeypatch.setattr(command, "_read", read)
+    await command._follow(opened, object())
+    assert opened.data.now == NOW + 5
+    assert opened.data.note == "press s again to stop this working turn"
+    assert command._forced == {"main"}
+
+
+@pytest.mark.parametrize("seconds,text", [(0, "0s"), (60, "1m"), (3600, "1h"), (3605, "1h 5s"), (192, "3m 12s")])
+def test_duration_omits_zero_units(seconds, text):
+    from zettcode.commands.hub import _duration
+
+    assert _duration(NOW - seconds, NOW) == text
+
+
+def test_monotonic_read_order_survives_a_wall_clock_correction():
+    opened = page()
+    assert opened.set_data(dataclasses.replace(opened.data, now=NOW, read_at=100))
+    assert opened.set_data(
+        dataclasses.replace(opened.data, now=NOW - 60, read_at=101, peers=(Peer("fresh", "", "idle", "/w"),))
+    )
+    assert opened.data.peers[0].handle == "fresh"
+    assert not opened.set_data(dataclasses.replace(opened.data, read_at=100))
+
+
+def test_external_working_session_shows_its_turn_clock():
+    opened = page(peers=(Peer("external", "t", "working", "/w", kind="external", work_started_at=NOW - 192),))
+    opened._show(SESSIONS)
+    assert "external(3m 12s)" in opened.list.items[0].description
+
+
+def test_old_reading_cannot_overwrite_a_new_reading_or_rewind_the_display_clock():
+    opened = page(peers=(Peer("old", "", "idle", "/w"),))
+    opened.set_data(dataclasses.replace(opened.data, now=NOW + 5, peers=(Peer("new", "", "idle", "/w"),)))
+    opened.set_data(dataclasses.replace(opened.data, now=NOW + 1, peers=(Peer("stale", "", "working", "/w"),)))
+    assert opened.data.peers[0].handle == "new"
+    opened.data = dataclasses.replace(opened.data, now=NOW + 10)
+    opened.set_data(dataclasses.replace(opened.data, now=NOW + 6))
+    assert opened.data.now == NOW + 10
+
+
+async def test_automatic_refresh_recovers_after_a_read_error(monkeypatch):
+    import zettcode.commands.hub as module
+
+    opened = page()
+    command = module.HubCommand()
+    reads = []
+
+    async def sleep(seconds):
+        if len(reads) == 2:
+            opened.closed = True
+
+    async def read(client):
+        reads.append(True)
+        if len(reads) == 1:
+            raise OSError("temporarily unavailable")
+        assert "temporarily unavailable" in opened.data.note
+        return dataclasses.replace(opened.data, now=NOW + 5, note="")
+
+    monkeypatch.setattr(module.asyncio, "sleep", sleep)
+    monkeypatch.setattr(command, "_read", read)
+    await command._follow(opened, object())
+    assert len(reads) == 2
+    assert opened.data.note == ""

@@ -46,10 +46,22 @@ class Entry:
     order: int
     kind: str = KIND_ZETTCODE
     direct: bool = False
+    work_started_at: float | None = None
+    started_at: float | None = None
 
     def public(self) -> PeerInfo:
         """Return the entry as the others see it."""
-        return PeerInfo(self.session_id, self.handle, self.title, self.workspace, self.status, self.kind, self.direct)
+        return PeerInfo(
+            self.session_id,
+            self.handle,
+            self.title,
+            self.workspace,
+            self.status,
+            self.kind,
+            self.direct,
+            self.work_started_at,
+            self.started_at,
+        )
 
 
 class Roster:
@@ -102,6 +114,8 @@ class Roster:
             handle="",
             kind=update.kind,
             direct=update.direct,
+            work_started_at=update.work_started_at if update.status == "working" else None,
+            started_at=update.started_at,
             order=previous.order
             if previous is not None and previous.session_id == update.session_id
             else next(self._sequence),

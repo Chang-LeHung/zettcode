@@ -38,7 +38,7 @@ and a request that failed or hit the output limit resumes the same way. See [Com
 
 ## A new version is offered
 
-Once a day ZettCode asks PyPI in the background, and a newer release shows as a panel with **Upgrade now**, **Skip this
+On every start ZettCode asks PyPI in the background without delaying the window, and a newer release shows as a panel with **Upgrade now**, **Skip this
 version** and **Not now**; only a confirmed install is remembered, and the window keeps the code it started with, so
 restart to use it. `[update] enabled = false` turns the check off, and `zettcode update` upgrades without waiting to be
 asked. See [Optional features](/guide/config#optional-features).

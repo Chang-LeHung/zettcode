@@ -474,6 +474,7 @@ class Client:
         harness_use: str = _UNSET,
     ) -> None:
         self._closed = False
+        self._work_started_at: float | None = None
         self._stream: RunStream | None = None
         self._handles: dict[str, Session] = {}
         self._switching = asyncio.Lock()
@@ -869,7 +870,17 @@ class Client:
         if messenger is None:
             return ()
         return tuple(
-            Peer(entry.session_id, entry.handle, entry.title, entry.workspace, entry.status, entry.kind, entry.direct)
+            Peer(
+                entry.session_id,
+                entry.handle,
+                entry.title,
+                entry.workspace,
+                entry.status,
+                entry.kind,
+                entry.direct,
+                entry.work_started_at,
+                entry.started_at,
+            )
             for entry in messenger.peers()
         )
 
@@ -1134,13 +1145,22 @@ class Client:
 
         return BrokerReceipt(receipt.accepted, receipt.reason, receipt.disposition, receipt.busy)
 
+    def report_work(self, work_started_at: float | None) -> None:
+        """Report an enclosing turn's start (or its end) across individual runs, retries and naming.
+
+        Background drivers own that turn's lifecycle; a run releasing its slot must not report idle mid-turn.
+        """
+        self._work_started_at = work_started_at
+        self._describe(busy=self.busy)
+
     def _describe(self, *, busy: bool) -> None:
         """Tell the broker what this session is, when there is a connection to tell it."""
         messenger = self._messenger
         if messenger is None:
             return
         session = self.session
-        messenger.describe(session.id, session.title, busy=busy)
+        started = getattr(self, "_work_started_at", None)
+        messenger.describe(session.id, session.title, busy=busy or started is not None, work_started_at=started)
 
     def _handle(self, session_id: str) -> Session:
         handle = self._handles.get(session_id)

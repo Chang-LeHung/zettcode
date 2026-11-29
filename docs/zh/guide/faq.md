@@ -33,7 +33,7 @@ DeepSeek 用 `https://api.deepseek.com`，有些端点要加 `/v1`。用[检查�
 
 ## 提示有新版本 {#新版本}
 
-ZettCode 每天在后台问一次 PyPI，有新版本时弹出面板：**Upgrade now**、**Skip this version**、**Not now**。
+ZettCode 每次启动都在后台问一次 PyPI，不耽误窗口打开；有新版本时弹出面板：**Upgrade now**、**Skip this version**、**Not now**。
 只有确认装好的才会被记住；窗口还跑着启动时那份代码，装完要重启才用上。`[update] enabled = false` 关掉
 检查，`zettcode update` 不用等提示就能升。见[可选功能](/zh/guide/config#可选功能)。
 

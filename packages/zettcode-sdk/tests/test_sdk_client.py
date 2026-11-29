@@ -458,7 +458,7 @@ async def test_a_real_run_says_begin_its_text_and_end_to_whoever_watches_it(tmp_
         def stream(self, kind, **fields):
             said.append((kind, fields))
 
-        def describe(self, session_id, title, *, busy):
+        def describe(self, session_id, title, *, busy, work_started_at=None):
             """The SDK tells the line what this session is; this one has nothing to tell."""
 
         async def close(self):
@@ -475,6 +475,36 @@ async def test_a_real_run_says_begin_its_text_and_end_to_whoever_watches_it(tmp_
     assert kinds[0] == "begin" and kinds[-1] == "end" and "text" in kinds
     assert "".join(fields["text"] for kind, fields in said if kind == "text") == "hello there"
     await client.aclose()
+
+
+async def test_enclosing_work_clock_survives_run_release_and_naming(tmp_path, monkeypatch):
+    described = []
+
+    class Messenger:
+        client = type("Wire", (), {"watched": False})()
+
+        def describe(self, session_id, title, *, busy, work_started_at=None):
+            described.append((busy, work_started_at))
+
+        def stream(self, kind, **fields):
+            pass
+
+        async def close(self):
+            pass
+
+    wire(monkeypatch, ScriptedModel("done"))
+    async with client_for(tmp_path) as client:
+        client._messenger = Messenger()
+        client.report_work(100.0)
+        await client.prompt("first attempt")
+        await client.prompt("naming or retry")
+        assert described and all(item == (True, 100.0) for item in described)
+        assert not client.busy
+        client.report_work(None)
+        assert described[-1] == (False, None)
+        client.report_work(200.0)
+        assert described[-1] == (True, 200.0)
+        client.report_work(None)
 
 
 async def test_the_graph_can_be_asked_for_a_stretch_of_the_newest_messages(tmp_path):

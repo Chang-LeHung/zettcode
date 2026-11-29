@@ -158,6 +158,7 @@ class Daemon:
         self.stopping = asyncio.Event()
         #: When this process began, which is what the "for 8m" column counts from.
         self.started_at = time.time()
+        self.work_started_at: float | None = None
         #: How often this process has asked the model for a title. A session the model cannot name is left unnamed
         #: rather than costing a call at the end of every turn.
         self._naming_attempts = 0
@@ -283,6 +284,7 @@ class Daemon:
             return
         try:
             await self._apply_requests()
+            self.work_started_at = time.time()
             await self.mark("working")
             await self._turn(message)
             await self._name_it()
@@ -477,6 +479,13 @@ class Daemon:
         """
         if self.stopping.is_set() and status != "stopping":
             return
+        if status != "working":
+            self.work_started_at = None
+        elif self.work_started_at is None:
+            self.work_started_at = time.time()
+        report = getattr(self.client, "report_work", None)
+        if report is not None:
+            report(self.work_started_at)
         try:
             plugin_state = self.client._export_daemon_state()
         except Exception:
@@ -492,6 +501,7 @@ class Daemon:
             status=status,
             token=self.options.token,
             started_at=self.started_at,
+            work_started_at=self.work_started_at,
             model=self.client.model.name,
             effort=self.client.effort,
             title=self._title(),

@@ -74,7 +74,7 @@ daemon 一次处理一条消息。它忙的时候最多排 64 条，之后合成
 daemon 以其他方式退出（比如重启电脑、Ctrl-C）时，记录也会保留：它在 `daemon list`、`/hub` 的 Daemons 页和网关的聊天
 列表里都显示为 `dead`，在任何一处都能再启动。只有 `kill` 和 `delete` 会删掉记录。
 
-![`/hub` 的 Daemons 页：三个 daemon 的状态、多久之前、标题、模型和工作区，下面是作用于标记那一行的按键](/screens/hub.svg)
+![`/hub` 的 Daemons 页：三个 daemon 的状态和当前回合时长、启动时长、最后活动时间、标题、模型和工作区，下面是作用于标记那一行的按键](/screens/hub.svg)
 
 `/hub` 就是同一份列表，不用离开对话：`Tab` 在 Graph、Sessions、Daemons、History 之间走，标记那一行认四个键。
 

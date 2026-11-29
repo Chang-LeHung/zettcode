@@ -1,6 +1,6 @@
 """Notice a newer ZettCode on PyPI, and install it when the reader asks.
 
-The check itself is never on the startup path: a background task asks PyPI once a day and leaves what it found in
+The check itself is never on the startup path: a background task asks PyPI on every start and leaves what it found in
 ``~/.zettcode/update.json``. The next start reads that file — no network, nothing to wait for — and offers the version
 it names, unless the reader has already skipped that one. The upgrade that follows a "yes" does block, on purpose:
 the reader asked for it, so it asks PyPI what is newest at that moment, installs from PyPI's own index, and the window
@@ -33,7 +33,7 @@ import urllib.error
 import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 from shutil import which
 from tempfile import NamedTemporaryFile
@@ -58,9 +58,6 @@ SIMPLE_INDEX = "https://pypi.org/simple"
 #: corporate proxy is routine here, and the check runs in the background, so a
 #: slow answer costs a thread rather than a frame. A start never notices either way.
 TIMEOUT = 10.0
-
-#: How long one answer is trusted: a start inside the window reads the file only.
-CHECK_INTERVAL = timedelta(hours=24)
 
 
 def version_key(value: str) -> tuple[int, ...]:
@@ -126,13 +123,6 @@ class UpdateState:
     installed: str | None = None
     installed_by: str | None = None
     noted: str | None = None
-
-    @property
-    def stale(self) -> bool:
-        """Return whether the stored answer is old enough to ask the index again."""
-        if self.checked_at is None:
-            return True
-        return datetime.now(timezone.utc) - self.checked_at >= CHECK_INTERVAL
 
     def shadowed_by(self, current: str = __version__, executable: str | None = None) -> str | None:
         """Return the version an upgrade installed here that this process is not running, if any.
@@ -291,12 +281,9 @@ async def check_for_update(
         now: Clock for the check timestamp; defaults to UTC now.
 
     Returns:
-        The state that was written, or ``None`` when the stored answer was still
-        fresh, or the index could not be read.
+        The state that was written, or ``None`` when the index could not be read or the answer stored.
+        The cached answer remains available when this start is offline or its cache is read-only.
     """
-    state = read_state(path)
-    if not state.stale:
-        return None
     try:
         latest = await in_background(fetch)
     except Exception:
@@ -304,8 +291,12 @@ async def check_for_update(
         # start tries again, and this one says nothing about it.
         return None
     moment = (now or (lambda: datetime.now(timezone.utc)))()
-    written = replace(state, checked_at=moment, latest=latest)
-    write_state(written, path)
+    # A reader may skip a release while the network request is in flight.
+    try:
+        written = replace(read_state(path), checked_at=moment, latest=latest)
+        write_state(written, path)
+    except OSError:
+        return None
     return written
 
 

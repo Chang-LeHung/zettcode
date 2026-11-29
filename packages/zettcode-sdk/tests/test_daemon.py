@@ -2201,3 +2201,40 @@ def test_a_failed_restart_of_a_daemon_with_no_recorded_level_does_not_raise_its_
         process.Daemons().update(running, permission="full")
 
     assert starts == ["full", "safe"], "never full for a daemon that had no level"
+
+
+async def test_work_clock_is_persisted_reported_and_reset_per_turn(home, monkeypatch):
+    from zettcode.daemon.run import Daemon
+    from zettcode.sdk.daemons import _info
+
+    clock = [100.0]
+    monkeypatch.setattr("zettcode.daemon.run.time.time", lambda: clock[0])
+    client = _Client()
+    reported = []
+    client.report_work = reported.append
+    daemon = Daemon(client, Options(workspace=home, token="t"))
+    await daemon.mark("working")
+    assert daemon.record.state.work_started_at == 100
+    assert _info(Record(daemon.record.folder)).work_started_at == 100
+    clock[0] = 200
+    await daemon.mark("working")
+    assert daemon.record.state.work_started_at == 100
+    await daemon.mark("idle")
+    assert daemon.record.state.work_started_at is None
+    await daemon.mark("working")
+    assert daemon.record.state.work_started_at == 200
+    await daemon.mark("stopping")
+    assert daemon.record.state.work_started_at is None
+    assert reported == [100, 100, None, 200, None]
+
+
+def test_legacy_working_record_does_not_infer_a_turn_from_process_birth(home):
+    from zettcode.sdk.daemons import _info
+
+    record = Registry().record(home, "01a1", create=True)
+    saved = asdict(state_for(home, status="working"))
+    saved.pop("work_started_at")
+    (record.folder / "state.json").write_text(json.dumps(saved), encoding="utf-8")
+    record = Record(record.folder)
+    assert record.state is not None and record.state.work_started_at is None
+    assert _info(record).work_started_at is None
