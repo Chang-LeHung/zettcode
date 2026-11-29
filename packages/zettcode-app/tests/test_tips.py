@@ -7,11 +7,36 @@ import re
 import pytest
 
 from zettcode.app import Transcript, TranscriptSource
-from zettcode.app.agent.conversation.tips import TIPS, TipDeck
+from zettcode.app.agent.conversation.tips import TipDeck
 from zettcode.presenters.text import TIP_AFTER, TIP_EVERY, tip_text
 from zettcode.tui import DARK
 
 A, B, C = "first tip", "second tip", "third tip"
+
+
+def _plugin_tips() -> tuple[str, ...]:
+    """Every shipped declaration, including default-off memory, not an offline shell's partial bundle.
+
+    Discover only distributions shipped in this checkout: never import third-party or user plugins. Activation
+    filtering belongs to the loader tests; this suite checks even features disabled in the default configuration.
+    """
+    from importlib.metadata import entry_points
+    from pathlib import Path
+
+    from zettcode.commands.plugin import CommandsPlugin
+    from zettcode.sdk.builtins import AGENT_PLUGINS
+
+    packages = Path(__file__).resolve().parents[2]
+    distributions = {path.parent.name for path in packages.glob("*/pyproject.toml")}
+    points = (*entry_points(group="zettcode.plugin"), *entry_points(group="zettcode.tui"))
+    classes = [
+        *AGENT_PLUGINS,
+        *(point.load() for point in points if point.dist is not None and point.dist.name in distributions),
+    ]
+    plugins = [cls() for cls in dict.fromkeys(classes)]
+    # Nested command groups are not entry points: the loaded parent passes their activated tips to the loader.
+    groups = [group for plugin in plugins if isinstance(plugin, CommandsPlugin) for group in plugin.groups]
+    return tuple(dict.fromkeys(tip for plugin in (*plugins, *groups) for tip in plugin.tips))
 
 
 def _rendered(transcript: Transcript, width: int = 90) -> list[str]:
@@ -175,35 +200,62 @@ def test_an_empty_deck_hands_out_nothing():
 
 
 def test_the_real_deck_is_shuffled_and_hands_out_every_tip():
-    assert sorted(TipDeck().next()) == sorted(TIPS)
+    tips = _plugin_tips()
+    assert sorted(TipDeck(tips).next()) == sorted(tips)
 
 
 # -- the tips themselves ------------------------------------------------------------------------------------------
 
 
 def test_the_tips_are_unique_single_sentences_short_enough_to_read_in_a_glance():
-    assert len(set(TIPS)) == len(TIPS) >= 15
-    for tip in TIPS:
+    tips = _plugin_tips()
+    assert len(set(tips)) == len(tips) >= 15
+    for tip in tips:
         assert tip == tip.strip() and "\n" not in tip and tip.endswith("."), tip
         assert len(tip) <= 110, f"too long: {tip}"
 
 
+def test_complete_shipped_declarations_include_all_39_hints_and_default_off_memory():
+    from zettcode.files.plugin import FileResources
+    from zettcode.instructions import ProjectInstructions
+    from zettcode.memory.plugin import DaemonGuide, Memory
+    from zettcode.messaging.plugin import Messaging
+    from zettcode.sdk.builtins import SelfCompaction
+    from zettcode.sdk.commandline import CommandLine
+    from zettcode.skills import SkillResources
+
+    tips = _plugin_tips()
+    assert len(tips) == 39
+    agent_owners = (
+        CommandLine,
+        SelfCompaction,
+        FileResources,
+        ProjectInstructions,
+        SkillResources,
+        Messaging,
+        DaemonGuide,
+        Memory,
+    )
+    assert {tip for owner in agent_owners for tip in owner.tips} <= set(tips)
+    assert Memory.default_enabled() is False and Memory.tips
+
+
 def test_the_tips_name_the_jump_between_what_the_reader_sent():
     """The shortcut exists; a reader who never opens /help should still hear of it."""
-    assert any("\u2191/\u2193" in tip and "message you sent" in tip for tip in TIPS)
+    assert any("\u2191/\u2193" in tip and "message you sent" in tip for tip in _plugin_tips())
 
 
 def test_every_command_a_tip_names_is_one_the_shell_has():
     from test_zettcode_app import build_app
 
     names = {command.name for command in build_app().commands}
-    named = {name for tip in TIPS for name in re.findall(r"(?<![\w/])(/[a-z][a-z-]*)", tip)}
+    named = {name for tip in _plugin_tips() for name in re.findall(r"(?<![\w/])(/[a-z][a-z-]*)", tip)}
 
     assert named, "the tips do mention commands"
     assert named <= names, f"not commands: {sorted(named - names)}"
 
 
-@pytest.mark.parametrize("tip", [t for t in TIPS if "tips = false" in t])
+@pytest.mark.parametrize("tip", [t for t in _plugin_tips() if "tips = false" in t])
 def test_the_tip_that_says_how_to_turn_tips_off_names_a_key_the_configuration_reads(tip):
     from zettcode.config import TRANSCRIPT_KEYS
 

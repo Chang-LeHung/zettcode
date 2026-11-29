@@ -23,6 +23,9 @@ class Messaging(Plugin[PluginContext]):
 
     name = "messaging"
     description = "The session messaging tools"
+    tips: tuple[str, ...] = (
+        "Type @ to mention another running ZettCode session; the model can pass your message to it.",
+    )
 
     #: The line this plugin built itself, when the front end did not hand one over; this plugin closes it.
     _owned: Messenger | None = None
@@ -52,6 +55,7 @@ class Messaging(Plugin[PluginContext]):
         if messenger is None:
             messenger = Messenger.create(ctx.config)
             if messenger is None:
+                self.tips = ()
                 return
         link = messenger
 

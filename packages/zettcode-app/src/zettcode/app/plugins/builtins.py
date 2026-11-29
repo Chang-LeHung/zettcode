@@ -24,6 +24,7 @@ class BuiltinThemes(TuiPlugin):
 
     name = "themes"
     description = "The palettes that ship with the program"
+    tips = ("/theme dark or /theme light switches the palette in one step.",)
 
     def activate(self, ctx: PluginContext) -> None:
         """Offer each palette file by name. Nothing is read until one is asked for."""

@@ -118,8 +118,8 @@ class ExampleCommandUi(CommandUi):
 @pytest.mark.parametrize("path", ["docs/guide/plugin-api.md", "docs/zh/guide/plugin-api.md"])
 async def test_documented_plugin_registers_and_runs_its_command(path, tmp_path):
     examples = code_blocks(path, "python")
-    # Eighteen blocks: the original examples plus child hooks and explicit rendering aliases.
-    assert len(examples) == 18
+    # Nineteen blocks: the original examples plus child hooks, rendering aliases and plugin tips.
+    assert len(examples) == 19
     namespace = {}
     for example in examples:
         exec(compile(example, path, "exec"), namespace)
@@ -127,7 +127,15 @@ async def test_documented_plugin_registers_and_runs_its_command(path, tmp_path):
         workspace=tmp_path,
         store=tmp_path / "sessions",
         models=(ModelConfig(model="example-model", token="example-key"),),
+        plugins_dir=tmp_path / "plugins",
+        plugins_file=tmp_path / "off.json",
     )
+    from zettcode.engine.plugins import load_plugins
+
+    helpful = namespace["HelpfulTips"]
+    bundle = load_plugins(config, builtins=(helpful,), entry_points=[])
+    assert bundle.failures == () and bundle.tips == helpful.tips != ()
+
     ctx = terminal_context(config)
     plugin = namespace["Greeter"]()
     plugin.activate(ctx)

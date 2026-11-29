@@ -147,10 +147,31 @@ def test_the_plugin_provides_the_inbox_even_with_no_messenger(tmp_path):
     delivery = FakeDelivery()
     ctx = PluginContext(config, {DELIVERY_NAME: delivery})
 
-    Messaging().activate(ctx)
+    plugin = Messaging()
+    plugin.activate(ctx)
 
     inbox = ctx.services[INBOX]
     assert isinstance(inbox, Inbox) and inbox.waiting == ()
+    assert plugin.tips == ()
+    assert Messaging().tips == Messaging.tips != ()
+
+
+def test_no_session_line_contributes_no_tips_to_the_loaded_bundle(tmp_path):
+    from zettcode.config import ModelConfig, ZettCodeConfig
+    from zettcode.engine.plugins import load_plugins
+    from zettcode.messaging.plugin import Messaging
+
+    config = ZettCodeConfig(
+        workspace=tmp_path,
+        store=tmp_path / "sessions",
+        models=(ModelConfig(model="m", token="t"),),
+        sessions_enabled=False,
+        plugins_dir=tmp_path / "plugins",
+        plugins_file=tmp_path / "off.json",
+    )
+    bundle = load_plugins(config, builtins=(Messaging,), entry_points=[])
+
+    assert bundle.tips == () and bundle.failures == ()
 
 
 def test_a_queue_that_is_not_the_contract_is_refused_rather_than_used(tmp_path):

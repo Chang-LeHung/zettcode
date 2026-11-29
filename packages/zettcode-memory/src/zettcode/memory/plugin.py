@@ -18,6 +18,7 @@ class Memory(Plugin[PluginContext]):
 
     name = "memory"
     description = "Persistent workspace memory"
+    tips = ("When memory is on, tell the agent what to remember; it keeps personal and project notes current.",)
 
     @classmethod
     def default_enabled(cls) -> bool:
@@ -40,6 +41,7 @@ class DaemonGuide(Plugin[PluginContext]):
 
     name = "daemon-guide"
     description = "The background-daemon guide"
+    tips = ("zettcode daemon spawn starts a background agent; /hub lists it and send_message reaches it.",)
 
     def activate(self, ctx: PluginContext) -> None:
         """Register the guide extension; its import waits for the build."""

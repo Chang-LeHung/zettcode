@@ -32,6 +32,7 @@ class CommandsPlugin(TuiPlugin):
 
     name = "commands"
     description = "The slash commands that act on the application"
+    tips: tuple[str, ...] = ("/compact summarizes the conversation now, instead of waiting for the window to fill.",)
 
     def __init__(self) -> None:
         #: The command groups, in the order ``/help`` lists them. ``/code-review`` is not here: it is a preset for a
@@ -50,6 +51,10 @@ class CommandsPlugin(TuiPlugin):
     def activate(self, ctx: PluginContext) -> None:
         """Register every group's commands, in order, on this plugin's own context."""
         if ctx.tui is None:
+            self.tips = ()
             return
         for group in self.groups:
             group.activate(ctx)
+        # An explicit subclass declaration replaces the whole deck, including nested groups.
+        if type(self).tips is CommandsPlugin.tips:
+            self.tips = (*[tip for group in self.groups for tip in group.tips], *CommandsPlugin.tips)

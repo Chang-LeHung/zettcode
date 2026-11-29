@@ -27,6 +27,7 @@ class UsageCommand(TuiPlugin):
 
     name = "usage"
     description = "Token use by model, by session and by day"
+    tips = ("/usage shows tokens, cache and cost by day, model and session; /resume lists them per session.",)
 
     def activate(self, ctx: PluginContext) -> None:
         """Register ``/usage``; the store keeps one reader, so a second look re-reads only what changed."""

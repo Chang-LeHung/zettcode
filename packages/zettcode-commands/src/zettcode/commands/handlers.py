@@ -95,6 +95,11 @@ class SessionCommands(TuiPlugin):
 
     name = "session-commands"
     description = "resume, continue, fork and title"
+    tips = (
+        "/resume picks up an earlier session; /fork carries this one into a new session.",
+        "/title names this session; /export writes it to a standalone HTML file.",
+        "Press Esc to stop a request; /continue picks it up again where it left off.",
+    )
 
     def activate(self, ctx: PluginContext) -> None:
         """Register the four commands."""
@@ -209,6 +214,12 @@ class ModelCommands(TuiPlugin):
 
     name = "model-commands"
     description = "model, effort and permission"
+    tips = (
+        "/effort <level> sets how much the model reasons before it answers.",
+        "/permission changes how much of the shell may run without asking, even in the middle of a request.",
+        "/model changes the model for the next request, and /config adds or removes models.",
+        "zettcode --full skips every shell question and the sandbox for that run; /permission can change it later.",
+    )
 
     def activate(self, ctx: PluginContext) -> None:
         """Register the commands; the ones that are a choice among words read the shell for those words."""
@@ -322,6 +333,7 @@ class SideQuestion(TuiPlugin):
 
     name = "side-question-command"
     description = "btw"
+    tips = ("/btw <question> is answered on the side and never joins the conversation.",)
 
     def activate(self, ctx: PluginContext) -> None:
         """Register ``/btw``; it is the one command worth taking mid-reply, so it queues."""
@@ -382,6 +394,10 @@ class BashCommand(TuiPlugin):
 
     name = "bash-command"
     description = "a shell panel"
+    tips = (
+        "/bash opens a full-screen command line: your shell's history, Tab completion, and coloured output.",
+        "In /bash, Tab completes git subcommands and branches, and Ctrl-C stops a running command.",
+    )
 
     def __init__(self, history_file: Path | None = None) -> None:
         self.history_file = history_file
@@ -410,6 +426,11 @@ class PluginCommand(TuiPlugin):
 
     name = "plugins-command"
     description = "plugin news and switches"
+    tips = (
+        "A plugin is a Python package: install it and ZettCode gains its commands, tools, themes or pets.",
+        "zettcode plugin install owner/repo adds a plugin; restart ZettCode to load it.",
+        'Memory is off by default; [plugins] enable = ["memory"] turns it on.',
+    )
 
     def activate(self, ctx: PluginContext) -> None:
         """Register ``/plugins``."""

@@ -33,6 +33,8 @@ def config_for(tmp_path: Path, **changes: object) -> ZettCodeConfig:
         models=(ModelConfig(model="m", token="t"),),
         store=tmp_path / "sessions",
         mcp_config=tmp_path / "absent-mcp.json",
+        plugins_dir=tmp_path / "plugins",
+        plugins_file=tmp_path / "off.json",
     )
     return replace(config, **changes) if changes else config
 
@@ -64,6 +66,20 @@ def test_the_instructions_are_read_from_the_workspace_when_the_setting_is_on(tmp
 
 def test_turning_the_setting_off_leaves_the_agent_without_them(tmp_path: Path):
     assert built(tmp_path, agents_md_enabled=False) == []
+
+
+def test_disabled_instructions_clear_instance_tips_without_changing_the_declaration(tmp_path: Path):
+    from zettcode.engine.plugins.context import PluginContext
+
+    plugin = ProjectInstructions()
+    plugin.activate(PluginContext(config_for(tmp_path, agents_md_enabled=False), {}))
+
+    assert plugin.tips == ()
+    assert ProjectInstructions().tips == ProjectInstructions.tips != ()
+    bundle = load_plugins(
+        config_for(tmp_path, agents_md_enabled=False), builtins=(ProjectInstructions,), entry_points=[]
+    )
+    assert bundle.tips == () and bundle.failures == ()
 
 
 def test_the_switch_writes_the_key_the_configuration_already_has():

@@ -111,6 +111,11 @@ class CommandsMixin(AppearanceMixin, ExportsMixin):
         return Presenters(self.terminal_plugins.presenters)
 
     @property
+    def plugin_tips(self) -> tuple[str, ...]:
+        """Return the unique hints contributed by successfully loaded plugins."""
+        return self.terminal_plugins.tips
+
+    @property
     def plugin_rows(self) -> tuple[UiRow, ...]:
         """Return the header and status rows plugins asked the shell to draw."""
         return self.terminal_plugins.rows

@@ -243,6 +243,7 @@ class TerminalLoader(Loader):
             providers=plain.providers,
             contributed=plain.contributed,
             services=plain.services,
+            tips=plain.tips,
             plain_commands=plain.plain_commands,
             failed=plain.failed,
             required=plain.required,
