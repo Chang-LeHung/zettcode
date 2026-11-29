@@ -257,7 +257,38 @@ def test_language_for_path_only_names_real_languages():
     assert language_for_path("src/main.rs") == "rust"
     assert language_for_path("Cargo.toml") == "toml"
     assert language_for_path("notes.md") is None
-    assert language_for_path("Makefile") is None
+    assert language_for_path("Makefile") == "shell"
+    for path, language in {
+        "src/codegen-files.vue": "vue",
+        "src/App.svelte": "svelte",
+        "src/index.astro": "astro",
+        "src/App.tsx": "tsx",
+        "src/App.jsx": "jsx",
+        "src/main.dart": "dart",
+        "src/Main.scala": "scala",
+        "analysis.R": "r",
+        "lib/app.ex": "elixir",
+        "scripts/build.ps1": "powershell",
+        "schema.graphql": "graphql",
+        "infra/main.tf": "hcl",
+        "api/service.proto": "protobuf",
+        "tsconfig.jsonc": "jsonc",
+        "Dockerfile.dev": "shell",
+        "deploy/app.Dockerfile": "shell",
+        ".env.local": "shell",
+        "src/types.mts": "typescript",
+        "src/header.hxx": "cpp",
+        "GNUmakefile": "shell",
+        "dockerfile": "shell",
+        ".env": "shell",
+        ".env.example": "shell",
+        "app.DOCKERFILE": "shell",
+        "src/App.JSX": "jsx",
+        "Gemfile": "ruby",
+        "README": None,
+        "Makefile.am": None,
+    }.items():
+        assert language_for_path(path) == language
 
 
 def test_the_reasoning_channel_loses_its_provider_wrappers():

@@ -9,7 +9,8 @@ Languages are data too. Almost every language a fence can name shares the same
 shapes and differs only in its word lists and markers — JavaScript's ``//``
 against SQL's ``--``, quotes, keywords — so :func:`_scanner` compiles one from
 that description and :data:`_SPECS` holds the descriptions: the brace languages,
-the config formats, SQL, and the markup family. Python and shell keep
+the config formats and SQL. The markup family uses a line-local tag scanner
+with plain text nodes and JS/TS brace expressions. Python and shell keep
 hand-written scanners because their lexical rules (decorators and triple
 quotes; variables and command positions) do not fit the shared shape, and LaTeX
 has its own because ``\\command``, math mode, and ``%`` are unlike any of them.
@@ -22,6 +23,7 @@ import builtins
 import keyword
 import re
 from dataclasses import dataclass
+from pathlib import Path
 
 from .style import Span, Style
 
@@ -241,12 +243,35 @@ _KEYWORDS = {
     "yaml": _words("true false null yes no on off"),
     "toml": _words("true false"),
     "json": _words("true false null"),
-    "html": _words(
-        "html head body div span a p ul ol li table thead tbody tr td th script style link meta title h1 h2 h3 h4 "
-        "h5 h6 img form input button select option textarea section header footer main nav aside article code pre em "
-        "strong br hr"
-    ),
     "css": frozenset(),
+    "dart": _words(
+        "abstract as assert async await break case catch class const continue covariant default deferred do dynamic "
+        "else enum export extends extension external factory false final finally for Function get hide if implements "
+        "import in interface is late library mixin new null on operator part required rethrow return sealed set show "
+        "static super switch sync this throw true try typedef var void when while with yield"
+    ),
+    "scala": _words(
+        "abstract case catch class def do else enum export extends false final finally for given if implicit import "
+        "inline lazy match new null object opaque override package private protected return sealed super then this "
+        "throw trait transparent true try type using val var while with yield"
+    ),
+    "r": _words("break else FALSE for function if in Inf NA NaN next NULL repeat return TRUE while"),
+    "elixir": _words(
+        "after alias and case catch cond def defimpl defmacro defmodule defp defprotocol do else end false fn for "
+        "if import in nil not or quote raise receive require rescue super true try unless unquote use when with"
+    ),
+    "powershell": _words(
+        "begin break catch class continue data default do dynamicparam else elseif end enum exit filter finally "
+        "for foreach from function if in param process return switch throw trap try until using while"
+    ),
+    "graphql": _words(
+        "query mutation subscription fragment on schema scalar type interface union enum input extend true false null"
+    ),
+    "hcl": _words("true false null for in if"),
+    "protobuf": _words(
+        "syntax package import public weak option message enum service rpc returns stream repeated optional required "
+        "oneof map reserved extensions extend to max true false"
+    ),
 }
 
 
@@ -278,12 +303,13 @@ def _language(
     block: tuple[str, str] | None = None,
     quotes: str = "\"'",
     fold_case: bool = False,
+    keyword_source: str | None = None,
 ) -> Language:
     """Build one scanner-backed language from its markers and keyword list."""
     return Language(
         name=name,
         pattern=_scanner(comments=comments, block=block, quotes=quotes),
-        keywords=_KEYWORDS.get(name, frozenset()),
+        keywords=_KEYWORDS.get(keyword_source or name, frozenset()),
         fold_case=fold_case,
     )
 
@@ -316,8 +342,18 @@ _SPECS: dict[str, Language] = {
     "toml": _language("toml", comments=("#",)),
     "ini": _language("ini", comments=("#", ";")),
     "json": _language("json", quotes='"', block=("/*", "*/")),
-    "html": _language("html", block=("<!--", "-->")),
     "css": _language("css", block=("/*", "*/")),
+    "dart": _language("dart", comments=("//",), block=("/*", "*/")),
+    "scala": _language("scala", comments=("//",), block=("/*", "*/")),
+    "r": _language("r", comments=("#",)),
+    "elixir": _language("elixir", comments=("#",)),
+    "powershell": _language("powershell", comments=("#",), block=("<#", "#>"), fold_case=True),
+    "graphql": _language("graphql", comments=("#",)),
+    "hcl": _language("hcl", comments=("#", "//"), block=("/*", "*/")),
+    "protobuf": _language("protobuf", comments=("//",), block=("/*", "*/")),
+    "jsonc": _language("jsonc", comments=("//",), block=("/*", "*/"), quotes='"', keyword_source="json"),
+    "scss": _language("scss", comments=("//",), block=("/*", "*/")),
+    "sass": _language("sass", comments=("//",), block=("/*", "*/")),
 }
 
 #: Fence labels that resolve to one of the scanners above; anything else is
@@ -342,9 +378,7 @@ _LABELS = {
     "mjs": "javascript",
     "cjs": "javascript",
     "node": "javascript",
-    "jsx": "javascript",
     "ts": "typescript",
-    "tsx": "typescript",
     "rs": "rust",
     "golang": "go",
     "h": "c",
@@ -362,8 +396,32 @@ _LABELS = {
     "htm": "html",
     "xml": "html",
     "svg": "html",
-    "scss": "css",
     "less": "css",
+    "styl": "css",
+    "mts": "typescript",
+    "cts": "typescript",
+    "hxx": "cpp",
+    "hh": "cpp",
+    "ex": "elixir",
+    "exs": "elixir",
+    "ps1": "powershell",
+    "psm1": "powershell",
+    "psd1": "powershell",
+    "gql": "graphql",
+    "tf": "hcl",
+    "tfvars": "hcl",
+    "terraform": "hcl",
+    "proto": "protobuf",
+    "json5": "jsonc",
+    "env": "shell",
+    "fish": "shell",
+    "properties": "ini",
+    "cfg": "ini",
+    "conf": "ini",
+    "xhtml": "html",
+    "xsd": "html",
+    "xsl": "html",
+    "xaml": "html",
 }
 
 
@@ -375,14 +433,147 @@ def language_for(label: str) -> str:
             ignored, and an unknown label falls back to ``GENERIC``.
     """
     key = label.strip().lower()
-    if key in _SPECS:
+    if key in _SPECS or key in _MARKUP_LANGUAGES:
         return key
     return _LABELS.get(key, GENERIC)
 
 
+def language_for_path(path: str) -> str | None:
+    """Return a file's scanner, including conventional extensionless names."""
+    name = Path(path).name.lower()
+    filenames = {
+        "makefile": "makefile",
+        "gnumakefile": "makefile",
+        "gemfile": "ruby",
+        "rakefile": "ruby",
+        "podfile": "ruby",
+        ".bashrc": "shell",
+        ".zshrc": "shell",
+        ".profile": "shell",
+    }
+    if name in filenames:
+        label = filenames[name]
+    elif name == "dockerfile" or name.startswith("dockerfile.") or name.endswith(".dockerfile"):
+        label = "dockerfile"
+    elif name == ".env" or name.startswith(".env."):
+        label = "env"
+    else:
+        label = Path(path).suffix.lstrip(".")
+    language = language_for(label)
+    return None if language == GENERIC else language
+
+
 def languages() -> tuple[str, ...]:
     """Return every language name a fence can select, in a stable order."""
-    return tuple(sorted(_SPECS))
+    return tuple(sorted(set(_SPECS) | _MARKUP_LANGUAGES))
+
+
+# No cross-line state: previews may begin inside a file. Brace expressions are
+# scanned with a depth counter; markup text is never scanned as source code.
+_MARKUP_LANGUAGES = frozenset({"html", "vue", "svelte", "astro", "jsx", "tsx"})
+_TAG_START = re.compile(r"</?[A-Za-z][\w:.-]*(?=[\s/>]|$)|<!|<\?")
+_ATTRIBUTE = re.compile(r"\s+[:@#]?[A-Za-z_][\w:.-]*\s*=\s*")
+_TAG_NAME = re.compile(r"[:@#]?[A-Za-z_][\w:.-]*")
+
+
+def _quoted_end(text: str, start: int) -> int:
+    """Skip a quoted literal, including escapes and unfinished streamed text."""
+    quote = text[start]
+    position = start + 1
+    while position < len(text):
+        if text[position] == "\\":
+            position += 2
+        elif text[position] == quote:
+            return position + 1
+        else:
+            position += 1
+    return len(text)
+
+
+def _brace_end(text: str, start: int) -> int:
+    """Find a balanced expression's end without a recursive regex."""
+    depth = 0
+    position = start
+    while position < len(text):
+        char = text[position]
+        if char in "\"'`":
+            position = _quoted_end(text, position)
+            continue
+        if char == "{":
+            depth += 1
+        elif char == "}":
+            depth -= 1
+            if not depth:
+                return position + 1
+        position += 1
+    return len(text)
+
+
+def _tag_end(text: str, start: int) -> int:
+    """Ignore greater-than signs inside attribute strings and expressions."""
+    position = start
+    while position < len(text):
+        char = text[position]
+        if char in "\"'":
+            position = _quoted_end(text, position)
+        elif char == "{":
+            position = _brace_end(text, position)
+        elif char == ">":
+            return position + 1
+        else:
+            position += 1
+    return len(text)
+
+
+def _tag_spans(text: str, base: str, theme: CodeTheme, *, first_name: bool = True) -> list[Span]:
+    """Colour tag names, attributes, strings and embedded expressions."""
+    spans: list[Span] = []
+    position = 0
+    while position < len(text):
+        char = text[position]
+        if char in "\"'":
+            end = _quoted_end(text, position)
+            spans.append(Span(text[position:end], theme.style_for("string")))
+        elif char == "{":
+            end = _brace_end(text, position)
+            spans.extend(_highlight_code(text[position:end], base, theme))
+        else:
+            name = _TAG_NAME.match(text, position)
+            end = name.end() if name else position + 1
+            kind = "keyword" if first_name else "builtin"
+            if name:
+                first_name = False
+            else:
+                kind = "text" if char.isspace() else "punctuator"
+            spans.append(Span(text[position:end], theme.style_for(kind)))
+        position = end
+    return spans
+
+
+def _attribute_line(text: str) -> bool:
+    """Recognise a whole wrapped attribute run, not an ordinary assignment.
+
+    An indented quoted or balanced-brace assignment without a semicolon remains
+    ambiguous without cross-line state. Numeric, call and open-brace assignments
+    are never attributes.
+    """
+    position = 0
+    while position < len(text):
+        match = _ATTRIBUTE.match(text, position)
+        if match is None or match.end() == len(text):
+            return False
+        position = match.end()
+        if text[position] in "\"'":
+            position = _quoted_end(text, position)
+        elif text[position] == "{":
+            position = _brace_end(text, position)
+            if text[position - 1] != "}":
+                return False
+        else:
+            return False
+        if not text[position:].strip():
+            return True
+    return position > 0
 
 
 def highlight(line: str, language: str = GENERIC, theme: CodeTheme = DEFAULT_CODE_THEME) -> list[Span]:
@@ -394,7 +585,102 @@ def highlight(line: str, language: str = GENERIC, theme: CodeTheme = DEFAULT_COD
             ``"generic"``; an unknown label falls back to the generic scanner.
         theme: Palette the token colours are read from.
     """
-    spec = _SPECS.get(language_for(language))
+    canonical = language_for(language)
+    if canonical in _MARKUP_LANGUAGES:
+        return _highlight_markup(line, canonical, theme)
+    return _highlight_code(line, canonical, theme)
+
+
+def _highlight_markup(line: str, language: str, theme: CodeTheme) -> list[Span]:
+    """Colour tags, attributes and same-line embedded code without parser state."""
+    base = "javascript" if language == "jsx" else "typescript"
+    spans: list[Span] = []
+
+    if language != "html" and _attribute_line(line):
+        return _merge(_tag_spans(line, base, theme, first_name=False))
+
+    position = 0
+    start = 0
+    depth = 0
+
+    def flush(end: int) -> None:
+        text = line[start:end]
+        if language == "html" or depth:
+            spans.append(Span(text, theme.style_for("text")))
+        else:
+            spans.extend(_highlight_code(text, base, theme))
+
+    while position < len(line):
+        char = line[position]
+        if language != "html" and not depth:
+            # Do not search for tags inside code literals, comments or regexes.
+            if char in "\"'`":
+                position = _quoted_end(line, position)
+                continue
+            if line.startswith("//", position):
+                break
+            if line.startswith("/*", position):
+                closing = line.find("*/", position + 2)
+                position = closing + 2 if closing >= 0 else len(line)
+                continue
+            if char == "/" and not line.startswith("</", position):
+                previous = line[:position].rstrip()
+                if not previous or previous[-1] in "=(:,[!&|?":
+                    end = position + 1
+                    while end < len(line):
+                        if line[end] == "\\":
+                            end += 2
+                        elif line[end] == "/":
+                            position = end + 1
+                            break
+                        else:
+                            end += 1
+                    else:
+                        position += 1
+                    continue
+        if char == "{" and depth and language != "html":
+            flush(position)
+            end = _brace_end(line, position)
+            spans.extend(_highlight_code(line[position:end], base, theme))
+            position = start = end
+            continue
+        if line.startswith("<!--", position):
+            flush(position)
+            closing = line.find("-->", position + 4)
+            end = closing + 3 if closing >= 0 else len(line)
+            spans.append(Span(line[position:end], theme.style_for("comment")))
+            position = start = end
+            continue
+        tag = _TAG_START.match(line, position) if char == "<" else None
+        if tag and language != "html" and not depth and position:
+            previous_char = line[position - 1]
+            if previous_char.isalnum() or previous_char in "_)]\"'/`":
+                tag = None
+        if tag:
+            end = _tag_end(line, tag.end())
+            text = line[position:end]
+            # Generic arrows in TSX conventionally separate `<T>` from `=`.
+            # Unlike an element, their type list is followed by parameters.
+            name = text.lstrip("</")[:1]
+            if language != "html" and not depth and name.isupper() and line[end:].lstrip().startswith("("):
+                position = end
+                continue
+            flush(position)
+            spans.extend(_tag_spans(text, base, theme))
+            if text.startswith("</"):
+                depth = max(0, depth - 1)
+            elif not text.startswith(("<!", "<?")) and not text.rstrip().endswith("/>"):
+                depth += 1
+            position = start = end
+        else:
+            position += 1
+    flush(len(line))
+    return _merge(spans)
+
+
+def _highlight_code(line: str, language: str, theme: CodeTheme) -> list[Span]:
+    """Apply a scanner to a non-markup segment."""
+    spec = _SPECS.get(language)
     pattern = spec.pattern if spec is not None else _GENERIC_TOKENS
     matches = list(pattern.finditer(line))
     spans: list[Span] = []

@@ -43,7 +43,7 @@ from zettcode.plugin_api.entries import (
 from zettcode.plugin_api.presenters import ToolRenderingAlias
 from zettcode.presenters.text import DECLINED_NOTE, limit_output
 from zettcode.tui import ELLIPSIS, SEPARATOR
-from zettcode.tui.render import GENERIC, language_for
+from zettcode.tui.render import language_for_path as language_for_path
 
 #: Output kinds the chain shapes; a link claims one or more of them.
 TOOL = "tool"
@@ -436,12 +436,6 @@ def file_path(arguments: Mapping[str, object], default: str = "") -> str:
     file it changed rather than as an unknown one.
     """
     return argument(arguments, "file_path") or argument(arguments, "path") or default
-
-
-def language_for_path(path: str) -> str | None:
-    """Return the scanner for a file's contents, or ``None`` when it is not code."""
-    language = language_for(Path(path).suffix.lstrip("."))
-    return None if language == GENERIC else language
 
 
 class ReadTool(ToolHandler):
