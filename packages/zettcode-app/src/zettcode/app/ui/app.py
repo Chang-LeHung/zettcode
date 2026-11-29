@@ -208,7 +208,7 @@ class ZettCodeApp(
             presenters=agent.presenters, max_entries=agent.runtime.config.transcript_max_entries
         )
         if agent.runtime.config.tips:
-            self._transcript.tip_deck = TipDeck()
+            self._transcript.tip_deck = TipDeck(agent.plugin_tips)
         self._transcript.welcome(WELCOME)
         if agent.runtime.active_model is None:
             # The first thing the conversation says on a machine that has never been set up, under the banner and

@@ -487,6 +487,8 @@ class Loader:
     def __init__(self, config: ZettCodeConfig, shared: Mapping[str, object] | None = None) -> None:
         self.config = config
         self.plugins: list[Plugin[Any]] = []
+        #: Validated startup snapshots; never re-read a plugin's mutable hints while building the bundle.
+        self.tips: list[str] = []
         self.mentions: list[MentionProvider] = []
         self.providers: list[Provider] = []
         self.contributed: list[Contribution] = []
@@ -606,6 +608,7 @@ class Loader:
             providers=tuple(self.providers),
             contributed=tuple(self.contributed),
             services=dict(self.services),
+            tips=tuple(dict.fromkeys(self.tips)),
             plain_commands=tuple(self.plain_commands),
             failed=tuple(self.failed),
             required=tuple(self.required),
@@ -663,6 +666,14 @@ class Loader:
                 plugin.restore_child(validate_child_state({name: self.child_state[name]})[name])
             plugin.activate(container)
             self.activated(plugin, container)
+            tips = plugin.tips
+            if not isinstance(tips, tuple) or any(
+                not isinstance(tip, str) or not tip.strip() or tip != tip.strip() or "\n" in tip or "\r" in tip
+                for tip in tips
+            ):
+                raise ValueError(
+                    "tips must be a tuple of non-empty, single-line strings without surrounding whitespace"
+                )
         except KeyboardInterrupt:
             raise
         except BaseException as error:
@@ -675,6 +686,7 @@ class Loader:
         self._identities.add(name)
         self.merge(container)
         self.plugins.append(plugin)
+        self.tips.extend(tips)
         return True
 
 

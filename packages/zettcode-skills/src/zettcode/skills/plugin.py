@@ -25,11 +25,14 @@ class SkillResources(Plugin[PluginContext]):
     name = "skills"
     description = "The skills a workspace declares, as @ references"
     setting = PluginSetting("skills_enabled", "skills")
+    tips: tuple[str, ...] = ("A SKILL.md in ~/.zettcode/skills teaches ZettCode a job it can repeat.",)
 
     def activate(self, ctx: PluginContext) -> None:
         """Offer the discovered skills as ``@`` resources, when skills are on."""
-        if ctx.config.skills_enabled:
-            ctx.agent.register_mention(SkillMentions(ctx.config.skill_search_roots()))
+        if not ctx.config.skills_enabled:
+            self.tips = ()
+            return
+        ctx.agent.register_mention(SkillMentions(ctx.config.skill_search_roots()))
 
 
 class SkillTool(Plugin[PluginContext]):

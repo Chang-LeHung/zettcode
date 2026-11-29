@@ -17,6 +17,7 @@ class FileResources(Plugin[PluginContext]):
     """
 
     name = "files"
+    tips = ("Type @ to mention a file or a skill. A file is read when the message is sent.",)
 
     def activate(self, ctx: PluginContext) -> None:
         """Offer the workspace's files as ``@`` resources."""

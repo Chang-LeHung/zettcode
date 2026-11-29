@@ -23,6 +23,7 @@ class ContextPagePlugin(TuiPlugin):
 
     name = "context"
     description = "What is filling the context window"
+    tips = ("/context shows what is filling the context window, and where this session is stored.",)
 
     def activate(self, ctx: PluginContext) -> None:
         tui = require_tui(ctx)

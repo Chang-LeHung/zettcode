@@ -82,5 +82,26 @@ def test_the_switch_is_the_skills_setting_and_off_registers_nothing(tmp_path: Pa
         def __init__(self) -> None:
             self.config = config
 
-    SkillResources().activate(_Context())  # type: ignore[arg-type]
+    resources = SkillResources()
+    resources.activate(_Context())  # type: ignore[arg-type]
     SkillTool().activate(_Context())  # type: ignore[arg-type]
+
+    assert resources.tips == ()
+    assert SkillResources().tips == SkillResources.tips != ()
+
+
+def test_disabled_skills_contribute_no_tips_to_the_loaded_bundle(tmp_path: Path):
+    from zettcode.config import ModelConfig
+    from zettcode.engine.plugins import load_plugins
+
+    config = ZettCodeConfig(
+        workspace=tmp_path,
+        store=tmp_path / "store",
+        models=(ModelConfig(model="m", token="t"),),
+        skills_enabled=False,
+        plugins_dir=tmp_path / "plugins",
+        plugins_file=tmp_path / "off.json",
+    )
+    bundle = load_plugins(config, builtins=(SkillResources, SkillTool), entry_points=[])
+
+    assert bundle.tips == () and bundle.failures == ()

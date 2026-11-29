@@ -19,11 +19,15 @@ class ProjectInstructions(Plugin[PluginContext]):
     name = "project-instructions"
     description = "The workspace's AGENTS.md instructions"
     setting = PluginSetting("agents_md_enabled", "agents_md")
+    tips: tuple[str, ...] = (
+        "Put project instructions in AGENTS.md and they are given to the model with every request.",
+    )
 
     def activate(self, ctx: PluginContext) -> None:
         """Hand the agent the instructions, unless the configuration turned them off."""
         config = ctx.config
         if not config.agents_md_enabled:
+            self.tips = ()
             return
 
         def build(_: AgentBuild) -> AgentExtension:

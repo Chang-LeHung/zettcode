@@ -90,6 +90,9 @@ class Plugin(PluginAgentMixin, Generic[_C], ABC):
         description: One-line summary of what the plugin adds, shown beside its switch on ``/plugins`` and used in
             diagnostics. A plugin a reader can switch should say something here: a listed row with nothing to say
             costs the reader the one line that tells the two plugins called alike apart.
+        tips: Short waiting-row hints, snapshotted after activation. Set the instance tuple to empty when the
+            functionality is disabled; nested groups contribute through their loaded parent. Tips are display text,
+            not model input, and changes after startup require a restart to refresh the deck.
         priority: Hook order against every other extension: lower runs first,
             and equal priorities keep registration order.
         setting: The configuration key that turns its work off; ``None`` when the plugin is switched by
@@ -104,6 +107,9 @@ class Plugin(PluginAgentMixin, Generic[_C], ABC):
     #: switch file are matched against it.
     origin: str = ""
     description: ClassVar[str] = ""
+    #: Short hints offered to the reader while a request runs. Only loaded plugins contribute; the terminal
+    #: shuffles the combined deck once and rotates it across requests. Leave empty to offer none.
+    tips: tuple[str, ...] = ()
     #: The names of the plugins this one needs. The loader activates a plugin after every plugin it lists, and
     #: leaves it out, reported, when one of them is absent, turned off, failed, or the lists go round in a circle.
     deps: ClassVar[tuple[str, ...]] = ()
@@ -192,6 +198,8 @@ class Plugins:
             into the extensions the agent is given, beside the host, so each keeps the priority it declares.
         services: Objects the runtime handed over and the plugins provided, by name; read them with
             :meth:`service` and :meth:`find`.
+        tips: Validated startup hints from loaded plugins, deduplicated in activation and declaration order;
+            the terminal draws them under the waiting row.
         plain_commands: Commands a plugin registered on ``ctx.commands``, in load and registration order, each
             typed ``"plugin"``. The terminal turns them into shell commands; another front end reads them here.
         failures: One message per plugin that could not be loaded or activated, ``origin: why``, read from
@@ -215,6 +223,8 @@ class Plugins:
     providers: tuple[Provider, ...] = ()
     contributed: tuple[Contribution, ...] = ()
     services: Mapping[str, object] = field(default_factory=dict)
+    #: Unique hints from successfully loaded plugins, in activation and declaration order.
+    tips: tuple[str, ...] = ()
     plain_commands: tuple[object, ...] = ()
     failed: tuple[tuple[str, str], ...] = ()
     required: tuple[str, ...] = ()

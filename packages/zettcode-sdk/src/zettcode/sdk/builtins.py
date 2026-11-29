@@ -288,6 +288,7 @@ class SelfCompaction(Plugin[PluginContext]):
     name = "self-compaction"
     description = "The model's own compaction of a full context"
     setting = PluginSetting("self_compaction", "compaction", "self")
+    tips = ("/plugins can turn self-compaction on or off: the model decides when to compact its own context.",)
 
     def activate(self, ctx: PluginContext) -> None:
         """Nothing to register: the setting decides the runtime's policy, not an object here."""

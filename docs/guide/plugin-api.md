@@ -79,6 +79,31 @@ if ctx.tui is None:
 The loader does not filter plugins by front end. A plugin is activated in every process that loads it, so screen-only
 work must be behind that guard; otherwise activation fails and its other registrations are discarded.
 
+## Waiting-row tips
+
+Declare short hints on `Plugin` or `TuiPlugin` with the instance attribute `tips` (a class-level default is fine):
+
+```python
+from zettcode.plugin_api import Plugin, PluginContext
+
+
+class HelpfulTips(Plugin[PluginContext]):
+    name = "helpful-tips"
+    tips: tuple[str, ...] = ("Ask the agent to explain a change before applying it.",)
+```
+
+The default is `()`, meaning no hints. Use a tuple of non-empty, single-line strings with no surrounding whitespace;
+include the trailing comma for one hint. Prefer one short sentence of at most 110 characters; this is a writing
+recommendation, not a runtime length limit. Tips are checked and snapshotted after `activate`. If functionality is
+disabled, set `self.tips = ()` during activation rather than advertising it. Nested groups must contribute their hints
+through their loaded parent plugin. An invalid value fails that plugin; if the application requires it, startup may
+be refused.
+
+Only successfully loaded plugins contribute tips: disabled, off-by-default (unless enabled), failed or clashing plugins
+contribute none. Identical strings are kept once, in activation order. The terminal shuffles this startup snapshot and
+rotates it under the waiting row during model requests; live setting changes do not refresh the deck, so restart to
+refresh hints after switching functionality. `[transcript] tips = false` hides it. Tips are display text, not model input.
+
 ## A complete plugin
 
 This plugin adds a `/journal` plain command, declares one setting and one startup flag, and reads the service the

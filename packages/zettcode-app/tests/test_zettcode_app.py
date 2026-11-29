@@ -554,6 +554,7 @@ def rows_and_commands(
         ctx.agent.provide(USAGE_LEDGER, usage_store)
     # `/harness` belongs to the harness part now; the fixture registers its command directly because it does not build
     # the agent the part's extension needs.
+    tips: list[str] = []
     for plugin in (
         ShellRows(),
         TurnLine(),
@@ -566,10 +567,12 @@ def rows_and_commands(
         PresentersPlugin(),
     ):
         plugin.activate(ctx)
+        tips.extend(plugin.tips)
         for region, side, name, builder in plugin.ui_slots():
             ctx.tui.slots.add(region, side, name, builder)
     # `/code-review` is the SDK's plain command now: it has no rows, so it is activated outside the TUI loop.
-    CommandLine().activate(ctx)
+    commandline = CommandLine()
+    commandline.activate(ctx)
     for region, side, builder in extra:
         getattr(ctx.tui, f"register_{region}_{side}")(builder)
     for region, side, name, builder in override:
@@ -578,6 +581,7 @@ def rows_and_commands(
         ctx.tui.register_presenter(presenter)  # type: ignore[arg-type]
     plain = plain_commands(ctx)
     return TuiPlugins(
+        tips=tuple(dict.fromkeys((*tips, *commandline.tips))),
         commands=(*ctx.tui.registered_commands, *plain, *commands),
         rows=ctx.tui.rows,
         failed=tuple((origin, why) for origin, _, why in (line.partition(": ") for line in failures)),

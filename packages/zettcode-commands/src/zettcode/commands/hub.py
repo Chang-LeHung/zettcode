@@ -966,6 +966,7 @@ class HubCommand(TuiPlugin):
 
     name = "hub-command"
     description = "who is here, the daemons, and who talked to whom"
+    tips = ("/hub shows the session graph, the running sessions, and every daemon on this machine.",)
 
     #: The page in front, so a failed action can say so on it; ``None`` when no page is open.
     _page: HubPage | None = None

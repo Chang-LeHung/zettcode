@@ -36,6 +36,33 @@ def test_without_a_screen_it_registers_nothing_and_does_not_fail(tmp_path: Path)
     assert ctx.tui is None and ctx.commands.commands == ()
 
 
+def test_parent_aggregates_group_instance_tips_after_activation(tmp_path: Path):
+    from zettcode.plugin_api.plugin import TuiPlugin
+
+    class DynamicGroup(TuiPlugin):
+        tips = ("Before activation.",)
+
+        def activate(self, ctx):
+            self.tips = ("Activated group hint.",)
+
+    plugin = CommandsPlugin()
+    plugin.groups = (DynamicGroup(),)
+    plugin.activate(terminal_context(_config(tmp_path)))
+
+    assert plugin.tips == ("Activated group hint.", *CommandsPlugin.tips)
+    assert "Before activation." not in plugin.tips
+
+
+def test_subclass_can_replace_the_whole_command_deck(tmp_path: Path):
+    class QuietCommands(CommandsPlugin):
+        tips = ()
+
+    plugin = QuietCommands()
+    plugin.activate(terminal_context(_config(tmp_path)))
+
+    assert plugin.tips == ()
+
+
 def test_the_model_menu_offers_a_name_with_spaces_beside_the_plain_ones():
     from types import SimpleNamespace
 

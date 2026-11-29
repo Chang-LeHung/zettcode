@@ -25,6 +25,7 @@ class PetsPlugin(TuiPlugin):
 
     name = "pets"
     description = "The companion pets"
+    tips = ("/pet picks a companion that sleeps while idle and works while a request runs; drag it anywhere.",)
 
     def activate(self, ctx: PluginContext) -> None:
         """Offer each pet by name. Nothing is built until one is asked for."""

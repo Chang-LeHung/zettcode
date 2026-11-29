@@ -41,6 +41,7 @@ class CommandLine(Plugin[PluginContext]):
 
     name = "commandline"
     description = "The commands every front end can run"
+    tips = ("/code-review asks for a review of the current change before you hand it over.",)
 
     def activate(self, ctx: PluginContext) -> None:
         """Register the review for every front end, then the commands a screen replaces with its own."""

@@ -20,13 +20,27 @@ from zettcode.presenters.text import (
     tokens_text,
     tools_text,
 )
-from zettcode.tui import STATUS
+from zettcode.tui import OPTION, STATUS
 
 
 class ShellRows(TuiPlugin):
     """The header and status rows a reader expects out of the box."""
 
     name = "shell"
+    tips = (
+        "Type while it works: your message can steer this request, or wait and follow it.",
+        "Press Shift-Enter (or Alt-Enter) to add a line to your message instead of sending it.",
+        "Ctrl-R searches what you have sent before; Up recalls the last message.",
+        "Ctrl-V attaches an image from the clipboard, for a model that takes images.",
+        "Page Up scrolls the conversation, and Esc jumps back to the newest line.",
+        f"{OPTION.capitalize()}-\u2191/\u2193 (or Ctrl-\u2191/\u2193) jumps to the previous or next message you sent.",
+        "Drag in the conversation to copy text. Hold Shift or Alt to use your terminal's own selection.",
+        "/statusline chooses what the header and the status line show, and turns the pet on.",
+        "zettcode resume <id> opens a stored session; zettcode update installs the newest release.",
+        "zettcode doctor checks every configured model from a shell, with no session started.",
+        "zettcode gateway opens a web page for this machine's sessions and daemons.",
+        "These tips can be turned off: tips = false under [transcript] in the configuration.",
+    )
 
     def render_header_left(self, context: ShellContext) -> Row:
         """Label the app, the session (its title and the name others reach it by), and the workspace."""
