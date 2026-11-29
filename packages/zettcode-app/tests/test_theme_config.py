@@ -145,6 +145,117 @@ def test_highlight_reads_config_formats_and_markup():
     assert color_of(html_spans, '"row"') == DARK.code.string
 
 
+@pytest.mark.parametrize("language", ["vue", "svelte", "astro", "jsx", "tsx"])
+def test_component_templates_highlight_tags_directives_strings_and_script(language):
+    line = '<t-icon name="refresh" :disabled="loading" @click="refresh" />'
+    spans = highlight(line, language, DARK.code)
+    assert "".join(span.text for span in spans) == line
+    assert color_of(spans, "t-icon") == DARK.code.keyword
+    assert color_of(spans, ":disabled") == DARK.code.builtin
+    assert color_of(spans, "@click") == DARK.code.builtin
+    assert color_of(spans, '"refresh"') == DARK.code.string
+
+    directive = '  aria-label="刷新虚拟文件"'
+    spans = highlight(directive, language, DARK.code)
+    assert color_of(spans, "aria-label") == DARK.code.builtin
+    assert color_of(spans, '"刷新虚拟文件"') == DARK.code.string
+    assert "".join(span.text for span in spans) == directive
+
+    script = highlight("const count = ref(0); // note", language, DARK.code)
+    assert color_of(script, "const") == DARK.code.keyword
+    assert color_of(script, "ref") == DARK.code.function
+    assert color_of(script, "// note") == DARK.code.comment
+    comment = highlight("<!-- shared KV -->", language, DARK.code)
+    assert color_of(comment, "<!-- shared KV -->") == DARK.code.comment
+
+
+@pytest.mark.parametrize("language", ["vue", "svelte", "astro", "jsx", "tsx"])
+def test_markup_wrapped_attributes_and_assignments(language):
+    line = '  className="x" onClick={() => f()} :disabled="x"'
+    spans = highlight(line, language, DARK.code)
+    for name in ("className", "onClick", ":disabled"):
+        assert color_of(spans, name) == DARK.code.builtin
+    assert color_of(spans, "f") == DARK.code.function
+    assert "".join(span.text for span in spans) == line
+    for line in ("  loading = ref(false);", "x = 1", "    x = 1", "    this.events = {", "    options = {"):
+        spans = highlight(line, language, DARK.code)
+        assert color_of(spans, line.strip().split()[0]) == DARK.code.text
+
+
+@pytest.mark.parametrize("language", ["vue", "svelte", "astro", "jsx", "tsx"])
+def test_markup_preserves_code_literals_and_type_arguments(language):
+    for line in (
+        'const html = "<div>hi</div>";',
+        "const s = `<b>${name}</b>`;",
+        "const re = /<div>/;",
+        "const x: Array<string> = [];",
+        "const f = <T extends unknown>(v: T) => v;",
+        "  all: <T extends Element = Element>(selector: string) => T,",
+        "type F = <T>(x: T) => T;",
+        "if (x<y && y>z) {",
+        "// <div> comment",
+        "/* <div> comment */",
+    ):
+        base = "javascript" if language == "jsx" else "typescript"
+        assert highlight(line, language, DARK.code) == highlight(line, base, DARK.code)
+
+
+@pytest.mark.parametrize("language", ["html", "vue", "svelte", "astro", "jsx", "tsx"])
+def test_markup_plain_text_and_balanced_expressions(language):
+    for line, text in (
+        ("<p>Don't panic</p>", "Don't panic"),
+        ('<a href="#">https://example.com</a>', "https://example.com"),
+        ("<td>42</td>", "42"),
+    ):
+        spans = highlight(line, language, DARK.code)
+        assert color_of(spans, text) == DARK.code.text
+        assert "".join(span.text for span in spans) == line
+    if language != "html":
+        line = "<Foo onClick={() => bar({x: 1})} hidden={a > b}>{item.name}</Foo>"
+        spans = highlight(line, language, DARK.code)
+        assert color_of(spans, "bar") == DARK.code.function
+        assert color_of(spans, "1") == DARK.code.number
+        assert color_of(spans, "item.name") == DARK.code.text
+        assert "".join(span.text for span in spans) == line
+
+
+@pytest.mark.parametrize("line", ["<!DOCTYPE html>", '<?xml version="1.0"?>', "<![CDATA[ x ]]>"])
+def test_markup_declarations_are_not_body_text(line):
+    spans = highlight(line, "html", DARK.code)
+    assert spans[0].style.foreground == DARK.code.punctuator
+    assert "".join(span.text for span in spans) == line
+
+
+def test_markup_handles_custom_tags_closing_tags_and_plain_text():
+    line = '<MyComponent data-id="1">button</MyComponent>'
+    spans = highlight(line, "html", DARK.code)
+    assert color_of(spans, "MyComponent") == DARK.code.keyword
+    assert color_of(spans, "data-id") == DARK.code.builtin
+    assert color_of(spans, "button") == DARK.code.text
+    assert "".join(span.text for span in spans) == line
+
+
+@pytest.mark.parametrize(
+    ("language", "line", "word", "comment"),
+    [
+        ("dart", "final count = 3; // note", "final", "// note"),
+        ("scala", "val count = 3 // note", "val", "// note"),
+        ("r", "if (TRUE) 3 # note", "if", "# note"),
+        ("elixir", "def run do # note", "def", "# note"),
+        ("powershell", "FUNCTION Run { # note", "FUNCTION", "# note"),
+        ("graphql", "query Users { # note", "query", "# note"),
+        ("hcl", "enabled = true # note", "true", "# note"),
+        ("protobuf", "message User { // note", "message", "// note"),
+        ("jsonc", '{"enabled": true} // note', "true", "// note"),
+    ],
+)
+def test_additional_languages_have_real_keyword_and_comment_highlighting(language, line, word, comment):
+    spans = highlight(line, language, DARK.code)
+    assert color_of(spans, word) == DARK.code.keyword
+    assert color_of(spans, comment) == DARK.code.comment
+    assert "".join(span.text for span in spans) == line
+
+
 def test_highlight_reads_latex_commands_math_and_comments():
     spans = highlight(r"\frac{1}{2} = $x^2$ % note", "tex", DARK.code)
 

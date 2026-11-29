@@ -2,7 +2,18 @@
 
 from .ansi import ANSI_COLORS, AnsiBuffer, AnsiLine
 from .canvas import Canvas
-from .code import DEFAULT_CODE_THEME, GENERIC, LATEX, PYTHON, SHELL, CodeTheme, highlight, language_for, languages
+from .code import (
+    DEFAULT_CODE_THEME,
+    GENERIC,
+    LATEX,
+    PYTHON,
+    SHELL,
+    CodeTheme,
+    highlight,
+    language_for,
+    language_for_path,
+    languages,
+)
 from .color import (
     ColorDepth,
     blend,
@@ -67,6 +78,7 @@ __all__ = [
     "inset_line",
     "layout_rich_lines",
     "language_for",
+    "language_for_path",
     "languages",
     "parse_hex",
     "relative_luminance",

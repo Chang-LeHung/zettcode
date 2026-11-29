@@ -725,11 +725,16 @@ so `` `file.py` `` reads the same colour as the accent frame around it.
 `render/code.py` owns a small line tokenizer whose languages are data.
 `_scanner` compiles one scanner from a description — comment markers, block
 comments, quotes — and the language table pairs it with a keyword list, so
-JavaScript, Rust, Go, SQL, and the rest of the brace and config families (plus
-the markup and LaTeX shapes, which have their own scanners) are a table entry
-rather than another regex. Python and shell keep hand-written scanners because
-decorators, triple quotes, variables, and command positions do not fit that
-shape, and an unknown fence label falls back to the generic one. A `CodeTheme`
+JavaScript, Rust, Go, SQL, and the rest of the brace and config families are a
+table entry rather than another regex. Python, shell and LaTeX keep dedicated
+scanners. HTML and component formats (Vue, Svelte, Astro, JSX and TSX) use a
+line-local markup scanner: tags and attributes have their own colours, balanced
+brace expressions use JS/TS colours, and text nodes remain plain. Code strings,
+comments and type arguments are not tags. There is no cross-line parser
+state, because previews may begin anywhere: an indented quoted or balanced-brace
+assignment without a semicolon is indistinguishable from a wrapped attribute, and a text-only line
+inside a component may be scanned as source. An unknown fence label falls back
+to the generic scanner. A `CodeTheme`
 supplies every colour. The tokenizer picks no colours itself, so a palette stays
 data: `theme_file.py` loads `base`, `[ui]`, and `[code]` tables from TOML,
 validates every key, and rejects anything it does not understand rather than
