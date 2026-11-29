@@ -436,11 +436,13 @@ def remove_model(name, *, path=None) -> tuple[ModelInfo, ...]: ...
 
 ### `Peer`、`SendLimits`、`StreamEvent`、`Relay`
 
-`Peer(session_id, handle, title, workspace, status, kind, direct)` 是另一个已注册的会话(`status` 为 `"idle"` 或 `"working"`；`kind` 为 `"zettcode"` 或 `"external"`；`direct` 表示它会把直接消息当作自己的 prompt 运行)。`SendLimits(max_text, rate_limit, rate_window, max_hops)` 是 broker 接受的上限。`StreamEvent(session_id, kind, text, call_id, name, brief, ok)` 是被观看的回合说的一件事:`kind` 为 `"begin"`、`"text"`(回答的更多内容)、`"thinking"`、`"tool"`(开始；带 `name` 和一行 `brief`)、`"tool_end"`(`ok`)或 `"end"`(回合的产物在存储的对话里)。`Relay(sender_id, sender, via, hops)` 是 `Message.relay`:一条存下来的、来自其他会话的用户消息是谁发的；读者自己输入的为 `None`。
+`Peer(session_id, handle, title, workspace, status, kind, direct, work_started_at, started_at)` 是另一个已注册的会话(`status` 为 `"idle"` 或 `"working"`；`kind` 为 `"zettcode"` 或 `"external"`；`direct` 表示它会把直接消息当作自己的 prompt 运行)。`SendLimits(max_text, rate_limit, rate_window, max_hops)` 是 broker 接受的上限。`StreamEvent(session_id, kind, text, call_id, name, brief, ok)` 是被观看的回合说的一件事:`kind` 为 `"begin"`、`"text"`(回答的更多内容)、`"thinking"`、`"tool"`(开始；带 `name` 和一行 `brief`)、`"tool_end"`(`ok`)或 `"end"`(回合的产物在存储的对话里)。`Relay(sender_id, sender, via, hops)` 是 `Message.relay`:一条存下来的、来自其他会话的用户消息是谁发的；读者自己输入的为 `None`。
+
+`started_at` 是报告会话的客户端启动时间，`work_started_at` 是当前回合开始时间；都是 epoch 秒数，未知时为 `None`。回合结束只清除 `work_started_at`。daemon 驱动可用 `Client.report_work(start)` 包住重试和命名，整轮结束后调用 `Client.report_work(None)`。
 
 ### `DaemonInfo` 与 `zettcode.sdk.daemons`
 
-后台 agent 通过 `zettcode.sdk.daemons` 运行和列出:`list_daemons()` 为本机上的每一个返回 `DaemonInfo(session_id, workspace, status, name, title, model, effort, permission, pid, started_at)`;`await spawn_daemon(...)` 启动一个并返回它的 `DaemonInfo`(一直没能连上时抛出 `DaemonStartError`);`await stop_daemon(session_id)` 停止一个;`daemon_log(session_id, *, lines=200)` 读取它日志的末尾。
+后台 agent 通过 `zettcode.sdk.daemons` 运行和列出:`list_daemons()` 为本机上的每一个返回 `DaemonInfo`（包括 `session_id`、`workspace`、`status`、`name`、`title`、`model`、`effort`、`permission`、`pid`、`started_at`、`updated_at` 和 `work_started_at`）;`await spawn_daemon(...)` 启动一个并返回它的 `DaemonInfo`(一直没能连上时抛出 `DaemonStartError`);`await stop_daemon(session_id)` 停止一个;`daemon_log(session_id, *, lines=200)` 读取它日志的末尾。
 
 ### `Totals`
 

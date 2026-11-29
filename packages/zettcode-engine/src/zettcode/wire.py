@@ -55,6 +55,16 @@ class RosterPeer(ABC):
     def status(self) -> str:
         """``idle`` or ``working``."""
 
+    @property
+    def work_started_at(self) -> float | None:
+        """Epoch seconds when the current turn began, or ``None`` when unknown or idle."""
+        return None
+
+    @property
+    def started_at(self) -> float | None:
+        """Epoch seconds when the reporting client started, or ``None`` for legacy peers."""
+        return None
+
 
 @dataclass(frozen=True, slots=True)
 class ImageData:

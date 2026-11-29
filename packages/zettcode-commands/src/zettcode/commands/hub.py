@@ -35,14 +35,15 @@ contain every word of it, ignoring case. ``Enter`` stops typing and keeps the fi
 ``Esc`` clears it and only then closes the page. Each tab has its own search.
 
 ``Tab`` and ``Shift-Tab`` are the only keys that change tab, ``r`` reads everything again, and the top right of the
-page says when the last reading was and how long it took. The page shows what that reading found; it does not follow
-the broker by itself.
+page says when the last reading was and how long it took. While open it reads live state every five seconds;
+current-turn clocks advance once a second. A working row without a known start shows no invented duration.
 """
 
 from __future__ import annotations
 
 import asyncio
 import dataclasses
+import math
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -109,6 +110,8 @@ class Peer:
     #: was sent, or its conversation changing in this workspace's store — or ``0.0`` when nothing is known. The
     #: Sessions tab is sorted by it, newest first, and shows it as an age.
     activity: float = 0.0
+    work_started_at: float | None = None
+    started_at: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,6 +137,8 @@ class Daemon:
     permission: str = ""
     system_prompt: str = ""
     activity: float = 0.0
+    work_started_at: float | None = None
+    started_at: float | None = None
 
 
 class _ResumeOptions(TypedDict, total=False):
@@ -172,6 +177,8 @@ class HubData:
     #: The reading's own clock, in seconds since the epoch: every LAST cell is an age counted from it, so the ages
     #: are those of the moment the page was read and not of the moment a row happened to be drawn.
     now: float = 0.0
+    #: Monotonic reading order, independent of wall-clock corrections; zero for static sample data.
+    read_at: float = 0.0
     #: When the reading began (``12:34:56``), how long it took in milliseconds, and each step's share of that: elapsed
     #: time on the event loop, so a step is also slow when the loop was busy with something else meanwhile. The page
     #: composes the fullest line of it that fits (:meth:`HubPage._stamp`): the steps need about 85 columns, by their
@@ -256,6 +263,28 @@ STEPS = ("peers", "daemons", "sessions", "graph", "build")
 STEP_LETTERS = dict(zip(STEPS, ("p", "d", "s", "g", "b"), strict=True))
 
 
+def _duration(started: float | None, now: float) -> str:
+    """Format a known elapsed clock as hours, minutes and seconds, never infer it from activity."""
+    if not isinstance(started, (int, float)) or isinstance(started, bool) or started <= 0:
+        return NEVER
+    try:
+        clock = float(started)
+    except OverflowError:
+        return NEVER
+    if not math.isfinite(clock) or not math.isfinite(now) or now < clock:
+        return NEVER
+    minutes, seconds = divmod(int(now - clock), 60)
+    hours, minutes = divmod(minutes, 60)
+    parts = [f"{value}{unit}" for value, unit in ((hours, "h"), (minutes, "m"), (seconds, "s")) if value]
+    return " ".join(parts) or "0s"
+
+
+def _working(state: str, started: float | None, now: float, *, working: bool | None = None) -> str:
+    """Put the current turn's elapsed clock inside its label, including external working sessions."""
+    elapsed = _duration(started, now) if (state == "working" if working is None else working) else NEVER
+    return state if elapsed == NEVER else f"{state}({elapsed})"
+
+
 def _table(titles: tuple[str, ...], rows: Sequence[tuple[str, str, str, tuple[str, ...], str]]) -> Table:
     """Build a table whose first column is each row's name and whose second is its state.
 
@@ -297,7 +326,13 @@ def _session_table(data: HubData) -> Table:
             peer.handle,
             hub_graph.state_of(peer.status, peer.kind),
             (
-                hub_graph.state_of(peer.status, peer.kind),
+                _working(
+                    hub_graph.state_of(peer.status, peer.kind),
+                    peer.work_started_at,
+                    data.now,
+                    working=peer.status == "working",
+                ),
+                _duration(peer.started_at, data.now),
                 _ago(peer.activity, data.now),
                 truncate(peer.title or "untitled", TABLE_TITLE_WIDTH),
                 peer.workspace,
@@ -306,7 +341,7 @@ def _session_table(data: HubData) -> Table:
         )
         for peer in sorted(data.peers, key=lambda peer: peer.activity, reverse=True)
     ]
-    return _table(("NAME", "STATE", "LAST", "TITLE", "WORKSPACE"), rows)
+    return _table(("NAME", "STATE", "UPTIME", "LAST", "TITLE", "WORKSPACE"), rows)
 
 
 def _daemon_table(data: HubData) -> Table:
@@ -333,7 +368,8 @@ def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Tab
                 daemon.label or daemon.session_id,
                 state,
                 (
-                    said,
+                    _working(said, daemon.work_started_at, data.now),
+                    *((_duration(daemon.started_at, data.now) if state != OFFLINE else NEVER,) if not notice else ()),
                     _ago(daemon.activity, data.now),
                     truncate(daemon.title or "untitled", TABLE_TITLE_WIDTH),
                     daemon.model or "no model",
@@ -342,7 +378,8 @@ def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Tab
                 f"{daemon.label} {daemon.name} {daemon.title} {daemon.session_id}",
             )
         )
-    table = _table(("NAME", "STATE", "LAST", "TITLE", "MODEL", "WORKSPACE"), rows)
+    titles = ("NAME", "STATE", *(("UPTIME",) if not notice else ()), "LAST", "TITLE", "MODEL", "WORKSPACE")
+    table = _table(titles, rows)
     if notice and data.offline_cut:
         # A row of words, not a session: it cannot be marked, so no key acts on it, and it has no `find`, so no search
         # keeps it. The two lists stay the same length.
@@ -403,6 +440,7 @@ class HubPage(ListPage):
         self._picture_key: tuple[object, ...] | None = None
         #: The table of the tab in front: its titles are drawn over the list, its widths line them up with the cells.
         self.table = _TABLES[GRAPH](data)
+        self._reading_at = (bool(data.read_at), data.read_at or data.now)
         #: How many rows the tab in front has before a search keeps some of them, for "3 of 59".
         self.total = 0
         super().__init__(
@@ -413,6 +451,31 @@ class HubPage(ListPage):
             on_cancel=on_close,
             visible_rows=None,
         )
+
+    def on_mount(self) -> None:
+        """Advance turn clocks once a second without rereading the broker or spending animation frames."""
+        self._timer: asyncio.TimerHandle | None = None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return  # synchronous rendering harnesses have no event loop
+
+        def tick() -> None:
+            if self.closed:
+                return
+            self._hold_mark()
+            self.data = dataclasses.replace(self.data, now=time.time())
+            self._show(self.tab)
+            self._timer = loop.call_later(1, tick)
+
+        self._timer = loop.call_later(1, tick)
+
+    def on_unmount(self) -> None:
+        """Stop the page's clock when it leaves the screen."""
+        timer = getattr(self, "_timer", None)
+        if timer is not None:
+            timer.cancel()
+        self.closed = True
 
     # -- what the reader sees ---------------------------------------------------------------------------
     def _footer(self) -> str:
@@ -528,7 +591,8 @@ class HubPage(ListPage):
         x, y = self.list.rect.x, self.rect.y + 3
         name = max(display_width(item.label) for item in items)
         marker, gap = self.list.MARKER_WIDTH, self.list.COLUMN_GAP
-        canvas.draw_text(x + marker, y, truncate(table.titles[0], name + gap - 1), style, max_width=name + gap - 1)
+        name_room = max(0, min(name + gap - 1, self.list.rect.width - marker))
+        canvas.draw_text(x + marker, y, truncate(table.titles[0], name_room), style, max_width=name_room)
         start = marker + name + gap
         room = self.list.rect.width - start
         if room <= 3:
@@ -642,20 +706,26 @@ class HubPage(ListPage):
                     canvas.draw_text(x, self.rect.bottom - 2, text, style)
                     x += display_width(text)
 
-    def set_data(self, data: HubData) -> None:
+    def set_data(self, data: HubData) -> bool:
         """Take a fresh reading, and keep the mark on the row it was on, by its id, on the tab in front.
 
         A reading is sorted by when each row last changed, so the row under the mark can be somewhere else in the new
         table — the row a stop or a start just touched is the likeliest to jump. Where it went is found by the id it
         carries, and only when that row is gone does the place stand in.
 
+        Return whether the reading was accepted: an older reading is dropped. Real readings use monotonic order
+        and supersede static samples, whose epoch clocks are never compared with the monotonic time base.
         It is called from a task, not from an input event, so it asks for a frame itself (:meth:`_repaint`).
         """
+        if (bool(data.read_at), data.read_at or data.now) < self._reading_at:
+            return False
+        self._reading_at = (bool(data.read_at), data.read_at or data.now)
         self._hold_mark()
-        self.data = data
+        self.data = dataclasses.replace(data, now=max(data.now, self.data.now))
         self.subtitle = self.data.note or None
         self._show(self.tab)
         self._repaint()
+        return True
 
     def _hold_mark(self) -> None:
         """Remember what the mark on the tab in front is on: the row's id, and its place as the fallback."""
@@ -939,7 +1009,28 @@ class HubCommand(TuiPlugin):
             on_delete=lambda session_id: self._start(self._delete(page, client, session_id), page),
         )
         self._page = page
+        self._start(self._follow(page, client), page)
         return CommandResult(widget=page)
+
+    async def _follow(self, page: HubPage, client: object) -> None:
+        """Refresh live state while open; do not clear a pending forced-stop warning."""
+        failure_note = ""
+        while not page.closed:
+            await asyncio.sleep(5)
+            if page.closed:
+                return
+            try:
+                data = await self._read(client)
+            except Exception as error:  # noqa: BLE001 - a temporary read failure must not stop following
+                if not page.closed and (not page.data.note or page.data.note == failure_note):
+                    failure_note = f"refresh failed: {error}"
+                    page.note(failure_note)
+                continue
+            if not page.closed:
+                # Automatic reads must not erase an action's confirmation or progress note.
+                note = "" if page.data.note == failure_note else page.data.note
+                if page.set_data(dataclasses.replace(data, note=note or data.note)):
+                    failure_note = ""
 
     def _closer(self, host: CommandHost) -> Callable[[], None]:
         """Return what closing the page runs: mark it closed, forget it here, then let the shell close it.
@@ -1139,6 +1230,7 @@ class HubCommand(TuiPlugin):
         clock = time.strftime("%H:%M:%S")
         now = time.time()
         began = last = time.perf_counter()
+        read_at = time.monotonic()
         steps: list[tuple[str, int]] = []
 
         def lap(name: str) -> None:
@@ -1157,6 +1249,8 @@ class HubCommand(TuiPlugin):
                 workspace=peer.workspace,
                 kind=peer.kind,
                 session_id=peer.session_id,
+                work_started_at=getattr(peer, "work_started_at", None),
+                started_at=getattr(peer, "started_at", None),
             )
             for peer in client.peers()  # type: ignore[attr-defined]
         )
@@ -1176,6 +1270,8 @@ class HubCommand(TuiPlugin):
                 # The record's own last write; a record that never wrote one has nothing, and `started_at` is the
                 # record's birth, not a change to it.
                 activity=info.updated_at,
+                work_started_at=getattr(info, "work_started_at", None),
+                started_at=info.started_at,
             )
             for info in await asyncio.to_thread(list_daemons)
         )
@@ -1260,6 +1356,8 @@ class HubCommand(TuiPlugin):
                     workspace=str(entry.get("workspace", "")),
                     kind=str(entry.get("kind", "")),
                     session_id=str(entry.get("session_id", "")),
+                    work_started_at=entry.get("work_started_at"),
+                    started_at=entry.get("started_at"),
                 )
                 for entry in graph.get("sessions", ())
                 if str(entry.get("session_id", "")) != me
@@ -1302,6 +1400,7 @@ class HubCommand(TuiPlugin):
             me_title=me_title,
             offline_cut=cut,
             now=now,
+            read_at=read_at,
             began=clock,
             took=round((time.perf_counter() - began) * 1000),
             steps=tuple(steps),

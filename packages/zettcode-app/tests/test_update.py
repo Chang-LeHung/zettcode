@@ -76,12 +76,12 @@ def test_the_state_round_trips_through_the_file(tmp_path: Path):
     assert json.loads(path.read_text(encoding="utf-8"))["latest"] == "0.1.3"
 
 
-def test_a_stored_answer_is_trusted_for_a_day():
-    moment = datetime.now(timezone.utc)
+async def test_a_check_that_cannot_write_its_cache_says_nothing(tmp_path, monkeypatch):
+    def refuse(*args):
+        raise PermissionError("cache is read-only")
 
-    assert UpdateState(checked_at=moment).stale is False
-    assert UpdateState(checked_at=moment - timedelta(hours=25)).stale is True
-    assert UpdateState().stale is True
+    monkeypatch.setattr("zettcode.update.write_state", refuse)
+    assert await check_for_update(tmp_path / "update.json", fetch=lambda: "9.9.9") is None
 
 
 def test_a_version_is_offered_only_when_it_is_newer_and_not_skipped():
@@ -93,15 +93,19 @@ def test_a_version_is_offered_only_when_it_is_newer_and_not_skipped():
     assert UpdateState(latest="0.1.4", skipped="0.1.3").offer("0.1.2") == "0.1.4"
 
 
-async def test_a_fresh_answer_does_not_ask_the_index_again(tmp_path: Path):
+async def test_every_start_asks_the_index_even_with_a_fresh_answer(tmp_path: Path):
     path = tmp_path / "update.json"
-    write_state(UpdateState(checked_at=datetime.now(timezone.utc), latest="0.1.1"), path)
+    write_state(UpdateState(checked_at=NOON, latest="0.1.1"), path)
+    fetched: list[bool] = []
 
-    def refuse() -> str:  # pragma: no cover - only runs when the check is wrong
-        raise AssertionError("a fresh answer was fetched again")
+    def fetch() -> str:
+        fetched.append(True)
+        return "0.1.2"
 
-    assert await check_for_update(path, fetch=refuse) is None
-    assert read_state(path).latest == "0.1.1"
+    for _ in range(2):
+        assert await check_for_update(path, fetch=fetch, now=lambda: NOON) is not None
+    assert fetched == [True, True]
+    assert read_state(path).latest == "0.1.2"
 
 
 async def test_a_stale_answer_is_fetched_and_stored(tmp_path: Path):
@@ -116,6 +120,19 @@ async def test_a_stale_answer_is_fetched_and_stored(tmp_path: Path):
     write_state(UpdateState(checked_at=now - timedelta(days=2), latest="0.1.9", skipped="0.1.9"), path)
     refreshed = await check_for_update(path, fetch=lambda: "0.1.10", now=lambda: now)
     assert refreshed == UpdateState(checked_at=now, latest="0.1.10", skipped="0.1.9")
+
+
+async def test_a_skip_written_while_fetching_survives_the_update_check(tmp_path: Path):
+    path = tmp_path / "update.json"
+    write_state(UpdateState(latest="0.1.9"), path)
+
+    def fetch() -> str:
+        write_state(UpdateState(latest="0.1.9", skipped="0.1.9"), path)
+        return "0.1.9"
+
+    refreshed = await check_for_update(path, fetch=fetch, now=lambda: NOON)
+    assert refreshed.skipped == "0.1.9"
+    assert read_state(path).skipped == "0.1.9"
 
 
 async def test_a_check_that_fails_says_nothing_and_changes_nothing(tmp_path: Path):

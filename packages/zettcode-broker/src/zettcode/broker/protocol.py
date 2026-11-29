@@ -81,6 +81,7 @@ characters the composer can type, a chain of messages that keep triggering one a
 from __future__ import annotations
 
 import base64
+import math
 import re
 import unicodedata
 from collections.abc import Mapping
@@ -297,8 +298,10 @@ class PeerInfo(RosterPeer):
     kind: str = KIND_ZETTCODE
     #: Whether this session runs a message sent with ``direct`` as its reader's own prompt (see :func:`parse_send`).
     direct: bool = False
+    work_started_at: float | None = None
+    started_at: float | None = None
 
-    def to_wire(self) -> dict[str, str | bool]:
+    def to_wire(self) -> dict[str, str | bool | float | None]:
         """Return the entry as it goes over the wire."""
         return {
             "session_id": self.session_id,
@@ -308,6 +311,8 @@ class PeerInfo(RosterPeer):
             "status": self.status,
             "kind": self.kind,
             "direct": self.direct,
+            **({"work_started_at": self.work_started_at} if self.work_started_at is not None else {}),
+            **({"started_at": self.started_at} if self.started_at is not None else {}),
         }
 
     @classmethod
@@ -322,7 +327,32 @@ class PeerInfo(RosterPeer):
         session_id, handle = raw.get("session_id"), raw.get("handle")
         if not isinstance(session_id, str) or not isinstance(handle, str) or not session_id or not handle:
             return None
-        return cls(session_id, handle, *_description(raw), _kind(raw), raw.get("direct") is True)
+        return cls(
+            session_id,
+            handle,
+            *_description(raw),
+            _kind(raw),
+            raw.get("direct") is True,
+            work_start(raw),
+            timestamp(raw, "started_at"),
+        )
+
+
+def work_start(raw: Mapping[str, Any]) -> float | None:
+    """Read an optional current-turn clock; legacy or malformed clocks never imply an age."""
+    return timestamp(raw, "work_started_at") if raw.get("status") == "working" else None
+
+
+def timestamp(raw: Mapping[str, Any], name: str) -> float | None:
+    """Read a positive finite epoch timestamp, without guessing missing clocks."""
+    value = raw.get(name)
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    try:
+        clock = float(value)
+    except OverflowError:
+        return None
+    return clock if math.isfinite(clock) and clock > 0 else None
 
 
 def _description(raw: Mapping[str, Any]) -> tuple[str, str, str]:
@@ -419,6 +449,8 @@ class SessionUpdate:
     status: str = "idle"
     kind: str = KIND_ZETTCODE
     direct: bool = False
+    work_started_at: float | None = None
+    started_at: float | None = None
 
     @classmethod
     def parse(cls, raw: Mapping[str, Any]) -> SessionUpdate:
@@ -426,7 +458,14 @@ class SessionUpdate:
         session_id = field(raw, "session_id", str)
         if not SESSION_ID.match(session_id):
             raise Refused("invalid", "a session id is 1-64 letters, digits, '.', '_' or '-'")
-        return cls(session_id, *_description(raw), _kind(raw), raw.get("direct") is True)
+        return cls(
+            session_id,
+            *_description(raw),
+            _kind(raw),
+            raw.get("direct") is True,
+            work_start(raw),
+            timestamp(raw, "started_at"),
+        )
 
 
 def parse_send(

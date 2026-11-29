@@ -163,6 +163,8 @@ class State:
     #: its record as a dead one, whoever told it: a reboot or a Ctrl-C is nobody asking for the daemon to be forgotten.
     remove: bool = False
     protocol: int = PROTOCOL
+    #: Current turn's start, not the process's birth or the record's last write. Absent in older records.
+    work_started_at: float | None = None
 
     @classmethod
     def load(cls, folder: Path) -> State | None:
@@ -185,6 +187,9 @@ class State:
             if state.status not in STATUSES or type(state.pid) is not int or state.pid < 0:
                 return None
             if type(state.started_at) not in (int, float) or not math.isfinite(state.started_at):
+                return None
+            clock = state.work_started_at
+            if clock is not None and (type(clock) not in (int, float) or not math.isfinite(clock) or clock <= 0):
                 return None
             optional_strings = (
                 "model",

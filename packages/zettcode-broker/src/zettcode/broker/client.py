@@ -26,6 +26,7 @@ import json
 import time
 from collections import deque
 from collections.abc import Callable, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -155,6 +156,7 @@ class BrokerClient:
             directory=directory, spawner=spawner, connect_timeout=connect_timeout, spawn_wait=spawn_wait
         )
         self._outage = _Outage(on_problem, problem_after)
+        self._started_at = time.time()
         self._session: SessionInfo | None = None
         self._roster: tuple[PeerInfo, ...] = ()
         self._groups: tuple[GroupInfo, ...] = ()
@@ -313,6 +315,17 @@ class BrokerClient:
         Safe to call at any time and from the loop only. While disconnected it is remembered and sent on
         connecting, so the broker always hears the latest and never an old value.
         """
+        if info is not None:
+            previous = self._session
+            started = None
+            if info.status == "working":
+                if info.work_started_at is not None:
+                    started = info.work_started_at
+                elif previous is not None and previous.session_id == info.session_id and previous.status == "working":
+                    started = previous.work_started_at
+                else:
+                    started = time.time()
+            info = replace(info, work_started_at=started, started_at=info.started_at or self._started_at)
         self._session = info
         self._schedule_push()
 
@@ -835,6 +848,8 @@ def _describe(info: SessionInfo) -> dict[str, Any]:
         "status": info.status,
         "kind": info.kind,
         "direct": info.direct,
+        "work_started_at": info.work_started_at,
+        "started_at": info.started_at,
     }
 
 

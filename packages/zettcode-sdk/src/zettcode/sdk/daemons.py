@@ -104,6 +104,7 @@ def _info(record: Record) -> DaemonInfo:
         pid=state.pid,
         started_at=state.started_at,
         updated_at=record.updated(),
+        work_started_at=state.work_started_at if record.status == "working" else None,
         input_tokens=state.input_tokens,
         output_tokens=state.output_tokens,
         context_tokens=state.context_tokens,

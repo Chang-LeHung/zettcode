@@ -667,7 +667,9 @@ def hub_canvas() -> Canvas:
             Daemon(
                 session_id="01a1ea21",
                 label="builder",
-                status="running",
+                status="working",
+                started_at=HUB_NOW - 3723,
+                work_started_at=HUB_NOW - 192,
                 model="deepseek-v4-pro",
                 name="builder",
                 title="tool builder",
@@ -678,7 +680,8 @@ def hub_canvas() -> Canvas:
             Daemon(
                 session_id="01a1ea03",
                 label="review-diff",
-                status="running",
+                status="idle",
+                started_at=HUB_NOW - 7200,
                 model="claude-sonnet-4-5",
                 name="review-diff-emphasis",
                 title="Review word-level diff emphasis",

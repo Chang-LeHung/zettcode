@@ -60,6 +60,23 @@ async def test_a_client_connects_registers_and_sees_the_roster(host):
     assert client.connected and client.last_error is None
 
 
+async def test_work_clocks_survive_real_broker_reconnect(host):
+    from dataclasses import replace
+
+    one = await connected(host, replace(session(A, "one"), status="working"))
+    two = await connected(host, session(B, "two"))
+    await eventually(lambda: any(e.session_id == A for e in two.others()))
+    before = next(e for e in two.others() if e.session_id == A)
+    assert before.work_started_at is not None and before.started_at is not None
+    await host.stop()
+    await eventually(lambda: not one.connected and not two.connected)
+    await host.start()
+    await eventually(lambda: one.connected and two.connected)
+    await eventually(lambda: any(e.session_id == A for e in two.others()))
+    after = next(e for e in two.others() if e.session_id == A)
+    assert (after.started_at, after.work_started_at) == (before.started_at, before.work_started_at)
+
+
 async def test_the_clients_own_session_is_not_among_the_others(host):
     one = await connected(host, session(A, "one"))
     two = await connected(host, session(B, "two"))

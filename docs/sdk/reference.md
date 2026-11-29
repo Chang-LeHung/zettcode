@@ -456,11 +456,13 @@ Properties: `ok` (`stop is None`) and `failed_tools`.
 
 ### `Peer`, `SendLimits`, `StreamEvent`, `Relay`
 
-`Peer(session_id, handle, title, workspace, status, kind, direct)` is another registered session (`status` is `"idle"` or `"working"`; `kind` is `"zettcode"` or `"external"`; `direct` says it runs a direct message as its own prompt). `SendLimits(max_text, rate_limit, rate_window, max_hops)` is what the broker accepts. `StreamEvent(session_id, kind, text, call_id, name, brief, ok)` is one thing a watched turn said: `kind` is `"begin"`, `"text"` (more of the answer), `"thinking"`, `"tool"` (started; `name` and a one-line `brief`), `"tool_end"` (`ok`), or `"end"` (what the turn produced is in the stored conversation). `Relay(sender_id, sender, via, hops)` is `Message.relay`: who sent a stored user message that came from another session, `None` for what the reader typed.
+`Peer(session_id, handle, title, workspace, status, kind, direct, work_started_at, started_at)` is another registered session (`status` is `"idle"` or `"working"`; `kind` is `"zettcode"` or `"external"`; `direct` says it runs a direct message as its own prompt). `SendLimits(max_text, rate_limit, rate_window, max_hops)` is what the broker accepts. `StreamEvent(session_id, kind, text, call_id, name, brief, ok)` is one thing a watched turn said: `kind` is `"begin"`, `"text"` (more of the answer), `"thinking"`, `"tool"` (started; `name` and a one-line `brief`), `"tool_end"` (`ok`), or `"end"` (what the turn produced is in the stored conversation). `Relay(sender_id, sender, via, hops)` is `Message.relay`: who sent a stored user message that came from another session, `None` for what the reader typed.
+
+`started_at` is the reporting client's start; `work_started_at` is the current turn's start. Both are epoch seconds or `None` when unknown; ending a turn clears only `work_started_at`. A daemon driver can call `Client.report_work(start)` around retries and naming, then `Client.report_work(None)` when the enclosing turn ends.
 
 ### `DaemonInfo` and `zettcode.sdk.daemons`
 
-Background agents are run and listed from `zettcode.sdk.daemons`: `list_daemons()` returns `DaemonInfo(session_id, workspace, status, name, title, model, effort, permission, pid, started_at)` for each one on this machine; `await spawn_daemon(...)` starts one and returns its `DaemonInfo` (`DaemonStartError` when it never became reachable); `await stop_daemon(session_id)` stops one; `daemon_log(session_id, *, lines=200)` reads the end of its log.
+Background agents are run and listed from `zettcode.sdk.daemons`: `list_daemons()` returns `DaemonInfo` (including `session_id`, `workspace`, `status`, `name`, `title`, `model`, `effort`, `permission`, `pid`, `started_at`, `updated_at`, and `work_started_at`) for each one on this machine; `await spawn_daemon(...)` starts one and returns its `DaemonInfo` (`DaemonStartError` when it never became reachable); `await stop_daemon(session_id)` stops one; `daemon_log(session_id, *, lines=200)` reads the end of its log.
 
 ### `Totals`
 
