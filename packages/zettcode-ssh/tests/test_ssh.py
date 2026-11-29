@@ -438,7 +438,9 @@ def test_package_metadata():
     from importlib.metadata import distribution
 
     package = distribution("zettcode-ssh")
-    assert package.version == __version__ == "0.5.2"
+    from zettcode.version import __version__ as program_version
+
+    assert package.version == __version__ == program_version
     assert [(point.name, point.value) for point in package.entry_points] == [("ssh", "zettcode.ssh:SSHPlugin")]
     assert any(line.startswith("zettcode-plugin-api") for line in package.requires)
 
