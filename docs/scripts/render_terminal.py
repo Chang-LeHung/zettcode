@@ -119,7 +119,7 @@ def preview(dress: Callable[[ZettCodeApp], None] | None = None) -> Canvas:
             )
             transcript.settle_wait("Processed for 12s · 09:41")
             app._session_title = "Pagination for /users"
-            app.app.resize(100, 40)
+            app.app.resize(100, 41)
             app.app.mount()
             if dress is not None:
                 dress(app)
@@ -205,10 +205,12 @@ def svg(canvas: Canvas, title: str = DEFAULT_TITLE) -> str:
 def logo_svg() -> str:
     """Serialize the same square pixels as the terminal, with transparent margins."""
     pixel_size = 2
-    offset_x = (32 - len(LOGO_PIXELS[0]) * pixel_size) // 2
-    offset_y = (32 - len(LOGO_PIXELS) * pixel_size) // 2
+    canvas_size = max(len(LOGO_PIXELS[0]), len(LOGO_PIXELS)) * pixel_size + 4
+    offset_x = (canvas_size - len(LOGO_PIXELS[0]) * pixel_size) // 2
+    offset_y = (canvas_size - len(LOGO_PIXELS) * pixel_size) // 2
     parts = [
-        '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 32 32" fill="none" shape-rendering="crispEdges">',
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {canvas_size} {canvas_size}" fill="none" '
+        'shape-rendering="crispEdges">',
         "<title>ZettCode pixel robot</title>",
     ]
     for pixel, colour in LOGO_PALETTE.items():
