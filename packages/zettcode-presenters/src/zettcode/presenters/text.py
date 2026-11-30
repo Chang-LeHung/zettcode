@@ -160,9 +160,9 @@ QUIET_SECONDS = 20.0
 #: holds that count, so a tip appears and changes on a second the loop already draws.
 TIP_AFTER = 5.0
 
-#: Seconds each tip stays before the next takes its place. The eight-second cadence is a deliberate UX contract,
-#: pinned by test_tips so changing it requires an explicit decision rather than incidental timer tuning.
-TIP_EVERY = 8.0
+#: Seconds each tip stays before the next takes its place, long enough to read and not so long that a request of
+#: several minutes shows one.
+TIP_EVERY = 15.0
 
 
 def tip_text(tips: tuple[str, ...], seconds: float | None) -> str | None:
