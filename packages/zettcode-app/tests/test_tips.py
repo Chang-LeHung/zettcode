@@ -73,6 +73,16 @@ def test_no_tip_is_shown_until_the_request_has_run_for_a_few_seconds():
     assert tip_text((A, B), TIP_AFTER) == A
 
 
+def test_tip_cadence_is_five_seconds_then_exactly_eight_seconds():
+    # Literal times deliberately pin the UX contract independently of the implementation's constants.
+    assert TIP_AFTER == 5.0
+    assert TIP_EVERY == 8.0
+    assert tip_text((A, B, C), 4.999) is None
+    for start, tip in ((5, A), (13, B), (21, C), (29, A), (37, B)):
+        assert tip_text((A, B, C), start) == tip
+        assert tip_text((A, B, C), start + 7.999) == tip
+
+
 def test_no_tip_when_there_are_none_or_the_time_is_not_known():
     assert tip_text((), 100) is None and tip_text((A,), None) is None
 
