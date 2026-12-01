@@ -127,6 +127,8 @@ from zettcode.tui import (
     KeyEvent,
     ListItem,
     ListPage,
+    MouseAction,
+    MouseEvent,
     Rect,
     Screen,
     Span,
@@ -5022,6 +5024,316 @@ async def test_escape_leaves_the_keys_other_jobs_alone_while_a_turn_runs():
     assert app.busy is True, "and the turn is still running"
     app.task.cancel()
     await app.task
+
+
+def _transcript_gesture_fixture(*, thinking=False, scrolled=False):
+    """Use the real shell's routing, pointer capture, paint and clipboard."""
+    app = build_app()
+    app.transcript.clear()
+    if scrolled:
+        for index in range(12):
+            app.transcript.notice(f"earlier {index}")
+    if thinking:
+        app.transcript.start_thinking()
+        app.transcript.append_thinking("first body line\nsecond body line\nthird body line")
+        entry = next(entry for entry in app.transcript.entries if entry.kind == "thinking")
+    else:
+        app.transcript.start_tool("selection", "bash", {"command": "echo selectable"})
+        app.transcript.complete_tool("selection", "\n".join(f"body line {index}" for index in range(8)))
+        entry = next(entry for entry in app.transcript.entries if entry.kind == "tool")
+    assert app.transcript.toggle(entry.id)
+    if scrolled:
+        for index in range(20):
+            app.transcript.notice(f"later {index}")
+    harness = _harness(app)
+    harness.render()
+    view = app.view
+    header = next(
+        index for index in range(view.line_count()) if view.transcript_source.header_at(index, view.line_width) is entry
+    )
+    view.scroll_to(header if scrolled else 0)
+    harness.render()
+    # A deterministic clock keeps consecutive test gestures from accidentally
+    # becoming double clicks unless a test explicitly asks for one.
+    view.double_click_seconds = -1
+    return app, harness, entry, view.rect.x + 2, view.rect.y + header - view.top
+
+
+@pytest.mark.parametrize("thinking", [False, True])
+@pytest.mark.parametrize("scrolled", [False, True])
+def test_transcript_header_click_folds_only_on_release(thinking, scrolled):
+    app, harness, entry, x, y = _transcript_gesture_fixture(thinking=thinking, scrolled=scrolled)
+    version = app.transcript.version
+    harness.mouse_down(x, y)
+    harness.render()
+    assert entry.expanded and app.transcript.version == version
+    harness.mouse_up(x, y)
+    assert not entry.expanded
+    assert app.transcript.version == version + 1
+    assert not app.view.has_selection() and not harness.clipboard
+    harness.render()
+    harness.mouse_down(x, y)
+    assert not entry.expanded
+    harness.mouse_up(x, y)
+    assert entry.expanded
+
+
+@pytest.mark.parametrize("thinking", [False, True])
+@pytest.mark.parametrize("scrolled", [False, True])
+@pytest.mark.parametrize("body", [False, True])
+def test_transcript_header_and_body_drag_select_and_copy(thinking, scrolled, body):
+    app, harness, entry, x, y = _transcript_gesture_fixture(thinking=thinking, scrolled=scrolled)
+    y += int(body)
+    version = app.transcript.version
+    harness.mouse_down(x, y)
+    harness.mouse_move(x + 12, y)
+    painted = harness.render()
+    assert app.view.has_selection()
+    assert any(span.style.reverse for span in painted.styled[y])
+    harness.mouse_up(x + 12, y)
+    assert entry.expanded and app.transcript.version == version
+    assert app.view.selected_text() and harness.clipboard == app.view.selected_text()
+    harness.press("ctrl_c")
+    assert harness.clipboard and not app.view.has_selection()
+
+
+@pytest.mark.parametrize("row", [-1, 1, 2, 9, 10])
+def test_transcript_body_and_padding_clicks_do_not_fold(row):
+    app, harness, entry, x, y = _transcript_gesture_fixture()
+    version = app.transcript.version
+    harness.mouse_down(x, y + row)
+    harness.mouse_up(x, y + row)
+    assert entry.expanded and app.transcript.version == version
+
+
+@pytest.mark.parametrize("destination", ["header", "body", "outside"])
+def test_transcript_drag_leaving_and_returning_never_folds(destination):
+    app, harness, entry, x, y = _transcript_gesture_fixture(scrolled=True)
+    harness.mouse_down(x, y)
+    if destination == "header":
+        harness.mouse_move(x + 8, y)
+    elif destination == "body":
+        harness.mouse_move(x, y + 1)
+    else:
+        harness.mouse_move(x, app.view.rect.y - 1)
+    harness.mouse_move(x, y)
+    harness.mouse_up(x, y)
+    assert entry.expanded
+
+
+@pytest.mark.parametrize("modifier", ["button", "shift", "alt", "control", "meta"])
+@pytest.mark.parametrize("edge", ["press", "release", "both"])
+def test_transcript_right_and_modified_clicks_never_fold(modifier, edge):
+    app, harness, entry, x, y = _transcript_gesture_fixture()
+    flags = {modifier: 2 if modifier == "button" else True}
+    harness.dispatch(MouseEvent(x=x, y=y, action=MouseAction.DOWN, **(flags if edge != "release" else {})))
+    harness.dispatch(MouseEvent(x=x, y=y, action=MouseAction.UP, **(flags if edge != "press" else {})))
+    assert entry.expanded
+
+
+@pytest.mark.parametrize("change", ["scroll", "resize", "clear", "selection", "wheel", "tail"])
+def test_transcript_changed_view_cancels_header_press(change):
+    app, harness, entry, x, y = _transcript_gesture_fixture(scrolled=True)
+    view = app.view
+    harness.mouse_down(x, y)
+    if change == "scroll":
+        top = view.top
+        view.scroll_to(top + 1)
+        view.scroll_to(top)
+    elif change == "resize":
+        rect = view.rect
+        view.layout(Rect(rect.x, rect.y, rect.width - 1, rect.height))
+        view.layout(rect)
+    elif change == "tail":
+        view.scroll_end()
+    elif change == "clear":
+        app.transcript.clear()
+    elif change == "selection":
+        view.clear_selection()
+    else:
+        harness.dispatch(MouseEvent(x=x, y=y, action=MouseAction.SCROLL_DOWN))
+        harness.dispatch(MouseEvent(x=x, y=y, action=MouseAction.SCROLL_UP))
+    harness.mouse_up(x, y)
+    assert entry.expanded
+
+
+@pytest.mark.parametrize("thinking", [False, True])
+@pytest.mark.parametrize("scrolled", [False, True])
+@pytest.mark.parametrize("update", ["append", "stream"])
+def test_transcript_updates_keep_the_original_header_click(thinking, scrolled, update):
+    app, harness, entry, x, y = _transcript_gesture_fixture(thinking=thinking, scrolled=scrolled)
+    view = app.view
+    if scrolled:
+        app.transcript.append_answer("an answer already streaming")
+        harness.render()
+    if not scrolled:
+        harness.resize(60, 40)
+        harness.render()
+        # Fill enough of the viewport that streaming will move the tail top,
+        # and leave the pressed header visible before the press.
+        app.transcript.append_answer("\n".join("stream row" for _ in range(view.rect.height - 12)))
+        view.scroll_end()
+        harness.render()
+        header = next(
+            index
+            for index in range(view.line_count())
+            if view.transcript_source.header_at(index, view.line_width) is entry
+        )
+        y = view.rect.y + header - view.top
+        assert view.rect.contains(x, y)
+    top = view.top
+    harness.mouse_down(x, y)
+    if update == "append":
+        app.transcript.notice("\n".join("new transcript content" for _ in range(8)))
+    else:
+        app.transcript.append_answer("\n" + "\n".join("streamed answer" for _ in range(8)))
+    harness.render()
+    if scrolled:
+        assert view.top == top
+    else:
+        assert view.top > top
+        # The screen row no longer belongs to the header that was pressed.
+        assert view.transcript_source.header_at(view.top + y - view.rect.y, view.line_width) is not entry
+    harness.mouse_move(x, y)
+    harness.mouse_up(x, y)
+    assert not entry.expanded
+    assert not view.has_selection() and not harness.clipboard
+
+
+@pytest.mark.parametrize("replacement", [False, True])
+def test_transcript_removed_header_never_folds_a_reused_id(replacement):
+    app, harness, entry, x, y = _transcript_gesture_fixture()
+    harness.mouse_down(x, y)
+    other = replace(entry, expanded=True)
+    app.transcript.replace([other] if replacement else [])
+    harness.render()
+    harness.mouse_up(x, y)
+    assert entry.expanded and other.expanded
+    assert app.transcript.entry(entry.id) is (other if replacement else None)
+
+
+def test_transcript_no_button_release_folds_a_primary_header_press():
+    app, harness, entry, x, y = _transcript_gesture_fixture()
+    harness.mouse_down(x, y)
+    harness.dispatch(MouseEvent(x=x, y=y, action=MouseAction.UP, button=3))
+    assert not entry.expanded
+
+
+@pytest.mark.parametrize("button", [1, 2, 3])
+def test_transcript_nonprimary_press_cancels_a_pending_fold(button):
+    app, harness, entry, x, y = _transcript_gesture_fixture()
+    harness.mouse_down(x, y)
+    harness.dispatch(MouseEvent(x=x, y=y, action=MouseAction.DOWN, button=button))
+    harness.dispatch(MouseEvent(x=x, y=y, action=MouseAction.UP, button=3))
+    assert entry.expanded
+
+
+def test_transcript_return_badge_preserves_the_previous_selection():
+    app, harness, entry, x, y = _transcript_gesture_fixture(scrolled=True)
+    harness.mouse_down(x, y + 1)
+    harness.mouse_move(x + 12, y + 1)
+    harness.mouse_up(x + 12, y + 1)
+    selected = app.view.selected_text()
+    assert selected
+    badge = app.view.badge_rect()
+    assert badge is not None
+    harness.mouse_down(badge.x, badge.y)
+    harness.mouse_up(badge.x, badge.y)
+    harness.render()
+    assert app.view.follow_tail and entry.expanded
+    assert app.view.selected_text() == selected
+    assert harness.clipboard == selected
+
+
+@pytest.mark.parametrize("body", [False, True])
+def test_transcript_double_click_selects_the_whole_line_without_second_fold(body):
+    app, harness, entry, x, y = _transcript_gesture_fixture()
+    y += int(body)
+    app.view.clock = lambda: 0.0
+    app.view.double_click_seconds = 0.4
+    harness.mouse_down(x, y)
+    harness.mouse_up(x, y)
+    expanded = entry.expanded
+    harness.render()
+    line = app.view.source.line(app.view.top + y - app.view.rect.y, app.view.line_width).text
+    harness.mouse_down(x, y)
+    harness.mouse_up(x, y)
+    assert entry.expanded == expanded
+    assert app.view.selected_text() == line
+    assert harness.clipboard == line
+
+
+@pytest.mark.parametrize("destination", ["body", "outside", "horizontal"])
+def test_transcript_release_away_from_press_never_folds(destination):
+    app, harness, entry, x, y = _transcript_gesture_fixture()
+    harness.mouse_down(x, y)
+    end_x = x + 8 if destination == "horizontal" else x
+    end_y = app.view.rect.bottom if destination == "outside" else y + int(destination == "body")
+    harness.mouse_up(end_x, end_y)
+    assert entry.expanded
+
+
+def test_transcript_drag_from_header_through_body_copies_both():
+    app, harness, entry, x, y = _transcript_gesture_fixture()
+    harness.mouse_down(x, y)
+    harness.mouse_move(x + 12, y + 2)
+    harness.mouse_up(x + 12, y + 2)
+    assert entry.expanded
+    assert "Bash echo selectable" in harness.clipboard
+    assert "body line 0" in harness.clipboard
+    assert harness.clipboard == app.view.selected_text()
+
+
+@pytest.mark.parametrize("running", [False, True])
+def test_transcript_nonfoldable_header_remains_selectable(running):
+    app = build_app()
+    app.transcript.clear()
+    app.transcript.start_tool("short", "bash", {"command": "echo short"})
+    if not running:
+        app.transcript.complete_tool("short", "")
+    entry = next(entry for entry in app.transcript.entries if entry.kind == "tool")
+    harness = _harness(app)
+    harness.render()
+    view = app.view
+    view.double_click_seconds = -1
+    header = next(
+        index
+        for index in range(view.line_count())
+        if "Bash echo short" in view.source.line(index, view.line_width).text
+    )
+    x, y = view.rect.x + 2, view.rect.y + header - view.top
+    version = app.transcript.version
+    harness.mouse_down(x, y)
+    harness.mouse_up(x, y)
+    assert not entry.expanded and app.transcript.version == version
+    harness.mouse_down(x, y)
+    harness.mouse_move(x + 12, y)
+    harness.mouse_up(x + 12, y)
+    assert harness.clipboard == view.selected_text() and harness.clipboard
+    assert not entry.expanded
+
+
+def test_transcript_stale_selection_does_not_block_a_new_header_click():
+    app, harness, entry, x, y = _transcript_gesture_fixture()
+    app.view._selection_start = (1000, 0)
+    app.view._selection_end = (1001, 20)
+    harness.mouse_down(x, y)
+    harness.mouse_up(x, y)
+    assert not entry.expanded and app.view.selection_bounds() is None
+
+
+def test_transcript_source_hit_testing_rejects_body_and_invalid_indexes():
+    app, harness, entry, x, y = _transcript_gesture_fixture()
+    source = app.view.transcript_source
+    width = app.view.line_width
+    header = app.view.top + y - app.view.rect.y
+    assert source.header_at(header, width) is entry
+    assert source.entry_at(header + 1, width) is entry
+    assert source.header_at(header + 1, width) is None
+    assert source.header_at(header - 1, width) is None
+    for index in (-1, source.count(width), source.count(width) + 10):
+        assert source.entry_at(index, width) is None
+        assert source.header_at(index, width) is None
 
 
 async def test_ctrl_c_copies_the_transcript_selection():

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 from bisect import bisect_right
 from collections.abc import Callable
+from dataclasses import dataclass, replace
 
 from zettcode.app.agent.conversation.transcript import Transcript
 from zettcode.plugin_api.entries import Entry, EntryKind
@@ -83,9 +84,24 @@ class TranscriptSource(LineSource):
     def entry_at(self, index: int, width: int) -> Entry | None:
         """Return the entry that owns a rendered line, for hit testing."""
         self._sync(width)
-        if not self._blocks:
+        if not 0 <= index < self._count:
             return None
         return self.transcript.entries[self._owner(index)]
+
+    def header_at(self, index: int, width: int) -> Entry | None:
+        """Return an entry on its first nonblank row, skipping the leading spacer."""
+        entry = self.entry_at(index, width)
+        if entry is None:
+            return None
+        position = self._owner(index)
+        block = self._blocks[position]
+        offset = index - self._starts[position]
+        # Presenters put a blank spacer before the header. Inspect only the
+        # prefix through the hit row, never materialize an expanded body.
+        for row in range(offset + 1):
+            if block.line(row, width).text.strip():
+                return entry if row == offset else None
+        return None
 
     def user_starts(self, width: int) -> list[int]:
         """Return the line each message the reader sent begins on, in order.
@@ -154,8 +170,19 @@ class TranscriptSource(LineSource):
         self._entry_count = len(entries)
 
 
+@dataclass(frozen=True)
+class _HeaderPress:
+    """The original header target and selection row of a stationary press."""
+
+    entry: Entry
+    x: int
+    y: int
+    rect: Rect
+    index: int
+
+
 class TranscriptView(ScrollView):
-    """Scrollable transcript that toggles entries when they are clicked.
+    """Scrollable transcript with selectable rows and click-to-fold headers.
 
     Shape, one blank row between entries::
 
@@ -175,8 +202,9 @@ class TranscriptView(ScrollView):
     edge like the composer's, and its text lands on that same shared margin.
 
     The last two rows are the same entry: a tool row collapses its output to
-    `TOOL_PREVIEW_ROWS` unless it is expanded. A click toggles the entry under
-    the pointer; everything else, the wheel included, is ScrollView's.
+    `TOOL_PREVIEW_ROWS` unless it is expanded. Only a stationary primary click
+    begun on the header toggles that entry on release; body clicks never fold. Selection on both
+    header and body, including double clicks and copying, belongs to ScrollView.
     """
 
     def __init__(self, transcript: Transcript, *, theme: Theme, wheel_speed: float = 1.0) -> None:
@@ -190,6 +218,7 @@ class TranscriptView(ScrollView):
         self.transcript = transcript
         self.transcript_source = TranscriptSource(transcript, theme=theme, frame=lambda: transcript.frame)
         super().__init__(self.transcript_source, follow_tail=True, selectable=True, wheel_speed=wheel_speed)
+        self._header_press: _HeaderPress | None = None
 
     def render(self, canvas: Canvas) -> None:
         """Refresh the source theme, then float the return badge over the rows."""
@@ -269,19 +298,87 @@ class TranscriptView(ScrollView):
             max_width=rect.width,
         )
 
+    def _press_valid(self, press: _HeaderPress) -> bool:
+        """Keep the original target, but never fold a replacement with the same id."""
+        return press.rect == self.rect and self.transcript.entry(press.entry.id) is press.entry
+
+    def clear_selection(self) -> None:
+        """Clearing a drag also cancels any fold it might have begun."""
+        self._header_press = None
+        super().clear_selection()
+
+    def on_resize(self, rect: Rect) -> None:
+        """A rewrap cancels a press even if the original size is restored."""
+        self._header_press = None
+        super().on_resize(rect)
+
+    def scroll_end(self) -> None:
+        """Following the tail cancels a pending header click."""
+        self._header_press = None
+        super().scroll_end()
+
+    def scroll_to(self, index: int) -> None:
+        """Scrolling cancels a click even if the viewport later returns."""
+        self._header_press = None
+        super().scroll_to(index)
+
     def handle(self, event, host: Host) -> bool:
-        """Run the badge, else toggle the clicked entry, else leave it to ScrollView."""
-        if isinstance(event, MouseEvent) and event.action is MouseAction.DOWN:
+        """Let selection finish before folding a stationary header click."""
+        press = self._header_press
+        if not isinstance(event, MouseEvent):
+            self._header_press = None
+            return super().handle(event, host)
+        unmodified = not (event.shift or event.alt or event.control or event.meta)
+        primary = event.button == 0 and unmodified
+        primary_release = event.action is MouseAction.UP and event.button == 3 and unmodified
+        if press is not None and (
+            not self._press_valid(press)
+            or not (primary or primary_release)
+            or event.action in (MouseAction.SCROLL_UP, MouseAction.SCROLL_DOWN)
+            or (event.x, event.y) != (press.x, press.y)
+        ):
+            self._header_press = None
+        if event.action is MouseAction.DOWN:
+            self._header_press = None
             badge = self.badge_rect()
             if badge is not None and badge.contains(event.x, event.y):
                 self.scroll_end()
                 host.invalidate()
                 return True
-        if isinstance(event, MouseEvent) and event.action is MouseAction.DOWN and self.rect.contains(event.x, event.y):
-            index = self.top + event.y - self.rect.y
-            entry = self.transcript_source.entry_at(index, self.line_width)
-            if entry is not None and self.transcript.toggle(entry.id):
+            handled = super().handle(event, host)
+            # Base DOWN selects the whole header on double-click; do not arm a second fold.
+            if primary and self.rect.contains(event.x, event.y) and not self.has_selection():
+                index = self.top + event.y - self.rect.y
+                entry = self.transcript_source.header_at(index, self.line_width)
+                if entry is not None:
+                    self._header_press = _HeaderPress(
+                        entry,
+                        event.x,
+                        event.y,
+                        self.rect,
+                        index,
+                    )
+            return handled
+        press = self._header_press
+        if press is not None and event.action is MouseAction.MOVE:
+            # A same-cell motion report is still stationary, even as rows stream.
+            return True
+        selection_event = event
+        if press is not None and event.action is MouseAction.UP:
+            # Selection is row-index based. An automatic tail shift must not
+            # turn this stationary click into a drag to the newly visible row.
+            selection_event = replace(event, y=self.rect.y + press.index - self.top)
+        handled = super().handle(selection_event, host)
+        if event.action is MouseAction.UP:
+            self._header_press = None
+            if (
+                press is not None
+                and self._press_valid(press)
+                and self.rect.contains(event.x, event.y)
+                and not self.has_selection()
+                and self.transcript.toggle(press.entry.id)
+            ):
+                self.clear_selection()
                 host.invalidate()
                 return True
-        # Everything else, the wheel included, belongs to ScrollView.
-        return super().handle(event, host)
+        return handled
