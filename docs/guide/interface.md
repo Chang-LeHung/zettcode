@@ -32,13 +32,13 @@ The right side names the model and the effort the **next** request will use.
 Every event gets a row, in the order it happened.
 
 - **Your message** is marked `›`.
-- **Thinking** is collapsed to one row; `Ctrl-T` or a click opens the newest block, or each block on its own.
+- **Thinking** is collapsed to one row; `Ctrl-T` opens the newest block, or click a block's header to toggle it on its own.
 - **Tool calls** read like a log: `Read src/app.py · 199 lines`, `Bash pwd`, `Edit app.py +24 -6`, `Write src/new.py
   +40`, `Searched TODO in src`.
 
   A successful edit shows the change under its row: removed lines red, added lines green, one unchanged line either
   side for context. A write shows every line as added. A failed edit shows its error instead. The first five rows
-  stay visible and the rest sit behind a click, up to forty; a long line is cut.
+  stay visible and the rest sit behind a header click, up to forty; a long line is cut.
 - **The files a request changed** are listed once, when it ends, above `Processed for …`. One file is one line
   (`Changed src/app.py +4 -1`); several are a short list (`Changed 3 files`, eight entries, then `and N more`). Paths
   are relative to the workspace. Only successful edits, writes and deletes count, and a stopped request still
@@ -58,6 +58,10 @@ Every event gets a row, in the order it happened.
 - **A reply that did not finish** says why — the output limit, a provider that cut it off or paused, a full context
   window, a declined answer — and what to do: `/continue`, `/compact`, `/model`.
 - **Notices** — a copied selection, a refused command, an exported file — are muted one-liners.
+
+Only a left-button click without modifiers or movement on a Thinking or Tool header folds it, on release. Drag over
+either header or body text to select and copy on release; body clicks never fold. Double-click selects and copies a whole
+line, but on a header the first click folds it before the second selects it, without folding again.
 
 `Page Up` / `Page Down` and the wheel scroll, one row per event; no frame moves more than half a screen.
 `transcript.mouse_scroll_speed` speeds the wheel up. Scrolled up, a `↓ back to bottom` badge appears; `Esc` returns

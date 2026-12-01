@@ -106,7 +106,11 @@ class Presenter(Generic[E], ABC):
 
     @abstractmethod
     def lines(self, entry: E, width: int, theme: Theme, frame: int) -> list[TextLine]:
-        """Return the rows this entry paints at the available width."""
+        """Return the rows this entry paints at the available width.
+
+        For tool and thinking entries, the first nonblank row is the clickable
+        fold header; preceding blank spacers and subsequent body rows only select.
+        """
 
     def look(self, entry: E, frame: int) -> object:
         """Return what the entry's rows depend on, so unchanged ones are not drawn again.
@@ -121,6 +125,9 @@ class Presenter(Generic[E], ABC):
 
     def block(self, entry: E, width: int, theme: Theme, frame: int, owner: Presenters) -> LineSource:
         """Return the entry's cached rows, rendering them again only when the look changed.
+
+        Overrides must preserve the first-nonblank-heading convention of
+        :meth:`lines`: only that row folds tool and thinking entries on click.
 
         Args:
             entry: The entry to present; its cache slots hold the last result.

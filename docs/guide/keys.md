@@ -72,10 +72,10 @@ has the rest.
 | Action | What it does |
 | --- | --- |
 | Wheel | Scroll the conversation. |
-| Click a Thinking or Tool row | Expand or collapse it. |
+| Click a Thinking or Tool header | Expand or collapse it on release, with a left-button click without modifiers or movement. Body clicks do not fold. |
 | Drag in the transcript | Select text; it is copied on release, and a pill confirms it. Dragging past the edge keeps extending. |
 | Drag on a panel, the header, or the status line | Copy the text painted there. |
-| Double-click | Select the whole row. |
+| Double-click | Select and copy the whole row. On a fold header, the first click folds it before the second selects the line; the second does not fold again. |
 | <kbd>Shift</kbd>+click | Extend the current selection. |
 
 Hold the terminal's own modifier key (usually <kbd>Shift</kbd> or <kbd>Alt</kbd>) for its selection instead.
