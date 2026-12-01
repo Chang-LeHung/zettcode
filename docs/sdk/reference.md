@@ -310,6 +310,10 @@ them. A session file written before either field existed is restored as if nobod
 | Method | Returns | Raises |
 | --- | --- | --- |
 | `await history()` | `list[Message]` | `SessionNotFoundError` |
+| `await nodes_page(cursor=None, limit=50)` | `NodePage`; recent or earlier bounded conversation previews, all branches | `SessionNotFoundError` for read/cursor/limit failures, `ClientClosedError` |
+| `await node(message_id)` | Original `TreeNode \| None`; may read the full log | `SessionNotFoundError`, `ClientClosedError` |
+| `await tree()` | `list[TreeNode]`; `[]` before the first stored request | `SessionNotFoundError` for corrupt/unreadable files, `ClientClosedError` |
+| `await rewind(message_id: str \| None)` | `bool`; select after a node or the empty root; `False` if already there (no write or reinstall) | `ValueError`, `SessionNotFoundError` on activation, `SessionBusyError`, `SessionLockedError`, `ClientClosedError`, `OSError` |
 | `await rename(title)` | `str` | `ValueError`, `SessionLockedError`, `SessionBusyError` |
 | `await name_it()` | `str \| None` | — |
 | `await fork()` | `Session` | `SessionNotFoundError`, `SessionBusyError` |
@@ -318,6 +322,33 @@ them. A session file written before either field existed is restored as if nobod
 | `await compact()` | `Compaction \| None` | `NothingToDoError`, `SessionLockedError`, `SessionBusyError` |
 
 See [Sessions](./sessions).
+
+### `TreeNode`
+
+Frozen dataclass from `zettcode.sdk.session`, also exported as `zettcode.sdk.TreeNode`.
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `id` | `str` | Raw message node ID. |
+| `parent_id` | `str \| None` | Previous node; `None` is the empty root. |
+| `message` | `Message \| None` | Public message, or `None` for hidden/system messages. |
+| `active` | `bool \| None` | Selected ancestry membership from `tree()`; unknown (`None`) from `nodes_page()` and `node()`. |
+| `in_context` | `bool` | Raw `include_in_messages` flag; `False` for side requests such as `/btw` and recap. Defaults to `True` when constructed. |
+| `created_at` | `datetime \| None` | Stored message creation time in UTC. Defaults to `None` when constructed without a timestamp. |
+
+### `NodePage` and `NodeCursor`
+
+Frozen dataclasses exported from `zettcode.sdk` and `zettcode.sdk.session`.
+`NodePage.nodes: tuple[TreeNode, ...]` holds chronological raw previews (text capped at 160 characters, no images
+or full tool payloads). SYSTEM/AGENT instructions are excluded; `limit` counts visible nodes. A call refills from
+at most three raw pages, so empty/partial nodes can still have a cursor. `NodePage.cursor: NodeCursor | None`
+points to earlier records; only `None` ends pagination.
+`NodeCursor.session_id: str` captures the session; `NodeCursor.offset: int` is an exclusive byte boundary in its
+append-only file. Fetch with `nodes_page(cursor=page.cursor)` only when needed; newer appends are excluded.
+No full read, header check or branch scan is required. `in_context` means replay eligibility, not active membership.
+`node(message_id)` obtains original text at confirmation and may parse the full file; `tree()` remains the full-tree API.
+SDK pages retain conversation roles and side messages; the terminal `/rewind` picker filters every batch to display
+only `role="user"` and `in_context=True`, including old/compacted prompts. Empty filtered batches retain their cursor.
 
 ### `RunStream`
 

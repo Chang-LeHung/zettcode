@@ -398,7 +398,7 @@ class FollowUpsMixin(ShellState):
         """Give the held follow-ups back to the reader, because their conversation is over.
 
         They continue one conversation, so they cannot go on into another: a new session, a
-        resumed one, and a fork all end the list. Handing them back as text keeps what the
+        resumed one, a fork, and a rewind all end the list. Handing them back as text keeps what the
         reader wrote; sending them into a conversation they were not written for would not.
         """
         if not self._follow_ups:
@@ -412,7 +412,7 @@ class FollowUpsMixin(ShellState):
         noun = "held follow-up" if len(texts) == 1 else "held follow-ups"
         self._return_to_draft(
             items,
-            f"{len(texts)} {noun} from the previous session {'is' if len(texts) == 1 else 'are'} back in the draft",
+            f"{len(texts)} {noun} {'is' if len(texts) == 1 else 'are'} back in the draft",
         )
 
     def _start_follow_up(self) -> None:

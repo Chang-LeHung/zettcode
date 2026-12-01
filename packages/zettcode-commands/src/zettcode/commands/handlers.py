@@ -91,22 +91,23 @@ def _switched(written: dict[str, bool]) -> str:
 
 
 class SessionCommands(TuiPlugin):
-    """``/resume``, ``/continue``, ``/fork`` and ``/title``: the session you are in and the ones before it."""
+    """``/resume``, ``/continue``, ``/fork``, ``/rewind`` and ``/title``: sessions and their branches."""
 
     name = "session-commands"
-    description = "resume, continue, fork and title"
+    description = "resume, continue, fork, rewind and title"
     tips = (
-        "/resume picks up an earlier session; /fork carries this one into a new session.",
+        "/resume opens an earlier session; /fork starts a new one; /rewind selects a message to branch or edit.",
         "/title names this session; /export writes it to a standalone HTML file.",
         "Press Esc to stop a request; /continue picks it up again where it left off.",
     )
 
     def activate(self, ctx: PluginContext) -> None:
-        """Register the four commands."""
+        """Register the session commands."""
         tui = require_tui(ctx)
         tui.register_command("resume", "resume a session: /resume [id]", self.resume)
         tui.register_command("continue", "carry on a request that was cut short", self.continue_)
         tui.register_command("fork", "carry this conversation into a new session", self.fork)
+        tui.register_command("rewind", "pick a historical message to branch or edit: /rewind", self.rewind)
         tui.register_command("title", "name this session: /title <name>", self.title, when_busy="now")
 
     async def resume(self, context: CommandContext) -> CommandResult:
@@ -156,6 +157,40 @@ class SessionCommands(TuiPlugin):
         # reopen it. A toast above the composer would be the same news twice, in less detail.
         await context.require_host().fork_session()
         return CommandResult(relayout=True)
+
+    async def rewind(self, context: CommandContext) -> CommandResult:
+        """Select an earlier position within the same stored tree, keeping old branches."""
+        host = context.require_host()
+        if context.argument:
+            return CommandResult(message="Use /rewind without arguments to open the prompt picker.")
+        from .rewind import RewindPage, is_rewind_prompt
+
+        session = host.client.session
+        recent = await session.nodes_page()
+        nodes = [node for node in recent.nodes if is_rewind_prompt(node)]
+        # Never scan the entire history just to open the picker. An empty filtered
+        # page may still have a cursor; Up can continue from it after opening.
+        for _ in range(2):
+            if recent.cursor is None or nodes:
+                break
+            recent = await session.nodes_page(cursor=recent.cursor)
+            nodes[0:0] = [node for node in recent.nodes if is_rewind_prompt(node)]
+        if recent.cursor is None and not nodes:
+            return CommandResult(message="No user prompts to rewind to.")
+
+        async def earlier(cursor):
+            return await session.nodes_page(cursor=cursor)
+
+        def select(message_id: str) -> None:
+            from .rewind import select_prompt
+
+            if host.client.session.id == session.id:
+                host.run_operation("rewind", lambda: select_prompt(host, session, message_id))
+            else:
+                host.close_page()
+
+        page = RewindPage(nodes, cursor=recent.cursor, load_more=earlier, on_select=select, on_cancel=host.close_page)
+        return CommandResult(widget=_panel(page))
 
     async def title(self, context: CommandContext) -> CommandResult:
         """Rename the active session, or report the name it already has.

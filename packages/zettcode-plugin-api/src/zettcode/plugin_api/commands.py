@@ -180,6 +180,19 @@ class CommandHost(ABC):
         """Carry this conversation into a new session and continue there; return the new id."""
 
     @abstractmethod
+    def run_operation(self, label: str, operation: Callable[[], Awaitable[None]]) -> None:
+        """Close the panel and run a plugin operation under the shell's busy/error lifecycle."""
+
+    @property
+    @abstractmethod
+    def draft(self) -> str:
+        """Return the current composer text without sending it."""
+
+    @abstractmethod
+    def set_draft(self, text: str) -> None:
+        """Replace composer text without sending it."""
+
+    @abstractmethod
     async def rename_session(self, title: str) -> str:
         """Name the active session and return the name as stored."""
 

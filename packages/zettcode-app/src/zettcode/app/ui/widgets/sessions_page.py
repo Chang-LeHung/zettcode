@@ -65,7 +65,7 @@ def format_ago(moment: datetime, *, now: datetime | None = None) -> str:
     """Return how long ago ``moment`` was, in the coarsest unit that fits.
 
     Args:
-        moment: When the session last changed; stored times are UTC.
+        moment: The event's time (for example a message or session update); stored times are UTC.
         now: Current time, injected by tests; defaults to the real clock.
     """
     seconds = max(0, int(((now or datetime.now(timezone.utc)) - moment).total_seconds()))

@@ -254,8 +254,15 @@ class ShellState:
     def _set_busy(self, busy: bool) -> None:
         """Track in-flight work and keep the frame loop alive while it runs."""
 
+    _pending: list[str]
+
     def _start_next_command(self) -> None:
         """Run the command that was typed while the finished request was busy."""
+
+    @staticmethod
+    def _refused_line(error: Exception) -> str:
+        """Translate a refused operation into the shell's reader-facing wording."""
+        raise NotImplementedError
 
     def _return_follow_ups_to_draft(self) -> None:
         """Hand the held follow-ups back as text, because their conversation is over."""

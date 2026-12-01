@@ -7,7 +7,7 @@ and asks the agent to name a new session once, off the composer's critical path.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -202,6 +202,45 @@ class SessionMixin(ShellState):
         """
         stored = await asyncio.to_thread(self._load_session, session_id)
         self._install_session(stored)
+
+    @property
+    def draft(self) -> str:
+        """Return composer text for a plugin operation."""
+        return self.composer.text
+
+    def set_draft(self, text: str) -> None:
+        """Replace the draft without sending a request."""
+        self.composer.set_text(text)
+
+    def run_operation(self, label: str, operation: Callable[[], Awaitable[None]]) -> None:
+        """Give a plugin operation the same busy/error lifecycle as a panel selection."""
+        if self._busy or self._updating:
+            return
+        self.close_page()
+        self._task = asyncio.create_task(self._run_operation(label, operation))
+
+    async def _run_operation(self, label: str, operation: Callable[[], Awaitable[None]]) -> None:
+        self._activity = Activity.RUNNING
+        self._note = f"{label} {ELLIPSIS}"
+        self._set_busy(True)
+        self.app.invalidate()
+        completed = False
+        try:
+            await operation()
+            completed = True
+        except COMMAND_ERRORS + (OSError,) as error:
+            self.transcript.error(self._refused_line(error))
+        finally:
+            self._set_busy(False)
+            self._activity = Activity.READY
+            self._note = None
+            self.app.invalidate()
+            # A panel operation runs no turn and has no steering messages to settle.
+            # A panel operation must not silently send waiting prompts.
+            if completed and self._follow_ups:
+                self._follow_ups_held = True
+            if completed or self._pending:
+                self._start_next_command()
 
     async def fork_session(self) -> str:
         """Carry this conversation into a new session, behind the interface.

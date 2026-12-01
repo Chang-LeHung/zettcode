@@ -8,7 +8,9 @@ import pytest
 
 from zettcode.app.ui.widgets import SessionsPage
 from zettcode.app.ui.widgets.sessions_page import GAP, KEYS, MARKER, MIN_TITLE, NONE
-from zettcode.sdk.types import SessionInfo
+from zettcode.commands.rewind import RewindPage, is_rewind_prompt
+from zettcode.sdk.session import TreeNode
+from zettcode.sdk.types import Message, SessionInfo
 from zettcode.sdk.types import SessionStatsInfo as SessionStats
 from zettcode.tui import DARK, Rect
 from zettcode.tui.core.events import KeyEvent, PasteEvent, TextEvent
@@ -54,6 +56,326 @@ def rows_of(panel: SessionsPage) -> list[str]:
     return [
         item.label + " " * (column - display_width(item.label) + GAP) + item.description for item in panel.list.items
     ]
+
+
+# -- rewind message ages ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("active", [True, False, None])
+@pytest.mark.parametrize("in_context", [True, False])
+@pytest.mark.parametrize("role", ["user", "assistant", "tool", "system", "agent", "unknown", "summary", None])
+def test_is_rewind_prompt_includes_only_context_user_messages(role, in_context, active):
+    node = TreeNode("node", None, None if role is None else Message(role, "text"), active, in_context)
+    assert is_rewind_prompt(node) is (in_context and role == "user")
+
+
+@pytest.mark.parametrize("active", [True, False])
+@pytest.mark.parametrize(
+    ("ago", "age"),
+    [
+        (timedelta(seconds=20), "just now"),
+        (timedelta(minutes=5), "5m ago"),
+        (timedelta(hours=3), "3h ago"),
+        (timedelta(days=2), "2d ago"),
+        (None, NONE),
+    ],
+)
+def test_rewind_user_rows_prefix_relative_message_age_for_every_branch(active, ago, age):
+    node = TreeNode("node", None, Message("user", "some text"), active, created_at=None if ago is None else NOW - ago)
+    panel = RewindPage([node], on_select=lambda _: None, on_cancel=lambda: None, now=NOW)
+
+    item = panel.list.items[0]
+    assert item.label == f"{age} · latest · some text"
+    panel.layout(Rect(0, 0, 100, 10))
+    stamp = "" if node.created_at is None else " · " + node.created_at.astimezone().strftime("%Y-%m-%d %H:%M")
+    assert panel.list.items[0].label == f"{age} · latest{stamp} · some text"
+    assert not item.disabled
+
+
+def test_rewind_missing_timestamp_from_legacy_constructor_is_not_just_now():
+    node = TreeNode("legacy", None, Message("user", "hello"), True)
+    panel = RewindPage([node], on_select=lambda _: None, on_cancel=lambda: None, now=NOW)
+
+    assert panel.list.items[0].label == f"{NONE} · latest · hello"
+
+
+def test_rewind_relative_times_survive_long_previews_in_a_narrow_terminal():
+    nodes = [
+        TreeNode(
+            str(active), None, Message("user", "long preview " * 40), active, created_at=NOW - timedelta(minutes=5)
+        )
+        for active in (False, True)
+    ]
+    panel = RewindPage(nodes, on_select=lambda _: None, on_cancel=lambda: None, now=NOW)
+    panel.layout(Rect(0, 0, 32, 10))
+    screen = render_block(panel, width=32, height=10)
+
+    assert screen.count("5m ago") == 2
+    assert "old branch" not in screen and "active" not in screen
+    assert "long" in screen
+
+
+@pytest.mark.parametrize("role", ["assistant", "user", "tool", "system", "agent", "unknown"])
+def test_rewind_side_rows_are_omitted_even_in_narrow_render(role):
+    node = TreeNode("side", None, Message(role, "visible preview"), None, False, NOW)
+    panel = RewindPage([node], on_select=lambda _: None, on_cancel=lambda: None, now=NOW)
+    panel.layout(Rect(0, 0, 32, 10))
+    screen = render_block(panel, width=32, height=10)
+    assert panel.list.items == ()
+    assert f"{role}:" not in screen and "visible preview" not in screen
+
+
+async def test_rewind_open_fills_viewport_then_waits_for_navigation():
+    from zettcode.sdk.session import NodeCursor, NodePage
+
+    calls = []
+
+    async def load(cursor):
+        calls.append(cursor.offset)
+        end = cursor.offset
+        nodes = tuple(TreeNode(str(i), None, Message("user", f"prompt {i}"), None) for i in range(end - 2, end))
+        return NodePage(nodes, NodeCursor("s", end - 2))
+
+    panel = RewindPage(
+        [TreeNode("20", None, Message("user", "latest"), None)],
+        cursor=NodeCursor("s", 20),
+        load_more=load,
+        on_select=lambda _: None,
+        on_cancel=lambda: None,
+    )
+    rect = Rect(0, 0, 100, 14)
+    for _ in range(20):
+        panel.layout(rect)
+        if panel._load_task is None:
+            break
+        await panel._load_task
+    assert len(panel.list.items) >= panel.list.rect.height
+    assert panel.list.current.value == "20"
+    assert len(calls) < 10
+    before = len(calls)
+    panel.layout(rect)
+    assert panel._load_task is None and len(calls) == before
+    assert "latest" in panel.list.items[-1].label
+    assert "Older ↑" in panel.subtitle
+
+
+async def test_rewind_navigation_and_escape_stop_automatic_fill():
+    import asyncio
+
+    from zettcode.sdk.session import NodeCursor, NodePage
+
+    gate = asyncio.Event()
+
+    async def load(cursor):
+        await gate.wait()
+        return NodePage((), NodeCursor("s", 50))
+
+    panel = RewindPage(
+        [TreeNode("latest", None, Message("user", "prompt"), None)],
+        cursor=NodeCursor("s", 100),
+        load_more=load,
+        on_select=lambda _: None,
+        on_cancel=lambda: None,
+    )
+    panel.layout(Rect(0, 0, 100, 20))
+    task = panel._load_task
+    assert task is not None
+    panel.capture_event(KeyEvent(key="down"), None)
+    gate.set()
+    await task
+    panel.layout(Rect(0, 0, 100, 20))
+    assert panel._load_task is None
+    panel.capture_event(KeyEvent(key="escape"), None)
+    assert panel._closed
+
+
+async def test_rewind_page_load_error_retries_and_escape_cancels_late_result():
+    import asyncio
+
+    from zettcode.sdk.session import NodeCursor, NodePage
+    from zettcode.tui import KeyEvent
+
+    node = TreeNode("latest", None, Message("tool", "result"), None)
+    cursor = NodeCursor("captured", 100)
+    gate = asyncio.Event()
+    attempts = []
+
+    async def load(boundary):
+        attempts.append(boundary)
+        if len(attempts) == 1:
+            raise OSError("read failed")
+        await gate.wait()
+        return NodePage((TreeNode("old", None, Message("user", "old"), None),), None)
+
+    cancelled = []
+    panel = RewindPage(
+        [node], cursor=cursor, load_more=load, on_select=lambda _: None, on_cancel=lambda: cancelled.append(True)
+    )
+    panel.capture_event(KeyEvent(key="up"), None)
+    task = panel._load_task
+    await task
+    assert "read failed" in panel.footer and panel._load_task is None
+    assert panel.list.current is None
+    panel.capture_event(KeyEvent(key="up"), None)
+    task = panel._load_task
+    await asyncio.sleep(0)
+    panel.capture_event(KeyEvent(key="escape"), None)
+    gate.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert cancelled == [True] and panel.list.current is None
+    assert attempts == [cursor, cursor]
+
+
+async def test_rewind_up_loads_across_filtered_empty_pages_without_duplicates():
+    from zettcode.sdk.session import NodeCursor, NodePage
+
+    user = TreeNode("latest-user", None, Message("user", "latest"), None)
+    cursor = NodeCursor("session", 200)
+    calls = []
+
+    async def load(boundary):
+        calls.append(boundary)
+        if boundary.offset == 200:
+            return NodePage((TreeNode("tool", None, Message("tool", "result"), None),), NodeCursor("session", 100))
+        return NodePage((TreeNode("old-user", None, Message("user", "old"), False),), None)
+
+    panel = RewindPage([user], cursor=cursor, load_more=load, on_select=lambda _: None, on_cancel=lambda: None)
+    panel.capture_event(KeyEvent(key="up"), None)
+    await panel._load_task
+    assert panel.list.current.value == "latest-user"
+    assert [item.value for item in panel.list.items] == ["latest-user"]
+    # A filtered-empty page retains its cursor for the next Up.
+    panel.capture_event(KeyEvent(key="up"), None)
+    await panel._load_task
+    assert [boundary.offset for boundary in calls] == [200, 100]
+    assert [item.value for item in panel.list.items] == ["old-user", "latest-user"]
+    assert panel.list.current.value == "latest-user"
+    panel.capture_event(KeyEvent(key="up"), None)
+    assert panel.list.current.value == "old-user"
+    panel.capture_event(KeyEvent(key="up"), None)
+    assert panel.list.current.value == "old-user", "must not wrap to the latest prompt"
+    panel.capture_event(KeyEvent(key="down"), None)
+    assert panel.list.current.value == "latest-user"
+
+
+@pytest.mark.parametrize("role", ["assistant", "tool", "system", "unknown", "summary"])
+def test_rewind_non_user_and_side_rows_are_never_displayed(role):
+    selected = []
+    nodes = [
+        TreeNode("context", None, Message(role, "context"), None),
+        TreeNode("side", None, Message("user", "internal"), None, False),
+    ]
+    panel = RewindPage(nodes, on_select=selected.append, on_cancel=lambda: None)
+    assert panel.list.items == ()
+    assert "context" not in render_block(panel, width=60, height=10)
+    assert "internal" not in render_block(panel, width=60, height=10)
+    assert panel.list.current is None
+    panel.list.activate()
+    assert selected == []
+
+
+async def test_rewind_empty_page_cursor_and_first_discovered_prompt_is_visible():
+    from zettcode.sdk.session import NodeCursor, NodePage
+
+    selected = []
+    calls = []
+
+    async def load(cursor):
+        calls.append(cursor.offset)
+        if cursor.offset == 200:
+            return NodePage((), NodeCursor("s", 100))
+        return NodePage((TreeNode("first", None, Message("user", "first discovered"), None),), None)
+
+    panel = RewindPage(
+        [TreeNode(str(i), None, Message("tool", f"context {i}"), None) for i in range(20)],
+        cursor=NodeCursor("s", 200),
+        load_more=load,
+        on_select=selected.append,
+        on_cancel=lambda: None,
+    )
+    panel.layout(Rect(0, 0, 60, 10))
+    assert panel.list.selected == -1 and "↑ load older" in panel.footer
+    panel.capture_event(KeyEvent(key="up"), None)
+    await panel._load_task
+    assert panel.list.current is None and "↑ load older" in panel.footer
+    panel.capture_event(KeyEvent(key="up"), None)
+    await panel._load_task
+    screen = render_block(panel, width=60, height=10)
+    assert calls == [200, 100]
+    assert "first discovered" in screen
+    assert [item.value for item in panel.list.items] == ["first"]
+    assert panel.list.top <= panel.list.selected < panel.list.top + panel.list.rect.height
+    from zettcode.tui.testing import Harness
+
+    harness = Harness(panel, width=60, height=10)
+    harness.press("enter")
+    assert selected == ["first"]
+
+
+def test_rewind_non_user_context_is_not_displayed_after_navigation_or_render():
+    nodes = [TreeNode("prompt", None, Message("user", "prompt"), None)] + [
+        TreeNode(str(index), None, Message("tool", f"context {index}"), None) for index in range(20)
+    ]
+    panel = RewindPage(nodes, on_select=lambda _: None, on_cancel=lambda: None)
+    panel.layout(Rect(0, 0, 60, 10))
+    for _ in range(10):
+        panel.capture_event(KeyEvent(key="down"), None)
+        render_block(panel, width=60, height=10)
+    assert panel.list.current.value == "prompt"
+    assert panel.list.top == 0
+    assert [item.value for item in panel.list.items] == ["prompt"]
+    assert "context" not in render_block(panel, width=60, height=10)
+
+
+async def test_rewind_background_fill_uses_real_app_layout_schedule():
+    import asyncio
+
+    from zettcode.sdk.session import NodeCursor, NodePage
+    from zettcode.tui import TuiApp
+
+    calls = []
+
+    async def load(cursor):
+        calls.append(cursor.offset)
+        end = cursor.offset
+        nodes = tuple(TreeNode(str(i), None, Message("user", f"prompt {i}"), None) for i in range(end - 2, end))
+        return NodePage(nodes, NodeCursor("s", end - 2))
+
+    panel = RewindPage(
+        [TreeNode("100", None, Message("user", "latest"), None)],
+        cursor=NodeCursor("s", 100),
+        load_more=load,
+        on_select=lambda _: None,
+        on_cancel=lambda: None,
+    )
+    app = TuiApp(panel, width=100, height=30)
+    for _ in range(40):
+        app.render()
+        task = panel._load_task
+        if task is None:
+            break
+        await task
+        await asyncio.sleep(0)
+    assert len(calls) > 1, "repaint must schedule another layout until the screen is full"
+    assert len(panel.list.items) >= panel.list.rect.height
+    assert panel.list.current.value == "100"
+    app.render()
+    assert panel._load_task is None
+
+
+def test_rewind_long_latest_prompt_keeps_date_and_marker_visible():
+    panel = RewindPage(
+        [TreeNode("latest", None, Message("user", "long prompt " * 30), None, created_at=NOW)],
+        now=NOW,
+        on_select=lambda _: None,
+        on_cancel=lambda: None,
+    )
+    panel.layout(Rect(0, 0, 80, 12))
+    screen = render_block(panel, width=80, height=12)
+    assert "latest" in screen
+    assert NOW.astimezone().strftime("%Y-%m-%d %H:%M") in screen
+    assert "long prompt" in screen
 
 
 # -- what a row says -------------------------------------------------------------------------------

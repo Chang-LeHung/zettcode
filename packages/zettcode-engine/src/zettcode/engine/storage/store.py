@@ -72,6 +72,7 @@ from .metadata import (
     read_session_metadata,
     write_session_metadata,
 )
+from .pages import NodeCursor, RawNodePage, read_node_page
 from .records import (
     FORK_SUFFIX,
     LINES,
@@ -80,6 +81,7 @@ from .records import (
     STORE_FILE,
     STORE_VERSION,
     CompactionLine,
+    HeadLine,
     JsonValue,
     Line,
     MessageLine,
@@ -259,6 +261,10 @@ class SessionPersistenceMixin:
             return None
         return None
 
+    def nodes_page(self, session_id: str, *, cursor: NodeCursor | None = None, limit: int = 50) -> RawNodePage:
+        """Read raw message records backwards, without populating the full-session cache."""
+        return read_node_page(self.session_path(session_id), session_id, cursor=cursor, limit=limit)
+
     def read(self, session_id: str) -> Session:
         """Parse one session file, tolerating a half-written final line.
 
@@ -369,6 +375,9 @@ class SessionPersistenceMixin:
                     head_id = parsed.id
                 case CompactionLine():
                     compactions.append(parsed)
+                case HeadLine():
+                    self._check_head(parsed, messages)
+                    head_id = parsed.head_id
                 case other:
                     raise ValueError(f"Unknown session record: {type(other).__name__}")
         if trailing.strip():
@@ -386,6 +395,9 @@ class SessionPersistenceMixin:
                         head_id = parsed.id
                     case CompactionLine():
                         compactions.append(parsed)
+                    case HeadLine():
+                        self._check_head(parsed, messages)
+                        head_id = parsed.head_id
                     case other:
                         raise ValueError(f"Unknown session record: {type(other).__name__}")
         elif trailing:
@@ -398,6 +410,12 @@ class SessionPersistenceMixin:
         before = (known.anchor if known is not None else b"") + data[:consumed]
         taken = data[:consumed].count(b"\n") + (1 if consumed and not data[:consumed].endswith(b"\n") else 0)
         return session, _Reading(session, end, before[-_ANCHOR:], (known.lines if known is not None else 0) + taken)
+
+    @staticmethod
+    def _check_head(line: HeadLine, messages: Sequence[MessageLine]) -> None:
+        """A head selection can only name a message already written, never a checkpoint."""
+        if line.head_id is not None and not any(item.id == line.head_id for item in messages):
+            raise ValueError(f"Unknown head message: {line.head_id!r}")
 
     @staticmethod
     def _stamp(path: Path) -> tuple[int, int]:
@@ -427,8 +445,13 @@ class SessionPersistenceMixin:
             if boundary.parent not in known:
                 raise ValueError(f"Unknown boundary {boundary.parent!r} in {path.name}")
 
-    def _append_line(self, session_id: str, line: Line) -> None:
-        """Append one validated line, flushing so a reader sees whole records."""
+    def _append_line(self, session_id: str, line: Line, *, durable: bool = False) -> None:
+        """Append a validated line.
+
+        A caller writing a session that may be open elsewhere holds its writer lock;
+        a fresh fork does not require one. Flush whole records for readers, and optionally sync the writable handle
+        before publishing the completed operation to the cache.
+        """
         text = json.dumps(line.model_dump(mode="json"), ensure_ascii=False, allow_nan=False, sort_keys=True)
         if not self._claimed:
             claim_workspace(self.workspace_dir, self.workspace)
@@ -438,6 +461,8 @@ class SessionPersistenceMixin:
         with path.open("a", encoding="utf-8") as handle:
             handle.write(text + "\n")
             handle.flush()
+            if durable:
+                os.fsync(handle.fileno())
         self._remember(session_id, line)
 
     def _remember(self, session_id: str, line: Line) -> None:
@@ -483,6 +508,11 @@ class SessionPersistenceMixin:
                     # below, or the next append would re-parse the whole file.
                     if not (session.messages and session.messages[-1].id == line.id):
                         session = replace(session, messages=(*session.messages, line), head_id=line.id)
+                case HeadLine():
+                    if line.head_id is not None and session.message(line.head_id) is None:
+                        self._forget(session_id)
+                        return
+                    session = replace(session, head_id=line.head_id)
                 case CompactionLine():
                     if session.message(line.parent) is None:
                         self._forget(session_id)
@@ -546,6 +576,45 @@ class SessionPersistenceMixin:
         # modification time moved with the line above, and that is the activity a list shows.
         return node_id
 
+    def rewind(self, session_id: str, head_id: str | None) -> bool:
+        """Durably select the context after a node, retaining every branch and checkpoint.
+
+        None selects the empty root. Tool batches must be complete at the selected
+        boundary; unlike interrupted-request recovery, rewind never invents results.
+        """
+        session = self.read(session_id)
+        if session.header is None:
+            raise ValueError(f"Unknown session: {session_id}")
+        if session.head_id == head_id:
+            return False
+        line = HeadLine(head_id=head_id, created_at=now())
+        self._check_head(line, session.messages)
+        selected = replace(session, head_id=head_id)
+        # Validate raw ancestry too: a checkpoint must not hide a cut inside a
+        # tool batch. Rewind is stricter than interrupted-request recovery.
+        messages = [item.message[0] for item in selected.branch() if item.message[0].include_in_messages]
+        pending: Counter[str] = Counter()
+        for message in messages:
+            if isinstance(message, ToolMessage):
+                if not pending[message.tool_call_id]:
+                    raise ValueError("Cannot rewind into malformed tool results")
+                pending[message.tool_call_id] -= 1
+                pending = +pending  # discard completed calls
+            else:
+                if pending:
+                    raise ValueError("Cannot rewind across an incomplete tool batch")
+                if isinstance(message, AssistantMessage) and message.tool_calls:
+                    pending = Counter(call.id for call in message.tool_calls)
+                    if any(count != 1 for count in pending.values()):
+                        raise ValueError("Cannot rewind across duplicate tool calls")
+        if pending:
+            raise ValueError(
+                "Cannot rewind into an incomplete tool batch; choose before the user prompt or after results"
+            )
+        # Selection is a completed user operation, even without a following prompt.
+        self._append_line(session_id, line, durable=True)
+        return True
+
     async def checkpoint(
         self,
         session_id: str,
@@ -561,8 +630,9 @@ class SessionPersistenceMixin:
             raise ValueError("Checkpoint conflict; reload the session")
         if session.message(boundary_id) is None:
             raise ValueError("Checkpoint boundary must identify an existing message")
-        if latest is not None:
-            previous = session.index(latest.parent)
+        applicable = session.checkpoint_for()
+        if applicable is not None:
+            previous = session.index(applicable.parent)
             position = session.index(boundary_id)
             if previous is not None and position is not None and position <= previous:
                 raise ValueError("Checkpoint boundary must advance beyond the previous one")
@@ -1058,7 +1128,7 @@ class SessionStore(SessionPersistenceMixin, AgentExtension, SessionStoreService,
 
     async def on_state(self, context: AgentRunContext) -> None:
         """Restore the conversation and map every context position to a message id."""
-        checkpoint, tail = await self._restore(context)
+        session, checkpoint, tail = await self._restore(context)
         ids: list[str | None] = []
         if checkpoint is not None:
             ids.append(checkpoint.parent)
@@ -1069,7 +1139,7 @@ class SessionStore(SessionPersistenceMixin, AgentExtension, SessionStoreService,
         )
         self._requests[context] = _Request(
             request_id=context.config.request_id or new_uuid7(),
-            checkpoint_version=checkpoint.version if checkpoint is not None else 0,
+            checkpoint_version=latest.version if (latest := session.latest_compaction) else 0,
             context_ids=ids,
         )
 
@@ -1131,7 +1201,9 @@ class SessionStore(SessionPersistenceMixin, AgentExtension, SessionStoreService,
         """Release the bookkeeping; the append-only history remains available."""
         self._requests.pop(context, None)
 
-    async def _restore(self, context: AgentRunContext) -> tuple[CompactionLine | None, tuple[MessageLine, ...]]:
+    async def _restore(
+        self, context: AgentRunContext
+    ) -> tuple[Session, CompactionLine | None, tuple[MessageLine, ...]]:
         """Load the conversation and merge it with the current configuration.
 
         Parsing a long JSONL file is file work with no await in it. Running it
@@ -1160,7 +1232,7 @@ class SessionStore(SessionPersistenceMixin, AgentExtension, SessionStoreService,
             [*instructions, *self._provider_safe_messages(stored)],
             emit_new=False,
         )
-        return checkpoint, tail
+        return session, checkpoint, tail
 
     @staticmethod
     def _provider_safe_messages(messages: Sequence[AnyMessage]) -> list[AnyMessage]:

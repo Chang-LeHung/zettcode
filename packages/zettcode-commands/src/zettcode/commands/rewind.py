@@ -1,0 +1,190 @@
+"""The rewind command's demand-loaded prompt picker, owned by the commands plugin."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Awaitable, Callable, Sequence
+from datetime import datetime, timezone
+
+from zettcode.app.ui.widgets.sessions_page import NONE, format_ago
+from zettcode.plugin_api.commands import CommandHost
+from zettcode.sdk.session import NodeCursor, NodePage, Session, TreeNode
+from zettcode.tui import SEPARATOR, AnyEvent, Host, KeyEvent, ListItem, ListPage, Rect
+
+
+def is_rewind_prompt(node: TreeNode) -> bool:
+    """Return whether a stored node is an editable conversation user prompt."""
+    return node.in_context and node.message is not None and node.message.role == "user"
+
+
+async def select_prompt(host: CommandHost, session: Session, message_id: str) -> None:
+    """Validate and edit one prompt using only public SDK and shell contracts."""
+    if host.client.session.id != session.id:
+        raise ValueError("The session changed; reopen /rewind.")
+    node = await session.node(message_id)
+    if node is None:
+        raise ValueError("That message is no longer available; reopen /rewind.")
+    if not is_rewind_prompt(node):
+        raise ValueError("Only conversation user prompts can be rewound; reopen /rewind.")
+    assert node.message is not None
+    if not await session.rewind(node.parent_id):
+        host.transcript.notice("Already at this message; conversation unchanged.")
+        return
+    draft = node.message.text
+    existing = host.draft
+    if existing.strip() and existing != draft:
+        draft = f"{draft}\n\n{existing}"
+    host.set_draft(draft)
+    # Resume hands held follow-ups back after the recalled text, rather than overwriting them.
+    await host.resume_session(session.id)
+    host.transcript.notice("Rewound; previous branches retained, files unchanged.")
+
+
+class RewindPage(ListPage):
+    """Display only historical user prompts, fetching older records on demand."""
+
+    def __init__(
+        self,
+        nodes: Sequence[TreeNode],
+        *,
+        on_select: Callable[[str], None],
+        on_cancel: Callable[[], None],
+        now: datetime | None = None,
+        cursor: NodeCursor | None = None,
+        load_more: Callable[[NodeCursor], Awaitable[NodePage]] | None = None,
+    ) -> None:
+        self._now = now or datetime.now(timezone.utc)
+        self._cursor = cursor
+        self._loader = load_more
+        self._load_task: asyncio.Task[None] | None = None
+        self._closed = False
+        self._fill_paused = False
+        self._latest_id = next((node.id for node in reversed(nodes) if is_rewind_prompt(node)), None)
+        self._nodes = [node for node in nodes if is_rewind_prompt(node)]
+        items = self._items(self._nodes)
+        super().__init__(
+            items,
+            title="Rewind conversation",
+            subtitle="Older ↑ · newer ↓ · Enter edits · files not rolled back",
+            footer=f"↑/↓ prompts {SEPARATOR} enter edit {SEPARATOR} esc cancel",
+            selected=len(items) - 1,
+            on_select=lambda item: on_select(str(item.value)),
+            on_cancel=on_cancel,
+        )
+        self.list.wrap = False
+        self._initial_layout = True
+        self.footer = self._hint()
+
+    def _hint(self) -> str:
+        if self.list.selected < 0:
+            return "↑ load older · esc cancel" if self._cursor is not None else "No user prompts · esc cancel"
+        return f"↑/↓ prompts {SEPARATOR} enter edit {SEPARATOR} esc cancel"
+
+    def _items(self, nodes: Sequence[TreeNode]) -> list[ListItem]:
+        items = []
+        for node in nodes:
+            if not is_rewind_prompt(node):
+                continue
+            assert node.message is not None
+            preview = " ".join(node.message.text[:160].split()) or "[no text]"
+            age = NONE if node.created_at is None else format_ago(node.created_at, now=self._now)
+            # Metadata precedes the bounded text, so truncation cannot hide chronology.
+            latest = " · latest" if node.id == self._latest_id else ""
+            stamp = ""
+            if node.created_at is not None and self.list_width >= 60:
+                stamp = " · " + node.created_at.astimezone().strftime("%Y-%m-%d %H:%M")
+            items.append(ListItem(node.id, f"{age}{latest}{stamp} {SEPARATOR} {preview}"))
+        return items
+
+    @property
+    def list_width(self) -> int:
+        """Use compact labels until the panel has a measured width."""
+        return self.list.rect.width if hasattr(self, "list") else 0
+
+    def capture_event(self, event: AnyEvent, host: Host) -> bool:
+        if isinstance(event, KeyEvent) and event.key == "escape":
+            self._stop_loading()
+        if isinstance(event, KeyEvent) and event.key in ("up", "down", "enter"):
+            self._fill_paused = True
+        if isinstance(event, KeyEvent) and event.key in ("up", "down"):
+            step = -1 if event.key == "up" else 1
+            if step < 0 and self.list.selected <= 0:
+                if self._cursor is not None and self._loader is not None and self._load_task is None:
+                    self._load_task = asyncio.create_task(self._earlier(self._cursor))
+            else:
+                self.list.select(self.list.selected + step)
+            self.invalidate()
+            return True
+        return super().capture_event(event, host)
+
+    async def _earlier(self, cursor: NodeCursor) -> None:
+        self.footer = "Loading earlier messages…"
+        self.invalidate()
+        try:
+            assert self._loader is not None
+            page = await self._loader(cursor)
+            if self._closed:
+                return
+            nodes = [node for node in page.nodes if is_rewind_prompt(node)]
+            if self._latest_id is None:
+                self._latest_id = next((node.id for node in reversed(nodes)), None)
+            items = self._items(nodes)
+            self._nodes[0:0] = nodes
+            selected, top = self.list.selected, self.list.top
+            self.list.set_items([*items, *self.list.items])
+            self.list.selected = selected + len(items) if selected >= 0 else len(items) - 1
+            self.list.top = top + len(items)
+            if selected < 0 and self.list.selected >= 0:
+                self.list.top = max(0, self.list.selected - max(1, self.list.rect.height) + 1)
+            self._cursor = page.cursor
+            self.footer = self._hint()
+        except asyncio.CancelledError:
+            raise
+        except Exception as error:  # noqa: BLE001 - preserve existing choices and allow retry
+            self._fill_paused = True
+            self.footer = f"Earlier messages unavailable: {error}; ↑ retry, esc cancel"
+        finally:
+            self._load_task = None
+            if not self._closed:
+                if not self._fill_paused and self.app is not None:
+                    # A repaint alone does not re-layout: explicitly schedule the next fill.
+                    self.app.request_layout()
+                self.invalidate()
+
+    def invalidate(self) -> None:
+        if not self._closed and self.app is not None:
+            self.app.invalidate()
+
+    def _stop_loading(self) -> None:
+        self._closed = True
+        if self._load_task is not None:
+            self._load_task.cancel()
+
+    def on_unmount(self) -> None:
+        self._stop_loading()
+        super().on_unmount()
+
+    def layout(self, rect: Rect) -> None:
+        old_width = self.list.rect.width
+        super().layout(rect)
+        if old_width != self.list.rect.width:
+            selected, top = self.list.selected, self.list.top
+            self.list.set_items(self._items(self._nodes))
+            self.list.selected, self.list.top = selected, top
+        if self._initial_layout and self.list.rect.height > 0:
+            bottom = max(0, len(self.list.items) - self.list.rect.height)
+            self.list.top = min(bottom, self.list.selected) if self.list.selected >= 0 else bottom
+            self._initial_layout = False
+        if (
+            not self._closed
+            and not self._fill_paused
+            and self._load_task is None
+            and self._cursor is not None
+            and self._loader is not None
+            and len(self.list.items) < self.list.rect.height
+        ):
+            try:
+                loop = asyncio.get_running_loop()
+            except RuntimeError:
+                return
+            self._load_task = loop.create_task(self._earlier(self._cursor))

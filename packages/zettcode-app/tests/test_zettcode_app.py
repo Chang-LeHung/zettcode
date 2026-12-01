@@ -231,6 +231,11 @@ class FakePersistence:
         """The real store's totals when the test gave it one, and none otherwise (a row then shows dashes)."""
         return await self.store.session_stats(session_ids) if self.store is not None else {}
 
+    def nodes_page(self, session_id: str, *, cursor=None, limit=50):
+        from zettcode.engine.storage.pages import read_node_page
+
+        return read_node_page(self.session_path(session_id), session_id, cursor=cursor, limit=limit)
+
     def read(self, session_id: str):
         if self.store is None:
             raise ValueError(f"Unknown session: {session_id}")
@@ -258,6 +263,11 @@ class FakePersistence:
     def session_effort(self, session_id: str) -> str | None:
         """The level a session last ran at: the store's answer, or ``None`` when there is no store to ask."""
         return None if self.store is None else self.store.session_effort(session_id)
+
+    def rewind(self, session_id: str, head_id: str | None) -> bool:
+        if self.store is None:
+            raise ValueError(f"Unknown session: {session_id}")
+        return self.store.rewind(session_id, head_id)
 
     def fork(self, session_id: str) -> str:
         """Copy one session's context the way the real store does, through the store it holds."""
@@ -5632,7 +5642,7 @@ async def test_enter_completes_the_highlighted_command_once_then_runs_it():
     harness = _harness(app)
 
     harness.write("/re")
-    assert [item.value for item in app.completions.items] == ["/resume"]
+    assert [item.value for item in app.completions.items] == ["/resume", "/rewind"]
 
     harness.press("enter")
 
@@ -6644,6 +6654,504 @@ async def test_stopping_a_shell_that_never_started_its_background_work_is_clean(
 
 
 # -- /fork: carrying a conversation into a session of its own ----------------------
+
+
+async def test_failed_plugin_operation_runs_queued_command():
+    app = build_app()
+    harness = _harness(app)
+    gate = asyncio.Event()
+    ran = []
+
+    async def queued(context):
+        ran.append(context.argument)
+        return CommandResult()
+
+    async def failing():
+        await gate.wait()
+        raise OSError("operation failed")
+
+    app.commands = (*app.commands, Command("/later", "queued", "app", queued, when_busy="queue"))
+    app.run_operation("test", failing)
+    operation = app.task
+    await asyncio.sleep(0)
+    harness.write("/later now")
+    harness.press("enter")
+    assert app._pending == ["/later now"]
+    gate.set()
+    await operation
+    await asyncio.wait_for(app.task, 2.0)
+    assert ran == ["now"] and app._pending == []
+    assert not app._busy
+
+
+def _select_rewind(app, identity):
+    from zettcode.commands.rewind import select_prompt
+
+    session = app.client.session
+    app.run_operation("rewind", lambda: select_prompt(app, session, identity))
+
+
+async def test_rewind_panel_starts_at_latest_prompt_and_enter_replays_ancestors_with_prefill(tmp_path):
+    from zettcode.commands.rewind import RewindPage
+
+    app = await _seeded_app(tmp_path, turns=3)
+    app.select_session("previous")
+    await asyncio.wait_for(app.task, 2.0)
+    nodes = await app.client.session.tree()
+    users = [node for node in nodes if node.message and node.message.role == "user"]
+    harness = _harness(app)
+    harness.write("/rewind")
+    harness.press("enter")
+    await asyncio.wait_for(app.task, 2.0)
+    page = next(widget for widget in walk(app.app.screens.top.widget) if isinstance(widget, RewindPage))
+    harness.render()
+    assert page.list.current.value == users[-1].id
+    assert "question 2" in page.list.items[-1].label
+    assert [item.value for item in page.list.items] == [node.id for node in users]
+    assert all(not item.disabled for item in page.list.items)
+    assert "assistant:" not in harness.render().text
+    harness.press("up")
+    assert page.list.current.value == users[1].id
+    harness.press("enter")
+    assert not any(isinstance(widget, RewindPage) for widget in walk(app.app.screens.top.widget))
+    await asyncio.wait_for(app.task, 2.0)
+    assert app.client.session.id == "previous"
+    assert app.composer.text == users[1].message.text
+    assert app.agent.runtime.persistence.read("previous").head_id == users[1].parent_id
+    texts = [getattr(entry, "text", "") for entry in app.transcript.entries]
+    assert "question 0" in texts and "answer 0" in texts
+    assert "question 1" not in texts and "answer 2" not in texts
+    assert len(await app.client.session.tree()) == len(nodes)
+    assert not app._busy and app._note is None
+
+    # Reopen: raw file chronology still includes the abandoned branch.
+    app.composer.set_text("")
+    harness.write("/rewind")
+    harness.press("enter")
+    await asyncio.wait_for(app.task, 2.0)
+    page = next(widget for widget in walk(app.app.screens.top.widget) if isinstance(widget, RewindPage))
+    harness.render()
+    assert page.list.current.value == users[-1].id
+    old = next(index for index, item in enumerate(page.list.items) if item.value == users[-1].id)
+    assert not page.list.items[old].disabled
+    page.list.select(old)
+    harness.press("enter")
+    await asyncio.wait_for(app.task, 2.0)
+    assert app.composer.text == "question 2"
+    assert "answer 1" in [getattr(entry, "text", "") for entry in app.transcript.entries]
+
+    await app.client.session.rewind(users[-1].id)
+    assert app.agent.runtime.persistence.read("previous").head_id == users[-1].id
+
+
+@pytest.mark.parametrize("side_prompt", ["/btw internal prompt", "recap internal prompt"])
+async def test_rewind_side_prompt_is_omitted_and_callback_rejected(tmp_path, side_prompt):
+    from zettcode.commands.rewind import RewindPage
+
+    app = await _seeded_app(tmp_path, turns=3)
+    await app.agent.runtime.persistence.store.append(
+        "previous", "side", UserMessage(content=side_prompt, include_in_messages=False)
+    )
+    app.select_session("previous")
+    await asyncio.wait_for(app.task, 2.0)
+    nodes = await app.client.session.tree()
+    side = nodes[-1]
+    assert side.message.role == "user" and not side.in_context
+    actual = [node for node in nodes if node.in_context and node.message and node.message.role == "user"][-1]
+    harness = _harness(app)
+    harness.write("/rewind")
+    harness.press("enter")
+    await asyncio.wait_for(app.task, 2.0)
+    page = next(widget for widget in walk(app.app.screens.top.widget) if isinstance(widget, RewindPage))
+    harness.render()
+    assert page.list.current.value == actual.id
+    assert side.id not in [item.value for item in page.list.items]
+    assert side_prompt not in harness.render().text
+    app.composer.set_text("keep my draft")
+    app._queue_follow_up("followup", ("followup",))
+    before = app.agent.runtime.persistence.session_path("previous").read_bytes()
+    _select_rewind(app, side.id)
+    await asyncio.wait_for(app.task, 2.0)
+    assert app.agent.runtime.persistence.session_path("previous").read_bytes() == before
+    assert app.composer.text == "keep my draft"
+    assert app.follow_ups.messages and not app._follow_ups_held
+    assert not app._busy
+    _select_rewind(app, actual.id)
+    await asyncio.wait_for(app.task, 2.0)
+    assert app.composer.text == "question 2\n\nkeep my draft\n\nfollowup"
+    assert side_prompt not in app.composer.text
+
+
+@pytest.mark.parametrize("held", [False, True])
+@pytest.mark.parametrize("existing", ["", "unfinished draft", "question 2"])
+async def test_rewind_preserves_existing_draft_and_queued_or_held_followups(tmp_path, held, existing):
+    app = await _seeded_app(tmp_path, turns=3)
+    app.select_session("previous")
+    await asyncio.wait_for(app.task, 2.0)
+    users = [node for node in await app.client.session.tree() if node.message and node.message.role == "user"]
+    app.composer.set_text(existing)
+    app._queue_follow_up("first follow-up", ("first follow-up",))
+    app._queue_follow_up("second follow-up", ("second follow-up",))
+    if held:
+        app._settle_queues(False, turn=True)
+    assert app._follow_ups_held is held
+    _select_rewind(app, users[-1].id)
+    await asyncio.wait_for(app.task, 2.0)
+    expected = "question 2"
+    if existing and existing != expected:
+        expected += "\n\n" + existing
+    assert app.composer.text == expected + "\n\nfirst follow-up\n\nsecond follow-up"
+    assert app.follow_ups.messages == ()
+    assert not app._busy
+
+
+async def test_rewind_tool_rows_omitted_and_callbacks_rejected(tmp_path):
+    from zett_agent.messages import ToolCall
+
+    from zettcode.commands.rewind import RewindPage
+
+    app = await _seeded_app(tmp_path, turns=1)
+    store = app.agent.runtime.persistence.store
+    await store.append(
+        "previous",
+        "r",
+        AssistantMessage(
+            tool_calls=[ToolCall(id="one", name="read", arguments={}), ToolCall(id="two", name="read", arguments={})]
+        ),
+    )
+    await store.append("previous", "r", ToolMessage(tool_call_id="one", name="read", content="first"))
+    await store.append("previous", "r", ToolMessage(tool_call_id="two", name="read", content="second"))
+    app.select_session("previous")
+    await asyncio.wait_for(app.task, 2.0)
+    nodes = await app.client.session.tree()
+    harness = _harness(app)
+    harness.write("/rewind")
+    harness.press("enter")
+    await asyncio.wait_for(app.task, 2.0)
+    page = next(widget for widget in walk(app.app.screens.top.widget) if isinstance(widget, RewindPage))
+    assert page.list.current.value == nodes[0].id
+    assert [item.value for item in page.list.items] == [nodes[0].id]
+    screen = harness.render().text
+    assert "assistant:" not in screen and "tool:" not in screen
+    app.composer.set_text("keep draft")
+    app._queue_follow_up("followup", ("followup",))
+    before = store.session_path("previous").read_bytes()
+    for node in nodes[1:]:
+        _select_rewind(app, node.id)
+        await asyncio.wait_for(app.task, 2.0)
+        assert store.session_path("previous").read_bytes() == before
+        assert app.composer.text == "keep draft" and not app._busy
+        assert app.follow_ups.messages and not app._follow_ups_held
+    assert any("Only conversation user prompts" in getattr(entry, "text", "") for entry in app.transcript.entries)
+
+
+@pytest.mark.parametrize("role", ["system", "agent"])
+async def test_rewind_instruction_callback_rejected_without_mutation(tmp_path, role):
+    from zett_agent.messages import AgentMessage, SystemMessage
+
+    app = await _seeded_app(tmp_path, turns=1)
+    store = app.agent.runtime.persistence.store
+    message_type = SystemMessage if role == "system" else AgentMessage
+    identity = await store.append("previous", "r", message_type(content="internal instructions"))
+    app.select_session("previous")
+    await asyncio.wait_for(app.task, 2.0)
+    app.composer.set_text("keep draft")
+    app._queue_follow_up("followup", ("followup",))
+    before = store.session_path("previous").read_bytes()
+    _select_rewind(app, identity)
+    await asyncio.wait_for(app.task, 2.0)
+    assert store.session_path("previous").read_bytes() == before
+    assert app.composer.text == "keep draft"
+    assert app.follow_ups.messages and not app._follow_ups_held
+    assert not app._busy
+    assert any("Only conversation user prompts" in getattr(entry, "text", "") for entry in app.transcript.entries)
+
+
+async def test_rewind_latest_assistant_rejected_without_replay_or_repaint(tmp_path, monkeypatch):
+    app = await _seeded_app(tmp_path, turns=3)
+    app.select_session("previous")
+    await asyncio.wait_for(app.task, 2.0)
+    head = app.agent.runtime.persistence.read("previous").head_id
+    before = app.agent.runtime.persistence.session_path("previous").read_bytes()
+    app.composer.set_text("keep draft")
+    app._queue_follow_up("followup", ("followup",))
+    monkeypatch.setattr(app, "_load_session", lambda *args: pytest.fail("no-op replayed history"))
+    monkeypatch.setattr(app, "_install_session", lambda *args: pytest.fail("no-op replaced transcript"))
+    _select_rewind(app, head)
+    await asyncio.wait_for(app.task, 2.0)
+    assert app.agent.runtime.persistence.session_path("previous").read_bytes() == before
+    assert app.composer.text == "keep draft"
+    assert app.follow_ups.messages
+    assert not app._busy
+    assert any("Only conversation user prompts" in getattr(entry, "text", "") for entry in app.transcript.entries)
+    assert not app._follow_ups_held
+    assert app.agent.runtime.persistence.rewind("previous", None) is True
+    before = app.agent.runtime.persistence.session_path("previous").read_bytes()
+    assert await app.client.session.rewind(None) is False
+    assert app.agent.runtime.persistence.session_path("previous").read_bytes() == before
+
+
+async def test_rewind_earlier_assistant_callback_preserves_draft_and_followups(tmp_path):
+    from zettcode.commands.rewind import RewindPage
+
+    app = await _seeded_app(tmp_path, turns=3)
+    app.select_session("previous")
+    await asyncio.wait_for(app.task, 2.0)
+    nodes = await app.client.session.tree()
+    harness = _harness(app)
+    harness.write("/rewind")
+    harness.press("enter")
+    await asyncio.wait_for(app.task, 2.0)
+    page = next(widget for widget in walk(app.app.screens.top.widget) if isinstance(widget, RewindPage))
+    assert [item.value for item in page.list.items] == [nodes[index].id for index in (0, 2, 4)]
+    assert nodes[3].id not in [item.value for item in page.list.items]
+    app.composer.set_text("keep draft")
+    app._queue_follow_up("followup", ("followup",))
+    before = app.agent.runtime.persistence.session_path("previous").read_bytes()
+    _select_rewind(app, nodes[3].id)
+    await asyncio.wait_for(app.task, 2.0)
+    assert app.agent.runtime.persistence.session_path("previous").read_bytes() == before
+    assert app.composer.text == "keep draft"
+    assert app.follow_ups.messages and not app._follow_ups_held
+    assert "question 2" in [getattr(entry, "text", "") for entry in app.transcript.entries]
+
+
+async def test_rewind_initial_picker_does_not_call_full_read_and_up_loads_earlier(tmp_path, monkeypatch):
+    from zettcode.commands.rewind import RewindPage
+
+    app = await _seeded_app(tmp_path, turns=60)
+    app.select_session("previous")
+    await asyncio.wait_for(app.task, 2.0)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("picker called full read/tree/branch")
+
+    monkeypatch.setattr(app.agent.runtime.persistence, "read", forbidden)
+    monkeypatch.setattr(type(app.client.session), "tree", forbidden)
+    harness = _harness(app)
+    harness.write("/rewind")
+    harness.press("enter")
+    await asyncio.wait_for(app.task, 2.0)
+    page = next(widget for widget in walk(app.app.screens.top.widget) if isinstance(widget, RewindPage))
+    harness.render()
+    assert len(page.list.items) == 25 and "question 59" in page.list.current.label
+    first = page.list.items[0].value
+    page.list.select(0)
+    harness.render()
+    top = page.list.top
+    harness.press("up")
+    await asyncio.wait_for(page._load_task, 2.0)
+    assert len(page.list.items) == 50
+    assert page.list.current.value == first
+    assert page.list.top == top + 25
+    assert len({item.value for item in page.list.items}) == 50
+    assert all(
+        "question " in item.label and "user:" not in item.label and not item.disabled for item in page.list.items
+    )
+    harness.press("up")
+    assert "question 34" in page.list.current.label
+    harness.press("escape")
+
+
+async def test_rewind_initial_load_crosses_tool_only_pages_without_full_read(tmp_path, monkeypatch):
+    from zettcode.commands.rewind import RewindPage
+
+    app = await _seeded_app(tmp_path, turns=1)
+    store = app.agent.runtime.persistence.store
+    for index in range(105):
+        await store.append("previous", "r", AssistantMessage(content=f"working {index}"))
+    app.select_session("previous")
+    await asyncio.wait_for(app.task, 2.0)
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("picker called full read/tree")
+
+    monkeypatch.setattr(app.agent.runtime.persistence, "read", forbidden)
+    monkeypatch.setattr(type(app.client.session), "tree", forbidden)
+    harness = _harness(app)
+    harness.write("/rewind")
+    harness.press("enter")
+    await asyncio.wait_for(app.task, 2.0)
+    page = next(widget for widget in walk(app.app.screens.top.widget) if isinstance(widget, RewindPage))
+    assert len(page.list.items) == 1
+    assert "question 0" in page.list.current.label
+    assert "assistant:" not in harness.render().text
+    harness.render()
+    assert page.list.top <= page.list.selected < page.list.top + page.list.rect.height
+    harness.press("escape")
+
+
+@pytest.mark.parametrize("instructions", [False, True])
+async def test_rewind_initial_huge_disabled_history_is_bounded(tmp_path, monkeypatch, instructions):
+    from pathlib import Path
+
+    from zett_agent.messages import SystemMessage
+
+    from zettcode.commands.rewind import RewindPage
+    from zettcode.engine.storage.pages import CHUNK_BYTES
+
+    app = await _seeded_app(tmp_path, turns=1)
+    app.select_session("previous")
+    await asyncio.wait_for(app.task, 2.0)
+    store = app.agent.runtime.persistence.store
+    path = store.session_path("previous")
+    message = (
+        SystemMessage(content="instructions")
+        if instructions
+        else UserMessage(content="internal", include_in_messages=False)
+    )
+    # Append after resume, so setup does not replay the deliberately huge tail.
+    for index in range(3000):
+        await store.append("previous", str(index), message)
+    original_open = Path.open
+    reads = []
+
+    class Watched:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.handle.close()
+
+        def __getattr__(self, name):
+            return getattr(self.handle, name)
+
+        def read(self, size=-1):
+            assert 0 <= size <= CHUNK_BYTES
+            data = self.handle.read(size)
+            reads.append(len(data))
+            return data
+
+    def opened(self, *args, **kwargs):
+        handle = original_open(self, *args, **kwargs)
+        return Watched(handle) if self == path else handle
+
+    monkeypatch.setattr(Path, "open", opened)
+    monkeypatch.setattr(store, "read", lambda *args: pytest.fail("initial picker read full history"))
+    harness = _harness(app)
+    harness.write("/rewind")
+    harness.press("enter")
+    await asyncio.wait_for(app.task, 2.0)
+    page = next(widget for widget in walk(app.app.screens.top.widget) if isinstance(widget, RewindPage))
+    assert page.list.current is None and page._cursor is not None
+    assert "↑ load older" in page.footer
+    assert page.list.items == ()
+    assert sum(reads) <= 36 * CHUNK_BYTES
+    assert sum(reads) < path.stat().st_size // 2
+    harness.press("escape")
+
+
+async def test_rewind_compacted_prompt_is_still_actionable(tmp_path):
+    from zettcode.commands.rewind import RewindPage
+
+    app = await _seeded_app(tmp_path, turns=3)
+    store = app.agent.runtime.persistence.store
+    head = store.read("previous").head_id
+    await store.checkpoint("previous", CompactedMessage(content="summary"), head, 0)
+    app.select_session("previous")
+    await asyncio.wait_for(app.task, 2.0)
+    harness = _harness(app)
+    harness.write("/rewind")
+    harness.press("enter")
+    await asyncio.wait_for(app.task, 2.0)
+    page = next(widget for widget in walk(app.app.screens.top.widget) if isinstance(widget, RewindPage))
+    page.list.select(0)
+    assert not page.list.current.disabled and "question 0" in page.list.current.label
+    harness.press("enter")
+    await asyncio.wait_for(app.task, 2.0)
+    assert app.composer.text == "question 0"
+    assert store.read("previous").head_id is None
+
+
+async def test_rewind_arguments_do_not_select_a_head(tmp_path):
+    app = await _seeded_app(tmp_path, turns=3)
+    app.select_session("previous")
+    await asyncio.wait_for(app.task, 2.0)
+    before = app.agent.runtime.persistence.read("previous").head_id
+    harness = _harness(app)
+    harness.write("/rewind root")
+    harness.press("enter")
+    await asyncio.wait_for(app.task, 2.0)
+    assert app.agent.runtime.persistence.read("previous").head_id == before
+    assert any("without arguments" in getattr(entry, "text", "") for entry in app.transcript.entries)
+
+
+async def test_rewind_escape_leaves_history_and_draft_untouched(tmp_path):
+    app = await _seeded_app(tmp_path, turns=3)
+    app.select_session("previous")
+    await asyncio.wait_for(app.task, 2.0)
+    before = [(entry.id, getattr(entry, "text", "")) for entry in app.transcript.entries]
+    stored = app.agent.runtime.persistence.read("previous")
+    harness = _harness(app)
+    harness.write("/rewind")
+    harness.press("enter")
+    await asyncio.wait_for(app.task, 2.0)
+    app.composer.set_text("unfinished draft")
+    harness.render()
+    harness.press("up")
+    harness.press("escape")
+    assert app.composer.text == "unfinished draft"
+    assert [(entry.id, getattr(entry, "text", "")) for entry in app.transcript.entries] == before
+    assert app.agent.runtime.persistence.read("previous").head_id == stored.head_id
+    from zettcode.commands.rewind import RewindPage
+
+    assert not any(isinstance(widget, RewindPage) for widget in walk(app.app.screens.top.widget))
+
+
+@pytest.mark.parametrize("side_prompt", [None, "/btw internal prompt", "recap internal prompt"])
+async def test_rewind_without_conversation_prompts_is_friendly(tmp_path, side_prompt):
+    app = await _seeded_app(tmp_path, turns=0)
+    if side_prompt is not None:
+        await app.agent.runtime.persistence.store.append(
+            "previous", "side", UserMessage(content=side_prompt, include_in_messages=False)
+        )
+        app.select_session("previous")
+        await asyncio.wait_for(app.task, 2.0)
+    harness = _harness(app)
+    harness.write("/rewind")
+    harness.press("enter")
+    await asyncio.wait_for(app.task, 2.0)
+    assert "No user prompts to rewind to." in [getattr(entry, "text", "") for entry in app.transcript.entries]
+    assert not app._busy
+
+
+async def test_rewind_panel_reports_invalid_selection_and_releases_busy_flag(tmp_path):
+    app = await _seeded_app(tmp_path, turns=3)
+    app.select_session("previous")
+    await asyncio.wait_for(app.task, 2.0)
+    app.composer.set_text("keep my draft")
+    before = await app.client.session.history()
+    _select_rewind(app, "no-such-prompt")
+    await asyncio.wait_for(app.task, 2.0)
+    assert not app._busy and app._note is None
+    assert app.composer.text == "keep my draft"
+    assert await app.client.session.history() == before
+    assert any("no longer available" in getattr(entry, "text", "") for entry in app.transcript.entries)
+
+
+async def test_rewind_long_history_keeps_selection_and_latest_prompt_visible(tmp_path):
+    from zettcode.commands.rewind import RewindPage
+
+    app = await _seeded_app(tmp_path, turns=40)
+    app.select_session("previous")
+    await asyncio.wait_for(app.task, 2.0)
+    harness = _harness(app)
+    harness.write("/rewind")
+    harness.press("enter")
+    await asyncio.wait_for(app.task, 2.0)
+    page = next(widget for widget in walk(app.app.screens.top.widget) if isinstance(widget, RewindPage))
+    harness.render()
+    assert page.list.top > 0
+    assert page.list.top <= page.list.selected < page.list.top + page.list.rect.height
+    assert len(page.list.items) - 1 < page.list.top + page.list.rect.height
+    for _ in range(12):
+        harness.press("up")
+        harness.render()
+        assert page.list.top <= page.list.selected < page.list.top + page.list.rect.height
+    assert "question 27" in page.list.current.label
 
 
 async def test_fork_carries_the_conversation_into_a_new_session_and_continues_there(tmp_path):
@@ -7813,9 +8321,7 @@ async def test_a_new_session_hands_the_held_follow_ups_back_because_their_conver
 
     assert app.follow_ups.messages == ()
     assert app.composer.text == "one\n\ntwo"
-    assert any(
-        "2 held follow-ups from the previous session are back in the draft" in e.text for e in app.transcript.entries
-    )
+    assert any("2 held follow-ups are back in the draft" in e.text for e in app.transcript.entries)
     assert app.agent.runtime.client.messages == ["first"], "nothing was sent into the new conversation"
 
 
@@ -7834,9 +8340,7 @@ async def test_resuming_another_session_hands_the_held_follow_ups_back_too(tmp_p
     await asyncio.wait_for(app.task, 2.0)
 
     assert app.follow_ups.messages == () and app.composer.text == "a follow-up"
-    assert any(
-        "1 held follow-up from the previous session is back in the draft" in e.text for e in app.transcript.entries
-    )
+    assert any("1 held follow-up is back in the draft" in e.text for e in app.transcript.entries)
 
 
 async def test_a_completed_command_releases_the_follow_ups_that_waited_for_it():
