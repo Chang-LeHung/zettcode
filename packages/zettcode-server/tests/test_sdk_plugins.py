@@ -353,7 +353,7 @@ async def test_the_commands_a_front_end_without_a_screen_can_run(tmp_path: Path)
     async with zc.Client(config=config_for(tmp_path)) as client:
         listed = {command.name: command for command in client.plugins.plain_commands}
 
-        assert {"/code-review", "/compact", "/title", "/export", "/harness", "/hub"} <= set(listed)
+        assert {"/code-review", "/bgagent", "/compact", "/title", "/export", "/harness", "/hub"} <= set(listed)
         assert "/continue" not in listed, (
             "carrying a request on belongs to the front end that owns the run, not a command"
         )
@@ -362,6 +362,13 @@ async def test_the_commands_a_front_end_without_a_screen_can_run(tmp_path: Path)
         assert review.shown == "/code-review the parser"
         assert review.prompt.startswith("Review the uncommitted changes") and "the parser" in review.prompt
         assert "git diff HEAD" in review.prompt and "daemon spawn" in review.prompt
+
+        background = listed["/bgagent"].handler(PlainCommandContext(argument="implement a cache", level="safe"))
+        assert isinstance(background, TurnCommandResult)
+        assert background.shown == "/bgagent implement a cache"
+        assert "spawn --name BG_NAME --permission safe" in background.prompt
+        assert background.prompt.endswith("implement a cache")
+        assert listed["/bgagent"].when_busy == "queue"
 
         host = Host()
         answered = await listed["/title"].handler(PlainCommandContext(argument="x", host=host))

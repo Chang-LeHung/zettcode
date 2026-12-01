@@ -1478,6 +1478,7 @@ def test_the_suites_list_of_the_agents_plugins_is_what_the_sdk_publishes():
     assert dict(external) == outside
     assert [name for name, _ in external] == sorted(outside), "listed in the order the loader sorts them"
     assert set(owners) == {
+        "zettcode-commands",
         "zettcode-sdk",
         "zettcode-skills",
         "zettcode-mcp",

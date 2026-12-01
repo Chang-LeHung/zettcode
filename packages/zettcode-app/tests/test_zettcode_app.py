@@ -585,6 +585,9 @@ def rows_and_commands(
     # `/code-review` is the SDK's plain command now: it has no rows, so it is activated outside the TUI loop.
     commandline = CommandLine()
     commandline.activate(ctx)
+    from zettcode.commands.bgagent import BackgroundAgent
+
+    BackgroundAgent().activate(ctx)
     for region, side, builder in extra:
         getattr(ctx.tui, f"register_{region}_{side}")(builder)
     for region, side, name, builder in override:
@@ -1351,6 +1354,21 @@ def _text_of(message: object) -> str:
     if isinstance(content, str):
         return content
     return "".join(str(getattr(part, "text", "")) for part in content)
+
+
+async def test_bgagent_runs_the_daemon_handoff_as_a_turn():
+    app = build_app([])
+    harness = _harness(app)
+    typed = "/bgagent implement a cache and test it"
+
+    await _type_command(app, harness, typed)
+
+    assert any(entry.kind == "user" and entry.text == typed for entry in app.transcript.entries)
+    read = _text_of(app.agent.runtime.client.messages[-1])
+    assert read.startswith(f"{typed}\n\nDelegate the task below to a background daemon")
+    assert f"{CodeReview.command()} spawn --name BG_NAME --permission" in read
+    assert read.endswith("implement a cache and test it")
+    assert "`/bgagent`" in help_text(app.commands)
 
 
 async def test_code_review_runs_a_turn_that_asks_for_a_review_of_the_change():
@@ -10025,7 +10043,7 @@ async def test_every_command_the_shell_runs_beside_a_request_is_one_that_cannot_
         "/title",
         "/usage",
     ]
-    assert queued == ["/btw", "/code-review"]
+    assert queued == ["/bgagent", "/btw", "/code-review"]
     # What a running request is built on stays out: the transcript it writes into, the session, and the window
     # its compaction is sized to.
     assert {
