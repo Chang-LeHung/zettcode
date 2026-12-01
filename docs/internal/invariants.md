@@ -26,6 +26,12 @@ invariant breaks, not merely that the code is exercised.
 
 | SSH8 | Text reads stream bounded ranges even in logs larger than 16 MiB; oversized lines return a bounded prefix and a `line truncated` hint, which rendering does not count as file content. Images and whole-file editor reads remain size-bounded. Schemas are generated only for the requested operation and cached per extension, never across transports. | done | SSH `test_findings.py::test_large_logs_stream_small_ranges`, `test_long_line_is_bounded_and_can_be_skipped`, `test_only_requested_schema_is_built_and_serial_mode_survives`; app `test_tool_aliases.py::test_long_remote_line_hint_is_not_counted_as_file_content` |
 
+## Background delegation command
+
+| # | Invariant (what breaks) | Status | Test |
+| --- | --- | --- | --- |
+| BG1 | `/bgagent` is a plain turn preset in both terminal and headless clients, queued behind a running request. Its handler starts no process: it preserves the task and returns instructions for a daemon handoff. The prompt explicitly sets `full` or `safe` (with `ask` mapped to `safe`); denied or unknown levels start no turn, and an empty task is refused. | done | commands `test_bgagent.py`; app `test_zettcode_app.py::test_bgagent_runs_the_daemon_handoff_as_a_turn`; server `test_sdk_plugins.py::test_the_commands_a_front_end_without_a_screen_can_run`; `test_structure.py::test_the_suites_list_of_the_agents_plugins_is_what_the_sdk_publishes` |
+
 ## Terminal and rendering
 
 | # | Invariant (what breaks) | Status | Test |

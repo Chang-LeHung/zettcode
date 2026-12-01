@@ -28,6 +28,7 @@ and `providers`, `/theme ` the palettes, `/model ` the configured models. `Enter
 | `/harness` | The terminal's panel browses harnesses, tools and files; the chat gets the same command's state and its `gen` / `reset` / `use` / `save` / `fork` words. `gen` takes up to 4000 characters (120 shown in the row). | `/harness gen a tool that lists TODOs` |
 | `/btw` | Ask a side question that never joins the conversation. | `/btw what is idempotent here?` |
 | `/code-review` | Review the uncommitted changes; text says what to look for. | `/code-review check error handling` |
+| `/bgagent` | Hand a task to a [background daemon](/guide/daemons#delegate-from-the-conversation). | `/bgagent implement a cache and test it` |
 | `/bash` | Open a full-screen shell over the workspace. See [below](#bash). | `/bash git status` |
 | `/theme` | Choose a palette; the menu previews each. | `/theme nord` |
 | `/pet` | Choose the pet over the conversation. | `/pet whale` |
@@ -51,7 +52,7 @@ you slide; `/context` a page of bars you read.
 Most commands wait until the request in flight ends. These do not: `/help`, `/plugins`, `/context`, `/usage` and
 `/theme` only show something, `/bash` runs your own commands, `/title` writes a name nothing is reading, and
 `/permission`, `/effort` and `/model` change what the next request uses. `/quit` does not wait for the answer, and
-`/btw` and `/code-review` wait their turn. `/new`, `/clear`, `/resume`, `/fork`, `/compact`, `/export` and `/config`
+`/btw`, `/code-review` and `/bgagent` wait their turn. `/new`, `/clear`, `/resume`, `/fork`, `/compact`, `/export` and `/config`
 answer "busy".
 
 ### Carrying on a cut-short request {#continue}

@@ -63,6 +63,7 @@ AGENT_PARTS = tuple(
 #: files.
 EXTERNAL_AGENT_PARTS = (
     ("ask-user", "zettcode.ask_user.plugin:AskUser"),
+    ("bgagent", "zettcode.commands.bgagent:BackgroundAgent"),
     ("daemon-guide", "zettcode.memory.plugin:DaemonGuide"),
     ("files", "zettcode.files.plugin:FileResources"),
     ("harness", "zettcode.jit_harness.plugin:Harness"),
@@ -172,6 +173,7 @@ _OWNER = {
     "turn-line": "zettcode-presenters",
     "usage": "zettcode-commands",
     "context": "zettcode-commands",
+    "bgagent": "zettcode-commands",
     "skills": "zettcode-skills",
     "skill-tool": "zettcode-skills",
     "ask-user": "zettcode-ask-user",
