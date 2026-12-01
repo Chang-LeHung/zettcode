@@ -143,6 +143,53 @@ def test_the_two_languages_show_the_same_examples(name):
     assert used(english) == used(chinese)
 
 
+@pytest.mark.parametrize("prefix", ["docs/sdk", "docs/zh/sdk"])
+def test_rewind_tree_contract_is_documented_in_both_languages(prefix):
+    from dataclasses import fields
+
+    from zettcode.sdk.session import NodeCursor, NodePage, TreeNode
+
+    assert sdk.TreeNode is TreeNode
+    assert sdk.NodeCursor is NodeCursor and sdk.NodePage is NodePage
+    for name in ("reference.md", "sessions.md"):
+        text = (ROOT / prefix / name).read_text(encoding="utf-8")
+        for capability in ("nodes_page(", "node(message_id)", "NodeCursor", "NodePage", "160", "offset", "session_id"):
+            assert capability in text
+    assert next(field for field in fields(TreeNode) if field.name == "created_at").default is None
+    for name in ("reference.md", "sessions.md"):
+        text = (ROOT / prefix / name).read_text(encoding="utf-8")
+        assert "tree()" in text and "rewind(message_id" in text
+        for field in fields(TreeNode):
+            assert field.name in text
+        for error in ("SessionNotFoundError", "ValueError", "SessionBusyError", "SessionLockedError"):
+            assert error in text
+    sessions = (ROOT / prefix / "sessions.md").read_text(encoding="utf-8")
+    message_description = sessions.split("`message: Message | None`", 1)[1].split("`active: bool | None`", 1)[0]
+    exclusion = (
+        "`tree()`、`node()` 和 `nodes_page()` 都隐藏 SYSTEM/AGENT 指令"
+        if "/zh/" in prefix
+        else "`tree()`, `node()` and `nodes_page()` all hide SYSTEM/AGENT instructions"
+    )
+    assert exclusion in message_description
+    assert "`message=None`" in message_description
+    assert ("分页则排除这些节点" if "/zh/" in prefix else "pages exclude them") in message_description
+    examples = blocks(f"{prefix}/sessions.md")
+    assert any(
+        "session.tree()" in source and "node.in_context" in source and "session.rewind(selected.parent_id)" in source
+        for source in examples
+    )
+    reference = (ROOT / prefix / "reference.md").read_text(encoding="utf-8")
+    page_row = next(line for line in reference.splitlines() if "await nodes_page(" in line)
+    assert ("有界对话预览" if "/zh/" in prefix else "bounded conversation previews") in page_row
+    rewind_row = next(line for line in reference.splitlines() if "await rewind(message_id" in line)
+    assert "SessionNotFoundError" in rewind_row and "`bool`" in rewind_row and "False" in rewind_row
+    active_row = next(line for line in reference.splitlines() if line.startswith("| `active` |"))
+    assert "bool \\| None" in active_row and "nodes_page()" in active_row and "node()" in active_row
+    from typing import get_type_hints
+
+    assert get_type_hints(TreeNode)["active"] == bool | None
+
+
 def test_every_public_name_is_documented_in_the_reference():
     for page in ("docs/sdk/reference.md", "docs/zh/sdk/reference.md"):
         text = (ROOT / page).read_text(encoding="utf-8")

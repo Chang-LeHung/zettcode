@@ -23,6 +23,138 @@ def make(tmp_path: Path, **changes) -> zc.Client:
     return zc.Client(config=config_for(tmp_path, **changes))
 
 
+async def test_nodes_page_is_lazy_bounded_and_node_reads_only_selected_original(tmp_path, monkeypatch):
+    from zett_agent.messages import ToolMessage, UserMessage
+
+    wire(monkeypatch, ScriptedModel("answer"))
+    async with make(tmp_path) as client:
+        session = client.session
+        await session.prompt("real prompt")
+        store = client._agent.runtime.persistence
+        await store.append(session.id, "side", UserMessage(content="internal", include_in_messages=False))
+        await store.append(session.id, "tool", ToolMessage(content="x" * 100_000, tool_call_id="call", name="read"))
+        original = store.read
+
+        def forbidden(*args, **kwargs):
+            pytest.fail("initial pagination called full read")
+
+        monkeypatch.setattr(store, "read", forbidden)
+        page = await session.nodes_page(limit=2)
+        assert [node.message.role for node in page.nodes] == ["user", "tool"]
+        assert not page.nodes[0].in_context
+        assert all(node.active is None for node in page.nodes)
+        assert len(page.nodes[-1].message.text) == 160
+        assert page.nodes[-1].message.pictures == ()
+        earlier = await session.nodes_page(cursor=page.cursor, limit=2)
+        assert [node.message.role for node in earlier.nodes] == ["user", "assistant"]
+        assert not {node.id for node in earlier.nodes} & {node.id for node in page.nodes}
+        other = client.sessions.new()
+        with pytest.raises(SessionNotFoundError, match="another session"):
+            await other.nodes_page(cursor=page.cursor)
+        monkeypatch.setattr(store, "read", original)
+        chosen = await session.node(page.nodes[0].id)
+        assert chosen.message.text == "internal" and not chosen.in_context
+        assert await session.node("not-there") is None
+
+
+async def test_nodes_page_filters_instructions_with_bounded_refill(tmp_path, monkeypatch):
+    from zett_agent.messages import AgentMessage, AssistantMessage, SystemMessage, ToolMessage, UserMessage
+
+    wire(monkeypatch, ScriptedModel("answer"))
+    async with make(tmp_path) as client:
+        session = client.session
+        await session.prompt("start")
+        store = client._agent.runtime.persistence
+        expected = []
+        hidden = []
+        for index, message in enumerate(
+            (
+                UserMessage(content="question"),
+                AssistantMessage(content="", tool_calls=[call("read", "r"), call("bash", "b")]),
+                ToolMessage(content="result", tool_call_id="r", name="read"),
+            )
+        ):
+            hidden.append(await store.append(session.id, str(index), SystemMessage(content="instructions")))
+            expected.append(await store.append(session.id, str(index), message))
+        for index in range(20):
+            instruction = SystemMessage if index % 2 else AgentMessage
+            hidden.append(await store.append(session.id, str(index), instruction(content="latest instructions")))
+        original = store.read
+        monkeypatch.setattr(store, "read", lambda *args: pytest.fail("pagination must not read full history"))
+        page = await session.nodes_page(limit=3)
+        assert page.nodes == () and page.cursor is not None
+        nodes = list(page.nodes)
+        while page.cursor is not None:
+            page = await session.nodes_page(cursor=page.cursor, limit=3)
+            nodes[0:0] = page.nodes
+        assert len({node.id for node in nodes}) == len(nodes)
+        assert set(expected) <= {node.id for node in nodes}
+        assert not set(hidden) & {node.id for node in nodes}
+        assert all(node.active is None for node in nodes)
+        assert next(node for node in nodes if node.id == expected[1]).message.text == "[read, bash]"
+        monkeypatch.setattr(store, "read", original)
+        for identity in hidden:
+            assert (await session.node(identity)).message is None
+
+
+async def test_nodes_page_unknown_envelope_kind_is_conservative_preview(tmp_path):
+    import json
+    from dataclasses import asdict
+
+    from zett_agent.storage import MessageKind
+
+    async with make(tmp_path) as client:
+        session = client.session
+        session.path.parent.mkdir(parents=True, exist_ok=True)
+        future_kind = max(int(kind) for kind in MessageKind) + 1
+        from zett_agent.extensions.events import MessageTiming
+
+        session.path.write_text(
+            json.dumps(
+                {
+                    "kind": "message",
+                    "id": "future",
+                    "parent": None,
+                    "request_id": "r",
+                    "session_id": session.id,
+                    "timing": asdict(MessageTiming.instant()),
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "message": [{"kind": future_kind, "data": {"content": "future text"}}],
+                },
+                default=str,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        page = await session.nodes_page()
+        assert len(page.nodes) == 1
+        assert page.nodes[0].message.role == "unknown"
+        assert page.nodes[0].message.text == "future text"
+        assert page.nodes[0].active is None
+
+
+async def test_rewind_same_head_and_empty_root_do_not_write_or_install(tmp_path, monkeypatch):
+    wire(monkeypatch, ScriptedModel("answer"))
+    async with make(tmp_path) as client:
+        session = client.session
+        await session.prompt("question")
+        store = client._agent.runtime.persistence
+        head = store.read(session.id).head_id
+        before = session.path.read_bytes()
+        install = client._agent.install_session
+        monkeypatch.setattr(client._agent, "install_session", lambda *args: pytest.fail("no-op installed context"))
+        assert await session.rewind(head) is False
+        assert session.path.read_bytes() == before
+        assert not client.busy
+        monkeypatch.setattr(client._agent, "install_session", install)
+        assert await session.rewind(None) is True
+        before = session.path.read_bytes()
+        monkeypatch.setattr(client._agent, "install_session", lambda *args: pytest.fail("empty root installed context"))
+        assert await session.rewind(None) is False
+        assert session.path.read_bytes() == before
+        assert not client.busy
+
+
 # -- several conversations ------------------------------------------------------------------------
 
 
@@ -363,6 +495,143 @@ async def test_a_user_message_in_history_carries_its_pictures_back(tmp_path, mon
 
 
 # -- naming, forking, exporting -------------------------------------------------------------------
+
+
+async def test_rewind_keeps_same_session_tree_and_reseeds_context(tmp_path, monkeypatch):
+    model = wire(monkeypatch, ScriptedModel("first answer", "old answer", "new answer"))
+    async with make(tmp_path) as client:
+        session = client.session
+        await session.prompt("shared question")
+        await session.prompt("abandoned question")
+        nodes = await session.tree()
+        users = [node for node in nodes if node.message and node.message.role == "user"]
+        await session.rewind(users[1].parent_id)
+        assert client.session.id == session.id and not client.busy
+        assert [m.text for m in await session.history() if m.role == "user"] == ["shared question"]
+        assert len(await session.tree()) == len(nodes)
+        from zettcode.engine.storage import SessionStore
+
+        persistence = client._agent.runtime.persistence
+        fresh = SessionStore(persistence.root, workspace=client.workspace)
+        assert fresh.read(session.id).head_id == users[1].parent_id
+        await session.prompt("different question")
+        assert "abandoned question" not in str(model.requests[2].messages)
+        assert "shared question" in str(model.requests[2].messages)
+        assert any(not node.active for node in await session.tree())
+        await session.rewind(None)
+        assert await session.history() == []
+
+
+async def test_tree_marks_side_requests_out_of_context_and_defaults_for_old_constructors(tmp_path, monkeypatch):
+    from zett_agent.messages import UserMessage
+
+    from zettcode.sdk.session import TreeNode
+
+    wire(monkeypatch, ScriptedModel("answer"))
+    async with make(tmp_path) as client:
+        session = client.session
+        await session.prompt("hello")
+        await client._agent.runtime.persistence.append(
+            session.id, "side", UserMessage(content="internal recap prompt", include_in_messages=False)
+        )
+        nodes = await session.tree()
+        assert all(node.in_context for node in nodes[:-1] if node.message and node.message.role == "user")
+        assert nodes[-1].message.role == "user" and not nodes[-1].in_context
+        assert TreeNode("legacy", None, None, False).in_context is True
+        assert TreeNode("legacy", None, None, False).created_at is None
+
+
+async def test_tree_propagates_stored_message_timestamps_on_active_and_old_branches(tmp_path, monkeypatch):
+    from zettcode.engine.storage import SessionStore
+
+    wire(monkeypatch, ScriptedModel("old answer", "new answer"))
+    async with make(tmp_path) as client:
+        session = client.session
+        await session.prompt("old question")
+        await session.rewind(None)
+        await session.prompt("new question")
+        persistence = client._agent.runtime.persistence
+        stored = SessionStore(persistence.root, workspace=client.workspace).read(session.id)
+        nodes = await session.tree()
+
+        assert {node.active for node in nodes} == {True, False}
+        assert {node.message.role for node in nodes if node.message} == {"user", "assistant"}
+        assert {node.id: node.created_at for node in nodes} == {line.id: line.created_at for line in stored.messages}
+        assert all(node.created_at is not None and node.created_at.utcoffset().total_seconds() == 0 for node in nodes)
+
+
+async def test_tree_empty_and_corrupt_sessions(tmp_path, monkeypatch):
+    wire(monkeypatch, ScriptedModel("answer"))
+    async with make(tmp_path) as client:
+        session = client.session
+        assert await session.tree() == []
+        await session.prompt("hello")
+        session.path.write_text('{"type":"message","parent":"missing"}\n{}\n', encoding="utf-8")
+        with pytest.raises(SessionNotFoundError, match="Cannot read session"):
+            await session.tree()
+
+
+async def test_rewind_cancellation_waits_for_worker_installs_head_and_releases_slot(tmp_path, monkeypatch):
+    from threading import Event
+
+    wire(monkeypatch, ScriptedModel("answer"))
+    async with make(tmp_path) as client:
+        session = client.session
+        await session.prompt("hello")
+        entered, release = Event(), Event()
+        persistence = client._agent.runtime.persistence
+        original = persistence.rewind
+        install = client._agent.install_session
+        installed = []
+
+        def record_install(stored):
+            installed.append(stored)
+            install(stored)
+
+        monkeypatch.setattr(client._agent, "install_session", record_install)
+
+        def blocked(session_id, head_id):
+            entered.set()
+            assert release.wait(5)
+            return original(session_id, head_id)
+
+        monkeypatch.setattr(persistence, "rewind", blocked)
+        task = asyncio.create_task(session.rewind(None))
+        try:
+            assert await asyncio.to_thread(entered.wait, 5)
+            task.cancel()
+            await asyncio.sleep(0)
+            assert client.busy
+        finally:
+            release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(task, 5)
+        assert not client.busy
+        assert client._agent.runtime.persistence.read(session.id).head_id is None
+        assert await session.history() == []
+        assert installed and installed[-1].session.head_id is None
+        assert client.usage.requests == 0
+
+
+async def test_rewind_refuses_busy_and_locked_sessions(tmp_path, monkeypatch):
+    wire(monkeypatch, ScriptedModel("answer"))
+    async with make(tmp_path) as client:
+        await client.prompt("hello")
+        session = client.session
+        nodes = await session.tree()
+        run = session.prompt("busy")
+        client._claim(run)
+        try:
+            with pytest.raises(SessionBusyError):
+                await session.rewind(nodes[0].id)
+        finally:
+            client._release(run)
+            await run.aclose()
+        async with zc.Client(config=config_for(tmp_path), resume=session.id) as other:
+            assert other.session.locked
+            with pytest.raises(SessionLockedError):
+                await other.session.rewind(None)
+            assert not other.busy
 
 
 async def test_renaming_stores_the_trimmed_title_and_shows_it_on_the_handle(tmp_path, monkeypatch):

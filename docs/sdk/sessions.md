@@ -127,6 +127,64 @@ await attempt_b.prompt("refactor with attrs")
 
 This is the way to try two approaches from one understanding. The context the fork starts with is the one the model has, so a compacted conversation forks as compacted. Forking an empty session raises `SessionNotFoundError`.
 
+## Rewinding {#rewinding}
+
+For a large history, use `await session.nodes_page(cursor=None, limit=50)` rather than `tree()`.
+It returns a frozen `NodePage`: `nodes: tuple[TreeNode, ...]` in chronological file order, and
+`cursor: NodeCursor | None` for the earlier page. Start with the recent page; fetch earlier pages only as needed.
+The frozen `NodeCursor` contains `session_id: str` and `offset: int`, an exclusive byte boundary. Passing it to
+another session is refused; subsequent appends are excluded. `None` means no earlier records remain.
+Limits are 1–200 visible messages; SYSTEM/AGENT instructions are excluded. Refilling reads at most three raw pages
+per call, so partial or empty `nodes` can still have a non-None cursor: continue from that cursor, not from the
+number of nodes. Blank lines, headers, head selections and compaction records are skipped; messages
+from all branches, including compacted-away and side messages, remain available. An unwritten/empty file returns
+an empty page without a header check or full-session read. An invalid final record is tolerated; earlier corruption
+is reported when reached. These are append-only-file cursors: reopen after a file is replaced or shortened.
+
+Page `message` values contain at most 160 characters of preview, not full tool results, images or tool-call payloads.
+`active=None` means unknown (no branch scan); `in_context` is replay eligibility, not current branch membership.
+Use `await session.node(message_id)` for the original `TreeNode | None` at confirmation; it may parse the full log
+but decodes only the selected message. `nodes_page()` and `node()` do not activate or mutate a session, need no lock,
+and raise `SessionNotFoundError` for read/cursor failures or `ClientClosedError` after client close.
+Opening the terminal picker reads at most three SDK pages. Without an included user prompt it opens with no
+selection and an Up-to-load-older hint while a cursor remains; only exhausted history reports no user prompts.
+The SDK pages still include conversation roles and side messages for other consumers. The terminal filters each batch
+and displays only `role="user"` nodes with `in_context=True`, including old branches and compacted-away prompts.
+Assistant, tool, unknown and side messages are omitted from the picker. An empty filtered batch does not exhaust its
+cursor. Confirmation selects before the user and may replay the full branch.
+`NodePage` and `NodeCursor` are exported from `zettcode.sdk` and `zettcode.sdk.session`.
+
+`tree()` returns every raw message node in file order, including old branches, without taking a lock. A new,
+unwritten session returns `[]`; a corrupt or unreadable file raises `SessionNotFoundError`.
+
+```python
+nodes = await session.tree()
+prompts = [node for node in nodes if node.in_context and node.message and node.message.role == "user"]
+selected = prompts[-1]
+await session.rewind(selected.parent_id)
+await session.prompt(selected.message.text + " Try a different approach.")
+```
+
+`rewind(message_id)` selects the context **after** that node; pass a user prompt's `parent_id` to select before it,
+or `None` for the empty root. It keeps the same session ID, retains all branches and checkpoints, and persists the
+selection even without another prompt. Only checkpoints on the selected ancestry apply. Files and shell actions
+are not undone. Returns `True` when changed, or `False` when already at that head (including the empty root),
+without another head record or context reinstall. Unlike the terminal's user-only `/rewind` picker, the SDK accepts
+arbitrary raw node boundaries (subject to tool safety) and does not manage a composer draft.
+
+Each frozen `TreeNode` (also exported as `zettcode.sdk.TreeNode`) has `id: str`, `parent_id: str | None`,
+`message: Message | None` (`tree()`, `node()` and `nodes_page()` all hide SYSTEM/AGENT instructions;
+`tree()` and `node()` retain their nodes with `message=None`, while pages exclude them and return bounded conversation previews), `active: bool | None`
+(on the selected ancestry for `tree()`, unknown for pages/`node()`), `in_context: bool` (the raw message's `include_in_messages` flag; defaults to `True` when constructed),
+and `created_at: datetime | None` (the stored message's UTC creation time; defaults to `None` when constructed
+without a timestamp).
+Side requests such as `/btw` and recap have `in_context=False` and are not editable conversation prompts.
+`rewind()` raises `ValueError` for unknown IDs, missing stored sessions, or incomplete/malformed tool boundaries,
+`SessionNotFoundError` if activation cannot read the session, `SessionBusyError` during a run,
+`SessionLockedError` if another process owns the session, and
+`ClientClosedError` after closing the client. File failures can raise `OSError`. `tree()` also raises
+`ClientClosedError` after closing the client.
+
 ## Exporting
 
 ```python
@@ -254,6 +312,8 @@ async with zc.Client(".") as client:
 | `history(full=False)` | async | The messages the model works with; the whole conversation with `full=True`. |
 | `rename(title)`, `name_it()` | async | Give it a name. |
 | `fork()` | async | Copy the context into a new session. |
+| `tree()` | async | All raw nodes and branches as `TreeNode` values; `[]` if unwritten. |
+| `rewind(message_id)` | async | Select after a node, or the empty root with `None`, in this session. |
 | `export(path)` | async | Write an HTML page. |
 | `context()`, `compact()` | async | Measure, and summarize now. |
 | `resumable()`, `resume()`, `resume_stream()` | async / sync | Pick up an interrupted request. |

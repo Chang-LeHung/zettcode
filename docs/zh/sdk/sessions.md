@@ -127,6 +127,57 @@ await attempt_b.prompt("refactor with attrs")
 
 这是从同一份理解出发尝试两种做法的方式。分叉得到的上下文就是模型手上的那一份，所以已压缩的对话分叉出来也是已压缩的。对空会话分叉会抛出 `SessionNotFoundError`。
 
+## 回退 {#rewinding}
+
+历史很长时，使用 `await session.nodes_page(cursor=None, limit=50)`，不要先调用 `tree()`。
+返回冻结的 `NodePage`：`nodes: tuple[TreeNode, ...]` 按文件时间顺序排列，`cursor: NodeCursor | None`
+指向更早一页。首次只读最近一页，需要时再向前加载。冻结的 `NodeCursor` 包含 `session_id: str` 和
+`offset: int`，表示不包含该位置的字节边界；不能交给另一个会话使用，后续追加的消息也不会进入旧游标的分页。
+`None` 表示没有更早的记录。每页允许 1–200 条可见消息，排除 SYSTEM/AGENT 指令。每次调用最多读取三页原始
+记录来补足数量，因此不足一页甚至空 `nodes` 仍可能带非空游标；应按游标继续加载，不能用行数判断读完。
+空行、会话头、head 选择和压缩记录会跳过；所有分支的
+原始消息都可读取，包括被压缩的旧消息和旁路消息。未写入或空文件返回空页，不检查会话头，也不完整读取会话。
+损坏的最后一条记录会容忍；更早的损坏在读到时才报错。游标用于只追加的文件，文件替换或缩短后请重新打开。
+
+分页中的 `message` 最多包含 160 字符预览，不携带完整工具结果、图片或工具调用参数。`active=None` 表示未知
+（没有扫描分支）；`in_context` 表示可重放性，不是当前分支成员关系。确认时使用 `await session.node(message_id)`
+取得原始 `TreeNode | None`；它可以完整解析日志，但只解码所选消息。`nodes_page()` 和 `node()` 不激活或修改
+会话，不需要锁；读取或游标错误抛 `SessionNotFoundError`，client 关闭后抛 `ClientClosedError`。
+终端面板打开时最多读取三页 SDK 分页；没有用户提问但仍有游标时，不选中任何行，提示按 Up 加载更早历史。
+只有读完才提示没有用户提问。SDK 分页仍为其他调用方保留对话角色和旁路消息；终端对每批结果过滤，
+只显示 `role="user"` 且 `in_context=True` 的节点，包括旧分支和被压缩的提问。助手、工具、未知角色和旁路消息均不显示。
+过滤后没有提问不代表游标已读完。确认后回到提问之前，可以完整重放分支。
+`NodePage` 和 `NodeCursor` 从 `zettcode.sdk`
+和 `zettcode.sdk.session` 导出。
+
+`tree()` 按文件顺序返回所有原始消息节点，包括旧分支，不需要锁。尚未写入的新会话返回 `[]`；文件损坏或
+无法读取时抛 `SessionNotFoundError`。
+
+```python
+nodes = await session.tree()
+prompts = [node for node in nodes if node.in_context and node.message and node.message.role == "user"]
+selected = prompts[-1]
+await session.rewind(selected.parent_id)
+await session.prompt(selected.message.text + " 换一种思路试试。")
+```
+
+`rewind(message_id)` 选定这个节点**之后**的上下文；传用户提问的 `parent_id` 就回到提问之前，传 `None`
+则回到空起点。会话 id 不变，所有分支和压缩摘要保留，即使不再发提问，选择也会保存。只有边界在所选祖先链上
+的摘要才生效。文件修改和 shell 操作不会撤销。改变位置时返回 `True`；已在该位置（包括空起点）时返回 `False`，
+不再追加 head 记录或重新安装上下文。终端 `/rewind` 只接受用户提问；SDK 仍接受任意原始节点边界（需要通过工具安全检查），不管理输入框草稿。
+
+冻结的 `TreeNode`（也从 `zettcode.sdk.TreeNode` 导出）包含 `id: str`、`parent_id: str | None`、
+`message: Message | None`（`tree()`、`node()` 和 `nodes_page()` 都隐藏 SYSTEM/AGENT 指令；
+`tree()` 和 `node()` 保留节点但令 `message=None`，分页则排除这些节点，返回有界对话预览）、`active: bool | None`（`tree()` 表示
+是否在所选祖先链上，分页和 `node()` 中未知）和
+`in_context: bool`（原始消息的 `include_in_messages` 标记；构造时默认 `True`），以及
+`created_at: datetime | None`（已存储消息的 UTC 创建时间；构造时不传时间戳则默认 `None`）。`/btw`、recap 等旁路请求的
+`in_context=False`，不是可编辑的对话提问。
+`rewind()` 对未知 id、没有已存储内容的会话、不完整或错误的工具批次边界抛 `ValueError`；激活时无法读取会话抛
+`SessionNotFoundError`，运行中抛 `SessionBusyError`，会话被其他进程占用时抛 `SessionLockedError`，
+client 关闭后抛 `ClientClosedError`。
+文件操作失败可能抛 `OSError`。`tree()` 在 client 关闭后也抛 `ClientClosedError`。
+
 ## 导出
 
 ```python
@@ -257,6 +308,8 @@ async with zc.Client(".") as client:
 | `history(full=False)` | 异步 | 模型使用的消息;`full=True` 时为整段对话。 |
 | `rename(title)`、`name_it()` | 异步 | 给它起名字。 |
 | `fork()` | 异步 | 把上下文复制到新会话。 |
+| `tree()` | 异步 | 所有分支的原始节点，返回 `TreeNode`；尚未写入时为 `[]`。 |
+| `rewind(message_id)` | 异步 | 在本会话中选定节点之后；`None` 表示空起点。 |
 | `export(path)` | 异步 | 写出 HTML 页面。 |
 | `context()`、`compact()` | 异步 | 度量，以及立即总结。 |
 | `resumable()`、`resume()`、`resume_stream()` | 异步 / 同步 | 接续被中断的请求。 |

@@ -289,6 +289,10 @@ def remove_model(name, *, path=None) -> tuple[ModelInfo, ...]: ...
 | 方法 | 返回 | 抛出 |
 | --- | --- | --- |
 | `await history()` | `list[Message]` | `SessionNotFoundError` |
+| `await nodes_page(cursor=None, limit=50)` | `NodePage`；最近或更早一页的有界对话预览，包含所有分支 | 读取/游标/数量错误抛 `SessionNotFoundError`，`ClientClosedError` |
+| `await node(message_id)` | 原始 `TreeNode \| None`；允许完整读取日志 | `SessionNotFoundError`、`ClientClosedError` |
+| `await tree()` | `list[TreeNode]`；首次请求存储前返回 `[]` | 文件损坏或不可读时抛 `SessionNotFoundError`；`ClientClosedError` |
+| `await rewind(message_id: str \| None)` | `bool`；选定节点之后或空起点；已在该位置时返回 `False`，不写入或重新安装上下文 | `ValueError`、激活时的 `SessionNotFoundError`、`SessionBusyError`、`SessionLockedError`、`ClientClosedError`、`OSError` |
 | `await rename(title)` | `str` | `ValueError`、`SessionLockedError`、`SessionBusyError` |
 | `await name_it()` | `str \| None` | — |
 | `await fork()` | `Session` | `SessionNotFoundError`、`SessionBusyError` |
@@ -297,6 +301,31 @@ def remove_model(name, *, path=None) -> tuple[ModelInfo, ...]: ...
 | `await compact()` | `Compaction \| None` | `NothingToDoError`、`SessionLockedError`、`SessionBusyError` |
 
 见[会话](./sessions)。
+
+### `TreeNode`
+
+`zettcode.sdk.session` 中的冻结 dataclass，也从 `zettcode.sdk.TreeNode` 导出。
+
+| 字段 | 类型 | 含义 |
+| --- | --- | --- |
+| `id` | `str` | 原始消息节点 id。 |
+| `parent_id` | `str \| None` | 前一个节点；`None` 表示空起点。 |
+| `message` | `Message \| None` | 公开消息；隐藏消息或系统消息为 `None`。 |
+| `active` | `bool \| None` | `tree()` 中表示所选祖先链成员；`nodes_page()` 和 `node()` 中未知（`None`）。 |
+| `in_context` | `bool` | 原始消息的 `include_in_messages` 标记；`/btw`、recap 等旁路请求为 `False`。构造时默认 `True`。 |
+| `created_at` | `datetime \| None` | 已存储消息的创建时间，使用 UTC。构造时不传时间戳则默认 `None`。 |
+
+### `NodePage` 和 `NodeCursor`
+
+冻结 dataclass，从 `zettcode.sdk` 和 `zettcode.sdk.session` 导出。
+`NodePage.nodes: tuple[TreeNode, ...]` 保存按文件顺序排列的原始预览（文字最多 160 字符，不携带图片或完整工具结果）。
+SYSTEM/AGENT 指令不返回；`limit` 计算可见节点。每次最多读取三页原始记录补足数量，空页或不足一页仍可能带游标。
+`NodePage.cursor: NodeCursor | None` 指向更早记录；只有 `None` 表示分页结束。`NodeCursor.session_id: str` 捕获会话，
+`NodeCursor.offset: int` 是只追加文件中不包含该位置的字节边界。需要时才用 `nodes_page(cursor=page.cursor)`
+读取更早页；新追加的消息不会进入旧游标。无需完整读取、检查会话头或扫描分支。`in_context` 是可重放性，不是当前
+分支成员关系。确认时 `node(message_id)` 取得原文，允许完整解析文件；`tree()` 保留完整树接口。
+SDK 分页保留对话角色和旁路消息；终端 `/rewind` 对每批结果过滤，只显示 `role="user"` 且 `in_context=True`
+的节点，包括旧分支和已压缩的提问。过滤后为空时仍保留游标。
 
 ### `RunStream`
 

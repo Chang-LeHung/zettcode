@@ -91,6 +91,193 @@ def appended(message, *, usage: ModelUsage | None = None) -> MessageAppendedEven
 # -- the file format and the tree -------------------------------------------
 
 
+async def test_rewind_same_head_and_empty_root_are_validated_noops(tmp_path):
+    store = SessionStore(tmp_path)
+    head = await store.append("s1", "r1", UserMessage(content="one"))
+    before = store.session_path("s1").read_bytes()
+    assert store.rewind("s1", head) is False
+    assert store.session_path("s1").read_bytes() == before
+    assert store.rewind("s1", None) is True
+    before = store.session_path("s1").read_bytes()
+    assert store.rewind("s1", None) is False
+    assert store.session_path("s1").read_bytes() == before
+
+
+@pytest.mark.parametrize("partial_result", [False, True])
+async def test_rewind_incomplete_current_head_is_an_undecoded_noop(tmp_path, partial_result):
+    store = SessionStore(tmp_path)
+    await store.append("s1", "r", UserMessage(content="run tools"))
+    head = await store.append(
+        "s1",
+        "r",
+        AssistantMessage(
+            content="",
+            tool_calls=[ToolCall(id="a", name="bash", arguments={}), ToolCall(id="b", name="bash", arguments={})],
+        ),
+    )
+    if partial_result:
+        head = await store.append("s1", "r", ToolMessage(content="a done", tool_call_id="a", name="bash"))
+    before = store.session_path("s1").read_bytes()
+    reader = SessionStore(tmp_path)
+    session = reader.read("s1")
+    assert not any(line.message.decoded for line in session.messages)
+    assert reader.rewind("s1", head) is False
+    assert store.session_path("s1").read_bytes() == before
+    assert reader.read("s1").head_id == head
+    assert not any(line.message.decoded for line in session.messages)
+
+
+async def test_rewind_is_durable_and_keeps_every_branch_and_checkpoint(tmp_path):
+    store = SessionStore(tmp_path)
+    first = await store.append("s1", "r1", UserMessage(content="one"))
+    answer = await store.append("s1", "r1", AssistantMessage(content="answer"))
+    await store.checkpoint("s1", _summary("summary"), answer, 0)
+    last = await store.append("s1", "r2", UserMessage(content="two"))
+    before = store.session_path("s1").read_bytes()
+    store.rewind("s1", first)
+    assert store.session_path("s1").read_bytes().startswith(before)
+    fresh = SessionStore(tmp_path)
+    assert fresh.read("s1").head_id == first
+    assert fresh.read("s1").active()[0] is None
+    assert len(fresh.read("s1").messages) == 3
+    fork = await store.append("s1", "r3", UserMessage(content="different"))
+    assert store.read("s1").message(fork).parent == first
+    store.rewind("s1", last)
+    assert store.read("s1").active()[0].parent == answer
+    store.rewind("s1", None)
+    assert SessionStore(tmp_path).read("s1").branch() == ()
+    root = await store.append("s1", "r4", UserMessage(content="fresh"))
+    assert store.read("s1").message(root).parent is None
+    assert len(store.read("s1").messages) == 5
+
+
+async def test_rewind_syncs_flushed_writable_handle_before_cache_update(tmp_path, monkeypatch):
+    import os
+
+    store = SessionStore(tmp_path)
+    first = await store.append("s1", "r", UserMessage(content="one"))
+    await store.append("s1", "r", AssistantMessage(content="two"))
+    original_open = Path.open
+    opened = []
+    synced = []
+
+    def track_open(path, *args, **kwargs):
+        handle = original_open(path, *args, **kwargs)
+        opened.append(handle)
+        return handle
+
+    def sync(fd):
+        handle = next(handle for handle in opened if not handle.closed and handle.fileno() == fd)
+        assert handle.writable()
+        assert _lines(store, "s1")[-1]["head_id"] == first
+        synced.append(fd)
+
+    monkeypatch.setattr(Path, "open", track_open)
+    monkeypatch.setattr(os, "fsync", sync)
+    store.rewind("s1", first)
+    assert len(synced) == 1
+    assert store.read("s1").head_id == first
+    await store.append("s1", "r", UserMessage(content="new"))
+    assert len(synced) == 1, "ordinary appends flush without syncing"
+
+
+async def test_on_state_reads_one_worker_snapshot_for_global_compaction_version(tmp_path, monkeypatch):
+    from threading import get_ident
+
+    store = SessionStore(tmp_path)
+    first = await store.append("s1", "r", UserMessage(content="one"))
+    answer = await store.append("s1", "r", AssistantMessage(content="two"))
+    await store.checkpoint("s1", _summary("summary"), answer, 0)
+    store.rewind("s1", first)
+    original = store.read
+    threads = []
+
+    def read(session_id):
+        threads.append(get_ident())
+        return original(session_id)
+
+    monkeypatch.setattr(store, "read", read)
+    restored = context()
+    await store.on_state(restored)
+    assert len(threads) == 1 and threads[0] != get_ident()
+    assert store._requests[restored].checkpoint_version == 1
+
+
+@pytest.mark.parametrize("newline", [True, False])
+async def test_head_selection_parses_in_incremental_and_complete_tails(tmp_path, newline):
+    from zettcode.engine.storage.records import HeadLine
+
+    store = SessionStore(tmp_path)
+    first = await store.append("s1", "r", UserMessage(content="one"))
+    await store.append("s1", "r", AssistantMessage(content="two"))
+    reader = SessionStore(tmp_path)
+    reader.read("s1")
+    path = store.session_path("s1")
+    line = HeadLine(head_id=first, created_at=now()).model_dump_json()
+    with path.open("a") as handle:
+        handle.write(line + ("\n" if newline else ""))
+    assert reader.read("s1").head_id == first
+    assert SessionStore(tmp_path).read("s1").head_id == first
+    with pytest.raises(ValueError, match="Unknown head"):
+        store.rewind("s1", "unknown")
+
+
+async def test_rewind_rejects_incomplete_and_malformed_tool_batches_without_writing(tmp_path):
+    store = SessionStore(tmp_path)
+    user = await store.append("s1", "r", UserMessage(content="run tools"))
+    assistant = await store.append(
+        "s1",
+        "r",
+        AssistantMessage(
+            content="",
+            tool_calls=[ToolCall(id="a", name="bash", arguments={}), ToolCall(id="b", name="bash", arguments={})],
+        ),
+    )
+    partial = await store.append("s1", "r", ToolMessage(content="a done", tool_call_id="a", name="bash"))
+    complete = await store.append("s1", "r", ToolMessage(content="b done", tool_call_id="b", name="bash"))
+    before = store.session_path("s1").read_bytes()
+    for boundary in (assistant, partial):
+        with pytest.raises(ValueError, match="incomplete tool batch"):
+            store.rewind("s1", boundary)
+    assert store.session_path("s1").read_bytes() == before
+    store.rewind("s1", complete)
+    store.rewind("s1", user)
+    orphan = await store.append("s1", "r", ToolMessage(content="orphan", tool_call_id="x", name="bash"))
+    store.rewind("s1", user)
+    with pytest.raises(ValueError, match="malformed tool results"):
+        store.rewind("s1", orphan)
+    store.rewind("s1", user)
+    duplicate = await store.append(
+        "s1",
+        "r",
+        AssistantMessage(
+            content="",
+            tool_calls=[ToolCall(id="a", name="bash", arguments={}), ToolCall(id="a", name="bash", arguments={})],
+        ),
+    )
+    store.rewind("s1", user)
+    with pytest.raises(ValueError, match="duplicate tool calls"):
+        store.rewind("s1", duplicate)
+    await store.checkpoint("s1", _summary("hides a partial batch"), duplicate, 0)
+    with pytest.raises(ValueError, match="duplicate tool calls"):
+        store.rewind("s1", duplicate)
+
+
+async def test_compaction_after_rewind_uses_global_version_but_branch_boundary(tmp_path):
+    store = SessionStore(tmp_path)
+    first = await store.append("s1", "r", UserMessage(content="one"))
+    last = await store.append("s1", "r", AssistantMessage(content="two"))
+    await store.checkpoint("s1", _summary("old"), last, 0)
+    store.rewind("s1", first)
+    ctx = context()
+    await store.on_state(ctx)
+    await store.on_event(
+        ctx, CompactionEvent(summary="new", compressed_from=1, compressed_to=1, kept_from=2, kept_to=1)
+    )
+    assert store.read("s1").active()[0].version == 2
+    assert store.read("s1").active()[0].parent == first
+
+
 def test_the_file_reads_back_a_tree_and_its_writer_bookkeeping(tmp_path: Path):
     store = SessionStore(tmp_path)
     store._append_line("s1", _header("s1"))

@@ -31,6 +31,7 @@ import inspect
 from collections.abc import AsyncGenerator, Callable, Generator, Mapping, Sequence
 from contextlib import aclosing
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
 from types import TracebackType
 from typing import TYPE_CHECKING, Any, TypeAlias, cast
@@ -79,7 +80,36 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
 
     from .client import Client
 
-__all__ = ["Prompt", "RunStream", "Session"]
+__all__ = ["NodeCursor", "NodePage", "Prompt", "RunStream", "Session", "TreeNode"]
+
+
+@dataclass(frozen=True, slots=True)
+class NodeCursor:
+    """Exclusive byte boundary in one append-only session file."""
+
+    session_id: str
+    offset: int
+
+
+@dataclass(frozen=True, slots=True)
+class NodePage:
+    """Bounded previews in file order; cursor is the exclusive boundary for earlier records."""
+
+    nodes: tuple[TreeNode, ...]
+    cursor: NodeCursor | None
+
+
+@dataclass(frozen=True, slots=True)
+class TreeNode:
+    """A stored conversation node, across all branches (not a compaction summary)."""
+
+    id: str
+    parent_id: str | None
+    message: Message | None
+    active: bool | None
+    in_context: bool = True
+    created_at: datetime | None = None
+
 
 #: What a prompt is: text, or text and images in the order they should be read.
 Prompt: TypeAlias = "str | Sequence[str | Image]"
@@ -1072,6 +1102,188 @@ class Session:
         except (ValueError, OSError) as error:
             raise SessionNotFoundError(str(error)) from error
         return client._handle(new_id)
+
+    async def nodes_page(self, *, cursor: NodeCursor | None = None, limit: int = 50) -> NodePage:
+        """Read recent conversation messages, then earlier pages on demand (all branches).
+
+        SYSTEM/AGENT instructions are excluded; the limit counts visible messages.
+        Refilling reads at most three raw pages per call, so a partial or empty page
+        can still have an earlier cursor. Only a None cursor means exhaustion.
+        Unknown envelope kinds remain conservative ``unknown`` previews.
+
+        Message text is a bounded preview, not a full tool result or editable prompt.
+        ``active`` is unknown (None): no branch scan is performed. ``in_context``
+        describes replay eligibility, not membership of the currently selected branch.
+        The immutable cursor captures this session and an exclusive byte offset;
+        later appends are not included when following it. Unwritten sessions are empty.
+        """
+        self._client._check_open()
+        session_id = self.id
+
+        def load() -> NodePage:
+            from zettcode.engine.storage.pages import NodeCursor as StorageCursor
+            from zettcode.engine.storage.records import MessageLine
+
+            boundary = StorageCursor(cursor.session_id, cursor.offset) if cursor is not None else None
+            from zett_agent.storage import MessageKind
+
+            lines: list[MessageLine] = []
+            for _ in range(3):
+                page = self._client._agent.runtime.persistence.nodes_page(
+                    session_id, cursor=boundary, limit=limit - len(lines)
+                )
+                visible = [
+                    line
+                    for line in page.nodes
+                    if line.message.envelopes()[0]["kind"] not in (MessageKind.SYSTEM, MessageKind.AGENT)
+                ]
+                lines[0:0] = visible
+                boundary = page.cursor
+                if len(lines) == limit or boundary is None:
+                    break
+            roles: dict[int, str] = {
+                MessageKind.SYSTEM: "system",
+                MessageKind.AGENT: "agent",
+                MessageKind.USER: "user",
+                MessageKind.ASSISTANT: "assistant",
+                MessageKind.TOOL: "tool",
+                MessageKind.CHECKPOINT: "summary",
+            }
+            nodes = []
+            for line in lines:
+                envelope = line.message.envelopes()[0]
+                data = envelope["data"]
+                if not isinstance(data, dict):
+                    raise ValueError("Invalid message envelope")
+                # This is presentation of the runtime's envelopes, never replay or
+                # reconstruction of its message union. Binary images stay encoded.
+                role = roles.get(cast(int, envelope["kind"]), "unknown")
+                content = data.get("content", "")
+                attributes = data.get("attributes", {})
+                if role == "user" and isinstance(attributes, dict) and isinstance(attributes.get("prompt"), str):
+                    content = attributes["prompt"]
+                if isinstance(content, list):
+                    content = " ".join(
+                        str(part.get("text", ""))[:160] for part in content[:4] if isinstance(part, dict)
+                    )
+                text = content[:160] if isinstance(content, str) else ""
+                calls = data.get("tool_calls", [])
+                if role == "assistant" and not text.strip() and isinstance(calls, list):
+                    names = [str(call.get("name", "?"))[:160] for call in calls[:20] if isinstance(call, dict)]
+                    if names:
+                        text = ("[" + ", ".join(names) + "]")[:160]
+                nodes.append(
+                    TreeNode(
+                        line.id,
+                        line.parent,
+                        Message(role, text),
+                        None,
+                        bool(data.get("include_in_messages", True)),
+                        line.created_at,
+                    )
+                )
+            earlier = NodeCursor(page.cursor.session_id, page.cursor.offset) if page.cursor is not None else None
+            return NodePage(tuple(nodes), earlier)
+
+        try:
+            return await asyncio.to_thread(load)
+        except (ValueError, OSError) as error:
+            raise SessionNotFoundError(f"Cannot read session {session_id}: {error}") from error
+
+    async def node(self, message_id: str) -> TreeNode | None:
+        """Read one original message for confirmation (may parse the full log).
+
+        Unlike nodes_page, this returns full text/images and decodes only the
+        chosen raw node. No session or selected head is changed.
+        """
+        self._client._check_open()
+        session_id = self.id
+
+        def load() -> TreeNode | None:
+            stored = self._client._agent.runtime.persistence.read(session_id)
+            line = stored.message(message_id)
+            if line is None:
+                return None
+            message = line.message[0]
+            return TreeNode(
+                line.id, line.parent, _message_of(message), None, message.include_in_messages, line.created_at
+            )
+
+        try:
+            return await asyncio.to_thread(load)
+        except (ValueError, OSError) as error:
+            raise SessionNotFoundError(f"Cannot read session {session_id}: {error}") from error
+
+    async def tree(self) -> list[TreeNode]:
+        """Read every raw conversation node in file order, including inactive branches.
+
+        A user-turn choice rewinds to its parent_id (before that prompt); passing a
+        node's id to rewind instead selects the context after that node.
+        Unwritten sessions return []; corrupt or unreadable files raise SessionNotFoundError.
+        """
+        self._client._check_open()
+        try:
+            stored = await asyncio.to_thread(self._client._agent.runtime.persistence.read, self.id)
+        except (ValueError, OSError) as error:
+            raise SessionNotFoundError(f"Cannot read session {self.id}: {error}") from error
+        if stored.header is None:
+            return []
+        active = {line.id for line in stored.branch()}
+        return [
+            TreeNode(
+                line.id,
+                line.parent,
+                _message_of(line.message[0]),
+                line.id in active,
+                line.message[0].include_in_messages,
+                created_at=line.created_at,
+            )
+            for line in stored.messages
+        ]
+
+    async def rewind(self, message_id: str | None) -> bool:
+        """Continue after an existing node in this same session, or at the empty root (None).
+
+        All stored branches survive. Selection survives restart without a prompt.
+        Incomplete/malformed tool boundaries raise ValueError; no files are rolled back.
+        Returns True if the head changed, False if already there (no write or reinstall).
+        """
+        from zettcode.engine.storage import SessionLocked
+
+        client = self._client
+        client._check_open()
+        client._check_free()
+        # Reserve the same slot a run takes, so another prompt cannot start while
+        # the worker is selecting and reloading the head.
+        slot = RunStream(self, lambda: None, on_approval=None, on_question=None)
+        client._claim(slot)
+        try:
+            await self._activate(by=slot)
+            client._agent.require_session()
+
+            def select_head():
+                if not client._agent.runtime.persistence.rewind(self.id, message_id):
+                    return None
+                return client._agent.load_session(self.id)
+
+            work = asyncio.create_task(asyncio.to_thread(select_head))
+            try:
+                stored = await asyncio.shield(work)
+            except asyncio.CancelledError:
+                # A file write cannot be cancelled on its worker. Install its result
+                # before releasing the slot, even if the caller has stopped waiting.
+                stored = await work
+                if stored is not None:
+                    client._agent.install_session(stored)
+                raise
+            if stored is None:
+                return False
+            client._agent.install_session(stored)
+            return True
+        except SessionLocked as error:
+            raise SessionLockedError(str(error)) from error
+        finally:
+            client._release(slot)
 
     async def history(self, *, full: bool = False) -> list[Message]:
         """Return the messages the model is working with: the compaction summary if any, then what followed it.

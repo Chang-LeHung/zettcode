@@ -427,10 +427,17 @@ the per-entry keys are on the ABC's docstring.
 
 `CommandHost` is the terminal command's shell API: `client`, `agent`, `transcript`, `commands`,
 `prompt(text, *, shown=None, cache=None)`, `close_page`, `request_layout`, `wait_for_frame`, `offer`, `quit`,
-`select_session`, `resume_session`, `fork_session`, `rename_session`, `run_continue`, `run_side_question`,
-`change_model`, `select_model`, `change_effort` and `change_permission`. `CommandContext.require_host()` returns it or
-raises `RuntimeError`. `CommandAgent` exposes `session_id`, `workspace` and `require_session()`; `CommandTranscript`
-exposes `notice`, `error`, `markdown`, `start_compaction`, `complete_compaction` and `clear`.
+`select_session`, `resume_session`, `fork_session`, `run_operation(label, operation)`, `draft`, `set_draft(text)`,
+`rename_session`, `run_continue`,
+`run_side_question`, `change_model`, `select_model`, `change_effort` and `change_permission`.
+`CommandContext.require_host()` returns it or raises `RuntimeError`. `CommandAgent` exposes `session_id`, `workspace` and `require_session()`;
+`CommandTranscript` exposes `notice`, `error`, `markdown`, `start_compaction`, `complete_compaction` and `clear`.
+`run_operation(label, operation)` closes the panel and executes a plugin callback under the shell's busy and
+error lifecycle. `draft` reads composer text and `set_draft(text)` replaces it without sending a turn.
+The commands plugin owns rewind's page, prompt validation and edit sequence; the shell owns only these generic
+operations. Rewinding uses the SDK's storage capability, then recalls the draft before resuming the same session
+so waiting follow-ups are preserved.
+The terminal `/rewind` takes no arguments; exact node IDs and the empty root belong to the SDK, not `CommandHost`.
 
 ## Writing a command
 
