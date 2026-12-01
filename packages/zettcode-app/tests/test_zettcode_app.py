@@ -2114,17 +2114,58 @@ async def test_a_steering_message_is_echoed_when_the_agent_adopts_it():
     harness.press("enter")
     await asyncio.sleep(0)
     await _send_during_run(harness, "second")
-    assert app.steering.messages == ("second",)
+    await _send_during_run(harness, "third")
+    assert app.steering.messages == ("second", "third")
 
-    await app.projector.dispatch(
-        AgentEvent(AgentEventType.STEERING_STARTED, "session-0001", steering_message=UserMessage(content="second"))
-    )
+    for text in ("second", "third"):
+        await app.projector.dispatch(
+            AgentEvent(AgentEventType.STEERING_STARTED, "session-0001", steering_message=UserMessage(content=text))
+        )
 
     assert app.steering.messages == ()
-    assert any(entry.kind == "user" and entry.text == "second" for entry in app.transcript.entries)
+    assert [entry.text for entry in app.transcript.entries if entry.kind == "user"] == ["first", "second", "third"]
 
     app.task.cancel()
     await asyncio.gather(app.task, return_exceptions=True)
+
+
+async def test_interrupting_a_steering_batch_shows_one_notice_and_settles_each_message():
+    app = build_app(block=True)
+    harness = _harness(app)
+    harness.write("first")
+    harness.press("enter")
+    await asyncio.sleep(0)
+    try:
+        for text in ("second", "third"):
+            await _send_during_run(harness, text)
+            await app.projector.dispatch(
+                AgentEvent(AgentEventType.STEERING_STARTED, "session-0001", steering_message=UserMessage(content=text))
+            )
+        interrupted = []
+        app.projector.on_steering_interrupted = interrupted.append
+        for text in ("second", "third"):
+            await app.projector.dispatch(
+                AgentEvent(
+                    AgentEventType.STEERING_INTERRUPTED, "session-0001", steering_message=UserMessage(content=text)
+                )
+            )
+        notice = "steering superseded by a newer message"
+        assert interrupted == ["second", "third"]
+        assert app.steering.messages == ()
+        assert sum(entry.kind == "notice" and entry.text == notice for entry in app.transcript.entries) == 1
+        # A later interrupted batch is a new notice, not swallowed by permanent deduplication.
+        await app.projector.dispatch(
+            AgentEvent(AgentEventType.STEERING_STARTED, "session-0001", steering_message=UserMessage(content="fourth"))
+        )
+        await app.projector.dispatch(
+            AgentEvent(
+                AgentEventType.STEERING_INTERRUPTED, "session-0001", steering_message=UserMessage(content="fourth")
+            )
+        )
+        assert sum(entry.kind == "notice" and entry.text == notice for entry in app.transcript.entries) == 2
+    finally:
+        app.task.cancel()
+        await asyncio.gather(app.task, return_exceptions=True)
 
 
 async def test_steering_emits_the_external_event_the_agent_listens_for():
