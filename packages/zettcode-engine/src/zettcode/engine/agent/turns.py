@@ -145,6 +145,7 @@ class TurnsMixin(AgentBase):
                         config=AgentRunConfig(
                             session_id=session_id,
                             cache_mode=cache_mode_of(cache, side=side),
+                            steering_mode="all",
                         ),
                         model=self.runtime.provider,
                         reasoning_effort=self.runtime.effort,
@@ -168,7 +169,7 @@ class TurnsMixin(AgentBase):
         self.require_session()
         await self.runtime.start()
         return await self.runtime.started.resume_point(
-            config=AgentRunConfig(session_id=self.session_id), model=self.runtime.provider
+            config=AgentRunConfig(session_id=self.session_id, steering_mode="all"), model=self.runtime.provider
         )
 
     async def resume_blocker(self) -> str | None:
@@ -181,7 +182,7 @@ class TurnsMixin(AgentBase):
         self.require_session()
         await self.runtime.start()
         stream = self.runtime.started.stream_resume(
-            config=AgentRunConfig(session_id=self.session_id), model=self.runtime.provider
+            config=AgentRunConfig(session_id=self.session_id, steering_mode="all"), model=self.runtime.provider
         )
         try:
             async for _event in stream:
@@ -211,7 +212,7 @@ class TurnsMixin(AgentBase):
                 cast(
                     "AsyncGenerator[AgentEvent]",
                     client.stream_resume(
-                        config=AgentRunConfig(session_id=session_id),
+                        config=AgentRunConfig(session_id=session_id, steering_mode="all"),
                         model=self.runtime.provider,
                         reasoning_effort=self.runtime.effort,
                     ),

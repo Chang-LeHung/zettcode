@@ -569,6 +569,37 @@ async def test_steering_a_running_request_is_accepted_and_reaches_the_model(tmp_
     assert "actually do it differently" in str(model.requests[1].messages)
 
 
+@pytest.mark.parametrize("tool_boundary", [False, True])
+async def test_pending_steering_messages_share_the_next_model_request(tmp_path, monkeypatch, tool_boundary):
+    from zett_agent.messages import UserMessage
+
+    gate = asyncio.Event()
+    started = asyncio.Event()
+
+    async def first(request):
+        started.set()
+        await gate.wait()
+        return asks_for(call("read_file", {"file_path": "x"}, call_id="r")) if tool_boundary else "initial"
+
+    model = wire(monkeypatch, ScriptedModel(first, "adjusted"))
+    async with make(tmp_path) as client:
+        task = asyncio.create_task(client.run("start"))
+        await asyncio.wait_for(started.wait(), 2.0)
+        assert client.session.steer("first direction") == "first direction"
+        relayed = UserMessage(
+            content="[from another session]\n\nsecond direction", attributes={"prompt": "second direction"}
+        )
+        assert client.session._steer_message(relayed) == relayed.text
+        gate.set()
+        result = await task
+
+    assert result.text == "adjusted"
+    assert len(model.requests) == 2, "all pending steering must be answered in one request, not separate turns"
+    pending = model.requests[1].messages[-2:]
+    assert [message.text for message in pending] == ["first direction", relayed.text]
+    assert pending[1].attributes.get("prompt") == "second direction"
+
+
 async def test_a_message_that_says_where_it_came_from_can_be_steered_as_it_is(tmp_path, monkeypatch):
     from zett_agent.messages import UserMessage
 

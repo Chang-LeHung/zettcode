@@ -123,6 +123,7 @@ class TranscriptProjector(AgentEventDispatcher):
         #: token; it is cleared when a turn is begun, so it reports the next run that way too.
         self._reported_side = False
         self._side_running = side_running
+        self._steering_interruption_reported = False
 
     def begin_turn(self, prompt: str, *, side: bool = False, relayed: Relayed | None = None) -> None:
         """Begin drawing one run into the transcript, echoing the prompt that asked for it.
@@ -180,6 +181,8 @@ class TranscriptProjector(AgentEventDispatcher):
             source: The agent event it came from, for the few details the SDK's event leaves out.
         """
         transcript = self.transcript
+        if not isinstance(event, SteeringInterrupted):
+            self._steering_interruption_reported = False
         match event:
             case TextDelta(text=text):
                 # Closes reasoning before the first answer token lands in the transcript.
@@ -232,7 +235,9 @@ class TranscriptProjector(AgentEventDispatcher):
                 if self.on_steering_interrupted is not None:
                     self.on_steering_interrupted(text)
                 transcript.complete_thinking()
-                transcript.notice("steering superseded by a newer message")
+                if not self._steering_interruption_reported:
+                    transcript.notice("steering superseded by a newer message")
+                    self._steering_interruption_reported = True
             case Finished():
                 transcript.complete_thinking()
             case ApprovalRequested() if self.on_approval is not None:
