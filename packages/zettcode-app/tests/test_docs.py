@@ -284,9 +284,10 @@ def test_published_brand_assets_match_the_shared_terminal_pixels(render_terminal
 
 def test_logo_svg_preserves_every_shared_pixel(render_terminal):
     root = ElementTree.fromstring(render_terminal.logo_svg())
-    assert root.attrib["viewBox"] == "0 0 32 32"
+    canvas_size = max(len(LOGO_PIXELS[0]), len(LOGO_PIXELS)) * 2 + 4
+    assert root.attrib["viewBox"] == f"0 0 {canvas_size} {canvas_size}"
     assert root.attrib["shape-rendering"] == "crispEdges"
-    pixels = [["."] * 32 for _ in range(32)]
+    pixels = [["."] * canvas_size for _ in range(canvas_size)]
     palette = {colour: pixel for pixel, colour in LOGO_PALETTE.items()}
     for path in root.findall("{http://www.w3.org/2000/svg}path"):
         commands = re.findall(r"M(\d+) (\d+)h(\d+)v(\d+)h-(\d+)Z", path.attrib["d"])
@@ -300,17 +301,20 @@ def test_logo_svg_preserves_every_shared_pixel(render_terminal):
                 for column in range(int(left), int(left) + int(width)):
                     assert pixels[row][column] == ".", "Brand pixels must never overlap or hide another colour"
                     pixels[row][column] = palette[path.attrib["fill"]]
-    expected = ["." * 32] * 6
+    pad_x = (canvas_size - len(LOGO_PIXELS[0]) * 2) // 2
+    pad_y = (canvas_size - len(LOGO_PIXELS) * 2) // 2
+    expected = ["." * canvas_size] * pad_y
     for row in LOGO_PIXELS:
-        expected.extend(["." + "".join(pixel * 2 for pixel in row) + "."] * 2)
-    expected.extend(["." * 32] * 6)
+        expected.extend(["." * pad_x + "".join(pixel * 2 for pixel in row) + "." * pad_x] * 2)
+    expected.extend(["." * canvas_size] * pad_y)
     assert ["".join(row) for row in pixels] == expected
 
 
 def test_terminal_svg_preserves_every_welcome_pixel_without_scaling_seams(render_terminal):
     root = ElementTree.fromstring(render_terminal.svg(render_terminal.preview()))
     assert root.attrib["shape-rendering"] == "crispEdges"
-    left, top, width, height = 40, 40, 150, 100
+    left, top = 40, 40
+    width, height = len(LOGO_PIXELS[0]) * 10, len(LOGO_PIXELS) * 10
     pixels = [["."] * width for _ in range(height)]
     palette = {colour: pixel for pixel, colour in LOGO_PALETTE.items()}
     for rect in root.iter("{http://www.w3.org/2000/svg}rect"):

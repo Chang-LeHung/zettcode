@@ -3,8 +3,9 @@
 It is data, not a widget: ``WelcomePresenter`` combines the shared pixel mark
 with themed labels when it renders the ``welcome`` entry.
 
-The compact mark retains the website's solid face, square eyes, side ears, and
-warm heart. Its labels form one block next to it, instead of leaving the hint
+The compact mark echoes the website's sword-riding robot: shaded green head,
+mint eyes, blush and smile, trailing ribbon, and jade-to-gold flying blade. Its
+labels form one block vertically centered beside it, instead of leaving the hint
 detached underneath. Half blocks keep the pixels square in tall terminal cells.
 The version follows the name on the title line, two spaces after it, which is
 where the presenter looks for it to draw it quietly.

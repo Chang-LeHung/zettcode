@@ -123,9 +123,11 @@ class Welcome(Widget):
         return constraints.constrain(Size(max((line.width for line in lines), default=0), len(lines)))
 
     def render(self, canvas: Canvas) -> None:
-        """Paint the banner's rows into the assigned rectangle."""
+        """Paint the banner's rows into the assigned rectangle, bottom-aligned when clipped like the transcript."""
         if self.rect.empty:
             return
         width = max(1, self.rect.width - CONTENT_INDENT)
-        for offset, line in enumerate(self._lines(self.rect.width)[: self.rect.height]):
+        lines = self._lines(self.rect.width)
+        visible = lines[-self.rect.height :] if len(lines) > self.rect.height else lines
+        for offset, line in enumerate(visible):
             canvas.draw_spans(self.rect.x + CONTENT_INDENT, self.rect.y + offset, line.spans, max_width=width)

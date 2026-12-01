@@ -686,7 +686,7 @@ def _offer_update(app: ZettCodeApp, tmp_path: Path, latest: str = "99.0.0") -> P
 
 
 def test_welcome_mark_is_compact_and_readable_in_both_themes():
-    assert len(WELCOME.splitlines()) == 5
+    assert len(WELCOME.splitlines()) == 6
     for theme in (DARK, LIGHT):
         transcript = Transcript()
         transcript.welcome(WELCOME)
@@ -717,19 +717,14 @@ def test_welcome_mark_is_compact_and_readable_in_both_themes():
         assert "Type a task, or /help for commands." in hint.text
 
 
-def test_welcome_mark_is_wide_and_mirror_symmetric_with_a_centered_heart():
-    assert len(LOGO_PIXELS) == 10
-    assert len(LOGO_LINES) == 5
-    for row in LOGO_PIXELS:
-        assert len(row) == 15
-        assert row == row[::-1]
-        if "H" in row:
-            assert row.index("H") + row.rindex("H") == 14
-    assert all(line.width == 15 for line in LOGO_LINES)
-    assert [row[0] for row in LOGO_PIXELS] == ["."] * 2 + ["E"] * 6 + ["."] * 2
+def test_welcome_mark_is_even_height_fixed_width_and_uses_every_palette_colour():
+    assert len(LOGO_PIXELS) == 12
+    assert len(LOGO_LINES) == 6
+    assert all(len(row) == 18 for row in LOGO_PIXELS)
+    assert all(line.width == 18 for line in LOGO_LINES)
     assert {pixel for row in LOGO_PIXELS for pixel in row} == {".", *LOGO_PALETTE}
-    assert [row.count("H") for row in LOGO_PIXELS[5:8]] == [4, 5, 1]
-    assert LOGO_PIXELS[2].count("I") == LOGO_PIXELS[3].count("I") == 4
+    assert LOGO_PIXELS[3].count("I") == 4
+    assert LOGO_PIXELS[5].count("m") == 2
 
 
 @pytest.mark.parametrize("width", [1, 8, 19, 32, 40, 60])
