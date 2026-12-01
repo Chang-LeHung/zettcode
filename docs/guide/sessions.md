@@ -58,6 +58,14 @@ you here. What it carries is what a request would send: the newest compaction su
 fork takes the origin's title with `(fork)` after it, and the conversation names both sessions and the commands that
 return to either.
 
+To go back to an earlier user prompt in the same session and edit it, use [`/rewind`](/guide/commands#rewind).
+The picker displays only included user prompts, including old branches and compacted-away prompts.
+Each row shows how long ago the prompt was created, before its preview (for example,
+`5m ago · preview`); a prompt without a timestamp shows `—`. Replies, tool messages, instructions,
+unknown roles and side messages are not displayed. Earlier history loads in bounded pages as you move up.
+Opening reads at most three pages; if no user prompt is loaded, nothing is selected and Up loads older history.
+Only exhausted history reports no user prompts.
+
 ## Titles
 
 After the first reply the agent asks a small model for a four-or-five word name and saves it. `/title users

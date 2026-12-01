@@ -20,6 +20,7 @@ and `providers`, `/theme ` the palettes, `/model ` the configured models. `Enter
 | `/resume` | Open a stored session: a searchable panel of recent ones, or one by id. | `/resume 01a10b75` |
 | `/continue` | Carry on a request that was cut short. See [below](#continue). | `/continue` |
 | `/fork` | Carry this conversation into a new session and continue there. | `/fork` |
+| `/rewind` | Select a historical user prompt to edit, retaining all branches. See [below](#rewind). | `/rewind` |
 | `/model` | Switch the model for later requests; plugin models are listed too. | `/model DeepSeek Pro` |
 | `/config` | Add, change or remove models without editing the file. | `/config add --model gpt-4o --token sk-… --url …` |
 | `/effort` | Set how much the model reasons, for the next request. | `/effort high` |
@@ -52,8 +53,38 @@ you slide; `/context` a page of bars you read.
 Most commands wait until the request in flight ends. These do not: `/help`, `/plugins`, `/context`, `/usage` and
 `/theme` only show something, `/bash` runs your own commands, `/title` writes a name nothing is reading, and
 `/permission`, `/effort` and `/model` change what the next request uses. `/quit` does not wait for the answer, and
-`/btw`, `/code-review` and `/bgagent` wait their turn. `/new`, `/clear`, `/resume`, `/fork`, `/compact`, `/export` and `/config`
+`/btw`, `/code-review` and `/bgagent` wait their turn. `/new`, `/clear`, `/resume`, `/fork`, `/rewind`, `/compact`,
+`/export` and `/config`
 answer "busy".
+
+### Rewinding a conversation {#rewind}
+
+`/rewind` displays only included **user prompts** in file order and selects the newest loaded prompt. If a long tool run
+fills the recent page, it reads at most three pages before opening, then fills the visible list in background batches
+until one screen of prompts is available or history ends. Navigating stops automatic filling; **Up loads older**
+history on demand. Nothing is selected until a prompt is found. Only exhausted history gets a “No user prompts” message.
+**↑ / ↓** moves between prompts without wrapping. Up at the oldest loaded prompt loads earlier pages even when
+those pages contain only assistant/tool messages. History remains browsable lazily, including compacted-away
+prompts and old branches, without a whole-tree read. Rows show prompt age, for example `5m ago · preview`;
+missing timestamps show `—`. Each row also includes its local date and time when space permits. The newest stored
+prompt is marked `latest`; older prompts are above newer ones. This is chronological order, not active-branch membership.
+System instructions and agent setup are excluded. The picker does not mark active branches:
+determining that would require a whole-tree scan. User prompts from old branches and before compaction are still actionable.
+
+**Enter** returns to **before** the selected user prompt and puts its original text in the composer to edit.
+Assistant, tool, unknown and **side/non-context** messages (such as `/btw` or recap) are not displayed and cannot be rewind
+targets. Existing draft text and waiting follow-ups are preserved. Unsafe tool-batch boundaries are refused.
+**Esc** closes the picker without changing history or draft. Images are not restored into the draft; attach them
+again if needed.
+
+`/rewind` takes no arguments. Exact node IDs and the empty root are also available through the
+[SDK](/sdk/sessions#rewinding). Opening the picker is lazy; confirming a choice may read and replay the full branch.
+
+Unlike `/fork`, this keeps the same session id. Previous branches and raw history stay on disk, and the selection
+survives restart even before you send another prompt. `/rewind` can list old branches again so you can return to them.
+Compaction summaries apply only when their boundary belongs to the selected branch. This changes conversation context
+only: it never undoes file edits or shell commands. Stop any running request first; a session open in another process
+cannot be rewound.
 
 ### Carrying on a cut-short request {#continue}
 

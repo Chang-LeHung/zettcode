@@ -388,10 +388,16 @@ plain 命令的 `host` 可能是 `None`：终端适配器传 `None`，服务器�
 
 `CommandHost` 是终端命令的 shell API：`client`、`agent`、`transcript`、`commands`、
 `prompt(text, *, shown=None, cache=None)`、`close_page`、`request_layout`、`wait_for_frame`、`offer`、`quit`、
-`select_session`、`resume_session`、`fork_session`、`rename_session`、`run_continue`、`run_side_question`、
+`select_session`、`resume_session`、`fork_session`、`run_operation(label, operation)`、`draft`、`set_draft(text)`、
+`rename_session`、`run_continue`、`run_side_question`、
 `change_model`、`select_model`、`change_effort`、`change_permission`。`CommandContext.require_host()` 返回它，
 否则抛 `RuntimeError`。`CommandAgent` 暴露 `session_id`、`workspace` 和 `require_session()`；
 `CommandTranscript` 暴露 `notice`、`error`、`markdown`、`start_compaction`、`complete_compaction` 和 `clear`。
+`run_operation(label, operation)` 关闭面板，在外壳的忙碌状态和错误处理生命周期下运行插件回调。
+`draft` 读取输入框文字，`set_draft(text)` 替换草稿但不发送请求。
+命令插件负责 rewind 面板、提问验证和编辑流程；外壳只提供这些通用操作。
+回退调用 SDK 的存储能力，在恢复同一会话前放回草稿，从而保留等待中的后续消息。
+终端 `/rewind` 不接受参数；精确节点 id 和空起点属于 SDK，不属于 `CommandHost`。
 
 ## 写一个命令
 

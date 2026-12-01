@@ -5,9 +5,10 @@ Records are a tree, not a list. Every record names the node it continues from::
     m1 ── m2 ── m3 ── m4 ── m5        <- the head is the last message written
                  └── C (a checkpoint through m3)
 
-* The **head** is the last message line in the file. Appending continues from
-  it, and a *fork* is therefore a plain append: write a message whose ``parent``
-  is an older node and the abandoned branch stays in the file, out of context.
+* The **head** is the last message written or the target of the last head
+  selection. Appending continues from it: an older ``parent`` or a head selection
+  starts another branch while the previous branch stays in the file, out of context.
+  Selecting ``None`` returns to the empty root without deleting any nodes.
 * A **checkpoint** is an annotation rather than a conversation node: its
   ``parent`` is the last message it summarizes. The summary applies to any
   branch that still contains that boundary, and a checkpoint never becomes the
@@ -69,6 +70,7 @@ class LineKind(StrEnum):
     SESSION = "session"
     MESSAGE = "message"
     COMPACTION = "compaction"
+    HEAD = "head"
 
 
 def _load_messages(value: object) -> object:
@@ -259,10 +261,18 @@ class CompactionLine(BaseModel):
         return _dump_messages(value)
 
 
-Line: TypeAlias = Annotated[SessionLine | MessageLine | CompactionLine, Field(discriminator="kind")]
+class HeadLine(BaseModel):
+    """Select an existing conversation node (or the empty root), without deleting history."""
+
+    kind: Literal[LineKind.HEAD] = LineKind.HEAD
+    head_id: str | None
+    created_at: datetime
+
+
+Line: TypeAlias = Annotated[SessionLine | MessageLine | CompactionLine | HeadLine, Field(discriminator="kind")]
 # `TypeAdapter` takes a `TypeForm`, which mypy does not recognise in an `Annotated` union alias; the declared type
 # on the left is what callers get.
-LINES: TypeAdapter[SessionLine | MessageLine | CompactionLine] = TypeAdapter(cast(Any, Line))
+LINES: TypeAdapter[SessionLine | MessageLine | CompactionLine | HeadLine] = TypeAdapter(cast(Any, Line))
 
 
 @dataclass(frozen=True, slots=True)
@@ -273,10 +283,8 @@ class Session:
         header: The session line, or ``None`` for a file that has none yet.
         messages: Every message line in file order, across all branches.
         compactions: Every checkpoint in file order.
-        head_id: Id of the last message written, which the next append continues
-            from. A tree can have several leaves, so "the head" is a choice and
-            this is the store's: the most recent append wins, which is what
-            makes a fork a plain append.
+        head_id: Selected message id, which the next append continues from;
+            None means the empty root. The most recent message or head selection wins.
     """
 
     header: SessionLine | None

@@ -60,7 +60,7 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers and editors; at runtim
     )
     from .handlers import approve_all, approve_commands, deny_all
     from .models import add_model, list_models, remove_model, update_model
-    from .session import RunStream, Session
+    from .session import NodeCursor, NodePage, RunStream, Session, TreeNode
     from .types import (
         CacheMode,
         DayTotals,
@@ -90,6 +90,9 @@ _EXPORTS: dict[str, str] = {
     "prompt": ".client",
     "prompt_sync": ".client",
     "Session": ".session",
+    "TreeNode": ".session",
+    "NodeCursor": ".session",
+    "NodePage": ".session",
     "RunStream": ".session",
     "RunResult": ".types",
     "TurnCommandResult": ".commands",
@@ -174,6 +177,9 @@ __all__ = [
     "ToolFinished",
     "ToolStarted",
     "Totals",
+    "TreeNode",
+    "NodeCursor",
+    "NodePage",
     "Usage",
     "WorkspaceUsage",
     "ZettCodeError",
