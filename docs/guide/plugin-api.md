@@ -433,8 +433,9 @@ the per-entry keys are on the ABC's docstring.
 `run_side_question`, `change_model`, `select_model`, `change_effort` and `change_permission`.
 `CommandContext.require_host()` returns it or raises `RuntimeError`. `CommandAgent` exposes `session_id`, `workspace` and `require_session()`;
 `CommandTranscript` exposes `notice`, `error`, `markdown`, `start_compaction`, `complete_compaction` and `clear`.
-`run_operation(label, operation)` closes the panel and executes a plugin callback under the shell's busy and
-error lifecycle. `draft` reads composer text and `set_draft(text)` replaces it without sending a turn.
+`run_operation(label, operation)` asks the shell to run a synchronous or asynchronous callback exclusively. If the
+shell accepts, it reserves the slot and closes the panel before calling back. If busy, it leaves the panel open and
+neither runs nor queues the callback. `draft` reads composer text and `set_draft(text)` replaces it without sending a turn.
 The commands plugin owns rewind's page, prompt validation and edit sequence; the shell owns only these generic
 operations. Rewinding uses the SDK's storage capability, then recalls the draft before resuming the same session
 so waiting follow-ups are preserved.
@@ -632,6 +633,10 @@ ctx.tui.register_command("status", "show the build status", self.status, when_bu
 | `"refuse"` (default) | It is turned away with "busy". |
 | `"queue"` | It is held and runs the moment the request ends, like `/btw`. |
 | `"now"` | It runs at once, beside the request, which carries on undisturbed. |
+
+For a terminal command whose behavior depends on its arguments, pass a synchronous function instead. The shell calls
+it only while busy, with the trimmed argument, and uses the returned policy. The function must not execute the command
+or change state.
 
 Say `"now"` only for a command that reads or reports, or changes a setting the request reads when it needs it. It runs
 **without** the busy state to itself, so a command that edits the transcript or the session would pull the floor out
@@ -1058,7 +1063,7 @@ Its handler receives `CommandContext` with `argument`, `ui` and `host`; `context
 `CommandResult` fields are `message`, `notification`, `widget`, `relayout`, `intro` and `run`. `intro` plus `run` keeps
 a slow command's row alive.
 
-`when_busy` is one of:
+`when_busy` is one of the following, or a pure synchronous function of the trimmed argument that returns one of them:
 
 - `"refuse"` (default): turned away while a request runs.
 - `"queue"`: held until that request ends.
