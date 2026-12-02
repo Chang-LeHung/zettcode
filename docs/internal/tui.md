@@ -354,12 +354,10 @@ unpaired lines are marked whole. `build_unified` produces the diff text and
 feeds the same parser, which keeps one code path for both entry points.
 
 `widgets/markdown.py` parses incrementally. Text is split at blank lines that
-are not inside an open code fence; every closed block is rendered once and
-appended to a cached prefix, and only the trailing open block is re-rendered as
-more text arrives. Repeated frames with unchanged text do no parsing at all,
-which is what keeps a streamed answer linear instead of quadratic in its own
-length. A single block with no blank line inside it still streams into the open
-tail, so it is re-rendered until it closes.
+are not inside an open code or math fence. Each closed block is rendered once
+and appended to a cached prefix. Only the trailing open block is re-rendered as
+more text arrives; a block with no blank line or with an unclosed fence stays
+in that tail. Repeated frames with unchanged text do no parsing at all.
 
 Inline text decodes the HTML entity and numeric character references CommonMark
 recognises — ``&nbsp;`` and its hexadecimal spelling alike — because that is how
@@ -370,6 +368,18 @@ an ``&``; the forms the spec does not recognise are left as written. Code spans
 and fenced blocks are not decoded, so an escape in code stays part of the
 program, and a control character spelled as an entity is stopped by the canvas
 like any other.
+
+Terminal Markdown recognizes `$…$` on one source line and `$$` on lines of
+its own. `widgets/_math.py` recognizes a small LaTeX subset (Greek letters,
+operators, scripts, square roots, and fractions). Inline math stays on the text
+baseline. Display fractions stack numerator and denominator, with neighboring
+operators on the bar's baseline; a block too wide for the terminal uses the
+same parenthesized linear notation as inline math. A fraction under a square
+root, carrying a script, or enclosed in a separate brace group also uses linear
+notation to make the grouping clear.
+Quoted formulas are parsed before wrapping, so they can wrap at rendered
+spaces. Unsupported and unfinished formulas keep their source. Code spans and
+fenced code are always literal.
 
 `Markdown` doubles as a `LineSource` through `MarkdownSource`, so a document can
 live inside the virtualized `ScrollView`: `count` and `line` come from the

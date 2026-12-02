@@ -41,6 +41,7 @@ from .text import (
     truncate_spans,
     wrap_columns,
     wrap_spans,
+    wrap_styled_words,
     wrap_words,
 )
 
@@ -90,5 +91,6 @@ __all__ = [
     "truncate_spans",
     "wrap_columns",
     "wrap_spans",
+    "wrap_styled_words",
     "wrap_words",
 ]

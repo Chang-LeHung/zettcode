@@ -17,16 +17,18 @@ from zettcode.tui import ELLIPSIS, RULE, SEPARATOR
 from ..core.theme import DARK, Theme
 from ..layout.scroll import LineSource, ScrollView
 from ..render import Canvas, Span, Style, TextLine, highlight, layout_rich_lines, wrap_spans
-from ..render.text import display_width, wrap_words
+from ..render.text import display_width, wrap_styled_words
+from ._math import render_formula
 
 FENCE = "```"
+_MATH_FENCE = "$$"
 TABLE_GAP = 3
 TABLE_MIN_COLUMN = 4
 TABLE_MAX_COLUMN = 60
 #: Columns a list item is inset by, relative to the prose above it, so a list
 #: reads as content under its heading instead of another paragraph.
 LIST_INDENT = 2
-_BLANK = re.compile(r"\n[ \t]*\n")
+_BLOCK_BOUNDARY = re.compile(r"^[^\S\n]*(?P<fence>```|\$\$[^\S\n]*(?=\n|$))|(?<=\n)[ \t]*\n", re.MULTILINE)
 # Underscore emphasis needs a word boundary on both sides, as CommonMark does:
 # otherwise ``replace_in_file`` would lose the underscores that spell it.
 # A code span is opened by a run of backticks and closed by the same run, so
@@ -39,9 +41,11 @@ _CODE = re.compile(r"(`+)(?!`)(.+?)(?<!`)\1(?!`)")
 _INLINE = re.compile(
     r"(~~.+?~~|\*\*.+?\*\*|__.+?__|\[[^]]+\]\([^)]+\)|(?<!\*)\*[^*]+\*(?!\*)|(?<![\w_])_[^_\n]+_(?![\w_]))"
 )
-#: Stands in for one code span while the rest of the line is matched.
-_CODE_MARK_TEXT = "\x00code{}\x00"
-_CODE_MARK = re.compile(r"\x00code(\d+)\x00")
+# Code, link destinations and math are atomic while Markdown emphasis is matched.
+_CODE_OR_TARGET = re.compile(rf"{_CODE.pattern}|(?<=\]\()[^)]+(?=\))")
+_ATOMIC_MARK = re.compile(r"\x00atom([0-9]+)\x00")
+_DOLLAR = re.compile(r"(?<!\\)\\+\$+|\$+")
+_ESCAPED_DOLLAR = re.compile(r"(?<!\\)(\\+)\$")
 _HEADING = re.compile(r"^(#{1,3})\s+(.+)$")
 _BULLET = re.compile(r"^(\s*)[-+*]\s+(.+)$")
 _ORDERED = re.compile(r"^(\s*)(\d{1,3})[.)]\s+(.+)$")
@@ -107,14 +111,22 @@ def decode_entities(text: str) -> str:
 def stable_cut(text: str) -> int:
     """Return how much of the tail is closed and safe to cache.
 
-    A blank line ends a block, unless it sits inside an unterminated code
-    fence, so only boundaries with balanced fences count.
+    A blank line ends a block unless it sits inside a code or math fence.
+    A fence inside the other kind is literal. Only complete blank lines count,
+    so appending the rest of a streamed line cannot invalidate the cut.
     """
     cut = 0
-    for match in _BLANK.finditer(text):
-        boundary = match.end()
-        if text.count(FENCE, 0, boundary) % 2 == 0:
-            cut = boundary
+    opened = None
+    for match in _BLOCK_BOUNDARY.finditer(text):
+        fence = match.group("fence")
+        if fence is not None:
+            kind = fence.strip()
+            if opened is None:
+                opened = kind
+            elif opened == kind:
+                opened = None
+        elif opened is None:
+            cut = match.end()
     return cut
 
 
@@ -145,6 +157,16 @@ def render_markdown(text: str, width: int, theme: Theme = DARK) -> list[TextLine
         if in_code:
             logical.append(TextLine(tuple(code_spans(line, language, theme))))
             index += 1
+            continue
+        if stripped == _MATH_FENCE:
+            end = index + 1
+            while end < len(source) and source[end].strip() != _MATH_FENCE:
+                end += 1
+            formula = render_formula("\n".join(source[index + 1 : end]), width) if end < len(source) else None
+            stop = min(end + 1, len(source))
+            style = Style(foreground=theme.text)
+            logical.extend(TextLine((Span(row, style),)) for row in (formula or source[index:stop]))
+            index = stop
             continue
         if index + 1 < len(source):
             header = split_table_row(line)
@@ -224,8 +246,8 @@ def quote_lines(body: str, width: int, theme: Theme) -> list[TextLine]:
     room = max(1, width - 2)
     bar = Span("\u2502 ", Style(foreground=theme.accent))
     base = Style(foreground=theme.subtle)
-    rows = [piece for line in body.split("\n") for piece in wrap_words(line, room)] or [""]
-    return [TextLine((bar, *inline_markdown(row, base=base, theme=theme))) for row in rows]
+    spans = inline_markdown(body, base=base, theme=theme)
+    return [TextLine((bar, *row)) for row in wrap_styled_words(spans, room)]
 
 
 def list_item(marker: str, body: str, *, theme: Theme) -> TextLine:
@@ -241,91 +263,103 @@ def list_item(marker: str, body: str, *, theme: Theme) -> TextLine:
     return TextLine(spans, metadata=display_width(prefix))
 
 
+def _mask_math(value: str, atoms: list[tuple[str, Style | None]]) -> str:
+    """Hide single-dollar formulas from the emphasis rules, even on fallback."""
+    pieces: list[str] = []
+    cursor = 0
+    opening = None
+    for match in _DOLLAR.finditer(value):
+        start, end = match.span()
+        token = match.group()
+        escapes = len(token) - len(token.lstrip("\\"))
+        if escapes % 2:
+            continue
+        if end - start - escapes != 1:
+            opening = None
+            continue
+        start += escapes
+        before = value[start - 1 : start]
+        after = value[end : end + 1]
+        # A closer needs a non-space on the left and cannot prefix another price.
+        if opening is not None and not before.isspace() and not after.isdecimal():
+            source = value[opening + 1 : start]
+            if "\x00" not in source:
+                formula = render_formula(source)
+                pieces.extend((value[cursor:opening], _hold(atoms, formula[0] if formula else value[opening:end])))
+                cursor = end
+                opening = None
+                continue
+        opening = start if after and not after.isspace() else None
+    pieces.append(value[cursor:])
+    return _ESCAPED_DOLLAR.sub(lambda match: "\\" * (len(match[1]) // 2) + "$", "".join(pieces))
+
+
+def _hold(atoms: list[tuple[str, Style | None]], text: str, style: Style | None = None) -> str:
+    atoms.append((text, style))
+    return f"\x00atom{len(atoms) - 1}\x00"
+
+
 def inline_markdown(value: str, *, base: Style | None = None, theme: Theme = DARK) -> list[Span]:
-    """Render inline emphasis, code, and links.
-
-    Code spans are recognised before anything else and stand in for themselves
-    while emphasis and links are matched, which is the order CommonMark
-    resolves them in: a code span is atomic, so the delimiters around it cannot
-    reach inside.
-
-    Args:
-        value: One logical line of inline Markdown.
-        base: Style for unmarked text; defaults to the theme's body colour.
-        theme: Palette used for the synthesized spans.
-    """
+    """Render inline emphasis, code, links and single-dollar formulas."""
     base_style = base if base is not None else Style(foreground=theme.text)
-    code: list[Span] = []
+    atoms: list[tuple[str, Style | None]] = []
 
     def hide(match: re.Match[str]) -> str:
-        # CommonMark strips one space on each side of the run, and only when the
-        # span is not all spaces, so `` ` ` `` keeps its single space.
         content = match.group(2)
+        if content is None:
+            return _hold(atoms, decode_entities(match.group()))
+        # CommonMark strips one space on each side unless the span is all spaces.
         if content.startswith(" ") and content.endswith(" ") and content.strip():
             content = content[1:-1]
-        code.append(Span(content, Style(foreground=theme.code.inline)))
-        return _CODE_MARK_TEXT.format(len(code) - 1)
+        return _hold(atoms, content, Style(foreground=theme.code.inline))
 
-    masked = _CODE.sub(hide, value)
-    fragments: list[Span] = []
-    position = 0
-    for match in _INLINE.finditer(masked):
-        if match.start() > position:
-            fragments.append(Span(decode_entities(masked[position : match.start()]), base_style))
-        token = match.group(0)
-        if token.startswith("~~"):
-            fragments.extend(nested(token[2:-2], replace(base_style, strike=True), theme, code))
-        elif token.startswith(("**", "__")):
-            fragments.extend(nested(token[2:-2], replace(base_style, bold=True), theme, code))
-        elif token.startswith("["):
-            label, _, target = token[1:].partition("](")
-            fragments.extend(nested(label, Style(foreground=theme.accent_bright), theme, code))
-            # An entity in a destination is decoded where the URL is displayed,
-            # as CommonMark decodes it before using the destination.
-            fragments.append(Span(f" <{decode_entities(target[:-1])}>", Style(foreground=theme.muted)))
-        else:
-            fragments.extend(nested(token[1:-1], replace(base_style, italic=True), theme, code))
-        position = match.end()
-    if position < len(masked) or not fragments:
-        fragments.append(Span(decode_entities(masked[position:]), base_style))
-    return reveal(fragments, code)
-
-
-def nested(text: str, base: Style, theme: Theme, code: Sequence[Span]) -> list[Span]:
-    """Render the inside of one inline token, so markup can nest.
-
-    The content is always two characters shorter than the token it came from,
-    which is what keeps this recursion finite. A code span inside the token
-    already stands behind a placeholder, so it is put back here and never
-    reaches the nested call, which knows nothing of this line's code spans.
-    """
-    pieces: list[Span] = []
-    cursor = 0
-    for match in _CODE_MARK.finditer(text):
-        pieces.extend(inline_markdown(text[cursor : match.start()], base=base, theme=theme))
-        pieces.append(code[int(match.group(1))])
-        cursor = match.end()
-    pieces.extend(inline_markdown(text[cursor:], base=base, theme=theme))
-    return pieces
-
-
-def reveal(fragments: Sequence[Span], code: Sequence[Span]) -> list[Span]:
-    """Put the code spans back where their placeholders ended up.
-
-    A placeholder can sit inside bold or italic text, so the host span is split
-    around it and keeps its own style; the code span keeps the code colour.
-    """
+    # Literal NULs are never placeholder syntax, including entity-encoded NULs.
+    masked = _CODE_OR_TARGET.sub(hide, value.replace("\x00", _REPLACEMENT))
+    if "$" in masked:
+        masked = _mask_math(masked, atoms)
+    fragments = _inline_fragments(masked, base_style, theme, atoms)
     revealed: list[Span] = []
     for fragment in fragments:
         cursor = 0
-        for match in _CODE_MARK.finditer(fragment.text):
+        for match in _ATOMIC_MARK.finditer(fragment.text):
             if match.start() > cursor:
-                revealed.append(Span(fragment.text[cursor : match.start()], fragment.style))
-            revealed.append(code[int(match.group(1))])
+                revealed.append(Span(decode_entities(fragment.text[cursor : match.start()]), fragment.style))
+            text, style = atoms[int(match.group(1))]
+            revealed.append(Span(text, style if style is not None else fragment.style))
             cursor = match.end()
         if cursor < len(fragment.text):
-            revealed.append(Span(fragment.text[cursor:], fragment.style))
+            revealed.append(Span(decode_entities(fragment.text[cursor:]), fragment.style))
     return revealed
+
+
+def _inline_fragments(value: str, base: Style, theme: Theme, atoms: list[tuple[str, Style | None]]) -> list[Span]:
+    """Apply emphasis and link styles without entering the atomic placeholders."""
+    fragments: list[Span] = []
+    position = 0
+    for match in _INLINE.finditer(value):
+        if match.start() > position:
+            fragments.append(Span(value[position : match.start()], base))
+        token = match.group(0)
+        if token.startswith("~~"):
+            fragments.extend(_inline_fragments(token[2:-2], replace(base, strike=True), theme, atoms))
+        elif token.startswith(("**", "__")):
+            fragments.extend(_inline_fragments(token[2:-2], replace(base, bold=True), theme, atoms))
+        elif token.startswith("["):
+            label, _, target = token[1:-1].partition("](")
+            fragments.extend(_inline_fragments(label, Style(foreground=theme.accent_bright), theme, atoms))
+            style = Style(foreground=theme.muted)
+            marker = _ATOMIC_MARK.fullmatch(target)
+            if marker is None:
+                fragments.append(Span(f" <{target}>", style))
+            else:
+                address, _ = atoms[int(marker.group(1))]
+                fragments.append(Span(_hold(atoms, f" <{address}>"), style))
+        else:
+            fragments.extend(_inline_fragments(token[1:-1], replace(base, italic=True), theme, atoms))
+        position = match.end()
+    if position < len(value):
+        fragments.append(Span(value[position:], base))
+    return fragments
 
 
 def split_table_row(value: str) -> list[str] | None:
@@ -584,16 +618,16 @@ class Markdown:
             self._stable = []
             self._stable_source = 0
             self._tail_key = None
-        cut = stable_cut(self._text[self._stable_source :])
-        if cut > 0:
-            tail = self._text[self._stable_source : self._stable_source + cut]
-            self._stable.extend(render_markdown(tail, self._width, self.theme))
-            self._stable_source += cut
-            self._tail_key = None
         key = (len(self._text), self._stable_source, self._width, self.theme)
-        if key != self._tail_key:
-            self._tail = render_markdown(self._text[self._stable_source :], self._width, self.theme)
-            self._tail_key = key
+        if key == self._tail_key:
+            return
+        tail = self._text[self._stable_source :]
+        cut = stable_cut(tail)
+        if cut > 0:
+            self._stable.extend(render_markdown(tail[:cut], self._width, self.theme))
+            self._stable_source += cut
+        self._tail = render_markdown(tail[cut:], self._width, self.theme)
+        self._tail_key = (len(self._text), self._stable_source, self._width, self.theme)
 
 
 class MarkdownSource(LineSource):
