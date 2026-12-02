@@ -15,7 +15,7 @@ from zettcode.plugin_api.commands import CommandUi
 from zettcode.sdk.types import Usage
 from zettcode.tui import Anchor, Overlay, OverlaySlot, Screen, Toast
 
-from .shell import APPROVAL_ROWS, ASK_SCREEN, PAGE_SCREEN, ShellState
+from .shell import APPROVAL_ROWS, ASK_SCREEN, PAGE_SCREEN, TOAST_SCREEN, ShellState
 from .widgets import ApprovalChoice, ApprovalPage, AskUserPage, bottom_panel
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
@@ -174,13 +174,13 @@ class NoticesMixin(CommandUi, ShellState):
             message: Text shown in the toast.
             level: Colour key understood by ``Toast``.
         """
-        while len(self.app.screens) > 1 and self.app.screens.top.name == "toast":
+        while len(self.app.screens) > 1 and self.app.screens.top.name == TOAST_SCREEN:
             self.app.pop_screen()
         toast = Toast(message, level=level, duration=2)
         overlay = Overlay([OverlaySlot(toast, Anchor(horizontal="end", vertical="end", offset_x=-1, offset_y=-1))])
         # A paint-only layer: the toast shows over the shell but must not take
         # input, or scrolling the transcript under it would stop working.
-        self.app.push_screen(Screen(overlay, name="toast", interactive=False))
+        self.app.push_screen(Screen(overlay, name=TOAST_SCREEN, interactive=False))
 
     def markdown(self, text: str) -> None:
         """Append Markdown to the transcript, parsed like an answer."""

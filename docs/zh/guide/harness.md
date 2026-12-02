@@ -49,7 +49,8 @@ jit = false
 `/harness` 打开机器上所有 harness 的只读表格，就是本页顶部那张图：每个 repository 一行，写着造它的是哪个会话、
 它是做什么的。`Tab` 在 harness、工具和文件之间切换，所以这页也回答了「它到底能做到什么」和「它记下了什么」。
 在别的会话那行按 `Enter` 会把它借给当前对话——这是项目之外的工具有办法进来的唯一一条路；页面会在那一行的说明后面标上
-「in use」。在你自己的那行按 `Enter` 就还回去；`/harness reset` 只是关掉 harness，借用不会结束；在借用期间，
+「in use」。在你自己的那行按 `Enter` 就还回去。回复期间可以浏览页面；忙碌时按 `Enter` 不会借用或归还，页面也不会关闭。
+等当前操作结束后，再按一次 `Enter` 才会生效。`/harness reset` 只是关掉 harness，借用不会结束；在借用期间，
 `/harness gen` 会造在借来的文件夹里，而不是你自己的。借用或归还之后，对话里会写明是哪个 harness。借用会跟着这个对话保存：之后 resume 它（本窗口或以后的窗口），仍然在借来的 harness 里工作（除非那个文件夹已被删）。记录是 `~/.zettcode/harness/.borrowed/` 下的一个小文件，删掉它就忘掉这次借用。harness 开着时，这会改变
 请求里的工具，所以下一次请求可能不会命中 prompt cache（见[模型](/zh/guide/models#读懂状态行)）；关着时没有挂载任何工具，
 也就没有损失。`/harness reset` 关掉 harness 同样会把工具从下一次请求里拿掉，也可能不命中 cache。选中标着「in use」的

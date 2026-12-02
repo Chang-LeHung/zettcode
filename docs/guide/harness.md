@@ -55,7 +55,8 @@ row per repository, the session that wrote it, and what it is for. `Tab` switche
 so the page also answers "what can this thing do" and "what did it write down". `Enter` on another session's harness
 lends it to this conversation, which is the one way a project's tools can come from outside it; the page ends that
 row's description with `in use`. `Enter` on your own row gives it back; `/harness reset` only turns the harness off,
-and the loan stays.
+and the loan stays. You can browse this page while a reply is running. To borrow or return a harness, wait for the
+current work to finish and press `Enter` again. If the shell is busy, it leaves the page open and does not queue the change.
 While it is borrowed, `/harness gen` builds in the folder you borrowed, not your own. The transcript says which harness
 you borrowed or gave back. The borrow is remembered with the conversation: when you resume it, in this window or a later
 one, it goes on working in the harness it borrowed (unless that folder is gone). The record is a small file under

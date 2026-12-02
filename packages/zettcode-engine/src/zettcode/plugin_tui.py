@@ -57,7 +57,7 @@ class TuiGroup(ABC):
         description: str,
         handler: Any,
         *,
-        when_busy: str = "refuse",
+        when_busy: Any = "refuse",
         subcommands: Any = (),
     ) -> Any:
         """Add a command that may open a page, ask the shell to act, or wait for a request to end.
