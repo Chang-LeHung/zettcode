@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING
 
 from zettcode.tui import Theme
 
-from .shell import ShellState
+from .shell import TOAST_SCREEN, ShellState
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.plugin_api.pets import Pet
@@ -22,7 +22,9 @@ class SettingsMixin(ShellState):
     """Apply the setting a picker returned and return to the composer."""
 
     def close_page(self) -> None:
-        """Return to the composer, restoring its focus and layout."""
+        """Close the page and any toast covering it, restoring focus and layout."""
+        if self.app.screens.top.name == TOAST_SCREEN:
+            self.app.pop_screen()
         self.app.pop_screen()
         self.app.request_layout()
 

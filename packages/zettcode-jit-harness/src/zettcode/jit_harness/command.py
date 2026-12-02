@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from zettcode.engine.harness_paths import existing_session_path, session_directory
-from zettcode.plugin_api.commands import CommandContext, CommandResult
+from zettcode.plugin_api.commands import BusyPolicy, CommandContext, CommandResult
 from zettcode.plugin_api.plugin import TuiPlugin
 from zettcode.tui.render import truncate
 
@@ -99,12 +99,7 @@ class HarnessCommand(TuiPlugin):
         self.choices: HarnessChoices | None = None
 
     def activate(self, ctx: PluginContext) -> None:
-        """Register ``/harness``; it takes the request slot, so it is refused while a request runs.
-
-        Reading the files costs nothing, and a command that only reports may run beside a request (``/context``
-        does); this one draws a panel over the conversation. Its two words need the slot as well: ``gen`` asks for a
-        turn of its own, and ``reset`` is a switch the next request reads.
-        """
+        """Register a browsable panel and subcommands that require an idle shell."""
         if ctx.tui is None:
             return
         self.choices = ctx.find(HARNESS_CHOICES, HarnessChoices)
@@ -112,9 +107,14 @@ class HarnessCommand(TuiPlugin):
             "harness",
             "the just-in-time harness: the panel, and the words that turn it on or hand it back",
             self.harness,
-            when_busy="refuse",
+            when_busy=self._busy_policy,
             subcommands=SUBCOMMANDS,
         )
+
+    @staticmethod
+    def _busy_policy(argument: str) -> BusyPolicy:
+        word, _ = split_argument(argument)
+        return "refuse" if word else "now"
 
     async def harness(self, context: CommandContext) -> CommandResult:
         """Dispatch on the word after the command.
@@ -197,7 +197,7 @@ class HarnessCommand(TuiPlugin):
                 ),
                 TableView("Files", ("FILE", "DESCRIPTION", "SIZE", "PATH"), files),
             ),
-            on_switch=lambda target: self._switch(host, current, target),
+            on_switch=lambda target: host.run_operation("switch harness", lambda: self._switch(host, current, target)),
             on_close=host.close_page,
         )
         return CommandResult(widget=page)
@@ -429,7 +429,9 @@ class HarnessCommand(TuiPlugin):
         return found
 
     def _switch(self, host: CommandHost, current: str, target: HarnessTarget) -> None:
-        """Borrow the selected harness, or close the page on the current row; say what changed, and nothing if none did."""
+        """Borrow the selected harness or return it, only for the session that opened the panel."""
+        if host.client.session.id != current:
+            raise ValueError("The session changed. Reopen /harness to choose a harness for this session.")
         if target.directory == existing_session_path(host.client.config, current):
             if self.choices is not None and self.choices.clear(current):
                 default = self.choices.default
@@ -446,21 +448,17 @@ class HarnessCommand(TuiPlugin):
                     f"This session works in the shared harness `{self.choices.default.label}`, not its own. "
                     "`/harness use --none` gives every session its own back."
                 )
-            host.close_page()
             return
         if self.choices is None:
             host.transcript.notice("Harness borrowing is unavailable in this window.")
-            host.close_page()
             return
         if not target.directory.is_dir():
             host.transcript.notice(f"That harness folder is gone: `{target.directory}`.")
-            host.close_page()
             return
         if self.choices.select(current, target.label, target.directory):
             lost = self.choices.store_error
             kept = f" It will not be remembered when this conversation is resumed ({lost})." if lost else ""
             host.transcript.notice(f"Borrowed the harness of {target.label}. {self._cost(host)}{kept}")
-        host.close_page()
 
     @staticmethod
     def _cost(host: CommandHost) -> str:

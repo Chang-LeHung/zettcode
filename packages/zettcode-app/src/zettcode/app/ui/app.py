@@ -1077,10 +1077,20 @@ class ZettCodeApp(
                 # decision, not a name the shell knows: a queued one runs the
                 # moment the request in flight ends.
                 chosen, argument = self._lookup(value)
-                if chosen is None or chosen.when_busy == "refuse":
+                if chosen is None:
                     self._refuse_busy()
                     return False
-                if chosen.when_busy == "now":
+                try:
+                    policy = chosen.busy_policy(argument)
+                except Exception as error:  # noqa: BLE001 - keep a plugin's policy bug out of the key dispatch loop
+                    logger.exception("command.policy_failed", extra={"command": chosen.name})
+                    self.transcript.error(f"{chosen.name}: {describe_error(error)}")
+                    self.app.invalidate()
+                    return False
+                if policy not in ("now", "queue"):
+                    self._refuse_busy()
+                    return False
+                if policy == "now":
                     if not self._turn_running:
                         # "Now" means beside a request, and there is none: a resume, a fork or a new session is
                         # holding the shell, and it is about to replace the conversation this command would act

@@ -64,6 +64,9 @@ PAGE_SCREEN = "page"
 #: before the run continues, so the shell needs to tell them from other pages.
 ASK_SCREEN = "ask"
 
+#: A paint-only notification layer that may cover a panel without taking its input.
+TOAST_SCREEN = "toast"
+
 #: Rows the approval panel takes from the bottom of the screen: the question,
 #: up to three lines of command, and the numbered choices.
 APPROVAL_ROWS = 16

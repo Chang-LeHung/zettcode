@@ -1395,12 +1395,12 @@ async def test_code_review_runs_a_turn_that_asks_for_a_review_of_the_change():
     assert "choose a short name for this reviewer" in read, "the model chooses a name that says what it reviews"
     assert "same name for every review" in read, "and it is told not to reuse the same name for all of them"
     assert "round after round, until nothing it found is left" in read
-    assert "go round again until it has nothing left to say" in read, "the reviewer outlives the first round"
-    assert "it must answer" in read, "the reviewer is told that a round without a word is not an answer"
-    assert "if it has nothing to change, say that in a word" in read
-    assert "send the request once more" in read, "a quiet reviewer is asked again before it is given up on"
-    assert "data.jsonl" in read, "what it said is read from its own conversation when it stops answering"
-    assert "a round brings no answer at all" in read, "a reviewer that never answers is still stopped"
+    assert "Keep the reviewer running" in read
+    assert "reply once with `send_message`" in read and "`clean` if there are none" in read
+    assert "Do not poll message history" in read
+    assert "resume when the reply arrives" in read
+    assert "Repeat until it replies `clean`" in read
+    assert "data.jsonl" not in read, "the review resumes on delivery rather than reading the reviewer's log"
     assert read.rstrip().endswith("the error handling"), "what the reader typed is the focus"
 
 
@@ -6704,6 +6704,41 @@ async def test_stopping_a_shell_that_never_started_its_background_work_is_clean(
 # -- /fork: carrying a conversation into a session of its own ----------------------
 
 
+async def test_plugin_operation_reserves_the_slot_and_releases_it_if_cancelled_before_start():
+    app = build_app()
+    calls = []
+
+    app.run_operation("first", lambda: calls.append("first"))
+    task = app.task
+    assert app.busy
+    app.run_operation("second", lambda: calls.append("second"))
+    assert app.task is task
+    await _stop(app)
+    assert not calls and not app.busy
+
+
+async def test_cancelling_a_started_plugin_operation_releases_its_slot_once(monkeypatch):
+    app = build_app()
+    started = asyncio.Event()
+    releases = []
+    set_busy = app._set_busy
+
+    def track_busy(busy):
+        if not busy:
+            releases.append(busy)
+        set_busy(busy)
+
+    async def operation():
+        started.set()
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(app, "_set_busy", track_busy)
+    app.run_operation("test", operation)
+    await asyncio.wait_for(started.wait(), 2.0)
+    await _stop(app)
+    assert releases == [False] and not app.busy
+
+
 async def test_failed_plugin_operation_runs_queued_command():
     app = build_app()
     harness = _harness(app)
@@ -10052,8 +10087,9 @@ async def test_the_steering_waiting_beside_a_request_is_not_handed_back_by_a_com
 async def test_every_command_the_shell_runs_beside_a_request_is_one_that_cannot_hurt_it():
     app = build_app(block=True)
 
-    now = sorted(c.name for c in app.commands if c.when_busy == "now")
-    refused = sorted(c.name for c in app.commands if c.when_busy == "refuse")
+    now = sorted(c.name for c in app.commands if c.busy_policy("") == "now")
+    assert next(c for c in app.commands if c.name == "/harness").busy_policy("gen") == "refuse"
+    refused = sorted(c.name for c in app.commands if c.busy_policy("") == "refuse")
     queued = sorted(c.name for c in app.commands if c.when_busy == "queue")
 
     assert now == [
@@ -10061,6 +10097,7 @@ async def test_every_command_the_shell_runs_beside_a_request_is_one_that_cannot_
         "/context",
         "/effort",
         "/exit",
+        "/harness",
         "/help",
         "/hub",
         "/model",
@@ -10084,12 +10121,12 @@ async def test_every_command_the_shell_runs_beside_a_request_is_one_that_cannot_
         "/config",
         "/compact",
         "/export",
-        "/harness",
     } <= set(refused)
 
 
 @pytest.mark.parametrize(
-    "command", ["/config", "/clear", "/new", "/resume", "/fork", "/compact", "/export", "/harness"]
+    "command",
+    ["/config", "/clear", "/new", "/resume", "/fork", "/compact", "/export", "/harness reset", "/harness gen a tool"],
 )
 async def test_a_command_that_touches_what_the_request_stands_on_is_still_turned_away(command):
     app = build_app(block=True)
@@ -10233,6 +10270,27 @@ async def test_a_value_error_a_handler_raises_is_shown_as_an_error_not_lost():
     errors = [e.text for e in app.transcript.entries if getattr(e, "level", None) == "error"]
     assert errors == ["usage: /check <name>"]
     assert app._busy is True and not app.task.done()
+    await _stop(app)
+
+
+async def test_a_plugin_policy_error_keeps_the_draft_and_the_turn_running():
+    async def handler(context):
+        pytest.fail("the command must not run when its busy policy fails")
+
+    def broken_policy(argument):
+        assert argument == "argument"
+        raise RuntimeError("broken busy policy")
+
+    app = _with_plugin_command("/oops", handler, when_busy=broken_policy)
+    harness = _harness(app)
+    await _start_a_request(harness)
+    turn = app.task
+    harness.write("/oops argument")
+    harness.press("enter")
+
+    assert any("broken busy policy" in row for row in _rows(app))
+    assert app.composer.text == "/oops argument"
+    assert app.task is turn and app.busy and not turn.done()
     await _stop(app)
 
 
@@ -10674,6 +10732,45 @@ def test_a_row_on_screen_is_drawn_by_the_presenter_a_plugin_registered():
     rows = [source.line(index, 40).text for index in range(source.count(40))]
 
     assert any("LOUD" in row for row in rows), rows
+
+
+async def test_harness_browsing_during_a_reply_does_not_queue_a_switch(tmp_path):
+    from zettcode.engine.harness_paths import harness_root
+    from zettcode.jit_harness.selection import HarnessChoices
+
+    app = build_app(hold=True)
+    app.app.resize(100, 24)
+    harness = _harness(app)
+    config = app.agent.runtime.config
+    config.harness_dir = tmp_path / "harness"
+    target = harness_root(config) / "other"
+    (target / "notes").mkdir(parents=True)
+    choices = HarnessChoices()
+    command = next(c for c in app.commands if c.name == "/harness")
+    command.handler.__self__.choices = choices
+    current = app.client.session.id
+
+    await _start_a_request(harness)
+    turn = app.task
+    assert app.submit("/harness")
+    await asyncio.wait_for(asyncio.gather(*app._now_tasks), 2.0)
+    page = _presented_page(app)
+    harness.render()
+    page.list.select(1)
+    harness.press("enter")
+
+    assert app.task is turn and app.busy
+    assert choices.target(current) is None and app._pending == []
+    assert "Cannot switch harness while busy" in harness.render().text
+
+    app.agent.runtime.client.released.set()
+    await asyncio.wait_for(turn, 2.0)
+    assert choices.target(current) is None
+    assert not app.busy
+    harness.press("enter")
+    await asyncio.wait_for(app.task, 2.0)
+    assert choices.target(current).directory == target
+    assert app.app.screens.top.name == "main"
 
 
 async def test_the_harness_command_lists_sessions_with_harnesses(tmp_path):

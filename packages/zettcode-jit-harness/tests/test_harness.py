@@ -547,6 +547,7 @@ class _Shell:
         self.transcript = self.ui
         self.prompts: list[tuple[str, str | None]] = []
         self.closed = 0
+        self.busy = False
         self.selected: list[str] = []
 
     async def prompt(self, text: str, *, shown: str | None = None, cache: str | None = None) -> bool:
@@ -559,6 +560,12 @@ class _Shell:
 
     def select_session(self, session_id: str) -> None:
         self.selected.append(session_id)
+
+    def run_operation(self, label, operation) -> None:
+        if self.busy:
+            return
+        self.close_page()
+        assert operation() is None, "harness switching is synchronous"
 
 
 class _Ui:
@@ -642,7 +649,9 @@ async def test_the_command_is_offered_with_the_two_words_it_takes():
 
     (command,) = context.tui.registered
     assert command.name == "harness"
-    assert command.when_busy == "refuse", "gen asks for a turn of its own, so the whole command takes the slot"
+    assert command.when_busy("") == "now"
+    for argument in ("gen a tool", "reset", "use notes", "save notes", "fork notes mine"):
+        assert command.when_busy(argument) == "refuse"
     assert [word.name for word in command.subcommands] == ["gen", "reset", "use", "save", "fork"]
     assert all(word.needs_more for word in command.subcommands), (
         "a menu Enter on the word must not spend a turn or flip the switch by itself"
@@ -814,7 +823,13 @@ async def test_the_panel_lists_every_session_harness_borrows_on_enter_and_announ
     assert shell.ui.notices == [], "the row you are already on changes nothing, so it says nothing"
 
     page.list.select(1)
+    shell.busy = True
     page.list.activate()
+    assert shell.closed == 1 and choices.target("mine") is None
+
+    shell.busy = False
+    page.list.activate()
+    assert shell.closed == 2, "only the host closes the panel"
     assert choices.target("mine") is not None and choices.target("mine").directory == root / "other", (
         "another row borrows that harness"
     )

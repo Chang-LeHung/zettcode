@@ -212,35 +212,49 @@ class SessionMixin(ShellState):
         """Replace the draft without sending a request."""
         self.composer.set_text(text)
 
-    def run_operation(self, label: str, operation: Callable[[], Awaitable[None]]) -> None:
-        """Give a plugin operation the same busy/error lifecycle as a panel selection."""
-        if self._busy or self._updating:
+    def run_operation(self, label: str, operation: Callable[[], Awaitable[None] | None]) -> None:
+        """Take the shell's slot before scheduling a panel operation; refuse it without closing the panel."""
+        if self._updating:
+            self.notify("Updating ZettCode. Try again when the update finishes.")
             return
-        self.close_page()
-        self._task = asyncio.create_task(self._run_operation(label, operation))
-
-    async def _run_operation(self, label: str, operation: Callable[[], Awaitable[None]]) -> None:
+        if self._busy or self.client.busy:
+            self.notify(f"Cannot {label} while busy. Try again when the current work ends.")
+            return
         self._activity = Activity.RUNNING
         self._note = f"{label} {ELLIPSIS}"
         self._set_busy(True)
+        self.close_page()
+        self._task = asyncio.create_task(self._run_operation(operation))
+        # Cancelling a task before its first step never enters its coroutine's finally block.
+        self._task.add_done_callback(self._operation_done)
         self.app.invalidate()
+
+    def _operation_done(self, task: asyncio.Task[None]) -> None:
+        if task.cancelled() and self._task is task and self._busy:
+            self._finish_operation(completed=False)
+
+    async def _run_operation(self, operation: Callable[[], Awaitable[None] | None]) -> None:
         completed = False
         try:
-            await operation()
+            work = operation()
+            if work is not None:
+                await work
             completed = True
         except COMMAND_ERRORS + (OSError,) as error:
             self.transcript.error(self._refused_line(error))
         finally:
-            self._set_busy(False)
-            self._activity = Activity.READY
-            self._note = None
-            self.app.invalidate()
-            # A panel operation runs no turn and has no steering messages to settle.
-            # A panel operation must not silently send waiting prompts.
-            if completed and self._follow_ups:
-                self._follow_ups_held = True
-            if completed or self._pending:
-                self._start_next_command()
+            self._finish_operation(completed=completed)
+
+    def _finish_operation(self, *, completed: bool) -> None:
+        self._set_busy(False)
+        self._activity = Activity.READY
+        self._note = None
+        self.app.invalidate()
+        # A panel operation runs no turn and must not silently send waiting prompts.
+        if completed and self._follow_ups:
+            self._follow_ups_held = True
+        if completed or self._pending:
+            self._start_next_command()
 
     async def fork_session(self) -> str:
         """Carry this conversation into a new session, behind the interface.

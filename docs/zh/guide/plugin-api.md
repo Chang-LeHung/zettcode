@@ -394,7 +394,8 @@ plain 命令的 `host` 可能是 `None`：终端适配器传 `None`，服务器�
 `change_model`、`select_model`、`change_effort`、`change_permission`。`CommandContext.require_host()` 返回它，
 否则抛 `RuntimeError`。`CommandAgent` 暴露 `session_id`、`workspace` 和 `require_session()`；
 `CommandTranscript` 暴露 `notice`、`error`、`markdown`、`start_compaction`、`complete_compaction` 和 `clear`。
-`run_operation(label, operation)` 关闭面板，在外壳的忙碌状态和错误处理生命周期下运行插件回调。
+`run_operation(label, operation)` 请外壳独占执行一个同步或异步回调。外壳接受时先占用执行槽、关闭面板，再调用回调；
+忙碌时保留面板，既不执行也不排队。
 `draft` 读取输入框文字，`set_draft(text)` 替换草稿但不发送请求。
 命令插件负责 rewind 面板、提问验证和编辑流程；外壳只提供这些通用操作。
 回退调用 SDK 的存储能力，在恢复同一会话前放回草稿，从而保留等待中的后续消息。
@@ -578,6 +579,9 @@ ctx.tui.register_command("status", "show the build status", self.status, when_bu
 | `"refuse"`（默认） | 被挡掉，回一句 "busy" |
 | `"queue"` | 先存着，请求一结束就跑，像 `/btw` |
 | `"now"` | 立刻跑，和请求并排，请求不受影响 |
+
+如果终端命令的行为取决于参数，可以传一个同步函数。外壳只在忙碌时把去掉首尾空白的参数传给它，再按返回的策略处理。
+这个函数不能执行命令或修改状态。
 
 只有读数据、报状态，或者改一个请求需要时才看的设置的命令，才用 `"now"`。它跑的时候**不**独占忙状态，所以会改
 transcript 或会话的命令会把脚下抽空。（`/model` 就不是这一类：在飞的请求在开始时已经拿到它的 provider，
@@ -974,7 +978,7 @@ hook 的签名和可变 context 来自 `zett-agent`。本身是 extension 的插
 终端命令。它的 handler 收到 `CommandContext`，有 `argument`、`ui` 和 `host`；`context.require_host()` 就是
 shell。`CommandResult` 的字段是 `message`、`notification`、`widget`、`relayout`、`intro` 和 `run`。
 
-`when_busy` 是其中之一：
+`when_busy` 可以是以下值之一，也可以是根据去掉首尾空白的参数返回其中一个值的纯同步函数：
 
 - `"refuse"`（默认）：请求在跑时挡掉。
 - `"queue"`：存到那个请求结束。

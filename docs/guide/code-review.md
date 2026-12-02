@@ -18,11 +18,10 @@ The transcript shows what you typed, not the brief the model writes.
 2. It finds a reviewer for this change or starts one with `zettcode daemon spawn --name <name-of-this-review>` — the
    name is a short one the model chooses for this review, such as `review-parser`, `review-api`, or a word from the
    change — so the daemon list says which review is which. It keeps that name for every round.
-3. It sends the reviewer the request with `send_message`. The reviewer reports findings as `file:line`: correctness,
-   error handling, tests, naming, what to change and why.
-4. You make the fixes. The model sends the new state to the same reviewer, and they go round until it has nothing left.
-5. Every request tells the reviewer to answer. If a round gets no answer, the request is sent once more; then the model
-   reads the reviewer's last message from its stored conversation, reports it, and stops the reviewer.
+3. It sends the request with `send_message` and yields the turn instead of polling. The reviewer replies in a new turn
+   with concrete `file:line` findings or `clean`. Until the reply arrives, the round is still open.
+4. The model makes the fixes and sends the new state to the same reviewer. The review ends when the reviewer replies
+   `clean`.
 
 The reviewer is told to read, not change: no edits, no writes, no commits. That is an instruction, not a sandbox.
 

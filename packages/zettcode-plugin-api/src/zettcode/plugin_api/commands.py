@@ -180,8 +180,8 @@ class CommandHost(ABC):
         """Carry this conversation into a new session and continue there; return the new id."""
 
     @abstractmethod
-    def run_operation(self, label: str, operation: Callable[[], Awaitable[None]]) -> None:
-        """Close the panel and run a plugin operation under the shell's busy/error lifecycle."""
+    def run_operation(self, label: str, operation: Callable[[], Awaitable[None] | None]) -> None:
+        """Close the panel and run the operation exclusively, or decline without closing or queuing it."""
 
     @property
     @abstractmethod
@@ -360,11 +360,9 @@ class Command:
             returns a :class:`CommandResult` describing anything left to show.
             Raising ``ValueError`` reports a usage error instead of changing
             state.
-        when_busy: What the shell does when the command is typed while a
-            request is in flight: ``"refuse"`` (the default) turns the draft
-            away, ``"queue"`` holds it and runs it as soon as that request ends,
-            and ``"now"`` runs it at once without disturbing the request (see
-            :data:`BusyPolicy` for what that is safe for).
+        when_busy: How to handle the command during a request, as a fixed policy or a pure synchronous function
+            of the trimmed argument. ``"refuse"`` (the default) turns the draft away, ``"queue"`` waits for the
+            request to end, and ``"now"`` runs beside it (see :data:`BusyPolicy`).
         subcommands: The words the command takes first (``/config add``), offered by the
             completion menu once the command and a space are typed. A function is asked each
             time the menu opens. They only suggest: the handler still receives whatever was
@@ -379,9 +377,14 @@ class Command:
     description: str
     type: Literal["app", "agent", "plugin"]
     handler: CommandHandler
-    when_busy: BusyPolicy = "refuse"
+    when_busy: BusyPolicy | Callable[[str], BusyPolicy] = "refuse"
     subcommands: Subcommands = ()
     preview: Callable[[str | None], None] | None = None
+
+    def busy_policy(self, argument: str) -> BusyPolicy:
+        """Resolve the policy for the argument that will be handed to the handler."""
+        policy = self.when_busy
+        return policy(argument) if callable(policy) else policy
 
     def options(self) -> tuple[Subcommand, ...]:
         """Return the subcommands to offer now."""
