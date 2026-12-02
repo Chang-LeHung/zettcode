@@ -796,8 +796,8 @@ of another.
 
 `lines` receives the entry, the columns available, the palette, and an animation step, and returns `TextLine`s; a width
 is a budget, so wrap or cut. A presenter that animates reads `frame`; one that does not should give the same rows for
-it. For tool and thinking entries, the first nonblank row is the clickable fold header; leading blank spacers and
-subsequent body rows only select text. A custom `block` must follow the same convention.
+it. For foldable tool and thinking entries, any nonblank row toggles the fold on a stationary click. Dragging across
+those rows still selects text; blank spacers are not fold targets.
 
 When more than one presenter could draw the same rows, the higher `priority` wins, and an equal priority goes to the
 later registration. That is why the built-ins are the default: priority 0, registered first. A plugin that wants to beat

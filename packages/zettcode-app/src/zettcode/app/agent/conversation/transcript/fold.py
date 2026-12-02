@@ -7,13 +7,20 @@ in place and tells the log it did.
 
 from __future__ import annotations
 
-from zettcode.plugin_api.entries import ThinkingEntry, ToolEntry
+from typing import TypeGuard
+
+from zettcode.plugin_api.entries import Entry, ThinkingEntry, ToolEntry
 
 from .log import EntryLog
 
 
 class FoldMixin(EntryLog):
     """Expand and collapse the reasoning and tool rows."""
+
+    @staticmethod
+    def can_toggle(entry: Entry | None) -> TypeGuard[ThinkingEntry | ToolEntry]:
+        """Return whether the entry supports expansion and collapse."""
+        return isinstance(entry, ThinkingEntry) or (isinstance(entry, ToolEntry) and entry.foldable)
 
     def toggle(self, entry_id: int) -> bool:
         """Expand or collapse one collapsible entry and report whether it changed.
@@ -23,9 +30,7 @@ class FoldMixin(EntryLog):
                 running tool row, or one with no body, refuses to expand.
         """
         entry = self.entry(entry_id)
-        if not isinstance(entry, (ThinkingEntry, ToolEntry)):
-            return False
-        if isinstance(entry, ToolEntry) and not entry.foldable:
+        if not self.can_toggle(entry):
             return False
         entry.expanded = not entry.expanded
         self._changed(entry)

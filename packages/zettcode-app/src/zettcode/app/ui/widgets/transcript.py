@@ -88,20 +88,10 @@ class TranscriptSource(LineSource):
             return None
         return self.transcript.entries[self._owner(index)]
 
-    def header_at(self, index: int, width: int) -> Entry | None:
-        """Return an entry on its first nonblank row, skipping the leading spacer."""
+    def content_at(self, index: int, width: int) -> Entry | None:
+        """Return the owner of a nonblank row, whether it is a heading or body text."""
         entry = self.entry_at(index, width)
-        if entry is None:
-            return None
-        position = self._owner(index)
-        block = self._blocks[position]
-        offset = index - self._starts[position]
-        # Presenters put a blank spacer before the header. Inspect only the
-        # prefix through the hit row, never materialize an expanded body.
-        for row in range(offset + 1):
-            if block.line(row, width).text.strip():
-                return entry if row == offset else None
-        return None
+        return entry if entry is not None and self.line(index, width).text.strip() else None
 
     def user_starts(self, width: int) -> list[int]:
         """Return the line each message the reader sent begins on, in order.
@@ -171,8 +161,8 @@ class TranscriptSource(LineSource):
 
 
 @dataclass(frozen=True)
-class _HeaderPress:
-    """The original header target and selection row of a stationary press."""
+class _FoldPress:
+    """The original fold target and selection row of a stationary press."""
 
     entry: Entry
     x: int
@@ -182,15 +172,14 @@ class _HeaderPress:
 
 
 class TranscriptView(ScrollView):
-    """Scrollable transcript with selectable rows and click-to-fold headers.
+    """Scrollable transcript with selectable rows and click-to-fold content.
 
     Shape, one blank row between entries::
 
         > inspect the project                   <- user prompt: U+276F flush left,
                                                    text under the composer caret
-          v Thinking  1.2 s                     <- reasoning row; v collapsed,
-            checking the renderer                  U+25BE expanded, animated
-                                                   while running, stamped at end
+          ▾ Thinking  1.2 s                     <- reasoning row; ▸ collapsed,
+            checking the renderer                  ▾ expanded, also while running
           x Read app.py  1.2 s v                <- tool row: glyph, what the call
               | import os                         did, duration, and U+25B8 when
                 ...                               its bounded output can open
@@ -202,9 +191,9 @@ class TranscriptView(ScrollView):
     edge like the composer's, and its text lands on that same shared margin.
 
     The last two rows are the same entry: a tool row collapses its output to
-    `TOOL_PREVIEW_ROWS` unless it is expanded. Only a stationary primary click
-    begun on the header toggles that entry on release; body clicks never fold. Selection on both
-    header and body, including double clicks and copying, belongs to ScrollView.
+    `TOOL_PREVIEW_ROWS` unless it is expanded. A stationary primary click on a
+    nonblank header or body row toggles a foldable entry on release. Selection,
+    including double clicks and copying, belongs to ScrollView.
     """
 
     def __init__(self, transcript: Transcript, *, theme: Theme, wheel_speed: float = 1.0) -> None:
@@ -218,7 +207,7 @@ class TranscriptView(ScrollView):
         self.transcript = transcript
         self.transcript_source = TranscriptSource(transcript, theme=theme, frame=lambda: transcript.frame)
         super().__init__(self.transcript_source, follow_tail=True, selectable=True, wheel_speed=wheel_speed)
-        self._header_press: _HeaderPress | None = None
+        self._fold_press: _FoldPress | None = None
 
     def render(self, canvas: Canvas) -> None:
         """Refresh the source theme, then float the return badge over the rows."""
@@ -298,35 +287,35 @@ class TranscriptView(ScrollView):
             max_width=rect.width,
         )
 
-    def _press_valid(self, press: _HeaderPress) -> bool:
+    def _press_valid(self, press: _FoldPress) -> bool:
         """Keep the original target, but never fold a replacement with the same id."""
         return press.rect == self.rect and self.transcript.entry(press.entry.id) is press.entry
 
     def clear_selection(self) -> None:
         """Clearing a drag also cancels any fold it might have begun."""
-        self._header_press = None
+        self._fold_press = None
         super().clear_selection()
 
     def on_resize(self, rect: Rect) -> None:
         """A rewrap cancels a press even if the original size is restored."""
-        self._header_press = None
+        self._fold_press = None
         super().on_resize(rect)
 
     def scroll_end(self) -> None:
-        """Following the tail cancels a pending header click."""
-        self._header_press = None
+        """Following the tail cancels a pending fold click."""
+        self._fold_press = None
         super().scroll_end()
 
     def scroll_to(self, index: int) -> None:
         """Scrolling cancels a click even if the viewport later returns."""
-        self._header_press = None
+        self._fold_press = None
         super().scroll_to(index)
 
     def handle(self, event, host: Host) -> bool:
-        """Let selection finish before folding a stationary header click."""
-        press = self._header_press
+        """Let selection finish before folding a stationary fold click."""
+        press = self._fold_press
         if not isinstance(event, MouseEvent):
-            self._header_press = None
+            self._fold_press = None
             return super().handle(event, host)
         unmodified = not (event.shift or event.alt or event.control or event.meta)
         primary = event.button == 0 and unmodified
@@ -337,9 +326,9 @@ class TranscriptView(ScrollView):
             or event.action in (MouseAction.SCROLL_UP, MouseAction.SCROLL_DOWN)
             or (event.x, event.y) != (press.x, press.y)
         ):
-            self._header_press = None
+            self._fold_press = None
         if event.action is MouseAction.DOWN:
-            self._header_press = None
+            self._fold_press = None
             badge = self.badge_rect()
             if badge is not None and badge.contains(event.x, event.y):
                 self.scroll_end()
@@ -349,9 +338,9 @@ class TranscriptView(ScrollView):
             # Base DOWN selects the whole header on double-click; do not arm a second fold.
             if primary and self.rect.contains(event.x, event.y) and not self.has_selection():
                 index = self.top + event.y - self.rect.y
-                entry = self.transcript_source.header_at(index, self.line_width)
-                if entry is not None:
-                    self._header_press = _HeaderPress(
+                entry = self.transcript_source.content_at(index, self.line_width)
+                if self.transcript.can_toggle(entry):
+                    self._fold_press = _FoldPress(
                         entry,
                         event.x,
                         event.y,
@@ -359,7 +348,7 @@ class TranscriptView(ScrollView):
                         index,
                     )
             return handled
-        press = self._header_press
+        press = self._fold_press
         if press is not None and event.action is MouseAction.MOVE:
             # A same-cell motion report is still stationary, even as rows stream.
             return True
@@ -370,7 +359,7 @@ class TranscriptView(ScrollView):
             selection_event = replace(event, y=self.rect.y + press.index - self.top)
         handled = super().handle(selection_event, host)
         if event.action is MouseAction.UP:
-            self._header_press = None
+            self._fold_press = None
             if (
                 press is not None
                 and self._press_valid(press)
@@ -379,6 +368,7 @@ class TranscriptView(ScrollView):
                 and self.transcript.toggle(press.entry.id)
             ):
                 self.clear_selection()
+                self._keep_click_at_cell(event.x, event.y)
                 host.invalidate()
                 return True
         return handled
