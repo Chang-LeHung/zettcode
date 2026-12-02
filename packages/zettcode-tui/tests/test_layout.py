@@ -272,6 +272,31 @@ def test_scroll_view_double_click_selects_a_whole_line():
     assert view.selected_text() == "beta"
 
 
+@pytest.mark.parametrize("second", ["same", "different", "shift", "clear", "scroll", "resize"])
+def test_a_reflowing_click_matches_the_screen_cell_for_the_next_press(second):
+    source = RecordingSource(["alpha", "beta", "gamma"])
+    view = ScrollView(source, selectable=True, clock=lambda: 1.0)
+    harness = Harness(view, width=20, height=3)
+    harness.render()
+    harness.mouse_down(2, 1)
+    harness.mouse_up(2, 1)
+    view._keep_click_at_cell(2, 1)
+    source.lines.pop(0)
+    if second == "clear":
+        view.clear_selection()
+    elif second == "scroll":
+        view.scroll_to(0)
+    elif second == "resize":
+        harness.resize(12, 3)
+    harness.render()
+
+    x = 3 if second == "different" else 2
+    harness.mouse_down(x, 1, shift=second == "shift")
+    harness.mouse_up(x, 1)
+
+    assert harness.clipboard == ("gamma" if second == "same" else "")
+
+
 def test_scroll_view_shift_click_extends_an_existing_selection():
     source = RecordingSource(["alpha", "beta", "gamma"])
     view = ScrollView(source, selectable=True)

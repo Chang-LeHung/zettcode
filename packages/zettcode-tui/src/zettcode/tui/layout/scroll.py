@@ -9,7 +9,7 @@ from dataclasses import replace
 from time import monotonic
 
 from ..core.events import KeyEvent, MouseAction, MouseEvent
-from ..core.geometry import Constraints, Size
+from ..core.geometry import Constraints, Rect, Size
 from ..core.host import Host
 from ..core.widget import Widget
 from ..render import Canvas, TextLine
@@ -130,6 +130,7 @@ class ScrollView(Widget):
         self._double_click = False
         self._last_click_at = float("-inf")
         self._last_click_line: int | None = None
+        self._last_click_cell: tuple[int, int] | None = None
         self.wheel_speed = wheel_speed if math.isfinite(wheel_speed) and wheel_speed > 0 else WHEEL_SPEED
         self._wheel_owed = 0.0
         self._frame_start: int | None = None
@@ -152,6 +153,11 @@ class ScrollView(Widget):
     def measure(self, constraints: Constraints) -> Size:
         """Claim no preferred size; the parent decides the viewport."""
         return constraints.constrain(Size(0, 0))
+
+    def on_resize(self, rect: Rect) -> None:
+        """Drop a screen-cell click anchor when the view is resized."""
+        self._forget_reflowed_click()
+        super().on_resize(rect)
 
     def render(self, canvas: Canvas) -> None:
         """Clamp the window first, then paint the visible rows and selection."""
@@ -290,6 +296,23 @@ class ScrollView(Widget):
         self._double_click = False
         self._mouse_down = None
         self._mouse_down_at = float("-inf")
+        self._forget_reflowed_click()
+
+    def _keep_click_at_cell(self, x: int, y: int) -> None:
+        """Match the next double click by screen cell after an action reflows the source.
+
+        Like an ordinary double click, the second press selects the whole line
+        under the pointer; dragging from there extends that selection.
+        """
+        self._last_click_cell = (x, y)
+        self._last_click_at = self.clock()
+
+    def _forget_reflowed_click(self) -> None:
+        """Cancel a pending double click anchored by a reflowing action."""
+        if self._last_click_cell is not None:
+            self._last_click_cell = None
+            self._last_click_at = float("-inf")
+            self._last_click_line = None
 
     def _handle_pointer(self, event: MouseEvent, host: Host) -> bool:
         """Implement click, drag, and double-click selection for the mouse."""
@@ -303,9 +326,15 @@ class ScrollView(Widget):
         if event.action is MouseAction.DOWN and inside:
             point = self._point(event.x, event.y)
             now = self.clock()
-            self._double_click = (
-                self._last_click_line == point[0] and now - self._last_click_at <= self.double_click_seconds
+            same_target = (
+                self._last_click_line == point[0]
+                if self._last_click_cell is None
+                else self._last_click_cell == (event.x, event.y)
             )
+            self._double_click = (
+                not event.shift and same_target and now - self._last_click_at <= self.double_click_seconds
+            )
+            self._last_click_cell = None
             self._mouse_down = point
             self._mouse_down_at = now
             if self._double_click:
@@ -419,6 +448,7 @@ class ScrollView(Widget):
             index: Absolute line index, clamped into the scrollable range. The
                 tail is followed again only when the window reaches the end.
         """
+        self._forget_reflowed_click()
         count = self.line_count()
         maximum = max(0, count - self.rect.height)
         self.top = min(max(0, index), maximum)
@@ -455,6 +485,7 @@ class ScrollView(Widget):
 
     def scroll_end(self) -> None:
         """Follow the tail again, so appended lines stay visible."""
+        self._forget_reflowed_click()
         self.follow_tail = True
 
     def adjust_for_insertion(self, index: int, count: int = 1) -> None:

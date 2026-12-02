@@ -234,9 +234,12 @@ def test_a_thinking_row_rebuilds_for_expansion_text_status_and_timer():
     entry.text = "more reasoning"
     assert _painted(entry) != before
 
-    entry = ThinkingEntry(id=3, text="reasoning", started_at=0.0, duration=1.0)
+    entry = ThinkingEntry(id=3, text="reasoning", started_at=0.0)
     before = _painted(entry)
-    entry.status = EntryStatus.COMPLETED
+    entry.status = EntryStatus.COMPLETED  # Drops the running-only "working" label.
+    assert _painted(entry) != before
+    before = _painted(entry)
+    entry.duration = 1.0
     assert _painted(entry) != before
 
     # Only the waiting row sweeps, so a step through the transcript leaves a

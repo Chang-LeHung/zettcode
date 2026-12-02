@@ -450,18 +450,14 @@ class ThinkingPresenter(Presenter[ThinkingEntry]):
     def lines(self, entry: ThinkingEntry, width: int, theme: Theme, frame: int) -> list[TextLine]:
         """Show the heading, plus the indented body when expanded."""
         header = Style(foreground=theme.accent_bright)
-        if entry.running:
-            timing = duration_text(entry.duration) if entry.duration is not None else "working"
-            # The marker is painted flat, like a settled row's: the waiting row
-            # is the one thing that sweeps, so a run with reasoning and tools in
-            # flight keeps one moving row instead of one per row on screen.
-            heading = (Span(f"{RUNNING_GLYPHS[0]} ", header), Span(f"{entry.title}  {timing}", header))
-        else:
-            # A finished row whose duration was never recorded says nothing about
-            # time; calling it "working" would claim a run that has already ended.
-            timing = f"  {duration_text(entry.duration)}" if entry.duration is not None else ""
-            marker = EXPANDED if entry.expanded else MARKER
-            heading = (Span(f"{marker} ", header), Span(f"{entry.title}{timing}", header))
+        marker = EXPANDED if entry.expanded else MARKER
+        # The disclosure marker stays visible while reasoning or compaction streams.
+        timing = "  working" if entry.running else ""
+        if entry.duration is not None:
+            timing = f"  {duration_text(entry.duration)}"
+        heading: tuple[Span, ...] = (Span(f"{marker} ", header), Span(f"{entry.title}{timing}", header))
+        if entry.running and entry.duration is not None:
+            heading += (Span(f" {SEPARATOR} working", Style(foreground=theme.muted)),)
         lines = [TextLine(), layout_rich_lines((TextLine(heading),), width, wrap=False)[0]]
         if entry.expanded:
             waiting = "summary" if entry.title == COMPACTING_LABEL else "reasoning"

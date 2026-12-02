@@ -222,6 +222,17 @@ def test_a_compaction_row_carries_its_own_label_and_timer():
     assert brightness(5) == brightness(9)
 
 
+@pytest.mark.parametrize("title", ["Thinking", COMPACTING_LABEL])
+@pytest.mark.parametrize("status", [EntryStatus.RUNNING, EntryStatus.COMPLETED])
+def test_reasoning_and_compaction_always_show_their_fold_state(title, status):
+    entry = ThinkingEntry(id=1, title=title, text="details", started_at=0.0, duration=1.0, status=status)
+    heading = render_entry(entry, 40, DARK, 0)[1].text.strip()
+    assert heading.startswith(f"▸ {title}")
+    assert heading.endswith(f" {SEPARATOR} working" if entry.running else "1.0 s")
+    entry.expanded = True
+    assert render_entry(entry, 40, DARK, 0)[1].text.strip().startswith(f"▾ {title}")
+
+
 def test_the_waiting_row_puts_its_clock_and_the_stop_key_beside_the_word():
     """The aside is quiet ink the highlight never crosses, counted in whole seconds."""
     entry = WaitEntry(id=1, started_at=0.0, duration=3.4)

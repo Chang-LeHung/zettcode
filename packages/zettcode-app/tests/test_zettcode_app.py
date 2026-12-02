@@ -5113,7 +5113,9 @@ def _transcript_gesture_fixture(*, thinking=False, scrolled=False):
     harness.render()
     view = app.view
     header = next(
-        index for index in range(view.line_count()) if view.transcript_source.header_at(index, view.line_width) is entry
+        index
+        for index in range(view.line_count())
+        if view.transcript_source.content_at(index, view.line_width) is entry
     )
     view.scroll_to(header if scrolled else 0)
     harness.render()
@@ -5161,8 +5163,24 @@ def test_transcript_header_and_body_drag_select_and_copy(thinking, scrolled, bod
     assert harness.clipboard and not app.view.has_selection()
 
 
-@pytest.mark.parametrize("row", [-1, 1, 2, 9, 10])
-def test_transcript_body_and_padding_clicks_do_not_fold(row):
+@pytest.mark.parametrize("thinking", [False, True])
+@pytest.mark.parametrize("scrolled", [False, True])
+def test_transcript_body_click_toggles_the_entry_on_release(thinking, scrolled):
+    app, harness, entry, x, y = _transcript_gesture_fixture(thinking=thinking, scrolled=scrolled)
+    harness.mouse_down(x, y + 1)
+    assert entry.expanded
+    harness.mouse_up(x, y + 1)
+    assert not entry.expanded
+    assert not app.view.has_selection() and not harness.clipboard
+    if not thinking:  # A collapsed tool still shows a preview that can be clicked.
+        harness.render()
+        harness.mouse_down(x, y + 1)
+        harness.mouse_up(x, y + 1)
+        assert entry.expanded
+
+
+@pytest.mark.parametrize("row", [-1, 9, 10])
+def test_transcript_padding_clicks_do_not_fold(row):
     app, harness, entry, x, y = _transcript_gesture_fixture()
     version = app.transcript.version
     harness.mouse_down(x, y + row)
@@ -5196,7 +5214,7 @@ def test_transcript_right_and_modified_clicks_never_fold(modifier, edge):
 
 
 @pytest.mark.parametrize("change", ["scroll", "resize", "clear", "selection", "wheel", "tail"])
-def test_transcript_changed_view_cancels_header_press(change):
+def test_transcript_changed_view_cancels_fold_press(change):
     app, harness, entry, x, y = _transcript_gesture_fixture(scrolled=True)
     view = app.view
     harness.mouse_down(x, y)
@@ -5241,11 +5259,13 @@ def test_transcript_updates_keep_the_original_header_click(thinking, scrolled, u
         header = next(
             index
             for index in range(view.line_count())
-            if view.transcript_source.header_at(index, view.line_width) is entry
+            if view.transcript_source.content_at(index, view.line_width) is entry
         )
         y = view.rect.y + header - view.top
         assert view.rect.contains(x, y)
     top = view.top
+    row = y - view.rect.y
+    pressed_text = view.source.line(top + row, view.line_width).text
     harness.mouse_down(x, y)
     if update == "append":
         app.transcript.notice("\n".join("new transcript content" for _ in range(8)))
@@ -5256,8 +5276,7 @@ def test_transcript_updates_keep_the_original_header_click(thinking, scrolled, u
         assert view.top == top
     else:
         assert view.top > top
-        # The screen row no longer belongs to the header that was pressed.
-        assert view.transcript_source.header_at(view.top + y - view.rect.y, view.line_width) is not entry
+        assert view.source.line(view.top + row, view.line_width).text != pressed_text
     harness.mouse_move(x, y)
     harness.mouse_up(x, y)
     assert not entry.expanded
@@ -5276,7 +5295,7 @@ def test_transcript_removed_header_never_folds_a_reused_id(replacement):
     assert app.transcript.entry(entry.id) is (other if replacement else None)
 
 
-def test_transcript_no_button_release_folds_a_primary_header_press():
+def test_transcript_no_button_release_finishes_a_primary_fold_press():
     app, harness, entry, x, y = _transcript_gesture_fixture()
     harness.mouse_down(x, y)
     harness.dispatch(MouseEvent(x=x, y=y, action=MouseAction.UP, button=3))
@@ -5312,17 +5331,27 @@ def test_transcript_return_badge_preserves_the_previous_selection():
 @pytest.mark.parametrize("body", [False, True])
 def test_transcript_double_click_selects_the_whole_line_without_second_fold(body):
     app, harness, entry, x, y = _transcript_gesture_fixture()
-    y += int(body)
+    old_top = app.view.top
+    if body:
+        harness.resize(60, 14)
+        app.view.scroll_end()
+        harness.render()
+        old_top = app.view.top
+        y = app.view.rect.y + 4
+        assert "body line" in app.view.source.line(old_top + 4, app.view.line_width).text
     app.view.clock = lambda: 0.0
     app.view.double_click_seconds = 0.4
     harness.mouse_down(x, y)
     harness.mouse_up(x, y)
-    expanded = entry.expanded
+    assert not entry.expanded
     harness.render()
+    if body:
+        assert app.view.top < old_top
     line = app.view.source.line(app.view.top + y - app.view.rect.y, app.view.line_width).text
+    assert line.strip()
     harness.mouse_down(x, y)
     harness.mouse_up(x, y)
-    assert entry.expanded == expanded
+    assert not entry.expanded
     assert app.view.selected_text() == line
     assert harness.clipboard == line
 
@@ -5386,18 +5415,18 @@ def test_transcript_stale_selection_does_not_block_a_new_header_click():
     assert not entry.expanded and app.view.selection_bounds() is None
 
 
-def test_transcript_source_hit_testing_rejects_body_and_invalid_indexes():
+def test_transcript_source_hit_testing_accepts_content_but_not_spacers_or_invalid_indexes():
     app, harness, entry, x, y = _transcript_gesture_fixture()
     source = app.view.transcript_source
     width = app.view.line_width
     header = app.view.top + y - app.view.rect.y
-    assert source.header_at(header, width) is entry
+    assert source.content_at(header, width) is entry
     assert source.entry_at(header + 1, width) is entry
-    assert source.header_at(header + 1, width) is None
-    assert source.header_at(header - 1, width) is None
+    assert source.content_at(header + 1, width) is entry
+    assert source.content_at(header - 1, width) is None
     for index in (-1, source.count(width), source.count(width) + 10):
         assert source.entry_at(index, width) is None
-        assert source.header_at(index, width) is None
+        assert source.content_at(index, width) is None
 
 
 async def test_ctrl_c_copies_the_transcript_selection():

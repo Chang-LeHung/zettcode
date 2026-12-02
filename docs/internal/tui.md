@@ -266,8 +266,10 @@ the window when lines are inserted above it so the same content stays visible.
 same line-and-column space the window already works in. A drag records two
 corners, rendering flips reverse video on the covered cells through
 `Canvas.restyle`, and the copied text is sliced from the line sources with
-`slice_columns`. Double-click selects a whole line, shift-click extends, and
-dragging past an edge scrolls, because the press owns the drag: `TuiApp` routes
+`slice_columns`. Double-click selects a whole line; it normally matches by source
+row, but an action that reflows the source can anchor the next click to the same
+screen cell. Shift-click extends, and dragging past an edge scrolls because the
+press owns the drag: `TuiApp` routes
 every later movement and the release to the widget that took it, so leaving the
 rectangle mid-drag neither stops the selection nor loses the copy. Any widget
 over a `LineSource` gets this by passing `selectable=True`.
@@ -691,12 +693,12 @@ profile it was started in.
 
 `app/ui/app.py` assembles the header, transcript, composer, and status line,
 and owns the keymap, the slash commands, the approval panel, and the toasts.
-`TranscriptView` lets `ScrollView` select and copy both headers and bodies; only
-an unmodified stationary primary press on the first nonblank row folds a tool or
-thinking entry on release. It retains the original entry identity through streaming
-and automatic tail movement, but explicit scrolling, resize, movement and clearing
-selection cancel the press. A double-click folds on its first click before selecting
-the whole line on the second, without folding again.
+`TranscriptView` lets `ScrollView` select and copy both headers and bodies. An
+unmodified stationary primary click on any nonblank row of a foldable entry toggles
+it on release. It retains the original entry identity through streaming and automatic
+tail movement; explicit scrolling, resize, movement and clearing selection cancel the
+press. After a fold, the second click at the same cell selects the line now under the
+pointer, even if the first click moved the rows.
 Model and reasoning-effort switches produce a centered transcript row — one
 `AnnouncementProcessor` draws both; switching sessions rebuilds
 the visible conversation from the JSONL active branch, including tool results,
@@ -886,7 +888,7 @@ and reduced-motion support. *(done)*
 
 - User-editable keybindings. The keymap and command registry support it; nothing
   loads bindings from a configuration file yet.
-- Pointer-leave collapse of thinking blocks. A stationary primary header click toggles it on release; there is
+- Pointer-leave collapse of thinking blocks. A stationary primary click on the heading or content toggles it; there is
   no hover behavior now that entries are virtualized.
 - One channel instead of two. `Host` carries input-time capabilities while
   lifecycle hooks use the concrete `widget.app` for the scheduler, screens, and
