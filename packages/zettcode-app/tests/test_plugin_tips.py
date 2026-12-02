@@ -8,6 +8,7 @@ from test_zettcode_app import FakeClient, FakeConfig, FakeRuntime, _harness, _wa
 from zettcode.app.agent import TerminalAgent
 from zettcode.app.plugins import HOST_LINK, PluginContext, TuiPlugin, load_terminal_plugins
 from zettcode.app.ui.app import ZettCodeApp
+from zettcode.commands.help import HelpCommand
 from zettcode.commands.plugin import CommandsPlugin
 from zettcode.config import ModelConfig, ZettCodeConfig
 from zettcode.engine.plugins import Plugin
@@ -72,7 +73,7 @@ def test_app_displays_the_actual_loaded_plugin_deck_unless_config_turns_it_off(t
     bundle = load_terminal_plugins(
         settings,
         entry_points=(),
-        builtins=(QuietShell, QuietTurn, QuietCommands, PresentersPlugin, Hint),
+        builtins=(QuietShell, QuietTurn, HelpCommand, QuietCommands, PresentersPlugin, Hint),
         shared=shared,
     )
     assert bundle.failed == ()

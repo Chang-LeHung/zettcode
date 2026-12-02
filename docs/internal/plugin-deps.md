@@ -25,19 +25,20 @@ presenters, pets, themes, commands, usage, the agent's own tools — is a plugin
     distributions of their own, and so are the ones a reader installs (monitor, recap, models), which carry
     `[tool.zettcode] plugin = true` because the release order looks for it.
   - `zettcode.tui`: read only when the loader has a screen (`installed_entry_points(terminal=True)`). `presenters`,
-    `shell`, `turn-line`, `commands`, `usage`, `context`, `pets` and `themes` publish here, so the SDK and the server
+    `shell`, `turn-line`, `help`, `commands`, `usage`, `context`, `pets` and `themes` publish here, so the SDK and the server
     never import or load the terminal's packages (`catalog()` still lists them).
   - What the program cannot run without is **named by the caller**: `load_plugins(..., required=names)`. The SDK passes
     `REQUIRED_AGENT_NAMES` (the 11 above) and the terminal adds `REQUIRED_PLUGINS = (shell, turn-line, presenters,
-    commands)`. A name with a setting (`subagents`, `self-compaction`) is still switched by that setting. Nothing else
+    help, commands)`. A name with a setting (`subagents`, `self-compaction`) is still switched by that setting. Nothing else
     is protected: `skills`, `mcp`, `memory` and the rest are ordinary plugins a reader may leave out.
   - `catalog()` lists every plugin — loaded, off, off by default, failed — so the plugins page cannot hide one. A
     required plugin has no `[plugins]` switch, and nothing is switchable under `[plugins] enabled = false`.
 - Order is `rank` (default 0, lowest first), then what the caller named (offered whole or required) before the rest, then discovery order (entry-point name), then `deps`. `AGENT_PLUGINS` in
   `sdk/builtins.py` is the one list that says the order of the SDK's own (and gives each class its rank); the entry
   points in the SDK's `pyproject.toml` repeat it, and `test_agent_parts.py` and `test_structure.py` hold the two, and the suite's literal copies in
-  `support/conftest.py`, together. The only service one reads from another is `subagents` ← `capabilities`, written
-  as a `deps`. A plugin in another distribution states no rank: its extension has a `priority` of its own (the
+  `support/conftest.py`, together. For example, `subagents` depends on `capabilities` for its service; the terminal's
+  `commands` depends on `help` to preserve the menu order, and help-note contributors can use the same dependency
+  to guarantee the service is available. A plugin in another distribution normally states no rank: its extension has a `priority` of its own (the
   skills 80, MCP 70, project instructions 10, against the 100 nearly everything else shares), and the agent sorts by
   that. Registration order still decides, though, wherever a priority is shared: plugins with no rank are activated at
   rank 0, sorted by name among themselves, but the ones the caller named (the SDK hands `AGENT_PLUGINS` over whole and

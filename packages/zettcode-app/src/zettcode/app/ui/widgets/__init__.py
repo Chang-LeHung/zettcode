@@ -56,7 +56,6 @@ _EXPORTS = {
     "ZettCodeRoot": ".root",
     "bottom_panel": "zettcode.plugin_api.panels",
     "format_ago": ".sessions_page",
-    "help_text": ".completer",
     "pet_rows": ".pet_page",
     "statusline_rows": ".statusline_page",
 }
@@ -68,7 +67,7 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers, not the runtime
     from .approval_page import ApprovalChoice, ApprovalPage
     from .ask_page import AskUserPage
     from .bash_page import BashPage
-    from .completer import CommandCompleter, help_text
+    from .completer import CommandCompleter
     from .composer import LOCK_CAPTIONS, UPDATING_CAPTIONS, Composer
     from .document_page import DocumentPage
     from .effort_page import EFFORT_ROWS, EffortPage
@@ -154,7 +153,6 @@ __all__ = [
     "ZettCodeRoot",
     "bottom_panel",
     "format_ago",
-    "help_text",
     "model_settings_rows",
     "pet_rows",
     "statusline_rows",

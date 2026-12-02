@@ -268,7 +268,7 @@ async def test_continue_puts_its_waiting_row_up_before_reading_the_session(shell
 async def test_continue_is_a_command_the_menu_offers_and_help_lists(shell):
     app, _ = shell(answering())
 
-    from zettcode.app.ui.widgets import help_text
+    from zettcode.commands.help import help_text
 
     assert any(c.name == "/continue" for c in app.commands)
     assert "`/continue`" in help_text(app.commands)

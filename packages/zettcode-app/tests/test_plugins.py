@@ -21,6 +21,7 @@ from zettcode.app.plugins import (
 from zettcode.app.plugins.builtins import BuiltinThemes
 from zettcode.app.plugins.loader import terminal_context, terminal_plugins
 from zettcode.commands.context import ContextPagePlugin
+from zettcode.commands.help import HelpCommand
 from zettcode.commands.plugin import CommandsPlugin
 from zettcode.commands.usage import UsageCommand
 from zettcode.config import ModelConfig, ZettCodeConfig
@@ -132,6 +133,7 @@ def with_parts(*points: FakeEntryPoint) -> list[FakeEntryPoint]:
     """
     return [
         FakeEntryPoint("commands", CommandsPlugin, "zettcode.terminal"),
+        FakeEntryPoint("help", HelpCommand, "zettcode.terminal"),
         FakeEntryPoint("pets", PetsPlugin, "zettcode.terminal"),
         FakeEntryPoint("presenters", PresentersPlugin, "zettcode.terminal"),
         FakeEntryPoint("shell", ShellRows, "zettcode.terminal"),
@@ -819,7 +821,7 @@ async def test_disabled_and_switched_off_plugins_are_not_loaded(tmp_path: Path):
     )
 
     # `[plugins] enabled = false` leaves out everything the program does not require, the terminal's own plugins too.
-    required = ("commands", "presenters", "shell", "turn-line")
+    required = ("commands", "help", "presenters", "shell", "turn-line")
     loaded = load_terminal_plugins(
         make_config(tmp_path, plugins_enabled=False),
         entry_points=with_parts(one),
@@ -1003,6 +1005,7 @@ async def test_the_runtime_preview_installs_plugin_extensions_and_commands(tmp_p
         "shell",
         "turn-line",
         "presenters",
+        "help",
         "commands",
         "pets",
         "themes",

@@ -16,6 +16,7 @@ from zettcode.engine.plugins.commands import PlainCommandContext, TextCommandRes
 from zettcode.engine.plugins.context import PluginContext
 from zettcode.engine.plugins.loader import Loader, run
 from zettcode.plugin_api.commands import Command, CommandResult
+from zettcode.plugin_api.help import HELP, HelpService
 from zettcode.plugin_api.host import HOST_LINK, HostLink
 from zettcode.plugin_api.plugin import TuiPlugin, TuiPlugins
 from zettcode.plugin_api.state import TurnSegment
@@ -66,7 +67,7 @@ def load_terminal_plugins(
 #: The plugins the terminal cannot run without: the rows it paints, the presenters that draw the conversation and the
 #: commands that are the way back to a working setup (`/help`, `/plugins`, `/model`).
 #: ``[plugins] disable`` does not reach them, and the terminal does not start when one is missing.
-REQUIRED_PLUGINS: tuple[str, ...] = ("shell", "turn-line", "presenters", "commands")
+REQUIRED_PLUGINS: tuple[str, ...] = ("shell", "turn-line", "presenters", "help", "commands")
 
 #: Everything a terminal start cannot run without: the agent's own plugins, and the ones that draw.
 REQUIRED_NAMES: tuple[str, ...] = (*REQUIRED_AGENT_NAMES, *REQUIRED_PLUGINS)
@@ -232,6 +233,9 @@ class TerminalLoader(Loader):
         self.turn_end_handlers.extend(terminal.turn_end_handlers)
         self._claimed.update(command.name for command in terminal.registered_commands)
         self.commands.extend(terminal.registered_commands)
+        help_service = self.services.get(HELP)
+        if isinstance(help_service, HelpService) and terminal.help_notes:
+            help_service.merge(terminal.help_notes)
         self.slots = terminal.slots
         self.turn_segments = {segment.name: segment for segment in terminal.turn_segments}
 

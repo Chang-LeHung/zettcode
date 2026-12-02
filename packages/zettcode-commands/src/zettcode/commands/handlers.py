@@ -398,24 +398,6 @@ class SideQuestion(TuiPlugin):
         return CommandResult()
 
 
-class HelpCommand(TuiPlugin):
-    """``/help``: the commands and the keys, whoever provides them."""
-
-    name = "help-command"
-    description = "help"
-
-    def activate(self, ctx: PluginContext) -> None:
-        """Register ``/help``; it only shows something, so it is safe beside a running request."""
-        tui = require_tui(ctx)
-        tui.register_command("help", "show the commands and the keys", self.help, when_busy="now")
-
-    async def help(self, context: CommandContext) -> CommandResult:
-        """Describe every command the shell knows, whoever provides it."""
-        from zettcode.app.ui.widgets import help_text
-
-        return CommandResult(message=help_text(context.require_host().commands))
-
-
 class BashCommand(TuiPlugin):
     """``/bash``: a full-screen command line over the workspace.
 

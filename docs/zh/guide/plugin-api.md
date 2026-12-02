@@ -182,6 +182,7 @@ ctx.tui is ctx.find(PLUGIN_TUI, TuiGroup)       # None without a screen
 | `LLM` | `ModelAccess` | engine | `.models` 和 `.ask(...)` 旁问 |
 | `PLUGIN_CLI` | `dict[str, dict[str, object]]` | engine | 解析后的插件命令行参数 |
 | `HOST_LINK` | `HostLink` | 终端 | TUI 命令用的、晚绑定的 `CommandHost` |
+| `HELP` | `HelpService` | 终端，`help` 激活后 | 激活时给 `/help` 补充用法 |
 | `INBOX` | `Inbox` | 加载了消息插件 | 把一个事件交给会话 |
 | `SESSION_STORE` | `SessionStoreService` | engine | 列出已存会话 |
 | `USAGE_LEDGER` | `UsageLedgerService` | engine | 读 token 用量 |
@@ -455,6 +456,28 @@ class Recap(TuiPlugin):
 shell 会画它，也会还原它。
 
 插件的命令盖不掉终端自己的命令，所以 `/model`、`/resume` 等永远按[命令](/zh/guide/commands)里说的做。
+
+### 给 `/help` 补充用法
+
+终端的 `/help` 会自动列出命令名和简介。要在命令下方补充用法或示例，在终端插件上声明 `deps = ("help",)`，
+然后在 `activate` 里调用：
+
+```python
+from zettcode.plugin_api import PluginContext, TuiPlugin, add_help
+
+
+class RecapHelp(TuiPlugin):
+    name = "recap-help"
+    deps = ("help",)
+
+    def activate(self, ctx: PluginContext) -> None:
+        add_help(ctx, "/recap", "运行 `/recap` 获取简短摘要，不会给会话增加一轮对话。")
+```
+
+如果插件在没有终端的前端也要运行，不必为了提示声明硬依赖。用 `ctx.find(HELP, HelpService)` 查找服务。
+只在 `ctx.tui` 和服务都存在时调用 `service.add(ctx, "/recap", text)`。
+与其他服务一样，`find` 只能找到已经激活的插件提供的服务；如果你的插件先加载，就找不到 `help`。只在 `activate`
+里添加提示。加载失败的插件、当前命令表里不存在的命令都不会留下提示。补充用法不会注册新命令，也不会改变补全。
 
 ### 返回一个文档
 
@@ -966,6 +989,7 @@ shell。`CommandResult` 的字段是 `message`、`notification`、`widget`、`re
 | `register_command` | 一个带 `CommandUi` 和 `CommandHost` 的 `/command` |
 | `register_header_left/right`、`register_status_left/right` | 一个片段（`str`、`TextLine` 或 `Row`）；`name` 为空时追加（`segment-N`），`render_*` 覆盖会替换内置片段；`override=True` 清空那一整边 |
 | `register_turn_segment(name, summary, builder)` | 请求结束时那一行里的一项；名字以 `turn-` 开头 |
+| `register_help(command, text)` | 激活时登记用法；建议用 [`add_help`](/zh/guide/plugin-api#给-help-补充用法)，它要求帮助服务已经加载 |
 | `register_theme(name, theme, *, description="")` | 一个配色、文件或构建函数 |
 | `register_pet(name, pet, *, description="")` | 一只宠物，或构建函数 |
 | `register_presenter(presenter)` | 一个行 presenter；后注册的赢平局 |

@@ -1,9 +1,7 @@
 """The plugin that offers the slash commands that act on the application.
 
-One plugin, not one per command group, so the order ``/help`` lists them in is the order they are registered here and
-does not depend on how the loader happens to sort entry-point names. It is found through the ``zettcode.plugin``
-entry point and is one the terminal requires: with no ``/help``, no ``/plugins`` and no ``/model`` there would be no
-way back to a working setup from inside the program.
+The command groups register in the order ``/help`` lists them. The terminal requires this plugin to provide
+``/plugins`` and ``/model``, and it loads after the separate ``help`` plugin.
 """
 
 from __future__ import annotations
@@ -14,7 +12,6 @@ from zettcode.plugin_api.plugin import TuiPlugin
 
 from .handlers import (
     BashCommand,
-    HelpCommand,
     ModelCommands,
     PluginCommand,
     SessionCommands,
@@ -28,9 +25,10 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
 
 
 class CommandsPlugin(TuiPlugin):
-    """``/help``, ``/plugins``, ``/resume``, ``/model``, ``/btw``, ``/bash``, ``/clear``…"""
+    """``/plugins``, ``/resume``, ``/model``, ``/btw``, ``/bash``, ``/clear``…"""
 
     name = "commands"
+    deps = ("help",)
     description = "The slash commands that act on the application"
     tips: tuple[str, ...] = ("/compact summarizes the conversation now, instead of waiting for the window to fill.",)
 
@@ -38,7 +36,6 @@ class CommandsPlugin(TuiPlugin):
         #: The command groups, in the order ``/help`` lists them. ``/code-review`` is not here: it is a preset for a
         #: turn rather than a page, so the SDK registers it for every front end (see `zettcode.sdk.review`).
         self.groups: tuple[TuiPlugin, ...] = (
-            HelpCommand(),
             PluginCommand(),
             SessionCommands(),
             ModelCommands(),

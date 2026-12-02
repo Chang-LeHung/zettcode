@@ -118,8 +118,8 @@ class ExampleCommandUi(CommandUi):
 @pytest.mark.parametrize("path", ["docs/guide/plugin-api.md", "docs/zh/guide/plugin-api.md"])
 async def test_documented_plugin_registers_and_runs_its_command(path, tmp_path):
     examples = code_blocks(path, "python")
-    # Nineteen blocks: the original examples plus child hooks, rendering aliases and plugin tips.
-    assert len(examples) == 19
+    # The original examples plus child hooks, rendering aliases, plugin tips and help notes.
+    assert len(examples) == 20
     namespace = {}
     for example in examples:
         exec(compile(example, path, "exec"), namespace)

@@ -27,6 +27,7 @@ atexit.register(shutil.rmtree, _HOME, ignore_errors=True)
 PROGRAM_PARTS = (
     ("commands", "zettcode.commands.plugin:CommandsPlugin"),
     ("context", "zettcode.commands.context:ContextPagePlugin"),
+    ("help", "zettcode.commands.help:HelpCommand"),
     ("pets", "zettcode.pets.plugin:PetsPlugin"),
     ("presenters", "zettcode.presenters.plugin:PresentersPlugin"),
     ("shell", "zettcode.presenters.rows:ShellRows"),
@@ -190,6 +191,7 @@ _OWNER = {
     "tool-guidelines": "zettcode-guidance",
     "tool-output": "zettcode-tool-output",
     "commands": "zettcode-commands",
+    "help": "zettcode-commands",
     "pets": "zettcode-pets",
     "presenters": "zettcode-presenters",
     "themes": "zettcode-app",

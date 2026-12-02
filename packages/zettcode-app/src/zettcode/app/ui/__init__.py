@@ -14,7 +14,6 @@ _EXPORTS = {
     "WELCOME": ".widgets",
     "ZettCodeApp": ".app",
     "ZettCodeRoot": ".widgets",
-    "help_text": ".widgets",
 }
 
 
@@ -27,7 +26,6 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers, not the runtime
         TranscriptSource,
         TranscriptView,
         ZettCodeRoot,
-        help_text,
     )
 
 
@@ -59,5 +57,4 @@ __all__ = [
     "WELCOME",
     "ZettCodeApp",
     "ZettCodeRoot",
-    "help_text",
 ]

@@ -67,6 +67,10 @@ class TuiGroup(ABC):
         ``ctx.commands`` instead, where a process without a screen can run it too.
         """
 
+    def register_help(self, command: str, text: str) -> None:
+        """Stage a usage note for the help service to receive when this activation is accepted."""
+        raise NotImplementedError("This terminal group does not support help notes")
+
     @abstractmethod
     def register_command_provider(self, provider: Any) -> Any:
         """Add commands that are worked out when the menu is built, from the current state."""

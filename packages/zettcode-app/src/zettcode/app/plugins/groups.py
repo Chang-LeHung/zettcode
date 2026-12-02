@@ -143,6 +143,7 @@ class TuiGroups(TuiGroup):
         """Open the terminal's registries, all empty, for one plugin's activation."""
         self._context = context
         self._command_providers: list[CommandProvider] = []
+        self._help_notes: list[tuple[str, str]] = []
         self._themes: list[ThemeSource] = []
         self._pets: list[PetSource] = []
         self._presenters: list[Presenter[Any]] = []
@@ -301,6 +302,21 @@ class TuiGroups(TuiGroup):
             The segment, and whether it displaced one already there.
         """
         return self._slots.add("status", "right", name, builder, override=override)
+
+    @property
+    def help_notes(self) -> tuple[tuple[str, str], ...]:
+        """Return this activation's usage notes in registration order."""
+        return tuple(self._help_notes)
+
+    def register_help(self, command: str, text: str) -> None:
+        """Stage a Markdown note under one command name, with or without a leading slash."""
+        name = command.strip().removeprefix("/")
+        if not name or name.startswith("/") or any(char.isspace() for char in name):
+            raise ValueError(f"Invalid help command name: {command!r}")
+        text = text.strip()
+        if not text:
+            raise ValueError("Help note cannot be empty")
+        self._help_notes.append((f"/{name}", text))
 
     def register_command(
         self,
