@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Sequence
 from functools import lru_cache
 
@@ -315,5 +316,64 @@ def wrap_spans(spans: Sequence[Span], width: int) -> list[tuple[Span, ...]]:
             used += char_width
     if chunk:
         row.append(Span(chunk, chunk_style))
+    rows.append(tuple(row))
+    return rows
+
+
+def wrap_styled_words(spans: Sequence[Span], width: int) -> list[tuple[Span, ...]]:
+    """Wrap styled text between words, keeping each fragment's style.
+
+    When wrapping is needed, keep the first row's indent if it fits with its
+    first word. Collapse interior spaces to one and drop spaces at row breaks.
+    Only words wider than a row are hard-wrapped.
+    """
+    width = max(1, width)
+    if sum(span.width for span in spans) <= width:
+        return [tuple(spans)]
+    rows: list[tuple[Span, ...]] = []
+    row: list[Span] = []
+    word: list[Span] = []
+    indent: list[Span] = []
+    gap: Span | None = None
+    used = 0
+
+    def flush_word() -> None:
+        nonlocal row, used
+        if not word:
+            return
+        size = sum(span.width for span in word)
+        if indent:
+            leading = sum(span.width for span in indent)
+            if leading + size <= width:
+                row.extend(indent)
+                used = leading
+            indent.clear()
+        if row and used + (1 if gap else 0) + size > width:
+            rows.append(tuple(row))
+            row, used = [], 0
+        if size > width:
+            pieces = wrap_spans(word, width)
+            rows.extend(pieces[:-1])
+            row = list(pieces[-1])
+            used = sum(span.width for span in row)
+        else:
+            if row and gap:
+                row.append(gap)
+                used += 1
+            row.extend(word)
+            used += size
+        word.clear()
+
+    for span in spans:
+        for part in re.findall(r" +|[^ ]+", span.text):
+            if part.startswith(" "):
+                if not (rows or row or word):
+                    indent.append(Span(part, span.style))
+                else:
+                    flush_word()
+                    gap = Span(" ", span.style)
+            else:
+                word.append(Span(part, span.style))
+    flush_word()
     rows.append(tuple(row))
     return rows
