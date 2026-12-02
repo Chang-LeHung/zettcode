@@ -65,6 +65,9 @@ _EXPORTS = {
     "ExtensionFactory": "zettcode.engine.plugins",
     "FileChangeEntry": ".entries",
     "FileSummary": ".entries",
+    "HELP": ".help",
+    "HelpService": ".help",
+    "add_help": ".help",
     "HOST_LINK": ".host",
     "Host": "zettcode.tui",
     "HostLink": ".host",
@@ -307,6 +310,7 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers, not the runtime
         WaitEntry,
         WriteEntry,
     )
+    from .help import HELP, HelpService, add_help
     from .host import HOST_LINK, HostLink
     from .mixins import PluginUiMixin
     from .panels import bottom_panel, pressed
@@ -395,6 +399,9 @@ __all__ = [
     "ExtensionFactory",
     "FileChangeEntry",
     "FileSummary",
+    "HELP",
+    "HelpService",
+    "add_help",
     "HOST_LINK",
     "Host",
     "HostLink",

@@ -33,6 +33,7 @@ bgagent = "zettcode.commands.bgagent:BackgroundAgent"
 # A part of the program, not a plugin: the `[tool.zettcode] plugin = true` marker is what the plugin release line looks for.
 # Read only by a process with a screen: the SDK and the server never look at this group.
 [project.entry-points."zettcode.tui"]
+help = "zettcode.commands.help:HelpCommand"
 commands = "zettcode.commands.plugin:CommandsPlugin"
 usage = "zettcode.commands.usage:UsageCommand"
 context = "zettcode.commands.context:ContextPagePlugin"

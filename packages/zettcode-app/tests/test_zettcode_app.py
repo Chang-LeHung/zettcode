@@ -67,11 +67,11 @@ from zettcode.app.ui.widgets import (
     UpdatePage,
     bottom_panel,
     format_ago,
-    help_text,
 )
 from zettcode.app.ui.widgets.follow_up import OPTION
 from zettcode.commands.context import ContextPagePlugin
 from zettcode.commands.context_page import ContextPage
+from zettcode.commands.help import HelpCommand, help_text
 from zettcode.commands.plugin import CommandsPlugin
 from zettcode.commands.usage import UsageCommand
 from zettcode.config import ModelConfig, ZettCodeConfig
@@ -570,6 +570,7 @@ def rows_and_commands(
     for plugin in (
         ShellRows(),
         TurnLine(),
+        HelpCommand(),
         CommandsPlugin(),
         UsageCommand(),
         ContextPagePlugin(),
@@ -609,7 +610,7 @@ def rows_and_commands(
             INBOX: Inbox(IdleDelivery(), cap=inbox_cap),
             **({USAGE_LEDGER: usage_store} if usage_store is not None else {}),
         },
-        required=("presenters", "commands"),
+        required=("presenters", "help", "commands"),
     )
 
 

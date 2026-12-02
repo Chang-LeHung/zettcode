@@ -16,6 +16,7 @@ from zettcode.app.plugins import load_terminal_plugins
 from zettcode.app.plugins.builtins import BuiltinThemes
 from zettcode.app.plugins.loader import REQUIRED_NAMES, REQUIRED_PLUGINS
 from zettcode.commands.context import ContextPagePlugin
+from zettcode.commands.help import HelpCommand
 from zettcode.commands.plugin import CommandsPlugin
 from zettcode.commands.usage import UsageCommand
 from zettcode.config import ModelConfig, ZettCodeConfig
@@ -40,6 +41,7 @@ class Point:
 #: The required plugins that are found through an entry point.
 REQUIRED_POINTS = [
     Point("commands", CommandsPlugin),
+    Point("help", HelpCommand),
     Point("presenters", PresentersPlugin),
     Point("shell", ShellRows),
     Point("turn-line", TurnLine),
@@ -74,7 +76,7 @@ def _load(tmp_path: Path, **overrides: object):
 
 
 def test_the_required_plugins_are_the_rows_and_the_presenters():
-    assert set(REQUIRED_PLUGINS) == {"shell", "turn-line", "presenters", "commands"}
+    assert set(REQUIRED_PLUGINS) == {"shell", "turn-line", "presenters", "help", "commands"}
 
 
 def test_a_disable_line_that_names_a_part_of_the_program_does_nothing(tmp_path: Path):
@@ -126,6 +128,7 @@ def test_the_program_does_not_start_without_its_presenters(tmp_path: Path):
         "shell": "not installed",
         "turn-line": "not installed",
         "presenters": "not installed",
+        "help": "not installed",
         "commands": "not installed",
     }
 

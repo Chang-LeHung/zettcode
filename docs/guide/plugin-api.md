@@ -199,6 +199,7 @@ services are not present in every process.
 | `LLM` | `ModelAccess` | engine | `.models` and `.ask(...)` side questions |
 | `PLUGIN_CLI` | `dict[str, dict[str, object]]` | engine | parsed plugin command-line flags |
 | `HOST_LINK` | `HostLink` | terminal | late-bound `CommandHost` for TUI commands |
+| `HELP` | `HelpService` | terminal, after `help` activates | add usage notes to `/help` during activation |
 | `INBOX` | `Inbox` | messaging plugin loaded | hand an event to the session |
 | `SESSION_STORE` | `SessionStoreService` | engine | list stored sessions |
 | `USAGE_LEDGER` | `UsageLedgerService` | engine | read token usage |
@@ -500,6 +501,29 @@ that one, and restores it.
 
 Plugin commands are listed last and cannot shadow a built-in, so `/model`, `/resume` and the rest always do what
 [Commands](/guide/commands) says.
+
+### Adding usage notes to `/help`
+
+The terminal's `/help` already lists a command's name and summary. To add an example or more detailed usage under it,
+declare `deps = ("help",)` on your terminal plugin and call this in `activate`:
+
+```python
+from zettcode.plugin_api import PluginContext, TuiPlugin, add_help
+
+
+class RecapHelp(TuiPlugin):
+    name = "recap-help"
+    deps = ("help",)
+
+    def activate(self, ctx: PluginContext) -> None:
+        add_help(ctx, "/recap", "Run `/recap` to get a short summary without adding a turn to the session.")
+```
+
+For a plugin that also runs without the terminal, don't add a hard dependency just for notes. Instead, look for the
+optional service with `ctx.find(HELP, HelpService)`. Call `service.add(ctx, "/recap", text)` only when `ctx.tui` and
+the service are available. `find` only sees plugins that have already activated. If yours runs earlier, it will not
+find `help`. Register notes only during `activate`. Notes from rejected plugins, or for commands not available in the
+current command table, are not shown. Notes don't change completion or register commands.
 
 ### Answering with a document
 
@@ -1049,6 +1073,7 @@ a slow command's row alive.
 | `register_command` | a `/command` with a `CommandUi` and `CommandHost` |
 | `register_header_left/right`, `register_status_left/right` | a segment (`str`, `TextLine` or `Row`); a blank `name` appends (`segment-N`), while a `render_*` override registers `<region>_<side>` and replaces the built-in; `override=True` clears that side |
 | `register_turn_segment(name, summary, builder)` | an item of the line a request ends on; name starts `turn-` |
+| `register_help(command, text)` | stage a note during activation; prefer [`add_help`](/guide/plugin-api#adding-usage-notes-to-help), which requires the help service to be loaded |
 | `register_theme(name, theme, *, description="")` | a palette, file, or builder |
 | `register_pet(name, pet, *, description="")` | a pet, or a builder |
 | `register_presenter(presenter)` | a row presenter; later registration wins ties |
