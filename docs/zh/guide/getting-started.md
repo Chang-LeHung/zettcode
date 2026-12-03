@@ -33,7 +33,11 @@ SDK；`[all]` 另外带来五个插件：`/monitor`、`/recap`、各厂商模型
 这会把一条 `[[models]]` 写进 `~/.zettcode/config.toml`，并把它设为当前模型。模型 id 和 API 根地址用你供应商的，
 token 是密钥。
 
-也可以直接写文件：
+也可以在 ZettCode 里输入 `/config`，打开添加模型的表单，填写相同的字段：
+
+![添加模型的表单，包含模型 ID、显示名称、URL 和 API 密钥](/screens/config-form.svg)
+
+如果更习惯编辑文件，也可以把同一条配置写进 `~/.zettcode/config.toml`：
 
 ```toml
 [[models]]

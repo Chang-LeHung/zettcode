@@ -76,7 +76,7 @@ A harness is only listed once it has a repository: an empty folder is not yet a 
 | `safe`, `ask` | Inside the `safe` sandbox. |
 | `deny` | Still runs, inside the `safe` sandbox: it is not a shell command. |
 
-On a machine with no working sandbox, the harness says so once per session.
+The sandbox entries above apply only when the machine has a working sandbox. Otherwise, generated tools run with your own access even at `deny`, and ZettCode warns once per session. To prevent generated tools from running, turn off the harness rather than relying on the shell level.
 
 ## The repository
 

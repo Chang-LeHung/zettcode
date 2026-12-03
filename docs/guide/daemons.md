@@ -109,7 +109,7 @@ row under the mark takes one of four keys.
 | --- | --- |
 | `Enter` | Start the daemon; an offline one resumes its session. |
 | `t` | Restart it — a running one is stopped first. |
-| `s` | Stop it and **keep** its record, shown as `idle`. |
+| `s` | Stop it and **keep** its record so you can resume it later. |
 | `d` | Delete the record **and its conversation**. Two presses: the first asks, any other key forgets. |
 
 ### The Graph tab
@@ -128,8 +128,7 @@ dim the rest, `Esc` lets go of it, and `r` reads the machine again.
 `/` searches the tab, `r` reads the machine again, and `Esc` clears the search before it closes the page.
 
 `stop` and `kill` refuse a daemon in the middle of a turn; add `--force` to stop it anyway. A model or effort change
-takes effect from the next turn. A permission change restarts the process, so the turn in flight is lost. `--title`
-is refused while it runs, because the running process owns the session's name.
+takes effect from the next turn. Changing permission restarts a running daemon, so the command refuses while a turn is active. Wait for the turn to finish before changing permission. To change a title, stop the daemon first or include the title in a permission update that restarts it.
 
 ## Next steps
 

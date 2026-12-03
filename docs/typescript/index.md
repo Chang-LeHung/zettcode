@@ -24,17 +24,17 @@ import { ZettCodeClient } from "zettcode-client";
 
 const client = new ZettCodeClient({ baseUrl: "http://127.0.0.1:3290", token: process.env.ZETTCODE_TOKEN });
 
-const run = client.prompt("fix the failing test", {
-  approvals: { mode: "ask" },
-  onApproval: async (request) => confirm(`Run ${request.command}?`),
+const run = client.prompt("Summarize the README without editing files", {
+  approvals: { mode: "deny" },
 });
 
 for await (const frame of run) {
   if (frame.event === "event" && frame.data.type === "text_delta") {
-    append(frame.data.text);
+    process.stdout.write(frame.data.text);
   }
 }
-const result = await run.result;
+await run.result;
+process.stdout.write("\n");
 ```
 
 `run` is an async iterable of frames and carries a `result` promise. Either can be used without the other: the frames

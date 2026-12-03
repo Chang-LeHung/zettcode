@@ -23,17 +23,17 @@ import { ZettCodeClient } from "zettcode-client";
 
 const client = new ZettCodeClient({ baseUrl: "http://127.0.0.1:3290", token: process.env.ZETTCODE_TOKEN });
 
-const run = client.prompt("fix the failing test", {
-  approvals: { mode: "ask" },
-  onApproval: async (request) => confirm(`Run ${request.command}?`),
+const run = client.prompt("总结 README，不要修改文件", {
+  approvals: { mode: "deny" },
 });
 
 for await (const frame of run) {
   if (frame.event === "event" && frame.data.type === "text_delta") {
-    append(frame.data.text);
+    process.stdout.write(frame.data.text);
   }
 }
-const result = await run.result;
+await run.result;
+process.stdout.write("\n");
 ```
 
 `run` 既可以异步迭代出 frame，也带着一个 `result` promise。两者可以只用其一：frame 到达时排队，所以只

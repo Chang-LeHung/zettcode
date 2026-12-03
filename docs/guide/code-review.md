@@ -11,7 +11,7 @@ reuses a reviewer that is already running for this change, so a later round know
 Text after the command is the focus. With none, it looks for anything that would make the change wrong or hard to keep.
 The transcript shows what you typed, not the brief the model writes.
 
-## What happens
+## What the command asks the agent to do {#what-happens}
 
 1. The model collects the change with `git status --short`, `git diff HEAD`, and reads any untracked file that belongs
    to it.
@@ -44,5 +44,4 @@ runs in the `safe` sandbox, and it is read-only by instruction rather than by th
 - You want a review of a branch or a commit, not the working tree.
 - You do not want a second session spending tokens. A review uses a daemon until you stop it.
 
-The reviewer is an ordinary stored session, listed by `zettcode daemon list` until it is stopped. See
-[Background agents](/guide/daemons).
+A handoff is not a review result. If no reply arrives, open `/hub` and press **Tab** to reach **Daemons**, then look for the reviewer named in the handoff. From a shell, use `zettcode daemon log <id>` to inspect it. When the review is done, `zettcode daemon stop <id>` stops the process but keeps its record and saved conversation. See [Background agents](/guide/daemons).

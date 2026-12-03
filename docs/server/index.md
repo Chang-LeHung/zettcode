@@ -18,7 +18,7 @@ One package, two commands: `uv tool install zettcode` writes the terminal's `zet
 so the server is never a second install and always the same version as the agent.
 
 ```text
-zettcode-server 0.1.11 · http://127.0.0.1:3290 · workspace /home/you/projects/api · permission deny · token off
+zettcode-server <version> · http://127.0.0.1:3290 · workspace /home/you/projects/api · permission deny · token off
 ```
 
 The command binds **127.0.0.1** by default. Nothing is reachable from another machine until `--host` says so, and then

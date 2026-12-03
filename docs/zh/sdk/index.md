@@ -9,10 +9,18 @@ ZettCode SDK 让你在 Python 程序里直接驱动编码 agent，不需要终�
 ## 它能做什么
 
 ```python
+import asyncio
+
 import zettcode.sdk as zc
 
-result = await zc.prompt("fix the failing test", workspace=".", permission="safe")
-print(result.text)
+
+async def main():
+    result = await zc.prompt("总结 README，不要修改文件", workspace=".", permission="deny")
+    print(result.text)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
 ```
 
 - **运行 prompt**，直接拿结果，或者按事件流式接收进度

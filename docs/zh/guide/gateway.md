@@ -23,7 +23,7 @@ zettcode restart all             # broker 和 gateway 按正确顺序一起重�
 | 不给 `--token` | 没有登录，页面只监听本机。 |
 | `--token`、`$ZETTCODE_GATEWAY_TOKEN` | 要你输入一次这个 token，之后保留 cookie。 |
 | `--host 0.0.0.0` | 必须有 token。页面是明文 HTTP：请放在 TLS 后面。 |
-| `--read-token` | 第二个 token：什么都能看，什么都改不了。 |
+| `--read-token` | 第二个 token：可以查看，但不能修改。必须同时配置一个完整访问权限的 token。 |
 | `-r`、`--root` | 限定 daemon 可以在哪些目录里启动。 |
 | `--no-full` | 不允许以 `full` shell 级别启动 daemon。 |
 
@@ -47,7 +47,9 @@ zettcode restart all             # broker 和 gateway 按正确顺序一起重�
 
 ![网关中的关系图，显示会话与群之间的实时消息](/demo/graph.gif)
 
-悬停在节点、连线或消息上可查看详情，也可以用 `Tab` 聚焦节点。点 **Live messages** 中的一条消息即可回放。
+圆点是会话；带 `#名字` 的轮廓圈出同一群组的成员；移动的标记是一条正在发往收件人的消息。
+
+悬停在圆点上可以看标题、工作区和所在的群，悬停在连线上看两个会话的往来，悬停在移动的标记上看消息内容。也可以用 `Tab` 聚焦节点。点 **Live messages** 中的一条消息即可回放。
 
 **Replay** 只回放历史，不重新发送消息。默认跳过空闲时段，所选时段最多保留最新的 20,000 条消息。用 **Back to live** 回到实时视图。
 

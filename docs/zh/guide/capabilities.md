@@ -1,33 +1,75 @@
 # 它能做什么
 
+[连上模型](/zh/guide/getting-started#先配一个模型)之后，可以试试两种不只发生在一个终端里的工作方式：用 **JIT harness** 把重复操作做成工具，或者组建**智能体团队（agent teams）**，让彼此独立的任务并行执行。下面的操作用基础版 `zettcode` 就能完成；只有接入 Codex 或 Claude Code 时，才需要额外安装 `code-agents` 插件和对应的 CLI。
+
 ## JIT harness
 
-用 `/harness gen` 让模型写一个可复用的 Python 工具，例如找出仓库里的 `TODO` 并按文件分组。模型可以在同一轮里调用它，之后也能用 `/harness` 查看工具和笔记。[JIT harness →](/zh/guide/harness)
+假设每轮改动后都要检查仓库还剩哪些 `TODO`。与其让模型每次重新搜索、读取和整理，不如让它写个工具。在 ZettCode 中输入：
+
+```text
+/harness gen 找出仓库里的 TODO，并按文件分组
+```
+
+模型可以在同一轮写好、加载并调用工具。下次再查 TODO，可以直接让它调用已有工具；模型只需要读分组后的结果，不用把每一步的输出都读进对话。
+
+![JIT harness 浏览面板，可在工具仓库、工具和文件之间切换](/screens/harness.svg)
+
+输入 `/harness` 查看保存下来的内容，按 **Tab** 切换到工具或文件。`/harness reset` 会在本次运行中关闭 harness，但不会删除工具。如何跨会话复用工具、生成的工具能做什么，见 [JIT harness 指南](/zh/guide/harness)。
 
 ## 代码评审
 
-提交前用 `/code-review`，也可以指定重点，例如 `/code-review src/api.py 里的错误处理`。另一个智能体会评审未提交的改动，然后发回结果。[代码评审 →](/zh/guide/code-review)
+改动写完后，提交前可以运行 `/code-review`。也可以指定希望重点检查什么：
+
+```text
+/code-review 检查 src/api.py 的错误处理
+```
+
+另一个智能体在独立会话里只读评审未提交的改动，当前智能体负责修改，并可请评审者复查。评审不会替你提交代码。具体流程和权限见[代码评审](/zh/guide/code-review)。
 
 ## 后台 agent
 
-用 `/bgagent <任务>` 把耗时工作交给后台智能体。关掉终端后，会话仍可继续运行。命令行用法和权限级别见[后台 agent](/zh/guide/daemons)。
+一个智能体团队可以从两个会话开始：你在交互会话里改功能，让后台智能体（daemon）同时检查测试覆盖：
+
+```text
+/bgagent 列出覆盖这个功能的测试，指出覆盖缺口。不要修改文件。
+```
+
+当前智能体交办任务后会报告后台会话的名称和 ID，不用等结果才继续。输入 `/hub`，按 **Tab** 切到 **Daemons**，就能看它是否在工作。关掉终端后，后台进程仍可继续运行；结果会作为会话消息发回来。
+
+![/hub 的 Daemons 标签页，显示后台智能体的状态、当前一轮的耗时和工作区](/screens/hub.svg)
+
+交办任务默认用同一个工作区，不会自动创建 Git worktree。如果两边都要改文件，先分开工作树。后台没有人审批 shell 命令，所以 `/bgagent` 会把 `ask` 转为 `safe`。手动启动、停止和给 daemon 指定角色的方法见[后台智能体](/zh/guide/daemons)。
 
 ## 会话之间互发消息
 
-在输入框敲 `@`，选中本机的另一个会话。智能体可以向它派任务或提问。[会话消息 →](/zh/guide/messaging)
+要追问后台智能体，在 ZettCode 输入框里敲 `@`，从列表里选中它，再写下请求，比如「再确认一下，分页测试有没有覆盖空结果」。选中会话只是指定收件人；当前智能体会代你发送，工具调用行会显示送达还是排队。本机的交互会话之间也能这样通信，见[会话消息](/zh/guide/messaging)。
 
 ## 群
 
-用 `#名字` 指定群，消息会送达所有在线成员。在网关的 Chats 页面用 **New group** 建群，也可以让智能体创建。[群聊 →](/zh/guide/messaging#群聊)
+需要让多个智能体收到同一份更新时，可以建群。例如把评审会话和测试会话放进 `#release-check`，一条消息就能通知两边本次改了哪些文件、怎么验收。在网关打开 **Chats → New group**，选择成员，再打开群聊发送消息。
+
+![创建群聊，并收到后台智能体的回复](/demo/group.gif)
+
+群消息会发给其他在线成员。如果只需要测试智能体行动，单独联系它即可，不用给整个群派任务。见[群聊](/zh/guide/messaging#群聊)。
 
 ## Graph 页面
 
-在网关打开 **Graph** 查看智能体之间的消息。**Replay** 可以回放历史，不会重新发送消息。[关系图 →](/zh/guide/gateway#the-graph)
+在网关打开 **Graph**，可以看清谁在给谁发消息。圆点是会话，轮廓圈出同一群组，移动的标记表示消息正在发往哪个会话。
+
+![网关的 Graph 页面，消息在各会话和群组之间流转](/demo/graph.gif)
+
+悬停在节点或消息上可以查看详情。想看之前是怎么交接任务的，用 **Replay** 回放历史；它只重画保存下来的消息，不会重新发送。用 **Back to live** 回到实时视图。见[关系图](/zh/guide/gateway#the-graph)。
 
 ## 网页网关
 
-运行 `zettcode gateway start`，在浏览器里管理会话和后台智能体。默认地址是 `127.0.0.1:8765`；从其他机器访问前，先看[网页网关](/zh/guide/gateway)的权限设置。另见[桌面端与手机端](/zh/guide/app)。
+在 shell 里启动网关，然后在浏览器打开命令输出的地址（默认 `http://127.0.0.1:8765`）：
+
+```bash
+zettcode gateway start
+```
+
+在 **Chats** 里可以打开后台会话、接着发消息，在 **Logs** 里可以查看每一轮和工具调用。不用网页界面时运行 `zettcode gateway stop`。网关默认只监听本机，需要从其他设备访问时，先看[登录与权限](/zh/guide/gateway#登录与权限)。
 
 ## Codex 与 Claude Code
 
-安装 `zettcode[code-agents]`（或 `[all]`）和对应的 CLI，再到网关打开 **New → External agent**。外部智能体默认以 `full` 权限运行，启动前请查看[权限设置](/zh/guide/code-agents)。
+安装 `zettcode[code-agents]`（或 `[all]`），并安装、登录对应的 CLI，然后在网关打开 **New → External agent**。选好供应商和工作区，启动前先检查[权限设置](/zh/guide/code-agents)：外部智能体默认以 `full` 权限运行。启动后可以打开它们的单独会话来派发任务；网关不允许把外部智能体加入群聊。
