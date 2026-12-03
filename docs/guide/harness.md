@@ -87,6 +87,55 @@ survives a restart. Its `calls` argument picks how much of that is counted: `0` 
 since the last compaction, a positive number the most recent that many tool calls, and `-1` the whole stored
 conversation, compacted history included.
 
+### Write and switch to your own harness
+
+You don't have to ask a model to write the tools. For a new session with its own harness, ask ZettCode to call
+`repo_create` with the name `project_tools`. It creates the Python package and returns its path. Open that directory
+in your editor and give `MANIFEST` the following contents:
+
+```toml
+name = "project_tools"
+version = "0.1.0"
+description = "Helpers for working in this project."
+tools = ["project_checklist"]
+```
+
+Keep `__init__.py` and add `checks.py` beside it:
+
+```python
+from zett_agent.tools.base import tool
+
+
+@tool
+def project_checklist() -> list[str]:
+    """Return the checks to run before handing off a change.
+
+    Guidelines:
+        - Use before reporting a project change as complete.
+    """
+    return ["Review the diff", "Run the relevant tests", "Report any checks that did not run"]
+```
+
+Ask ZettCode to call `repo_load`, verify that it lists `project_checklist`, then ask it to call that tool. After changing
+the Python files or manifest, call `repo_load` again. `/harness` lets you inspect the registered repository and its files.
+
+**What `BAN_TOOLS` does.** Put one name per line in `BAN_TOOLS` beside `MANIFEST` to prevent this repository from
+providing those names. For example, to retire a generated `legacy_checklist` tool, remove its definition and its entry
+in `MANIFEST`, add `legacy_checklist` to `BAN_TOOLS`, and reload. The loader rejects a repository that still defines or
+declares a banned name. This does not disable built-in tools like `read` or `bash`, and a custom tool cannot register
+under a built-in or reserved management name. Give your alternative its own name.
+
+**Replace the default harness repository.** Once your custom tools work, save the harness to the library and make it
+the default for sessions that use your configuration. Run these commands inside ZettCode:
+
+```text
+/harness save project-tools
+/harness use project-tools
+```
+
+Now `repo_load` loads tools from that library harness instead of the session's own repository. To switch back, run
+`/harness use --none`. This replaces the **harness repository**, not ZettCode's built-in tool set.
+
 ## The library
 
 A harness does not have to be one the model wrote in this session. The library keeps harnesses by name, outside any

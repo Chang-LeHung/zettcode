@@ -75,6 +75,46 @@ harness 仓库要在 `__init__.py` 旁边放一个 `MANIFEST`：名字、版本�
 大小、最近的错误——从保存的对话里读取，所以重启后还在。它的 `calls` 参数决定统计多少：`0`（默认）表示上次压缩
 之后的当前上下文，正数表示最近这么多次工具调用，`-1` 表示整段保存的对话，包含已经压缩掉的历史。
 
+### 自己编写并切换 harness
+
+工具不一定非要让模型来写。先开一个使用自己独立 harness 的新会话，让 ZettCode 调用 `repo_create`，仓库名填 `project_tools`。它会创建 Python 包并返回目录路径。用编辑器打开这个目录，把 `MANIFEST` 写成下面这样：
+
+```toml
+name = "project_tools"
+version = "0.1.0"
+description = "这个项目的辅助工具。"
+tools = ["project_checklist"]
+```
+
+保留 `__init__.py`，在同一目录添加 `checks.py`：
+
+```python
+from zett_agent.tools.base import tool
+
+
+@tool
+def project_checklist() -> list[str]:
+    """返回交付改动前应完成的检查。
+
+    Guidelines:
+        - 在报告项目改动完成前使用。
+    """
+    return ["检查 diff", "运行相关测试", "说明哪些检查没有运行"]
+```
+
+让 ZettCode 调用 `repo_load`，确认返回的列表中有 `project_checklist`，再让它调用一次这个工具。改了 Python 文件或 `MANIFEST` 后，再调用 `repo_load`。也可以输入 `/harness` 查看仓库和文件。
+
+**`BAN_TOOLS` 禁止的是仓库里的工具名。** 它和 `MANIFEST` 放在同一目录，每行写一个名字。例如想淘汰之前生成的 `legacy_checklist`，先移除它的实现及 `MANIFEST` 中的声明，再把 `legacy_checklist` 写进 `BAN_TOOLS`，然后重新加载。仓库如果仍声明或定义被禁止的名字，加载器会拒绝加载。它不会关闭 `read`、`bash` 等内置工具，也不能用同名实现覆盖内置工具或保留的管理工具；自定义实现请另取一个名字。
+
+**换掉默认的 harness 仓库。** 确认工具能用后，把仓库保存到库里，并设为使用这份配置的会话的默认 harness。在 ZettCode 里依次输入：
+
+```text
+/harness save project-tools
+/harness use project-tools
+```
+
+之后 `repo_load` 会从这个库 harness 加载，而不是从会话自己的仓库加载。想切回去则运行 `/harness use --none`。这里替换的是 **harness 仓库**，不是 ZettCode 的内置工具集。
+
 ## 库
 
 harness 不一定是模型在本次会话里写的。库按名字保存 harness，不属于任何会话，所有工作区的所有会话都能用。有两个命令
