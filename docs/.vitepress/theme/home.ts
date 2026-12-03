@@ -1,8 +1,8 @@
 export const homeCopy = {
   en: {
     eyebrow: "A focused terminal coding agent",
-    title: ["Your terminal.", "Your coding partner."],
-    description: "From the first question to the passing test. Work with an agent that reads your project, explains its steps, and keeps you in control.",
+    title: ["Finish tasks faster.", "Use fewer tokens."],
+    description: "ZettCode writes and reuses tools for your project. Its JIT harness combines repeated steps and keeps intermediate output out of the model’s context.",
     start: "Get started",
     guide: "Explore the guide",
     install: "Install with uv",
@@ -31,8 +31,8 @@ export const homeCopy = {
   },
   zh: {
     eyebrow: "专注的终端编码智能体",
-    title: ["你的终端。", "你的编码伙伴。"],
-    description: "从第一个问题，到测试通过。读懂项目、展示过程，把决定权留给你，让想法在熟悉的终端里变成代码。",
+    title: ["更快完成任务，", "消耗更少 token。"],
+    description: "ZettCode 能为项目编写和复用工具。JIT harness 合并重复步骤，不把中间输出都塞进模型上下文。",
     start: "快速开始",
     guide: "浏览使用指南",
     install: "使用 uv 安装",

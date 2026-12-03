@@ -1,7 +1,5 @@
 # 快速开始
 
-ZettCode 是跑在终端里的编码智能体。它在一个目录里工作，把每次工具调用显示成一行，执行 shell 命令前先问你。
-
 ## 需要什么
 
 - Python 3.10+，macOS、Linux 或 Windows 都可以（Windows 请用 Windows Terminal）。

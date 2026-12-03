@@ -1,8 +1,5 @@
 # Getting started
 
-ZettCode is a coding agent that runs in your terminal. It works on the files of one directory, shows every tool call
-it makes, and asks before it runs a shell command.
-
 ## What you need
 
 - Python 3.10+ on macOS, Linux, or Windows (use Windows Terminal).

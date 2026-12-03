@@ -4,12 +4,8 @@ title: ZettCode server
 
 # ZettCode server
 
-`zettcode-server` puts the ZettCode coding agent behind an HTTP API. It runs the same agent as the terminal and the
-SDK — same tools, plugins, MCP servers, skills, project instructions and session store — so a conversation begun over
-HTTP can be reopened in the terminal, and the other way round.
-
-It is a thin layer: every endpoint drives [`zettcode.sdk`](/sdk/), which drives the released `zett-agent` runtime. The
-server owns no model loop, no tools and no session format of its own.
+`zettcode-server` exposes ZettCode over HTTP. It uses the same agent and session store as the terminal and the
+[Python SDK](/sdk/), so you can start a session over HTTP and resume it in the terminal.
 
 ## Install and run
 

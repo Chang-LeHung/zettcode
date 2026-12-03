@@ -42,29 +42,19 @@ page at its own origin, so they need no extra setting.
 - **Config → Models** adds, edits and removes the models in `~/.zettcode/config.toml`, like `/config`. The API key is
   write-only: the page never shows a saved one.
 - **Logs** reads a daemon's log as a list of turns and tools, with filters for tools and problems.
-- **Graph** draws sessions as nodes, groups as regions, and each message as a packet to its recipients. See
-  [the graph](#the-graph).
-- **Dashboard** shows what the sessions have spent, read back from their stored conversations: requests, input and output
-  tokens, and the cache hit rate (the share of the input the provider served from its cache; higher is cheaper and
-  faster). Overview has a total and a card per group; Daemons has a card per daemon with its context fill. A group's chat
-  shows the same totals under its header, and when members are stopped daemons it offers to restart them there.
+- **[Graph](#the-graph)** shows live messages between sessions and can replay stored traffic.
+- **Dashboard** shows requests, token usage, and cache hit rates from saved conversations. The Daemons view also
+  shows context usage. From a group chat you can check the group’s totals and restart stopped daemons.
 
 ## The graph
 
-![The Graph page: one group of three sessions at the top, another of two at the bottom, four sessions outside both, and packets flying between them](/demo/graph.gif)
+![Live messages traveling between sessions and groups in the gateway](/demo/graph.gif)
 
-A group's members stand inside its outline, and its `#name` pill sits on the outside of that outline; a session in no
-group stands alone on the ring.
+Hover a node, edge, or message for details. `Tab` also opens node details. Select a message in **Live messages** to
+replay it.
 
-Hover a node for its title, workspace, counts and groups, an edge for the messages the two sessions exchanged, or a
-packet for the message it carries. Tab reaches the nodes too, and shows the same card. A group's card lists its
-members.
-
-**Live messages** beside the drawing lists the same traffic; select a message to play it again.
-
-**Replay** redraws a period you pick from stored traffic and sends nothing again. It skips the quiet stretches unless
-you turn that off, and **Back to live** returns to the running graph. A window holding more than 20,000 messages keeps
-its newest part and says so.
+**Replay** visualizes stored traffic without resending anything. It skips idle periods by default and keeps only
+the newest 20,000 messages in the selected window. Choose **Back to live** to return.
 
 ## Monitor it
 
