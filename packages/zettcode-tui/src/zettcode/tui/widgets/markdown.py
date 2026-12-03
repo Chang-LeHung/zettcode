@@ -22,13 +22,18 @@ from ._math import render_formula
 
 FENCE = "```"
 _MATH_FENCE = "$$"
+# A compact display occupies a whole line. A partial closing delimiter (or
+# escape) is kept literal while streaming; only a bare $$ opens a fence.
+_COMPACT_MATH = re.compile(r"\$\$(?!\$)((?:[^$\\]|\\.)*)(\$\$?|\\)?")
 TABLE_GAP = 3
 TABLE_MIN_COLUMN = 4
 TABLE_MAX_COLUMN = 60
 #: Columns a list item is inset by, relative to the prose above it, so a list
 #: reads as content under its heading instead of another paragraph.
 LIST_INDENT = 2
-_BLOCK_BOUNDARY = re.compile(r"^[^\S\n]*(?P<fence>```|\$\$[^\S\n]*(?=\n|$))|(?<=\n)[ \t]*\n", re.MULTILINE)
+_DISPLAY_FENCES = {"$$": "$$", r"\[": r"\]"}
+_BRACKET_DISPLAY = re.compile(r"\\\[((?:[^\\]|\\[^\]])*)(\\\]|\\)?")
+_BLOCK_BOUNDARY = re.compile(r"^[^\S\n]*(?P<fence>```|(?:\$\$|\\[\[\]])[^\S\n]*(?=\n|$))|(?<=\n)[ \t]*\n", re.MULTILINE)
 # Underscore emphasis needs a word boundary on both sides, as CommonMark does:
 # otherwise ``replace_in_file`` would lose the underscores that spell it.
 # A code span is opened by a run of backticks and closed by the same run, so
@@ -44,7 +49,11 @@ _INLINE = re.compile(
 # Code, link destinations and math are atomic while Markdown emphasis is matched.
 _CODE_OR_TARGET = re.compile(rf"{_CODE.pattern}|(?<=\]\()[^)]+(?=\))")
 _ATOMIC_MARK = re.compile(r"\x00atom([0-9]+)\x00")
-_DOLLAR = re.compile(r"(?<!\\)\\+\$+|\$+")
+# Stop at another opener instead of rescanning the whole tail for every unmatched pair.
+_INLINE_MATH = re.compile(r"(?<!\\)\\\((?P<body>(?:[^\\\x00\n]|\\[^()\x00\n])*)\\\)|(?<!\\)\\+\$+|\$+")
+_MATH_SIGNAL = re.compile(r"\\[A-Za-z]|(?<!\\)[^\\\w\s.*?()\[\]|]|[^\x00-\x7f]")
+_INLINE_QUOTES = re.compile(r"(?<![\w\\])'(?:[^'\n])*'|(?<!\\)\"(?:[^\"\\\n]|\\.)*\"")
+_DOLLAR_CLOSE = re.compile(r"(?<![\s$\\])\$(?![\d$])")
 _ESCAPED_DOLLAR = re.compile(r"(?<!\\)(\\+)\$")
 _HEADING = re.compile(r"^(#{1,3})\s+(.+)$")
 _BULLET = re.compile(r"^(\s*)[-+*]\s+(.+)$")
@@ -122,7 +131,7 @@ def stable_cut(text: str) -> int:
         if fence is not None:
             kind = fence.strip()
             if opened is None:
-                opened = kind
+                opened = FENCE if kind == FENCE else _DISPLAY_FENCES.get(kind)
             elif opened == kind:
                 opened = None
         elif opened is None:
@@ -158,12 +167,24 @@ def render_markdown(text: str, width: int, theme: Theme = DARK) -> list[TextLine
             logical.append(TextLine(tuple(code_spans(line, language, theme))))
             index += 1
             continue
-        if stripped == _MATH_FENCE:
-            end = index + 1
-            while end < len(source) and source[end].strip() != _MATH_FENCE:
-                end += 1
-            formula = render_formula("\n".join(source[index + 1 : end]), width) if end < len(source) else None
-            stop = min(end + 1, len(source))
+        compact = _COMPACT_MATH.fullmatch(stripped) if stripped.startswith(_MATH_FENCE) else None
+        bracket = _BRACKET_DISPLAY.fullmatch(stripped) if stripped.startswith(r"\[") else None
+        closer = _DISPLAY_FENCES.get(stripped)
+        if closer is not None or compact is not None or bracket is not None:
+            if closer is not None:
+                end = index + 1
+                while end < len(source) and source[end].strip() != closer:
+                    end += 1
+                formula = render_formula("\n".join(source[index + 1 : end]), width) if end < len(source) else None
+                stop = min(end + 1, len(source))
+            else:
+                payload = None
+                if bracket and bracket[2] == r"\]":
+                    payload = bracket[1]
+                elif compact and compact[2] == _MATH_FENCE:
+                    payload = compact[1]
+                formula = render_formula(payload, width) if payload is not None else None
+                stop = index + 1
             style = Style(foreground=theme.text)
             logical.extend(TextLine((Span(row, style),)) for row in (formula or source[index:stop]))
             index = stop
@@ -264,13 +285,41 @@ def list_item(marker: str, body: str, *, theme: Theme) -> TextLine:
 
 
 def _mask_math(value: str, atoms: list[tuple[str, Style | None]]) -> str:
-    """Hide single-dollar formulas from the emphasis rules, even on fallback."""
+    """Hide inline formulas from the emphasis rules, even on fallback."""
     pieces: list[str] = []
     cursor = 0
     opening = None
-    for match in _DOLLAR.finditer(value):
+    dollar_closers = iter(_DOLLAR_CLOSE.finditer(value))
+    dollar_close = None
+    quotes = iter(_INLINE_QUOTES.finditer(value))
+    quote = next(quotes, None) if r"\(" in value else None
+    for match in _INLINE_MATH.finditer(value):
         start, end = match.span()
         token = match.group()
+        if match["body"] is not None:
+            # A parenthesized pair inside dollar math belongs to the outer
+            # formula. Do not rewrite it if that formula falls back to source.
+            if opening is not None:
+                while dollar_close is None or dollar_close.start() < end:
+                    dollar_close = next(dollar_closers, None)
+                    if dollar_close is None:
+                        break
+                if dollar_close is not None and value.find("\x00", opening, dollar_close.start()) == -1:
+                    continue
+            # Quoted shell patterns can contain BRE groups anywhere in the argument.
+            while quote is not None and quote.end() <= start:
+                quote = next(quotes, None)
+            if quote is not None and quote.start() < start and end < quote.end():
+                continue
+            body = match["body"]
+            touches_shell = value[start - 1 : start] == "/" or value[end : end + 1] in ("/", "\\")
+            if touches_shell and not _MATH_SIGNAL.search(body):
+                continue
+            formula = render_formula(body)
+            pieces.extend((value[cursor:start], _hold(atoms, formula[0] if formula else token)))
+            cursor = end
+            opening = None
+            continue
         escapes = len(token) - len(token.lstrip("\\"))
         if escapes % 2:
             continue
@@ -315,7 +364,7 @@ def inline_markdown(value: str, *, base: Style | None = None, theme: Theme = DAR
 
     # Literal NULs are never placeholder syntax, including entity-encoded NULs.
     masked = _CODE_OR_TARGET.sub(hide, value.replace("\x00", _REPLACEMENT))
-    if "$" in masked:
+    if "$" in masked or r"\(" in masked:
         masked = _mask_math(masked, atoms)
     fragments = _inline_fragments(masked, base_style, theme, atoms)
     revealed: list[Span] = []

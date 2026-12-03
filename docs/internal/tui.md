@@ -369,14 +369,24 @@ and fenced blocks are not decoded, so an escape in code stays part of the
 program, and a control character spelled as an entity is stopped by the canvas
 like any other.
 
-Terminal Markdown recognizes `$…$` on one source line and `$$` on lines of
-its own. `widgets/_math.py` recognizes a small LaTeX subset (Greek letters,
-operators, scripts, square roots, and fractions). Inline math stays on the text
+Terminal Markdown recognizes `$…$` and `\(…\)` inline and display formulas
+with `$$…$$` or `\[…\]`, either on a single standalone line or with separate
+opening and closing lines. A compact display does not open a streaming fence.
+`widgets/_math.py` handles a bounded LaTeX subset: symbols, scripts, roots,
+fractions, text labels, matrices, `cases`, and `aligned`. Font commands generally
+keep their argument without changing the font; `\mathbb` maps common set symbols.
+Explicit sizes such as `\big` use ordinary glyphs; `\left…\right` grows
+around multiline content when matching terminal glyphs exist. Inline math stays on the text
 baseline. Display fractions stack numerator and denominator, with neighboring
 operators on the bar's baseline; a block too wide for the terminal uses the
-same parenthesized linear notation as inline math. A fraction under a square
-root, carrying a script, or enclosed in a separate brace group also uses linear
-notation to make the grouping clear.
+same parenthesized linear notation as inline math. Simple scripts use Unicode
+where possible; a display moves complex scripts to rows above or below the
+base. An outer script clears its base's existing rows, and display limits on
+sums, products, and large unions/intersections are centered on the operator.
+Binomial coefficients stack inside parentheses and use `(n choose k)` inline.
+Inline and narrow displays use `^{…}` or `_{…}` when Unicode cannot
+represent a script. A fraction under a square root, in a script, carrying a
+script, or enclosed in a separate brace group uses linear notation.
 Quoted formulas are parsed before wrapping, so they can wrap at rendered
 spaces. Unsupported and unfinished formulas keep their source. Code spans and
 fenced code are always literal.

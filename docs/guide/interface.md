@@ -45,9 +45,10 @@ Every event gets a row, in the order it happened.
   are relative to the workspace. Only successful edits, writes and deletes count, and a stopped request still
   reports what it had done. Changes a shell command made are not seen.
 - **The answer** is Markdown, with tables that survive wide CJK characters and HTML entities drawn as the character
-  they name. Inline math such as `$x^2$` stays in the sentence as `x²`. Put `$$` on separate lines before and after a
-  formula to stack fractions. A formula that is too wide switches to a single-line representation before wrapping;
-  unsupported LaTeX stays visible as source. Write `\$` for a literal dollar sign.
+  they name. Use `$…$` or `\(…\)` for inline math. For display math, put `$$…$$` or `\[…\]` on a line of its own,
+  or put the opening and closing delimiters on separate lines. Fractions, matrices, and piecewise functions use
+  multiple rows when they fit; otherwise the formula uses a linear representation before wrapping. This is not a
+  full LaTeX interpreter: unsupported commands stay visible as source. Write `\$` for a literal dollar sign.
 - **The running request** is one row pinned to the bottom: `✦ Processing (8s · ^C/Esc to interrupt)`. When the
   request ends it becomes `Processed for 12s · 22:53`, followed by what it spent: `↑12.3k ↓1.2k · 87.0% cached · 3
   model calls · 62 tok/s · 5 tool calls, 1 failed`.
