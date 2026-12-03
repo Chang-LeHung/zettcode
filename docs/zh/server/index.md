@@ -4,11 +4,7 @@ title: ZettCode server
 
 # ZettCode server
 
-`zettcode-server` 把 ZettCode 编程代理放到 HTTP 后面。它跑的是和终端、SDK 同一个代理 —— 同样的工具、插件、MCP 服务、
-skills、项目指令和会话存储 —— 所以从 HTTP 开始的对话可以在终端里接着开,反过来也一样。
-
-它只是一层薄壳:每个端点都驱动 [`zettcode.sdk`](/zh/sdk/),再由 SDK 驱动已发布的 `zett-agent` 运行时。服务器自己没有
-模型循环、工具和会话格式。
+`zettcode-server` 提供 ZettCode 的 HTTP API。它和终端、[Python SDK](/zh/sdk/) 共用同一个智能体和会话存储，从 HTTP 开始的会话可以在终端里继续。
 
 ## 安装与运行
 

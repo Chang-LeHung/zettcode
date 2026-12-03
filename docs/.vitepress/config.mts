@@ -22,12 +22,12 @@ export default defineConfig({
   locales: {
     root: {
       label: "English", lang: "en-US", title: "ZettCode",
-      description: "Your terminal. Your coding partner. The ZettCode user guide.",
+      description: "The ZettCode user guide and API reference.",
       themeConfig: navigation("en"),
     },
     zh: {
       label: "简体中文", lang: "zh-CN", link: "/zh/", title: "ZettCode",
-      description: "你的终端，你的编码伙伴。ZettCode 使用指南。",
+      description: "ZettCode 使用指南与 API 参考。",
       themeConfig: navigation("zh"),
     },
   },

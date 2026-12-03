@@ -1,8 +1,9 @@
 # ZettCode
 
-A focused terminal coding agent powered by [zett-agent](https://pypi.org/project/zett-agent/): it reads and edits your
-code, runs commands with your permission, and is driven by a model you choose. The repository also ships a Python SDK
-and an HTTP server.
+**Finish tasks faster. Use fewer tokens.**
+
+ZettCode is a terminal coding agent powered by [zett-agent](https://pypi.org/project/zett-agent/). Its JIT harness
+lets the agent write and reuse tools, returning only what the model needs instead of every intermediate result.
 
 ```bash
 pip install zettcode
