@@ -34,6 +34,10 @@ Run `zettcode`, then add a model from inside the window:
 This writes one `[[models]]` entry to `~/.zettcode/config.toml` and makes it the active model. Use your provider's
 model id and API root; the token is a secret.
 
+To fill in the same fields in the terminal UI, enter `/config` and open the add-model form:
+
+![The model form, with fields for the API model ID, display name, URL, and API key](/screens/config-form.svg)
+
 Prefer a file? The same entry in `~/.zettcode/config.toml`:
 
 ```toml

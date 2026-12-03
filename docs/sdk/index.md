@@ -9,10 +9,18 @@ The ZettCode SDK brings the coding agent to your Python programs without a termi
 ## What it does
 
 ```python
+import asyncio
+
 import zettcode.sdk as zc
 
-result = await zc.prompt("fix the failing test", workspace=".", permission="safe")
-print(result.text)
+
+async def main():
+    result = await zc.prompt("Summarize the README without editing files", workspace=".", permission="deny")
+    print(result.text)
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
 ```
 
 - **Run prompts** and read the result, or stream events as they happen

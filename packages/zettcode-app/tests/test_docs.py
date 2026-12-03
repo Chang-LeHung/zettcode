@@ -41,6 +41,8 @@ def code_blocks(path: str, language: str) -> list[str]:
 @pytest.mark.parametrize(
     "path",
     [
+        "README.md",
+        "README.zh-CN.md",
         "docs/guide/getting-started.md",
         "docs/zh/guide/getting-started.md",
         "docs/guide/config.md",

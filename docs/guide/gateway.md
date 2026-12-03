@@ -24,7 +24,7 @@ settings the running gateway had unless you pass a flag.
 | no `--token` | No sign-in, and the page listens on this machine only. |
 | `--token`, `$ZETTCODE_GATEWAY_TOKEN` | Ask for that token once and keep a cookie. |
 | `--host 0.0.0.0` | Requires a token. The page is plain HTTP: put it behind TLS. |
-| `--read-token` | A second token that can read everything and change nothing. |
+| `--read-token` | A second token that can read everything and change nothing. Requires a full-access token as well. |
 | `-r`, `--root` | Limits where a daemon may be started. |
 | `--no-full` | Refuses daemons at the `full` shell level. |
 
@@ -50,8 +50,9 @@ page at its own origin, so they need no extra setting.
 
 ![Live messages traveling between sessions and groups in the gateway](/demo/graph.gif)
 
-Hover a node, edge, or message for details. `Tab` also opens node details. Select a message in **Live messages** to
-replay it.
+Each circle is a session. A group's outline encloses its members and carries a `#name` label. A moving marker is a message headed to its recipient.
+
+Hover a node to see its title, workspace, and groups; hover a connection to see the traffic between its sessions, or a moving marker to read the message. `Tab` also opens node details. Select a message in **Live messages** to replay it.
 
 **Replay** visualizes stored traffic without resending anything. It skips idle periods by default and keeps only
 the newest 20,000 messages in the selected window. Choose **Back to live** to return.
