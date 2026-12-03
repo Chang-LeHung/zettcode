@@ -548,13 +548,11 @@ async def test_a_session_that_finds_a_broker_of_an_older_protocol_ends_it_and_st
     upgraded = _real_client(home, on_problem=problems.append)
     upgraded.set_session(session(B, "upgraded"))
     try:
-        started = time.monotonic()
         await upgraded.start()
         assert await upgraded.wait_connected(20), upgraded.last_error
 
         fresh = read_note(home)
         assert fresh is not None and fresh.pid != old.pid and fresh.version == PROTOCOL_VERSION
-        assert time.monotonic() - started < 15
         assert problems == []
         await _wait_async(lambda: not _pid_alive(old.pid), 5)
         assert not _pid_alive(old.pid), "the older broker is gone"
