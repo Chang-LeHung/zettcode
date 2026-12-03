@@ -1,6 +1,7 @@
 """Model switching uses the configured endpoint and API per request."""
 
 import asyncio
+import platform
 import subprocess
 import sys
 import time
@@ -41,6 +42,40 @@ def test_the_system_prompt_head_changes_only_by_the_day(tmp_path):
     assert "- Today: 2026-10-04" in prompt
     assert prompt == runtime_module.build_system_prompt(config, now=late)
     assert prompt != runtime_module.build_system_prompt(config, now=late + timedelta(days=1))
+
+
+def test_custom_system_prompt_only_expands_known_bare_placeholders(tmp_path, monkeypatch):
+    from zettcode.version import __version__
+
+    monkeypatch.setenv("SHELL", "{model}")
+    model = ModelConfig(
+        model="test-model",
+        system_prompt=(
+            "{day}|{workspace}|{os}|{arch}|{python}|{python_version}|{python_executable}|{shell}|{version}|{model}\n"
+            'Escaped: {{day}}; unknown: {missing}; code: {python.attr} {python!r} {python:>12} {"json": true}'
+        ),
+    )
+    config = ZettCodeConfig(workspace=tmp_path, models=(model,), store=tmp_path / "s")
+    version = platform.python_version()
+    prompt = runtime_module.build_system_prompt(config, model=model, now=datetime(2026, 10, 4))
+
+    assert prompt.splitlines() == [
+        "|".join(
+            (
+                "2026-10-04",
+                str(tmp_path),
+                platform.platform(),
+                platform.machine() or "unknown",
+                f"{platform.python_implementation()} {version}",
+                version,
+                sys.executable,
+                "{model}",
+                __version__,
+                "test-model",
+            ),
+        ),
+        'Escaped: {day}; unknown: {missing}; code: {python.attr} {python!r} {python:>12} {"json": true}',
+    ]
 
 
 def test_the_system_prompt_tells_the_model_to_change_files_with_the_file_tools_and_never_the_shell(tmp_path):

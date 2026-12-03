@@ -15,6 +15,7 @@ import asyncio
 import logging
 import os
 import platform
+import re
 import sys
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
@@ -69,6 +70,7 @@ from zettcode.engine.service_contracts import (
     ContextPageWriter,
     ContextReportService,
 )
+from zettcode.version import __version__
 
 from .delivery import DELIVERY
 from .delivery_runtime import RuntimeDelivery
@@ -129,25 +131,7 @@ def _load_engine_plugins(config: ZettCodeConfig, shared: Mapping[str, object]) -
     return load_plugins(config, shared=shared)
 
 
-def build_system_prompt(config: ZettCodeConfig, *, now: datetime | None = None, role: str | None = None) -> str:
-    """Build request instructions with an explicit workspace boundary.
-
-    The prompt is the head of every request, so whatever it contains is part of
-    the provider's cache key: the date is deliberately the only time-derived
-    value, and only the day of it. A clock reading with seconds would make the
-    head unique to each launch and drop the cache for the whole conversation.
-
-    Args:
-        config: Settings the runtime was built from.
-        now: Moment to describe, injectable for tests; defaults to the local
-            current time.
-        role: The part this run plays, appended after the rules above — a client's
-            ``system_prompt``, which is what ``daemon spawn --system`` sets. It is
-            the process's, not the session's, and blank or ``None`` adds nothing,
-            so a program that sets no role sends the head every other one sends.
-    """
-    moment = now or datetime.now().astimezone()
-    prompt = f"""You are ZettCode, a focused coding agent working with the user in one local workspace.
+DEFAULT_SYSTEM_PROMPT = """You are ZettCode, a focused coding agent working with the user in one local workspace.
 
 Inspect relevant files before editing. Make focused changes, preserve unrelated work,
 and run checks proportional to risk. Explain blockers concretely. Do not perform
@@ -177,16 +161,56 @@ what to read — the matching lines — not for printing a file. A bash call sta
 the workspace and every call is a new shell, so give it work_dir instead of cd'ing.
 
 Runtime environment:
-- Workspace: {config.workspace}
-- Today: {moment.date().isoformat()}
-- Operating system: {platform.platform()}
-- Architecture: {platform.machine() or "unknown"}
-- Python: {platform.python_implementation()} {platform.python_version()}
-- Executable: {sys.executable}
-- Shell: {os.getenv("SHELL", "unknown")}
+- Workspace: {workspace}
+- Today: {day}
+- Operating system: {os}
+- Architecture: {arch}
+- Python: {python}
+- Executable: {python_executable}
+- Shell: {shell}
 
 Treat the workspace as the current working directory. Prefer relative paths in tool
 calls. Verify mutable facts with tools instead of assuming this startup snapshot is current."""
+
+# Only bare placeholders and doubled braces have meaning. Code and unknown names stay as written.
+_PROMPT_TOKEN = re.compile(r"\{\{|\}\}|\{([a-zA-Z_][a-zA-Z_0-9]*)\}")
+
+
+def build_system_prompt(
+    config: ZettCodeConfig,
+    *,
+    model: ModelConfig | None = None,
+    now: datetime | None = None,
+    role: str | None = None,
+) -> str:
+    """Render the selected model's template or the built-in prompt, then append the literal run role.
+
+    The local date is the only time-derived value so the provider's cache prefix does not change within a day.
+    ``now`` lets tests supply that date. ``role`` is the optional SDK or daemon role, not a template.
+    """
+    moment = now or datetime.now().astimezone()
+    template = model.system_prompt if model is not None else None
+    python_version = platform.python_version()
+    values = {
+        "workspace": str(config.workspace),
+        "day": moment.date().isoformat(),
+        "os": platform.platform(),
+        "arch": platform.machine() or "unknown",
+        "python": f"{platform.python_implementation()} {python_version}",
+        "python_version": python_version,
+        "python_executable": sys.executable,
+        "shell": os.getenv("SHELL", "unknown"),
+        "version": __version__,
+        "model": model.model if model is not None else "unknown",
+    }
+
+    def expand(match: re.Match[str]) -> str:
+        token = match[0]
+        if len(token) == 2:
+            return token[0]
+        return values.get(match[1], token)
+
+    prompt = _PROMPT_TOKEN.sub(expand, template if template and template.strip() else DEFAULT_SYSTEM_PROMPT)
     role = (role or "").strip()
     if not role:
         return prompt
@@ -687,7 +711,7 @@ class ZettCodeEngine:
         client = await create_agent(
             model,
             config=AgentRunConfig(session_id=self.session_id),
-            system_prompt=build_system_prompt(self.config, role=self.system_prompt),
+            system_prompt=self.prompt_for(selected),
             extensions=extensions,
             reasoning_effort=self.config.reasoning_effort,
             parallel_tool_call=self.config.parallel_tool_call,
@@ -697,6 +721,10 @@ class ZettCodeEngine:
         self.model = model
         self.client = client
         return self
+
+    def prompt_for(self, model: ModelConfig | None) -> str:
+        """Build the base instructions for a model in this runtime, including the run's role."""
+        return build_system_prompt(self.config, model=model, role=self.system_prompt)
 
     def _provider(self, selected: ModelConfig) -> Adapter:
         """Return the provider for one configured model, building it if needed.
@@ -1062,11 +1090,15 @@ class ZettCodeEngine:
             if index is None:
                 raise ValueError(f"Unknown model: {name}")
             chosen = models[index]
+        previous = self.active_model
         self.active_model = chosen
         # A preview runtime has no provider yet; the model it names is what
         # :meth:`_build` starts from.
         if self.client is not None:
             self.model = self._provider(chosen)
+            if chosen != previous and (chosen.system_prompt or (previous and previous.system_prompt)):
+                # The agent copies these instructions into each fresh request. An in-flight request keeps its own.
+                self.client.agent.system_prompt = self.prompt_for(chosen)
         # Context size is a property of the model, so switching models moves
         # the point at which a request is compacted with it.
         self.compaction.max_tokens = chosen.compaction_max_tokens

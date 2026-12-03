@@ -91,8 +91,8 @@ def add_model(entry: Mapping[str, object], *, path: str | Path | None = None) ->
 
     The entry uses the file's own keys — ``model``, ``token``, and optionally ``display_model``, ``base_url``,
     ``anthropic``, ``responses_api``, ``multimodal``, ``web_search``, ``web_search_name``, ``context_window``,
-    ``compact_percent``,
-    ``reasoning_efforts`` — and is validated by reading the file back before returning. The first model is written
+    ``compact_percent``, ``reasoning_efforts``, ``system_prompt`` — and is validated by reading the file back before
+    returning. The first model is written
     by hand (the file has no block to insert after); later ones go through the same editor the terminal's ``/config``
     uses, so the rest of the file, comments included, is left as it was.
 

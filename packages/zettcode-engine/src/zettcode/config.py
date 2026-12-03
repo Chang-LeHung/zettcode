@@ -79,6 +79,7 @@ MODEL_KEYS = frozenset(
         "compact_percent",
         "max_tokens",
         "reasoning_efforts",
+        "system_prompt",
     }
 )
 
@@ -288,6 +289,7 @@ class ModelConfig:
         token_env: The environment variable a plugin named for this model's token, when it was not set when the
             runtime was built; ``None`` when the entry carries its token, has no host to name one, or the variable
             was present. It is shown so a model that cannot work says which key is missing.
+        system_prompt: Optional template replacing the built-in system prompt for this model. Blank uses the default.
     """
 
     model: str
@@ -307,6 +309,7 @@ class ModelConfig:
     web_search_name: str | None = None
     provider: str | None = None
     token_env: str | None = None
+    system_prompt: str | None = None
 
     def __post_init__(self) -> None:
         """Reject a model that cannot be called."""
@@ -752,6 +755,7 @@ def _entry_model(entry: dict[str, object], index: int, *, label: str | None = No
             else _number(entry["temperature"], f"{label} key 'temperature'"),
             web_search=_setting(entry, "web_search", bool, False),
             web_search_name=_setting(entry, "web_search_name", str, None),
+            system_prompt=_setting(entry, "system_prompt", str, None),
             context_window=_typed(
                 entry.get("context_window", DEFAULT_CONTEXT_WINDOW), f"{label} key 'context_window'", int
             ),

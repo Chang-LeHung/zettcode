@@ -1100,6 +1100,32 @@ async def test_the_context_of_a_resumed_session_is_measured_too(tmp_path, monkey
     assert report is not None and report.used > 0
 
 
+async def test_restored_context_uses_its_own_model_prompt_after_another_request(tmp_path, monkeypatch):
+    from zettcode.config import ModelConfig
+
+    wire(monkeypatch, ScriptedModel("first reply", "second reply"))
+    config = config_for(
+        tmp_path,
+        models=(
+            ModelConfig("one", system_prompt="Prompt for {model}."),
+            ModelConfig("two", system_prompt="Other prompt."),
+        ),
+    )
+    async with zc.Client(config=config) as client:
+        await client.prompt("First conversation")
+        stored = client.session.id
+        client.sessions.new()
+        client.use_model("two")
+        await client.prompt("Unrelated conversation")
+        await client.sessions.open(stored)
+        runtime = client._agent.runtime
+        messages, _ = runtime.context.assembled(stored)
+
+    assert messages[0].content == "Prompt for one."
+    assert "First conversation" in str(messages)
+    assert "Unrelated conversation" not in str(messages)
+
+
 async def test_compacting_replaces_the_older_messages_with_a_summary(tmp_path, monkeypatch):
     steps = []
     for number in range(6):

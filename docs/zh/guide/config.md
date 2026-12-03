@@ -219,6 +219,7 @@ compact_percent = 80                  # 达到窗口的 80% 时压缩
 | `compact_percent` | 数值 | `80` | 自动压缩触发百分比，大于 `0` 且不超过 `100`。支持 `75.5` 这样的小数。 |
 | `max_tokens` | 整数 | `64000` | 一次回复最多能花掉的 token 数，也就是请求携带的输出预算（`max_tokens`，Responses API 上叫 `max_output_tokens`）。长回答写不完就是撞在它上面：回复会在中途停下，并说明供应商报告了 `max_tokens`。填 `0` 表示不发送预算、由接入点自己的默认值决定，供应商不接受这个参数时用它。见[一次回复能有多长](#max-tokens)。 |
 | `reasoning_efforts` | 字符串数组 | 全部档位 | 这个模型支持的推理档位，取自 `off`、`minimal`、`low`、`medium`、`high`、`xhigh`、`max`、`ultra`。接入点会拒绝其余档位时才需要填写；见[模型支持的推理档位](#reasoning-levels-a-model-takes)。 |
+| `system_prompt` | 字符串 | 内置编码提示词 | 替换该模型的基础提示词，支持[运行环境变量](#system-prompt)。 |
 
 `base_url` 是客户端拼接口路径的那个地址：`/chat/completions`、`/responses`，
 `anthropic` 项则是 `/v1/messages`——路由本身不属于它。把路由一起写进来是很常见的误解，
@@ -230,6 +231,35 @@ compact_percent = 80                  # 达到窗口的 80% 时压缩
 `multimodal = false` 时，提交图片会在本地被拒绝并显示错误，模型会用只返回文本的 `read_file`
 代替也能返回图片的 `read`。把它改成 `true` 不会让纯文本模型获得视觉能力。
 具体操作见[图片与粘贴](/zh/guide/interface#图片与粘贴)。
+
+### 系统提示词 {#system-prompt}
+
+在 `config.toml` 对应的 `[[models]]` 条目中设置 `system_prompt`。非空内容会**替换**该模型的 ZettCode 内置编码提示词。
+省略或留空则沿用默认提示词，其中包含工作区、运行环境和文件读写规则。切换模型后，下一轮使用新模型的提示词。
+`AGENTS.md` 等项目指令、工具说明和 `daemon spawn --system` 设置的角色仍会单独生效。这个设置不会改变工具权限。
+
+```toml
+[[models]]
+model = "gpt-5-mini"
+system_prompt = """
+你是在 {workspace} 中工作的编程助手。把改动控制在任务范围内，并用测试验证。
+今天是 {day}。运行环境是 {os} 上的 {python}，ZettCode 版本为 {version}。
+"""
+```
+
+用 `{变量名}` 插入运行 ZettCode 的机器上的信息，而不是模型服务器的信息：
+
+| 占位符 | 填入的值 |
+| --- | --- |
+| `{day}` | 构建提示词时的本地日期，格式为 `YYYY-MM-DD`。 |
+| `{workspace}` | 工作区路径。 |
+| `{os}`、`{arch}` | 操作系统和平台信息、机器架构。 |
+| `{python}`、`{python_version}`、`{python_executable}` | Python 实现及版本、单独的版本号、解释器路径。 |
+| `{shell}` | `SHELL` 的值，未设置时为 `unknown`。 |
+| `{version}`、`{model}` | ZettCode 版本、当前模型的 API id。 |
+
+未知占位符原样保留。如果想发送字面上的 `{day}`，就写 `{{day}}`。只有配置中的模板会展开，聊天输入不会被改写。
+展开后的提示词会发给模型提供商，不要在其中填写密钥等敏感信息。
 
 ### 联网搜索 {#web-search}
 

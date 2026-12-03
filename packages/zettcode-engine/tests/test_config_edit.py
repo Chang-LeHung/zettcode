@@ -11,7 +11,7 @@ import pytest
 from zett_agent.model import ReasoningEffort
 
 from zettcode._compat import tomllib
-from zettcode.config import ModelConfig
+from zettcode.config import ModelConfig, model_from_entry
 from zettcode.config_edit import (
     ConfigEditError,
     add_model,
@@ -121,6 +121,22 @@ def test_editing_a_model_in_the_panel_does_not_drop_the_levels_it_takes():
 
     assert tomllib.loads(result)["models"][0]["reasoning_efforts"] == ["low", "high"]
     assert tomllib.loads(result)["models"][0]["display_model"] == "Renamed"
+
+
+def test_a_model_prompt_round_trips_as_an_unexpanded_template():
+    template = 'Work in {workspace}.\nReturn {"ok": true}.'
+    model = ModelConfig(model="m", system_prompt=template)
+    text = render_entry(entry_from_model(model))
+    entry = file_entries(text, where=WHERE)[0]
+    assert model_from_entry(dict(entry)).system_prompt == template
+
+    with pytest.raises(ValueError, match="'system_prompt' must be str"):
+        model_from_entry({"model": "m", "system_prompt": [template]})
+
+
+@pytest.mark.parametrize("prompt", [None, "", " \n\t"])
+def test_a_default_system_prompt_is_not_written_when_rendering_a_model(prompt):
+    assert "system_prompt" not in entry_from_model(ModelConfig(model="m", system_prompt=prompt))
 
 
 def test_a_model_becomes_only_the_keys_that_are_not_defaults():
@@ -351,8 +367,17 @@ def test_a_file_that_writes_models_as_a_value_cannot_be_added_to():
 def test_a_header_inside_a_multi_line_string_is_not_taken_for_a_block():
     text = '[[models]]\nmodel = "a"\ntoken = "t"\n\n[mcp]\nnote = """\n[[models]]\n"""\n'
 
-    with pytest.raises(ConfigEditError):  # the counts disagree, so it refuses instead of cutting the string
-        add_model(text, NEW, where=WHERE)
+    written = add_model(text, NEW, where=WHERE)
+    assert _models(written) == [*_models(text), NEW]
+    assert _others(written) == _others(text)
+
+
+def test_editing_a_model_with_header_like_lines_inside_its_prompt():
+    text = '[[models]]\nmodel = "m"\nsystem_prompt = """\n[example]\n[[models]]\n"""\n[skills]\nenabled = false\n'
+    entry = {**file_entries(text, where=WHERE)[0], "display_model": "Renamed"}
+    written = replace_model(text, 0, entry, where=WHERE)
+    assert _models(written) == [entry]
+    assert _others(written) == _others(text)
 
 
 def test_the_models_as_written_leave_a_token_the_environment_provides_absent(monkeypatch):

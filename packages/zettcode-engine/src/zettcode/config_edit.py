@@ -48,6 +48,7 @@ _KEY_ORDER = (
     "compact_percent",
     "max_tokens",
     "reasoning_efforts",
+    "system_prompt",
 )
 
 
@@ -144,7 +145,18 @@ def entry_from_model(model: ModelConfig, *, token: str | None = None) -> dict[st
         entry["max_tokens"] = model.max_tokens
     if model.reasoning_efforts:
         entry["reasoning_efforts"] = [level.value for level in model.reasoning_efforts]
+    if model.system_prompt and model.system_prompt.strip():
+        entry["system_prompt"] = model.system_prompt
     return entry
+
+
+def _complete_prefix(lines: list[str], index: int) -> bool:
+    """A header is real only if the preceding TOML is complete (not inside a string or array)."""
+    try:
+        tomllib.loads("\n".join(lines[:index]) + "\n")
+    except tomllib.TOMLDecodeError:
+        return False
+    return True
 
 
 def _blocks(lines: list[str]) -> list[tuple[int, int]]:
@@ -153,15 +165,12 @@ def _blocks(lines: list[str]) -> list[tuple[int, int]]:
     A block runs to the next table header, less the blank and comment lines at its end: those are
     the introduction to whatever follows, and belong to it.
     """
+    headers = [index for index, line in enumerate(lines) if _HEADER.match(line) and _complete_prefix(lines, index)]
     blocks: list[tuple[int, int]] = []
-    for index, line in enumerate(lines):
-        if not _MODEL_HEADER.match(line):
+    for position, index in enumerate(headers):
+        if not _MODEL_HEADER.match(lines[index]):
             continue
-        end = len(lines)
-        for later in range(index + 1, len(lines)):
-            if _HEADER.match(lines[later]):
-                end = later
-                break
+        end = headers[position + 1] if position + 1 < len(headers) else len(lines)
         while end > index + 1 and (not lines[end - 1].strip() or lines[end - 1].lstrip().startswith("#")):
             end -= 1
         blocks.append((index, end))

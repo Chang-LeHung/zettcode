@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import asyncio
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -40,6 +41,28 @@ async def hold_until(gate: asyncio.Event, then: str = "released"):
 
 
 # -- the result -----------------------------------------------------------------------------------
+
+
+async def test_model_switches_replace_the_base_prompt_without_rewriting_user_text(tmp_path, monkeypatch):
+    provider = wire(monkeypatch, ScriptedModel("first", "second", "third"))
+    first, second, default = models("one", "two", "default")
+    configured = (
+        replace(first, system_prompt="Instructions for {model} in {workspace}."),
+        replace(second, system_prompt="A different prompt for {model}."),
+        replace(default, system_prompt=" \n\t"),
+    )
+    config = config_for(tmp_path, models=configured)
+    async with zc.Client(config=config, system_prompt="Keep the literal {day} in this role.") as client:
+        for name in ("one", "two", "default"):
+            client.use_model(name)
+            await client.prompt("Keep my literal {model}.")
+
+    heads = [request.messages[0].content for request in provider.requests]
+    assert heads[0].startswith(f"Instructions for one in {config.workspace}.")
+    assert heads[1].startswith("A different prompt for two.")
+    assert heads[2].startswith("You are ZettCode, a focused coding agent")
+    assert all("Keep the literal {day} in this role." in head for head in heads)
+    assert all(request.messages[-1].content == "Keep my literal {model}." for request in provider.requests)
 
 
 async def test_instructions_reach_the_model_and_stay_in_its_context_while_the_display_stays_short(

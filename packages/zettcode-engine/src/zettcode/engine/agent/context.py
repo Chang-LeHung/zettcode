@@ -14,6 +14,7 @@ from zett_agent.extensions.events import CompactionEvent
 from zett_agent.messages import AnyMessage, SystemMessage
 from zett_agent.model import ToolDefinition
 
+from zettcode.config import ModelConfig
 from zettcode.engine.core import ZettCodeEngine, build_system_prompt
 from zettcode.engine.extensions.context import ContextReport
 from zettcode.engine.extensions.usage import UsageSnapshot
@@ -131,19 +132,17 @@ class ContextMixin(AgentBase):
         if assembled is not None:
             messages, tools = assembled
             return tuple(messages), tuple(tools)
-        return self._stored_request(session), self.runtime.context.tools
+        return self._stored_request(session, self.runtime.active_model), self.runtime.context.tools
 
-    def _stored_request(self, session: Session) -> tuple[AnyMessage, ...]:
-        """Return the messages a request for ``session`` would carry, from what is stored.
+    def _stored_request(self, session: Session, model: ModelConfig | None) -> tuple[AnyMessage, ...]:
+        """Reconstruct the base prompt and dialogue without borrowing another session's request.
 
-        This depends on the session it is given and on nothing that changes with the
-        active one, so it can be run later — a restore hands it over unrun, and the
-        reader may have moved to another session by the time it is wanted.
+        A lazy restore captures its selected model because the active one can change before a report is read.
+        This estimate omits project and tool instructions: those can depend on the session or model, so reusing
+        system messages captured from another request would put the wrong instructions in a report or export.
         """
-        instructions = self.runtime.context.instructions or (
-            SystemMessage(content=build_system_prompt(self.runtime.config, role=self.runtime.system_prompt)),
-        )
+        prompt = build_system_prompt(self.runtime.config, model=model, role=self.runtime.system_prompt)
         checkpoint, tail = session.active()
         stored: list[AnyMessage] = [checkpoint.message[0]] if checkpoint is not None else []
         stored.extend(line.message[0] for line in tail if line.message[0].include_in_messages)
-        return (*instructions, *stored)
+        return (SystemMessage(content=prompt), *stored)
