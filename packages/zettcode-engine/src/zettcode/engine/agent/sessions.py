@@ -152,7 +152,8 @@ class SessionsMixin(ContextMixin):
         # It is handed over as a function, not built here: the request holds every
         # message since the last checkpoint, decoding them is most of what a long
         # resume would cost, and nothing reads the list until `/context` does.
-        self.runtime.context.remember(session_id, lambda: self._stored_request(session))
+        selected = self.runtime.active_model
+        self.runtime.context.remember(session_id, lambda: self._stored_request(session, selected))
 
     def restore_session(self, session_id: str) -> None:
         """Load the stored branch and make it the active one."""

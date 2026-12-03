@@ -242,6 +242,7 @@ is not an API key. On macOS/Linux you can restrict file access with
 | `compact_percent` | number | `80` | Automatic compaction threshold: greater than `0`, at most `100`. Decimals such as `75.5` are allowed. |
 | `max_tokens` | integer | `64000` | Tokens one reply may spend: the output budget the request carries (`max_tokens`, or `max_output_tokens` on the Responses API). It is what a long answer runs out of — the reply then stops mid-sentence and says the provider said `max_tokens`. `0` sends no budget at all and leaves the endpoint's own default in force, which is the escape for a provider that refuses one. See [How long one reply may be](#max-tokens). |
 | `reasoning_efforts` | array of strings | every level | The reasoning levels this model accepts, from `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`, `ultra`. List them when the endpoint rejects the rest; see [Reasoning levels a model takes](#reasoning-levels-a-model-takes). |
+| `system_prompt` | string | Built-in coding instructions | Replaces the base prompt for this model. Supports [runtime placeholders](#system-prompt). |
 
 `base_url` is where the client appends its route — `/chat/completions`,
 `/responses`, or `/v1/messages` for an `anthropic` entry — so the route is not
@@ -256,6 +257,37 @@ When `multimodal` is false, image submission is refused locally with an error,
 and the model reads files with `read_file`, which returns text only, in place of `read`, which also returns
 pictures. Setting it to true does not
 add vision to a text-only model. See [Pictures and pastes](/guide/interface#pictures-and-pastes).
+
+### System prompt {#system-prompt}
+
+Set `system_prompt` in a model's `[[models]]` entry in `config.toml`. A non-blank value **replaces** ZettCode's
+built-in coding instructions for that model. Leave it out or blank to use the default, which describes the
+workspace, runtime environment, and how to read and edit files. Switching models also switches the base prompt
+for the next turn. Project instructions such as `AGENTS.md`, tool guidance, and any role set by
+`daemon spawn --system` are still applied separately. This setting does not change tool permissions.
+
+```toml
+[[models]]
+model = "gpt-5-mini"
+system_prompt = """
+You are a coding assistant working in {workspace}. Make focused edits and verify them with tests.
+Today is {day}. The runtime is {python} on {os}. This is ZettCode {version}.
+"""
+```
+
+Use `{name}` to insert a value from the machine running ZettCode, not from the model server:
+
+| Placeholder | Value |
+| --- | --- |
+| `{day}` | Local date, as `YYYY-MM-DD`, when the prompt is built. |
+| `{workspace}` | Workspace path. |
+| `{os}`, `{arch}` | OS/platform description and machine architecture. |
+| `{python}`, `{python_version}`, `{python_executable}` | Python implementation and version together, version alone, and interpreter path. |
+| `{shell}` | The `SHELL` setting, or `unknown` when unset. |
+| `{version}`, `{model}` | ZettCode version and the selected model's API id. |
+
+Unknown placeholders are left as written. Use `{{day}}` to send literal `{day}`. Only the configured template is
+expanded, not your chat messages. The rendered prompt is sent to the model provider; do not put secrets in it.
 
 ### Web search {#web-search}
 
