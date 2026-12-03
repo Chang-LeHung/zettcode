@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from broker_helpers import hold_lock
+from broker_helpers import eventually, hold_lock
 from zettcode.broker import cli, reload
 from zettcode.broker.files import Note, lock_path, write_note
 from zettcode.broker.protocol import PROTOCOL_VERSION
@@ -37,7 +37,7 @@ def spawned(monkeypatch) -> list[list[str]]:
     return calls
 
 
-def test_only_a_running_broker_of_an_older_protocol_is_outdated(tmp_path: Path):
+async def test_only_a_running_broker_of_an_older_protocol_is_outdated(tmp_path: Path):
     assert reload.outdated(tmp_path) is None, "nothing running"
     holder = a_broker(tmp_path, PROTOCOL_VERSION - 1)
     try:
@@ -51,7 +51,8 @@ def test_only_a_running_broker_of_an_older_protocol_is_outdated(tmp_path: Path):
         holder.kill()
         holder.wait()
     write_note(tmp_path, Note(holder.pid, 5555, "tok", PROTOCOL_VERSION - 1))
-    assert reload.outdated(tmp_path) is None, "a note that outlived its broker is not a broker"
+    # Windows may finish releasing file locks after wait() reports that the holder exited.
+    await eventually(lambda: reload.outdated(tmp_path) is None, timeout=5)
 
 
 def test_starting_zettcode_with_an_old_broker_running_starts_one_reload_in_the_background(tmp_path: Path, spawned):
