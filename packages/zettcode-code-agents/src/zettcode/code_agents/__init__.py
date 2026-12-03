@@ -48,7 +48,7 @@ from zettcode.code_agents.config import (
 from zettcode.gateway.agents import AgentPlugin
 
 #: The one place this plugin's version is written.
-__version__ = "0.5.4"
+__version__ = "0.5.5"
 
 
 def _timeout() -> float:
