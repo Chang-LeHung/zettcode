@@ -407,6 +407,10 @@ class FakeRuntime:
         """Mirror the real runtime: the file's models, with no plugin offering any here."""
         return tuple(self.config.models)
 
+    def compaction_model(self, model: ModelConfig) -> ModelConfig:
+        """This runtime always uses the model's configured compaction settings."""
+        return model
+
     def retake_session(self) -> bool:
         """Mirror the real runtime: take the lock again, and say whether it is held now."""
         self._claim()

@@ -335,7 +335,7 @@ class _ContextPageAdapter(ContextPageService):
         runtime = self._runtime
         if runtime is None or runtime.active_model is None:
             raise ValueError(NO_MODEL_REFUSAL if runtime is None else runtime.no_model_refusal)
-        model = runtime.active_model
+        model = runtime.compaction_model(runtime.active_model)
         return ContextPageSnapshot(
             model_name=model.shown_name,
             context_window=model.context_window,
@@ -388,6 +388,8 @@ class ZettCodeEngine:
     #: ``system_prompt`` sets, and what ``daemon spawn --system`` hands a daemon. ``None`` adds nothing. It belongs to
     #: the process and not to the session — a stored conversation resumed elsewhere runs without it.
     system_prompt: str | None = None
+    #: Process-only automatic compaction threshold; None follows the selected model's configuration.
+    compact_percent_override: float | None = None
     event_dispatcher: AgentEventDispatcher | None = None
     client: AgentClient | None = None
     model: Adapter | None = None
@@ -1101,12 +1103,22 @@ class ZettCodeEngine:
                 self.client.agent.system_prompt = self.prompt_for(chosen)
         # Context size is a property of the model, so switching models moves
         # the point at which a request is compacted with it.
-        self.compaction.max_tokens = chosen.compaction_max_tokens
-        self.compaction.keep_recent_tokens = chosen.compaction_keep_tokens
+        self.resize_compaction(chosen)
         # The level in force follows the model to the nearest one it takes, so a request is never sent
         # with a level its endpoint would reject.
         self.effort = chosen.accepted_effort(self.effort)
         return chosen
+
+    def compaction_model(self, model: ModelConfig) -> ModelConfig:
+        """Return the effective compaction settings without changing the configured model."""
+        percent = self.compact_percent_override
+        return model if percent is None else replace(model, compact_percent=percent)
+
+    def resize_compaction(self, model: ModelConfig) -> None:
+        """Size automatic compaction for the active model, including a process override."""
+        effective = self.compaction_model(model)
+        self.compaction.max_tokens = effective.compaction_max_tokens
+        self.compaction.keep_recent_tokens = effective.compaction_keep_tokens
 
     def _refresh_models_service(self) -> None:
         """Keep the plugin model service in step with the list a front end would show."""

@@ -36,6 +36,7 @@ It prints the session id. The daemon is reachable as soon as `spawn` returns.
 | `-w DIR` | The directory it works in (default: current). |
 | `--model NAME` | A model from `zettcode daemon model` (default: the first configured). |
 | `--effort LEVEL` | The reasoning level (default: the middle of what the model takes). |
+| `--compact PERCENT` | Automatically compact at this share of the model's context window, e.g. `--compact 60` or `--compact 60%`. Must be greater than 0 and at most 100. Omit it to use the model's configured `compact_percent`. The override does not change the configuration file and is not saved for restarts. To keep it when resuming, pass `--compact` again. |
 | `-n`, `--name LABEL` | A label for `daemon list`. |
 | `--title TEXT` | The session's name; otherwise it names itself after the first answer. |
 | `--system TEXT` | A role, added to the system prompt of every request it makes (default: none). |

@@ -32,6 +32,7 @@ zettcode daemon spawn --name builder --title "tool builder" --permission safe
 | `-w DIR` | 在哪个目录工作（默认当前目录）。 |
 | `--model NAME` | 用 `zettcode daemon model` 列出的模型（默认配置里的第一个）。 |
 | `--effort LEVEL` | 推理级别（默认取模型接受范围的中点）。 |
+| `--compact PERCENT` | 上下文达到模型窗口的这个比例时自动压缩，例如 `--compact 60` 或 `--compact 60%`。支持大于 0、不超过 100 的百分比。不传则沿用模型配置的 `compact_percent`；覆盖不修改配置文件，也不随重启保留；恢复时若要继续覆盖，请再次传入 `--compact`。 |
 | `-n`、`--name LABEL` | 给 `daemon list` 看的标签。 |
 | `--title TEXT` | 会话的名字；不给就由它第一次回答后自己起。 |
 | `--system TEXT` | 设定角色的 system prompt，会加在它每次请求的 system prompt 里（默认没有）。 |

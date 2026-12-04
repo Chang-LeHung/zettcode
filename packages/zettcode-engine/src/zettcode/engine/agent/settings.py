@@ -149,10 +149,14 @@ class SettingsMixin(AgentBase):
             The model now in use, and why the file was not changed (``None`` when it was).
 
         Raises:
-            ValueError: ``percent`` is not between 0 and 100, or no model is configured to compact.
+            ValueError: The percentage is invalid, no model is configured, or a process override is active.
         """
         if not 0 < percent <= 100:
             raise ValueError("The compression share must be more than 0 and at most 100.")
+        if self.runtime.compact_percent_override is not None:
+            raise ValueError(
+                "A process compaction override is active; start without that override to edit the threshold."
+            )
         if self.runtime.active_model is None:
             raise ValueError(self.runtime.no_model_refusal)
         active = self.runtime.required_model
@@ -174,8 +178,7 @@ class SettingsMixin(AgentBase):
             )
         # The model in use came from neither list (a runtime a test built by hand): change it for this run.
         self.runtime.active_model = edited
-        self.runtime.compaction.max_tokens = edited.compaction_max_tokens
-        self.runtime.compaction.keep_recent_tokens = edited.compaction_keep_tokens
+        self.runtime.resize_compaction(edited)
         return edited, reason
 
     def remove_configured_model(self, index: int) -> ModelConfig:
