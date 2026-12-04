@@ -45,6 +45,18 @@ EXIT_FAILED = 1
 EXIT_USAGE = 2
 
 
+def _compact_percent(text: str) -> float:
+    """Read a percentage with an optional percent sign, as in `/config add`."""
+    message = "compaction percentage must be greater than 0 and at most 100"
+    try:
+        value = float(text.strip().removesuffix("%"))
+    except ValueError as error:
+        raise argparse.ArgumentTypeError(message) from error
+    if not 0 < value <= 100:
+        raise argparse.ArgumentTypeError(message)
+    return value
+
+
 def _build_parser(
     *, with_plugins: bool = True
 ) -> tuple[argparse.ArgumentParser, tuple[tuple[str, CliOption, str], ...]]:
@@ -104,6 +116,12 @@ def _build_parser(
         metavar="LEVEL",
         default=None,
         help="the reasoning level (default: the middle of the ones the model takes)",
+    )
+    spawn.add_argument(
+        "--compact",
+        metavar="PERCENT",
+        type=_compact_percent,
+        help="compact at this percentage of the context window (default: the model's configured compact_percent)",
     )
     spawn.add_argument(
         "-n",
@@ -267,6 +285,7 @@ def _build_parser(
     run.add_argument("--session", default=None, help=argparse.SUPPRESS)
     run.add_argument("--model", default=None, help=argparse.SUPPRESS)
     run.add_argument("--effort", default=None, help=argparse.SUPPRESS)
+    run.add_argument("--compact", type=_compact_percent, help=argparse.SUPPRESS)
     run.add_argument("--name", default=None, help=argparse.SUPPRESS)
     run.add_argument("--title", default=None, help=argparse.SUPPRESS)
     run.add_argument("--permission", default="full", choices=PERMISSIONS, help=argparse.SUPPRESS)
@@ -454,6 +473,7 @@ def _spawn(args: argparse.Namespace, plugin_arguments: dict[str, dict[str, objec
             plugin_arguments=plugin_arguments,
             plugin_state=_plugin_state(),
             parent_session_id=args.parent_session_id,
+            compact_percent=args.compact,
         )
     except SpawnFailed as error:
         sys.stderr.write(f"zettcode daemon: could not start: {error}\n")
@@ -474,6 +494,8 @@ def _spawn(args: argparse.Namespace, plugin_arguments: dict[str, dict[str, objec
             print(f"title    {state.title}")
         print(f"workspace {state.workspace}")
         print(f"model    {state.model or '?'}" + (f" · effort {state.effort}" if state.effort else ""))
+        if args.compact is not None:
+            print(f"compact  {str(args.compact).removesuffix('.0')}%")
         print(f"shell    {state.permission or '?'}")
         if state.system_prompt:
             print(f"role     {_role_cell(state.system_prompt)}")
@@ -742,6 +764,7 @@ def _run(args: argparse.Namespace) -> int:
         plugin_arguments=_plugin_arguments(),
         plugin_state=_plugin_state(),
         parent_session_id=args.parent_session_id,
+        compact_percent=args.compact,
     )
     try:
         return asyncio.run(serve(options))

@@ -84,7 +84,10 @@ class ContextPageService(ABC):
 
     @abstractmethod
     def set_compact_percent(self, percent: float) -> tuple[str, str | None]:
-        """Write the compaction point and return the model name and any reason it was not saved."""
+        """Write the compaction point and return the model name and any reason it was not saved.
+
+        A process override makes the point read-only: the writer raises rather than editing the configuration.
+        """
 
 
 class ContextReportService(ABC):

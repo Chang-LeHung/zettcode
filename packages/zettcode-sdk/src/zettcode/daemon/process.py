@@ -87,6 +87,7 @@ class Daemons:
         plugin_arguments: Mapping[str, Mapping[str, object]] | None = None,
         plugin_state: dict[str, dict[str, object]] | None = None,
         parent_session_id: str | None = None,
+        compact_percent: float | None = None,
     ) -> Record:
         """Start one daemon in ``workspace`` and return the record it wrote once it was reachable.
 
@@ -102,11 +103,14 @@ class Daemons:
             plugin_arguments: Values the plugin options parsed, handed to the child as JSON.
             parent_session_id: Attach to this live broker session. A saved attachment survives resuming, even if
                 its parent has gone offline, and cannot be changed.
+            compact_percent: Override the automatic compaction threshold for this process only.
 
         Raises:
-            SpawnFailed: The permission, workspace or parent is unusable, the process exited, or it never became
-                reachable in :data:`~.state.START_SECONDS`.
+            SpawnFailed: The permission, workspace or parent is unusable, the compaction percentage is invalid,
+                the process exited, or it never became reachable in :data:`~.state.START_SECONDS`.
         """
+        if compact_percent is not None and not 0 < compact_percent <= 100:
+            raise SpawnFailed("--compact must be greater than 0 and at most 100")
         workspace = workspace.expanduser().resolve()
         if permission not in PERMISSIONS:
             # Refused here rather than by the child: a process that cannot be started is not worth starting, and
@@ -216,6 +220,7 @@ class Daemons:
                             system_prompt,
                             arguments,
                             parent_session_id=parent_session_id,
+                            compact_percent=compact_percent,
                         )
                     ),
                     workspace,
@@ -262,6 +267,8 @@ class Daemons:
             argv += ["--model", options.model]
         if options.effort is not None:
             argv += ["--effort", options.effort]
+        if options.compact_percent is not None:
+            argv += ["--compact", str(options.compact_percent)]
         if options.name is not None:
             argv += ["--name", options.name]
         if options.title is not None:
@@ -794,6 +801,7 @@ def _options(
     plugin_arguments: Mapping[str, Mapping[str, object]] | None = None,
     *,
     parent_session_id: str | None = None,
+    compact_percent: float | None = None,
 ) -> Options:
     """Build what ``daemon run`` should be told, without importing its module until it is needed."""
     from .run import Options
@@ -810,6 +818,7 @@ def _options(
         system_prompt=system_prompt,
         plugin_arguments=plugin_arguments or {},
         parent_session_id=parent_session_id,
+        compact_percent=compact_percent,
     )
 
 

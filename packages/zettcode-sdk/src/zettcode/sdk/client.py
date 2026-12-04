@@ -386,6 +386,8 @@ class Client:
             program sets the part it plays. The process's, not the session's: a stored conversation opened by another
             client runs without it, and it is no configuration field, so a client that sets none sends the usual
             prompt.
+        compact_percent: Automatic compaction threshold for this client, as a percentage of the active model's
+            context window. ``None`` uses the configured model threshold. Never written to disk.
         shared: Services handed to the plugins before activation, by name; a front end uses this for values its
             plugin flags parsed. A name the runtime owns is refused.
         store, theme_file, theme, themes_dir, pet, pet_position, reasoning_effort, shell_approval, reduced_motion,
@@ -428,6 +430,7 @@ class Client:
         permission: str | None = None,
         resume: str | None = None,
         system_prompt: str | None = None,
+        compact_percent: float | None = None,
         shared: Mapping[str, object] | None = None,
         # The configuration fields, named and typed rather than taken as any keyword: a misspelt one is then a
         # TypeError from Python at the call, not a configuration error raised once the client is being built.
@@ -486,6 +489,8 @@ class Client:
             value = locals()[name]
             if value is not _UNSET:
                 given[name] = value
+        if compact_percent is not None and not 0 < compact_percent <= 100:
+            raise ConfigurationError("The compaction percentage must be greater than 0 and at most 100")
         resolved = build_config(workspace, config, config_path, models, given)
         self._register(resolved.workspace)
         # Imported here, not at the top of the module: importing the SDK costs nothing until a client is made.
@@ -516,8 +521,11 @@ class Client:
         self._inbox_start()
         self._fresh = {runtime.session_id}
         try:
+            runtime.compact_percent_override = compact_percent
             if model is not None:
                 self.use_model(model)
+            elif compact_percent is not None and runtime.active_model is not None:
+                runtime.resize_compaction(runtime.active_model)
             if effort is not None:
                 # The client's setting, not a decision about the session: a daemon started with `--effort` thinks
                 # as hard as it was told for as long as it runs, and must not leave that in the conversation for
@@ -1199,11 +1207,18 @@ class Client:
     # -- what to run on --
     @property
     def models(self) -> tuple[ModelInfo, ...]:
-        """Return the configured models; the one the next run uses is marked ``active``."""
+        """Return the available models with effective compaction settings and mark the active one.
+
+        Use :meth:`model_entries` to see the values written in the configuration file.
+        """
         from .models import model_info
 
+        runtime = self._agent.runtime
         active = self._agent.active_model
-        return tuple(model_info(entry, active=entry is active or entry == active) for entry in self._agent.models)
+        return tuple(
+            model_info(runtime.compaction_model(entry), active=entry is active or entry == active)
+            for entry in self._agent.models
+        )
 
     @property
     def model(self) -> ModelInfo:
@@ -1215,12 +1230,10 @@ class Client:
         """
         from zettcode.config import NO_MODEL_CHOSEN, NO_MODEL_REFUSAL
 
-        from .models import model_info
-
-        entry = self._agent.active_model
-        if entry is None:
+        active = self.active_model
+        if active is None:
             raise ConfigurationError(NO_MODEL_CHOSEN if self._agent.models else NO_MODEL_REFUSAL)
-        return model_info(entry, active=True)
+        return active
 
     @property
     def active_model(self) -> ModelInfo | None:
@@ -1228,7 +1241,7 @@ class Client:
         from .models import model_info
 
         entry = self._agent.active_model
-        return None if entry is None else model_info(entry, active=True)
+        return None if entry is None else model_info(self._agent.runtime.compaction_model(entry), active=True)
 
     def use_model(self, name: str | ModelInfo) -> ModelInfo:
         """Choose the model for later runs, by the name :attr:`models` lists.
@@ -1373,7 +1386,8 @@ class Client:
             holds for this run only.
 
         Raises:
-            ConfigurationError: ``percent`` is not between 0 and 100.
+            ConfigurationError: The percentage is invalid, no model is selected, or the client was started with
+                a ``compact_percent`` override.
         """
         self._check_open()
         try:

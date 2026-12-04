@@ -805,6 +805,83 @@ def test_a_start_in_a_directory_that_is_not_there_says_so_rather_than_raising(ho
     assert Registry().all() == ()
 
 
+@pytest.mark.parametrize("flag, expected", [((), None), (("--compact", "99.99999%"), 99.99999)])
+def test_daemon_compact_round_trips_from_spawn_to_run(home, monkeypatch, capsys, flag, expected):
+    from zettcode.daemon import run
+
+    expected_session = None
+
+    def child(argv, workspace, log, *, env):
+        assert ("--compact" in argv) == (expected is not None)
+        assert daemon_program(argv[3:]) == 0
+        return object()
+
+    def await_child(self, child, token, timeout):
+        entry = Registry().record(home, "01compact", create=True)
+        entry.save(state_for(home))
+        return entry
+
+    async def serve(options):
+        assert options.compact_percent == expected
+        assert options.session == expected_session
+        return 0
+
+    monkeypatch.setattr(process, "_Child", child)
+    monkeypatch.setattr(process.Daemons, "_await", await_child)
+    monkeypatch.setattr(run, "serve", serve)
+    assert daemon_program(["spawn", "-w", str(home), *flag]) == 0
+    output = capsys.readouterr().out
+    compact_lines = [line.split() for line in output.splitlines() if line.startswith("compact ")]
+    if expected is None:
+        assert not compact_lines
+    else:
+        assert compact_lines == [["compact", "99.99999%"]]
+        expected = None
+        expected_session = "01compact"
+        assert daemon_program(["spawn", "-w", str(home), "--resume", expected_session]) == 0
+
+
+def test_daemon_start_rejects_an_invalid_compact_percentage(home):
+    with pytest.raises(process.SpawnFailed, match="--compact"):
+        process.Daemons().start(home, compact_percent=0)
+    assert Registry().all() == ()
+
+
+@pytest.mark.parametrize("value", ["0", "101", "nan", "inf", "abc"])
+def test_daemon_rejects_an_invalid_compact_percentage(value):
+    with pytest.raises(SystemExit) as raised:
+        daemon_program(["spawn", "--compact", value])
+    assert raised.value.code == 2
+
+
+@pytest.mark.parametrize("override", [None, 45.5])
+async def test_daemon_compaction_override_is_process_local_and_follows_model_switches(home, override):
+    from zettcode.engine.service_contracts import CONTEXT_PAGE, ContextPageService
+    from zettcode.sdk.errors import ConfigurationError
+
+    config = home.parent / "config.toml"
+    text = (
+        MODEL + "context_window = 10000\ncompact_percent = 60\n"
+        '\n[[models]]\nmodel = "other"\ntoken = "t"\ncontext_window = 20000\ncompact_percent = 70\n'
+    )
+    config.write_text(text, encoding="utf-8")
+
+    async with _client(Options(workspace=home, token="t", compact_percent=override)) as client:
+        policy = client._agent.runtime.compaction
+        assert policy.max_tokens == (6000 if override is None else 4550)
+        client.use_model("other")
+        assert policy.max_tokens == (14000 if override is None else 9100)
+        assert policy.keep_recent_tokens == (3500 if override is None else 2275)
+        assert client.model.compact_percent == (70 if override is None else override)
+        assert next(model for model in client.models if model.active) == client.model
+        context = await client.service(CONTEXT_PAGE, ContextPageService).snapshot(client.session.id)
+        assert context.compaction_max_tokens == client.model.compaction_max_tokens == policy.max_tokens
+        if override is not None:
+            with pytest.raises(ConfigurationError, match="compaction override"):
+                client.use_compact_percent(50)
+    assert config.read_text(encoding="utf-8") == text
+
+
 def test_a_title_given_at_the_start_is_put_on_the_command_line(home):
     """`spawn --title` reaches the process that names the session, without the parent knowing how it does it."""
     from zettcode.daemon.process import Daemons, _options

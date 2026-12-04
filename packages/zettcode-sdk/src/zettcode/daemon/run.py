@@ -141,6 +141,8 @@ class Options:
     plugin_state: dict[str, dict[str, object]] = field(default_factory=dict)
     #: The explicit broker-session attachment checked by ``spawn``, not storage lineage.
     parent_session_id: str | None = None
+    #: Process-only override of the selected model's automatic compaction percentage.
+    compact_percent: float | None = None
 
 
 class Daemon:
@@ -747,7 +749,7 @@ async def serve(options: Options) -> int:
 def _client(options: Options) -> Client:
     """Return the client a daemon runs on: its shell level, reachable, and with nobody to ask.
 
-    Four settings are the daemon's own, whatever the configuration says:
+    These settings are the daemon's own, whatever the configuration says:
 
     * ``permission=options.permission`` — chosen when it was started, and ``full`` unless that said otherwise. There
       is no reader here to approve a command, so ``ask`` is refused before a daemon is made: it would only make
@@ -758,6 +760,7 @@ def _client(options: Options) -> Client:
       it has no reader.
     * ``system_prompt=options.system_prompt`` — the role ``daemon spawn --system`` gave it, or nothing. It belongs to
       the process: a session resumed by hand runs with the usual prompt, which is why `daemon list` records it.
+    * ``compact_percent=options.compact_percent`` — an optional process-only threshold; omitted uses the model's own.
     """
     from zettcode.engine.plugins.children import CHILD_STATE, validate_child_state
     from zettcode.engine.plugins.services import PLUGIN_CLI
@@ -770,6 +773,7 @@ def _client(options: Options) -> Client:
         options.workspace,
         model=options.model,
         effort=options.effort,
+        compact_percent=options.compact_percent,
         permission=options.permission,
         system_prompt=options.system_prompt,
         sessions_enabled=True,
