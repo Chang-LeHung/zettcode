@@ -1388,7 +1388,8 @@ async def test_code_review_runs_a_turn_that_asks_for_a_review_of_the_change():
     assert sys.executable in read and "-m zettcode.daemon" in read
     assert "reads and does not change" in read, "the reviewer is told the edits are the main agent's"
     assert "reuse it rather than starting another" in read, "an earlier reviewer of this workspace is preferred"
-    assert f"{CodeReview.command()} list" in read, "the model is told how to find one"
+    assert f"{CodeReview.command()} list --json" in read, "the model can match its own id exactly"
+    assert "--parent-session-id PARENT_SESSION_ID" in read
     assert f"{CodeReview.command()} spawn --name REVIEW_NAME" in read, "the daemon's name is a token it fills in"
     assert "spawn --name <name>" not in read, "angle brackets in a shell word are a redirect, not a placeholder"
     assert "spawn --name code-review" not in read, "one fixed name made every daemon in the list read the same"

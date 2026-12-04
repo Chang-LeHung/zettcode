@@ -539,6 +539,7 @@ class DaemonInfo:
         requested_effort: A reasoning level a reader asked for, not yet in force, or ``None``.
         requested_error: Why the last requested model or level could not be put in force, or ``None``.
         broker: Whether the session broker was reachable at the last check, or ``None`` before one.
+        parent_session_id: The broker session this daemon was explicitly attached to, or ``None``.
     """
 
     session_id: str
@@ -562,6 +563,7 @@ class DaemonInfo:
     requested_error: str | None = None
     broker: bool | None = None
     work_started_at: float | None = None
+    parent_session_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

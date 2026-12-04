@@ -139,6 +139,8 @@ class Options:
     system_prompt: str | None = None
     plugin_arguments: Mapping[str, Mapping[str, object]] = field(default_factory=dict)
     plugin_state: dict[str, dict[str, object]] = field(default_factory=dict)
+    #: The explicit broker-session attachment checked by ``spawn``, not storage lineage.
+    parent_session_id: str | None = None
 
 
 class Daemon:
@@ -508,6 +510,7 @@ class Daemon:
             name=self.options.name,  # replaced inside the lock by the label the record already holds
             permission=self.options.permission,
             system_prompt=self.options.system_prompt,
+            parent_session_id=self.options.parent_session_id,
             input_tokens=sent,
             output_tokens=made,
             context_tokens=context,
@@ -707,8 +710,11 @@ def tool_detail(arguments: Mapping[str, object]) -> str:
 
 async def serve(options: Options) -> int:
     """Run the daemon ``options`` describes until it is stopped, and return the exit status."""
+    from zettcode.broker.protocol import SESSION_ID
     from zettcode.sdk.errors import ConfigurationError, SessionLockedError, SessionNotFoundError, WorkspaceConflictError
 
+    if options.parent_session_id is not None and not SESSION_ID.fullmatch(options.parent_session_id):
+        return _failed("--parent-session-id needs an exact session id")
     try:
         client = _client(options)
     except (ConfigurationError, SessionLockedError, SessionNotFoundError, WorkspaceConflictError) as error:
@@ -725,6 +731,8 @@ async def serve(options: Options) -> int:
                     # written. That is a fine thing for a reader and no thing at all for a daemon, whose every turn
                     # would fail on the first write while the daemon sat there listed as idle.
                     return _failed("this session is open in another ZettCode process, so a daemon cannot write to it")
+            if options.parent_session_id == client.session.id:
+                return _failed("a daemon cannot be its own parent session")
             if options.title:
                 # The session this process holds, so the name is written where the daemon and `/resume` both read it.
                 try:

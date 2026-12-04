@@ -1,4 +1,4 @@
-"""``/hub``: who is here, what the daemons are doing, and who talked to whom, on one full-screen page with four tabs.
+"""``/hub``: who is here, what the daemons are doing, and who talked to whom, on one full-screen page with five tabs.
 
 The gateway's page shows who is here and which messages passed in a browser, and draws its own traffic picture; this
 is the terminal's, and the one page that draws the recent past as boxes. What it reads is the broker's roster and
@@ -21,10 +21,12 @@ message graph through the SDK, the sessions stored for this workspace, and the d
   until it is deleted. ``s`` stops the one under the mark and keeps its record; ``Enter`` starts an offline one,
   resuming its session; ``t`` restarts it (a running one is stopped first); ``d`` deletes it with its conversation,
   after a second ``d`` on the same row, and refuses a running one.
+* **Children**: the Daemons table and keys, limited to records whose explicit parent is the reader's session.
+  Stopped children stay listed; sharing a workspace or exchanging messages does not make a daemon a child.
 * **History**: the sessions of this workspace that are only stored, with no process and no daemon record. ``Enter``
   starts a daemon on one, resuming its session.
 
-Both lists are ordered by their ``LAST`` column, newest first, and the column says how long ago that was. What it
+The lists are ordered by their ``LAST`` column, newest first, and the column says how long ago that was. What it
 counts differs by what the row is, because that is what there is to know: a running session's newest message through
 the broker, or — for a session of this workspace — its conversation changing; a daemon's own record, written when its
 status changes and while it works; and a stored session's conversation. A row nothing says anything about shows a
@@ -62,9 +64,11 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
 
 __all__ = ["HubCommand", "HubData", "HubPage"]
 
-#: The four tabs, in the order Tab walks them, and the position of each.
-TABS = ("Graph", "Sessions", "Daemons", "History")
-GRAPH, SESSIONS, DAEMONS, HISTORY = range(len(TABS))
+#: The tabs, in navigation order, and the tabs where a row is a daemon record.
+TABS = ("Graph", "Sessions", "Daemons", "Children", "History")
+GRAPH, SESSIONS, DAEMONS, CHILDREN, HISTORY = range(len(TABS))
+DAEMON_TABS = (DAEMONS, CHILDREN)
+START_TABS = (*DAEMON_TABS, HISTORY)
 
 #: What a daemon's status says when its process is gone, or when nothing says it is running.
 GONE = ("dead", "unknown")
@@ -139,6 +143,7 @@ class Daemon:
     activity: float = 0.0
     work_started_at: float | None = None
     started_at: float | None = None
+    parent_session_id: str | None = None
 
 
 class _ResumeOptions(TypedDict, total=False):
@@ -152,7 +157,7 @@ class _ResumeOptions(TypedDict, total=False):
 
 @dataclass(frozen=True, slots=True)
 class HubData:
-    """Everything the four tabs show, read once per refresh."""
+    """Everything the tabs show, read once per refresh."""
 
     peers: tuple[Peer, ...] = ()
     daemons: tuple[Daemon, ...] = ()
@@ -172,6 +177,7 @@ class HubData:
     #: The page writes them at the top left, cut to :data:`ME_NAME_WIDTH` and :data:`ME_TITLE_WIDTH` columns.
     me_name: str = ""
     me_title: str = ""
+    me_id: str = ""
     #: Whether stored sessions older than the :data:`OFFLINE_LIMIT` newest were left out, which the table says.
     offline_cut: bool = False
     #: The reading's own clock, in seconds since the epoch: every LAST cell is an age counted from it, so the ages
@@ -349,6 +355,12 @@ def _daemon_table(data: HubData) -> Table:
     return _daemon_rows(data, data.daemons, notice=False)
 
 
+def _children_table(data: HubData) -> Table:
+    """Return only the current session's explicitly linked daemon records."""
+    children = [daemon for daemon in data.daemons if data.me_id and daemon.parent_session_id == data.me_id]
+    return _daemon_rows(data, children, notice=False)
+
+
 def _history_table(data: HubData) -> Table:
     """Return the History tab: the stored sessions of this workspace no daemon has, newest conversation first."""
     return _daemon_rows(data, data.stored, notice=True)
@@ -394,11 +406,17 @@ def _no_table(data: HubData) -> Table:
 
 
 #: What each tab lists, in the order :data:`TABS` names them.
-_TABLES: tuple[Callable[[HubData], Table], ...] = (_no_table, _session_table, _daemon_table, _history_table)
+_TABLES: tuple[Callable[[HubData], Table], ...] = (
+    _no_table,
+    _session_table,
+    _daemon_table,
+    _children_table,
+    _history_table,
+)
 
 
 class HubPage(ListPage):
-    """The four tabs, with the mark kept per tab and the keys that act on the row or node under it."""
+    """Keep the mark and action keys for each tab."""
 
     def __init__(
         self,
@@ -494,7 +512,7 @@ class HubPage(ListPage):
             f"tab next tab {SEPARATOR} shift-tab back {SEPARATOR} / search {SEPARATOR} r refresh {SEPARATOR} "
             f"{'esc clear the filter' if filtered else 'esc close'}"
         )
-        if self.tab == DAEMONS:
+        if self.tab in DAEMON_TABS:
             return f"enter start {SEPARATOR} t restart {SEPARATOR} s stop {SEPARATOR} d delete {SEPARATOR} {common}"
         if self.tab == HISTORY:
             return f"enter resume it in a daemon {SEPARATOR} {common}"
@@ -516,9 +534,9 @@ class HubPage(ListPage):
         hint = Style(foreground=theme.muted, background=theme.surface_alt)
         x, y = self.rect.x + 2, self.rect.y + 1
         room = max(0, self.rect.width - 4)
-        # Three columns of air between the name and the tabs, and between the tabs themselves; the open one carries a
-        # column of its own inside the accent band so the band never touches its neighbour.
-        gap = 3
+        # Keep all the tabs visible on narrow terminals by reducing the space between them before clipping labels.
+        labels_width = len("Hub") + sum(map(display_width, TABS)) + 2  # two cells of active-tab padding
+        gap = max(1, min(3, (room - 2 - labels_width) // len(TABS)))
         who = self._who(room)
         if who:
             canvas.draw_text(x, self.rect.y, who, hint, max_width=room)
@@ -611,8 +629,7 @@ class HubPage(ListPage):
         first: the clock, the total and each step by name; without the clock; with the steps shortened to the
         letters of :data:`STEP_LETTERS` (``p0 d3 s1 g19 b0``); the same without the clock; the clock and the total;
         the total alone. The steps are the point of it, so they come before the clock in the narrower forms. Two
-        columns are kept clear of the last tab. With four tabs the steps first fit, by their initials, at 83 columns:
-        an 80-column page shows the clock and the total.
+        columns are kept clear of the last tab. At 80 columns there is room for only the total.
         """
         data = self.data
         if not data.took and not data.began:
@@ -831,7 +848,7 @@ class HubPage(ListPage):
             self.footer = self._footer()
             self._repaint()
             return True
-        if self.tab in (DAEMONS, HISTORY) and key == "enter":
+        if self.tab in START_TABS and key == "enter":
             self._chosen()
             return True
         if self.tab == HISTORY and key == "s" and self.on_stop is not None:
@@ -843,7 +860,7 @@ class HubPage(ListPage):
             # A stored session has no daemon record: there is nothing to restart or delete here, and enter starts one.
             self.note("a stored session has no daemon to restart or delete; enter starts one")
             return True
-        if self.tab == DAEMONS and key == "t" and self.on_restart is not None:
+        if self.tab in DAEMON_TABS and key == "t" and self.on_restart is not None:
             chosen = self._daemon()
             if chosen is None:
                 self.note("no daemon under the mark")
@@ -851,10 +868,10 @@ class HubPage(ListPage):
                 self.note("restarting\u2026")
                 self.on_restart(chosen.session_id)
             return True
-        if self.tab == DAEMONS and key == "d" and self.on_delete is not None:
+        if self.tab in DAEMON_TABS and key == "d" and self.on_delete is not None:
             self._ask_to_delete()
             return True
-        if self.tab == DAEMONS and key == "s" and self.on_stop is not None:
+        if self.tab in DAEMON_TABS and key == "s" and self.on_stop is not None:
             chosen = self._daemon()
             if chosen is None:
                 self.note("no daemon under the mark")
@@ -865,7 +882,7 @@ class HubPage(ListPage):
         return super().capture_event(event, host)
 
     def _ask_to_delete(self) -> None:
-        """``d`` on the Daemons tab: ask, and delete on the second press of the same row.
+        """``d`` on Daemons or Children: ask, and delete on the second press of the same row.
 
         Deleting removes the record and the conversation, which cannot be brought back, so one key press only asks. A
         daemon whose process is running is not asked about: it is stopped first.
@@ -943,12 +960,12 @@ class HubPage(ListPage):
         return next((daemon for daemon in (*self.data.daemons, *self.data.stored) if daemon.session_id == chosen), None)
 
     def _chosen(self) -> None:
-        """Enter on the Daemons or History tab starts what is under the mark when nothing is running it: a daemon
+        """Enter on Daemons, Children or History starts what is under the mark when nothing is running it: a daemon
         whose process is gone, or a stored session.
 
         It says so on the page either way: that it is starting, or why nothing was started.
         """
-        if self.on_start is None or self.tab not in (DAEMONS, HISTORY):
+        if self.on_start is None or self.tab not in START_TABS:
             return None
         chosen = self._daemon()
         if chosen is None:
@@ -1220,7 +1237,7 @@ class HubCommand(TuiPlugin):
         page.note(note)
 
     async def _read(self, client: object) -> HubData:
-        """Read the four tabs: the broker's roster and graph, the daemons' records, running or not, and the stored
+        """Read the broker's roster and graph, the daemon records, running or not, and the stored
         sessions of this workspace that nothing accounts for (the History tab).
 
         The stored sessions also name a session the graph has a line to that is no longer in the roster; the Sessions
@@ -1273,6 +1290,7 @@ class HubCommand(TuiPlugin):
                 activity=info.updated_at,
                 work_started_at=getattr(info, "work_started_at", None),
                 started_at=info.started_at,
+                parent_session_id=info.parent_session_id,
             )
             for info in await asyncio.to_thread(list_daemons)
         )
@@ -1399,6 +1417,7 @@ class HubCommand(TuiPlugin):
             total_nodes=seen,
             me_name=me_name,
             me_title=me_title,
+            me_id=me,
             offline_cut=cut,
             now=now,
             read_at=read_at,

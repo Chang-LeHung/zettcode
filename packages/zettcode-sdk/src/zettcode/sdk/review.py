@@ -34,11 +34,11 @@ class CodeReview:
     #: The reviewer is a session of its own, at the shell level of the reader who asked — never above it, since
     #: nobody here approved anything. The name is chosen for this review rather than fixed in the text: every
     #: review naming its daemon the same thing made the machine's daemon list unreadable. `{spawn}` is the line with
-    #: `REVIEW_NAME` in it; the model replaces that one token rather than reassembling the command.
+    #: `REVIEW_NAME` and `PARENT_SESSION_ID` in it; the model fills them in rather than reassembling the command.
     DAEMON = (
-        "Have it read by a reviewer of its own, so this conversation keeps its context. `{command} list` shows the "
-        "daemons running on this machine. If a reviewer for this change is already there — you named it in an "
-        "earlier round, or its name says what it is reviewing — reuse it rather than starting another: it has read "
+        "Have it read by a reviewer of its own, so this conversation keeps its context. Get your own full session ID "
+        "from the system prompt. Use `{command} list --json` to find a live reviewer in this workspace for this "
+        "change whose `parent_session_id` is your session ID, and reuse it rather than starting another: it has read "
         "the earlier rounds and already knows this change, which makes it the better reviewer. Send it what you "
         'need with `send_message(to="<session id>", message=...)` — the request as you would put it, and that the '
         "change is the uncommitted diff this workspace holds, which it can collect itself. Only when there is none, "
@@ -47,7 +47,8 @@ class CodeReview:
         "\n"
         "    {spawn}\n"
         "\n"
-        "with `REVIEW_NAME` replaced by that name; take the session id it prints. Give it a name that "
+        "with `REVIEW_NAME` replaced by that name and `PARENT_SESSION_ID` by your own full session ID. "
+        "Take the new session ID it prints. Give it a name that "
         "tells it apart from the other reviewers on this machine, rather than the same name for every review. Keep the "
         "same name for every round of this review, so `{command} list` finds it again, and do not give two "
         "reviewers the same name.\n"
@@ -60,7 +61,7 @@ class CodeReview:
         "\n"
         "Keep the reviewer running while you work on what it found: make the changes here, then send it the new "
         "state of the change for another look. Repeat until it replies `clean`. If a daemon cannot be started "
-        "here, say why and do the review yourself."
+        "with this parent (for example, the broker is unavailable from your sandbox), say why and review it yourself."
     )
     #: A reviewer is told plainly what it is: the instruction is the safeguard, and the reader is told the same in
     #: the guide, since a session at `full` could change things if it chose to.
@@ -119,7 +120,10 @@ class CodeReview:
         command = self.command()
         parts = [self.INTRO, self.COLLECT]
         if level in self.LEVELS:
-            spawn = f"{command} spawn --name REVIEW_NAME --permission {self.LEVELS[level]}"
+            spawn = (
+                f"{command} spawn --name REVIEW_NAME --permission {self.LEVELS[level]}"
+                " --parent-session-id PARENT_SESSION_ID"
+            )
             parts.append(self.DAEMON.format(command=command, spawn=spawn))
             parts.append(self.NOT_YOURS)
         else:

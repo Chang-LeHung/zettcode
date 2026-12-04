@@ -1,4 +1,4 @@
-"""`/hub`: the four tabs, the mark kept per tab, the keys that act on a node or a row, and the reading behind them."""
+"""`/hub`: tabs, per-tab selection, row and graph actions, and the reading behind them."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ import pytest
 
 from zettcode.commands import hub_graph
 from zettcode.commands.hub import (
+    CHILDREN,
     DAEMONS,
     GRAPH,
     HISTORY,
@@ -60,8 +61,8 @@ def _key(name: str) -> object:
 
 
 def test_the_tabs_are_named_once_and_the_constants_agree_with_them():
-    assert TABS == ("Graph", "Sessions", "Daemons", "History")
-    assert (GRAPH, SESSIONS, DAEMONS, HISTORY) == (0, 1, 2, 3)
+    assert TABS == ("Graph", "Sessions", "Daemons", "Children", "History")
+    assert (GRAPH, SESSIONS, DAEMONS, CHILDREN, HISTORY) == (0, 1, 2, 3, 4)
     assert page().tab == GRAPH
 
 
@@ -74,7 +75,7 @@ def test_the_sessions_tab_lists_only_the_sessions_that_are_running():
     assert "offline" not in "".join(item.description for item in opened.list.items)
 
 
-def test_tab_walks_the_four_and_keeps_a_mark_per_tab():
+def test_tab_walks_the_five_and_keeps_a_mark_per_tab():
     opened = page(peers=(Peer("main", "t", "idle", "/w"), Peer("second", "t", "idle", "/w")))
     opened.capture_event(_key("tab"), None)
     opened.list.selected = 1
@@ -83,6 +84,8 @@ def test_tab_walks_the_four_and_keeps_a_mark_per_tab():
     assert opened.tab == DAEMONS
     assert [item.label for item in opened.list.items] == ["watcher"]
 
+    opened.capture_event(_key("tab"), None)
+    assert opened.tab == CHILDREN and not opened.list.items
     opened.capture_event(_key("tab"), None)
     assert opened.tab == HISTORY and not opened.list.items, "nothing is only stored here"
 
@@ -98,6 +101,37 @@ def test_shift_tab_walks_backwards():
     opened.capture_event(_key("backtab"), None)
 
     assert opened.tab == len(TABS) - 1
+
+
+def test_children_filters_by_exact_parent_and_keeps_daemon_actions():
+    stopped: list[str] = []
+    started: list[str] = []
+    opened = HubPage(
+        data(
+            me_id="parent",
+            daemons=(
+                Daemon("live", "working child", "idle", workspace="/elsewhere", parent_session_id="parent"),
+                Daemon("stopped", "stopped child", "dead", parent_session_id="parent"),
+                Daemon("other", "another child", "idle", parent_session_id="parent-other"),
+                Daemon("unlinked", "unlinked daemon", "idle", workspace="/work"),
+            ),
+        ),
+        on_close=lambda: None,
+        on_stop=stopped.append,
+        on_start=started.append,
+    )
+    opened._show(CHILDREN)
+    assert [row.value for row in opened.list.items] == ["live", "stopped"]
+    assert "s stop" in opened.footer
+    opened.capture_event(_key("s"), None)
+    opened.list.selected = 1
+    opened.capture_event(_key("enter"), None)
+    assert stopped == ["live"] and started == ["stopped"]
+
+    opened.set_data(dataclasses.replace(opened.data, me_id="parent-other"))
+    assert [row.value for row in opened.list.items] == ["other"]
+    opened.set_data(dataclasses.replace(opened.data, me_id=""))
+    assert not opened.list.items
 
 
 def test_stop_and_start_act_on_the_daemon_under_the_mark():
@@ -395,6 +429,8 @@ def test_the_page_renders_at_any_size_and_keeps_its_tab_line_and_footer(size):
     if height >= 5:
         assert rows[1].split()[:2] == ["Hub", "Graph"] or width < 20, "nothing is written over the tab line"
         assert rows[-1].lstrip().startswith("arrows") or width < 20
+        if width >= 60:
+            assert rows[1].split()[:6] == ["Hub", *TABS]
     if height >= 6 and width >= 40:
         assert rows[2].lstrip().startswith("3 nodes"), "nor over the summary"
     if height >= 17 and width >= 44:
@@ -509,7 +545,14 @@ class _FakeClient:
 
 
 def _daemon_info(
-    session_id: str, status: str, workspace: str, name: str = "", *, started: float = NOW - 3600, wrote: float = 0.0
+    session_id: str,
+    status: str,
+    workspace: str,
+    name: str = "",
+    *,
+    started: float = NOW - 3600,
+    wrote: float = 0.0,
+    parent_session_id: str | None = None,
 ) -> object:
     """A record as `list_daemons` returns it: every field of `DaemonInfo` the page reads.
 
@@ -531,6 +574,7 @@ def _daemon_info(
             "system_prompt": None,
             "started_at": started,
             "updated_at": wrote,
+            "parent_session_id": parent_session_id,
         },
     )()
 
@@ -552,6 +596,14 @@ def daemons_on_disk(monkeypatch, tmp_path):
 
 def _read(client: _FakeClient) -> HubData:
     return asyncio.run(HubCommand()._read(client))
+
+
+def test_children_reads_parent_links_from_the_daemon_listing(tmp_path, daemons_on_disk):
+    daemons_on_disk.append(_daemon_info("child-1", "dead", str(tmp_path), parent_session_id="self-1"))
+    opened = HubPage(_read(_FakeClient(tmp_path)), on_close=lambda: None)
+    opened._show(CHILDREN)
+
+    assert [row.value for row in opened.list.items] == ["child-1"]
 
 
 def test_the_sessions_tab_is_the_roster_and_no_stored_session_is_added_to_it(tmp_path, daemons_on_disk):
@@ -1226,9 +1278,8 @@ def test_a_refresh_replaces_refreshing_with_the_new_readings_time_and_keeps_a_fa
     assert opened.subtitle == "the message graph cannot be read: no broker"
 
 
-def test_the_stamp_is_the_fullest_account_that_fits_and_at_80_columns_it_is_the_clock_and_the_total():
-    """Four tabs take about 11 columns more than three did, so each form first appears at the width pinned here (and
-    not one column earlier): at 80 columns the steps are gone and the clock and the total are what is left."""
+def test_the_stamp_uses_only_the_space_after_all_five_tabs():
+    """Each form first appears at the width pinned here, and not one column earlier."""
     opened = HubPage(data(began="12:34:56", took=23, steps=STEPS), on_close=lambda: None)
 
     def tab_line(width: int) -> str:
@@ -1238,12 +1289,12 @@ def test_the_stamp_is_the_fullest_account_that_fits_and_at_80_columns_it_is_the_
         return next(width for width in range(40, 200) if tab_line(width).endswith(form))
 
     named = "(peers 0 ms, daemons 3 ms, sessions 1 ms, graph 19 ms, build 0 ms)"
-    assert first_width("read 23 ms") == 65, "the total alone"
-    assert first_width("read 12:34:56 \u00b7 23 ms") == 76, "the clock and the total"
-    assert first_width("read 23 ms (p0 d3 s1 g19 b0)") == 83, "initials, in place of the clock"
-    assert first_width("read 12:34:56 \u00b7 23 ms (p0 d3 s1 g19 b0)") == 94, "initials and the clock"
-    assert first_width(f"read 23 ms {named}") == 132, "names, with the unit on every step"
-    assert tab_line(80).endswith("read 12:34:56 \u00b7 23 ms"), "at 80 columns: the clock and the total"
+    assert first_width("read 23 ms") == 76, "the total alone"
+    assert first_width("read 12:34:56 \u00b7 23 ms") == 87, "the clock and the total"
+    assert first_width("read 23 ms (p0 d3 s1 g19 b0)") == 94, "initials, in place of the clock"
+    assert first_width("read 12:34:56 \u00b7 23 ms (p0 d3 s1 g19 b0)") == 105, "initials and the clock"
+    assert first_width(f"read 23 ms {named}") == 143, "names, with the unit on every step"
+    assert tab_line(80).endswith("read 23 ms"), "at 80 columns: the total alone"
     assert "12:34:56" in tab_line(170) and tab_line(170).index("read") > tab_line(170).index("Daemons")
     assert "read" not in tab_line(44) and "Daemons" in tab_line(44), "too narrow for any: left out, not cut"
 
@@ -1254,7 +1305,7 @@ def test_a_page_drops_steps_it_has_no_letter_for_to_three_characters_and_a_total
     opened = HubPage(data(began="12:34:56", took=9, steps=(("tail", 4), ("peers", 5))), on_close=lambda: None)
 
     assert "tail" not in STEP_LETTERS
-    assert _rendered(opened, 81, 32)[1].rstrip().endswith("read 9 ms (tai4 p5)")
+    assert _rendered(opened, 92, 32)[1].rstrip().endswith("read 9 ms (tai4 p5)")
     assert _rendered(HubPage(data(took=9), on_close=lambda: None), 80, 32)[1].rstrip().endswith("read 9 ms")
 
 

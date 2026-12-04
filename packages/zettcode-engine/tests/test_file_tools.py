@@ -10,11 +10,25 @@ import json
 from pathlib import Path
 
 import pytest
+from zett_agent.agent import AgentRunConfig, AgentRunContext, AgentState
+from zett_agent.messages import SystemMessage
 from zett_agent.tools.base import AgentTool
 
 from zettcode.engine.dialogue.side import READ_ONLY_TOOLS
 from zettcode.engine.extensions.files import CodingBundle, FileTools, file_tools
 from zettcode.tools.files import edit, glob, grep, read, read_file, write_file
+
+
+async def test_the_system_message_names_the_current_request_session():
+    bundle = CodingBundle()
+    for session_id in ("first-session", "resumed-session"):
+        context = AgentRunContext(AgentRunConfig(session_id=session_id), AgentState(), {})
+        await bundle.on_state(context)
+
+        (message,) = context.state.messages
+        assert isinstance(message, SystemMessage)
+        assert str(message.content).endswith(f'Your current session ID: "{session_id}".')
+
 
 # -- what is offered ---------------------------------------------------------------------------------------------
 

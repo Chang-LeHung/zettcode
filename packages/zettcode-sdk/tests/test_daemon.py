@@ -281,6 +281,104 @@ def test_a_daemon_started_with_a_role_records_it(home):
             process.Daemons().stop(left)
 
 
+# -- explicit parent sessions --------------------------------------------------------------------------------------
+async def test_cli_attaches_to_a_live_broker_session_and_keeps_it_after_the_parent_leaves(home, capsys):
+    from broker_helpers import Host, RawPeer
+    from zettcode.broker.files import broker_dir
+    from zettcode.sdk.daemons import list_daemons
+
+    host = Host(broker_dir())
+    broker = await host.start()
+    parent_id = "parent-session"
+    daemons = process.Daemons()
+    child_id = None
+    try:
+        parent = await RawPeer.connect(broker.port, token=host.token)
+        try:
+            assert "error" not in await parent.register(parent_id, "My parent")
+            spawn = ["spawn", "-w", str(home), "--parent-session-id", parent_id, "--title", "Child", "--json"]
+            assert await asyncio.to_thread(daemon_program, spawn) == 0
+            spawned = json.loads(capsys.readouterr().out)
+            child_id = spawned["session"]
+            assert spawned["parent_session_id"] == parent_id
+        finally:
+            await parent.close()
+
+        assert daemon_program(["list"]) == 0
+        assert "parent" in (shown := capsys.readouterr().out) and parent_id in shown
+        assert list_daemons()[0].parent_session_id == parent_id
+
+        updated = await asyncio.to_thread(daemons.update, daemons.registry.find(child_id), permission="deny")
+        assert updated.state is not None and updated.state.parent_session_id == parent_id
+        assert updated.state.permission == "deny"
+        await asyncio.to_thread(daemons.stop, updated, keep=True)
+        with pytest.raises(process.SpawnFailed, match="already has parent session"):
+            daemons.start(home, resume=child_id, parent_session_id="another-session")
+        resume = ["spawn", "-w", str(home), "--resume", f" {child_id} ", "--json"]
+        assert await asyncio.to_thread(daemon_program, resume) == 0
+        resumed = json.loads(capsys.readouterr().out)
+        assert resumed["session"] == child_id and resumed["parent_session_id"] == parent_id
+        assert daemon_program(["list", "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)[0]["parent_session_id"] == parent_id
+    finally:
+        if child_id is not None and (record := daemons.registry.find(child_id)) is not None:
+            await asyncio.to_thread(daemons.stop, record)
+        await host.stop()
+
+
+@pytest.mark.parametrize("not_an_exact_id", ["parent", "friendly-name", "Parent-Session", " parent-session"])
+def test_a_parent_must_be_an_exact_live_session_id(home, monkeypatch, not_an_exact_id):
+    import httpx
+
+    from zettcode.broker.files import Note, broker_dir, write_note
+    from zettcode.broker.protocol import PROTOCOL_VERSION
+
+    directory = broker_dir()
+    write_note(directory, Note(1, 1234, "tok", PROTOCOL_VERSION))
+
+    def get(url, **options):
+        assert url == "http://127.0.0.1:1234/sessions"
+        assert options["headers"] == {"Authorization": "Bearer tok"}
+        assert options["trust_env"] is False
+        return httpx.Response(200, json={"sessions": [{"session_id": "parent-session", "handle": "friendly-name"}]})
+
+    monkeypatch.setattr(httpx, "get", get)
+    with pytest.raises(process.SpawnFailed, match="exact session id"):
+        process.Daemons().start(home, parent_session_id=not_an_exact_id)
+    assert Registry().all() == ()
+
+
+def test_a_parent_cannot_be_the_daemon_itself_or_use_a_broker_that_is_not_running(home, capsys):
+    assert daemon_program(["spawn", "-w", str(home), "--resume", "01a1", "--parent-session-id", "01a1"]) == 1
+    assert "cannot be its own parent session" in capsys.readouterr().err
+    assert daemon_program(["spawn", "-w", str(home), "--parent-session-id", "01a1"]) == 1
+    assert "no session broker is running" in capsys.readouterr().err
+    assert Registry().all() == ()
+    assert not (home.parent / "broker").exists()
+
+
+async def test_private_run_rejects_an_invalid_parent_before_opening_a_session(home, capsys):
+    from zettcode.daemon.run import EXIT_UNUSABLE, serve
+
+    options = Options(workspace=home, token="t", parent_session_id="not an id")
+    assert await serve(options) == EXIT_UNUSABLE
+    assert "--parent-session-id needs an exact session id" in capsys.readouterr().err
+    assert Registry().all() == ()
+
+
+def test_a_record_from_before_explicit_parent_sessions_is_still_read(home, capsys):
+    from zettcode.sdk.daemons import list_daemons
+
+    record = Registry().record(home, "01a1", create=True)
+    data = asdict(state_for(home))
+    data.pop("parent_session_id")
+    (record.folder / "state.json").write_text(json.dumps(data), encoding="utf-8")
+
+    assert list_daemons()[0].parent_session_id is None
+    assert daemon_program(["list", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)[0]["parent_session_id"] is None
+
+
 # -- the process ---------------------------------------------------------------------------------------------------
 def test_a_started_daemon_is_listed_alive_and_stopping_it_removes_the_record(home, capsys):
     record = process.Daemons().start(home)

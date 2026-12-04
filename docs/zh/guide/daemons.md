@@ -37,7 +37,11 @@ zettcode daemon spawn --name builder --title "tool builder" --permission safe
 | `--system TEXT` | 设定角色的 system prompt，会加在它每次请求的 system prompt 里（默认没有）。 |
 | `--permission LEVEL` | `safe`、`deny` 或 `full`（默认）。没有 `ask`。 |
 | `--resume SESSION` | 接着一个已存会话，而不是从空会话开始。 |
+| `--parent-session-id SESSION` | 可选，记录父会话。填写在线会话的完整 ID。 |
 | `--json` | 把同样的信息打成 JSON。 |
+
+`daemon list` 会显示记录的父会话。只有首次关联时才要求父会话在线；恢复 daemon 时，即使父会话已离线也会保留关联。
+这个关联不影响消息投递，父会话退出也不会自动停止 daemon。
 
 没有人批准 daemon 的命令，所以它的 shell 级别很要紧：
 
@@ -92,9 +96,10 @@ daemon 以其他方式退出（比如重启电脑、Ctrl-C）时，记录也会�
 
 ![`/hub` 的 Daemons 页：三个 daemon 的状态和当前回合时长、启动时长、最后活动时间、标题、模型和工作区，下面是作用于标记那一行的按键](/screens/hub.svg)
 
-`/hub` 就是同一份列表，不用离开对话：`Tab` 在 Graph、Sessions、Daemons、History 之间走，标记那一行认四个键。
+在 `/hub` 中按 `Tab`，可以在 Graph、Sessions、Daemons、Children、History 之间切换。**Children** 只显示通过
+`--parent-session-id` 明确关联到当前会话的 daemon，包括已经停止的。
 
-| 按键 | 在 Daemons 页上 |
+| 按键 | 在 Daemons 和 Children 页上 |
 | --- | --- |
 | `Enter` | 启动；离线的会恢复它原来的会话。 |
 | `t` | 重启——正在跑的会先停掉。 |

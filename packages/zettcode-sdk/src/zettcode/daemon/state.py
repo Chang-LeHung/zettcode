@@ -165,6 +165,8 @@ class State:
     protocol: int = PROTOCOL
     #: Current turn's start, not the process's birth or the record's last write. Absent in older records.
     work_started_at: float | None = None
+    #: Explicit broker-session attachment, independent of the conversation's storage lineage.
+    parent_session_id: str | None = None
 
     @classmethod
     def load(cls, folder: Path) -> State | None:
@@ -201,11 +203,17 @@ class State:
                 "requested_model",
                 "requested_effort",
                 "requested_error",
+                "parent_session_id",
             )
             if any(
                 getattr(state, key) is not None and not isinstance(getattr(state, key), str) for key in optional_strings
             ):
                 return None
+            if state.parent_session_id is not None:
+                from zettcode.broker.protocol import SESSION_ID
+
+                if state.parent_session_id == state.session_id or not SESSION_ID.fullmatch(state.parent_session_id):
+                    return None
             if state.permission not in (None, "deny", "safe", "full"):
                 return None
             if type(state.keep) is not bool or type(state.remove) is not bool:

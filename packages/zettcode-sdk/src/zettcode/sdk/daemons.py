@@ -113,6 +113,7 @@ def _info(record: Record) -> DaemonInfo:
         requested_effort=state.requested_effort,
         requested_error=state.requested_error,
         broker=state.broker,
+        parent_session_id=state.parent_session_id,
     )
 
 
@@ -351,7 +352,7 @@ async def spawn_daemon(
             title=title or None,
             permission=permission,
             system_prompt=role,
-            **({"plugin_state": plugin_state} if plugin_state is not None else {}),
+            plugin_state=plugin_state,
         )
 
     try:
