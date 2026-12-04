@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import asyncio
 import os
+import shutil
 import signal
 import tempfile
 from collections.abc import Iterator, Mapping
@@ -28,15 +29,39 @@ from .boundary import Boundary
 from .output import Preview, stream_preview
 from .workspace import Located
 
-#: Where a command's kept output goes, inside the working directory. The part that moves it out of the reader's
-#: project (`zettcode-tool-output`) names the same folder, and a test holds the two equal.
-OUTPUT_ROOT = ".zett-tool-output"
-
 #: The runtime a command is given unless the model asks for another, and the most it may ask for.
 DEFAULT_TIMEOUT_SECONDS = 60
 MAX_TIMEOUT_SECONDS = 600
 
 _ENVIRONMENT: ContextVar[Mapping[str, str | None] | None] = ContextVar("zettcode_shell_environment", default=None)
+_OUTPUT_DIRECTORY: ContextVar[Path | None] = ContextVar("zettcode_shell_output_directory", default=None)
+
+
+@contextmanager
+def shell_output_directory(directory: Path | None) -> Iterator[None]:
+    """Set the capture directory for this tool call only; ``None`` uses system temporary storage."""
+    token = _OUTPUT_DIRECTORY.set(directory)
+    try:
+        yield
+    finally:
+        _OUTPUT_DIRECTORY.reset(token)
+
+
+def _capture_folder() -> Path:
+    directory = _OUTPUT_DIRECTORY.get()
+    if directory is not None:
+        try:
+            # Python 3.10–3.12 raise RuntimeError, not OSError, for a symlink loop here.
+            directory = directory.resolve()
+        except (OSError, RuntimeError):
+            directory = None
+        if directory is not None:
+            try:
+                directory.mkdir(parents=True, exist_ok=True)
+                return Path(tempfile.mkdtemp(prefix="shell-", dir=directory))
+            except OSError:
+                pass  # An unavailable session store must not prevent the command from running.
+    return Path(tempfile.mkdtemp(prefix="zett-shell-", dir=Path(tempfile.gettempdir()).resolve()))
 
 
 @contextmanager
@@ -82,7 +107,7 @@ class CommandFailed(RuntimeError):
     """A command that exited with a code other than 0, or ran out of time. The message carries what it printed."""
 
 
-def _compose(stdout: Preview, stderr: Preview, kept: tuple[Path, Path] | None, directory: Path) -> str:
+def _compose(stdout: Preview, stderr: Preview, kept: tuple[Path, Path] | None) -> str:
     """Join the two previews into the text a result carries, with the note that names the kept files if there are any."""
     sections: list[str] = []
     if stdout.text:
@@ -91,7 +116,7 @@ def _compose(stdout: Preview, stderr: Preview, kept: tuple[Path, Path] | None, d
         sections.append(f"[stderr]\n{stderr.text}")
     composed = "\n".join(sections)
     if kept is not None:
-        first, second = (path.relative_to(directory).as_posix() for path in kept)
+        first, second = (path.as_posix() for path in kept)
         composed += f"\n... [output truncated; full streams kept at {first} and {second}]"
     return composed
 
@@ -118,41 +143,41 @@ async def run_command(command: str, timeout_seconds: int, directory: Path | None
     """
     if not command.strip():
         raise ValueError("Shell command cannot be blank")
-    root = Located.of(OUTPUT_ROOT)
-    # No await between making the root and making the folder in it: the extension that tidies an empty root away
-    # runs on this loop, so it can never see the one without the other.
-    root.path.mkdir(parents=True, exist_ok=True)
-    folder = Path(tempfile.mkdtemp(prefix="shell-", dir=root.path))
+    cwd = Path.cwd().resolve() if directory is None else directory
+    folder = _capture_folder()
     stdout_file, stderr_file = folder / "stdout.txt", folder / "stderr.txt"
-    timed_out = False
-    # File descriptors rather than pipes keep memory bounded however much is printed. The two streams stay
-    # separate: how they interleaved is not kept.
-    with stdout_file.open("wb") as stdout_target, stderr_file.open("wb") as stderr_target:
-        process = await asyncio.create_subprocess_shell(
-            command,
-            cwd=directory if directory is not None else root.directory,
-            stdin=asyncio.subprocess.DEVNULL,
-            stdout=stdout_target,
-            stderr=stderr_target,
-            start_new_session=os.name == "posix",
-            env=subprocess_environment(),
-        )
-        try:
-            await asyncio.wait_for(process.wait(), timeout_seconds)
-        # ``asyncio.TimeoutError`` is the builtin from 3.11 on and a class of its own before.
-        except (TimeoutError, asyncio.TimeoutError):
-            await _stop(process)
-            timed_out = True
-        except asyncio.CancelledError:
-            await _stop(process)
-            raise
-    stdout, stderr = stream_preview(stdout_file), stream_preview(stderr_file)
-    truncated = stdout.truncated or stderr.truncated
-    composed = _compose(stdout, stderr, (stdout_file, stderr_file) if truncated else None, root.directory)
-    if not truncated:
-        stdout_file.unlink()
-        stderr_file.unlink()
-        folder.rmdir()
+    timed_out = keep = False
+    try:
+        # File descriptors rather than pipes keep memory bounded however much is printed. The two streams stay
+        # separate: how they interleaved is not kept.
+        with stdout_file.open("wb") as stdout_target, stderr_file.open("wb") as stderr_target:
+            process = await asyncio.create_subprocess_shell(
+                command,
+                cwd=cwd,
+                stdin=asyncio.subprocess.DEVNULL,
+                stdout=stdout_target,
+                stderr=stderr_target,
+                start_new_session=os.name == "posix",
+                env=subprocess_environment(),
+            )
+            try:
+                await asyncio.wait_for(process.wait(), timeout_seconds)
+            # ``asyncio.TimeoutError`` is the builtin from 3.11 on and a class of its own before.
+            except (TimeoutError, asyncio.TimeoutError):
+                await _stop(process)
+                timed_out = True
+            except asyncio.CancelledError:
+                await _stop(process)
+                raise
+        stdout, stderr = stream_preview(stdout_file), stream_preview(stderr_file)
+        truncated = stdout.truncated or stderr.truncated
+        composed = _compose(stdout, stderr, (stdout_file, stderr_file) if truncated else None)
+        keep = truncated
+    finally:
+        if not keep:
+            # Remove only this command's directory. Removing the shared parent can race another
+            # process creating its own capture directory between mkdir and mkdtemp.
+            shutil.rmtree(folder, ignore_errors=True)
     if timed_out:
         plural = "" if timeout_seconds == 1 else "s"
         raise CommandFailed(f"Command timed out after {timeout_seconds} second{plural}\n{composed}")
@@ -219,10 +244,10 @@ def shell_tool(boundary: Boundary | None = None) -> AgentTool:
 __all__ = [
     "DEFAULT_TIMEOUT_SECONDS",
     "MAX_TIMEOUT_SECONDS",
-    "OUTPUT_ROOT",
     "CommandFailed",
     "run_command",
     "shell_environment",
+    "shell_output_directory",
     "subprocess_environment",
     "shell_tool",
 ]

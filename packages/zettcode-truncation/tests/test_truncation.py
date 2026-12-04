@@ -210,9 +210,9 @@ async def test_a_failed_calls_message_is_kept_the_same_way(store: SessionStore):
 
 
 async def test_the_shells_own_kept_output_is_left_to_the_shell(store: SessionStore):
+    capture = store.session_dir("s1") / "tool-output" / "shell-1"
     text = (
-        LONG
-        + "\n... [output truncated; full streams kept at .zett-tool-output/shell-1/stdout.txt and .zett-tool-output/shell-1/stderr.txt]"
+        LONG + f"\n... [output truncated; full streams kept at {capture / 'stdout.txt'} and {capture / 'stderr.txt'}]"
     )
     message = ToolMessage(tool_call_id="c1", name="bash", content=text)
 
