@@ -142,6 +142,70 @@ async def test_with_the_switch_on_a_request_has_the_four_tools_and_the_blocks_in
     )
 
 
+def _ban_list(directory: Path, content: str) -> Path:
+    repository = directory / "kit"
+    repository.mkdir(parents=True)
+    (repository / "__init__.py").write_text("", encoding="utf-8")
+    (repository / "MANIFEST").write_text('name = "kit"\nversion = "1"\ndescription = "test"\n', encoding="utf-8")
+    bans = repository / "BAN_TOOLS"
+    bans.write_text(content, encoding="utf-8")
+    return bans
+
+
+async def test_ban_list_follows_the_borrowed_harness_and_its_switch(tmp_path: Path):
+    from zett_agent.tools.base import tool
+
+    from zettcode.jit_harness.selection import HarnessChoices
+
+    @tool(guidelines="Use to read files.")
+    async def read_file() -> str:
+        """Read a file."""
+        return "read"
+
+    switch, choices, model = HarnessSwitch(on=True), HarnessChoices(), _Model()
+    harness = SwitchedHarness(tmp_path / "harness", switch, choices=choices)
+    borrowed = harness.session_directory("other")
+    _ban_list(borrowed, "read_file\n")
+    agent = await Agent.create(model, tools=[read_file], extensions=[harness])
+
+    await _turn(agent)
+    choices.select("s", "other", borrowed)
+    await _turn(agent)
+    switch.on = False
+    await _turn(agent)
+    switch.on = True
+    await _turn(agent)
+    choices.clear("s")
+    await _turn(agent)
+
+    offered = [any(tool.name == "read_file" for tool in request.tools) for request in model.requests]
+    assert offered == [True, False, True, False, True]
+
+
+async def test_a_failed_ban_snapshot_reaches_the_transcript_as_a_warning(tmp_path: Path):
+    from zettcode.engine.extensions.mcp_notice import HARNESS_NOTICE_EVENT_NAME, notice_from, notice_level_from
+
+    switch = HarnessSwitch(on=True)
+    harness = SwitchedHarness(tmp_path / "harness", switch)
+    bans = _ban_list(harness.session_directory("s"), "read_file\nread_file\n")
+    agent = await Agent.create(_Model(), extensions=[harness])
+
+    async def notices():
+        events = [event async for event in agent.stream("hi", config=AgentRunConfig(session_id="s"))]
+        assert events[-1].type is AgentEventType.RUN_COMPLETED
+        return [event for event in events if event.name == HARNESS_NOTICE_EVENT_NAME]
+
+    for _ in range(2):
+        (warning,) = await notices()
+        assert warning.type is AgentEventType.CUSTOM
+        assert warning.session_id == "s"
+        assert notice_level_from(warning) == "warn"
+        assert str(bans) in (notice_from(warning) or "")
+
+    bans.write_text("read_file\n", encoding="utf-8")
+    assert await notices() == []
+
+
 #: One rule of the harness's own ``profile_tools``: it travels with the tool's description when the guidance plugin is
 #: registered, and in the harness's block when it is not — never in both, which is what zett-agent 0.3.1 fixed.
 USAGE_RULE = "A low success rate or a repeated error means fix the tool"
