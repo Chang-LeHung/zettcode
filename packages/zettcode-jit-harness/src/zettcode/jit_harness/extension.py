@@ -17,7 +17,7 @@ from typing import TYPE_CHECKING
 from zett_agent.agent import AgentRunContext
 from zett_agent.events import AgentEvent, AgentEventType
 from zett_agent.extensions.base import ModelRequestNext, ToolCallNext
-from zett_agent.jit_harness import JITHarnessExtension
+from zett_agent.jit_harness import BAN_TOOLS_FILE, JITHarnessExtension
 from zett_agent.messages import ToolCall, ToolMessage
 from zett_agent.model import ModelEvent, ModelRequest
 from zett_agent.tools.base import AgentTool, ToolExecutionMode, ToolResult, tool
@@ -91,7 +91,7 @@ class SwitchedHarness(JITHarnessExtension):
             session_file: Where a session's stored conversation is, or ``None`` when it has none: ``profile_tools``
                 reads how tools have done from it, instead of counting calls while they run.
         """
-        super().__init__(root, host_factory=host_factory)
+        super().__init__(root, host_factory=host_factory, enforce_ban_tools=True)
         self._root = Path(root)
         self._legacy_root = Path(legacy_root) if legacy_root is not None else None
         self._switch = switch
@@ -280,6 +280,19 @@ class SwitchedHarness(JITHarnessExtension):
         self._pending.discard(session_id)
         if not keep_notice:
             self._said_unbounded.discard(session_id)
+
+    async def on_ban_tools_error(self, context: AgentRunContext, error: Exception) -> None:
+        """Show the framework's ban-list error in the transcript for the failed snapshot."""
+        directory = self.get_harness(context.session_id).repo_path
+        path = directory / BAN_TOOLS_FILE if directory is not None else BAN_TOOLS_FILE
+        await context.emit(
+            AgentEvent(
+                type=AgentEventType.CUSTOM,
+                session_id=context.session_id,
+                name=HARNESS_NOTICE_EVENT_NAME,
+                payload=notice_payload(f"Could not read {path}: {error}. Fix the file to update tool bans.", "warn"),
+            )
+        )
 
     async def on_state(self, context: AgentRunContext) -> None:
         """Adopt late tool registrations, for a request that has the harness."""

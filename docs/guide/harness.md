@@ -81,7 +81,7 @@ The sandbox entries above apply only when the machine has a working sandbox. Oth
 ## The repository
 
 A harness repository needs a `MANIFEST` beside `__init__.py`: a name, a version, a description and the tools it
-declares. A `BAN_TOOLS` file lists tool names the repository may not define. `profile_tools` reports how each tool has
+declares. A `BAN_TOOLS` file disables matching tools while the harness is active and forbids the repository from defining them. `profile_tools` reports how each tool has
 done — calls, success rate, time, input and output size, recent errors — read from the stored conversation, so it
 survives a restart. Its `calls` argument picks how much of that is counted: `0` (the default) the current context
 since the last compaction, a positive number the most recent that many tool calls, and `-1` the whole stored
@@ -119,11 +119,23 @@ def project_checklist() -> list[str]:
 Ask ZettCode to call `repo_load`, verify that it lists `project_checklist`, then ask it to call that tool. After changing
 the Python files or manifest, call `repo_load` again. `/harness` lets you inspect the registered repository and its files.
 
-**What `BAN_TOOLS` does.** Put one name per line in `BAN_TOOLS` beside `MANIFEST` to prevent this repository from
-providing those names. For example, to retire a generated `legacy_checklist` tool, remove its definition and its entry
-in `MANIFEST`, add `legacy_checklist` to `BAN_TOOLS`, and reload. The loader rejects a repository that still defines or
-declares a banned name. This does not disable built-in tools like `read` or `bash`, and a custom tool cannot register
-under a built-in or reserved management name. Give your alternative its own name.
+**Disable tools with `BAN_TOOLS`.** Put one exact tool name per line in `BAN_TOOLS` beside `MANIFEST`. For example:
+
+```text
+bash
+browser__click
+```
+
+ZettCode reads the list at the start of each turn. While this harness is active, banned tools are removed from the model's tool list and cannot be called, including
+built-in tools, tools registered by MCP (use the full `<server>__<tool>` name), and JIT management tools. This changes
+the tools offered to the model, not past messages in the conversation. Remove a line to allow that tool again on
+subsequent requests, subject to the normal permissions. If the list cannot be read or is invalid, ZettCode warns on
+that turn and uses the last valid list still in memory for that session and repository, or no bans if there isn't one.
+This is a tool filter, not a sandbox.
+
+The loader still rejects a repository that defines or declares a banned name. To retire a generated tool, remove its
+implementation and manifest entry, add its name to `BAN_TOOLS`, and reload. To replace a built-in tool in your
+workflow, ban it and give your alternative a **different** name: built-in and management names remain reserved.
 
 **Replace the default harness repository.** Once your custom tools work, save the harness to the library and make it
 the default for sessions that use your configuration. Run these commands inside ZettCode:
