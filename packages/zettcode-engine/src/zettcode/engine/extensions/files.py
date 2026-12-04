@@ -73,9 +73,10 @@ class FileTools(AgentExtension):
         )
 
     async def on_state(self, context: AgentRunContext) -> None:
-        """Put the request's working directory among the system messages, after the ones already there."""
+        """Put the request's working directory and session identity among the system messages."""
         instructions = [item for item in context.state.messages if isinstance(item, SystemMessage)]
-        message = SystemMessage(content=self._environment(Path.cwd().resolve()))
+        environment = self._environment(Path.cwd().resolve())
+        message = SystemMessage(content=f"{environment}\nYour current session ID: {json.dumps(context.session_id)}.")
         context.add_message(message, index=len(instructions))
 
 

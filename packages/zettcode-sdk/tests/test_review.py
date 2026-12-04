@@ -45,7 +45,10 @@ def test_the_reviewer_is_started_at_the_readers_level_but_never_above_it():
     assert "spawn --name REVIEW_NAME --permission safe" in review.brief(level="safe", focus="x")
     assert "spawn --name REVIEW_NAME --permission safe" in review.brief(level="ask", focus="x")
     assert "spawn --name <name>" not in review.brief(level="safe", focus="x"), "a shell reads <name> as a redirect"
-    assert "REVIEW_NAME" in review.brief(level="safe", focus="x")
+    brief = review.brief(level="safe", focus="x")
+    assert "REVIEW_NAME" in brief
+    assert "--parent-session-id PARENT_SESSION_ID" in brief
+    assert "list --json" in brief and "whose `parent_session_id` is your session ID" in brief
 
 
 def test_under_deny_the_review_is_a_reading_one():

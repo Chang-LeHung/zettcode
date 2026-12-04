@@ -143,6 +143,11 @@ def _build_parser(
         default=None,
         help="continue a stored session instead of starting an empty one",
     )
+    spawn.add_argument(
+        "--parent-session-id",
+        metavar="SESSION",
+        help="attach to this live broker session by exact id; a resume keeps any saved parent",
+    )
     spawn.add_argument("--json", action="store_true", help="print the new daemon as JSON, for a program to read")
 
     stop = commands.add_parser(
@@ -266,6 +271,7 @@ def _build_parser(
     run.add_argument("--title", default=None, help=argparse.SUPPRESS)
     run.add_argument("--permission", default="full", choices=PERMISSIONS, help=argparse.SUPPRESS)
     run.add_argument("--system", default=None, help=argparse.SUPPRESS)
+    run.add_argument("--parent-session-id", default=None, help=argparse.SUPPRESS)
     if not with_plugins:
         return parser, ()
     from zettcode.engine.plugins.cli import add_options, load_cached_options
@@ -354,6 +360,8 @@ def _entry(record: Record) -> list[str]:
         ("output", _tokens_cell(state.output_tokens)),
         ("shell", state.permission or "?"),
     ]
+    if state.parent_session_id is not None:
+        fields.append(("parent", state.parent_session_id))
     if state.system_prompt:
         fields.append(("role", _role_cell(state.system_prompt)))
     if state.requested_model is not None or state.requested_effort is not None:
@@ -408,6 +416,7 @@ def _record_json(record: Record) -> dict[str, object]:
         "effort": state.effort if state is not None else None,
         "permission": state.permission if state is not None else None,
         "system_prompt": state.system_prompt if state is not None else None,
+        "parent_session_id": state.parent_session_id if state is not None else None,
         "status": record.status,
         "pid": state.pid if state is not None else None,
         "seconds": round(record.seconds(), 1),
@@ -444,6 +453,7 @@ def _spawn(args: argparse.Namespace, plugin_arguments: dict[str, dict[str, objec
             system_prompt=args.system,
             plugin_arguments=plugin_arguments,
             plugin_state=_plugin_state(),
+            parent_session_id=args.parent_session_id,
         )
     except SpawnFailed as error:
         sys.stderr.write(f"zettcode daemon: could not start: {error}\n")
@@ -456,6 +466,8 @@ def _spawn(args: argparse.Namespace, plugin_arguments: dict[str, dict[str, objec
         return EXIT_OK
     print(f"session  {record.session_id}")
     if state is not None:
+        if state.parent_session_id is not None:
+            print(f"parent   {state.parent_session_id}")
         if state.name:
             print(f"name     {state.name}")
         if state.title:
@@ -618,6 +630,8 @@ def _update(args: argparse.Namespace) -> int:
     state = updated.state
     print(f"session  {updated.session_id}")
     if state is not None:
+        if state.parent_session_id is not None:
+            print(f"parent   {state.parent_session_id}")
         print(f"name     {state.name or '-'}")
         print(f"title    {state.title or '-'}")
         print(f"model    {state.model or '?'}" + (f" · effort {state.effort}" if state.effort else ""))
@@ -727,6 +741,7 @@ def _run(args: argparse.Namespace) -> int:
         system_prompt=args.system,
         plugin_arguments=_plugin_arguments(),
         plugin_state=_plugin_state(),
+        parent_session_id=args.parent_session_id,
     )
     try:
         return asyncio.run(serve(options))

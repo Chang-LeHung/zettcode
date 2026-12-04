@@ -86,6 +86,7 @@ class Daemons:
         system_prompt: str | None = None,
         plugin_arguments: Mapping[str, Mapping[str, object]] | None = None,
         plugin_state: dict[str, dict[str, object]] | None = None,
+        parent_session_id: str | None = None,
     ) -> Record:
         """Start one daemon in ``workspace`` and return the record it wrote once it was reachable.
 
@@ -99,10 +100,12 @@ class Daemons:
             permission: The shell level it runs at: ``deny``, ``safe`` or ``full``.
             system_prompt: A role for the daemon, appended to the system prompt of every request it makes.
             plugin_arguments: Values the plugin options parsed, handed to the child as JSON.
+            parent_session_id: Attach to this live broker session. A saved attachment survives resuming, even if
+                its parent has gone offline, and cannot be changed.
 
         Raises:
-            SpawnFailed: The permission is not one of :data:`~zettcode.daemon.PERMISSIONS`, the workspace is not a
-                directory, the process exited, or it never became reachable in :data:`~.state.START_SECONDS`.
+            SpawnFailed: The permission, workspace or parent is unusable, the process exited, or it never became
+                reachable in :data:`~.state.START_SECONDS`.
         """
         workspace = workspace.expanduser().resolve()
         if permission not in PERMISSIONS:
@@ -122,6 +125,8 @@ class Daemons:
             raise SpawnFailed("a system prompt needs at least one character")
         from zettcode.engine.plugins.children import MAX_HANDOFF_BYTES, encode_child_state, validate_child_state
 
+        # The child opens the stripped id through the SDK, so look up that same record here.
+        resume = resume.strip() if resume is not None else None
         previous = self.registry.find(resume) if resume is not None else None
         try:
             if plugin_state is not None:
@@ -169,6 +174,16 @@ class Daemons:
                 raise SpawnFailed("Combined plugin JSON handoff exceeds 16384 bytes (16 KiB)")
         except ValueError as error:
             raise SpawnFailed(str(error)) from error
+        saved_parent = previous.state.parent_session_id if previous is not None and previous.state is not None else None
+        if saved_parent is not None:
+            if parent_session_id is not None and parent_session_id != saved_parent:
+                raise SpawnFailed(f"the daemon being resumed already has parent session {saved_parent!r}")
+            parent_session_id = saved_parent
+        if parent_session_id is not None:
+            if parent_session_id == resume:
+                raise SpawnFailed("a daemon cannot be its own parent session")
+            if saved_parent is None:
+                _check_live_parent(parent_session_id)
         token = secrets.token_hex(8)
         try:
             early = self.registry.workspace(workspace, create=True) / ".spawn"
@@ -190,7 +205,17 @@ class Daemons:
                 child = _Child(
                     self._command(
                         _options(
-                            workspace, token, model, effort, resume, name, title, permission, system_prompt, arguments
+                            workspace,
+                            token,
+                            model,
+                            effort,
+                            resume,
+                            name,
+                            title,
+                            permission,
+                            system_prompt,
+                            arguments,
+                            parent_session_id=parent_session_id,
                         )
                     ),
                     workspace,
@@ -244,6 +269,8 @@ class Daemons:
         argv += ["--permission", options.permission]
         if options.system_prompt is not None:
             argv += ["--system", options.system_prompt]
+        if options.parent_session_id is not None:
+            argv += ["--parent-session-id", options.parent_session_id]
         return argv
 
     def _await(self, child: _Child, token: str, timeout: float) -> Record | None:
@@ -765,6 +792,8 @@ def _options(
     permission: str,
     system_prompt: str | None = None,
     plugin_arguments: Mapping[str, Mapping[str, object]] | None = None,
+    *,
+    parent_session_id: str | None = None,
 ) -> Options:
     """Build what ``daemon run`` should be told, without importing its module until it is needed."""
     from .run import Options
@@ -780,7 +809,43 @@ def _options(
         permission=permission,
         system_prompt=system_prompt,
         plugin_arguments=plugin_arguments or {},
+        parent_session_id=parent_session_id,
     )
+
+
+def _check_live_parent(session_id: str) -> None:
+    """Require an exact session id on the already running broker's authenticated roster."""
+    import httpx
+
+    from zettcode.broker.files import broker_dir, read_note
+    from zettcode.broker.protocol import PROTOCOL_VERSION, SESSION_ID, roster_from_wire
+
+    if not SESSION_ID.fullmatch(session_id):
+        raise SpawnFailed(f"--parent-session-id needs an exact session id, not {session_id!r}")
+    note = read_note(broker_dir())
+    if note is None:
+        raise SpawnFailed("no session broker is running, so the parent session cannot be checked")
+    if note.version != PROTOCOL_VERSION:
+        raise SpawnFailed(f"the session broker speaks protocol {note.version}, not {PROTOCOL_VERSION}; restart it")
+    try:
+        response = httpx.get(
+            f"http://127.0.0.1:{note.port}/sessions",
+            headers={"Authorization": f"Bearer {note.token}"},
+            timeout=2.0,
+            trust_env=False,
+        )
+    except (httpx.HTTPError, ValueError) as error:
+        raise SpawnFailed(f"the session broker could not be reached to check parent session {session_id!r}") from error
+    if response.status_code != 200:
+        raise SpawnFailed(f"the session broker could not list live sessions (HTTP {response.status_code})")
+    try:
+        body = response.json()
+    except ValueError as error:
+        raise SpawnFailed("the session broker returned an invalid roster") from error
+    if not isinstance(body, dict) or not isinstance(body.get("sessions"), list):
+        raise SpawnFailed("the session broker returned an invalid roster")
+    if not any(peer.session_id == session_id for peer in roster_from_wire(body["sessions"])):
+        raise SpawnFailed(f"parent session {session_id!r} is not live on the broker; give its exact session id")
 
 
 def _clear(early: Path, log_path: Path) -> None:

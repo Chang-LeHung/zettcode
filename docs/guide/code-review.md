@@ -15,9 +15,9 @@ The transcript shows what you typed, not the brief the model writes.
 
 1. The model collects the change with `git status --short`, `git diff HEAD`, and reads any untracked file that belongs
    to it.
-2. It finds a reviewer for this change or starts one with `zettcode daemon spawn --name <name-of-this-review>` — the
-   name is a short one the model chooses for this review, such as `review-parser`, `review-api`, or a word from the
-   change — so the daemon list says which review is which. It keeps that name for every round.
+2. It looks for a live reviewer for this change whose `parent_session_id` matches its own session ID from the
+   system prompt. If there is none, it starts a daemon with `--name` and `--parent-session-id`, giving it a short
+   name such as `review-parser` and passing its own full session ID as the parent. It keeps that name for every round.
 3. It sends the request with `send_message` and yields the turn instead of polling. The reviewer replies in a new turn
    with concrete `file:line` findings or `clean`. Until the reply arrives, the round is still open.
 4. The model makes the fixes and sends the new state to the same reviewer. The review ends when the reviewer replies
@@ -37,6 +37,9 @@ runs in the `safe` sandbox, and it is read-only by instruction rather than by th
 | `safe` | `safe` |
 | `ask` | `safe` (it has nobody to ask, even when you do) |
 | `deny` | Not started; the model reads the files and says which ones |
+
+Starting a linked reviewer requires reaching the local session broker. In a `safe` shell with network access
+blocked, the agent reviews the change itself if it cannot reach the broker.
 
 ## When not to use it
 

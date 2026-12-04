@@ -41,7 +41,12 @@ It prints the session id. The daemon is reachable as soon as `spawn` returns.
 | `--system TEXT` | A role, added to the system prompt of every request it makes (default: none). |
 | `--permission LEVEL` | `safe`, `deny` or `full` (default). There is no `ask`. |
 | `--resume SESSION` | Continue a stored session instead of starting empty. |
+| `--parent-session-id SESSION` | Record a parent for this daemon. Use the exact ID of an online session. Optional. |
 | `--json` | Print the same facts as JSON. |
+
+`daemon list` shows the recorded parent. The parent only needs to be online when the link is first recorded;
+resuming the daemon keeps the link even if the parent has gone offline. The link does not route messages or stop
+the daemon when the parent exits.
 
 Nobody approves a daemon's commands, so its shell level matters:
 
@@ -102,10 +107,10 @@ A daemon that exits any other way, such as a reboot or Ctrl-C, keeps its record 
 
 ![The /hub page on the Daemons tab: three daemons with their state and current-turn duration, uptime, last activity, title, model and workspace, and the keys that act on the marked row](/screens/hub.svg)
 
-`/hub` is the same list without leaving the conversation: `Tab` walks Graph, Sessions, Daemons and History, and the
-row under the mark takes one of four keys.
+In `/hub`, press `Tab` to move through Graph, Sessions, Daemons, Children, and History. **Children** shows only
+daemons explicitly linked to the current session via `--parent-session-id`, including stopped daemons.
 
-| Key | On the Daemons tab |
+| Key | On the Daemons and Children tabs |
 | --- | --- |
 | `Enter` | Start the daemon; an offline one resumes its session. |
 | `t` | Restart it — a running one is stopped first. |

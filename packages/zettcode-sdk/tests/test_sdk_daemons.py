@@ -234,6 +234,7 @@ async def test_spawn_starts_with_the_level_given_and_full_when_none_is(folders, 
             "title": "Fix the parser",
             "permission": "full",
             "system_prompt": None,
+            "plugin_state": None,
         }
     ]
     assert made.session_id == "01made" and made.permission == "full" and made.name == "review"
