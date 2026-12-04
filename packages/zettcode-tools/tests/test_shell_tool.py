@@ -18,7 +18,6 @@ from zettcode.tools.output import (
 )
 from zettcode.tools.shell import (
     DEFAULT_TIMEOUT_SECONDS,
-    OUTPUT_ROOT,
     CommandFailed,
     run_command,
     shell_tool,
@@ -29,8 +28,13 @@ posix = pytest.mark.skipif(sys.platform == "win32", reason="drives the tool with
 
 @pytest.fixture
 def here(tmp_path: Path, monkeypatch) -> Path:
-    monkeypatch.chdir(tmp_path)
-    return tmp_path
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    temp = tmp_path / "temp"
+    temp.mkdir()
+    monkeypatch.chdir(workspace)
+    monkeypatch.setattr("tempfile.tempdir", str(temp))
+    return workspace
 
 
 # -- the preview ----------------------------------------------------------------------------------------------
@@ -94,7 +98,8 @@ def test_a_prefix_never_ends_inside_a_character():
 @posix
 async def test_a_command_returns_what_it_printed_and_leaves_nothing_behind(here: Path):
     assert (await run_command("echo hi", 10)).strip() == "hi"
-    assert not any((here / OUTPUT_ROOT).iterdir()), "a short output keeps no files"
+    assert not list(here.iterdir())
+    assert not list((here.parent / "temp").iterdir()), "a short output keeps no files"
 
 
 @posix
@@ -175,6 +180,15 @@ async def test_a_cancelled_command_is_stopped_too(here: Path):
 
     await asyncio.sleep(1.2)
     assert not marker.exists()
+    assert not list((here.parent / "temp").iterdir())
+
+
+async def test_a_command_that_cannot_start_leaves_no_capture(here: Path):
+    with pytest.raises((FileNotFoundError, NotADirectoryError)):
+        await run_command("echo hi", 5, here / "missing")
+
+    assert not list(here.iterdir())
+    assert not list((here.parent / "temp").iterdir())
 
 
 @posix
@@ -190,8 +204,10 @@ async def test_a_long_output_is_previewed_and_the_whole_of_it_is_kept_and_named(
     note = result.rsplit("\n", 1)[1]
     assert note.startswith("... [output truncated; full streams kept at ") and note.endswith("]")
     first = note.split("kept at ")[1].split(" and ")[0]
-    assert first.startswith(f"{OUTPUT_ROOT}/shell-") and first.endswith("/stdout.txt")
-    assert (here / first).read_text().count("line\n") == 20_000
+    stdout = Path(first)
+    assert stdout.is_absolute() and stdout.parent.parent == (here.parent / "temp").resolve()
+    assert stdout.name == "stdout.txt" and stdout.read_text().count("line\n") == 20_000
+    assert not list(here.iterdir())
 
 
 @posix

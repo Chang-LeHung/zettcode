@@ -60,6 +60,8 @@ that starts its own local subprocess. A backend must pass `subprocess_environmen
 this is not an instruction to export the handoff into a remote login environment. The safe shell wrapper passes
 only the validated task-local child-state key as the sandbox's extra environment. `env -i` still strips host
 credentials, other task overlays and stale process handoffs; tools do not import engine validation.
+The same internal bridge carries `shell_output_directory` for the built-in `tool-output` plugin. It is not a
+plugin-api export: the setting controls where ZettCode's own shell captures output, not how other backends launch.
 
 The `spawn` and `run` commands consume/remove their environment copy before building the child. JSON is checked
 without coercion: an object of nonempty plugin names to objects; string object keys; finite numbers, strings,
