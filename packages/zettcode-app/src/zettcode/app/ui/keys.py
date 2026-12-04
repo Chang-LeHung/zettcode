@@ -202,7 +202,7 @@ class KeysMixin(ShellState):
 
     def _menu_open(self) -> bool:
         """Return whether the slash-command menu is showing."""
-        return self.app.screens.top.name != PAGE_SCREEN and self.completions.visible
+        return self.app.screens.top.name not in (PAGE_SCREEN, ASK_SCREEN) and self.completions.visible
 
     def _escaping_a_run(self) -> bool:
         """Return whether Escape means "stop the request" here.
@@ -419,11 +419,15 @@ class KeysMixin(ShellState):
         host.request_layout()
         return True
 
-    def _complete_dismiss(self, event: AnyEvent, host: Host) -> bool:
-        """Hide the menu until the draft changes again."""
+    def _dismiss_completions(self) -> None:
+        """Hide the menu and restore anything it was previewing."""
         self.completions.set_items(())
         self._sync_preview()
-        host.request_layout()
+        self.app.request_layout()
+
+    def _complete_dismiss(self, _event: AnyEvent, _host: Host) -> bool:
+        """Hide the menu until the draft changes again."""
+        self._dismiss_completions()
         return True
 
     def _interrupt(self, event: AnyEvent, host: Host) -> bool:

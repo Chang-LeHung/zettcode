@@ -105,6 +105,7 @@ class NoticesMixin(CommandUi, ShellState):
         self._asks.append(question)
         self._ask_total += 1
         if len(self._asks) == 1:
+            self._dismiss_completions()
             self._show_ask()
         else:
             self.transcript.notice(f"the model asked another question; {len(self._asks) - 1} waiting behind this one")
@@ -118,7 +119,8 @@ class NoticesMixin(CommandUi, ShellState):
             on_cancel=lambda: self._cancel_ask(question),
             position=lambda: (self._ask_total - len(self._asks) + 1, self._ask_total),
         )
-        panel = bottom_panel(page, rows=min(page.preferred_height(self.app.width), max(5, self.app.height - 6)))
+        # Re-measure on edits and terminal resizes instead of pinning the opening height.
+        panel = Overlay([OverlaySlot(page, Anchor(horizontal="stretch", vertical="end"))])
         self.app.push_screen(Screen(panel, name=ASK_SCREEN, modal=True))
         self.app.invalidate()
 

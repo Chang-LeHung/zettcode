@@ -272,7 +272,8 @@ class ZettCodeApp(
                 Slot(self.completions, size=lambda available: self.completions.visible_height),
                 Slot(self.steering, size=lambda width: self.steering.preferred_height()),
                 Slot(self.follow_ups, size=lambda width: self.follow_ups.preferred_height()),
-                Slot(self.composer, size=lambda width: self.composer.preferred_height(width)),
+                # The question panel's editor replaces the composer without clearing its draft.
+                Slot(self.composer, size=lambda width: 0 if self._asks else self.composer.preferred_height(width)),
                 Slot(self.status, size=1),
             ]
         )

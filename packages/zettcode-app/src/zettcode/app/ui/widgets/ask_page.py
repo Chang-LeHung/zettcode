@@ -26,8 +26,8 @@ from zettcode.tui import (
     Widget,
     event_key,
 )
-from zettcode.tui.core.geometry import Constraints
-from zettcode.tui.layout import Slot
+from zettcode.tui.core.geometry import Constraints, Rect
+from zettcode.tui.layout import Slot, resolve_tracks
 
 #: Options drawn at once; a longer list scrolls around the highlight, because
 #: the model may offer twenty and the panel cannot grow to fit them all.
@@ -71,6 +71,13 @@ class AskUserPage(VBox):
     in the line, and on a one-answer question no row is marked once that line
     holds words of its own — the answer is not any of the rows any more.
 
+    Without choices, the panel always has an empty, labelled editor and keeps
+    the keys below it, where they remain visible while typing::
+
+        What should I call it?
+        Answer \u203a
+        Enter to send \u00b7 Esc to cancel
+
     Args:
         question: What the model asked, with its options.
         on_answer: Receives the trimmed answer when the reader sends it.
@@ -99,21 +106,22 @@ class AskUserPage(VBox):
         self.chosen: list[str] = []
         self._typing = False
         self.answer = TextArea(
-            prompt=f"{PROMPT} ",
-            placeholder=self._hint_line(),
+            prompt=f"{PROMPT} " if question.options else f"Answer {PROMPT} ",
+            placeholder=self._hint_line() if question.options else "",
             max_height=3,
-            on_submit=lambda _text: self._submit(),
+            on_change=self._edited,
         )
         self._heading = RichText(self._question_lines)
-        self._choices = RichText(self._option_lines)
-        self._finish = Text(self._send_line, muted=True)
-        slots = [
-            Slot(self._heading, size=_rows(self._heading)),
-            Slot(self._choices, size=_rows(self._choices)),
-        ]
+        slots = [Slot(self._heading, size=_rows(self._heading))]
+        if question.options:
+            choices = RichText(self._option_lines)
+            slots.append(Slot(choices, size=_rows(choices)))
         if self._needs_send_row:
-            slots.append(Slot(self._finish, size=1))
-        slots.append(Slot(self.answer, size=lambda width: self.answer.preferred_height(width)))
+            slots.append(Slot(Text(self._send_line, muted=True), size=1))
+        slots.append(Slot(self.answer, size=self.answer.preferred_height))
+        if not question.options:
+            keys = Text(f"Enter to send {SEPARATOR} Esc to cancel", muted=True)
+            slots.append(Slot(keys, size=_rows(keys)))
         super().__init__(slots)
 
     # -- geometry -----------------------------------------------------------
@@ -129,6 +137,25 @@ class AskUserPage(VBox):
     def preferred_height(self, width: int) -> int:
         """Return how many rows this question needs, so the panel fits it."""
         return self.measure(Constraints(max_width=width)).height
+
+    def layout(self, rect: Rect) -> None:
+        """Reserve a visible answer row before sharing a short terminal's remaining rows."""
+        if self.preferred_height(rect.width) <= rect.height:
+            super().layout(rect)
+            return
+        # VBox can shrink even a minimum-sized slot to zero. Budget for the editor first.
+        Widget.layout(self, rect)
+        remaining = rect.height - min(rect.height, 1)
+        other_slots = [slot.track() for slot in self.slots if slot.widget is not self.answer]
+        sizes = resolve_tracks(remaining, other_slots, cross=rect.width)
+        # If the other slots fit, give the leftover rows back to the editor.
+        answer_rows = rect.height - sum(sizes)
+        heights = iter(sizes)
+        y = rect.y
+        for slot in self.slots:
+            height = answer_rows if slot.widget is self.answer else next(heights)
+            slot.widget.layout(Rect(rect.x, y, rect.width, height))
+            y += height
 
     # -- painting -----------------------------------------------------------
     def _question_lines(self) -> tuple[TextLine, ...]:
@@ -204,8 +231,6 @@ class AskUserPage(VBox):
 
     def _keys_line(self) -> str:
         """Return the keys this question answers to."""
-        if not self.question.options:
-            return f"type an answer {SEPARATOR} enter sends {SEPARATOR} esc cancels"
         if self._typing:
             # The same line whichever kind of question it is: while the reader
             # writes, the panel looks the same either way.
@@ -226,8 +251,9 @@ class AskUserPage(VBox):
         While the reader types, the line wears the selection marker: the choices
         have folded away, so the highlight belongs to the text being written.
         """
-        self.answer.placeholder = self._hint_line()
-        self.answer.prompt = f"{MARKER} " if self._typing else f"{PROMPT} "
+        if self.question.options:
+            self.answer.placeholder = self._hint_line()
+            self.answer.prompt = f"{MARKER} " if self._typing else f"{PROMPT} "
 
     def render(self, canvas: Canvas) -> None:
         """Fill the panel, then paint the question, the choices, and the answer line."""
@@ -293,7 +319,7 @@ class AskUserPage(VBox):
         if key == "escape":
             self.on_cancel()
             return True
-        if key in ("up", "down"):
+        if self.question.options and key in ("up", "down"):
             self._leave_typing()
             return self._move(-1 if key == "up" else 1, host)
         if key == "enter":
@@ -301,8 +327,11 @@ class AskUserPage(VBox):
             # text, which is what a reader who just typed expects. With nothing
             # typed, Enter acts on the highlighted row, the way the shell's other
             # pickers do.
-            return self._submit() if (self._typing or not self.question.options) else self._act(host)
-        if self._is_typing(event):
+            sent_or_handled = self._submit() if (self._typing or not self.question.options) else self._act(host)
+            if not sent_or_handled:
+                host.request_layout()  # The refusal on the heading may wrap.
+            return True
+        if self.question.options and self._is_typing(event):
             if not self._typing:
                 self._typing = True
                 self._sync_input()
@@ -369,6 +398,13 @@ class AskUserPage(VBox):
         host.request_layout()
         return True
 
+    def _edited(self) -> None:
+        """Clear the heading's refusal once the reader changes the draft."""
+        if self.note:
+            self.note = ""
+            if self.app is not None:
+                self.app.request_layout()
+
     def _submit(self) -> bool:
         """Send the answer, refusing an empty one.
 
@@ -379,8 +415,9 @@ class AskUserPage(VBox):
         # A word typed that is already ticked is the same answer, not a second one.
         answer = ", ".join(dict.fromkeys(part for part in parts if part))
         if not answer:
-            self.note = "type an answer, or choose one of the options"
-            self._sync_input()
+            self.note = (
+                "type an answer, or choose one of the options" if self.question.options else "type an answer first"
+            )
             return False
         self.on_answer(answer)
         return True

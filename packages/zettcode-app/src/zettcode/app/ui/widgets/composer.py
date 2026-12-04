@@ -173,8 +173,10 @@ class Composer(TextArea):
         A composer three rows or more high gets the drawn padlock with its caption beside it; a smaller one gets
         the one-cell mark alone, because a picture that does not fit is worse than a symbol that does.
         """
+        if self.rect.empty:
+            return
         super().render(canvas)
-        if not (self._locked and not self.text) or self.rect.empty:
+        if not (self._locked and not self.text):
             return
         rect = self.rect
         band = self.theme.surface_alt if self.surface else None
