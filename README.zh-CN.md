@@ -161,6 +161,9 @@ zettcode gateway start
 <p align="center">
   <img src="docs/public/demo/group.gif" width="800" alt="后台智能体在 ZettCode 群聊中回复" />
 </p>
+
+**从一段群聊看到整个团队。** 在 **Chats** 里，可以顺着对话看任务是怎么交出去的、后台智能体怎么回复。切到 **Graph**，就能看到消息在整个团队里是怎么流转的。
+
 <p align="center">
   <img src="docs/public/demo/graph.gif" width="720" alt="网关的 Graph 页面展示消息在会话和群组之间流转" />
 </p>

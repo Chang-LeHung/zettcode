@@ -200,6 +200,9 @@ before opening it to another machine. Run `zettcode gateway stop` to shut it dow
 <p align="center">
   <img src="docs/public/demo/group.gif" width="800" alt="A ZettCode group chat with a reply from a background agent" />
 </p>
+
+**From a group chat to the full picture.** In **Chats**, you can follow the task and read the agent’s reply in one thread. Switch to **Graph** to see how messages move across the whole team.
+
 <p align="center">
   <img src="docs/public/demo/graph.gif" width="720" alt="The gateway Graph showing messages traveling between sessions and groups" />
 </p>
