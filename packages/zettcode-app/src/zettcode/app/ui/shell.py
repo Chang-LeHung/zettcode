@@ -307,6 +307,9 @@ class ShellState:
     def _refresh_completions(self) -> None:
         """Mirror the composer's slash-command candidates into the menu."""
 
+    def _dismiss_completions(self) -> None:
+        """Close the composer's menu and end any preview."""
+
     async def _run_prompt(
         self,
         prompt: str,

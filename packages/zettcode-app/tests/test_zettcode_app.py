@@ -4129,17 +4129,122 @@ async def test_a_long_option_list_windows_around_the_highlight():
     assert "1. choice 1" not in text
 
 
+async def test_a_question_without_options_echoes_the_answer_in_its_panel():
+    app = build_app()
+    harness = _harness(app)
+    harness.resize(80, 24)
+    await _show_request(app, _ask_event("What should I call it?", options=()))
+    page = _ask_page(app)
+
+    frame = harness.render()
+    assert page.rect.height == 3
+    assert frame.lines[page.rect.y].strip() == "What should I call it?"
+    assert frame.lines[page.answer.rect.y].strip() == "Answer ›"
+    assert "Enter to send · Esc to cancel" in frame.lines[page.answer.rect.bottom]
+    assert "Ask ZettCode to do anything" not in frame.text
+
+    harness.write("A")
+    frame = harness.render()
+    assert page.answer.rect.height == 1
+    assert frame.lines[page.answer.rect.y].strip() == "Answer › A"
+    assert "Enter to send · Esc to cancel" in frame.lines[page.answer.rect.bottom]
+    assert frame.cursor is not None and page.answer.rect.contains(frame.cursor.x, frame.cursor.y)
+
+    draft = "An answer long enough to wrap when the terminal becomes narrower"
+    harness.write(draft[1:])
+    harness.resize(32, 24)
+    frame = harness.render()
+    assert page.rect.bottom == app.app.height
+    assert page.answer.rect.height > 1
+    answer_rows = frame.lines[page.answer.rect.y : page.answer.rect.bottom]
+    assert "".join(answer_rows).rstrip() == f"Answer › {draft}"
+    assert frame.cursor is not None and page.answer.rect.contains(frame.cursor.x, frame.cursor.y)
+
+    harness.resize(80, 24)
+    frame = harness.render()
+    assert page.answer.rect.height == 1
+    assert frame.lines[page.answer.rect.y].rstrip() == f"Answer › {draft}"
+
+    harness.press("enter")
+    event, _ = app.agent.runtime.client.agent.emitted[0]
+    assert event.payload == {"tool_call_id": "call-9", "answer": draft}
+
+
+async def test_a_short_question_panel_keeps_the_answer_visible():
+    app = build_app()
+    harness = _harness(app)
+    harness.resize(80, 7)
+    await _show_request(app, _ask_event(options=tuple(f"choice {n}" for n in range(1, 7))))
+    page = _ask_page(app)
+
+    harness.render()
+    assert page.answer.rect.height == 1
+    harness.write("My answer")
+    frame = harness.render()
+    assert "My answer" in frame.lines[page.answer.rect.y]
+    assert frame.cursor is not None and page.answer.rect.contains(frame.cursor.x, frame.cursor.y)
+
+
+async def test_a_short_question_panel_gives_spare_rows_back_to_the_answer():
+    app = build_app()
+    harness = _harness(app)
+    harness.resize(20, 6)
+    await _show_request(app, _ask_event("What should I call it?", options=()))
+    page = _ask_page(app)
+
+    harness.write("This long answer wraps onto three rows while I type it")
+    frame = harness.render()
+    assert page.preferred_height(20) > page.rect.height
+    assert sum(child.rect.height for child in page.children) == page.rect.height
+    assert page.answer.rect.height > 1
+    assert frame.cursor is not None and page.answer.rect.contains(frame.cursor.x, frame.cursor.y)
+
+
+async def test_a_question_hides_the_composer_without_discarding_its_draft():
+    app = build_app()
+    harness = _harness(app)
+    harness.write("/")
+    assert app.completions.visible
+
+    await _show_request(app, _ask_event(options=()))
+    harness.render()
+    assert app.composer.rect.empty
+    assert not app.completions.visible
+    assert app.app.focused_widget() is _ask_page(app).answer
+
+    harness.press("tab")
+    assert app.composer.text == "/"
+    harness.press("escape")
+    assert "› /" in harness.render().text
+    assert app.app.focused_widget() is app.composer
+
+
+async def test_a_question_ends_the_composer_menu_preview():
+    app = build_app()
+    harness = _harness(app)
+    original = app.app.theme
+    harness.write("/theme ")
+    harness.press("down")
+    assert app.app.theme is not original
+
+    await _show_request(app, _ask_event(options=()))
+    assert app.app.theme is original
+    assert not app.completions.visible
+
+
 async def test_an_empty_answer_is_refused():
     app = build_app()
     harness = _harness(app)
-    # A question with no options has only the answer line, so Enter tries to
-    # send it and has nothing to send.
     await _show_request(app, _ask_event(options=()))
 
     harness.press("enter")
 
     assert app.app.screens.top.name == "ask"
     assert app.agent.runtime.client.agent.emitted == []
+    assert "type an answer first" in harness.render().text
+
+    harness.write("something")
+    assert "type an answer first" not in harness.render().text
 
 
 async def test_escape_declines_the_question_so_the_model_can_carry_on():
