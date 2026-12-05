@@ -106,6 +106,9 @@ def test_owned_vendor_chat_uses_direct_text_and_persists_its_transcript(parts):
         assert sent.status_code == 200, sent.text
         assert backend.direct_sent == [True]
         assert not client.portal.call(backend.inbound, session_id, "wrong-handle", "not our bot").accepted
+        group_reply = client.portal.call(lambda: backend.inbound(session_id, session_id, "Group reply", group="review"))
+        assert group_reply.accepted and group_reply.disposition == "delivered"
+        assert [item["text"] for item in client.get(f"/api/threads/{session_id}").json()["items"]] == ["Review this"]
         assert client.portal.call(backend.inbound, session_id, session_id, "Reviewed").accepted
         while (event := socket.receive_json())["type"] != "inbound":
             if event["type"] == "threads":
