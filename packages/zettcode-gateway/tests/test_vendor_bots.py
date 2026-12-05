@@ -12,7 +12,7 @@ from gateway_fakes import GATEWAY_ID, FakeBackend
 from zettcode.gateway.agents import AgentError, AgentManager, BotSpec
 from zettcode.gateway.app import create_app
 from zettcode.gateway.bots import VendorBots
-from zettcode.gateway.roles import Roles
+from zettcode.gateway.roles import ExternalRole, Roles
 from zettcode.gateway.service import Gateway
 from zettcode.gateway.settings import Settings
 
@@ -45,6 +45,11 @@ def parts(tmp_path, monkeypatch):
     monkeypatch.setattr(AgentManager, "start_bot", lambda manager, *args: start_calls(manager, *args))
     monkeypatch.setattr(AgentManager, "stop_bot", lambda manager, *args: stop_calls(manager, *args))
     monkeypatch.setattr(AgentManager, "running", lambda _: dict(sessions))
+
+    async def close(_manager):
+        sessions.clear()
+
+    monkeypatch.setattr(AgentManager, "close", close)
     return settings, start_calls, stop_calls
 
 
@@ -86,6 +91,53 @@ def test_create_stop_restart_and_delete_owned_vendor_bot(parts):
         assert client.post(f"{URL}/{session_id}/restart").status_code == 404
     assert start.await_count == 2 and stop.await_count == 3
     assert Roles(settings.directory).external_roles() == ()
+
+
+def test_app_restores_only_saved_running_bots(parts):
+    settings, start, _ = parts
+    with client_for(settings) as client:
+        running = client.post(URL, json=form_for(settings)).json()["bot"]["id"]
+        stopped = client.post(URL, json=form_for(settings)).json()["bot"]["id"]
+        assert client.post(f"{URL}/{stopped}/stop").status_code == 200
+    roles = Roles(settings.directory)
+    assert roles.external(running).running is True
+    assert roles.external(stopped).running is False
+    old = "bot-" + "c" * 24
+    roles.add_external(ExternalRole(old, "claude", "Old", BotSpec(settings.roots[0].resolve(), "read")))
+    start.reset_mock()
+    with client_for(settings) as client:
+        assert {row["id"]: row["online"] for row in client.get(URL).json()["bots"]} == {
+            running: True,
+            stopped: False,
+            old: False,
+        }
+    start.assert_awaited_once()
+    assert start.await_args.args[3] == running
+    with client_for(replace(settings, allow_full=False)) as client:
+        assert not any(row["online"] for row in client.get(URL).json()["bots"])
+    start.assert_awaited_once()
+
+
+async def test_restore_rechecks_workspace_and_isolates_start_failures(parts):
+    settings, start, _ = parts
+    roles = Roles(settings.directory)
+    root = settings.roots[0].resolve()
+    out, failed, valid = ("bot-" + name * 24 for name in "abc")
+    for bot, workspace in ((out, root.parent), (failed, root), (valid, root)):
+        roles.add_external(ExternalRole(bot, "codex", "Reviewer", BotSpec(workspace, "read"), running=True))
+    original = start.side_effect
+
+    async def boot(manager, provider, title, session_id, spec):
+        if session_id == failed:
+            raise AgentError("unavailable")
+        return await original(manager, provider, title, session_id, spec)
+
+    start.side_effect = boot
+    bots = VendorBots(Gateway(FakeBackend(), settings), roles)
+    await bots.restore()
+    assert [call.args[3] for call in start.await_args_list] == [failed, valid]
+    assert {bot["id"] for bot in bots.list()["bots"] if bot["online"]} == {valid}
+    assert roles.external(failed).running
 
 
 def test_owned_vendor_chat_uses_direct_text_and_persists_its_transcript(parts):
