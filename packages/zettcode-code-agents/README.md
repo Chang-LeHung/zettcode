@@ -38,7 +38,9 @@ section.
 - With neither `args` nor `resume_args` explicitly set (in the file or the environment), the plugin uses the SDK. By
   default the SDK finds its own local runtime; `bin` or `ZETTCODE_*_BIN` alone overrides that runtime without changing
   mode. An explicit executable is checked when probing the plugin. Authentication and default runtime availability
-  are checked by the SDK at turn time.
+  are checked by the SDK at turn time. For a custom Codex binary, use a current runtime that supports per-tool MCP
+  `approval_mode` (verified with Codex CLI 0.172.0). Older runtimes may reject the configuration or leave the tools
+  blocked by the SDK's non-interactive approval policy. Omit the override to use the SDK-managed runtime.
 - The SDK path supports optional model and system prompt overrides from the embedder. Role instructions are added to
   the vendor's base instructions; Claude uses its Claude Code preset. The SDK path also exposes `list_sessions`,
   `list_groups` and `send_message` over turn-scoped loopback MCP. Direct chat returns the final answer normally; peers

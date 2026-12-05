@@ -229,7 +229,17 @@ async def test_codex_starts_and_resumes_with_the_same_sandbox_and_mcp_url(tmp_pa
         "--config",
         'mcp_servers.zettcode.bearer_token_env_var="ZETTCODE_CODE_AGENTS_MCP_TOKEN"',
     ]
-    assert argv[5:] == ["app-server", "--listen", "stdio://"]
+    assert argv[5:] == [
+        "--config",
+        'mcp_servers.zettcode.tools.list_sessions.approval_mode="approve"',
+        "--config",
+        'mcp_servers.zettcode.tools.list_groups.approval_mode="approve"',
+        "--config",
+        'mcp_servers.zettcode.tools.send_message.approval_mode="approve"',
+        "app-server",
+        "--listen",
+        "stdio://",
+    ]
     assert all(token not in arg for arg in argv)
 
 
@@ -405,6 +415,7 @@ async def test_mcp_tools_use_the_existing_broker_session(monkeypatch):
             assert "Not every message needs a reply" in init.instructions
             listed = await client.list_tools()
             assert {item.name for item in listed.tools} == {"list_sessions", "list_groups", "send_message"}
+            assert set(sdk._MESSAGING_TOOLS) == {item.name for item in listed.tools}
             assert (await client.call_tool("list_sessions", {})).structured_content["self"] == "a"
             assert (await client.call_tool("list_groups", {})).structured_content["groups"][0]["name"] == "review"
             assert (await client.call_tool("send_message", {"message": "hi"})).is_error
