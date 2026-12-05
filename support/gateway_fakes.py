@@ -343,10 +343,10 @@ class FakeBackend(Backend):
             peer = self.peer_list[session_id]
             self.on_message(IncomingMessage(session_id, peer.handle, note, via="agent", hops=2))
 
-    def inbound(self, session_id: str, handle: str, text: str, *, via: str = "agent") -> Receipt:
+    def inbound(self, session_id: str, handle: str, text: str, *, via: str = "agent", group: str = "") -> Receipt:
         """Deliver a message to the gateway, as the broker would."""
         assert self.on_message is not None
-        return self.on_message(IncomingMessage(session_id, handle, text, via=via))
+        return self.on_message(IncomingMessage(session_id, handle, text, via=via, group=group))
 
     # -- stored conversations ---------------------------------------------------------------------
     async def history(self, session_id: str, workspace: str) -> list[Message]:

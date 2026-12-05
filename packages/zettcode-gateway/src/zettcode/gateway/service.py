@@ -1055,6 +1055,9 @@ class Gateway:
                 or runtime.handle != message.sender
             ):
                 return Receipt(False, "no connected gateway-owned bot matches the sender")
+            if message.group:
+                # Group replies are rendered from broker traffic, not from the bot's private inbox.
+                return Receipt(True, disposition="delivered")
         if is_direct_notice(message.text):
             # Said about a turn of ours that ended without an answer: a note in that chat, not a message to be read (the
             # conversation is stored, and a message here would show the line twice). A few are kept: any session can send one.
