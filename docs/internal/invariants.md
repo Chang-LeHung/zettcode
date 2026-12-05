@@ -37,6 +37,12 @@ invariant breaks, not merely that the code is exercised.
 
 | SSH8 | Text reads stream bounded ranges even in logs larger than 16 MiB; oversized lines return a bounded prefix and a `line truncated` hint, which rendering does not count as file content. Images and whole-file editor reads remain size-bounded. Schemas are generated only for the requested operation and cached per extension, never across transports. | done | SSH `test_findings.py::test_large_logs_stream_small_ranges`, `test_long_line_is_bounded_and_can_be_skipped`, `test_only_requested_schema_is_built_and_serial_mode_survives`; app `test_tool_aliases.py::test_long_remote_line_hint_is_not_counted_as_file_content` |
 
+## Gateway bot providers
+
+| # | Invariant (what breaks) | Status | Test |
+| --- | --- | --- | --- |
+| BOTP1 | A gateway-owned vendor bot uses the supplied workspace, permission, model and instructions rather than the legacy roster's defaults. Enabling a custom CLI template cannot silently switch an existing bot off its SDK path. | done | code-agents `test_sdk_agents.py::test_owned_bot_uses_its_saved_settings_and_never_falls_back_to_cli` |
+
 ## Background delegation command
 
 | # | Invariant (what breaks) | Status | Test |

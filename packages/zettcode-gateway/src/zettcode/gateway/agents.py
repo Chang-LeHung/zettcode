@@ -148,6 +148,24 @@ class AgentPlugin(ABC):
         return ""
 
 
+@dataclass(frozen=True, slots=True)
+class BotSpec:
+    """Validated launch settings for a new gateway-owned external bot."""
+
+    workspace: Path
+    permission: str
+    model: str | None = None
+    system_prompt: str | None = None
+
+
+class BotProvider(AgentPlugin):
+    """Opt-in factory for gateway-owned bots, separate from the legacy roster contract."""
+
+    @abstractmethod
+    def create_bot(self, session_id: str, title: str, spec: BotSpec) -> ExternalSession:
+        """Validate the requested settings and return an unconnected session without starting the runtime."""
+
+
 class AgentManager:
     """The plugins this gateway found, and the agents it has started.
 

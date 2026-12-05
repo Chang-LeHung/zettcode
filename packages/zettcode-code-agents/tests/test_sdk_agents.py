@@ -26,8 +26,9 @@ from openai_codex.types import TurnStatus
 
 from zettcode.broker.models import Delivered, GroupDelivered, GroupInfo, Incoming, SendError
 from zettcode.broker.protocol import PeerInfo
-from zettcode.code_agents import CLAUDE, CODEX, CliAgent, ConfigError, messaging, sdk
+from zettcode.code_agents import CLAUDE, CODEX, ClaudeCodeAgent, CliAgent, CodexAgent, ConfigError, messaging, sdk
 from zettcode.code_agents.config import problem, resolve
+from zettcode.gateway.agents import AgentError, BotSpec
 
 PEER = PeerInfo("helper", "helper", "Helper", "", "idle", "zettcode", False)
 
@@ -41,6 +42,54 @@ def local_settings(tmp_path, monkeypatch):
     monkeypatch.setenv("ZETTCODE_CODE_AGENTS_DIR", str(tmp_path))
     monkeypatch.setenv("ZETTCODE_CODE_AGENTS_CWD", str(tmp_path))
     monkeypatch.delenv("ZETTCODE_CODE_AGENTS_TIMEOUT", raising=False)
+
+
+@pytest.mark.parametrize("provider, vendor", [(CodexAgent, "codex"), (ClaudeCodeAgent, "claude")])
+async def test_owned_bot_uses_its_saved_settings_and_never_falls_back_to_cli(tmp_path, monkeypatch, provider, vendor):
+    workspace = tmp_path / "work"
+    workspace.mkdir()
+    config = tmp_path / "config.json"
+    config.write_text('{"permission":"full"}', encoding="utf-8")
+    spec = BotSpec(workspace.resolve(), "read", model="chosen-model", system_prompt="Review only.")
+    factory = provider()
+    agent = factory.create_bot("owned", "Reviewer", spec)
+    run = AsyncMock(return_value=("answer", "vendor-session"))
+    monkeypatch.setattr(sdk, vendor, run)
+    assert await agent._run("hello") == "answer"
+    settings = run.await_args.args[0]
+    assert (settings.cwd, settings.permission) == (spec.workspace, "read")
+    assert run.await_args.kwargs["overrides"] == sdk.Overrides("chosen-model", "Review only.")
+
+    config.write_text(json.dumps({vendor: {"args": "exec {prompt}"}}), encoding="utf-8")
+    with pytest.raises(ConfigError, match="require the vendor SDK"):
+        await agent._run("do not run")
+    with pytest.raises(AgentError, match="require the vendor SDK"):
+        factory.create_bot("restarted", "Reviewer", spec)
+    run.assert_awaited_once()
+
+
+def test_owned_bot_reports_invalid_permission_as_a_bot_setting(tmp_path):
+    with pytest.raises(AgentError, match="bot permission must be full, workspace or read"):
+        CodexAgent().create_bot("owned", "Reviewer", BotSpec(tmp_path.resolve(), "invalid"))
+
+
+async def test_owned_bot_rejects_a_workspace_redirected_after_creation(tmp_path, monkeypatch):
+    workspace = (tmp_path / "workspace").resolve()
+    workspace.mkdir()
+    other = tmp_path / "other"
+    other.mkdir()
+    agent = CodexAgent().create_bot("owned", "Reviewer", BotSpec(workspace, "read"))
+    workspace.rmdir()
+    try:
+        workspace.symlink_to(other, target_is_directory=True)
+    except (NotImplementedError, OSError):
+        pytest.skip("directory symlinks are unavailable")
+
+    run = AsyncMock()
+    monkeypatch.setattr(sdk, "codex", run)
+    with pytest.raises(ConfigError, match="no longer resolves to its approved path"):
+        await agent._run("do not run")
+    run.assert_not_awaited()
 
 
 @pytest.mark.parametrize("overrides", [sdk.Overrides(), sdk.Overrides("gpt-5", "Review only.")])
