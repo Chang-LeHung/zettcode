@@ -70,6 +70,33 @@ zettcode daemon stop <id>
 zettcode daemon spawn --resume <id> --system "你负责构建。改完先跑测试，再宣布完成。"
 ```
 
+## 用 `/swarm` 为任务开群 {#swarm}
+
+```text
+/swarm 评审这次改动，分别检查回归风险和测试覆盖缺口。不要改文件。
+```
+
+一个子任务直接交给 `/bgagent`；同一个目标能拆成几个独立子任务时，用 `/swarm`。当前会话担任队长：新建一个
+[任务群](/zh/guide/messaging#群聊)，启动一到四个各有独立会话的原生 ZettCode daemon，在群里说明目标和计划分工，再逐个
+私聊派单，不靠群广播让所有队友同时开工。派单后立即报告群名、队友 ID 和派发失败，不等任务做完。队友私聊回报结果
+或阻塞，队长再汇总到群里和当前会话。不用预先配常驻机器人，也不用网关。
+
+在可信工作区先运行 `/permission full`：队长需要在 shell 沙箱外启动 daemon，命令不会替你改变权限。队友用 `safe`，
+共用工作树。提示词要求调研、评审不改文件，实施任务最多安排一名队友写入；这些是给模型的指令，不是只读沙箱，也不会
+创建独立 Git worktree。
+
+保持队长会话在线才能接收回报。这里没有持久任务板、自动超时或恢复。队长退出不会停止队友，任务结束后可以用
+`zettcode daemon stop <id>` 停止它们。
+
+### 与其他 coding agent 的团队模式对照
+
+| 工具 | 怎么协作 |
+| --- | --- |
+| ZettCode `/swarm` | 一个任务一个群。队长明确派单和收结果；群聊记录进展，不负责调度。 |
+| [Claude Code Agent Teams](https://code.claude.com/docs/en/agent-teams) | 队友能直接沟通，也能从带依赖关系的共享任务列表里认领工作。`/swarm` 没有共享任务板或自动认领。 |
+| [Codex Multi-Agent](https://github.com/openai/codex/tree/main/codex-rs/core/src/tools/handlers/multi_agents_v2) | 父会话用专用工具启动子线程、发消息、等待或中断。`/swarm` 复用常规 daemon 和群聊工具，派完单就返回。 |
+| [oh-my-claudecode `/team`](https://github.com/Yeachan-Heo/oh-my-claudecode/blob/main/skills/team/SKILL.md) | 有规划、执行、验证和限次修复阶段。`/swarm` 要求队长汇总证据，但不强制这些阶段，也不自动重试失败的子任务。 |
+
 ## 和它说话
 
 在提示里用 `@` 点它的名字，或者由另一个会话的模型用 `send_message(to="<id>", message="...")` 发送。

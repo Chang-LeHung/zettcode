@@ -29,6 +29,7 @@ dependencies = [
 # A plain command plugin: every front end loads it, and it only returns a turn preset.
 [project.entry-points."zettcode.plugin"]
 bgagent = "zettcode.commands.bgagent:BackgroundAgent"
+swarm = "zettcode.commands.swarm:Swarm"
 
 # A part of the program, not a plugin: the `[tool.zettcode] plugin = true` marker is what the plugin release line looks for.
 # Read only by a process with a screen: the SDK and the server never look at this group.

@@ -591,8 +591,10 @@ def rows_and_commands(
     commandline = CommandLine()
     commandline.activate(ctx)
     from zettcode.commands.bgagent import BackgroundAgent
+    from zettcode.commands.swarm import Swarm
 
     BackgroundAgent().activate(ctx)
+    Swarm().activate(ctx)
     for region, side, builder in extra:
         getattr(ctx.tui, f"register_{region}_{side}")(builder)
     for region, side, name, builder in override:
@@ -1374,6 +1376,26 @@ async def test_bgagent_runs_the_daemon_handoff_as_a_turn():
     assert f"{CodeReview.command()} spawn --name BG_NAME --permission" in read
     assert read.endswith("implement a cache and test it")
     assert "`/bgagent`" in help_text(app.commands)
+
+
+async def test_swarm_runs_task_group_handoff():
+    app = build_app([])
+    harness = _harness(app)
+    await _type_command(app, harness, "/permission full")
+    typed = "/swarm review the changes"
+
+    await _type_command(app, harness, typed)
+
+    assert any(entry.kind == "user" and entry.text == typed for entry in app.transcript.entries)
+    read = _text_of(app.agent.runtime.client.messages[-1])
+    assert read.startswith(f"{typed}\n\nCoordinate a team")
+    assert "manage_group" in read and "--permission safe" in read
+    assert read.endswith("review the changes")
+    help_page = help_text(app.commands)
+    assert "`/swarm` — Create a fresh task group and start up to four ZettCode daemons" in help_page
+    assert "assigns work privately, returns after dispatch" in help_page
+    assert "Requires full shell access for the lead; workers run at safe" in help_page
+    assert "Usage: `/swarm <task>`" in help_page
 
 
 async def test_code_review_runs_a_turn_that_asks_for_a_review_of_the_change():
@@ -10220,7 +10242,7 @@ async def test_every_command_the_shell_runs_beside_a_request_is_one_that_cannot_
         "/title",
         "/usage",
     ]
-    assert queued == ["/bgagent", "/btw", "/code-review"]
+    assert queued == ["/bgagent", "/btw", "/code-review", "/swarm"]
     # What a running request is built on stays out: the transcript it writes into, the session, and the window
     # its compaction is sized to.
     assert {

@@ -29,6 +29,7 @@
 | `/btw` | 问一件只在当场回答、不进入对话的事。 | `/btw 这里的幂等是什么意思？` |
 | `/code-review` | 评审尚未提交的改动；文字说明重点看什么。 | `/code-review 检查错误处理` |
 | `/bgagent` | 把任务交给[后台 daemon](/zh/guide/daemons#delegate-from-the-conversation)。 | `/bgagent 实现缓存并补测试` |
+| `/swarm` | 新建[任务群](/zh/guide/daemons#swarm)，派给最多四个后台智能体并汇总回报。 | `/swarm 评审网关改动的回归风险` |
 | `/bash` | 在工作区里打开一个全屏 shell。见[下文](#bash)。 | `/bash git status` |
 | `/theme` | 选择配色，菜单里会预览每一套。 | `/theme nord` |
 | `/pet` | 选择对话上方的宠物。 | `/pet whale` |
@@ -50,8 +51,8 @@
 
 多数命令要等手上的请求结束。这些不用等：`/help`、`/plugins`、`/context`、`/usage`、`/theme` 只是展示，
 `/bash` 跑的是你自己的命令，`/title` 写的名字没有人在读，`/permission`、`/effort` 和 `/model` 改的是下一个
-请求要用的东西。`/quit` 不等回答，`/btw`、`/code-review` 和 `/bgagent` 排队等轮到它。`/new`、`/clear`、`/resume`、
-`/fork`、`/rewind`、`/compact`、`/export` 和 `/config` 会回答 “busy”。
+请求要用的东西。`/quit` 不等回答，`/btw`、`/code-review`、`/bgagent` 和 `/swarm` 排队等轮到它。`/new`、`/clear`、
+`/resume`、`/fork`、`/rewind`、`/compact`、`/export` 和 `/config` 会回答 “busy”。
 
 ### 回退对话 {#rewind}
 

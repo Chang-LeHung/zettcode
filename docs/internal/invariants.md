@@ -42,6 +42,7 @@ invariant breaks, not merely that the code is exercised.
 | # | Invariant (what breaks) | Status | Test |
 | --- | --- | --- | --- |
 | BG1 | `/bgagent` is a plain turn preset in both terminal and headless clients, queued behind a running request. Its handler starts no process: it preserves the task and returns instructions for a daemon handoff. The prompt explicitly sets `full` or `safe` (with `ask` mapped to `safe`); denied or unknown levels start no turn, and an empty task is refused. | done | commands `test_bgagent.py`; app `test_zettcode_app.py::test_bgagent_runs_the_daemon_handoff_as_a_turn`; server `test_sdk_plugins.py::test_the_commands_a_front_end_without_a_screen_can_run`; `test_structure.py::test_the_suites_list_of_the_agents_plugins_is_what_the_sdk_publishes` |
+| BG2 | `/swarm` queues a turn asking the current agent to create a fresh group, start native `safe` workers and assign work privately. The handler starts no process and refuses levels other than `full` rather than bypassing the sandbox. | done | commands `test_swarm.py`; app `test_zettcode_app.py::test_swarm_runs_task_group_handoff`; server `test_sdk_plugins.py::test_the_commands_a_front_end_without_a_screen_can_run` |
 
 ## Terminal and rendering
 
