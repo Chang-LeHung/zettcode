@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
+import re
 import secrets
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
@@ -36,6 +37,14 @@ MAX_AGENTS = 64
 
 #: Where the gateway keeps which agents it was asked to run, in its own folder.
 ROSTER_FILE = "agents.json"
+
+#: This namespace is reserved for gateway-owned external bots, never for the legacy roster.
+BOT_ID = re.compile(r"bot-[a-f0-9]{24}")
+
+
+def new_bot_id() -> str:
+    return f"bot-{secrets.token_hex(12)}"
+
 
 #: The largest avatar a plugin may contribute, encoded as a data URL.
 MAX_AVATAR = 300_000
@@ -226,7 +235,7 @@ class AgentManager:
         roster = self._roster()
         self._unstartable &= roster.keys()
         for session_id, entry in roster.items():
-            if session_id in self._running or session_id in self._starting:
+            if BOT_ID.fullmatch(session_id) or session_id in self._running or session_id in self._starting:
                 continue
             try:
                 await self._start(entry["kind"], entry["title"], session_id, restoring=True)
@@ -273,7 +282,11 @@ class AgentManager:
         What a page lists as its own, so that a stopped agent stays in the list (offline, with its name) and can be
         started again. An entry whose plugin is gone is not listed: nothing here could start it.
         """
-        return {key: dict(entry) for key, entry in self._kept.items() if entry["kind"] in self._plugins}
+        return {
+            key: dict(entry)
+            for key, entry in self._kept.items()
+            if entry["kind"] in self._plugins and not BOT_ID.fullmatch(key)
+        }
 
     def kind_of(self, session_id: str) -> str:
         """Return the plugin type of an agent this gateway runs or was asked to keep, or an empty string.
@@ -281,11 +294,15 @@ class AgentManager:
         An agent on the roster that is not running (its broker was away, or it was never brought back) still has a
         type, which is what lets a page offer to start it again.
         """
-        return self._kinds.get(session_id) or self._kept.get(session_id, {}).get("kind", "")
+        return self._kinds.get(session_id) or self._legacy_entry(session_id).get("kind", "")
 
     def title_of(self, session_id: str) -> str:
         """Return the title an agent on the roster was given, or an empty string."""
-        return self._kept.get(session_id, {}).get("title", "")
+        return self._legacy_entry(session_id).get("title", "")
+
+    def _legacy_entry(self, session_id: str) -> dict[str, str]:
+        # Keep reserved entries untouched on disk, but never use them as live metadata.
+        return {} if BOT_ID.fullmatch(session_id) else self._kept.get(session_id, {})
 
     def running(self) -> dict[str, ExternalSession]:
         """Return the agents this gateway started, by session id."""
@@ -301,6 +318,8 @@ class AgentManager:
         if plugin is None:
             raise AgentError(f"there is no external agent type {kind!r}")
         session_id = session_id or f"web-{secrets.token_hex(6)}"
+        if BOT_ID.fullmatch(session_id):
+            raise AgentError("that ID is reserved for a gateway-owned bot")
         if session_id in self._starting:
             # The keeper (or another request) is bringing this one up right now: wait for that rather than refuse.
             await self._starting[session_id].wait()
@@ -321,7 +340,25 @@ class AgentManager:
         self._write_roster(roster)
         return session
 
-    async def _start(self, kind: str, title: str, session_id: str, *, restoring: bool = False) -> ExternalSession:
+    async def start_bot(self, kind: str, title: str, session_id: str, spec: BotSpec) -> ExternalSession:
+        """Ensure a validated owned bot is running without touching the legacy roster.
+
+        A running bot is returned unchanged; stop it first to apply a different launch spec.
+        """
+        if not BOT_ID.fullmatch(session_id):
+            raise AgentError("invalid gateway-owned bot ID")
+        while session_id in self._starting:
+            await self._starting[session_id].wait()
+        running = self._running.get(session_id)
+        if running is not None:
+            if self._kinds[session_id] != kind:
+                raise AgentError(f"the owned bot {session_id!r} runs as another type, not {kind!r}")
+            return running
+        return await self._start(kind, title, session_id, spec=spec)
+
+    async def _start(
+        self, kind: str, title: str, session_id: str, *, restoring: bool = False, spec: BotSpec | None = None
+    ) -> ExternalSession:
         plugin = self._plugins.get(kind)
         if plugin is None:
             raise AgentError(f"there is no external agent type {kind!r}")
@@ -333,18 +370,38 @@ class AgentManager:
             raise AgentError(f"a gateway may run at most {MAX_AGENTS} external agents")
         # Before anything is registered: a session that connects cannot be told from a working one by the broker, and a
         # roster entry for one that cannot run would be brought back every few seconds for nothing.
-        reason = _probe(plugin)
-        if reason:
-            raise AgentError(reason)
+        if spec is None:
+            reason = _probe(plugin)
+            if reason:
+                raise AgentError(reason)
         session: ExternalSession | None = None
         # Held across the awaits below: the keeper and a page may both ask for the same id, and the second must see it.
         self._starting[session_id] = asyncio.Event()
         try:
-            session = plugin.create(session_id, title or plugin.title or kind)
+            title = title or plugin.title or kind
+            if spec is None:
+                session = plugin.create(session_id, title)
+            elif isinstance(plugin, BotProvider):
+                session = plugin.create_bot(session_id, title, spec)
+            else:
+                raise AgentError(f"{kind!r} does not support gateway-owned bots")
             await session.connect()
             if restoring and session_id not in self._roster():
                 # Removed while it was coming up: the page was told it is gone, so it must not come up behind it.
                 raise AgentError(f"the external agent {session_id!r} was removed while it was starting")
+        except asyncio.CancelledError:
+            if session is not None:
+                # Keep the ID reserved until the connection closes, even if shutdown cancels us again.
+                closing = asyncio.create_task(session.close())
+                while not closing.done():
+                    # Unlike awaiting the task directly, cancelling this wait does not cancel the close.
+                    try:
+                        await asyncio.wait({closing})
+                    except asyncio.CancelledError:
+                        continue
+                if not closing.cancelled() and (error := closing.exception()) is not None:
+                    logger.error("agents.cancelled_start_close_failed", exc_info=error, extra={"session": session_id})
+            raise
         except Exception as error:  # noqa: BLE001 - every failure becomes a GatewayError sentence at the API edge
             if session is not None:
                 await session.close()
@@ -361,10 +418,9 @@ class AgentManager:
         An agent that is being started right now (by the keeper or a page) is waited for first, so that it is the
         running one that is stopped and forgotten, and not one that comes up behind the removal.
         """
-        if session_id in self._starting:
-            await self._starting[session_id].wait()
-        session = self._running.pop(session_id, None)
-        self._kinds.pop(session_id, None)
+        if BOT_ID.fullmatch(session_id):
+            return False
+        session = await self._take_running(session_id)
         roster = self._roster()
         kept = roster.pop(session_id, None) is not None
         if kept:
@@ -373,6 +429,22 @@ class AgentManager:
             return kept
         await session.close()
         return True
+
+    async def stop_bot(self, session_id: str) -> bool:
+        """Stop an owned bot without changing its persisted spec or the legacy roster."""
+        if not BOT_ID.fullmatch(session_id):
+            return False
+        session = await self._take_running(session_id)
+        if session is None:
+            return False
+        await session.close()
+        return True
+
+    async def _take_running(self, session_id: str) -> ExternalSession | None:
+        if session_id in self._starting:
+            await self._starting[session_id].wait()
+        self._kinds.pop(session_id, None)
+        return self._running.pop(session_id, None)
 
     async def close(self) -> None:
         """Stop every agent this manager started; the roster stays, so the next start brings them back."""

@@ -26,7 +26,7 @@ settings the running gateway had unless you pass a flag.
 | `--host 0.0.0.0` | Requires a token. The page is plain HTTP: put it behind TLS. |
 | `--read-token` | A second token that can read everything and change nothing. Requires a full-access token as well. |
 | `-r`, `--root` | Limits where a daemon may be started. |
-| `--no-full` | Refuses daemons at the `full` shell level. |
+| `--no-full` | Refuses daemons at the `full` shell level and prevents starting gateway-owned Codex and Claude Code bots, whose permission modes do not provide the same sandbox guarantees. |
 
 Give the read-only token to someone who should watch the work, not steer it. The desktop and Android apps load this
 page at its own origin, so they need no extra setting.

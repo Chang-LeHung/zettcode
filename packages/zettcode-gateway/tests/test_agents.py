@@ -2,11 +2,22 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import pathlib
 
 import pytest
 
-from zettcode.gateway.agents import AgentError, AgentManager, AgentPlugin, avatar_data
+from zettcode.gateway.agents import (
+    ROSTER_FILE,
+    AgentError,
+    AgentManager,
+    AgentPlugin,
+    BotProvider,
+    BotSpec,
+    avatar_data,
+    new_bot_id,
+)
 
 
 class FakeSession:
@@ -42,6 +53,132 @@ class FakePlugin(AgentPlugin):
         session = FakeSession(session_id, title)
         self.created.append(session)
         return session
+
+
+class FakeBotProvider(FakePlugin, BotProvider):
+    name = "codex"
+
+    def probe(self) -> str:
+        return "the legacy defaults cannot run"
+
+    def create_bot(self, session_id, title, spec):
+        self.spec = spec
+        return super().create(session_id, title)
+
+
+async def test_owned_bot_is_isolated_from_the_legacy_roster(tmp_path):
+    plugin = FakeBotProvider()
+    session_id = new_bot_id()
+    roster = tmp_path / ROSTER_FILE
+    saved = json.dumps({session_id: {"kind": "codex", "title": "legacy"}})
+    roster.write_text(saved, encoding="utf-8")
+    manager = AgentManager(tmp_path, [plugin])
+    assert await manager.restore() == []
+    assert session_id not in manager.kept() and not plugin.created
+    assert manager.kind_of(session_id) == manager.title_of(session_id) == ""
+    with pytest.raises(AgentError, match="reserved"):
+        await manager.create("codex", "legacy", session_id)
+    spec = BotSpec(tmp_path, "read")
+    session = await manager.start_bot("codex", "owned", session_id, spec)
+    assert plugin.spec == spec and session.title == "owned"
+    assert not await manager.remove(session_id)
+    assert not session.closed
+    assert await manager.stop_bot(session_id)
+    assert session.closed and manager.running() == {}
+    assert roster.read_text(encoding="utf-8") == saved
+
+
+async def test_overlapping_owned_bot_starts_share_one_session(tmp_path):
+    connecting = asyncio.Event()
+    ready = asyncio.Event()
+
+    class SlowBot(FakeBotProvider):
+        def create_bot(self, session_id, title, spec):
+            session = super().create_bot(session_id, title, spec)
+
+            async def connect():
+                connecting.set()
+                await ready.wait()
+
+            session.connect = connect
+            return session
+
+    plugin = SlowBot()
+    manager = AgentManager(tmp_path, [plugin])
+    session_id = new_bot_id()
+    spec = BotSpec(tmp_path, "read")
+    first = asyncio.create_task(manager.start_bot("codex", "owned", session_id, spec))
+    await asyncio.wait_for(connecting.wait(), timeout=2)
+    second = asyncio.create_task(manager.start_bot("codex", "owned", session_id, spec))
+    await asyncio.sleep(0)
+    ready.set()
+    assert await asyncio.wait_for(asyncio.gather(first, second), timeout=2) == plugin.created * 2
+    assert len(plugin.created) == 1
+    with pytest.raises(AgentError, match="runs as another type"):
+        await manager.start_bot("claude", "owned", session_id, spec)
+    await manager.close()
+
+
+@pytest.mark.parametrize(
+    ("kind", "owned_id", "reason"),
+    [
+        ("echo", False, "invalid gateway-owned bot ID"),
+        ("echo", True, "does not support"),
+        ("missing", True, "no external agent type"),
+    ],
+)
+async def test_owned_bot_start_rejects_legacy_ids_and_unsupported_providers(tmp_path, kind, owned_id, reason):
+    plugin = FakePlugin()
+    manager = AgentManager(tmp_path, [plugin])
+    session_id = new_bot_id() if owned_id else "legacy-id"
+    with pytest.raises(AgentError, match=reason):
+        await manager.start_bot(kind, "owned", session_id, BotSpec(tmp_path, "read"))
+    legacy = await manager.create("echo", "legacy", "legacy-id")
+    assert not await manager.stop_bot("legacy-id") and not legacy.closed
+    await manager.close()
+
+
+async def test_cancelled_bot_start_closes_the_connection(tmp_path):
+    started = asyncio.Event()
+    blocked = asyncio.Event()
+    closing = asyncio.Event()
+    finish_close = asyncio.Event()
+
+    class SlowBot(FakeBotProvider):
+        def create_bot(self, session_id, title, spec):
+            session = super().create_bot(session_id, title, spec)
+
+            async def connect():
+                started.set()
+                await blocked.wait()
+
+            async def close():
+                closing.set()
+                await finish_close.wait()
+                session.closed = True
+
+            session.connect = connect
+            session.close = close
+            return session
+
+    plugin = SlowBot()
+    manager = AgentManager(tmp_path, [plugin])
+    session_id = new_bot_id()
+    spec = BotSpec(tmp_path, "read")
+    task = asyncio.create_task(manager.start_bot("codex", "owned", session_id, spec))
+    await asyncio.wait_for(started.wait(), timeout=2)
+    task.cancel()
+    await asyncio.wait_for(closing.wait(), timeout=2)
+    task.cancel()
+    await asyncio.sleep(0)
+    assert not task.done()
+    finish_close.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert plugin.created[0].closed and not manager.running()
+    blocked.set()
+    assert await manager.start_bot("codex", "owned", session_id, spec) is plugin.created[1]
+    await manager.close()
 
 
 async def test_a_manager_starts_lists_and_removes_one_agent(tmp_path: pathlib.Path):

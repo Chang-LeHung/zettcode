@@ -25,7 +25,7 @@ zettcode restart all             # broker 和 gateway 按正确顺序一起重�
 | `--host 0.0.0.0` | 必须有 token。页面是明文 HTTP：请放在 TLS 后面。 |
 | `--read-token` | 第二个 token：可以查看，但不能修改。必须同时配置一个完整访问权限的 token。 |
 | `-r`、`--root` | 限定 daemon 可以在哪些目录里启动。 |
-| `--no-full` | 不允许以 `full` shell 级别启动 daemon。 |
+| `--no-full` | 禁止以 `full` shell 级别启动 daemon，也禁止启动网关创建的 Codex 和 Claude Code 机器人，因为厂商权限模式不能提供同等的沙箱保证。 |
 
 只读 token 交给只需要看、不需要操控的人。桌面端和安卓端在网关自己的 origin 上加载这个页面，不需要额外设置。
 
