@@ -218,9 +218,13 @@ test("a group name is what the broker accepts: letters of any script, digits, - 
   for (const bad of ["", "-lead", "_x", "two words", "a".repeat(41), "#review"]) assert.ok(!GROUP_NAME.test(bad), bad);
 });
 
-test("a session may join a group unless it is an external agent: a program that registered as external, or one the gateway runs for a plugin", () => {
-  assert.ok(canJoinGroup({ kind: "session" }));
-  assert.ok(canJoinGroup({ kind: "daemon" }));
-  assert.ok(!canJoinGroup({ kind: "external" }));
-  assert.ok(!canJoinGroup({ kind: "session", agent: "claude" }), "a plugin agent the broker lists as an ordinary session is still an agent");
+test("only online, group-capable owned bots are offered among external sessions", () => {
+  assert.ok(canJoinGroup({ kind: "session", online: true }));
+  assert.ok(canJoinGroup({ kind: "daemon", online: true }));
+  assert.ok(!canJoinGroup({ kind: "external", online: true }));
+  assert.ok(!canJoinGroup({ kind: "session", agent: "claude", online: true }));
+  const owned = { kind: "external", provider: "claude", group_eligible: true, online: true } as const;
+  assert.ok(canJoinGroup(owned));
+  assert.ok(!canJoinGroup({ ...owned, online: false }));
+  assert.ok(!canJoinGroup({ ...owned, group_eligible: false }));
 });

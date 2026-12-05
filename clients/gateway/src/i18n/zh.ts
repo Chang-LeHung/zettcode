@@ -74,7 +74,7 @@ export const ZH: Record<string, string> = {
   Invited: "已邀请",
   "Invite to #{name}": "邀请加入 #{name}",
   "Search sessions": "搜索会话",
-  "No other session can be invited. External agents cannot join a group yet.": "没有其他可邀请的会话。外部智能体暂时不能加入群组。",
+  "No other session can be invited.": "没有其他可邀请的会话。",
   "Joining…": "加入中…",
   "You are not in this group. You can read it; join to write.": "你不在这个群里。你可以阅读，加入后即可发言。",
   "from you": "你发出的",

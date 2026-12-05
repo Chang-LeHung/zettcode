@@ -18,6 +18,8 @@ export interface VendorBotForm {
 
 export interface Thread {
   provider?: VendorProvider;
+  /** This owned bot's provider supports group chat. It must also be online to be added. */
+  group_eligible?: boolean;
   id: string;
   kind: Kind;
   name: string;

@@ -49,6 +49,12 @@ page at its own origin, so they need no extra setting.
 - **Dashboard** shows requests, token usage, and cache hit rates from saved conversations. The Daemons view also
   shows context usage. From a group chat you can check the group’s totals and restart stopped daemons.
 
+## Add a bot to a group
+
+Select an online bot when creating a group, or use **Invite** in the group's member list. Codex and Claude Code bots
+run a turn for messages you send from their gateway. They can choose to post a reply, but another bot's group message
+does not start a turn. Stopping a bot does not remove it from the group; use the member list to remove it.
+
 ## Recover the bot registry {#recover-the-role-registry}
 
 The gateway keeps its bots' session IDs in `roles.json` in its own directory (`~/.zettcode/gateway` by default,

@@ -24,11 +24,18 @@ from openai_codex import ApprovalMode, InvalidParamsError, Sandbox
 from openai_codex.client import CodexClient
 from openai_codex.types import TurnStatus
 
+from zettcode.broker.files import Note, write_note
 from zettcode.broker.models import Delivered, GroupDelivered, GroupInfo, Incoming, SendError
-from zettcode.broker.protocol import PeerInfo
+from zettcode.broker.protocol import PROTOCOL_VERSION, PeerInfo
+from zettcode.broker.server import Broker
 from zettcode.code_agents import CLAUDE, CODEX, ClaudeCodeAgent, CliAgent, CodexAgent, ConfigError, messaging, sdk
 from zettcode.code_agents.config import problem, resolve
-from zettcode.gateway.agents import AgentError, BotSpec
+from zettcode.gateway.agents import AgentError, AgentManager, BotSpec
+from zettcode.gateway.bots import VendorBots
+from zettcode.gateway.external_backend import ExternalBackend
+from zettcode.gateway.roles import Roles
+from zettcode.gateway.service import Gateway
+from zettcode.gateway.settings import Settings
 
 PEER = PeerInfo("helper", "helper", "Helper", "", "idle", "zettcode", False)
 
@@ -66,6 +73,78 @@ async def test_owned_bot_uses_its_saved_settings_and_never_falls_back_to_cli(tmp
     with pytest.raises(AgentError, match="require the vendor SDK"):
         factory.create_bot("restarted", "Reviewer", spec)
     run.assert_awaited_once()
+
+
+@pytest.mark.parametrize("provider", [CodexAgent, ClaudeCodeAgent])
+async def test_owned_group_bot_only_starts_turns_for_the_gateway_user(provider, tmp_path, monkeypatch):
+    spec = BotSpec(tmp_path.resolve(), "read", gateway_id=PEER.session_id)
+    agent = provider().create_bot("owned", "Reviewer", spec)
+    execute = AsyncMock(return_value="final text")
+    broadcast = AsyncMock()
+    reply = AsyncMock()
+    monkeypatch.setattr(agent, "_execute", execute)
+    monkeypatch.setattr(agent, "set_status", AsyncMock())
+    monkeypatch.setattr(agent, "send_group", broadcast)
+    monkeypatch.setattr(agent, "reply", reply)
+    human = Incoming(replace(PEER, kind="external"), "review this", 1, "external", group="review")
+    other = replace(PEER, session_id="another-session")
+    for message in (replace(human, sender=other), replace(human, sender=replace(other, kind="external"))):
+        receipt = agent._start_turn(message)
+        assert not receipt.accepted and not receipt.busy
+    assert not agent._turns
+    assert agent._start_turn(human).accepted
+    await asyncio.gather(*agent._turns)
+    execute.assert_awaited_once()
+    assert execute.await_args.args[2] == human
+    broadcast.assert_not_awaited()
+    reply.assert_not_awaited()
+
+
+async def test_gateway_group_send_starts_a_vendor_turn_over_the_real_broker(tmp_path, monkeypatch):
+    directory = tmp_path / "broker"
+    monkeypatch.setenv("ZETTCODE_BROKER_DIR", str(directory))
+    monkeypatch.setattr(sdk, "_binary", lambda _: "codex")
+    turned = asyncio.Event()
+    turns = []
+
+    async def execute(agent, prompt, _plan, message):
+        assert message.group == "review" and message.via == "external"
+        assert message.sender.session_id == gateway.backend.gateway_id
+        turns.append((agent.session_id, prompt))
+        if len(turns) == 2:
+            turned.set()
+        return "final text"
+
+    monkeypatch.setattr(CliAgent, "_execute", execute)
+    settings = Settings(directory=tmp_path / "gateway", roots=(tmp_path,), allow_full=True)
+    roles = Roles(settings.directory)
+    agents = AgentManager(settings.directory, [CodexAgent()])
+    gateway = Gateway(ExternalBackend(settings.directory), settings, agents=agents, roles=roles)
+    broker = Broker("test-secret", idle_exit=60)
+    try:
+        port = await broker.start()
+        write_note(directory, Note(pid=os.getpid(), port=port, token="test-secret", version=PROTOCOL_VERSION))
+        await gateway.start(watch=False)
+        try:
+            bots = VendorBots(gateway, roles)
+            bot_ids = []
+            for name in ("Reviewer", "Second reviewer"):
+                bot = await bots.create({"provider": "codex", "name": name, "workspace": str(tmp_path)})
+                bot_ids.append(bot["bot"]["id"])
+            await gateway.create_group("review", bot_ids)
+            first, second = (agents.running()[session_id] for session_id in bot_ids)
+            # A vendor post still reaches the gateway, but cannot start the other vendor's turn.
+            delivery = await first.send_group("review", "bot update")
+            assert delivery.failed == ((second.handle, "rejected"),)
+            assert not turns
+            sent = await gateway.send_group("review", "review this")
+            assert {item["to"] for item in sent["delivered"]} == {first.handle, second.handle}
+            await asyncio.wait_for(turned.wait(), timeout=3)
+            assert sorted(turns) == sorted((session_id, "review this") for session_id in bot_ids)
+        finally:
+            await gateway.close()
+    finally:
+        await broker.aclose()
 
 
 def test_owned_bot_reports_invalid_permission_as_a_bot_setting(tmp_path):

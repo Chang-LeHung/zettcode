@@ -154,7 +154,12 @@ class CliAgent(ExternalSession):
         self._process: asyncio.subprocess.Process | None = None
 
     def _start_turn(self, message: Incoming) -> Receipt:
-        """Answer the broker now and run one CLI turn on a task."""
+        """Answer the broker now and run one turn on a task."""
+        if self._spec is not None and message.group:
+            gateway_id = self._spec.gateway_id
+            if not gateway_id or message.sender.session_id != gateway_id:
+                # The gateway and vendor peers all send via=external. Only the gateway may trigger a group turn.
+                return Receipt(False, reason=f"{self.title} only takes group prompts from its gateway's chat")
         if message.images:
             # A headless CLI has nowhere to put a picture, and one dropped without a word would look like it was seen.
             return Receipt(False, reason=f"{self.title} cannot take pictures")
@@ -429,6 +434,7 @@ CLAUDE = Tool(
 
 
 class _VendorBotProvider(BotProvider):
+    gateway_groups = True
     source: Tool
 
     def probe(self) -> str:

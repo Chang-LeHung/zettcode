@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock
 import pytest
 from starlette.testclient import TestClient
 
-from gateway_fakes import FakeBackend
+from gateway_fakes import GATEWAY_ID, FakeBackend
 from zettcode.gateway.agents import AgentError, AgentManager, BotSpec
 from zettcode.gateway.app import create_app
 from zettcode.gateway.bots import VendorBots
@@ -32,7 +32,8 @@ def parts(tmp_path, monkeypatch):
     sessions = {}
 
     async def start(_manager, provider, title, session_id, spec):
-        assert Roles(settings.directory).external(session_id).spec == spec
+        assert Roles(settings.directory).external(session_id).spec == replace(spec, gateway_id="")
+        assert spec.gateway_id == GATEWAY_ID
         session = SimpleNamespace(connected=True, handle=session_id)
         sessions[session_id] = session
         return session
@@ -74,7 +75,7 @@ def test_create_stop_restart_and_delete_owned_vendor_bot(parts):
             "codex",
             "Reviewer",
             session_id,
-            BotSpec(settings.roots[0].resolve(), "read", "chosen", "Review only."),
+            BotSpec(settings.roots[0].resolve(), "read", "chosen", "Review only.", gateway_id=GATEWAY_ID),
         )
         assert client.post(f"{URL}/{session_id}/stop").json()["bot"]["online"] is False
     with client_for(settings) as client:
@@ -120,6 +121,35 @@ def test_owned_vendor_chat_uses_direct_text_and_persists_its_transcript(parts):
         assert [item["text"] for item in chat["items"]] == ["Review this", "Reviewed"]
         assert client.delete(f"{URL}/{session_id}").status_code == 200
         assert client.get(f"/api/threads/{session_id}").status_code == 404
+
+
+def test_only_matching_online_owned_bots_with_group_support_can_be_added(parts, monkeypatch):
+    settings, _, _ = parts
+    backend = FakeBackend()
+    monkeypatch.setattr(AgentManager, "supports_gateway_groups", lambda _, provider: provider == "codex")
+    with client_for(settings, backend) as client:
+        session_id = client.post(URL, json=form_for(settings)).json()["bot"]["id"]
+        assert client.post("/api/groups", json={"name": "review", "members": [session_id]}).status_code == 409
+        client.portal.call(lambda: backend.add_peer(session_id, "wrong-handle", kind="external", direct=True))
+        assert client.post("/api/groups", json={"name": "review", "members": [session_id]}).status_code == 409
+        client.portal.call(lambda: backend.add_peer(session_id, session_id, kind="external", direct=True))
+        client.portal.call(lambda: backend.add_peer("other", "other", kind="external", direct=True))
+        assert client.post("/api/groups", json={"name": "review", "members": [session_id, "other"]}).status_code == 400
+        response = client.post("/api/groups", json={"name": "review", "members": [session_id]})
+        assert response.status_code == 200, response.text
+        assert response.json()["members"] == [GATEWAY_ID, session_id]
+        assert client.post("/api/groups", json={"name": "team"}).status_code == 200
+        invite = "/api/groups/team/members"
+        read_headers = {"Authorization": "Bearer read-secret"}
+        assert client.post(invite, json={"member": session_id}, headers=read_headers).status_code == 403
+        assert client.post(invite, json={"member": session_id}).status_code == 200
+        assert backend.invited == [("team", session_id)]
+        assert client.get(f"/api/threads/{session_id}").json()["thread"]["group_eligible"]
+        assert client.post(f"{URL}/{session_id}/stop").status_code == 200
+        assert client.post(invite, json={"member": session_id}).status_code == 409
+        assert client.delete(f"{invite}/{session_id}").status_code == 200
+        assert client.delete(f"{URL}/{session_id}").status_code == 200
+        assert client.post(invite, json={"member": session_id}).status_code == 400
 
 
 def test_vendor_bot_requires_a_workspace(parts):

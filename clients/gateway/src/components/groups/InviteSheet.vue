@@ -16,7 +16,6 @@ const wanted = computed(() => query.value.trim().toLowerCase());
 const matches = (...fields: string[]): boolean =>
   !wanted.value || fields.some((field) => field.toLowerCase().includes(wanted.value));
 
-// An external agent is not offered: two of them in a group would answer each other without end.
 const sessions = computed(() =>
   lobby.threads.filter(
     (thread) => canJoinGroup(thread) && !held.value.has(thread.id) && matches(thread.name, thread.title, thread.handle),
@@ -54,7 +53,7 @@ async function invite(id: string): Promise<void> {
     </template>
 
     <div v-if="empty" class="empty">
-      {{ query.trim() ? t("Nothing matches") : t("No other session can be invited. External agents cannot join a group yet.") }}
+      {{ query.trim() ? t("Nothing matches") : t("No other session can be invited.") }}
     </div>
   </div>
 </template>

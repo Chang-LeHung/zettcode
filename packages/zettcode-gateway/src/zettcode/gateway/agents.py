@@ -4,9 +4,8 @@ A plugin is a class under the ``zettcode.gateway.external`` entry-point group. I
 :class:`~zettcode.broker.external.ExternalSession`; the gateway starts it, and the broker lists it like any other
 session. The plugin runs in the gateway process, so only installed, trusted code is loaded.
 
-An agent may register as ``kind="external"`` or as the trusted ``kind="zettcode"``. The gateway does not put one in a
-group (two of them would answer each other), so the manager has no group to join; ``ExternalSession.join_group`` stays
-on the contract for when that is lifted.
+Legacy agents may register as ``kind="external"`` or as the trusted ``kind="zettcode"``. The gateway does not add
+legacy agents to groups. Owned providers may opt in if they implement the gateway-only group trigger contract.
 """
 
 from __future__ import annotations
@@ -165,10 +164,15 @@ class BotSpec:
     permission: str
     model: str | None = None
     system_prompt: str | None = None
+    # Runtime-only: furnished by the gateway after loading ownership, never saved or accepted over HTTP.
+    gateway_id: str = ""
 
 
 class BotProvider(AgentPlugin):
     """Opt-in factory for gateway-owned bots, separate from the legacy roster contract."""
+
+    # Opt in only if group turns require a message from spec.gateway_id and never auto-broadcast final text.
+    gateway_groups = False
 
     @abstractmethod
     def create_bot(self, session_id: str, title: str, spec: BotSpec) -> ExternalSession:
@@ -307,6 +311,11 @@ class AgentManager:
     def running(self) -> dict[str, ExternalSession]:
         """Return the agents this gateway started, by session id."""
         return dict(self._running)
+
+    def supports_gateway_groups(self, kind: str) -> bool:
+        """Whether the installed owned bot provider implements the gateway-only trigger contract."""
+        plugin = self._plugins.get(kind)
+        return isinstance(plugin, BotProvider) and plugin.gateway_groups
 
     async def create(self, kind: str, title: str = "", session_id: str = "") -> ExternalSession:
         """Start one agent and return its session.
