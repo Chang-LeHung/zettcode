@@ -246,6 +246,7 @@ smoke: gateway-page
 	$(SMOKE_DIR)/venv/bin/zettcode --help
 	$(SMOKE_DIR)/venv/bin/zettcode-server --help
 	$(SMOKE_DIR)/venv/bin/zettcode gateway --help
+	$(SMOKE_DIR)/venv/bin/zettcode acp --help
 	@# The gateway's page is built, not committed: a wheel made without it would serve an API and no page.
 	$(SMOKE_DIR)/venv/bin/python -c "from importlib.resources import files; names = {p.name for p in files('zettcode.gateway').joinpath('static').iterdir()}; assert {'index.html', 'app.js', 'app.css'} <= names, names; print('gateway page:', sorted(names))"
 	@# The HTML trace ships as package data: a packaging change that drops the

@@ -74,6 +74,33 @@ review the diff before you keep the work.
 
 Press **Ctrl-D** on an empty prompt to exit. The shell prints the command that reopens the session.
 
+## Use ZettCode in Zed (ACP preview)
+
+After configuring a model, add ZettCode as a [custom agent](https://zed.dev/docs/ai/external-agents) in Zed's settings:
+
+```json
+{
+  "agent_servers": {
+    "ZettCode": {
+      "type": "custom",
+      "command": "zettcode",
+      "args": ["acp"]
+    }
+  }
+}
+```
+
+Use the absolute path to `zettcode` if Zed cannot find it. Open a local project and select **ZettCode** in the Agent
+Panel. Shell commands that require confirmation show an approval request in the editor. ZettCode's tools use files
+on disk, so save unsaved buffers before asking it to work on them.
+
+This preview accepts text and resource links, with one workspace and one active turn per connection. Resource links
+are passed to the model as references, not fetched automatically. Threads are stored as local ZettCode sessions,
+but Zed cannot reopen threads from earlier connections. A thread runs in one workspace and nothing else: when the
+editor sends MCP servers, additional root directories, a system prompt or configuration options for a new thread,
+the preview refuses the request and no thread is created. Remove them from the agent's entry in the editor —
+ZettCode's own MCP configuration still applies. SSH projects are not covered by this preview.
+
 ## Next steps
 
 - [What it can do](/guide/capabilities): the JIT harness, `/code-review`, background agents, groups and the gateway.

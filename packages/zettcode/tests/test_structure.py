@@ -828,8 +828,8 @@ class Distribution(NamedTuple):
     external: set[str]
 
 
-#: Imported directly, but provided by another dependency rather than declared by name.
-PROVIDED_BY = {"pydantic_core": "pydantic"}
+#: Import names that differ from the dependency declared in the manifest.
+PROVIDED_BY = {"acp": "agent_client_protocol", "pydantic_core": "pydantic"}
 
 #: Standard library from 3.11 on, so a 3.10 interpreter's table lacks them while the shims name them anyway (and
 #: declare `tomli`, the backport). Counting the running interpreter's table alone fails this guard on the floor.

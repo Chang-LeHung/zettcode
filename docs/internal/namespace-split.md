@@ -65,7 +65,7 @@ union of what is installed and every distribution contributes its own parts to i
 | `zettcode-one-system` | `zettcode/one_system/**`: the plugin `one-system`, which registers the extension that joins every `SystemMessage` of a request into one just before the provider sees it — innermost among the framework's own (`priority = 1_000_001`, above the JIT harness's `900_000`, which adds an instruction while the request is built, and above `1_000_000`, the highest priority the framework claims), the state and the store untouched, so the stored conversation keeps its several messages — and which a `coding` child inherits; found through the `zettcode.plugin` entry point and off for `[plugins] disable = ["one-system"]` | `zettcode-engine`, `zett-agent` (the message and hook types) |
 | `zettcode-app` | `zettcode/app/**`, `zettcode/collector.py`, `zettcode/update.py` | `zettcode-engine`, `zettcode-tui`, `zettcode-sdk`, `zettcode-broker`, `zettcode-plugin-api`, `zettcode-presenters` |
 | `zettcode-im` | `zettcode/im/**`: the bridge between a chat app and one dedicated daemon — the state file (`state`: login, cursor, answered messages, the daemon's session), the daemon guard (`guard`: started on demand, resumed, backed off when it cannot start), the bridge's own session on the broker (`link`), the loop and every sentence a failure becomes (`bridge`) — and the first chat app, personal WeChat (`weixin/`: the QR code, the background process, the `zettcode-weixin` command). The chat app itself is the external `agim`, which keeps no state; a second app is another subpackage beside `weixin/`. A program of its own: `zettcode` does not depend on it | `zettcode-engine`, `zettcode-broker`, `zettcode-sdk`, `agim`, `qrcode` |
-| `zettcode` | `zettcode/cli.py`, `plugin_cli.py`, `oneshot.py`, the console scripts | all of the above |
+| `zettcode` | `zettcode/cli.py`, `plugin_cli.py`, `oneshot.py`, `acp_agent.py`, the console scripts | the program's component distributions, plus `agent-client-protocol` for ACP |
 
 The plugins are distributions too, and they ship inside the same namespace: `zettcode-code-agents` puts its module at `zettcode/code_agents/`, `zettcode-models` at `zettcode/models/`,
 `zettcode-monitor` at `zettcode/monitor/`, `zettcode-recap` at `zettcode/recap/`, and `zettcode-ssh` at
@@ -95,6 +95,7 @@ distribution has a top-level import root of its own. A test holds that:
 | `table` | sdk | The daemon's output and the program's. |
 | `update` | app | The release check and its page are one feature; the program's `zettcode update` command imports it. |
 | `cli`, `plugin_cli`, `oneshot` | program | The console scripts. |
+| `acp_agent` | program | The ACP stdio adapter that drives `zettcode.sdk` without starting the terminal. |
 | `services` | program | `zettcode start\|stop\|restart [broker\|gateway\|all]`. |
 
 ## What leaves the engine
