@@ -53,7 +53,7 @@ zettcode restart all             # broker 和 gateway 按正确顺序一起重�
 不属于本网关的 ID 会被拒绝。
 
 如果删除成功，但页面提示登记文件没能更新，先停掉网关（后台用 `zettcode gateway stop`，前台用 Ctrl-C）。备份 `roles.json`，
-然后只从 JSON 数组中移除提示里的那个 ID，其他条目不要动。文件要保持为有效的 JSON，没有条目就写成 `[]`。改完用同一个目录重新启动网关。
+然后只从 JSON 数组中移除与提示中的 ID 对应的条目，其他条目不要动。文件要保持为有效的 JSON，没有条目就写成 `[]`。改完用同一个目录重新启动网关。
 不要在网关运行时编辑这个文件。
 
 如果新 daemon 已经启动、但机器人没能登记，错误会给出 daemon 的 ID。没能停下时，按提示运行 `zettcode daemon stop <id> --force`。

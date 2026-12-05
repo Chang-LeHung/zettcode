@@ -50,7 +50,7 @@ packages/zettcode-gateway/src/zettcode/gateway/
   external_backend.py  ExternalBackend: the page as an external broker session, plus daemons and models
   service.py   Gateway: threads, unread marks, send, spawn, stop, folder picker, events
   app.py       Starlette app: sign-in, JSON endpoints, /api/events, headers
-  roles.py     gateway-owned daemon session IDs, stored separately from the daemon records
+  roles.py     private ownership registry: native daemon IDs and external bot launch specs
   cli.py       zettcode gateway: serve, start, stop, restart
   runfile.py   the record a serving gateway leaves, and the log of a background one
   jsonfile.py  read_json / write_json: how every state file is read (damage reads as nothing) and rewritten whole
@@ -72,11 +72,13 @@ packages/zettcode-engine/src/zettcode/processes.py     reading a process's comma
   read by this page; a thread that had no traffic in this run starts with no preview or timestamp. The gateway's id is kept across restarts (`host.json`), so a daemon told to reply to it still can.
 * **The gateway registers as an external session**, so its text is `via=external`; a daemon still answers with
   `send_message`. An external session may be added to groups by the broker owner and then receive and write to them.
-* **Private role ownership.** `roles.json` holds only explicitly created role IDs, not an inventory of daemons.
-  Missing and blank files start with no roles; a malformed registry or an out-of-band edit blocks role creation
-  before spawn. There is a second check at write time: if saving fails after spawn, the gateway force-stops only
-  that new daemon and never deletes its conversation. The operator can remove its remaining stopped record with
-  `zettcode daemon kill <id>`. The [registry recovery guide](/guide/gateway#recover-the-role-registry) covers stale
+* **Private role ownership.** `roles.json` holds explicitly created roles, not an inventory of daemons or the
+  legacy agent roster. Native entries are session ID strings; external entries are launch-spec objects with their
+  own IDs. Missing and blank files start with no roles; malformed or duplicate records grant no ownership. A
+  malformed registry or an out-of-band edit blocks role creation before spawn. There is a second check at write
+  time: if saving fails after a native spawn, the gateway force-stops only that new daemon and never deletes its
+  conversation. The operator can remove that remaining stopped record with `zettcode daemon kill <id>`. When
+  wiring external lifecycle operations, persist the spec before starting the bot and remove it before teardown. The [registry recovery guide](/guide/gateway#recover-the-role-registry) covers stale
   ownership and failed writes. `POST /api/daemons` treats missing, null and blank `system_prompt` as no extra
   instructions, and rejects non-string values other than null. A supplied prompt is fixed at creation and stays
   in the daemon record, not in Graph or dashboard data. The role form does not send a first message.

@@ -294,10 +294,10 @@ def create_app(settings: Settings, backend: Backend | None = None, *, static: Pa
     roles = Roles(settings.directory)
 
     def role_threads(views: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        return [view for view in views if view["kind"] == "daemon" and view["id"] in roles]
+        return [view for view in views if view["kind"] == "daemon" and roles.is_native(view["id"])]
 
     def has_private_chat(session_id: str) -> bool:
-        return session_id in roles and gateway.is_daemon(session_id)
+        return roles.is_native(session_id) and gateway.is_daemon(session_id)
 
     def private_event(event: dict[str, Any]) -> dict[str, Any] | None:
         kind = event.get("type")
@@ -576,7 +576,7 @@ def create_app(settings: Settings, backend: Backend | None = None, *, static: Pa
 
     async def delete(request: Request) -> Any:
         session_id = request.path_params["id"]
-        if session_id not in roles:
+        if not roles.is_native(session_id):
             raise GatewayError(404, "not_found", "No such bot is listed")
         return await gateway.delete(session_id, on_deleted=roles.discard)
 

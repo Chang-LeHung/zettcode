@@ -61,8 +61,8 @@ still exists, the endpoint is a normal daemon delete, not an ownership-only oper
 conversation. An unowned ID is refused.
 
 If deletion succeeded but the page warns that the registry could not be updated, stop the gateway first
-(`zettcode gateway stop`, or Ctrl-C in the foreground). Back up `roles.json`, then remove just the reported ID
-from the JSON array, leaving all other entries intact. Keep the file valid JSON (`[]` if it has no entries), then
+(`zettcode gateway stop`, or Ctrl-C in the foreground). Back up `roles.json`, then remove just the entry
+matching the reported ID from the JSON array, leaving all other entries intact. Keep the file valid JSON (`[]` if it has no entries), then
 start the gateway again with the same directory. Do not edit the file while the gateway is running.
 
 If registering a new bot failed **after** starting its daemon, the error identifies the daemon. If it could not be

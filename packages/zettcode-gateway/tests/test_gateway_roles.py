@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import errno
+import json
 import os
 
 import pytest
@@ -10,9 +11,9 @@ from starlette.testclient import TestClient
 
 from gateway_fakes import FakeBackend
 from zettcode.gateway import roles as roles_module
-from zettcode.gateway.agents import ROSTER_FILE, AgentManager
+from zettcode.gateway.agents import ROSTER_FILE, AgentManager, BotSpec
 from zettcode.gateway.app import create_app
-from zettcode.gateway.roles import ROLE_FILE, Roles
+from zettcode.gateway.roles import ROLE_FILE, ExternalRole, Roles
 from zettcode.gateway.settings import Settings
 from zettcode.sdk.errors import DaemonStartError
 
@@ -305,6 +306,71 @@ def test_registry_updates_preserve_own_changes_without_overwriting_live_hand_edi
         roles.add("third")
     assert path.read_text(encoding="utf-8") == '["edited"]'
     assert "third" not in roles and "edited" not in roles
+
+
+def test_external_role_round_trips_without_claiming_a_daemon_or_using_the_legacy_roster(setup):
+    settings, backend, form = setup
+    roles = Roles(settings.directory)
+    roles.add("legacy")
+    session_id = "bot-" + "a" * 24
+    spec = BotSpec(settings.roots[0], "read", model="chosen-model", system_prompt="Review only.")
+    role = ExternalRole(session_id, "codex", "Reviewer", spec)
+    roles.add_external(role)
+    with pytest.raises(OSError, match="already registered"):
+        roles.add(session_id)
+    backend.add_daemon(session_id, form["workspace"], name="unrelated daemon")
+
+    restored = Roles(settings.directory)
+    assert restored.is_native("legacy") and not restored.is_native(session_id)
+    assert restored.external_roles() == (role,)
+    assert not (settings.directory / ROSTER_FILE).exists()
+    with open_app(settings, backend) as client:
+        assert [thread["id"] for thread in client.get("/api/threads").json()["threads"]] == ["legacy"]
+        assert client.get(f"/api/threads/{session_id}").status_code == 404
+        assert client.delete(f"/api/daemons/{session_id}").status_code == 404
+    with pytest.raises(OSError, match="external bots must be removed with remove_external"):
+        restored.discard(session_id)
+    assert restored.external(session_id) == role
+    restored.remove_external(session_id)
+    assert (settings.directory / ROLE_FILE).read_text(encoding="utf-8") == '["legacy"]'
+
+
+@pytest.mark.parametrize("bad", [{"permission": []}, {"workspace": "relative"}, {"provider": "legacy"}, {}])
+def test_invalid_external_records_fail_closed_without_rewriting_ownership(tmp_path, bad):
+    role = ExternalRole("bot-" + "b" * 24, "claude", "Reviewer", BotSpec(tmp_path, "read"))
+    # With no overrides the second record duplicates the first one's ID.
+    records = ["native", role.to_record(), role.to_record() | bad]
+    path = tmp_path / ROLE_FILE
+    path.write_text(json.dumps(records), encoding="utf-8")
+    roles = Roles(tmp_path)
+    assert not roles.is_native("native") and roles.external_roles() == ()
+    with pytest.raises(OSError, match="unreadable or invalid"):
+        roles.add("new")
+    assert json.loads(path.read_text(encoding="utf-8")) == records
+
+
+def test_invalid_external_role_is_not_written(tmp_path):
+    roles = Roles(tmp_path)
+    roles.add("native")
+    role = ExternalRole("bot-" + "d" * 24, "codex", "Reviewer", BotSpec(tmp_path, "read", model=" "))
+    with pytest.raises(ValueError, match="invalid external bot record"):
+        roles.add_external(role)
+    assert roles.external(role.session_id) is None
+    assert (tmp_path / ROLE_FILE).read_text(encoding="utf-8") == '["native"]'
+
+
+def test_failed_external_role_removal_does_not_change_ownership(tmp_path, monkeypatch):
+    role = ExternalRole("bot-" + "c" * 24, "codex", "Reviewer", BotSpec(tmp_path, "read"))
+    roles = Roles(tmp_path)
+    roles.add_external(role)
+
+    def fail_write(*args, **kwargs):
+        raise OSError("not writable")
+
+    monkeypatch.setattr(roles_module, "write_json", fail_write)
+    with pytest.raises(OSError, match="not writable"):
+        roles.remove_external(role.session_id)
+    assert roles.external(role.session_id) == Roles(tmp_path).external(role.session_id) == role
 
 
 @pytest.mark.parametrize("contents", [b"", b" \n", None])

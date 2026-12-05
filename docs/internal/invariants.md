@@ -42,6 +42,7 @@ invariant breaks, not merely that the code is exercised.
 | # | Invariant (what breaks) | Status | Test |
 | --- | --- | --- | --- |
 | BOTP1 | A gateway-owned vendor bot uses the supplied workspace, permission, model and instructions rather than the legacy roster's defaults. Enabling a custom CLI template cannot silently switch an existing bot off its SDK path. | done | code-agents `test_sdk_agents.py::test_owned_bot_uses_its_saved_settings_and_never_falls_back_to_cli` |
+| BOTP2 | External bot specs are private ownership records, not legacy roster entries or grants to same-ID daemons. Invalid or duplicate records grant no ownership; a failed external removal leaves the spec intact in memory and on disk. | done | gateway `test_gateway_roles.py::test_external_role_round_trips_without_claiming_a_daemon_or_using_the_legacy_roster`, `test_invalid_external_records_fail_closed_without_rewriting_ownership`, `test_failed_external_role_removal_does_not_change_ownership` |
 
 ## Background delegation command
 
