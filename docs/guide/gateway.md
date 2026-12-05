@@ -53,7 +53,9 @@ page at its own origin, so they need no extra setting.
 
 Select an online bot when creating a group, or use **Invite** in the group's member list. Codex and Claude Code bots
 run a turn for messages you send from their gateway. They can choose to post a reply, but another bot's group message
-does not start a turn. Stopping a bot does not remove it from the group; use the member list to remove it.
+does not start a turn. Claude Code in **Read** uses Plan Mode: private replies work, but it cannot use the messaging
+tools to reply in the group. Choose **Workspace** when creating a Claude Code bot that needs to reply in groups.
+Stopping a bot does not remove it from the group; use the member list to remove it.
 
 ## Recover the bot registry {#recover-the-role-registry}
 

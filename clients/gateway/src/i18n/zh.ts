@@ -173,6 +173,7 @@ export const ZH: Record<string, string> = {
   "Vendor bots are disabled by --no-full.": "网关以 --no-full 启动，无法使用厂商机器人。",
   "Vendor bot availability could not be confirmed.": "无法确认厂商机器人是否可用。",
   "Vendor permissions are not the ZettCode sandbox.": "厂商权限不等同于 ZettCode 沙箱。",
+  "Claude Code Read uses Plan Mode: private replies work, but group replies are blocked. Choose Workspace if the bot needs to reply in groups.": "Claude Code 的只读权限使用计划模式：可以回复私聊，但不能在群里回复。如需群聊回复，请选择工作区权限。",
   "This bot is already connected.": "该机器人已连接。",
   "The bot stays in the list with its conversation and can be started again.": "机器人将留在会话列表中，保留聊天记录，可以再次启动。",
   "This removes the bot from the gateway. It does not erase the provider's conversation.": "这会从网关移除机器人，但不会删除厂商侧的会话。",

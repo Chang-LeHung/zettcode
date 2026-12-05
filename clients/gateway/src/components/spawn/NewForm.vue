@@ -135,7 +135,12 @@ function saveTemplate(): void {
             <option value="workspace">{{ t("Workspace") }}</option>
             <option value="full">{{ t("Full") }}</option>
           </select>
-          <p id="vendor-permission-hint" class="card-hint">{{ t("Vendor permissions are not the ZettCode sandbox.") }}</p>
+          <p id="vendor-permission-hint" class="card-hint" aria-live="polite">
+            {{ t("Vendor permissions are not the ZettCode sandbox.") }}
+            <template v-if="vendor.provider === 'claude' && vendor.permission === 'read'">
+              {{ t("Claude Code Read uses Plan Mode: private replies work, but group replies are blocked. Choose Workspace if the bot needs to reply in groups.") }}
+            </template>
+          </p>
         </div>
         <div v-if="blankField" class="errcard" role="alert">{{ t("Enter text, not just spaces.") }}</div>
         <div v-if="failure" class="errcard" role="alert">
