@@ -1,7 +1,7 @@
 // What the role creation form holds. It lives outside the form so leaving the page and coming back keeps what was typed.
 
 import { reactive } from "vue";
-import type { SpawnForm } from "../types";
+import type { SpawnForm, VendorBotForm, VendorProvider } from "../types";
 import { prefs, type Template } from "./prefs";
 
 const blank = (): SpawnForm => ({
@@ -14,9 +14,28 @@ const blank = (): SpawnForm => ({
 });
 
 export const draft = reactive<SpawnForm>(blank());
+export const vendor = reactive({
+  provider: "zettcode" as VendorProvider | "zettcode",
+  model: "",
+  permission: "workspace" as VendorBotForm["permission"],
+});
+
+export function vendorPayload(form: SpawnForm, choice: typeof vendor): VendorBotForm | null {
+  const common = rolePayload(form);
+  if (!common || choice.provider === "zettcode") return null;
+  return {
+    provider: choice.provider,
+    workspace: common.workspace,
+    name: common.name,
+    permission: choice.permission,
+    ...(choice.model.trim() ? { model: choice.model.trim() } : {}),
+    ...(common.system_prompt ? { system_prompt: common.system_prompt } : {}),
+  };
+}
 
 export function resetDraft(changes: Partial<SpawnForm> = {}): void {
   Object.assign(draft, blank(), changes);
+  Object.assign(vendor, { provider: "zettcode", model: "", permission: "workspace" });
 }
 
 export function applyTemplate(template: Template): void {

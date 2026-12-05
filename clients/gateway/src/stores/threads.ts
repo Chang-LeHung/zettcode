@@ -36,6 +36,14 @@ export async function loadThreads(): Promise<void> {
   applyThreads(data.threads, data.status);
 }
 
+/** A bot can be opened even if the lobby read fails, by fetching its authoritative thread directly. */
+export async function loadCreatedBot(id: string): Promise<void> {
+  await loadThreads().catch(() => {});
+  if (threadOf(id)) return;
+  const detail = await gateway.thread(id).catch(() => undefined);
+  if (detail && !threadOf(id)) applyThreads([detail.thread, ...lobby.threads]);
+}
+
 export function threadOf(id: string): Thread | undefined {
   return byId.value.get(id);
 }

@@ -15,6 +15,7 @@ import type {
   Thread,
   Timeline,
   ThreadDetail,
+  VendorBotForm,
 } from "../types";
 import { request } from "./http";
 
@@ -38,6 +39,10 @@ export const gateway = {
       ...(pictures.length ? { images: pictures.map(({ media_type, data }) => ({ media_type, data })) } : {}),
     }),
   spawn: (form: Partial<SpawnForm>) => request<SpawnReply>("POST", "/api/daemons", form),
+  createVendorBot: (form: VendorBotForm) => request<{ bot: { id: string } }>("POST", "/api/bots/vendor", form),
+  stopVendorBot: (threadId: string) => request("POST", `/api/bots/vendor/${id(threadId)}/stop`, {}),
+  restartVendorBot: (threadId: string) => request("POST", `/api/bots/vendor/${id(threadId)}/restart`, {}),
+  removeVendorBot: (threadId: string) => request<{ deleted: boolean }>("DELETE", `/api/bots/vendor/${id(threadId)}`),
   stop: (threadId: string, force = false) =>
     request<{ result: string }>("POST", `/api/daemons/${id(threadId)}/stop`, { force }),
   /** Start a stopped daemon again as it was, on its own conversation. `note` says when it could not keep something (a removed model). */

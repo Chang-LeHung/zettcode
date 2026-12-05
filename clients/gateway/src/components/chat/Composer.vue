@@ -30,9 +30,9 @@ const room = computed(() => roomOf(limits.value));
 /** A session that runs a chat's text as its own prompt takes pictures if its model reads them. A model this page cannot see
  * (a plugin's) is let through: the gateway and the daemon both refuse a picture they cannot use, with the reason. */
 const model = computed(() => settings.data?.models.find((m) => m.name === props.thread.model));
-const readsPictures = computed(() => !external.value && props.thread.direct && (model.value?.multimodal ?? true));
+const readsPictures = computed(() => !props.thread.provider && !external.value && props.thread.direct && (model.value?.multimodal ?? true));
 const pictureHint = computed(() =>
-  !props.thread.direct
+  props.thread.provider || !props.thread.direct
     ? t("This session cannot be sent a picture.")
     : t("{model} does not accept pictures.", { model: props.thread.model ?? "" }),
 );

@@ -5,6 +5,7 @@ import { gateway } from "../../api/gateway";
 import { ApiError } from "../../api/http";
 import { t } from "../../i18n";
 import { copyText } from "../../lib/clipboard";
+import { auth } from "../../stores/auth";
 import { go, route } from "../../stores/route";
 import { loadThreads } from "../../stores/threads";
 import { canRestart, restartable } from "../../lib/restart";
@@ -23,11 +24,12 @@ async function stopDaemon(thread: Thread): Promise<void> {
     title: working ? t("{name} is working. Stop it anyway?", { name: thread.name }) : t("Stop {name}?", { name: thread.name }),
     text: working
       ? t("It is in the middle of a turn, and stopping it now throws that turn away. It stays in the list, offline.")
-      : t("The daemon stops, and stays in the list as offline with its conversation, so it can be started again."),
+      : t("The bot stays in the list with its conversation and can be started again."),
     ok: working ? t("Stop anyway") : t("Stop"),
     danger: true,
     run: async () => {
-      await gateway.stop(thread.id, working);
+      if (thread.provider) await gateway.stopVendorBot(thread.id);
+      else await gateway.stop(thread.id, working);
       await loadThreads();
     },
   });
@@ -38,11 +40,15 @@ async function deleteDaemon(thread: Thread): Promise<void> {
   let answer: Awaited<ReturnType<typeof gateway.remove>> | undefined;
   const sure = await confirmAction({
     title: t("Delete {name}?", { name: thread.name }),
-    text: t("The daemon and its whole conversation are removed for good. This cannot be undone."),
+    text: thread.provider
+      ? t("This removes the bot from the gateway. It does not erase the provider's conversation.")
+      : t("The daemon and its whole conversation are removed for good. This cannot be undone."),
     ok: t("Delete"),
     danger: true,
     run: async () => {
-      answer = await gateway.remove(thread.id);
+      answer = thread.provider
+        ? { ...(await gateway.removeVendorBot(thread.id)), result: "" }
+        : await gateway.remove(thread.id);
       // Deletion already happened; a failed list refresh must not hide the outcome or its warning.
       await loadThreads().catch(() => {});
     },
@@ -61,6 +67,10 @@ export const restarting = reactive(new Set<string>());
 /** Ask for one daemon to be started; returns what the gateway said (`note`: what it could not keep) or the error's message. */
 async function startOne(thread: Thread): Promise<{ note?: string } | { error: string }> {
   try {
+    if (thread.provider) {
+      await gateway.restartVendorBot(thread.id);
+      return {};
+    }
     return await gateway.restart(thread.id);
   } catch (error) {
     return { error: error instanceof ApiError ? error.message : String(error) };
@@ -155,7 +165,8 @@ const archiveEntry = (thread: Thread): MenuEntry => ({
 /** The menu behind the dots in a conversation's header. */
 export function showThreadMenu(thread: Thread): void {
   const daemon = thread.kind === "daemon";
-  const alive = daemon && thread.online;
+  const managed = daemon || Boolean(thread.provider);
+  const alive = managed && thread.online;
   showMenu(thread.name, [
     { icon: "info", label: t("Info"), run: () => showInfo(thread) },
     pinEntry(thread),
@@ -163,8 +174,8 @@ export function showThreadMenu(thread: Thread): void {
     daemon && { icon: "logs", label: t("Logs"), run: () => go("logs", thread.id) },
     { icon: "copy", label: t("Copy session id"), run: () => void copyId(thread) },
     canRestart(thread) && { icon: "refresh", label: t("Restart it"), run: () => void restartNow(thread) },
-    alive && { icon: "stop", label: t("Stop bot"), run: () => void stopDaemon(thread), danger: true },
-    daemon && !alive && { icon: "trash", label: t("Delete bot"), run: () => void deleteDaemon(thread), danger: true },
+    !auth.readOnly && alive && { icon: "stop", label: t("Stop bot"), run: () => void stopDaemon(thread), danger: true },
+    !auth.readOnly && managed && !alive && { icon: "trash", label: t("Delete bot"), run: () => void deleteDaemon(thread), danger: true },
   ]);
 }
 

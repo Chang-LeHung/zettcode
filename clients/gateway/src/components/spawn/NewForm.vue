@@ -1,12 +1,13 @@
 <script setup lang="ts">
-import { onMounted, ref } from "vue";
+import { computed, onMounted, ref } from "vue";
 import { gateway } from "../../api/gateway";
+import { ApiError } from "../../api/http";
 import { t } from "../../i18n";
-import { loadConfig } from "../../stores/config";
+import { loadConfig, settings } from "../../stores/config";
 import { prefs, rememberWorkspace } from "../../stores/prefs";
 import { go } from "../../stores/route";
-import { draft, resetDraft, rolePayload } from "../../stores/spawn";
-import { applyThreads, loadThreads, lobby, threadOf } from "../../stores/threads";
+import { draft, resetDraft, rolePayload, vendor, vendorPayload } from "../../stores/spawn";
+import { applyThreads, loadCreatedBot, loadThreads, lobby, threadOf } from "../../stores/threads";
 import { toast } from "../../stores/ui";
 import PageBar from "../common/PageBar.vue";
 import { confirmAction } from "../sheets/sheets";
@@ -19,6 +20,8 @@ import SpawnWhere from "./SpawnWhere.vue";
 const busy = ref(false);
 const failure = ref("");
 const blankField = ref(false);
+const vendorSelected = computed(() => vendor.provider !== "zettcode");
+const vendorUnavailable = computed(() => vendorSelected.value && settings.data?.allow_full !== true);
 
 onMounted(() => void loadConfig());
 
@@ -35,21 +38,33 @@ async function start(event: SubmitEvent): Promise<void> {
     (form.elements.namedItem(key ?? "") as HTMLElement | null)?.focus();
     return;
   }
+  if (vendorUnavailable.value) return;
+  const external = vendorPayload(draft, vendor);
+  const launch = external ?? body;
   busy.value = true;
   try {
     // Full has no sandbox and no approval. Confirm the settings that will actually run.
     if (
-      body.permission === "full" &&
+      launch.permission === "full" &&
       !(await confirmAction({
         title: t("Create a bot with full access?"),
         text: t("It will run commands as you in {folder}, with no sandbox and nobody to approve them. Model: {model}.", {
-          folder: body.workspace,
-          model: body.model || t("Default"),
+          folder: launch.workspace,
+          model: launch.model || t("Default"),
         }),
         ok: t("Create bot"),
         danger: true,
       }))
     ) return;
+    if (external) {
+      const { bot } = await gateway.createVendorBot(external);
+      rememberWorkspace(external.workspace);
+      await loadCreatedBot(bot.id);
+      toast(t("Bot created"));
+      resetDraft();
+      go("chats", bot.id);
+      return;
+    }
     const made = await gateway.spawn(body);
     rememberWorkspace(made.thread?.workspace ?? body.workspace);
     // The spawn response already identifies an owned role, even if the list refresh fails.
@@ -60,6 +75,14 @@ async function start(event: SubmitEvent): Promise<void> {
     resetDraft();
     go("chats", made.thread?.id ?? "");
   } catch (error) {
+    if (external && error instanceof ApiError && error.code === "start_failed" && error.body.bot_id) {
+      // Registration succeeded. Take the person to the saved bot rather than inviting a duplicate create.
+      await loadCreatedBot(error.body.bot_id);
+      toast(error.message, "bad");
+      resetDraft();
+      go("chats", error.body.bot_id);
+      return;
+    }
     failure.value = error instanceof Error ? error.message : String(error);
   } finally {
     busy.value = false;
@@ -85,21 +108,45 @@ function saveTemplate(): void {
   <div class="page">
     <div class="page-inner">
       <form class="new-form" method="post" :aria-label="t('New bot')" @submit.prevent="start" @input="blankField = false">
-        <SpawnTemplates />
+        <div class="card">
+          <label class="card-title" for="bot-provider">{{ t("Backend") }}</label>
+          <select id="bot-provider" v-model="vendor.provider" name="provider" :disabled="busy" @change="vendor.model = ''; failure = ''">
+            <option value="zettcode">ZettCode</option>
+            <option value="codex">Codex</option>
+            <option value="claude">Claude Code</option>
+          </select>
+          <p v-if="vendorUnavailable" class="card-hint" role="status">
+            {{ settings.data?.allow_full === false ? t("Vendor bots are disabled by --no-full.") : t("Vendor bot availability could not be confirmed.") }}
+          </p>
+        </div>
+        <SpawnTemplates v-if="!vendorSelected" />
         <SpawnExtra />
         <SpawnWhere />
-        <SpawnModel />
-        <SpawnShell />
+        <template v-if="!vendorSelected">
+          <SpawnModel />
+          <SpawnShell />
+        </template>
+        <div v-else class="card">
+          <label class="card-title" for="vendor-model">{{ t("Model") }}</label>
+          <input id="vendor-model" v-model="vendor.model" name="model" :placeholder="t('Default')" />
+          <label class="card-title" for="vendor-permission">{{ t("Permission") }}</label>
+          <select id="vendor-permission" v-model="vendor.permission" name="permission" aria-describedby="vendor-permission-hint">
+            <option value="read">{{ t("Read") }}</option>
+            <option value="workspace">{{ t("Workspace") }}</option>
+            <option value="full">{{ t("Full") }}</option>
+          </select>
+          <p id="vendor-permission-hint" class="card-hint">{{ t("Vendor permissions are not the ZettCode sandbox.") }}</p>
+        </div>
         <div v-if="blankField" class="errcard" role="alert">{{ t("Enter text, not just spaces.") }}</div>
         <div v-if="failure" class="errcard" role="alert">
           <b>{{ t("Could not create the bot.") }}</b> {{ failure }}
         </div>
-        <button class="btn block" type="submit" :disabled="busy">
+        <button class="btn block" type="submit" :disabled="busy || vendorUnavailable">
           <span v-if="busy" class="spin" />
           {{ busy ? t("Creating bot…") : t("Create bot") }}
         </button>
         <div class="actions">
-          <button class="btn sm ghost" type="button" @click="saveTemplate">{{ t("Save as template") }}</button>
+          <button v-if="!vendorSelected" class="btn sm ghost" type="button" @click="saveTemplate">{{ t("Save as template") }}</button>
           <button class="btn sm ghost" type="button" @click="resetDraft(); blankField = false; failure = ''">{{ t("Clear") }}</button>
         </div>
       </form>

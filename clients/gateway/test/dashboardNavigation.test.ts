@@ -96,6 +96,27 @@ test("restart eligibility and visible blocker agree for every refusal", () => {
   }
 });
 
+test("vendor restart respects write access, presence, and --no-full", () => {
+  const oldAuth = auth.readOnly;
+  const oldSettings = settings.data;
+  const vendor = daemon("vendor", { kind: "external", provider: "codex", status: "offline" });
+  try {
+    auth.readOnly = false;
+    settings.data = { allow_full: true } as NonNullable<typeof settings.data>;
+    assert.equal(canRestart(vendor), true);
+    assert.equal(canRestart({ ...vendor, online: true }), false);
+    auth.readOnly = true;
+    assert.equal(canRestart(vendor), false);
+    auth.readOnly = false;
+    settings.data = { allow_full: false } as NonNullable<typeof settings.data>;
+    assert.equal(canRestart(vendor), false);
+    assert.match(restartBlocker(vendor)!, /--no-full/);
+  } finally {
+    auth.readOnly = oldAuth;
+    settings.data = oldSettings;
+  }
+});
+
 test("batch eligibility keeps the caller's scope and skips running or unavailable sessions", () => {
   const oldThreads = lobby.threads;
   const oldAuth = auth.readOnly;

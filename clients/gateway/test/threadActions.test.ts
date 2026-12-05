@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import "./dom-setup";
-import { deleteDaemon } from "../src/components/chat/threadActions";
+import { deleteDaemon, restartNow, stopDaemon } from "../src/components/chat/threadActions";
+import { loadCreatedBot, lobby, threadOf } from "../src/stores/threads";
 import { setLanguage } from "../src/i18n";
 import { closeSheet, sheets, toasts } from "../src/stores/ui";
 import type { Thread } from "../src/types";
@@ -11,6 +12,46 @@ const thread: Thread = {
   online: false, model: null, effort: null, permission: null, pid: 0, started_at: 0, updated_at: 0,
   preview: "", unread: 0, direct: true, locked: false,
 };
+
+const vendor: Thread = { ...thread, id: "vendor", kind: "external", provider: "codex" };
+
+test("vendor lifecycle uses only vendor routes", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.after(() => t.mock.timers.runAll());
+  const calls: [string, string | undefined][] = [];
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    calls.push([url, init?.method]);
+    return new Response(JSON.stringify(url === "/api/threads" ? { threads: [] } : { deleted: true }));
+  });
+  assert.equal(await restartNow(vendor), true);
+  for (const action of [stopDaemon, deleteDaemon]) {
+    const pending = action(vendor);
+    const sheet = sheets.at(-1)!;
+    await (sheet.props.run as () => Promise<void>)();
+    closeSheet(sheet.id, true);
+    await pending;
+  }
+  assert.deepEqual(calls.filter(([url]) => url !== "/api/threads"), [
+    ["/api/bots/vendor/vendor/restart", "POST"],
+    ["/api/bots/vendor/vendor/stop", "POST"],
+    ["/api/bots/vendor/vendor", "DELETE"],
+  ]);
+  assert.equal(toasts.at(-1)?.text, "Deleted");
+});
+
+test("a saved vendor bot can open if refreshing the lobby fails", async (t) => {
+  const oldThreads = lobby.threads;
+  t.after(() => { lobby.threads = oldThreads; });
+  lobby.threads = [thread];
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    if (url === "/api/threads") return new Response("", { status: 500 });
+    assert.equal(url, "/api/threads/vendor");
+    return new Response(JSON.stringify({ thread: vendor }));
+  });
+  await loadCreatedBot(vendor.id);
+  assert.deepEqual(threadOf(vendor.id), vendor);
+  assert.deepEqual(threadOf(thread.id), thread);
+});
 
 for (const deleted of [true, false]) {
   test(`delete shows ${deleted ? "localized success" : "the stale-role result"} and any warning even if refreshing fails`, async (t) => {

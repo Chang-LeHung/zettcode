@@ -10,6 +10,7 @@ export interface ErrorBody {
   uncertain?: boolean;
   retry_after?: number;
   limit?: number;
+  bot_id?: string;
 }
 
 export class ApiError extends Error {
