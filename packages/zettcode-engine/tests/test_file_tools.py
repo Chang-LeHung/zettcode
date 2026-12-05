@@ -11,7 +11,8 @@ from pathlib import Path
 
 import pytest
 from zett_agent.agent import AgentRunConfig, AgentRunContext, AgentState
-from zett_agent.messages import SystemMessage
+from zett_agent.messages import SystemMessage, UserMessage
+from zett_agent.model import ModelRequest
 from zett_agent.tools.base import AgentTool
 
 from zettcode.engine.dialogue.side import READ_ONLY_TOOLS
@@ -21,13 +22,33 @@ from zettcode.tools.files import edit, glob, grep, read, read_file, write_file
 
 async def test_the_system_message_names_the_current_request_session():
     bundle = CodingBundle()
+    sent = []
+
+    async def provider(request):
+        sent.append(request.messages)
+        for event in ():
+            yield event
+
     for session_id in ("first-session", "resumed-session"):
         context = AgentRunContext(AgentRunConfig(session_id=session_id), AgentState(), {})
+        base = SystemMessage(content="Stable instructions")
+        context.add_message(base)
         await bundle.on_state(context)
+        _, filesystem, identity = context.state.messages
+        guidance = SystemMessage(content="Tool guidance inserted after the filesystem hook")
+        user = UserMessage(content="Hello")
+        context.add_message(guidance)
+        context.add_message(user)
+        stored = tuple(context.state.messages)
 
-        (message,) = context.state.messages
-        assert isinstance(message, SystemMessage)
-        assert str(message.content).endswith(f'Your current session ID: "{session_id}".')
+        async for _ in bundle.on_model_request(context, ModelRequest(messages=stored), provider):
+            pass
+
+        assert tuple(context.state.messages) == stored
+        assert sent[-1] == (base, filesystem, guidance, identity, user)
+        assert identity.content == f'Your current session ID: "{session_id}".'
+        assert not identity.persist
+    assert sent[0][:3] == sent[1][:3]
 
 
 # -- what is offered ---------------------------------------------------------------------------------------------
