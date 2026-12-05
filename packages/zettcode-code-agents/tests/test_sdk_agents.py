@@ -132,14 +132,28 @@ async def test_gateway_group_send_starts_a_vendor_turn_over_the_real_broker(tmp_
                 bot = await bots.create({"provider": "codex", "name": name, "workspace": str(tmp_path)})
                 bot_ids.append(bot["bot"]["id"])
 
-            # A bot's registration acknowledgement can precede the roster update on the gateway's socket.
-            async def wait_for_gateway_roster():
-                while not set(bot_ids) <= {peer.session_id for peer in gateway.backend.peers()}:
+            first, second = (agents.running()[session_id] for session_id in bot_ids)
+
+            # Registration replies and roster broadcasts travel separately. Both the gateway and each bot
+            # must have received the bot's assigned handle before group membership can be checked.
+            def roster_ready():
+                peers = {peer.session_id: peer for peer in gateway.backend.peers()}
+                return all(
+                    agent.connected
+                    and (peer := peers.get(agent.session_id)) is not None
+                    and peer.kind == "external"
+                    and peer.direct
+                    and bool(peer.handle)
+                    and peer.handle == agent.handle
+                    for agent in (first, second)
+                )
+
+            async def wait_for_rosters():
+                while not roster_ready():
                     await asyncio.sleep(0.01)
 
-            await asyncio.wait_for(wait_for_gateway_roster(), timeout=5)
+            await asyncio.wait_for(wait_for_rosters(), timeout=5)
             await gateway.create_group("review", bot_ids)
-            first, second = (agents.running()[session_id] for session_id in bot_ids)
             # A vendor post still reaches the gateway, but cannot start the other vendor's turn.
             delivery = await first.send_group("review", "bot update")
             assert delivery.failed == ((second.handle, "rejected"),)
