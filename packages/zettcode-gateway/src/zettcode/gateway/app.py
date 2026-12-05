@@ -288,17 +288,25 @@ def create_app(settings: Settings, backend: Backend | None = None, *, static: Pa
     audit = Audit(settings.audit_path)
     metrics = Metrics()
     allowed = settings.allowed_origins
+    roles = Roles(settings.directory)
     gateway = Gateway(
         backend if backend is not None else ExternalBackend(settings.directory, settings.store),
         settings,
+        roles=roles,
     )
-    roles = Roles(settings.directory)
     vendor_bots = VendorBots(gateway, roles)
 
     def role_threads(views: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        return [view for view in views if view["kind"] == "daemon" and roles.is_native(view["id"])]
+        return [
+            view
+            for view in views
+            if (view["kind"] == "daemon" and roles.is_native(view["id"]))
+            or ("provider" in view and roles.external(view["id"]) is not None)
+        ]
 
     def has_private_chat(session_id: str) -> bool:
+        if roles.external(session_id) is not None:
+            return gateway.has_vendor_thread(session_id)
         return roles.is_native(session_id) and gateway.is_daemon(session_id)
 
     def private_event(event: dict[str, Any]) -> dict[str, Any] | None:
@@ -570,25 +578,40 @@ def create_app(settings: Settings, backend: Backend | None = None, *, static: Pa
         return vendor_bots.list()
 
     async def create_vendor_bot(request: Request) -> Any:
-        return await vendor_bots.create(await body(request))
+        return await update_vendor_threads(vendor_bots.create(await body(request)))
 
     async def restart_vendor_bot(request: Request) -> Any:
-        return await vendor_bots.restart(request.path_params["id"])
+        return await update_vendor_threads(vendor_bots.restart(request.path_params["id"]))
 
     async def stop_vendor_bot(request: Request) -> Any:
-        return await vendor_bots.stop(request.path_params["id"])
+        return await update_vendor_threads(vendor_bots.stop(request.path_params["id"]))
 
     async def delete_vendor_bot(request: Request) -> Any:
-        return await vendor_bots.delete(request.path_params["id"])
+        return await update_vendor_threads(vendor_bots.delete(request.path_params["id"]))
+
+    async def update_vendor_threads(operation: Awaitable[Any]) -> Any:
+        try:
+            return await operation
+        finally:
+            try:
+                await gateway.refresh()
+            except Exception:  # noqa: BLE001 - a refresh failure does not undo the lifecycle result
+                logger.exception("vendor_bots.refresh_failed")
 
     async def spawn(request: Request) -> Any:
         return await gateway.spawn(await body(request), before_start=check_role_registry, on_started=roles.add)
 
+    def require_native(session_id: str) -> None:
+        if not roles.is_native(session_id) or not gateway.is_daemon(session_id):
+            raise GatewayError(404, "not_found", "No such daemon bot is listed")
+
     async def stop(request: Request) -> Any:
+        require_native(request.path_params["id"])
         given = await body(request)
         return await gateway.stop(request.path_params["id"], force=given.get("force") is True)
 
     async def restart(request: Request) -> Any:
+        require_native(request.path_params["id"])
         return await gateway.restart(request.path_params["id"])
 
     async def delete(request: Request) -> Any:
@@ -598,6 +621,7 @@ def create_app(settings: Settings, backend: Backend | None = None, *, static: Pa
         return await gateway.delete(session_id, on_deleted=roles.discard)
 
     async def log(request: Request) -> Any:
+        require_native(request.path_params["id"])
         return await gateway.log(request.path_params["id"])
 
     async def index(_: Request) -> Response:
