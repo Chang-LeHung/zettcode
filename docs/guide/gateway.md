@@ -57,6 +57,12 @@ does not start a turn. Claude Code in **Read** uses Plan Mode: private replies w
 tools to reply in the group. Choose **Workspace** when creating a Claude Code bot that needs to reply in groups.
 Stopping a bot does not remove it from the group; use the member list to remove it.
 
+## After a gateway restart
+
+The gateway tries once to bring back Codex and Claude Code bots that were started successfully and not stopped.
+It rechecks the workspace and launch policy. If a bot stays offline, use **Restart** in its chat after fixing the
+cause. Bots created before automatic recovery stay offline until you restart them once. A bot you stop stays stopped.
+
 ## Recover the bot registry {#recover-the-role-registry}
 
 The gateway keeps its bots' session IDs in `roles.json` in its own directory (`~/.zettcode/gateway` by default,

@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Literal, cast
 
@@ -25,6 +25,7 @@ class ExternalRole:
     provider: Provider
     name: str
     spec: BotSpec
+    running: bool = False
 
     @classmethod
     def from_record(cls, record: object) -> ExternalRole:
@@ -33,8 +34,10 @@ class ExternalRole:
         session_id, provider, name = (record.get(key) for key in ("id", "provider", "name"))
         workspace, permission = (record.get(key) for key in ("workspace", "permission"))
         model, prompt = record.get("model"), record.get("system_prompt")
+        running = record.get("running", False)
         if (
-            not isinstance(session_id, str)
+            not isinstance(running, bool)
+            or not isinstance(session_id, str)
             or not BOT_ID.fullmatch(session_id)
             or provider not in ("codex", "claude")
             or not isinstance(name, str)
@@ -47,9 +50,11 @@ class ExternalRole:
             or any(text is not None and (not isinstance(text, str) or not text.strip()) for text in (model, prompt))
         ):
             raise ValueError("invalid external bot record")
-        return cls(session_id, cast(Provider, provider), name, BotSpec(Path(workspace), permission, model, prompt))
+        return cls(
+            session_id, cast(Provider, provider), name, BotSpec(Path(workspace), permission, model, prompt), running
+        )
 
-    def to_record(self) -> dict[str, str | None]:
+    def to_record(self) -> dict[str, str | bool | None]:
         return {
             "id": self.session_id,
             "provider": self.provider,
@@ -58,6 +63,7 @@ class ExternalRole:
             "permission": self.spec.permission,
             "model": self.spec.model,
             "system_prompt": self.spec.system_prompt,
+            "running": self.running,
         }
 
 
@@ -151,6 +157,19 @@ class Roles:
         # A deleted native bot stops being a private role immediately, even if persistence fails.
         self._entries.pop(session_id, None)
         self._write(self._entries)
+
+    def set_external_running(self, session_id: str, running: bool) -> ExternalRole:
+        """Commit the desired state before exposing it to the next gateway run."""
+        role = self.external(session_id)
+        if role is None:
+            raise OSError("no such external bot")
+        if role.running == running:
+            return role
+        updated = replace(role, running=running)
+        entries = self._entries | {role.session_id: updated}
+        self._write(entries)
+        self._entries = entries
+        return updated
 
     def remove_external(self, session_id: str) -> None:
         """Durably remove a spec before teardown so a failed write cannot silently undo deletion on restart."""

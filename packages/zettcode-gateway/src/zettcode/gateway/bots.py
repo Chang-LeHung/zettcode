@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
@@ -11,6 +12,8 @@ from typing import Any
 from .agents import AgentError, BotSpec, new_bot_id
 from .roles import ExternalRole, Roles
 from .service import Gateway, GatewayError
+
+logger = logging.getLogger("zettcode.gateway")
 
 
 def _text(form: Mapping[str, Any], field: str) -> str | None:
@@ -99,6 +102,42 @@ class VendorBots:
         if cancelled:
             raise asyncio.CancelledError
 
+    async def restore(self) -> None:
+        """Try each desired runtime once after the gateway has joined the broker."""
+        if not self.gateway.settings.allow_full:
+            return
+        candidates = [role.session_id for role in self.roles.external_roles() if role.running]
+        restored = False
+        for session_id in candidates:
+            async with self._lifecycle:
+                role = self.roles.external(session_id)
+                if role is None or not role.running:
+                    continue
+                try:
+                    self.roles.check_writable()
+                    await self._start(role)
+                    restored = True
+                except (GatewayError, OSError) as error:
+                    logger.warning("vendor_bot.restore_failed: %s", error, extra={"session": session_id})
+        if restored:
+            try:
+                await self.gateway.refresh()
+            except Exception:  # noqa: BLE001 - the gateway watcher will refresh again
+                logger.exception("vendor_bot.restore_refresh_failed")
+
+    async def _start_and_remember(self, role: ExternalRole) -> None:
+        await self._start(role)
+        try:
+            self.roles.set_external_running(role.session_id, True)
+        except OSError as error:
+            await self._stop(role.session_id)
+            raise GatewayError(
+                500,
+                "role_save_failed",
+                "Could not save the bot's running state. The runtime was stopped.",
+                bot_id=role.session_id,
+            ) from error
+
     async def create(self, form: Mapping[str, Any]) -> dict[str, dict[str, str | bool]]:
         provider = form.get("provider")
         if provider not in ("codex", "claude"):
@@ -130,7 +169,7 @@ class VendorBots:
                     500, "role_save_failed", "Could not save the bot. No runtime was started."
                 ) from error
             # If startup fails, the persisted bot remains offline and can be retried or deleted by ID.
-            await self._start(role)
+            await self._start_and_remember(role)
             return {"bot": self._view(role)}
 
     async def restart(self, session_id: str) -> dict[str, dict[str, str | bool]]:
@@ -138,12 +177,18 @@ class VendorBots:
             role = self._owned(session_id)
             self._check_launch(role)
             await self._stop(session_id)
-            await self._start(role)
+            await self._start_and_remember(role)
             return {"bot": self._view(role)}
 
     async def stop(self, session_id: str) -> dict[str, dict[str, str | bool]]:
         async with self._lifecycle:
             role = self._owned(session_id)
+            try:
+                self.roles.set_external_running(session_id, False)
+            except OSError as error:
+                raise GatewayError(
+                    500, "role_save_failed", "Could not save the stop. The runtime was not stopped."
+                ) from error
             await self._stop(session_id)
             return {"bot": self._view(role)}
 

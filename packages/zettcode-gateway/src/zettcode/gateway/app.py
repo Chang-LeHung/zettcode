@@ -330,9 +330,12 @@ def create_app(settings: Settings, backend: Backend | None = None, *, static: Pa
         # the record of the one that kept it. The record is what `zettcode gateway stop|restart` finds.
         write_runfile(settings)
         logger.info("start", extra={"host": settings.host, "port": settings.port})
+        restore = asyncio.create_task(vendor_bots.restore())
         try:
             yield
         finally:
+            restore.cancel()
+            await asyncio.gather(restore, return_exceptions=True)
             clear_runfile(settings.directory, pid=os.getpid())
             await gateway.close()
             logger.info("stop", extra={"host": settings.host, "port": settings.port})
