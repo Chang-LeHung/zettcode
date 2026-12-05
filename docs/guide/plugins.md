@@ -33,10 +33,10 @@ sandboxed: read the source before you install it.
 | `zettcode-models` | An official model for each vendor key in the environment: OpenAI, Anthropic, DeepSeek, Z.AI | `zettcode[models]` |
 | `zettcode-recap` | `/recap`: a summary of where the session is, for when you step away | `zettcode[recap]` |
 | `zettcode-monitor` | `/monitor`: every model call and its answer, exported as HTML, unredacted | `zettcode[monitor]` |
-| `zettcode-code-agents` | Codex and Claude Code as members of sessions and groups | `zettcode[code-agents]` |
+| `zettcode-code-agents` | Codex and Claude Code adapters for embedders that opt into the legacy external-agent manager | `zettcode[code-agents]` |
 | `zettcode-ssh` | Terminal `/ssh` panel: choose an SSH host and sign in with a key/agent or a password, then work on remote files through one persistent connection | `zettcode[ssh]` |
 
-`zettcode[all]` installs all five; `code-agents` is a gateway plugin and adds nothing to the terminal.
+`zettcode[all]` installs all five. Installing `code-agents` adds nothing to the terminal or the [web gateway](/guide/code-agents).
 The `/ssh` panel lists literal hosts from `~/.ssh/config`, supports manual entry, and requires full permission.
 A password is asked for in the panel and kept in memory only; no password is saved or inherited by a daemon.
 Remote Python 3.10+ is required; no remote ZettCode installation is needed.

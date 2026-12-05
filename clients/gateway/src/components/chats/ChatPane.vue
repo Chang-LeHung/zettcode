@@ -1,13 +1,13 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref } from "vue";
 import { t } from "../../i18n";
+import { INBOX_FILTERS, selectInbox, type InboxFilter } from "../../lib/inbox";
 import { attachPull, THRESHOLD, type Pull } from "../../lib/pull";
-import { go, route } from "../../stores/route";
+import { auth } from "../../stores/auth";
+import { href, route } from "../../stores/route";
 import { loadThreads, lobby } from "../../stores/threads";
-import { loadGraph } from "../../stores/graph";
-import { chat } from "../../stores/chat";
-import { groupArg, groupList, membersOf } from "../../stores/groups";
-import type { Thread } from "../../types";
+import { graph, loadGraph } from "../../stores/graph";
+import { groupArg, groupNameOf, isGroupArg, membersOf, unreadOf } from "../../stores/groups";
 import ConnectionBanner from "../shell/ConnectionBanner.vue";
 import PaneHeader from "../shell/PaneHeader.vue";
 import GroupRow from "../groups/GroupRow.vue";
@@ -18,43 +18,34 @@ import { openSheet, toast } from "../../stores/ui";
 import SearchBox from "./SearchBox.vue";
 import Skeleton from "../common/Skeleton.vue";
 import { search } from "./search";
-import { restartable, restartAll, restarting } from "../chat/threadActions";
 
-const matches = (thread: Thread, needle: string): boolean =>
-  [thread.name, thread.title, thread.workspace, thread.id, thread.handle, thread.preview].some((field) =>
-    field.toLowerCase().includes(needle),
-  );
-
-const searching = computed(() => search.value.trim() !== "");
-const matched = computed(() => {
-  const needle = search.value.trim().toLowerCase();
-  return needle ? lobby.threads.filter((thread) => matches(thread, needle)) : lobby.threads;
-});
-// An archived conversation is out of the list until it is searched for, or Archived is opened.
-const shown = computed(() => (searching.value ? matched.value : matched.value.filter((thread) => !thread.archived)));
-const archived = computed(() => (searching.value ? [] : lobby.threads.filter((thread) => thread.archived)));
-const showArchived = ref(false);
-const pinned = computed(() => shown.value.filter((thread) => thread.pinned && !thread.archived));
-const shownGroups = computed(() => {
-  const needle = search.value.trim().toLowerCase();
-  if (!needle) return groupList.value;
-  return groupList.value.filter(
-    (group) =>
-      group.name.toLowerCase().includes(needle) ||
-      group.last?.text.toLowerCase().includes(needle) ||
-      membersOf(group).some((member) => member.name.toLowerCase().includes(needle)),
-  );
-});
-// The list is already in two runs, the online ones and then the offline ones, each with the latest activity first: say where the second begins.
-const rest = computed(() => shown.value.filter((thread) => !pinned.value.includes(thread)));
-const daemons = computed(() => rest.value.filter((thread) => thread.kind === "daemon"));
-const firstOffline = computed(() => daemons.value.find((thread) => !thread.online)?.id ?? "");
-const stoppedIds = computed(() =>
-  restartable(daemons.value.filter((thread) => !thread.online).map((thread) => thread.id)).map((thread) => thread.id),
+const filter = ref<InboxFilter>("All");
+const inbox = computed(() =>
+  selectInbox(lobby.threads, graph.groups, filter.value, search.value, unreadOf,
+    (group) => membersOf(group).map((member) => member.name),
+  ),
 );
-const starting = computed(() => stoppedIds.value.some((id) => restarting.has(id)));
-const others = computed(() => rest.value.filter((thread) => thread.kind !== "daemon"));
-const open = computed(() => (route.nav === "chats" ? route.arg : chat.id));
+const showArchived = ref(false);
+const open = computed(() => {
+  if (route.nav !== "chats") return "";
+  return isGroupArg(route.arg) ? groupArg(groupNameOf(route.arg)) : route.arg;
+});
+const empty = computed(() => {
+  if (inbox.value.pinned.length || inbox.value.recent.length) return null;
+  if (search.value.trim()) return ["No conversations found", "Try a different search or filter."] as const;
+  if (filter.value === "Unread") return ["No unread conversations", "New messages will appear here."] as const;
+  if (filter.value === "Groups") return ["No groups yet", auth.readOnly ? "" : "Create a group to bring multiple sessions into one conversation."] as const;
+  if (inbox.value.archived.length) {
+    return showArchived.value ? null : ["No active conversations", "Open Archived to find conversations you’ve put away."] as const;
+  }
+  return ["No conversations yet", auth.readOnly ? "" : "Create a bot or a group to start chatting."] as const;
+});
+
+async function newGroup(event: MouseEvent): Promise<void> {
+  const button = event.currentTarget as HTMLButtonElement;
+  await openSheet(t("New group"), NewGroupSheet);
+  button.focus();
+}
 
 // Pull the list down on a phone to read it again, which is what a person does when it looks out of date.
 const list = ref<HTMLElement | null>(null);
@@ -82,62 +73,57 @@ onBeforeUnmount(() => detach?.());
 </script>
 
 <template>
-  <PaneHeader :title="t('Chats')">
-    <button class="iconbtn" :aria-label="t('New group')" :title="t('New group')" @click="openSheet(t('New group'), NewGroupSheet)">
-      <Icon name="users" />
+  <PaneHeader :title="t('Chats')" />
+  <div v-if="!auth.readOnly" class="inbox-actions">
+    <a class="btn" :href="href('new')"><Icon name="plus" size="sm" />{{ t("New bot") }}</a>
+    <button class="btn ghost" type="button" aria-haspopup="dialog" @click="newGroup">
+      <Icon name="users" size="sm" />{{ t("New group") }}
     </button>
-  </PaneHeader>
+  </div>
   <SearchBox v-model="search" />
+  <div class="inbox-filters" role="group" :aria-label="t('Filter conversations')">
+    <button v-for="option in INBOX_FILTERS" :key="option" type="button" :aria-pressed="filter === option" @click="filter = option">
+      {{ t(option) }}
+    </button>
+  </div>
   <ConnectionBanner />
   <div ref="list" class="pane-list" :class="{ pulling: pull !== null }">
     <div class="pull-indicator" :style="{ height: `${indicator}px` }" aria-hidden="true">
       <span v-if="refreshing" class="spin" /><Icon v-else-if="indicator > 0" name="chevron" size="sm" :class="{ ready: pull?.ready }" />
     </div>
     <Skeleton v-if="!lobby.loaded" kind="rows" :count="8" />
-    <div v-else-if="!lobby.threads.length && !groupList.length" class="empty empty-card">
-      <b>{{ t("No sessions yet") }}</b>
-      {{ t("Start a daemon, an external agent, or open a ZettCode session in a terminal, and it appears here.") }}
-      <button class="btn" @click="go('new')">{{ t("New session") }}</button>
-    </div>
-    <div v-else-if="!shown.length && !shownGroups.length && !archived.length" class="empty">{{ t("Nothing matches") }}</div>
-    <template v-if="pinned.length">
-      <div class="pane-group">{{ t("Pinned") }}</div>
-      <ChatRow v-for="thread in pinned" :key="thread.id" :thread="thread" :current="thread.id === open" />
-    </template>
-    <template v-if="shownGroups.length">
-      <div class="pane-group">{{ t("Groups") }}</div>
-      <GroupRow v-for="group in shownGroups" :key="group.name" :group="group" :current="groupArg(group.name) === open" />
-    </template>
-    <template v-if="daemons.length">
-      <div class="pane-group daemon-heading">
-        <span>{{ t("Daemons") }}</span>
-        <button v-if="stoppedIds.length" class="btn sm ghost" type="button" :disabled="starting" @click="restartAll(stoppedIds)">
-          <span v-if="starting" class="spin" /><Icon v-else name="refresh" size="sm" />{{ t("Restart all") }} · {{ stoppedIds.length }}
-        </button>
+    <template v-else>
+      <div v-if="empty" class="empty" role="status">
+        <b>{{ t(empty[0]) }}</b>
+        <span v-if="empty[1]">{{ t(empty[1]) }}</span>
       </div>
-      <template v-for="thread in daemons" :key="thread.id">
-        <div v-if="thread.id === firstOffline && firstOffline !== daemons[0]?.id" class="pane-subgroup">{{ t("Offline") }}</div>
-        <ChatRow :thread="thread" :current="thread.id === open" />
+      <h2 v-if="inbox.pinned.length" class="pane-group inbox-heading">{{ t("Pinned") }}</h2>
+      <ChatRow v-for="entry in inbox.pinned" :key="entry.key" :thread="entry.thread" :current="entry.thread.id === open" />
+      <h2 v-if="inbox.pinned.length && inbox.recent.length" class="pane-group inbox-heading">{{ t("Recent") }}</h2>
+      <template v-for="entry in inbox.recent" :key="entry.key">
+        <ChatRow v-if="entry.kind === 'role'" :thread="entry.thread" :current="entry.thread.id === open" />
+        <GroupRow v-else :group="entry.group" :current="groupArg(entry.group.name) === open" />
       </template>
-    </template>
-    <template v-if="others.length">
-      <div class="pane-group">{{ t("Other sessions") }}</div>
-      <ChatRow v-for="thread in others" :key="thread.id" :thread="thread" :current="thread.id === open" />
-    </template>
-    <template v-if="archived.length">
-      <button class="pane-group pane-toggle" type="button" :aria-expanded="showArchived" @click="showArchived = !showArchived">
-        <Icon name="archive" size="xs" />{{ t("Archived") }} · {{ archived.length }}
-        <Icon class="pane-chevron" :class="{ open: showArchived }" name="chevron" size="xs" />
-      </button>
-      <template v-if="showArchived">
-        <ChatRow v-for="thread in archived" :key="thread.id" :thread="thread" :current="thread.id === open" />
+      <template v-if="inbox.archived.length">
+        <button class="pane-group pane-toggle" type="button" :aria-expanded="showArchived" @click="showArchived = !showArchived">
+          <Icon name="archive" size="xs" />{{ t("Archived") }} · {{ inbox.archived.length }}
+          <Icon class="pane-chevron" :class="{ open: showArchived }" name="chevron" size="xs" />
+        </button>
+        <template v-if="showArchived">
+          <ChatRow v-for="entry in inbox.archived" :key="entry.key" :thread="entry.thread" :current="entry.thread.id === open" />
+        </template>
       </template>
     </template>
   </div>
 </template>
 
 <style>
-.daemon-heading { display: flex; align-items: center; justify-content: space-between; gap: 8px; min-height: 56px; }
+.inbox-heading { margin: 0; }
+.inbox-actions, .inbox-filters { display: flex; flex-wrap: wrap; gap: 8px; margin: 0 12px 8px; }
+.inbox-actions .btn { flex: 1; padding-inline: 10px; text-decoration: none; }
+.inbox-filters button { padding: 0 12px; min-height: 36px; border-radius: 18px; color: var(--muted); font-size: 0.9rem; }
+.inbox-filters button:hover { background: var(--hover); }
+.inbox-filters button[aria-pressed="true"] { background: var(--accent-soft); color: var(--accent); font-weight: 650; }
 .pull-indicator { flex: none; display: flex; align-items: center; justify-content: center; overflow: hidden; color: var(--muted); }
 .pane-list:not(.pulling) .pull-indicator { transition: height 0.18s ease; }
 .pull-indicator svg { transform: rotate(90deg); transition: transform 0.15s ease, color 0.15s ease; }

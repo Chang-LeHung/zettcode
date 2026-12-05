@@ -110,8 +110,13 @@ test("batch eligibility keeps the caller's scope and skips running or unavailabl
   }
 });
 
-test("restart controls are siblings of conversation links, not nested interactive content", () => {
+test("the inbox has no restart controls, but a role can still restart from its chat or menu", () => {
   const row = readFileSync("src/components/chats/ChatRow.vue", "utf8");
-  assert.match(row, /<\/a>\s*<button\b/);
-  assert.match(row, /:aria-label="t\('Restart \{name\}'/);
+  const pane = readFileSync("src/components/chats/ChatPane.vue", "utf8");
+  const lockedBar = readFileSync("src/components/chat/LockedBar.vue", "utf8");
+  const actions = readFileSync("src/components/chat/threadActions.ts", "utf8");
+  assert.doesNotMatch(row, /<button\b|restartNow/);
+  assert.doesNotMatch(pane, /restartAll/);
+  assert.match(lockedBar, /@click="restartNow\(thread\)"/);
+  assert.match(actions, /canRestart\(thread\).*label: t\("Restart it"\).*restartNow\(thread\)/);
 });

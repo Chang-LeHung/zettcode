@@ -24,7 +24,7 @@ from collections import deque
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from zettcode.broker.protocol import spell_group
 from zettcode.sdk.errors import (
@@ -315,6 +315,9 @@ class Meta:
     opened: bool = False
 
 
+EventFilter = Callable[[dict[str, Any]], dict[str, Any] | None]
+
+
 class Gateway:
     """The gateway's state and its rules. One per process."""
 
@@ -359,8 +362,9 @@ class Gateway:
         self._created: set[str] = set()
         #: Daemons a restart is starting right now, so a second press is told so rather than racing the first.
         self._restarting: set[str] = set()
+        self._deleting: set[str] = set()
         self._sent: deque[float] = deque()
-        self._subscribers: set[asyncio.Queue[dict[str, Any]]] = set()
+        self._subscribers: dict[asyncio.Queue[dict[str, Any]], EventFilter | None] = {}
         self._lock = asyncio.Lock()
         #: Serialises model edits: each is a read-modify-write of one file, so two at once would drop one of them.
         self._models_lock = asyncio.Lock()
@@ -374,17 +378,18 @@ class Gateway:
         self._refresh_error: str | None = None
 
     # -- life -------------------------------------------------------------------------------------
-    async def start(self, *, watch: bool = True) -> None:
-        """Join the broker and begin watching; a test that wants to say when the gateway looks passes ``watch=False``."""
+    async def start(self, *, watch: bool = True, restore_agents: bool = False) -> None:
+        """Join the broker and begin watching; only embedders opting in restore and keep legacy external agents."""
         await self.backend.start(self._received, self._wake_up)
-        # The agents the person made before the last stop come back under their own ids, before the first read.
-        await self.agents.restore()
+        if restore_agents:
+            await self.agents.restore()
         self.backend.on_stream(self._streamed)
         self.backend.observe(self._traffic)
         await self.refresh()
         if watch:
             self._watcher = asyncio.ensure_future(self._watch())
-            self._keeper = asyncio.ensure_future(self._keep_agents())
+            if restore_agents:
+                self._keeper = asyncio.ensure_future(self._keep_agents())
 
     async def close(self) -> None:
         """Stop watching and leave the broker."""
@@ -456,7 +461,7 @@ class Gateway:
                 self._refresh_error = None
 
     # -- what is there ----------------------------------------------------------------------------
-    async def refresh(self) -> None:
+    async def refresh(self, *, force: bool = False) -> None:
         """Look at the daemons, the roster and the stored conversations once, and tell the pages what moved."""
         async with self._lock:
             daemons = {item.session_id: item for item in await asyncio.to_thread(self.backend.daemons)}
@@ -499,7 +504,7 @@ class Gateway:
             changed = views != self._views
             self._views = views
             self._profiles.forget_vanished(views.keys())
-        if changed or reachable != self._reachable:
+        if force or changed or reachable != self._reachable:
             if reachable and self._reachable is False:
                 # Pieces of every turn were missed while the broker was away: a bubble resumed mid-answer would be a
                 # truncated one, so what is shown live is dropped and the next ``begin`` starts it again.
@@ -654,6 +659,11 @@ class Gateway:
             raise GatewayError(400, "invalid", str(error)) from error
         await self.refresh()
         return {"thread": self._views.get(session_id)}
+
+    def is_daemon(self, session_id: str) -> bool:
+        """Whether this session has a daemon record in the current view."""
+        view = self._views.get(session_id)
+        return view is not None and view["kind"] == "daemon"
 
     def threads(self) -> list[dict[str, Any]]:
         """Return the threads: pinned ones first, then the online ones, each run with the most recently active first.
@@ -1021,8 +1031,16 @@ class Gateway:
         return Receipt(True, disposition="delivered")
 
     # -- daemons ----------------------------------------------------------------------------------
-    async def spawn(self, form: Mapping[str, Any]) -> dict[str, Any]:
-        """Start a daemon as the form says and return its thread, and how its first message went if it had one."""
+    async def spawn(
+        self,
+        form: Mapping[str, Any],
+        *,
+        before_start: Callable[[], None] | None = None,
+        on_started: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Start a daemon, checking role storage after validation and saving ownership before publishing the role."""
+        if on_started is not None and form.get("resume") is not None:
+            raise GatewayError(400, "invalid", "New bots start a new session; use Restart for an existing bot")
         workspace = self.workspace(str(form.get("workspace") or ""))
         permission = str(form.get("permission") or "safe")
         if permission not in ("deny", "safe", "full"):
@@ -1039,13 +1057,18 @@ class Gateway:
         if raw_role is not None and not isinstance(raw_role, str):
             raise GatewayError(400, "invalid", "A system prompt is text")
         role = (raw_role or "").strip() or None
+        name = _label(form.get("name"))
+        if on_started is not None and name is None:
+            raise GatewayError(400, "invalid", "A bot needs a name")
+        if before_start is not None:
+            before_start()
         try:
             info = await self.backend.spawn(
                 workspace,
                 model=model,
                 effort=effort,
                 resume=resume,
-                name=_label(form.get("name")),
+                name=name,
                 permission=permission,
                 system_prompt=role,
             )
@@ -1055,13 +1078,42 @@ class Gateway:
             raise GatewayError(409, "locked", str(error)) from error
         except ConfigurationError as error:
             raise GatewayError(400, "invalid", str(error)) from error
+        if on_started is not None:
+            try:
+                on_started(info.session_id)
+            except OSError as error:
+                await self._rollback_role_start(info.session_id, error)
         self._created.add(info.session_id)
-        await self.refresh()
+        # A watcher might already have seen it while spawn was waiting for the backend. Publish even if its view
+        # has not changed since then: only now is a gateway role visible to a private chat subscriber.
+        await self.refresh(force=on_started is not None)
         answer: dict[str, Any] = {"thread": self._views.get(info.session_id)}
         first = str(form.get("message") or "").strip()
         if first:
             answer["first"] = await self._first_message(info.session_id, first)
         return answer
+
+    async def _rollback_role_start(self, session_id: str, error: OSError) -> NoReturn:
+        logger.warning("roles.add_failed", exc_info=error, extra={"session": session_id})
+        try:
+            await self.backend.stop(session_id, force=True)
+        except SessionNotFoundError:
+            pass  # There is no daemon left to stop.
+        except Exception as stop_error:  # noqa: BLE001 - report anything that prevented confirming the rollback
+            logger.exception("roles.stop_failed", extra={"session": session_id})
+            raise GatewayError(
+                500,
+                "role_cleanup_failed",
+                f"Could not save the bot or stop its daemon {session_id}. Run `zettcode daemon stop {session_id} "
+                "--force` before retrying. Check roles.json in the gateway directory and restart the gateway.",
+            ) from stop_error
+        raise GatewayError(
+            500,
+            "role_save_failed",
+            f"Could not save the bot; its new daemon {session_id} was stopped or is already gone. "
+            f"If its record remains, run `zettcode daemon kill {session_id}` to remove it without deleting a conversation. "
+            "Check roles.json in the gateway directory and restart the gateway before retrying.",
+        ) from error
 
     async def _first_message(self, session_id: str, text: str) -> dict[str, Any]:
         """Send the first message of a new daemon once the broker lists it; a failure is reported, not raised."""
@@ -1091,22 +1143,34 @@ class Gateway:
     async def restart(self, session_id: str) -> dict[str, Any]:
         """Start a stopped daemon again, on its own conversation, as it was: its folder, model, level, label, role.
 
-        This is what the page's one-click Restart does. The New form can fill itself in from the daemon and change
-        the folder, model, level and label; the role has no field there, so changing it means starting the daemon on
-        its session with one. A model that has since been removed from the configuration is replaced by the default
-        one, and the answer says so in ``note``, rather than refusing to start an agent the person only wants back.
+        The page's New form always starts a fresh role; Restart is how it resumes a stopped role's conversation.
+        A model that has since been removed from the configuration is replaced by the default one, and the answer
+        says so in ``note``.
         """
         if not SESSION_ID.match(session_id):
             raise GatewayError(400, "invalid", "A daemon is named by its session id")
+        if session_id in self._restarting:
+            raise GatewayError(409, "starting", "This daemon is already being started")
+        if session_id in self._deleting:
+            raise GatewayError(409, "busy", "This daemon is being deleted")
+        self._restarting.add(session_id)
+        try:
+            return await self._restart(session_id)
+        finally:
+            self._restarting.discard(session_id)
+
+    async def _restart(self, session_id: str) -> dict[str, Any]:
         daemon = next((item for item in self.backend.daemons() if item.session_id == session_id), None)
         if daemon is None:
             raise GatewayError(
-                404, "not_found", "There is no record of this daemon on the machine; start one from New instead"
+                404, "not_found", "There is no record of this daemon on the machine; start one from New bot instead"
             )
         if daemon.status != "dead":
             raise GatewayError(409, "running", "This daemon is not stopped")
         if not daemon.workspace:
-            raise GatewayError(409, "no_workspace", "This daemon never recorded its folder; start it again from New")
+            raise GatewayError(
+                409, "no_workspace", "This daemon never recorded its folder; start it again from New bot"
+            )
         try:
             await self.backend.history(session_id, daemon.workspace)
         except SessionNotFoundError:
@@ -1116,7 +1180,7 @@ class Gateway:
                 409,
                 "nothing_to_resume",
                 "It was stopped before it had a conversation, so there is nothing to continue. Delete it and start a "
-                "new one from New",
+                "new one from New bot",
             ) from None
         except (ZettCodeError, OSError):
             pass  # an unreadable store is reported by the start itself, with what the daemon said
@@ -1141,30 +1205,67 @@ class Gateway:
                 )
         elif daemon.model:
             note = f"The model {daemon.model!r} is no longer configured, so it started on the default one"
-        if session_id in self._restarting:
-            raise GatewayError(409, "starting", "This daemon is already being started")
-        self._restarting.add(session_id)
-        try:
-            answer = await self.spawn(form)
-        finally:
-            self._restarting.discard(session_id)
+        answer = await self.spawn(form)
         if note:
             answer["note"] = note
         return answer
 
-    async def delete(self, session_id: str) -> dict[str, str]:
-        """Remove a stopped daemon for good: its record and its conversation."""
+    async def delete(
+        self, session_id: str, *, on_deleted: Callable[[str], None] | None = None
+    ) -> dict[str, str | bool]:
+        """Delete a stopped daemon, or only forget ownership when a known role's record is already gone.
+
+        Only pass ``on_deleted`` after checking ownership. An absent daemon is not permission to delete the stored
+        session or to change any peer using that ID.
+        """
         if not SESSION_ID.match(session_id):
             raise GatewayError(400, "invalid", "A daemon is named by its session id")
+        if session_id in self._deleting or session_id in self._restarting:
+            raise GatewayError(409, "busy", "This daemon is being started or deleted")
+        self._deleting.add(session_id)
         try:
-            said = await self.backend.delete(session_id)
-        except SessionNotFoundError as error:
-            raise GatewayError(404, "not_found", str(error)) from error
-        except ConfigurationError as error:
-            raise GatewayError(409, "busy", str(error)) from error
-        self._forget(session_id)
-        await self.refresh()
-        return {"result": said}
+            return await self._delete(session_id, on_deleted)
+        finally:
+            self._deleting.discard(session_id)
+
+    async def _delete(self, session_id: str, on_deleted: Callable[[str], None] | None) -> dict[str, str | bool]:
+        # Do not trust the watcher's last view or use a peer as a substitute for a daemon record.
+        exists = on_deleted is None or any(
+            item.session_id == session_id for item in await asyncio.to_thread(self.backend.daemons)
+        )
+        said: str | None = None
+        if exists:
+            try:
+                said = await self.backend.delete(session_id)
+            except SessionNotFoundError as error:
+                if on_deleted is None:
+                    raise GatewayError(404, "not_found", str(error)) from error
+            except ConfigurationError as error:
+                raise GatewayError(409, "busy", str(error)) from error
+        deleted = said is not None
+        result: dict[str, str | bool] = {
+            "deleted": deleted,
+            "result": said
+            if said is not None
+            else "No daemon record remains; the bot was forgotten without deleting a session",
+        }
+        if on_deleted is not None:
+            try:
+                on_deleted(session_id)
+            except OSError:
+                logger.exception("roles.discard_failed", extra={"session": session_id})
+                result["warning"] = (
+                    f"Bot {session_id} is hidden, but removing it from roles.json failed. "
+                    "Stop the gateway and remove that ID from the registry before restarting."
+                )
+        if deleted:
+            self._forget(session_id)
+        try:
+            await self.refresh(force=on_deleted is not None)
+        except Exception:  # noqa: BLE001 - the deletion already happened; a refresh fault does not undo it
+            logger.exception("delete.refresh_failed", extra={"session": session_id})
+            self._wake_up()
+        return result
 
     def _forget(self, session_id: str) -> None:
         """Drop what the gateway holds about a session that was deleted, so it is not listed again."""
@@ -1250,16 +1351,19 @@ class Gateway:
         }
 
     # -- events -----------------------------------------------------------------------------------
-    def subscribe(self) -> asyncio.Queue[dict[str, Any]]:
-        """Return a queue of events, starting with the state of everything, for one connected page."""
+    def subscribe(self, *, project: EventFilter | None = None) -> asyncio.Queue[dict[str, Any]]:
+        """Return a queue of events, optionally projected for a page before they occupy its queue."""
         queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue(maxsize=256)
-        queue.put_nowait({"type": "threads", "threads": self.threads(), "status": self.status()})
-        self._subscribers.add(queue)
+        initial = {"type": "threads", "threads": self.threads(), "status": self.status()}
+        event = project(initial) if project is not None else initial
+        if event is not None:
+            queue.put_nowait(event)
+        self._subscribers[queue] = project
         return queue
 
     def unsubscribe(self, queue: asyncio.Queue[dict[str, Any]]) -> None:
         """Forget a page that has gone."""
-        self._subscribers.discard(queue)
+        self._subscribers.pop(queue, None)
 
     # -- a turn as it happens ---------------------------------------------------------------------
     def _streamed(self, event: StreamEvent) -> None:
@@ -1607,13 +1711,16 @@ class Gateway:
             raise GatewayError(503, error.reason, str(error)) from error
 
     def _publish(self, event: dict[str, Any]) -> None:
-        for queue in list(self._subscribers):
+        for queue, project in list(self._subscribers.items()):
+            visible = project(event) if project is not None else event
+            if visible is None:
+                continue
             try:
-                queue.put_nowait(event)
+                queue.put_nowait(visible)
             except asyncio.QueueFull:
                 # A page that stopped reading is dropped, and told to go: its socket is closed so that it reconnects and
                 # asks for everything again, instead of sitting on stale data believing it is live.
-                self._subscribers.discard(queue)
+                self.unsubscribe(queue)
                 with contextlib.suppress(asyncio.QueueEmpty, asyncio.QueueFull):
                     queue.get_nowait()
                     queue.put_nowait({"type": "close"})

@@ -44,7 +44,7 @@ const subtitle = computed(() => {
 
 <template>
   <header class="bar chat-head">
-    <a class="iconbtn back" :href="href('chats')" :aria-label="t('Back')"><Icon name="back" /></a>
+    <a class="iconbtn back" :href="href('chats')" :aria-label="t('Back to chats')"><Icon name="back" /></a>
     <button class="chat-who" @click="showInfo(thread)">
       <Avatar :thread="thread" size="sm" />
       <span class="chat-title">

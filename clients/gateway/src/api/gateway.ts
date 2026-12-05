@@ -1,8 +1,6 @@
 // The gateway's endpoints, typed. A view calls these and never builds a URL.
 
 import type {
-  AgentReply,
-  AgentType,
   DirectoryListing,
   GatewayConfig,
   ModelOption,
@@ -45,13 +43,10 @@ export const gateway = {
   /** Start a stopped daemon again as it was, on its own conversation. `note` says when it could not keep something (a removed model). */
   restart: (threadId: string) =>
     request<{ thread: Thread | null; note?: string }>("POST", `/api/daemons/${id(threadId)}/restart`, {}),
-  remove: (threadId: string) => request<{ result: string }>("DELETE", `/api/daemons/${id(threadId)}`),
+  remove: (threadId: string) =>
+    request<{ deleted: boolean; result: string; warning?: string }>("DELETE", `/api/daemons/${id(threadId)}`),
   log: (threadId: string) => request<{ text: string }>("GET", `/api/daemons/${id(threadId)}/log`),
   config: () => request<GatewayConfig>("GET", "/api/config"),
-  agents: () => request<{ agents: AgentType[] }>("GET", "/api/agents"),
-  createAgent: (form: { kind: string; title?: string; session_id?: string }) =>
-    request<AgentReply>("POST", "/api/agents", form),
-  removeAgent: (sessionId: string) => request<{ ok: true }>("DELETE", `/api/agents/${id(sessionId)}`),
   addModel: (entry: Record<string, unknown>) =>
     request<{ models: ModelOption[] }>("POST", "/api/models", entry),
   changeModel: (name: string, changes: Record<string, unknown>) =>

@@ -70,8 +70,7 @@ const caption = computed(() =>
   transition: background 0.15s, color 0.15s, transform 0.15s; text-decoration: none !important;
 }
 .rail-tab:hover { background: var(--hover); }
-/* The wide rail marks the section with a tint; it has no indicator bar. */
-.rail-tab[aria-current="page"], .rail-tab.active { color: var(--accent); background: var(--accent-soft); }
+.rail-tab[aria-current="page"], .rail-tab.active { color: var(--accent); background: var(--accent-soft); font-weight: 650; }
 /* "More" only exists on a phone (the wide rail shows every tab); the doubled class keeps this independent of rule order. */
 .rail-tab.rail-more { display: none; }
 .rail-tab .badge { position: absolute; top: 5px; left: calc(50% + 6px); }

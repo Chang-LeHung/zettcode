@@ -160,8 +160,7 @@ export interface SpawnForm {
   effort: string;
   permission: string;
   name: string;
-  resume: string;
-  message: string;
+  system_prompt: string;
 }
 
 export interface SendReply {
@@ -175,22 +174,6 @@ export interface SendReply {
 export interface SpawnReply {
   thread: Thread | null;
   first?: { ok: boolean; disposition?: string; error?: { code: string; message: string } };
-}
-
-export interface AgentType {
-  name: string;
-  title: string;
-  description: string;
-  avatar?: string;
-  /** Whether this gateway can run it now; absent from a gateway older than the check. */
-  runnable?: boolean;
-  /** When it cannot, the sentence that says why and what to do. */
-  reason?: string;
-}
-
-export interface AgentReply {
-  agent: { session_id: string; kind: string; handle: string };
-  thread: Thread | null;
 }
 
 export interface DirectoryListing {

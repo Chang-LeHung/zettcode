@@ -632,11 +632,14 @@ async def test_a_second_restart_while_the_first_is_starting_is_told_so_and_start
 
     with pytest.raises(GatewayError) as second:
         await gateway.restart(DAEMON)
+    with pytest.raises(GatewayError) as deletion:
+        await gateway.delete(DAEMON)
     gate.set()
     await first
 
     assert (second.value.status, second.value.code) == (409, "starting")
-    assert len(backend.spawned) == 1
+    assert (deletion.value.status, deletion.value.code) == (409, "busy")
+    assert len(backend.spawned) == 1 and not backend.deleted
 
 
 async def test_a_restart_of_a_daemon_that_never_had_a_conversation_says_so_instead_of_starting_another(tmp_path):
@@ -677,7 +680,7 @@ async def test_a_daemon_is_stopped_by_its_id_and_stays_listed_until_it_is_delete
             await gateway.stop(bad)
         assert refused.value.status == status
 
-    assert await gateway.delete(DAEMON) == {"result": "its record and its conversation were removed"}
+    assert await gateway.delete(DAEMON) == {"deleted": True, "result": "its record and its conversation were removed"}
     assert gateway.threads() == [] and backend.deleted == [DAEMON]
     with pytest.raises(GatewayError) as gone:
         await gateway.delete(DAEMON)
@@ -1548,7 +1551,7 @@ async def test_an_agent_on_the_roster_is_listed_offline_with_its_type_so_a_page_
     manager = AgentManager(tmp_path / "agents", [Plugin()])
     manager._write_roster({"web-aaa": {"kind": "echo", "title": "Echo"}})
     gateway = Gateway(FakeBackend(), settings(tmp_path), clock=lambda: 1000.0, agents=manager)
-    await gateway.start(watch=False)
+    await gateway.start(watch=False, restore_agents=True)
 
     listed = {view["id"]: view for view in gateway.threads()}
 
@@ -1587,7 +1590,7 @@ async def test_a_listed_roster_agent_keeps_its_name_and_picture_and_a_plugin_tha
         {"web-aaa": {"kind": "echo", "title": "Echo one"}, "web-bbb": {"kind": "uninstalled", "title": "Gone"}}
     )
     gateway = Gateway(FakeBackend(), settings(tmp_path), clock=lambda: 1000.0, agents=manager)
-    await gateway.start(watch=False)
+    await gateway.start(watch=False, restore_agents=True)
 
     listed = {view["id"]: view for view in gateway.threads()}
 
@@ -1603,7 +1606,7 @@ async def test_the_keeper_brings_back_an_agent_once_it_can_run_and_stops_with_th
     manager._write_roster({"web-aaa": {"kind": "echo", "title": "Echo one"}})
     backend = FakeBackend()
     gateway = Gateway(backend, settings(tmp_path), clock=lambda: 1000.0, agents=manager)
-    await gateway.start()
+    await gateway.start(restore_agents=True)
     try:
         await asyncio.sleep(0.05)
         assert manager.running() == {}, "it cannot run yet, and the keeper keeps trying"

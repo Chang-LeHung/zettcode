@@ -99,6 +99,11 @@ test("the conversation a click opens is addressed the way the page parses it, wh
   assert.equal(place.hash, "#/chats/01a%2Fb");
 });
 
+test("nothing is shown for a session outside the role lobby", () => {
+  notifyInbound({ ...event, id: "terminal-session" });
+  assert.equal(FakeNotification.made.length, 0);
+});
+
 test("nothing is shown when notifications are off", () => {
   prefs.notify = false;
 

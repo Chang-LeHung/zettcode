@@ -28,17 +28,21 @@ const line = computed(() => {
 </script>
 
 <template>
-  <a class="row" :href="href('chats', groupArg(group.name))" :aria-current="current ? 'true' : undefined">
+  <a class="row" :href="href('chats', groupArg(group.name))" :aria-current="current ? 'page' : undefined">
     <Avatar :thread="groupThread(group.name)" />
     <div class="row-body">
       <div class="row-top">
         <Icon class="row-kind" name="users" size="xs" />
+        <span class="sr">{{ t("Group") }}</span>
         <span class="row-name">{{ group.name }}</span>
         <span class="row-time">{{ listTime(group.last?.ts ?? group.created) }}</span>
       </div>
       <div class="row-bottom">
         <span class="row-sub">{{ line }}</span>
-        <span v-if="unread" class="badge">{{ badge(unread) }}</span>
+        <template v-if="unread">
+          <span class="badge" aria-hidden="true">{{ badge(unread) }}</span>
+          <span class="sr">{{ t("Unread messages: {count}", { count: unread }) }}</span>
+        </template>
       </div>
     </div>
   </a>

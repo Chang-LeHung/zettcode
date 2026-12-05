@@ -1,11 +1,11 @@
 # Gateway external agents
 
-An **external agent** is a session the gateway starts for an installed plugin. The plugin runs in the gateway
-process; the session is an ordinary registered broker session, so Chats and the graph see it like any other. Groups
-do not: the gateway keeps external agents out of them (see below).
+The legacy external-agent manager starts broker sessions for installed plugins in the embedding process. An embedder
+must opt into that lifecycle explicitly. The shipped web gateway does not start these sessions or restore the roster;
+connected external sessions can appear in its Graph but not in its private role list. The gateway keeps external agents
+out of groups (see below).
 
-This is not the same as a program that connects to the broker by itself (see `docs/internal/broker-external.md`).
-A gateway agent is installed code, and the gateway owns its lifecycle.
+A managed agent is installed code, not a program that connects to the broker by itself (see `broker-external.md`).
 
 ## Plugin contract
 
@@ -37,16 +37,15 @@ class EchoAgent(AgentPlugin):
         return EchoSession(session_id, title, kind="zettcode")
 ```
 
-`AgentPlugin.create` returns an **unconnected** `ExternalSession`; the gateway calls `connect`, waits for
-registration. The manager closes the session when it is removed
-or the gateway stops.
+`AgentPlugin.create` returns an **unconnected** `ExternalSession`; the manager calls `connect` and waits for
+registration. It closes the session when it is removed or the enabled service stops.
 
 `AgentPlugin.probe()` is the gate before that: it returns an empty string when the agent can run, or the sentence that
-says why not (and what to do). It runs in the gateway process (so a program is looked for on the PATH a turn will use),
+says why not (and what to do). It runs in the embedding process (so a program is looked for on the PATH a turn will use),
 must be quick, and must not start the program or check a login. `AgentManager._start` refuses with it before `create`,
 so nothing is registered or put on the roster for an agent that cannot run, and `available()` carries
-`runnable`/`reason` for the page to grey the type out. It is advice that can go stale: a turn that fails still answers
-with its own sentence. A roster entry that cannot start is retried by the gateway's keeper every few seconds.
+`runnable`/`reason` for the embedding client. It is advice that can go stale: a turn that fails still answers
+with its own sentence. When enabled, the keeper retries roster entries that cannot start every few seconds.
 
 `kind="zettcode"` is a **claim**, not a verified identity: the broker takes the session's word for it, and it is
 equivalent to holding the broker token. Only a plugin the reader would trust with that token may use it. The code-agent
@@ -56,8 +55,9 @@ and `join_group` stay on the contract, but the gateway does not call them (below
 
 ## No external agent in a group
 
-The gateway refuses to put an external agent in a group: `invite_group`, `create_group` and `create_agent` with a
-`group` answer 400 `external_in_group`, and the page neither lists one nor has a Join-group field. "External" is a
+The gateway refuses to put an external agent in a group: `invite_group` and `create_group` answer 400
+`external_in_group`, and the page does not offer external sessions as members. The legacy `create_agent` service
+method also refuses a `group` argument. "External" is a
 session the broker lists as `kind="external"` (so an offline `external:<handle>` too) **or** one the manager knows by
 type (`agents.kind_of`, which also covers a roster agent that is not connected, or a plugin agent registered as
 `kind="zettcode"`). Why: the broker zeroes the hop count of a message from a `kind="external"` sender
@@ -68,20 +68,14 @@ The rule guards the *add* paths only. A membership made before it (the old "Star
 stays; nothing removes it, because taking a member out of a group is the owner's act. Remove one with
 `DELETE /api/groups/{name}/members/{id}` or from the group's member list.
 
-## Page API
+## Web gateway
 
-| Route | What it does |
-| --- | --- |
-| `GET /api/agents` | the installed types: `{agents: [{name, title, description}]}` |
-| `POST /api/agents` | `{kind, title?}` starts one and returns `{agent, thread}`; a `group` is refused |
-| `DELETE /api/agents/{session_id}` | stops one |
-
-The New page shows a form for the installed types. A created agent appears in Chats after the next refresh; its
-messages are handled by the plugin's `on_message`.
+The role-only web app has no external-agent routes and does not restore the legacy roster. It leaves the roster and
+vendor conversation files intact. The manager remains available to embedders that explicitly opt into its lifecycle.
 
 ## Lifecycle and failure
 
-- A plugin that raises while loading is logged and skipped; it does not stop the gateway.
+- A plugin that raises while loading is logged and skipped; it does not stop the embedding service.
 - A duplicate `session_id` is refused.
-- A failed `connect` closes the partial session and is reported on the form.
-- A `group` in the request is refused (see "No external agent in a group").
+- A failed `connect` closes the partial session and reports the failure to the caller.
+- A `group` argument to `create_agent` is refused (see "No external agent in a group").

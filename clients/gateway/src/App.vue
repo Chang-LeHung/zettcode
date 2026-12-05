@@ -24,8 +24,9 @@ import DashboardPage from "./components/dashboard/DashboardPage.vue";
 import { CONFIG_SECTIONS, DASHBOARD_SECTIONS, SETTINGS_SECTIONS } from "./sections";
 import { t } from "./i18n";
 import { auth } from "./stores/auth";
-import { route } from "./stores/route";
+import { href, route } from "./stores/route";
 import { servers } from "./stores/servers";
+import { lobby, threadOf } from "./stores/threads";
 
 const settingsSections = computed(() =>
   SETTINGS_SECTIONS.filter((section) => section.id !== "servers" || servers.mode === "app"),
@@ -69,15 +70,18 @@ const main = computed<{ component: Component; props: Record<string, unknown>; ke
       return route.arg ? { component: LogView, props: { id: route.arg }, key: `logs:${route.arg}` } : null;
     default:
       if (!route.arg) return null;
-      return isGroupArg(route.arg)
-        ? { component: GroupView, props: { name: groupNameOf(route.arg) }, key: `group:${route.arg}` }
-        : { component: ChatView, props: { id: route.arg }, key: `chat:${route.arg}` };
+      if (isGroupArg(route.arg)) {
+        return { component: GroupView, props: { name: groupNameOf(route.arg) }, key: `group:${route.arg}` };
+      }
+      // A deep link may name a Graph peer; only the role lobby grants a private conversation view.
+      return threadOf(route.arg) ? { component: ChatView, props: { id: route.arg }, key: `chat:${route.arg}` } : null;
   }
 });
 
 // On a phone only one of the list and the page is shown. A list-only section shows its list until something is chosen;
 // the New form and the Graph have no list worth stopping at (the Graph's feed is its own panel on a phone).
-const view = computed(() => (main.value && (route.arg || route.nav === "new" || route.nav === "graph") ? "main" : "pane"));
+const privateRoute = computed(() => route.nav === "chats" && !!route.arg && !isGroupArg(route.arg));
+const view = computed(() => (privateRoute.value || (main.value && (route.arg || route.nav === "new" || route.nav === "graph")) ? "main" : "pane"));
 // A conversation takes the whole screen on a phone, as a messenger's does; the tab bar comes back with the list.
 const fullscreen = computed(() => route.nav === "chats" && route.arg !== "");
 </script>
@@ -91,6 +95,11 @@ const fullscreen = computed(() => route.nav === "chats" && route.arg !== "");
       <section class="pane"><component :is="pane.component" v-bind="pane.props" /></section>
       <main class="main">
         <component :is="main.component" v-if="main" :key="main.key" v-bind="main.props" />
+        <div v-else-if="privateRoute" class="welcome">
+          <span v-if="!lobby.loaded" role="status">{{ t("Loading chats…") }}</span>
+          <b v-else>{{ t("This bot conversation is not available.") }}</b>
+          <a class="btn" :href="href('chats')">{{ t("Back to chats") }}</a>
+        </div>
         <WelcomeMain v-else />
       </main>
     </div>

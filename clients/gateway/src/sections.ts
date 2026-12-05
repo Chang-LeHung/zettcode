@@ -21,7 +21,7 @@ export interface Tab {
 /** Every section of the page has exactly one tab (a test holds this to `NAVS`), and four stay in a phone's bar. */
 export const TABS: Tab[] = [
   { nav: "chats", label: "Chats", icon: "chat" },
-  { nav: "new", label: "New", icon: "plus" },
+  { nav: "new", label: "New bot", icon: "plus" },
   { nav: "config", label: "Config", icon: "config", extra: true },
   { nav: "logs", label: "Logs", icon: "logs", extra: true },
   { nav: "graph", label: "Graph", icon: "graph", extra: true },

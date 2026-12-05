@@ -1,7 +1,7 @@
 """The gateway as a web application: sign-in, the JSON endpoints, the event socket, and the page itself.
 
-Nothing here decides anything about sessions (that is :mod:`.service`); this is what any web service has: who is let
-in, how a body is read, how a refusal is answered, how a WebSocket is read and written. Every route but the page, its
+Session operations live in :mod:`.service`; the web app decides what it exposes. Its private chats are the daemon
+roles created through this app, while the graph and groups describe the whole broker. Every route but the page, its
 files and the sign-in asks for a signed-in browser (a cookie) or the token as a bearer.
 
 The gateway can start agents that run commands, so a browser is trusted only after it has shown the token, the cookie
@@ -45,6 +45,7 @@ from .audit import Audit
 from .backend import Backend, GatewayStartError
 from .external_backend import ExternalBackend
 from .metrics import Metrics, route_name
+from .roles import Roles
 from .runfile import clear as clear_runfile
 from .runfile import write as write_runfile
 from .service import Gateway, GatewayError
@@ -290,6 +291,21 @@ def create_app(settings: Settings, backend: Backend | None = None, *, static: Pa
         backend if backend is not None else ExternalBackend(settings.directory, settings.store),
         settings,
     )
+    roles = Roles(settings.directory)
+
+    def role_threads(views: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [view for view in views if view["kind"] == "daemon" and view["id"] in roles]
+
+    def has_private_chat(session_id: str) -> bool:
+        return session_id in roles and gateway.is_daemon(session_id)
+
+    def private_event(event: dict[str, Any]) -> dict[str, Any] | None:
+        kind = event.get("type")
+        if kind == "threads":
+            return event | {"threads": role_threads(event["threads"])}
+        if kind in ("thread", "stream", "inbound") and not has_private_chat(event["id"]):
+            return None
+        return event  # Graph and group traffic describe the whole broker, not just the private chats.
 
     @asynccontextmanager
     async def lifespan(_: Starlette) -> AsyncIterator[None]:
@@ -313,7 +329,12 @@ def create_app(settings: Settings, backend: Backend | None = None, *, static: Pa
 
     # -- plumbing ---------------------------------------------------------------------------------
     def api(
-        handler: Handler, *, public: bool = False, reader_may: bool = False, write_only: bool = False
+        handler: Handler,
+        *,
+        public: bool = False,
+        reader_may: bool = False,
+        write_only: bool = False,
+        private_role: bool = False,
     ) -> Callable[[Request], Awaitable[Response]]:
         """Wrap an endpoint: check who is asking, run it, and answer a refusal or a fault in the one shape."""
 
@@ -335,6 +356,8 @@ def create_app(settings: Settings, backend: Backend | None = None, *, static: Pa
                     and refuses_read_only(request, reader_may=reader_may, write_only=write_only)
                 ):
                     raise GatewayError(403, "read_only", "This sign-in can look but not change anything")
+                if private_role and not has_private_chat(request.path_params["id"]):
+                    raise GatewayError(404, "not_found", "No such bot is listed")
                 result = await handler(request)
                 response = result if isinstance(result, Response) else JSONResponse(result)
                 status = response.status_code
@@ -456,7 +479,7 @@ def create_app(settings: Settings, backend: Backend | None = None, *, static: Pa
         return gateway.browse(request.query_params.get("path", ""))
 
     async def threads(_: Request) -> Any:
-        return {"threads": gateway.threads(), "status": gateway.status()}
+        return {"threads": role_threads(gateway.threads()), "status": gateway.status()}
 
     async def graph(_: Request) -> Any:
         return await gateway.graph()
@@ -529,17 +552,20 @@ def create_app(settings: Settings, backend: Backend | None = None, *, static: Pa
             headers={"cache-control": "private, max-age=31536000, immutable"},
         )
 
-    async def agents(_: Request) -> Any:
-        return {"agents": gateway.agent_types()}
-
-    async def create_agent(request: Request) -> Any:
-        return await gateway.create_agent(await body(request))
-
-    async def remove_agent(request: Request) -> Any:
-        return await gateway.remove_agent(request.path_params["id"])
+    def check_role_registry() -> None:
+        try:
+            roles.check_writable()
+        except OSError as error:
+            # The registry check provides a path-free reason; keep the original exception in the log.
+            logger.warning("roles.preflight_failed", exc_info=error)
+            raise GatewayError(
+                500,
+                "role_save_failed",
+                f"{error}. Check roles.json in the gateway directory and restart the gateway. No bot was started.",
+            ) from error
 
     async def spawn(request: Request) -> Any:
-        return await gateway.spawn(await body(request))
+        return await gateway.spawn(await body(request), before_start=check_role_registry, on_started=roles.add)
 
     async def stop(request: Request) -> Any:
         given = await body(request)
@@ -549,7 +575,10 @@ def create_app(settings: Settings, backend: Backend | None = None, *, static: Pa
         return await gateway.restart(request.path_params["id"])
 
     async def delete(request: Request) -> Any:
-        return await gateway.delete(request.path_params["id"])
+        session_id = request.path_params["id"]
+        if session_id not in roles:
+            raise GatewayError(404, "not_found", "No such bot is listed")
+        return await gateway.delete(session_id, on_deleted=roles.discard)
 
     async def log(request: Request) -> Any:
         return await gateway.log(request.path_params["id"])
@@ -596,7 +625,7 @@ def create_app(settings: Settings, backend: Backend | None = None, *, static: Pa
         # ever changes something.
         # A native client offers ``zettcode`` beside its token; echo it, or the browser would refuse the socket.
         await websocket.accept(subprotocol=subprotocol)
-        queue = gateway.subscribe()
+        queue = gateway.subscribe(project=private_event)
 
         async def pump() -> None:
             with contextlib.suppress(Exception):
@@ -634,9 +663,6 @@ def create_app(settings: Settings, backend: Backend | None = None, *, static: Pa
         Route("/api/status", api(status)),
         Route("/metrics", api(metrics_text)),
         Route("/api/config", api(config)),
-        Route("/api/agents", api(agents)),
-        Route("/api/agents", api(create_agent), methods=["POST"]),
-        Route("/api/agents/{id}", api(remove_agent), methods=["DELETE"]),
         Route("/api/models", api(add_model), methods=["POST"]),
         Route("/api/models/{name:path}", api(change_model), methods=["PATCH"]),
         Route("/api/models/{name:path}", api(remove_model), methods=["DELETE"]),
@@ -646,12 +672,12 @@ def create_app(settings: Settings, backend: Backend | None = None, *, static: Pa
         Route("/api/graph/timeline", api(timeline)),
         Route("/api/graph/older", api(older)),
         Route("/api/threads", api(threads)),
-        Route("/api/threads/{id}", api(thread)),
-        Route("/api/threads/{id}/read", api(read, reader_may=True), methods=["POST"]),
-        Route("/api/threads/{id}/profile", api(profile), methods=["PATCH"]),
-        Route("/api/threads/{id}/recheck", api(recheck), methods=["POST"]),
-        Route("/api/threads/{id}/send", api(send), methods=["POST"]),
-        Route("/api/threads/{id}/pictures/{picture}", api(picture)),
+        Route("/api/threads/{id}", api(thread, private_role=True)),
+        Route("/api/threads/{id}/read", api(read, reader_may=True, private_role=True), methods=["POST"]),
+        Route("/api/threads/{id}/profile", api(profile, private_role=True), methods=["PATCH"]),
+        Route("/api/threads/{id}/recheck", api(recheck, private_role=True), methods=["POST"]),
+        Route("/api/threads/{id}/send", api(send, private_role=True), methods=["POST"]),
+        Route("/api/threads/{id}/pictures/{picture}", api(picture, private_role=True)),
         Route("/api/groups", api(create_group), methods=["POST"]),
         Route("/api/groups/{name}", api(delete_group), methods=["DELETE"]),
         Route("/api/groups/{name}/send", api(send_group), methods=["POST"]),
@@ -661,9 +687,9 @@ def create_app(settings: Settings, backend: Backend | None = None, *, static: Pa
         Route("/api/groups/{name}/leave", api(leave_group), methods=["POST"]),
         Route("/api/daemons", api(spawn), methods=["POST"]),
         Route("/api/daemons/{id}", api(delete), methods=["DELETE"]),
-        Route("/api/daemons/{id}/stop", api(stop), methods=["POST"]),
-        Route("/api/daemons/{id}/restart", api(restart), methods=["POST"]),
-        Route("/api/daemons/{id}/log", api(log)),
+        Route("/api/daemons/{id}/stop", api(stop, private_role=True), methods=["POST"]),
+        Route("/api/daemons/{id}/restart", api(restart, private_role=True), methods=["POST"]),
+        Route("/api/daemons/{id}/log", api(log, private_role=True)),
         WebSocketRoute("/api/events", events),
         Mount("/static", Files(directory=static, check_dir=False), name="static"),
     ]
