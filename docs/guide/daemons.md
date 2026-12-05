@@ -79,6 +79,36 @@ zettcode daemon stop <id>
 zettcode daemon spawn --resume <id> --system "You build. You run the tests before you call a change done."
 ```
 
+## Start a task group with `/swarm` {#swarm}
+
+```text
+/swarm Review this change for regressions and gaps in test coverage. Do not edit files.
+```
+
+Use `/bgagent` to hand off one assignment, or `/swarm` when a single goal benefits from several independent
+assignments. The current session leads: it creates a fresh [group](/guide/messaging#group-chats), starts one to four
+native ZettCode daemons with separate conversations, and posts the goal and planned assignments. It assigns work
+by private message, not by broadcasting a prompt to the group. After dispatch it reports the group, worker IDs and
+any failures without waiting. Workers send results or blockers back privately; the lead summarizes in the group
+and the current conversation. No standing bot or gateway is required.
+
+In a trusted workspace, run `/permission full` first: the lead needs to launch daemons outside the shell sandbox.
+The command does not change your permission. Workers use `safe` and share the working tree. The preset asks workers
+not to edit during research or review and assigns at most one writer for implementation. These are model instructions,
+not a read-only sandbox or separate Git worktrees.
+
+Keep the lead session online to receive reports. The preset has no durable task board, automatic timeout or recovery.
+The daemons don't stop when the lead exits; use `zettcode daemon stop <id>` to stop them when you're done.
+
+### How it compares
+
+| Tool | How the team coordinates |
+| --- | --- |
+| ZettCode `/swarm` | One group per task. The lead explicitly assigns and collects work; the group is a record of progress rather than a scheduler. |
+| [Claude Code Agent Teams](https://code.claude.com/docs/en/agent-teams) | Teammates communicate directly and can claim work from a shared task list with dependencies. `/swarm` has no shared task list or automatic claiming. |
+| [Codex Multi-Agent](https://github.com/openai/codex/tree/main/codex-rs/core/src/tools/handlers/multi_agents_v2) | The parent manages child threads with dedicated tools for spawning, messaging, waiting and interruption. `/swarm` reuses ordinary daemon and group tools and returns after dispatch. |
+| [oh-my-claudecode `/team`](https://github.com/Yeachan-Heo/oh-my-claudecode/blob/main/skills/team/SKILL.md) | Adds a staged planning, execution, verification and bounded repair workflow. `/swarm` asks the lead to summarize evidence; it doesn't enforce those stages or retry failed assignments. |
+
 ## Talk to one
 
 Name it with `@` in your prompt, or send from another session's model with `send_message(to="<id>", message="...")`.
