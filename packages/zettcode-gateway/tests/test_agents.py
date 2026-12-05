@@ -63,7 +63,25 @@ class FakeBotProvider(FakePlugin, BotProvider):
 
     def create_bot(self, session_id, title, spec):
         self.spec = spec
-        return super().create(session_id, title)
+        session = super().create(session_id, title)
+        session.kind = "external"
+        session.direct = True
+        return session
+
+
+async def test_owned_bot_provider_must_accept_direct_prompts(tmp_path):
+    class NonDirectProvider(FakeBotProvider):
+        def create_bot(self, session_id, title, spec):
+            session = super().create_bot(session_id, title, spec)
+            session.direct = False
+            return session
+
+    plugin = NonDirectProvider()
+    manager = AgentManager(tmp_path, [plugin])
+    with pytest.raises(AgentError, match="accepting direct prompts"):
+        await manager.start_bot("codex", "owned", new_bot_id(), BotSpec(tmp_path, "read"))
+    assert plugin.created[0].closed and not plugin.created[0].connected
+    assert not manager.running()
 
 
 async def test_owned_bot_is_isolated_from_the_legacy_roster(tmp_path):

@@ -33,7 +33,7 @@ def parts(tmp_path, monkeypatch):
 
     async def start(_manager, provider, title, session_id, spec):
         assert Roles(settings.directory).external(session_id).spec == spec
-        session = SimpleNamespace(connected=True)
+        session = SimpleNamespace(connected=True, handle=session_id)
         sessions[session_id] = session
         return session
 
@@ -47,8 +47,8 @@ def parts(tmp_path, monkeypatch):
     return settings, start_calls, stop_calls
 
 
-def client_for(settings):
-    return TestClient(create_app(settings, FakeBackend()), headers=WRITER)
+def client_for(settings, backend=None):
+    return TestClient(create_app(settings, backend if backend is not None else FakeBackend()), headers=WRITER)
 
 
 def form_for(settings):
@@ -85,6 +85,41 @@ def test_create_stop_restart_and_delete_owned_vendor_bot(parts):
         assert client.post(f"{URL}/{session_id}/restart").status_code == 404
     assert start.await_count == 2 and stop.await_count == 3
     assert Roles(settings.directory).external_roles() == ()
+
+
+def test_owned_vendor_chat_uses_direct_text_and_persists_its_transcript(parts):
+    settings, _, _ = parts
+    backend = FakeBackend()
+    with client_for(settings, backend) as client, client.websocket_connect("/api/events") as socket:
+        assert socket.receive_json()["threads"] == []
+        session_id = client.post(URL, json=form_for(settings)).json()["bot"]["id"]
+        [offline] = client.get("/api/threads").json()["threads"]
+        assert offline["id"] == session_id and offline["provider"] == "codex" and not offline["online"]
+        client.portal.call(
+            lambda: backend.add_peer(
+                session_id, session_id, kind="external", direct=True, workspace=str(settings.roots[0])
+            )
+        )
+        assert client.post(f"/api/threads/{session_id}/recheck").json()["thread"]["online"]
+        sent = client.post(f"/api/threads/{session_id}/send", json={"text": "Review this"})
+        assert sent.status_code == 200, sent.text
+        assert backend.direct_sent == [True]
+        assert not client.portal.call(backend.inbound, session_id, "wrong-handle", "not our bot").accepted
+        assert client.portal.call(backend.inbound, session_id, session_id, "Reviewed").accepted
+        while (event := socket.receive_json())["type"] != "inbound":
+            if event["type"] == "threads":
+                assert all(row["id"] == session_id for row in event["threads"])
+        assert event["id"] == session_id and event["text"] == "Reviewed"
+        assert client.get(f"/api/daemons/{session_id}/log").status_code == 404
+        assert client.post(f"{URL}/{session_id}/stop").status_code == 200
+        thread = client.get(f"/api/threads/{session_id}").json()["thread"]
+        assert not thread["online"] and thread["updated_at"] > 0
+    with client_for(settings) as client:
+        chat = client.get(f"/api/threads/{session_id}").json()
+        assert chat["thread"]["updated_at"] == thread["updated_at"]
+        assert [item["text"] for item in chat["items"]] == ["Review this", "Reviewed"]
+        assert client.delete(f"{URL}/{session_id}").status_code == 200
+        assert client.get(f"/api/threads/{session_id}").status_code == 404
 
 
 def test_vendor_bot_requires_a_workspace(parts):

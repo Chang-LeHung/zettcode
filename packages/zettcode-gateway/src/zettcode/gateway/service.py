@@ -17,6 +17,7 @@ import asyncio
 import base64
 import contextlib
 import logging
+import math
 import re
 import time
 import unicodedata
@@ -51,13 +52,14 @@ from zettcode.sdk.types import (
 )
 from zettcode.version import __version__
 
-from .agents import AgentError, AgentManager
+from .agents import BOT_ID, AgentError, AgentManager
 from .backend import Backend
 from .chat import first_unread, items_of, preview, spoken, with_reply_request
 from .chat import picture_id as picture_name
 from .jsonfile import read_json, write_json
 from .live import LiveTurns
 from .profiles import ProfileError, Profiles
+from .roles import ExternalRole, Roles
 from .settings import Settings
 
 #: Seconds between two looks at the daemons, the roster and the stored conversations when nothing woke the watcher.
@@ -329,11 +331,13 @@ class Gateway:
         poll: float = POLL_SECONDS,
         clock: Any = time.time,
         agents: AgentManager | None = None,
+        roles: Roles | None = None,
     ) -> None:
         """Hold a backend; nothing is read until :meth:`start`."""
         self.backend = backend
         self.settings = settings
         self.agents = agents if agents is not None else AgentManager(settings.directory)
+        self.roles = roles
         self.poll = poll
         self.clock = clock
         self._probes: dict[str, tuple[float, bool]] = {}
@@ -476,12 +480,29 @@ class Gateway:
                 self.backend.unwatch(gone)  # every run is a new id: they would add up, and the broker caps them
             # An external agent this gateway keeps is a thread of its own even when it is not connected, so that the page
             # can say it is offline and offer to start it again instead of the agent vanishing from the list.
-            order = list(dict.fromkeys([*daemons, *peers, *self._inbox, *self.agents.kept()]))
+            vendors = {role.session_id: role for role in self.roles.external_roles()} if self.roles else {}
+            running = self.agents.running() if vendors else {}
+            order = dict.fromkeys([*daemons, *peers, *self._inbox, *self.agents.kept(), *vendors])
             views: dict[str, dict[str, Any]] = {}
             moved: list[str] = []
             for session_id in order:
                 daemon, peer = daemons.get(session_id), peers.get(session_id)
                 meta = self._meta.setdefault(session_id, Meta())
+                vendor = vendors.get(session_id)
+                if vendor is not None and daemon is None:
+                    session = running.get(session_id)
+                    if (
+                        session is None
+                        or not session.connected
+                        or peer is None
+                        or peer.kind != "external"
+                        or not peer.direct
+                        or peer.handle != session.handle
+                    ):
+                        peer = None
+                    meta.stamp = None
+                    views[session_id] = self._view(session_id, None, peer, meta, vendor=vendor)
+                    continue
                 workspace = self._workspace_of(daemon, peer)
                 stamp = self.backend.stamp(session_id, workspace) if workspace else None
                 if stamp != meta.stamp:
@@ -548,10 +569,20 @@ class Gateway:
             self._seen[session_id] = 0 if session_id in self._created else count
             self._save_seen()
 
-    def _view(self, session_id: str, daemon: DaemonInfo | None, peer: Peer | None, meta: Meta) -> dict[str, Any]:
+    def _view(
+        self,
+        session_id: str,
+        daemon: DaemonInfo | None,
+        peer: Peer | None,
+        meta: Meta,
+        *,
+        vendor: ExternalRole | None = None,
+    ) -> dict[str, Any]:
         """Return one thread as a page lists it."""
         sender = self._senders.get(session_id, session_id[:8])
-        if daemon is not None:
+        if vendor is not None:
+            kind = "external"
+        elif daemon is not None:
             kind = "daemon"
         elif peer is not None:
             kind = "external" if peer.kind == "external" else "session"
@@ -561,6 +592,7 @@ class Gateway:
         title = (
             profiled.get("name")
             or (daemon.title if daemon is not None else None)
+            or (vendor.name if vendor is not None else None)
             or (peer.title if peer is not None else "")
             # An agent this gateway keeps has the title it was given, also while it is not connected.
             or self.agents.title_of(session_id)
@@ -581,13 +613,18 @@ class Gateway:
         # all newer than the gateway.
         unread = max(0, said - self._seen.get(session_id, said if stored else 0))
         last = preview(box) if box else ""
+        updated = meta.updated or (daemon.started_at if daemon is not None else 0.0)
+        if vendor is not None and box:
+            ts = box[-1].get("ts")
+            if type(ts) is float and math.isfinite(ts):
+                updated = ts
         return {
             "id": session_id,
             "kind": kind,
             "name": name,
             "handle": peer.handle if peer is not None else "",
             "title": title,
-            "workspace": self._workspace_of(daemon, peer),
+            "workspace": "" if vendor is not None else self._workspace_of(daemon, peer),
             "status": self._status(daemon, peer),
             "online": peer is not None,
             "model": daemon.model if daemon is not None else None,
@@ -595,13 +632,14 @@ class Gateway:
             "permission": daemon.permission if daemon is not None else None,
             "pid": daemon.pid if daemon is not None else 0,
             "started_at": daemon.started_at if daemon is not None else 0.0,
-            "updated_at": meta.updated or (daemon.started_at if daemon is not None else 0.0),
+            "updated_at": updated,
             "preview": meta.preview or _short(str(last)),
             "unread": unread,
             "direct": peer is not None and peer.direct,
             "locked": peer is None and stored and self._locked(session_id, self._workspace_of(daemon, peer)),
             "avatar": profiled.get("avatar") or self.agents.avatar_for(session_id),
-            "agent": self.agents.kind_of(session_id),
+            "agent": vendor.provider if vendor is not None else self.agents.kind_of(session_id),
+            **({"provider": vendor.provider} if vendor is not None else {}),
             "pinned": profiled.get("pinned") == "1",
             "archived": profiled.get("archived") == "1",
         }
@@ -664,6 +702,10 @@ class Gateway:
         """Whether this session has a daemon record in the current view."""
         view = self._views.get(session_id)
         return view is not None and view["kind"] == "daemon"
+
+    def has_vendor_thread(self, session_id: str) -> bool:
+        view = self._views.get(session_id)
+        return view is not None and "provider" in view
 
     def threads(self) -> list[dict[str, Any]]:
         """Return the threads: pinned ones first, then the online ones, each run with the most recently active first.
@@ -828,6 +870,15 @@ class Gateway:
         pictures = read_pictures(images, self.backend.limits)
         if not text and not pictures:
             raise GatewayError(400, "empty", "A message needs some text")
+        if "provider" in view:
+            owned = self.roles is not None and self.roles.external(session_id) is not None
+            if not owned:
+                raise GatewayError(404, "not_found", "No such bot is listed")
+            runtime = self.agents.running().get(session_id)
+            if runtime is None or not runtime.connected or runtime.handle != view["handle"]:
+                raise GatewayError(409, "offline", f"{view['name']} is not connected, so it cannot be written to")
+            if pictures:
+                raise GatewayError(400, "no_pictures", "Vendor bots only accept text")
         if not view["online"]:
             raise GatewayError(409, "offline", f"{view['name']} is not connected, so it cannot be written to")
         # A session that runs the text as its own prompt answers by itself, and the broker brings the answer back; one that
@@ -850,6 +901,8 @@ class Gateway:
         entry: dict[str, Any] | None = None
         if not view["workspace"]:
             entry = {"kind": "out", "text": text}
+            if "provider" in view:
+                entry["ts"] = float(self.clock())
             box = self._inbox.pop(session_id, None) or deque(maxlen=INBOX_LIMIT)
             self._inbox[session_id] = box
             box.append(entry)
@@ -988,6 +1041,16 @@ class Gateway:
 
     def _received(self, message: IncomingMessage) -> Receipt:
         """Take a message a session sent to this gateway: keep it for a thread that has no stored conversation."""
+        vendor = self.roles is not None and BOT_ID.fullmatch(message.sender_id) is not None
+        if vendor and self.roles is not None:
+            runtime = self.agents.running().get(message.sender_id)
+            if (
+                self.roles.external(message.sender_id) is None
+                or runtime is None
+                or not runtime.connected
+                or runtime.handle != message.sender
+            ):
+                return Receipt(False, "no connected gateway-owned bot matches the sender")
         if is_direct_notice(message.text):
             # Said about a turn of ours that ended without an answer: a note in that chat, not a message to be read (the
             # conversation is stored, and a message here would show the line twice). A few are kept: any session can send one.
@@ -1008,13 +1071,16 @@ class Gateway:
             return Receipt(True, disposition="delivered")
         self._senders[message.sender_id] = message.sender
         meta = self._meta.get(message.sender_id)
-        if meta is not None and meta.stamp is not None:
+        if not vendor and meta is not None and meta.stamp is not None:
             # Its conversation is stored and is what the thread shows: a second copy here would only be written out.
             self._inbox.pop(message.sender_id, None)
         else:
             box = self._inbox.pop(message.sender_id, None) or deque(maxlen=INBOX_LIMIT)
             self._inbox[message.sender_id] = box  # last in order is the most recently active, which the cap keeps
-            box.append({"kind": "in", "text": message.text, "via": message.via, "sender": message.sender})
+            entry: dict[str, Any] = {"kind": "in", "text": message.text, "via": message.via, "sender": message.sender}
+            if vendor:
+                entry["ts"] = float(self.clock())
+            box.append(entry)
             self._save_inbox()
         # The conversation moved, and only the page with it open can redraw: a thread with a stored conversation is
         # announced by ``refresh``, but one that is only what the gateway kept has no store to see the change in.

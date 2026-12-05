@@ -385,6 +385,8 @@ class AgentManager:
                 session = plugin.create_bot(session_id, title, spec)
             else:
                 raise AgentError(f"{kind!r} does not support gateway-owned bots")
+            if spec is not None and (session.kind != "external" or not session.direct):
+                raise AgentError("a gateway-owned bot must register as an external session accepting direct prompts")
             await session.connect()
             if restoring and session_id not in self._roster():
                 # Removed while it was coming up: the page was told it is gone, so it must not come up behind it.
