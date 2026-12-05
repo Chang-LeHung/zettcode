@@ -50,23 +50,20 @@ with its own sentence. When enabled, the keeper retries roster entries that cann
 `kind="zettcode"` is a **claim**, not a verified identity: the broker takes the session's word for it, and it is
 equivalent to holding the broker token. Only a plugin the reader would trust with that token may use it. The code-agent
 plugins stay `kind="external"`. An ordinary external script that connects by itself stays `kind="external"`
-and keeps the narrower permissions. A `kind="zettcode"` agent sends with `via="agent"`; `ExternalSession.send_group`
-and `join_group` stay on the contract, but the gateway does not call them (below).
+and keeps the narrower permissions.
 
-## No external agent in a group
+## Group membership
 
-The gateway refuses to put an external agent in a group: `invite_group` and `create_group` answer 400
-`external_in_group`, and the page does not offer external sessions as members. The legacy `create_agent` service
-method also refuses a `group` argument. "External" is a
-session the broker lists as `kind="external"` (so an offline `external:<handle>` too) **or** one the manager knows by
-type (`agents.kind_of`, which also covers a roster agent that is not connected, or a plugin agent registered as
-`kind="zettcode"`). Why: the broker zeroes the hop count of a message from a `kind="external"` sender
-(`protocol.py`), so `MAX_HOPS` does not bound two of them answering each other; only the throttle does. A `zettcode`
-agent sends as `via="agent"` and is bounded, but the rule is one for both, so it need not know which is which.
+The owner explicitly adds online, gateway-owned bots through group creation or invitation. A provider must opt in
+with `BotProvider.gateway_groups`; its runtime receives the gateway's broker session ID at launch (not from the
+registry or HTTP). Codex and Claude Code accept group prompts only from that ID. They can post
+through `send_message`, but do not broadcast final text. This is a loop guard, not authentication against the
+broker owner: ordinary external sends reset hops, and cannot trigger another owned vendor group turn.
 
-The rule guards the *add* paths only. A membership made before it (the old "Start & invite" and Join-group field)
-stays; nothing removes it, because taking a member out of a group is the owner's act. Remove one with
-`DELETE /api/groups/{name}/members/{id}` or from the group's member list.
+Legacy roster entries and other external agents still cannot be added through the gateway, even when they register
+as `zettcode` under a plugin. The legacy `create_agent` service refuses `group`. Broker memberships are by ID and
+survive a bot stopping or restarting. Remove an offline member with `DELETE /api/groups/{name}/members/{id}`
+or from the group's member list.
 
 ## Web gateway
 

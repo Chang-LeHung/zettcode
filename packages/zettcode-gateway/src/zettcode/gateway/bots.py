@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -75,7 +76,8 @@ class VendorBots:
     async def _start(self, role: ExternalRole) -> None:
         self._check_launch(role)
         try:
-            await self.gateway.agents.start_bot(role.provider, role.name, role.session_id, role.spec)
+            spec = replace(role.spec, gateway_id=self.gateway.backend.gateway_id)
+            await self.gateway.agents.start_bot(role.provider, role.name, role.session_id, spec)
         except AgentError as error:
             raise GatewayError(
                 502,

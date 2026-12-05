@@ -639,7 +639,11 @@ class Gateway:
             "locked": peer is None and stored and self._locked(session_id, self._workspace_of(daemon, peer)),
             "avatar": profiled.get("avatar") or self.agents.avatar_for(session_id),
             "agent": vendor.provider if vendor is not None else self.agents.kind_of(session_id),
-            **({"provider": vendor.provider} if vendor is not None else {}),
+            **(
+                {"provider": vendor.provider, "group_eligible": self.agents.supports_gateway_groups(vendor.provider)}
+                if vendor is not None
+                else {}
+            ),
             "pinned": profiled.get("pinned") == "1",
             "archived": profiled.get("archived") == "1",
         }
@@ -1627,22 +1631,27 @@ class Gateway:
         await self.refresh()
         return {"group": name}
 
-    def _is_external(self, session_id: str) -> bool:
-        """Whether a listed session is an external agent: a program that registered as one, or one this gateway runs."""
+    def _check_group_member(self, session_id: str) -> None:
         view = self._views.get(session_id)
-        return (view is not None and view.get("kind") == "external") or bool(self.agents.kind_of(session_id))
+        if view is None:
+            raise GatewayError(404, "not_found", "No such session is listed")
+        if self.roles is not None and BOT_ID.fullmatch(session_id):
+            role = self.roles.external(session_id)
+            if role is None or not view.get("group_eligible"):
+                raise GatewayError(400, "external_in_group", EXTERNAL_IN_GROUP)
+            session = self.agents.running().get(session_id)
+            if session is None or not session.connected or not view.get("online") or session.handle != view["handle"]:
+                raise GatewayError(409, "offline", "Start this bot before adding it to a group")
+        elif view.get("kind") == "external" or self.agents.kind_of(session_id):
+            raise GatewayError(400, "external_in_group", EXTERNAL_IN_GROUP)
 
     async def invite_group(self, name: str, session_id: str) -> dict[str, Any]:
         """Add a session to a group as the broker owner."""
         name, session_id = _group_name(name), session_id.strip()
         if not session_id:
             raise GatewayError(400, "invalid", "a member is required")
-        if session_id not in self._views:
-            await self.refresh()
-        if session_id not in self._views:
-            raise GatewayError(404, "not_found", "No such session is listed")
-        if self._is_external(session_id):
-            raise GatewayError(400, "external_in_group", EXTERNAL_IN_GROUP)
+        await self.refresh()
+        self._check_group_member(session_id)
         try:
             await self.backend.add_group_member(name, session_id)
         except SendError as error:
@@ -1667,13 +1676,10 @@ class Gateway:
             members = []
         if not isinstance(members, list) or not all(isinstance(item, str) for item in members):
             raise GatewayError(400, "invalid", "members is a list of sessions")
-        if any(item not in self._views for item in members):
+        if members:
             await self.refresh()
         for item in members:
-            if item not in self._views:
-                raise GatewayError(404, "not_found", "No such session is listed")
-            if self._is_external(item):
-                raise GatewayError(400, "external_in_group", EXTERNAL_IN_GROUP)
+            self._check_group_member(item)
         mine = self.backend.gateway_id
         everyone = [mine, *dict.fromkeys(item for item in members if item != mine)]
         await self._group_call(lambda: self.backend.create_group(name, everyone))
