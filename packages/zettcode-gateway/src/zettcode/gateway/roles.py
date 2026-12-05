@@ -1,18 +1,66 @@
-"""The daemon session IDs that this gateway created as private chat roles.
+"""Gateway-owned private chats, independent of the daemon registry and legacy agent roster.
 
-The daemon record still owns the name and system prompt. Neither the roster nor the daemon registry grants
-membership here: a missing or damaged role registry does not expose other sessions as private chats.
+Native roles remain plain session IDs; their daemon records own their settings. External roles carry their own
+launch spec. An unreadable or invalid registry grants no private-chat ownership.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Literal, cast
 
+from .agents import BotSpec
 from .jsonfile import write_json
 
 ROLE_FILE = "roles.json"
+Provider = Literal["codex", "claude"]
+_EXTERNAL_ID = re.compile(r"bot-[a-f0-9]{24}")
+
+
+@dataclass(frozen=True, slots=True)
+class ExternalRole:
+    session_id: str
+    provider: Provider
+    name: str
+    spec: BotSpec
+
+    @classmethod
+    def from_record(cls, record: object) -> ExternalRole:
+        if not isinstance(record, dict):
+            raise ValueError("expected an external bot record")
+        session_id, provider, name = (record.get(key) for key in ("id", "provider", "name"))
+        workspace, permission = (record.get(key) for key in ("workspace", "permission"))
+        model, prompt = record.get("model"), record.get("system_prompt")
+        if (
+            not isinstance(session_id, str)
+            or not _EXTERNAL_ID.fullmatch(session_id)
+            or provider not in ("codex", "claude")
+            or not isinstance(name, str)
+            or not name.strip()
+            or "\x00" in name
+            or not isinstance(workspace, str)
+            or "\x00" in workspace
+            or not Path(workspace).is_absolute()
+            or permission not in ("full", "workspace", "read")
+            or any(text is not None and (not isinstance(text, str) or not text.strip()) for text in (model, prompt))
+        ):
+            raise ValueError("invalid external bot record")
+        return cls(session_id, cast(Provider, provider), name, BotSpec(Path(workspace), permission, model, prompt))
+
+    def to_record(self) -> dict[str, str | None]:
+        return {
+            "id": self.session_id,
+            "provider": self.provider,
+            "name": self.name,
+            "workspace": str(self.spec.workspace),
+            "permission": self.spec.permission,
+            "model": self.spec.model,
+            "system_prompt": self.spec.system_prompt,
+        }
 
 
 class Roles:
@@ -27,15 +75,21 @@ class Roles:
         self._path = directory / ROLE_FILE
         self._saved: bytes | None = None
         self._readable = True
+        self._entries: dict[str, ExternalRole | None] = {}
         try:
             self._saved = self._read()
             data = json.loads(self._saved) if self._saved and self._saved.strip() else []
+            if not isinstance(data, list):
+                raise ValueError("expected a list of roles")
+            for item in data:
+                role = None if isinstance(item, str) else ExternalRole.from_record(item)
+                session_id = item if role is None else role.session_id
+                if not session_id or session_id in self._entries:
+                    raise ValueError("empty or duplicate role ID")
+                self._entries[session_id] = role
         except (OSError, ValueError):
+            self._entries.clear()
             self._readable = False
-            data = None
-        if not isinstance(data, list):
-            self._readable = False
-        self._ids = {item for item in data if isinstance(item, str) and item} if isinstance(data, list) else set()
 
     def _read(self) -> bytes | None:
         try:
@@ -56,21 +110,55 @@ class Roles:
         if current != self._saved:
             raise OSError(f"{ROLE_FILE} changed while the gateway was running")
 
-    def _write(self, ids: set[str]) -> None:
+    def _write(self, entries: dict[str, ExternalRole | None]) -> None:
         self.check_writable()
-        ordered = sorted(ids)
+        ordered = [role.to_record() if role else session_id for session_id, role in sorted(entries.items())]
         write_json(self._path, ordered, private=True)
         self._saved = json.dumps(ordered).encode()
 
     def __contains__(self, session_id: object) -> bool:
-        return isinstance(session_id, str) and session_id in self._ids
+        return isinstance(session_id, str) and session_id in self._entries
+
+    def is_native(self, session_id: str) -> bool:
+        return session_id in self._entries and self._entries[session_id] is None
+
+    def external(self, session_id: str) -> ExternalRole | None:
+        return self._entries.get(session_id)
+
+    def external_roles(self) -> tuple[ExternalRole, ...]:
+        return tuple(role for _, role in sorted(self._entries.items()) if role is not None)
 
     def add(self, session_id: str) -> None:
-        ids = self._ids | {session_id}
-        self._write(ids)
-        self._ids = ids
+        self._add(session_id, None)
+
+    def add_external(self, role: ExternalRole) -> None:
+        """Persist a spec before starting its runtime.
+
+        Raises ValueError for an invalid record, or OSError for a duplicate or failed write.
+        Neither failure installs the spec in memory.
+        """
+        role = ExternalRole.from_record(role.to_record())
+        self._add(role.session_id, role)
+
+    def _add(self, session_id: str, role: ExternalRole | None) -> None:
+        if not session_id or session_id in self._entries:
+            raise OSError("bot ID is empty or already registered")
+        entries = self._entries | {session_id: role}
+        self._write(entries)
+        self._entries = entries
 
     def discard(self, session_id: str) -> None:
-        # A deleted daemon must stop being a private role immediately, even if persistence fails.
-        self._ids.discard(session_id)
-        self._write(self._ids)
+        if self.external(session_id) is not None:
+            raise OSError("external bots must be removed with remove_external")
+        # A deleted native bot stops being a private role immediately, even if persistence fails.
+        self._entries.pop(session_id, None)
+        self._write(self._entries)
+
+    def remove_external(self, session_id: str) -> None:
+        """Durably remove a spec before teardown so a failed write cannot silently undo deletion on restart."""
+        if self.external(session_id) is None:
+            raise ValueError("no such external bot")
+        entries = dict(self._entries)
+        del entries[session_id]
+        self._write(entries)
+        self._entries = entries
