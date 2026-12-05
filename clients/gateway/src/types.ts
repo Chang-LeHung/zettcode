@@ -6,7 +6,18 @@ export type Kind = "daemon" | "session" | "external";
 /** What a thread is doing. `offline` is a daemon the broker does not list yet; `dead` is one whose process is gone. */
 export type Status = "idle" | "working" | "starting" | "stopping" | "offline" | "dead";
 
+export type VendorProvider = "codex" | "claude";
+export interface VendorBotForm {
+  provider: VendorProvider;
+  name: string;
+  workspace: string;
+  permission: "read" | "workspace" | "full";
+  model?: string;
+  system_prompt?: string;
+}
+
 export interface Thread {
+  provider?: VendorProvider;
   id: string;
   kind: Kind;
   name: string;

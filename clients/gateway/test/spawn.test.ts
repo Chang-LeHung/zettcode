@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import "./dom-setup";
-import { applyTemplate, draft, resetDraft, rolePayload } from "../src/stores/spawn";
+import { applyTemplate, draft, resetDraft, rolePayload, vendorPayload } from "../src/stores/spawn";
 import type { SpawnForm } from "../src/types";
 
 const input: SpawnForm = {
@@ -23,6 +23,18 @@ test("role creation sends standing responsibilities, not a first message or a re
     effort: "high",
     permission: "safe",
   });
+});
+
+test("vendor creation keeps native model, effort and permissions out of the payload", () => {
+  assert.deepEqual(vendorPayload(input, { provider: "claude", model: " sonnet ", permission: "read" }), {
+    provider: "claude",
+    name: "Review lead",
+    workspace: "/work/project",
+    model: "sonnet",
+    permission: "read",
+    system_prompt: "Read each diff.\nExplain any risks.",
+  });
+  assert.equal(vendorPayload(input, { provider: "zettcode", model: "", permission: "workspace" }), null);
 });
 
 test("a role requires a non-blank name and workspace", () => {
