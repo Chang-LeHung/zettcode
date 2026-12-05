@@ -1,6 +1,6 @@
 # Web gateway
 
-`zettcode gateway` serves a page for the daemons, sessions and groups on this machine. It is a page, not an agent:
+`zettcode gateway` serves a page for bots, group chats and the session graph. It is a page, not an agent:
 the terminal stays where the code is, and the page follows you to a phone.
 
 ## Run it
@@ -33,18 +33,42 @@ page at its own origin, so they need no extra setting.
 
 ## What the page does
 
-- **Chats** lists the daemons and sessions, online first, and the group chats above them. Open one to read it, see who
-  is online, and write. A message from the page waits for the session's current request to end; it does not steer.
-- **New** starts a daemon, or Codex or Claude Code when `zettcode[code-agents]` is installed. A stopped daemon can be
-  restarted on the same conversation with the folder, model, level and label it had, or changed and started again.
-- **Pictures** can be attached to a chat with a daemon: up to four per message, 4 MiB each and 8 MiB together, if the
-  daemon's model reads images. The broker keeps none; its history says only that the message had pictures.
+- **Chats** shows bot conversations and group chats. **New bot** requires a name and workspace and lets you choose a model
+  and shell permission. You can add a **System prompt** with instructions for the bot to follow throughout the
+  conversation. Leave it blank for no extra instructions. The prompt is fixed at creation; send your first message
+  in the chat after creating the bot. Each bot runs as a daemon. Once it has a conversation, a stopped bot
+  can be restarted without losing its history.
+- **Graph** still shows other sessions and their messages. Existing sessions and daemons are not automatically turned
+  into bots, and remain available in the terminal.
+- **Pictures** can be attached to a bot chat: up to four per message, 4 MiB each and 8 MiB together, if the bot's
+  model reads images. The broker keeps none; its history says only that the message had pictures.
 - **Config → Models** adds, edits and removes the models in `~/.zettcode/config.toml`, like `/config`. The API key is
   write-only: the page never shows a saved one.
 - **Logs** reads a daemon's log as a list of turns and tools, with filters for tools and problems.
 - **[Graph](#the-graph)** shows live messages between sessions and can replay stored traffic.
 - **Dashboard** shows requests, token usage, and cache hit rates from saved conversations. The Daemons view also
   shows context usage. From a group chat you can check the group’s totals and restart stopped daemons.
+
+## Recover the bot registry {#recover-the-role-registry}
+
+The gateway keeps its bots' session IDs in `roles.json` in its own directory (`~/.zettcode/gateway` by default,
+or the directory passed with `--directory`). An empty or missing file grants no ownership; a malformed file blocks
+new bots until it is fixed. Never add IDs from the daemon list, Graph, or an old external-agent roster.
+
+If a bot's daemon record is already gone, the authenticated `DELETE /api/daemons/{id}` endpoint forgets that ID
+**only if this gateway already owns it**. It does not delete a saved conversation in that case. If a daemon record
+still exists, the endpoint is a normal daemon delete, not an ownership-only operation; it can permanently delete the
+conversation. An unowned ID is refused.
+
+If deletion succeeded but the page warns that the registry could not be updated, stop the gateway first
+(`zettcode gateway stop`, or Ctrl-C in the foreground). Back up `roles.json`, then remove just the reported ID
+from the JSON array, leaving all other entries intact. Keep the file valid JSON (`[]` if it has no entries), then
+start the gateway again with the same directory. Do not edit the file while the gateway is running.
+
+If registering a new bot failed **after** starting its daemon, the error identifies the daemon. If it could not be
+stopped, use `zettcode daemon stop <id> --force` as directed. If a stopped record remains for that ID, you can
+remove it with `zettcode daemon kill <id>` without deleting a conversation. Do not use `daemon delete` for this
+cleanup. Fix the registry and restart the gateway before trying to create the bot again.
 
 ## The graph
 

@@ -15,9 +15,6 @@ export function restartBlocker(thread: Thread | undefined): string | undefined {
   return undefined;
 }
 
-export const canStartAgain = (thread: Thread | undefined): thread is Thread =>
-  !!thread && thread.kind === "daemon" && thread.status === "dead" && !thread.locked && !auth.readOnly;
-
 export const canRestart = (thread: Thread | undefined): thread is Thread => restartBlocker(thread) === undefined;
 
 /** Eligible threads only from the caller's visible scope, not other sections or search results. */

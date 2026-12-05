@@ -20,8 +20,9 @@ pip install "zettcode[all]"
 :::
 
 Keep the quotes: `fish` and `zsh` read an unquoted `[all]` as a pattern. Plain `zettcode` is the terminal, gateway,
-server and SDK. `[all]` adds five plugins: `/monitor`, `/recap`, the vendor models, Codex and Claude Code as
-agents, and `/ssh` for remote workspaces.
+server and SDK. `[all]` adds five [plugins](/guide/plugins), including `/monitor`, `/recap`, vendor models, and
+`/ssh` for remote workspaces. It also installs `code-agents` for embedders; the web gateway does not start or restore
+[Codex or Claude Code sessions](/guide/code-agents).
 
 ## Connect a model
 

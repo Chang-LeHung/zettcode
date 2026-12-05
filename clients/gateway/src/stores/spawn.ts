@@ -1,8 +1,7 @@
-// What the new-daemon form holds. It lives outside the form so leaving the page and coming back keeps what was typed,
-// and so another view (a stopped daemon's "start again") can fill it in and send the person there.
+// What the role creation form holds. It lives outside the form so leaving the page and coming back keeps what was typed.
 
 import { reactive } from "vue";
-import type { SpawnForm, Thread } from "../types";
+import type { SpawnForm } from "../types";
 import { prefs, type Template } from "./prefs";
 
 const blank = (): SpawnForm => ({
@@ -11,8 +10,7 @@ const blank = (): SpawnForm => ({
   effort: prefs.defaults.effort,
   permission: prefs.defaults.permission || "safe",
   name: "",
-  resume: "",
-  message: "",
+  system_prompt: "",
 });
 
 export const draft = reactive<SpawnForm>(blank());
@@ -27,23 +25,30 @@ export function applyTemplate(template: Template): void {
     model: template.model,
     effort: template.effort,
     permission: template.permission,
-    message: template.message,
+    // Older templates held a first message, not standing instructions. Do not reuse it as a system prompt.
+    system_prompt: template.system_prompt ?? "",
   });
 }
 
-/** Fill the form from a daemon, to start it again (with `resume`) on the same conversation. */
-export function fromThread(thread: Thread): void {
-  resetDraft({
-    workspace: thread.workspace,
-    model: thread.model ?? "",
-    effort: thread.effort ?? "",
-    permission: thread.permission ?? "safe",
-    name: thread.name === thread.id.slice(0, 8) ? "" : thread.name,
-    resume: thread.id,
-  });
+/** Only the name and workspace are required; omit optional text fields when blank. */
+export function rolePayload(form: SpawnForm) {
+  const workspace = form.workspace.trim();
+  const name = form.name.trim();
+  if (!workspace || !name) return null;
+  const system_prompt = form.system_prompt.trim();
+  const model = form.model.trim();
+  const effort = form.effort.trim();
+  return {
+    workspace,
+    name,
+    permission: form.permission,
+    ...(system_prompt ? { system_prompt } : {}),
+    ...(model ? { model } : {}),
+    ...(effort ? { effort } : {}),
+  };
 }
 
 export const BUILT_IN_TEMPLATES: Template[] = [
-  { label: "Reviewer", name: "reviewer", model: "", effort: "", permission: "safe", message: "Review the current diff and list concrete problems." },
-  { label: "Explorer", name: "explorer", model: "", effort: "", permission: "safe", message: "Find where this is implemented and summarize how it works." },
+  { label: "Reviewer", name: "reviewer", model: "", effort: "", permission: "safe", system_prompt: "Review code changes and report concrete problems." },
+  { label: "Explorer", name: "explorer", model: "", effort: "", permission: "safe", system_prompt: "Find where features are implemented and explain how they work." },
 ];

@@ -9,7 +9,7 @@ import { go } from "../../stores/route";
 import { threadOf } from "../../stores/threads";
 import Icon from "../common/Icon.vue";
 import PageBar from "../common/PageBar.vue";
-import { deleteDaemon, restartDaemon, stopDaemon } from "../chat/threadActions";
+import { canRestart, deleteDaemon, restartNow, restarting, stopDaemon } from "../chat/threadActions";
 
 const props = defineProps<{ id: string }>();
 const thread = computed(() => threadOf(props.id));
@@ -45,16 +45,17 @@ async function load(): Promise<void> {
   // The daemon this call was for: an answer that arrives after the reader moved to another one is not theirs.
   const id = props.id;
   try {
+    if (!threadOf(id)) return;
     const follow = nearEnd();
     const text = (await gateway.log(id)).text;
-    if (id !== props.id) return;
+    if (id !== props.id || !threadOf(id)) return;
     error.value = "";
     if (text === lastText) return;
     lastText = text;
     lines.value = parseLog(text);
     if (follow) toEnd();
   } catch (failure) {
-    if (id !== props.id) return;
+    if (id !== props.id || !threadOf(id)) return;
     error.value = failure instanceof ApiError ? failure.message : String(failure);
   }
 }
@@ -65,8 +66,10 @@ function newDay(index: number): boolean {
   return !!line?.date && line.date !== shown.value[index - 1]?.date;
 }
 
-watch(() => props.id, () => {
+watch(() => thread.value?.id, () => {
   lastText = null;
+  lines.value = [];
+  error.value = "";
   void load();
 });
 watch([filter, search], toEnd);
@@ -93,7 +96,7 @@ onBeforeUnmount(() => clearInterval(timer));
         <div class="kv"><span>{{ t("Running for") }}</span><span>{{ thread.started_at ? duration(Date.now() / 1000 - thread.started_at) : "–" }}</span></div>
         <div class="actions">
           <button class="btn sm ghost" @click="go('chats', thread.id)">{{ t("Open chat") }}</button>
-          <button class="btn sm ghost" @click="restartDaemon(thread)">{{ t("Restart with a new configuration") }}</button>
+          <button v-if="canRestart(thread)" class="btn sm ghost" :disabled="restarting.has(thread.id)" @click="restartNow(thread)">{{ t("Restart it") }}</button>
           <button v-if="thread.online" class="btn sm danger" @click="stopDaemon(thread)">{{ t("Stop") }}</button>
           <button v-else class="btn sm danger" @click="deleteDaemon(thread)">{{ t("Delete") }}</button>
         </div>

@@ -11,7 +11,7 @@ export interface Template {
   model: string;
   effort: string;
   permission: string;
-  message: string;
+  system_prompt?: string;
 }
 
 export interface Prefs {

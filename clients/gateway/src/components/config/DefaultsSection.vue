@@ -16,7 +16,7 @@ const levels = computed(() => [
 </script>
 
 <template>
-  <p class="card-hint">{{ t("What the New page starts with. Kept in this browser.") }}</p>
+  <p class="card-hint">{{ t("Defaults for new bots. Kept in this browser.") }}</p>
   <div class="card">
     <div class="field-row">
       <label for="def-model">{{ t("Model") }}</label>

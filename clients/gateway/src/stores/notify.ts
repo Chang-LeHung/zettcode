@@ -6,14 +6,15 @@ import { t } from "../i18n";
 import { nativeBridge } from "../lib/native";
 import type { GatewayEvent } from "../types";
 import { prefs } from "./prefs";
-import { route } from "./route";
+import { go, route } from "./route";
 import { threadOf } from "./threads";
 
 /** Tell the person a message arrived, unless they are looking at it or have turned notifications off. */
 export function notifyInbound(event: Extract<GatewayEvent, { type: "inbound" }>): void {
   if (!prefs.notify) return;
-  // A conversation that was put away stays quiet, as it does in the unread counts.
-  if (threadOf(event.id)?.archived) return;
+  // Only owned role conversations can be opened from a notification; archived ones stay quiet.
+  const thread = threadOf(event.id);
+  if (!thread || thread.archived) return;
   const watching = !document.hidden && route.nav === "chats" && route.arg === event.id;
   if (watching) return;
   // The shell's notice is the one that works while the page is not the front window; a browser falls back to the
@@ -45,7 +46,7 @@ function plain(title: string, body: string, id: string): void {
     const shown = new Notification(title, { body, tag: id });
     shown.onclick = () => {
       window.focus();
-      location.hash = `#/chats/${encodeURIComponent(id)}`;
+      go("chats", threadOf(id) ? id : "");
       shown.close();
     };
   } catch {

@@ -6,7 +6,6 @@ import { ApiError } from "../../api/http";
 import { t } from "../../i18n";
 import { copyText } from "../../lib/clipboard";
 import { go, route } from "../../stores/route";
-import { fromThread } from "../../stores/spawn";
 import { loadThreads } from "../../stores/threads";
 import { canRestart, restartable } from "../../lib/restart";
 import { openSheet, toast } from "../../stores/ui";
@@ -36,22 +35,25 @@ async function stopDaemon(thread: Thread): Promise<void> {
 }
 
 async function deleteDaemon(thread: Thread): Promise<void> {
+  let answer: Awaited<ReturnType<typeof gateway.remove>> | undefined;
   const sure = await confirmAction({
     title: t("Delete {name}?", { name: thread.name }),
     text: t("The daemon and its whole conversation are removed for good. This cannot be undone."),
     ok: t("Delete"),
     danger: true,
     run: async () => {
-      await gateway.remove(thread.id);
-      await loadThreads();
+      answer = await gateway.remove(thread.id);
+      // Deletion already happened; a failed list refresh must not hide the outcome or its warning.
+      await loadThreads().catch(() => {});
     },
   });
-  if (!sure) return;
-  toast(t("Deleted"));
+  if (!sure || !answer) return;
   if (route.nav === "chats" && route.arg === thread.id) go("chats");
+  toast(answer.deleted ? t("Deleted") : answer.result);
+  if (answer.warning) toast(answer.warning, "bad");
 }
 
-export { canStartAgain, canRestart, restartable } from "../../lib/restart";
+export { canRestart, restartable } from "../../lib/restart";
 
 /** The daemons being started right now, for a spinner and so that a second press does nothing. */
 export const restarting = reactive(new Set<string>());
@@ -113,12 +115,6 @@ export async function restartAll(ids: readonly string[]): Promise<number> {
   return started;
 }
 
-/** The long way, for changing something: the New form filled in from the daemon, started on the same conversation. */
-function restart(thread: Thread): void {
-  fromThread(thread);
-  go("new");
-}
-
 export function showInfo(thread: Thread): void {
   void openSheet(thread.name, ThreadInfo, { thread });
 }
@@ -167,9 +163,8 @@ export function showThreadMenu(thread: Thread): void {
     daemon && { icon: "logs", label: t("Logs"), run: () => go("logs", thread.id) },
     { icon: "copy", label: t("Copy session id"), run: () => void copyId(thread) },
     canRestart(thread) && { icon: "refresh", label: t("Restart it"), run: () => void restartNow(thread) },
-    daemon && { icon: "refresh", label: t("Change settings and restart"), run: () => restart(thread) },
-    alive && { icon: "stop", label: t("Stop daemon"), run: () => void stopDaemon(thread), danger: true },
-    daemon && !alive && { icon: "trash", label: t("Delete daemon"), run: () => void deleteDaemon(thread), danger: true },
+    alive && { icon: "stop", label: t("Stop bot"), run: () => void stopDaemon(thread), danger: true },
+    daemon && !alive && { icon: "trash", label: t("Delete bot"), run: () => void deleteDaemon(thread), danger: true },
   ]);
 }
 
@@ -178,4 +173,4 @@ export function showRowMenu(thread: Thread): void {
   showMenu(thread.name, [pinEntry(thread), archiveEntry(thread)]);
 }
 
-export { stopDaemon, deleteDaemon, restart as restartDaemon };
+export { stopDaemon, deleteDaemon };

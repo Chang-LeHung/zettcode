@@ -3,7 +3,8 @@ import { computed, watch, type Component } from "vue";
 import { t } from "../../i18n";
 import { DASHBOARD_SECTIONS } from "../../sections";
 import { href, lastChat, route } from "../../stores/route";
-import { lobby } from "../../stores/threads";
+import { isGroupArg } from "../../stores/groups";
+import { lobby, threadOf } from "../../stores/threads";
 import { loadUsage, usage, useUsage } from "../../stores/usage";
 import PageBar from "../common/PageBar.vue";
 import Skeleton from "../common/Skeleton.vue";
@@ -13,6 +14,7 @@ import UsageOverview from "./UsageOverview.vue";
 const pages: Record<string, Component> = { overview: UsageOverview, daemons: UsageDaemons };
 const id = computed(() => (Object.hasOwn(pages, route.arg) ? route.arg : "overview"));
 const title = computed(() => t(DASHBOARD_SECTIONS.find((section) => section.id === id.value)?.label ?? "Dashboard"));
+const back = computed(() => isGroupArg(lastChat.arg) || threadOf(lastChat.arg) ? lastChat.arg : "");
 
 // A daemon that started or stopped changes what the rows say, so they are read again at once, not at the next tick.
 watch(() => lobby.threads.map((thread) => `${thread.id}:${thread.status}`).join(), () => void loadUsage());
@@ -22,7 +24,7 @@ useUsage();
 
 <template>
   <PageBar :title="title">
-    <a class="btn sm ghost" :href="href('chats', lastChat.arg)">{{ t("Back to chat") }}</a>
+    <a class="btn sm ghost" :href="href('chats', back)">{{ t("Back to chats") }}</a>
   </PageBar>
   <div class="page">
     <div class="page-inner dash">

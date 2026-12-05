@@ -1,6 +1,6 @@
 # What it can do
 
-Once [a model is connected](/guide/getting-started#connect-a-model), try two workflows that go beyond one agent in one terminal: turn repeated steps into a tool with the **JIT harness**, or split independent work across **agent teams**. The examples below use plain `zettcode`; connecting Codex or Claude Code additionally needs the `code-agents` plugin and the corresponding CLI.
+Once [a model is connected](/guide/getting-started#connect-a-model), try two workflows that go beyond one agent in one terminal: turn repeated steps into a tool with the **JIT harness**, or split independent work across **agent teams**. The examples below use plain `zettcode`.
 
 ## JIT harness
 
@@ -68,8 +68,6 @@ From your shell, start the gateway and open the address it prints (normally `htt
 zettcode gateway start
 ```
 
-Use **Chats** to read a daemon's conversation or send it a follow-up, and **Logs** to inspect its turns and tools. Run `zettcode gateway stop` when you're done with the web interface. It listens locally by default; read the [sign-in and access settings](/guide/gateway#signing-in-and-who-may-use-it) before connecting from another device.
+Use **New bot** to choose a name and workspace. Add a **System prompt** if you want the bot to follow specific instructions throughout the conversation. Open its conversation in **Chats** to send messages, or **Logs** to inspect its turns and tools. Only bots created in this gateway have private chats; other connected sessions still appear in **Graph**. The web gateway does not start or restore [Codex and Claude Code sessions](/guide/code-agents).
 
-## Codex and Claude Code
-
-With `zettcode[code-agents]` (or `[all]`) and the corresponding CLI installed and signed in, open **New → External agent** in the gateway. Select the provider and workspace and check the [permission settings](/guide/code-agents) before starting: external agents default to `full`. Once connected, open their individual chat to send a task. The gateway does not let you add external agents to groups.
+Run `zettcode gateway stop` when you're done with the web interface. It listens locally by default; read the [sign-in and access settings](/guide/gateway#signing-in-and-who-may-use-it) before connecting from another device.

@@ -3,6 +3,7 @@ import { computed } from "vue";
 import { t } from "../../i18n";
 import { folderName, percent, tokens } from "../../lib/format";
 import { href } from "../../stores/route";
+import { threadOf } from "../../stores/threads";
 import type { Usage, UsageRow } from "../../types";
 import { restartable, restartNow, restarting } from "../chat/threadActions";
 import Avatar from "../common/Avatar.vue";
@@ -36,7 +37,8 @@ const parts = computed(() => {
         <article v-for="{ row, word, tone, fill, stopped } in part.rows" :key="row.id" class="ucard">
           <header class="ucard-head">
             <Avatar :thread="{ id: row.id, name: row.name, kind: row.kind, status: row.online ? row.status : 'dead' }" size="sm" />
-            <a class="ucard-name" :href="href('chats', row.id)">{{ row.name }}</a>
+            <a v-if="threadOf(row.id)" class="ucard-name" :href="href('chats', row.id)">{{ row.name }}</a>
+            <span v-else class="ucard-name">{{ row.name }}</span>
             <span class="pill" :class="tone">{{ word }}</span>
             <button
               v-if="stopped"

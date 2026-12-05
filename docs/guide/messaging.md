@@ -42,10 +42,11 @@ The answer is shown to you. The sending session sees nothing of it unless its mo
 ## Groups {#group-chats}
 
 A group is a named set of sessions, written `#name`. A message to a group reaches every other connected member, and
-each member is told which group it came from. Only a member can read the history or change the members. Create one
-with the model's `manage_group` tool, or with **New group** on the gateway's Chats page.
+each member is told which group it came from. Through a regular broker session, only members can read history or change
+membership. The gateway can view group history before joining; join to write in that group. Create a group with the
+model's `manage_group` tool or with **Chats → New group** in the gateway.
 
-Try it with two active ZettCode sessions. In the gateway, open **Chats → New group**, select both, and send a message asking one of them to reply. The chat labels each response with its sender. An offline member does not receive the group message; a connected but busy member can receive it later as a queued follow-up.
+Try it with two active ZettCode sessions. In the gateway, open **Chats → New group**, select both, and send a message asking one of them to reply. Sessions do not have to be gateway bots to join a group. The chat labels each response with its sender. An offline member does not receive the group message; a connected but busy member can receive it later as a queued follow-up.
 
 ![Creating a group and receiving a reply in the gateway](/demo/group.gif)
 
@@ -108,4 +109,4 @@ stored history. [Web gateway: the graph](/guide/gateway#the-graph) shows how to 
 
 - [Web gateway](/guide/gateway): watch sessions and groups, and replay the graph.
 - [Background agents](/guide/daemons): sessions with nobody at the keyboard.
-- [Codex & Claude Code](/guide/code-agents): other vendors' agents you address with `@`.
+- [Codex & Claude Code](/guide/code-agents): the web gateway no longer starts or restores these sessions.

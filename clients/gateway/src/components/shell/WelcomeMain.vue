@@ -7,8 +7,8 @@ import { go } from "../../stores/route";
   <div class="welcome">
     <img src="/static/logo.svg" alt="" width="84" height="84" />
     <b>{{ t("Pick a conversation") }}</b>
-    <span>{{ t("Choose a session on the left, or start a new one.") }}</span>
-    <button class="btn" @click="go('new')">{{ t("New session") }}</button>
+    <span>{{ t("Choose a conversation on the left, or create a bot.") }}</span>
+    <button class="btn" type="button" @click="go('new')">{{ t("New bot") }}</button>
   </div>
 </template>
 

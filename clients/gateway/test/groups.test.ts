@@ -108,7 +108,8 @@ test("members come online first, named from the conversation list, then the rost
   assert.deepEqual(members.map((member) => member.name), ["alpha", "bravo", "carol-daemon", "zzzzzzzz"]);
   assert.deepEqual(members.map((member) => member.online), [true, true, false, false]);
   assert.equal(members.find((member) => member.id === "b")?.status, "working");
-  assert.equal(members.find((member) => member.id === "c")?.chat, true);
+  assert.equal(members.find((member) => member.id === "b")?.chat, false, "a Graph peer is visible but has no private conversation");
+  assert.equal(members.find((member) => member.id === "c")?.chat, true, "a lobby role can be opened");
 });
 
 test("an offline member can be mentioned by its title as one word, and an online one by its roster handle", () => {

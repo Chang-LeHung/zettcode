@@ -27,6 +27,6 @@ const hint = computed(
     <Segmented v-model="draft.permission" :options="options" :label="t('Shell access')" />
     <p class="card-hint" :class="{ warn: draft.permission === 'full' }">{{ hint }}</p>
     <p v-if="!allowFull" class="card-hint">{{ t("Full access is turned off. It was started with --no-full.") }}</p>
-    <p class="card-hint">{{ t("A daemon never asks anyone: there is nobody to approve a command.") }}</p>
+    <p class="card-hint">{{ t("A bot never asks anyone to approve a command.") }}</p>
   </div>
 </template>

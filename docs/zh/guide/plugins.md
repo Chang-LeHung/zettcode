@@ -30,10 +30,10 @@ ZettCode 所在的环境里 `pip install /path/to/greeter`。
 | `zettcode-models` | 为环境里的每个厂商 key 提供一个官方模型：OpenAI、Anthropic、DeepSeek、Z.AI | `zettcode[models]` |
 | `zettcode-recap` | `/recap`：你离开时，说明这个会话到哪儿了 | `zettcode[recap]` |
 | `zettcode-monitor` | `/monitor`：每次模型调用和它的回答导出成 HTML，不脱敏 | `zettcode[monitor]` |
-| `zettcode-code-agents` | 把 Codex 与 Claude Code 作为会话和群组的成员 | `zettcode[code-agents]` |
+| `zettcode-code-agents` | 给显式接入旧版外部智能体管理器的应用提供 Codex 和 Claude Code 适配器 | `zettcode[code-agents]` |
 | `zettcode-ssh` | 终端 `/ssh` 面板：选择 SSH 主机，用密钥/agent 或密码登录，通过长连接操作远端文件 | `zettcode[ssh]` |
 
-`zettcode[all]` 把五个一起装上；`code-agents` 是网关插件，终端里看不到它。
+`zettcode[all]` 把五个一起装上。安装 `code-agents` 不会给终端或[网页网关](/zh/guide/code-agents)增加功能。
 `/ssh` 列出 `~/.ssh/config` 中的具体主机别名，也支持手动输入，连接需要 full 权限。
 密码在面板里输入，只留在内存中，不会保存，也不会被子进程 daemon 继承。
 远端需要 Python 3.10+，不需要安装 ZettCode。

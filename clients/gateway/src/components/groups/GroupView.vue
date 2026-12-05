@@ -373,7 +373,7 @@ watch(text, () => void nextTick(resize));
   </div>
   <div v-else class="chat">
     <header class="bar chat-head">
-      <a class="iconbtn back" :href="href('chats')" :aria-label="t('Back')"><Icon name="back" /></a>
+      <a class="iconbtn back" :href="href('chats')" :aria-label="t('Back to chats')"><Icon name="back" /></a>
       <button class="chat-who" :aria-expanded="showMembers" @click="showMembers = !showMembers">
         <Avatar :thread="groupThread(name)" size="sm" />
         <span class="chat-title">

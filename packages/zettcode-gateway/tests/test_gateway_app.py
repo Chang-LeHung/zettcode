@@ -15,6 +15,7 @@ from gateway_fakes import GATEWAY_ID, FakeBackend
 from zettcode.gateway import app as app_module
 from zettcode.gateway import runfile
 from zettcode.gateway.app import COOKIE, create_app
+from zettcode.gateway.roles import Roles
 from zettcode.gateway.settings import Settings
 
 TOKEN = "s3cret"
@@ -51,6 +52,9 @@ def parts(tmp_path):
     backend = FakeBackend()
     backend.add_daemon("01d", str(work), name="d")
     settings = Settings(token=TOKEN, roots=(work,), directory=tmp_path / "gw")
+    roles = Roles(settings.directory)
+    roles.add("01d")
+    roles.add("02d")  # A second role used by the ordering and usage tests.
     with TestClient(create_app(settings, backend, static=page(tmp_path)), base_url="http://testserver") as client:
         yield client, backend, work
 
@@ -148,6 +152,7 @@ def native(tmp_path, **changes):
     settings = Settings(token=TOKEN, roots=(work,), directory=tmp_path / "gw", **changes)
     backend = FakeBackend()
     backend.add_daemon("01d", str(work), name="d")
+    Roles(settings.directory).add("01d")
     return TestClient(create_app(settings, backend, static=page(tmp_path)), base_url="http://testserver")
 
 
@@ -330,9 +335,10 @@ def test_a_daemon_is_started_listed_and_stopped_through_the_endpoints_inside_the
     client, backend, work = parts
     signed_in(client)
 
-    made = client.post("/api/daemons", json={"workspace": str(work), "name": "new"})
-    outside = client.post("/api/daemons", json={"workspace": "/"})
-    full = client.post("/api/daemons", json={"workspace": str(work), "permission": "full"})
+    form = {"workspace": str(work), "name": "new", "system_prompt": "Review changes"}
+    made = client.post("/api/daemons", json=form)
+    outside = client.post("/api/daemons", json={**form, "workspace": "/"})
+    full = client.post("/api/daemons", json={**form, "permission": "full"})
     stopped = client.post("/api/daemons/01d/stop", json={})
     busy_delete = client.delete("/api/daemons/01d")
 
@@ -343,15 +349,13 @@ def test_a_daemon_is_started_listed_and_stopped_through_the_endpoints_inside_the
     assert client.delete("/api/daemons/01d").status_code == 404
 
 
-def test_external_agent_endpoints_list_types_and_refuse_an_unknown_one(parts):
+def test_the_product_does_not_offer_external_agent_management(parts):
     client, _, _ = parts
     signed_in(client)
 
-    agents = client.get("/api/agents").json()["agents"]
-    assert all({"name", "title", "description", "avatar"} <= set(agent) for agent in agents)
-    unknown = client.post("/api/agents", json={"kind": "missing"})
-    assert unknown.status_code == 400 and unknown.json()["error"]["code"] == "agent"
-    assert client.delete("/api/agents/missing").status_code == 404
+    assert client.get("/api/agents").status_code == 404
+    assert client.post("/api/agents", json={"kind": "external"}).status_code == 404
+    assert client.delete("/api/agents/external:existing").status_code == 404
 
 
 def test_a_group_can_be_joined_without_writing(parts):
@@ -453,7 +457,8 @@ def test_a_thread_can_be_pinned_and_archived(parts):
     signed_in(client)
     backend.add_daemon("02d", str(work), name="newer", started_at=5_000_000_000.0)
 
-    # Newest first, until one is pinned (the patch also makes the gateway look at the new daemon).
+    client.portal.call(client.app.state.gateway.refresh)
+    # Newest first, until one is pinned.
     archived = client.patch("/api/threads/02d/profile", json={"archived": True})
     assert [thread["id"] for thread in client.get("/api/threads").json()["threads"]] == ["02d", "01d"]
     pinned = client.patch("/api/threads/01d/profile", json={"pinned": True})
@@ -535,7 +540,7 @@ def test_a_page_that_fell_behind_has_its_socket_closed_so_that_it_reconnects(par
         (queue,) = gateway._subscribers
         while not queue.full():
             queue.put_nowait({"type": "thread", "id": "x"})
-        gateway._publish({"type": "thread", "id": "y"})
+        gateway._publish({"type": "thread", "id": "01d"})
 
         with pytest.raises(WebSocketDisconnect) as closed:
             for _ in range(400):
@@ -609,7 +614,7 @@ def test_usage_is_what_each_session_and_each_group_has_spent_with_the_cached_sha
     assert client.get("/api/usage").status_code == 401
     signed_in(client)
     backend.add_daemon("02d", str(work), name="stopped", status="dead", online=False)
-    client.patch("/api/threads/02d/profile", json={"pinned": False})  # makes the gateway look at the new daemon
+    client.portal.call(client.app.state.gateway.refresh)
     backend.totals = {
         "01d": SessionStatsInfo("01d", requests=3, input_tokens=1000, output_tokens=200, cache_read_tokens=750),
         "02d": SessionStatsInfo("02d", requests=1, input_tokens=1000, output_tokens=50, cache_read_tokens=250),
@@ -666,7 +671,7 @@ def test_a_group_is_a_part_of_the_total_and_its_ring_divides_by_the_input_that_w
     client, backend, work = parts
     signed_in(client)
     backend.add_daemon("02d", str(work), name="quiet")
-    client.patch("/api/threads/02d/profile", json={"pinned": False})
+    client.portal.call(client.app.state.gateway.refresh)
     backend.totals = {
         "01d": SessionStatsInfo("01d", requests=1, input_tokens=1000, cache_read_tokens=900),
         "02d": SessionStatsInfo("02d", requests=1, input_tokens=500, cache_reported=False),
@@ -894,6 +899,7 @@ def test_a_picture_is_sent_and_served_over_http_and_a_big_body_is_still_bounded(
     backend.add_daemon("01d", str(work), name="d")
     backend.add_daemon("01p", str(work), name="p", model_name="deep", direct=True)
     settings = Settings(token=TOKEN, roots=(work,), directory=tmp_path / "gw")
+    Roles(settings.directory).add("01p")
     with TestClient(create_app(settings, backend, static=page(tmp_path)), base_url="http://testserver") as client:
         signed_in(client)
         png = b"\x89PNG\r\n\x1a\n" + b"\x01" * 40

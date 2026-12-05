@@ -20,7 +20,8 @@ pip install "zettcode[all]"
 :::
 
 引号要保留：`fish` 和 `zsh` 会把没加引号的 `[all]` 当作通配符。单独的 `zettcode` 是终端、网页网关、服务器和
-SDK；`[all]` 另外带来五个插件：`/monitor`、`/recap`、各厂商模型、Codex 和 Claude Code，以及远端工作区面板 `/ssh`。
+SDK；`[all]` 另外安装五个[插件](/zh/guide/plugins)，包括 `/monitor`、`/recap`、各厂商模型和远端工作区面板 `/ssh`。
+它也会为嵌入使用者安装 `code-agents`，但网页网关不会启动或恢复 [Codex 和 Claude Code 会话](/zh/guide/code-agents)。
 
 ## 连接模型 {#先配一个模型}
 

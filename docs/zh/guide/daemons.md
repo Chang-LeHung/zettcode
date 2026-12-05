@@ -92,8 +92,8 @@ daemon 一次处理一条消息。它忙的时候最多排 64 条，之后合成
 | `zettcode daemon update <id>` | 改 `--model`、`--effort`、`--name`、`--title` 或 `--permission`。 |
 | `zettcode daemon model` | 列出 `spawn --model` 接受的模型；`--json` 给脚本用。 |
 
-daemon 以其他方式退出（比如重启电脑、Ctrl-C）时，记录也会保留：它在 `daemon list`、`/hub` 的 Daemons 页和网关的聊天
-列表里都显示为 `dead`，在任何一处都能再启动。只有 `kill` 和 `delete` 会删掉记录。
+daemon 以其他方式退出（比如重启电脑、Ctrl-C）时，记录也会保留：它在 `daemon list` 和 `/hub` 的 Daemons 页里显示为 `dead`。
+在网关创建的机器人也会留在**会话**列表中，有了对话之后就能在页面上重启。只有 `kill` 和 `delete` 会删掉 daemon 记录。
 
 ![`/hub` 的 Daemons 页：三个 daemon 的状态和当前回合时长、启动时长、最后活动时间、标题、模型和工作区，下面是作用于标记那一行的按键](/screens/hub.svg)
 
@@ -129,4 +129,4 @@ daemon 以其他方式退出（比如重启电脑、Ctrl-C）时，记录也会�
 
 - [会话之间互发消息](/zh/guide/messaging)：消息、群和 broker。
 - [网页网关](/zh/guide/gateway)：在页面里起、看、停 daemon。
-- [Codex 与 Claude Code](/zh/guide/code-agents)：其他厂商的 agent。
+- [Codex 与 Claude Code](/zh/guide/code-agents)：网页网关不再启动或恢复这些会话。

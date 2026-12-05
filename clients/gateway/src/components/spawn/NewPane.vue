@@ -27,7 +27,7 @@ async function forget(index: number): Promise<void> {
 </script>
 
 <template>
-  <PaneHeader :title="t('New')" />
+  <PaneHeader :title="t('New bot')" />
   <div class="pane-list">
     <div class="pane-group">{{ t("Start from") }}</div>
     <SimpleRow icon="plus" :title="t('Blank')" :subtitle="t('Your defaults')" @click="resetDraft()" />
@@ -36,13 +36,13 @@ async function forget(index: number): Promise<void> {
       :key="template.label"
       icon="bot"
       :title="t(template.label)"
-      :subtitle="template.message"
+      :subtitle="template.system_prompt"
       @click="use(template)"
     />
     <template v-if="prefs.templates.length">
       <div class="pane-group">{{ t("Your templates") }}</div>
       <div v-for="(template, index) in prefs.templates" :key="index" class="template-row">
-        <SimpleRow icon="bot" :title="template.label" :subtitle="template.message || template.permission" @click="use(template)" />
+        <SimpleRow icon="bot" :title="template.label" :subtitle="template.system_prompt || template.permission" @click="use(template)" />
         <button class="iconbtn" :aria-label="t('Delete')" @click="forget(index)"><span class="template-x">×</span></button>
       </div>
     </template>

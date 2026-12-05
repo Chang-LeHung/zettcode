@@ -103,8 +103,8 @@ dropped connection, a rate limit — is retried up to three times from where it 
 | `zettcode daemon model` | List the models `spawn --model` accepts; `--json` for scripts. |
 
 A daemon that exits any other way, such as a reboot or Ctrl-C, keeps its record too: it is listed as `dead` in
-`daemon list`, in `/hub` (Daemons tab) and in the gateway's chats, and can be started again from any of them. Only
-`kill` and `delete` remove it.
+`daemon list` and in `/hub` (Daemons tab). A daemon created as a gateway bot also stays in **Chats**; once it
+has a conversation, it can be restarted there. Only `kill` and `delete` remove the daemon record.
 
 ![The /hub page on the Daemons tab: three daemons with their state and current-turn duration, uptime, last activity, title, model and workspace, and the keys that act on the marked row](/screens/hub.svg)
 
@@ -140,4 +140,4 @@ takes effect from the next turn. Changing permission restarts a running daemon, 
 
 - [Talking between sessions](/guide/messaging): messages, groups and the broker.
 - [Web gateway](/guide/gateway): start, watch and stop daemons from a page.
-- [Codex & Claude Code](/guide/code-agents): other vendors' agents.
+- [Codex & Claude Code](/guide/code-agents): the web gateway no longer starts or restores these sessions.

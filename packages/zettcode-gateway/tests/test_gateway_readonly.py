@@ -15,6 +15,7 @@ from zettcode.gateway import runfile
 from zettcode.gateway.app import Auth, create_app
 from zettcode.gateway.audit import MAX_BYTES, Audit
 from zettcode.gateway.cli import settings_from
+from zettcode.gateway.roles import Roles
 from zettcode.gateway.settings import Settings
 
 TOKEN = "s3cret"
@@ -36,6 +37,7 @@ def parts(tmp_path):
     backend = FakeBackend()
     backend.add_daemon("01d", str(work), name="d")
     settings = Settings(token=TOKEN, read_token=READ, roots=(work,), directory=tmp_path / "gw")
+    Roles(settings.directory).add("01d")
     with TestClient(create_app(settings, backend, static=page(tmp_path)), base_url="http://testserver") as client:
         yield client, settings
 
@@ -126,7 +128,6 @@ def test_a_read_only_sign_in_reads_everything_but_changes_nothing(parts):
         ("POST", "/api/groups"),
         ("DELETE", "/api/groups/g"),
         ("POST", "/api/models"),
-        ("POST", "/api/agents"),
         ("POST", "/api/daemons/01d/stop"),
         ("POST", "/api/daemons/01d/restart"),
         ("DELETE", "/api/daemons/01d"),

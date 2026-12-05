@@ -16,11 +16,13 @@ async function browse(): Promise<void> {
   <div class="card">
     <div class="card-title">{{ t("Where") }}</div>
     <div class="field-row">
-      <label for="spawn-workspace">{{ t("Workspace") }}</label>
+      <label for="spawn-workspace">{{ t("Workspace (required)") }}</label>
       <input
         id="spawn-workspace"
         v-model="draft.workspace"
+        name="workspace"
         type="text"
+        required
         inputmode="url"
         autocapitalize="off"
         autocomplete="off"
