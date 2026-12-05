@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING
 
 from zettcode.config_edit import ConfigEditError
 from zettcode.plugin_api.commands import (
+    BusyPolicy,
     Command,
     CommandContext,
     CommandProvider,
@@ -92,14 +93,15 @@ class ShellCommands(CommandProvider):
             # ``when_busy="now"`` below is for what only looks at the session or sets something the
             # running request does not read again. What it touches while a request runs - the
             # transcript it writes into, the session, the window its compaction is sized to - stays
-            # refused: /config, and the plugins' /clear, /resume, /fork, plus the agent's /new,
-            # /compact and /export. (/model runs beside a request too: the request in flight was
-            # handed its provider when it started, so the choice reaches the next turn.)
+            # refused: /config edits, the plugins' /clear, /resume and /fork, and the agent's /new.
+            # /compact and /export wait in the queue. (/model runs beside a request too: the request in flight
+            # was handed its provider when it started, so the choice reaches the next turn.)
             Command(
                 "/config",
                 "add, change or remove models: /config [add|remove|list]",
                 "app",
                 self.config,
+                when_busy=self._config_busy_policy,
                 subcommands=CONFIG_WORDS,
             ),
             Command(
@@ -141,6 +143,10 @@ class ShellCommands(CommandProvider):
         catalog = self.shell.agent.themes
         notes = {**THEME_NOTES, **catalog.notes()}
         return subcommand_words(catalog.names(), notes, self.shell.app.theme.name)
+
+    @staticmethod
+    def _config_busy_policy(argument: str) -> BusyPolicy:
+        return "now" if argument.partition(" ")[0] == "list" else "refuse"
 
     async def config(self, context: CommandContext) -> CommandResult:
         """Open the model list, or act on it from one line.

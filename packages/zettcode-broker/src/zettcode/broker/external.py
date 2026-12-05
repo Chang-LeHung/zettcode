@@ -241,7 +241,9 @@ class ExternalSession:
             raise ExternalNotConnected("this external session was closed; make a new one")
         return await self.inbox.get()
 
-    async def send(self, to: str, text: str, *, mode: str = MODE_FOLLOWUP, raw: bool = False) -> Delivered:
+    async def send(
+        self, to: str, text: str, *, mode: str = MODE_FOLLOWUP, raw: bool = False, hops: int = 0
+    ) -> Delivered:
         """Send one message to a session, by handle, id, or a prefix of its id.
 
         Args:
@@ -262,18 +264,18 @@ class ExternalSession:
         if not self._client.connected:
             raise ExternalNotConnected("the external session is not connected")
         via = VIA_EXTERNAL if self.kind == KIND_EXTERNAL else VIA_AGENT
-        return await self._client.send(to, text, via=via, mode=mode, raw=raw)
+        return await self._client.send(to, text, via=via, mode=mode, raw=raw, hops=hops)
 
     async def reply(self, message: Incoming, text: str, *, mode: str = MODE_FOLLOWUP) -> Delivered:
-        """Answer the sender of ``message``; the stable sender id is used, not its handle."""
-        return await self.send(message.sender.session_id, text, mode=mode)
+        """Answer the stable sender of ``message`` while preserving its relay hop budget."""
+        return await self.send(message.sender.session_id, text, mode=mode, hops=message.hops)
 
-    async def send_group(self, group: str, text: str, *, mode: str = MODE_FOLLOWUP) -> GroupDelivered:
+    async def send_group(self, group: str, text: str, *, mode: str = MODE_FOLLOWUP, hops: int = 0) -> GroupDelivered:
         """Write to a group this session is in; membership is what the broker checks, not the kind."""
         if self._closed or not self._client.connected:
             raise ExternalNotConnected("the external session is not connected")
         via = VIA_EXTERNAL if self.kind == KIND_EXTERNAL else VIA_AGENT
-        return await self._client.send_group(group, text, via=via, mode=mode)
+        return await self._client.send_group(group, text, via=via, mode=mode, hops=hops)
 
     async def join_group(self, group: str) -> GroupInfo | None:
         """Join a group as the broker's owner; a gateway-managed session uses this, and the broker decides."""

@@ -53,9 +53,9 @@ you slide; `/context` a page of bars you read.
 Most commands wait until the request in flight ends. These do not: `/help`, `/plugins`, `/context`, `/usage` and
 `/theme` only show something, `/bash` runs your own commands, `/title` writes a name nothing is reading, and
 `/permission`, `/effort` and `/model` change what the next request uses. `/quit` does not wait for the answer, and
-`/btw`, `/code-review` and `/bgagent` wait their turn. `/new`, `/clear`, `/resume`, `/fork`, `/rewind`, `/compact`,
-`/export` and `/config`
-answer "busy".
+`/config list` can also run immediately because it only reads model settings. `/btw`, `/code-review`, `/bgagent`,
+`/compact`, `/export` and `/recap` (if installed) queue until the current request ends. `/new`, `/clear`, `/resume`,
+`/fork`, `/rewind`, `/continue` and other forms of `/config` answer "busy".
 
 ### Rewinding a conversation {#rewind}
 

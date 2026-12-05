@@ -255,6 +255,15 @@ def test_the_kind_travels_with_a_session_in_the_roster():
     assert PeerInfo.from_wire({"session_id": "a", "handle": "h"}).kind == "zettcode"
 
 
-def test_a_message_from_outside_starts_a_chain_like_one_a_reader_typed():
+def test_anonymous_external_messages_start_a_new_chain():
     assert send({"to": "b", "text": "hi", "via": "external", "hops": 99})[3] == 0
     assert send({"to": "b", "text": "hi", "via": "agent", "hops": 3})[3] == 3
+
+
+def test_registered_external_messages_keep_their_hops_and_obey_the_limit():
+    limits = Limits(max_hops=2)
+    payload = {"to": "b", "text": "hi", "via": "external", "hops": 1}
+    assert parse_send(payload, limits, registered_external=True)[3] == 1
+    with pytest.raises(Refused) as refused:
+        parse_send({**payload, "hops": 2}, limits, registered_external=True)
+    assert refused.value.reason == "loop"

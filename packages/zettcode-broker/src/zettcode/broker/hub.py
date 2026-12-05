@@ -362,6 +362,7 @@ class Hub:
         self._throttle(sender.info.session_id)
         if sender.external:
             body = {**body, "via": VIA_EXTERNAL}
+        registered_external = sender.external and sender.connection is not None
         group = body.get("group")
         # Looked at, not yet decoded: a message that may not carry pictures is turned away before they cost anything.
         offered = body.get("images")
@@ -371,11 +372,15 @@ class Hub:
             if body.get("to") not in (None, ""):
                 raise Refused("invalid", "name a session in 'to' or a group in 'group', not both")
             # The group's name stands where a session's would while the text, the hops and the mode are checked.
-            _, text, via, hops, mode = parse_send({**body, "to": "group"}, self.limits)
+            _, text, via, hops, mode = parse_send(
+                {**body, "to": "group"}, self.limits, registered_external=registered_external
+            )
             if via == VIA_EXTERNAL and not sender.external:
                 raise Refused("invalid", "via is 'user' or 'agent'")
             return await self._send_group(sender, group_name(group), text, via, hops, mode)
-        to, text, via, hops, mode = parse_send(body, self.limits, may_be_silent=bool(offered))
+        to, text, via, hops, mode = parse_send(
+            body, self.limits, may_be_silent=bool(offered), registered_external=registered_external
+        )
         if via == VIA_EXTERNAL and not sender.external:
             raise Refused("invalid", "via is 'user' or 'agent'")
         target = self.roster.resolve(to, asker=sender.connection)

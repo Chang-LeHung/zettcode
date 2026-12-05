@@ -46,8 +46,14 @@ class CommandsMixin(AppearanceMixin, ExportsMixin):
         """
         return (
             Command("/new", "start a fresh session", "agent", self._command_new),
-            Command("/compact", "summarize the context now", "agent", self._command_compact),
-            Command("/export", "write this session to an HTML file: /export [path]", "agent", self._command_export),
+            Command("/compact", "summarize the context", "agent", self._command_compact, when_busy="queue"),
+            Command(
+                "/export",
+                "write this session to an HTML file: /export [path]",
+                "agent",
+                self._command_export,
+                when_busy="queue",
+            ),
         )
 
     def attach_host(self, host: CommandHost) -> None:

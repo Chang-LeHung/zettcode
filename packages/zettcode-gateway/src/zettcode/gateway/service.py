@@ -115,8 +115,8 @@ SEND_STATUS = {
     "invalid": 400,
     "duplicate": 409,
 }
-#: Why an external agent is not put in a group: two of them would answer each other without end.
-EXTERNAL_IN_GROUP = "An external agent cannot be in a group yet: two of them would answer each other without end"
+#: Only gateway plugins that opt in may be invited; unknown external agents may auto-reply.
+EXTERNAL_IN_GROUP = "This external agent does not support group chats"
 
 
 def _group_name(raw: object) -> str:
@@ -576,6 +576,7 @@ class Gateway:
         # all newer than the gateway.
         unread = max(0, said - self._seen.get(session_id, said if stored else 0))
         last = preview(box) if box else ""
+        agent_kind = self.agents.kind_of(session_id)
         return {
             "id": session_id,
             "kind": kind,
@@ -596,7 +597,8 @@ class Gateway:
             "direct": peer is not None and peer.direct,
             "locked": peer is None and stored and self._locked(session_id, self._workspace_of(daemon, peer)),
             "avatar": profiled.get("avatar") or self.agents.avatar_for(session_id),
-            "agent": self.agents.kind_of(session_id),
+            "agent": agent_kind,
+            "accepts_groups": self.agents.allows_groups(agent_kind),
             "pinned": profiled.get("pinned") == "1",
             "archived": profiled.get("archived") == "1",
         }
@@ -1416,7 +1418,12 @@ class Gateway:
         if not isinstance(title, str) or not isinstance(session_id, str) or not isinstance(group, str):
             raise GatewayError(400, "invalid", "title, session_id and group are strings")
         if _group_name(group):
-            raise GatewayError(400, "external_in_group", EXTERNAL_IN_GROUP)
+            reason = (
+                "Start this agent first, then invite it from the group's member list"
+                if self.agents.allows_groups(kind)
+                else EXTERNAL_IN_GROUP
+            )
+            raise GatewayError(400, "external_in_group", reason)
         try:
             session = await self.agents.create(kind, title, session_id)
         except AgentError as error:
@@ -1457,10 +1464,12 @@ class Gateway:
         await self.refresh()
         return {"group": name}
 
-    def _is_external(self, session_id: str) -> bool:
-        """Whether a listed session is an external agent: a program that registered as one, or one this gateway runs."""
-        view = self._views.get(session_id)
-        return (view is not None and view.get("kind") == "external") or bool(self.agents.kind_of(session_id))
+    def _cannot_join_group(self, session_id: str) -> bool:
+        """External programs need a managed plugin that explicitly supports group traffic."""
+        kind = self.agents.kind_of(session_id)
+        if kind:
+            return not self.agents.allows_groups(kind)
+        return self._views.get(session_id, {}).get("kind") == "external"
 
     async def invite_group(self, name: str, session_id: str) -> dict[str, Any]:
         """Add a session to a group as the broker owner."""
@@ -1471,7 +1480,7 @@ class Gateway:
             await self.refresh()
         if session_id not in self._views:
             raise GatewayError(404, "not_found", "No such session is listed")
-        if self._is_external(session_id):
+        if self._cannot_join_group(session_id):
             raise GatewayError(400, "external_in_group", EXTERNAL_IN_GROUP)
         try:
             await self.backend.add_group_member(name, session_id)
@@ -1502,7 +1511,7 @@ class Gateway:
         for item in members:
             if item not in self._views:
                 raise GatewayError(404, "not_found", "No such session is listed")
-            if self._is_external(item):
+            if self._cannot_join_group(item):
                 raise GatewayError(400, "external_in_group", EXTERNAL_IN_GROUP)
         mine = self.backend.gateway_id
         everyone = [mine, *dict.fromkeys(item for item in members if item != mine)]
