@@ -43,6 +43,7 @@ from zettcode.version import __version__
 
 from .audit import Audit
 from .backend import Backend, GatewayStartError
+from .bots import VendorBots
 from .external_backend import ExternalBackend
 from .metrics import Metrics, route_name
 from .roles import Roles
@@ -292,6 +293,7 @@ def create_app(settings: Settings, backend: Backend | None = None, *, static: Pa
         settings,
     )
     roles = Roles(settings.directory)
+    vendor_bots = VendorBots(gateway, roles)
 
     def role_threads(views: list[dict[str, Any]]) -> list[dict[str, Any]]:
         return [view for view in views if view["kind"] == "daemon" and roles.is_native(view["id"])]
@@ -564,6 +566,21 @@ def create_app(settings: Settings, backend: Backend | None = None, *, static: Pa
                 f"{error}. Check roles.json in the gateway directory and restart the gateway. No bot was started.",
             ) from error
 
+    async def list_vendor_bots(_: Request) -> Any:
+        return vendor_bots.list()
+
+    async def create_vendor_bot(request: Request) -> Any:
+        return await vendor_bots.create(await body(request))
+
+    async def restart_vendor_bot(request: Request) -> Any:
+        return await vendor_bots.restart(request.path_params["id"])
+
+    async def stop_vendor_bot(request: Request) -> Any:
+        return await vendor_bots.stop(request.path_params["id"])
+
+    async def delete_vendor_bot(request: Request) -> Any:
+        return await vendor_bots.delete(request.path_params["id"])
+
     async def spawn(request: Request) -> Any:
         return await gateway.spawn(await body(request), before_start=check_role_registry, on_started=roles.add)
 
@@ -685,6 +702,11 @@ def create_app(settings: Settings, backend: Backend | None = None, *, static: Pa
         Route("/api/groups/{name}/members", api(invite_group), methods=["POST"]),
         Route("/api/groups/{name}/members/{member}", api(remove_group_member), methods=["DELETE"]),
         Route("/api/groups/{name}/leave", api(leave_group), methods=["POST"]),
+        Route("/api/bots/vendor", api(list_vendor_bots)),
+        Route("/api/bots/vendor", api(create_vendor_bot), methods=["POST"]),
+        Route("/api/bots/vendor/{id}/restart", api(restart_vendor_bot), methods=["POST"]),
+        Route("/api/bots/vendor/{id}/stop", api(stop_vendor_bot), methods=["POST"]),
+        Route("/api/bots/vendor/{id}", api(delete_vendor_bot), methods=["DELETE"]),
         Route("/api/daemons", api(spawn), methods=["POST"]),
         Route("/api/daemons/{id}", api(delete), methods=["DELETE"]),
         Route("/api/daemons/{id}/stop", api(stop, private_role=True), methods=["POST"]),

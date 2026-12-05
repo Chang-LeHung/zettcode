@@ -1,0 +1,173 @@
+"""The owned vendor lifecycle through the HTTP API, without a vendor runtime."""
+
+import asyncio
+from dataclasses import replace
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+from starlette.testclient import TestClient
+
+from gateway_fakes import FakeBackend
+from zettcode.gateway.agents import AgentError, AgentManager, BotSpec
+from zettcode.gateway.app import create_app
+from zettcode.gateway.bots import VendorBots
+from zettcode.gateway.roles import Roles
+from zettcode.gateway.service import Gateway
+from zettcode.gateway.settings import Settings
+
+URL = "/api/bots/vendor"
+WRITER = {"Authorization": "Bearer write-secret"}
+
+
+@pytest.fixture
+def parts(tmp_path, monkeypatch):
+    settings = Settings(
+        token="write-secret",
+        read_token="read-secret",
+        directory=tmp_path / "gateway",
+        roots=(tmp_path,),
+        allow_full=True,
+    )
+    sessions = {}
+
+    async def start(_manager, provider, title, session_id, spec):
+        assert Roles(settings.directory).external(session_id).spec == spec
+        session = SimpleNamespace(connected=True)
+        sessions[session_id] = session
+        return session
+
+    async def stop(_manager, session_id):
+        return sessions.pop(session_id, None) is not None
+
+    start_calls, stop_calls = AsyncMock(side_effect=start), AsyncMock(side_effect=stop)
+    monkeypatch.setattr(AgentManager, "start_bot", lambda manager, *args: start_calls(manager, *args))
+    monkeypatch.setattr(AgentManager, "stop_bot", lambda manager, *args: stop_calls(manager, *args))
+    monkeypatch.setattr(AgentManager, "running", lambda _: dict(sessions))
+    return settings, start_calls, stop_calls
+
+
+def client_for(settings):
+    return TestClient(create_app(settings, FakeBackend()), headers=WRITER)
+
+
+def form_for(settings):
+    return {
+        "provider": "codex",
+        "name": " Reviewer ",
+        "workspace": str(settings.roots[0]),
+        "permission": "read",
+        "model": " chosen ",
+        "system_prompt": " Review only. ",
+    }
+
+
+def test_create_stop_restart_and_delete_owned_vendor_bot(parts):
+    settings, start, stop = parts
+    with client_for(settings) as client:
+        created = client.post(URL, json=form_for(settings))
+        assert created.status_code == 200, created.text
+        bot = created.json()["bot"]
+        session_id = bot["id"]
+        assert bot == {"id": session_id, "provider": "codex", "name": "Reviewer", "online": True}
+        assert start.await_args.args[1:] == (
+            "codex",
+            "Reviewer",
+            session_id,
+            BotSpec(settings.roots[0].resolve(), "read", "chosen", "Review only."),
+        )
+        assert client.post(f"{URL}/{session_id}/stop").json()["bot"]["online"] is False
+    with client_for(settings) as client:
+        assert client.get(URL).json() == {"bots": [bot | {"online": False}]}
+        start.assert_awaited_once()
+        assert client.post(f"{URL}/{session_id}/restart").json()["bot"] == bot
+        assert client.delete(f"{URL}/{session_id}").json() == {"deleted": True}
+        assert client.post(f"{URL}/{session_id}/restart").status_code == 404
+    assert start.await_count == 2 and stop.await_count == 3
+    assert Roles(settings.directory).external_roles() == ()
+
+
+def test_vendor_bot_requires_a_workspace(parts):
+    settings, start, _ = parts
+    form = form_for(settings)
+    del form["workspace"]
+    with client_for(settings) as client:
+        response = client.post(URL, json=form)
+        assert response.status_code == 400
+        assert response.json()["error"]["message"] == "A bot needs a workspace"
+        assert client.get(URL).json() == {"bots": []}
+    start.assert_not_awaited()
+
+
+def test_vendor_launch_policy_is_rechecked_and_cannot_claim_an_existing_id(parts, tmp_path):
+    settings, start, stop = parts
+    with client_for(settings) as client:
+        assert client.post(URL, json=form_for(settings) | {"session_id": "existing"}).status_code == 400
+        assert client.post(URL, json=form_for(settings) | {"workspace": str(tmp_path.parent)}).status_code == 403
+        read_headers = {"Authorization": "Bearer read-secret"}
+        assert client.post(URL, json=form_for(settings), headers=read_headers).status_code == 403
+        start.assert_not_awaited()
+        session_id = client.post(URL, json=form_for(settings)).json()["bot"]["id"]
+        client.post(f"{URL}/{session_id}/stop")
+    with client_for(replace(settings, allow_full=False)) as client:
+        assert client.post(URL, json=form_for(settings)).status_code == 403
+        assert client.post(f"{URL}/{session_id}/restart").status_code == 403
+        assert client.get(URL).json()["bots"][0]["id"] == session_id
+    start.assert_awaited_once()
+    stop.assert_awaited_once()
+
+
+def test_failed_launch_leaves_a_recoverable_offline_record(parts):
+    settings, start, _ = parts
+    start.side_effect = AgentError("runtime unavailable")
+    with client_for(settings) as client:
+        response = client.post(URL, json=form_for(settings))
+        assert response.status_code == 502, response.text
+        [bot] = client.get(URL).json()["bots"]
+        assert bot["online"] is False
+        assert response.json()["error"]["bot_id"] == bot["id"]
+        assert client.post(f"{URL}/{bot['id']}/restart").status_code == 502
+        assert client.get(URL).json()["bots"] == [bot]
+        assert client.delete(f"{URL}/{bot['id']}").status_code == 200
+
+
+async def test_cancelled_delete_finishes_teardown(parts):
+    settings, _, stop = parts
+    roles = Roles(settings.directory)
+    bots = VendorBots(Gateway(FakeBackend(), settings), roles)
+    session_id = (await bots.create(form_for(settings)))["bot"]["id"]
+    begin, finish = asyncio.Event(), asyncio.Event()
+    original_stop = stop.side_effect
+
+    async def paused_stop(manager, target):
+        assert Roles(settings.directory).external(target) is None
+        begin.set()
+        await finish.wait()
+        return await original_stop(manager, target)
+
+    stop.side_effect = paused_stop
+    task = asyncio.create_task(bots.delete(session_id))
+    await asyncio.wait_for(begin.wait(), timeout=2)
+    task.cancel()
+    await asyncio.sleep(0)
+    assert not task.done()
+    finish.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert bots.gateway.agents.running() == {}
+    assert bots.list() == {"bots": []}
+
+
+def test_existing_native_id_and_read_only_writer_cannot_control_vendor_bots(parts):
+    settings, start, stop = parts
+    Roles(settings.directory).add("native")
+    with client_for(settings) as client:
+        session_id = client.post(URL, json=form_for(settings)).json()["bot"]["id"]
+        reader = {"Authorization": "Bearer read-secret"}
+        for operation in ("restart", "stop"):
+            assert client.post(f"{URL}/native/{operation}").status_code == 404
+            assert client.post(f"{URL}/{session_id}/{operation}", headers=reader).status_code == 403
+        assert client.delete(f"{URL}/native").status_code == 404
+        assert client.delete(f"{URL}/{session_id}", headers=reader).status_code == 403
+    start.assert_awaited_once()
+    stop.assert_not_awaited()

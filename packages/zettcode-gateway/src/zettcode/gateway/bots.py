@@ -1,0 +1,158 @@
+"""Lifecycle for gateway-owned vendor bots, independent of the legacy roster."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import Mapping
+from pathlib import Path
+from typing import Any
+
+from .agents import AgentError, BotSpec, new_bot_id
+from .roles import ExternalRole, Roles
+from .service import Gateway, GatewayError
+
+
+def _text(form: Mapping[str, Any], field: str) -> str | None:
+    value = form.get(field)
+    if value is None:
+        return None
+    if not isinstance(value, str) or "\x00" in value:
+        raise GatewayError(400, "invalid", f"{field} must be text")
+    return value.strip() or None
+
+
+class VendorBots:
+    """Serialize mutations across ownership writes and runtime awaits."""
+
+    def __init__(self, gateway: Gateway, roles: Roles) -> None:
+        self.gateway = gateway
+        self.roles = roles
+        self._lifecycle = asyncio.Lock()
+
+    def _owned(self, session_id: str) -> ExternalRole:
+        role = self.roles.external(session_id)
+        if role is None:
+            raise GatewayError(404, "not_found", "No such external bot is listed")
+        return role
+
+    def _policy(self) -> None:
+        if not self.gateway.settings.allow_full:
+            raise GatewayError(
+                403,
+                "forbidden",
+                "This gateway disables vendor bots with --no-full: their permission modes do not "
+                "provide the same sandbox guarantees as a ZettCode daemon. Use a ZettCode bot instead.",
+            )
+
+    def _workspace(self, value: str) -> Path:
+        try:
+            return self.gateway.workspace(value)
+        except (OSError, ValueError, RuntimeError) as error:
+            raise GatewayError(400, "invalid", "The workspace path cannot be resolved") from error
+
+    def _view(self, role: ExternalRole) -> dict[str, str | bool]:
+        session = self.gateway.agents.running().get(role.session_id)
+        return {
+            "id": role.session_id,
+            "provider": role.provider,
+            "name": role.name,
+            "online": session is not None and session.connected,
+        }
+
+    def list(self) -> dict[str, list[dict[str, str | bool]]]:
+        return {"bots": [self._view(role) for role in self.roles.external_roles()]}
+
+    def _check_launch(self, role: ExternalRole) -> None:
+        self._policy()
+        if self._workspace(str(role.spec.workspace)) != role.spec.workspace:
+            raise GatewayError(
+                400,
+                "invalid",
+                "The bot's workspace no longer resolves to its approved path. "
+                "Restore the original directory, or create a new bot for the new path.",
+            )
+
+    async def _start(self, role: ExternalRole) -> None:
+        self._check_launch(role)
+        try:
+            await self.gateway.agents.start_bot(role.provider, role.name, role.session_id, role.spec)
+        except AgentError as error:
+            raise GatewayError(
+                502,
+                "start_failed",
+                f"{error}. The saved bot is offline; you can restart or delete it.",
+                bot_id=role.session_id,
+            ) from error
+
+    async def _stop(self, session_id: str) -> None:
+        # Finish teardown under the lifecycle lock even if the request disappears mid-close.
+        stopping = asyncio.create_task(self.gateway.agents.stop_bot(session_id))
+        cancelled = False
+        while not stopping.done():
+            try:
+                await asyncio.wait({stopping})
+            except asyncio.CancelledError:
+                cancelled = True
+        stopping.result()
+        if cancelled:
+            raise asyncio.CancelledError
+
+    async def create(self, form: Mapping[str, Any]) -> dict[str, dict[str, str | bool]]:
+        provider = form.get("provider")
+        if provider not in ("codex", "claude"):
+            raise GatewayError(400, "invalid", "The provider must be codex or claude")
+        if form.keys() - {"provider", "name", "workspace", "permission", "model", "system_prompt"}:
+            raise GatewayError(400, "invalid", "New external bots accept only a new launch configuration")
+        name = _text(form, "name")
+        if not name or len(name) > 40 or not name.isprintable():
+            raise GatewayError(400, "invalid", "A bot needs a single-line name of at most 40 characters")
+        permission = _text(form, "permission") or "workspace"
+        if permission not in ("read", "workspace", "full"):
+            raise GatewayError(400, "invalid", "External bot permission must be read, workspace or full")
+        workspace = _text(form, "workspace")
+        if workspace is None:
+            raise GatewayError(400, "invalid", "A bot needs a workspace")
+        self._policy()
+        spec = BotSpec(
+            self._workspace(workspace),
+            permission,
+            _text(form, "model"),
+            _text(form, "system_prompt"),
+        )
+        role = ExternalRole(new_bot_id(), provider, name, spec)
+        async with self._lifecycle:
+            try:
+                self.roles.add_external(role)
+            except OSError as error:
+                raise GatewayError(
+                    500, "role_save_failed", "Could not save the bot. No runtime was started."
+                ) from error
+            # If startup fails, the persisted bot remains offline and can be retried or deleted by ID.
+            await self._start(role)
+            return {"bot": self._view(role)}
+
+    async def restart(self, session_id: str) -> dict[str, dict[str, str | bool]]:
+        async with self._lifecycle:
+            role = self._owned(session_id)
+            self._check_launch(role)
+            await self._stop(session_id)
+            await self._start(role)
+            return {"bot": self._view(role)}
+
+    async def stop(self, session_id: str) -> dict[str, dict[str, str | bool]]:
+        async with self._lifecycle:
+            role = self._owned(session_id)
+            await self._stop(session_id)
+            return {"bot": self._view(role)}
+
+    async def delete(self, session_id: str) -> dict[str, bool]:
+        async with self._lifecycle:
+            self._owned(session_id)
+            try:
+                self.roles.remove_external(session_id)
+            except OSError as error:
+                raise GatewayError(
+                    500, "role_save_failed", "Could not remove the bot. Ownership is unchanged."
+                ) from error
+            await self._stop(session_id)
+            return {"deleted": True}

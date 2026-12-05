@@ -8,17 +8,15 @@ from __future__ import annotations
 
 import json
 import os
-import re
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal, cast
 
-from .agents import BotSpec
+from .agents import BOT_ID, BotSpec
 from .jsonfile import write_json
 
 ROLE_FILE = "roles.json"
 Provider = Literal["codex", "claude"]
-_EXTERNAL_ID = re.compile(r"bot-[a-f0-9]{24}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,7 +35,7 @@ class ExternalRole:
         model, prompt = record.get("model"), record.get("system_prompt")
         if (
             not isinstance(session_id, str)
-            or not _EXTERNAL_ID.fullmatch(session_id)
+            or not BOT_ID.fullmatch(session_id)
             or provider not in ("codex", "claude")
             or not isinstance(name, str)
             or not name.strip()

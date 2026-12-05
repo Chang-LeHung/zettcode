@@ -61,9 +61,11 @@ before resending: a failed or timed-out turn may already have performed work.
 
 ### Permission
 
-The default is `full`: the agent runs on its own and may do anything you may, because nobody is there to answer a
-prompt. **That is the plugin's choice, not the gateway's**: starting the gateway with `--no-full` limits the daemons it
-starts and does not limit these agents. Set `"permission"` to `workspace` or `read` to narrow them.
+For legacy roster agents, the plugin defaults to `full`: the agent runs on its own, without anyone to answer a
+prompt. The gateway's `--no-full` flag does not change those legacy settings; set `"permission"` to `workspace` or
+`read` to narrow them. New gateway-owned vendor bots use their saved permission instead (default `workspace`) and
+cannot start or restart with `--no-full`, because their permission modes do not provide the same sandbox guarantees
+as ZettCode daemons.
 
 | `permission` | Codex SDK sandbox | Claude SDK permission mode |
 | --- | --- | --- |
