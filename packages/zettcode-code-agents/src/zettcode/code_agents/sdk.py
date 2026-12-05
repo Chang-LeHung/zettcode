@@ -22,6 +22,7 @@ from zettcode.code_agents.config import Settings
 from zettcode.code_agents.messaging import Endpoint
 
 _CODEX_MCP_TOKEN_ENV = "ZETTCODE_CODE_AGENTS_MCP_TOKEN"
+_MESSAGING_TOOLS = ("list_sessions", "list_groups", "send_message")
 
 _SANDBOX = {"full": Sandbox.full_access, "workspace": Sandbox.workspace_write, "read": Sandbox.read_only}
 _CLAUDE_PERMISSIONS: dict[str, PermissionMode] = {
@@ -86,6 +87,8 @@ async def codex(
         config_overrides=(
             f"mcp_servers.zettcode.url={json.dumps(endpoint.url)}",
             f"mcp_servers.zettcode.bearer_token_env_var={json.dumps(_CODEX_MCP_TOKEN_ENV)}",
+            # Approve only our broker-scoped tools, not shell commands or other MCP servers.
+            *(f'mcp_servers.zettcode.tools.{tool}.approval_mode="approve"' for tool in _MESSAGING_TOOLS),
         ),
         # CodexConfig.env overlays (rather than replaces) the inherited environment.
         env={_CODEX_MCP_TOKEN_ENV: endpoint.token},
