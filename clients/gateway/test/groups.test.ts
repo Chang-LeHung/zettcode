@@ -217,7 +217,8 @@ test("a group name is what the broker accepts: letters of any script, digits, - 
   for (const bad of ["", "-lead", "_x", "two words", "a".repeat(41), "#review"]) assert.ok(!GROUP_NAME.test(bad), bad);
 });
 
-test("a session may join a group unless it is an external agent: a program that registered as external, or one the gateway runs for a plugin", () => {
+test("an external agent must opt in before it appears as a group candidate", () => {
+  assert.ok(canJoinGroup({ kind: "external", agent: "codex", accepts_groups: true }));
   assert.ok(canJoinGroup({ kind: "session" }));
   assert.ok(canJoinGroup({ kind: "daemon" }));
   assert.ok(!canJoinGroup({ kind: "external" }));

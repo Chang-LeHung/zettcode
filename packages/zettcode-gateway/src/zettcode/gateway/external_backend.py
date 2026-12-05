@@ -88,23 +88,16 @@ class ExternalBackend(Backend):
         except Exception as error:  # noqa: BLE001 - the external client's failures become one gateway sentence
             await session.close()
             raise GatewayStartError(str(error)) from error
-        self._session = session
-        self._remember(session_id)
-        note = read_note(broker_dir())
-        if note is None:
-            await session.close()
-            raise GatewayStartError("the broker note disappeared while the gateway was starting")
         try:
-            self._owner = httpx.AsyncClient(
-                base_url=f"http://127.0.0.1:{note.port}",
-                headers={"Authorization": f"Bearer {note.token}"},
-                trust_env=False,
-                timeout=10.0,
-            )
-        except Exception as error:  # noqa: BLE001 - a failed HTTP client leaves no session behind
-            self._session = None
+            self._owner = httpx.AsyncClient(trust_env=False, timeout=10.0)
+            self._remember(session_id)
+        except Exception as error:  # noqa: BLE001 - failed startup leaves no session behind
+            owner, self._owner = self._owner, None
+            if owner is not None:
+                await owner.aclose()
             await session.close()
-            raise GatewayStartError(f"the gateway's HTTP client could not be made: {error}") from error
+            raise GatewayStartError(f"the gateway's HTTP client could not be set up: {error}") from error
+        self._session = session
 
     async def close(self) -> None:
         owner, self._owner = self._owner, None
@@ -208,14 +201,30 @@ class ExternalBackend(Backend):
         await self._owner_post("/groups", {"action": "delete", "name": group})
 
     # -- reads the owner may make -----------------------------------------------------------------
-    async def _owner_post(self, path: str, data: dict[str, Any]) -> dict[str, Any]:
+    async def _owner_request(self, method: str, path: str, **options: Any) -> httpx.Response:
         owner = self._owner
         if owner is None:
             raise _gateway_error(503, "broker", "the gateway is not connected to the broker")
+        # A reconnect may get a new port and owner token. Do not cache either or replay a write on failure.
+        note = read_note(broker_dir())
+        if note is None:
+            raise _gateway_error(503, "broker", "the broker is restarting or offline; try again shortly")
         try:
-            response = await owner.post(path, json=data)
+            return await owner.request(
+                method,
+                f"http://127.0.0.1:{note.port}{path}",
+                headers={"Authorization": f"Bearer {note.token}"},
+                **options,
+            )
+        except httpx.ConnectError as error:
+            raise _gateway_error(
+                503, "broker", "cannot connect to the broker; try again after it reconnects"
+            ) from error
         except httpx.HTTPError as error:
             raise _gateway_error(503, "broker", f"the broker did not answer: {type(error).__name__}") from error
+
+    async def _owner_post(self, path: str, data: dict[str, Any]) -> dict[str, Any]:
+        response = await self._owner_request("POST", path, json=data)
         try:
             body = response.json()
         except ValueError:
@@ -230,13 +239,7 @@ class ExternalBackend(Backend):
         return body if isinstance(body, dict) else {}
 
     async def _owner_get(self, path: str, params: dict[str, Any]) -> dict[str, Any]:
-        owner = self._owner
-        if owner is None:
-            raise _gateway_error(503, "broker", "the gateway is not connected to the broker")
-        try:
-            response = await owner.get(path, params=params)
-        except httpx.HTTPError as error:
-            raise _gateway_error(503, "broker", f"the broker did not answer: {type(error).__name__}") from error
+        response = await self._owner_request("GET", path, params=params)
         try:
             body = response.json()
         except ValueError:

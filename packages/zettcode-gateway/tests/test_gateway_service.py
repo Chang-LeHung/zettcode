@@ -1416,6 +1416,43 @@ async def test_an_agent_this_gateway_runs_is_refused_for_a_group_even_when_it_is
     assert backend.invited == [] and backend.created_groups == []
 
 
+async def test_an_opted_in_external_agent_can_be_invited_and_added_to_new_groups(tmp_path):
+    class GroupAgent(_Revivable):
+        accepts_groups = True
+        ready = True
+
+        def group_ready(self) -> bool:
+            if not self.ready:
+                raise ValueError("broken group settings")
+            return self.accepts_groups
+
+    GroupAgent.runs = True
+    backend = FakeBackend()
+    backend.add_peer("code-agent", "coder", kind="external")
+    backend.graph_data["groups"] = [{"name": "review", "created": 1.0, "members": [], "last": None}]
+    plugin = GroupAgent()
+    manager = AgentManager(tmp_path / "agents", [plugin])
+    gateway = Gateway(backend, settings(tmp_path), clock=lambda: 1000.0, agents=manager)
+    await gateway.start(watch=False)
+    await gateway.create_agent({"kind": "echo", "session_id": "code-agent"})
+
+    thread = next(thread for thread in gateway.threads() if thread["id"] == "code-agent")
+    assert thread["accepts_groups"] is True
+    with pytest.raises(GatewayError, match="Start this agent first"):
+        await gateway.create_agent({"kind": "echo", "group": "review"})
+    await gateway.invite_group("review", "code-agent")
+    created = await gateway.create_group("team", ["code-agent"])
+    assert backend.invited == [("review", "code-agent")]
+    assert "code-agent" in created["members"]
+
+    plugin.ready = False
+    await gateway.refresh()
+    assert not next(thread for thread in gateway.threads() if thread["id"] == "code-agent")["accepts_groups"]
+    with pytest.raises(GatewayError, match="does not support group chats"):
+        await gateway.invite_group("review", "code-agent")
+    assert backend.invited == [("review", "code-agent")]
+
+
 async def test_pinned_and_archived_survive_a_restart(tmp_path):
     backend = FakeBackend()
     backend.add_daemon("01a", str(tmp_path), name="a", started_at=100.0)

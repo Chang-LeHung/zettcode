@@ -221,7 +221,8 @@ def test_the_command_is_offered_and_both_hooks_are_taken(tmp_path):
     _plugin, ctx, _link = build(tmp_path)
 
     assert ctx.tui is not None
-    assert [command.name for command in ctx.tui.registered_commands] == ["/recap"]
+    (command,) = ctx.tui.registered_commands
+    assert command.name == "/recap" and command.when_busy == "queue"
     assert ctx.commands.commands == ()
     assert ctx.tui.focus_handlers == (), "the wait is about turns, not the window"
     assert len(ctx.tui.turn_start_handlers) == 1 and len(ctx.tui.turn_end_handlers) == 1

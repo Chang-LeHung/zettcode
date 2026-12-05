@@ -249,7 +249,7 @@ async def test_each_trust_level_becomes_the_arguments_of_its_cli(
     tmp_path, settings_file, monkeypatch, cli, tool, permission, resumed, expected
 ):
     cli(lambda argv, cwd: json.dumps({"session_id": "s-1", "result": json.dumps(argv[1:])}))
-    settings_file({"permission": permission, tool.name: {"bin": "fake"}})
+    settings_file({"permission": permission, tool.name: {"bin": "fake", "args": tool.args}})
     if resumed:
         (tmp_path / "state").mkdir()
         (tmp_path / "state" / "a.json").write_text(json.dumps({"session": "s-0"}), encoding="utf-8")
@@ -270,9 +270,9 @@ async def test_an_edit_of_the_settings_applies_to_the_next_message_with_no_resta
     second.mkdir()
     agent = CliAgent("agent-1", "Codex", dataclasses.replace(CODEX, binary="fake"))
 
-    settings_file({"cwd": str(first), "permission": "read"})
+    settings_file({"cwd": str(first), "permission": "read", "codex": {"args": CODEX.args}})
     one = json.loads(await agent._run("hello"))
-    settings_file({"cwd": str(second), "permission": "workspace"})
+    settings_file({"cwd": str(second), "permission": "workspace", "codex": {"args": CODEX.args}})
     two = json.loads(await agent._run("again"))
 
     assert one["cwd"] == str(first.resolve()) and "read-only" in one["argv"]
@@ -292,7 +292,7 @@ async def test_a_broken_settings_file_fails_the_turn_with_a_sentence_and_the_age
 
     # Mended, the very next turn runs; nothing about the agent had to be rebuilt.
     cli(lambda argv, cwd: '{"result": "ok"}')
-    settings_file({"codex": {"bin": "fake"}})
+    settings_file({"codex": {"bin": "fake", "args": CODEX.args}})
     assert await agent._run("hello") == "ok"
 
 

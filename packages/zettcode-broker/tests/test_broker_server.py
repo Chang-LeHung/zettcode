@@ -827,10 +827,12 @@ async def test_an_external_program_that_registers_is_listed_and_can_be_answered(
     assert (await pending)["to"]["kind"] == "external"
     assert delivery["from"]["session_id"] == A and delivery["via"] == "agent"
 
-    reply = asyncio.ensure_future(bot.post(**message("alpha", "here it is")))
+    reply = asyncio.ensure_future(bot.post(**message("alpha", "here it is", hops=delivery["hops"])))
     await me.accept()
     assert "error" not in await reply
     assert me.requests()[0]["via"] == "external" and me.requests()[0]["from"]["kind"] == "external"
+    assert me.requests()[0]["hops"] == 2
+    assert reason(await bot.post(group="review", text="again", hops=running.broker.limits.max_hops)) == "loop"
 
 
 async def test_a_kind_nobody_defined_is_read_as_a_zettcode_session(running):
