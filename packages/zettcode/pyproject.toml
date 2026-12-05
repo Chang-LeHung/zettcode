@@ -52,6 +52,8 @@ dependencies = [
   "zettcode-truncation>=0.5.5,<0.6",
   "zettcode-guidance>=0.5.5,<0.6",
   "zettcode-one-system>=0.5.5,<0.6",
+  # Ships with the program so `zettcode acp` works without an extra install.
+  "agent-client-protocol>=1.1,<2",
   # Named here, not only inherited: the command line names the process with it.
   "setproctitle>=1.3.7,<2; os_name == 'posix'",
 ]

@@ -199,6 +199,7 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_services(commands)
     _add_plugin(commands)
     _add_harness(commands)
+    commands.add_parser("acp", help="serve the Agent Client Protocol over stdio (preview)")
     return parser
 
 
@@ -927,6 +928,10 @@ def tune_collector() -> None:
 def main() -> None:
     """Installed console-script entry point."""
     argv = sys.argv[1:]
+    if argv[:1] == ["acp"]:
+        from zettcode.acp_agent import acp_program
+
+        raise SystemExit(acp_program(argv[1:]))
     if argv[:1] != ["broker"] and (argv[0] if argv else "") not in SERVICE_COMMANDS:
         # After an upgrade the broker still running may speak the old protocol. A glance at its note and lock is all
         # this costs, and a process of its own replaces it only when it is older: the start never waits for it.
@@ -977,6 +982,8 @@ def main() -> None:
         from zettcode.doctor import doctor_program
 
         raise SystemExit(doctor_program(resolve_config()))
+    if options.command == "acp":
+        raise SystemExit("zettcode acp: put the word first; the ACP client supplies the workspace")
     if options.command == "prompt":
         from zettcode.oneshot import prompt_program
 

@@ -72,6 +72,30 @@ zettcode
 
 输入框为空时按 **Ctrl-D** 退出，终端会打印恢复当前会话的命令。
 
+## 在 Zed 中使用 ZettCode（ACP 预览）
+
+配好模型后，在 Zed 的设置里添加一个[自定义 agent](https://zed.dev/docs/ai/external-agents)：
+
+```json
+{
+  "agent_servers": {
+    "ZettCode": {
+      "type": "custom",
+      "command": "zettcode",
+      "args": ["acp"]
+    }
+  }
+}
+```
+
+如果 Zed 找不到 `zettcode`，把 `command` 换成它的绝对路径。打开本地项目，在 Agent Panel 中选 **ZettCode**。
+需要确认的 shell 命令会在编辑器里弹出审批。工具读写的是磁盘上的文件，交给 ZettCode 处理之前先保存未保存的内容。
+
+预览版接受文本和资源链接。每条连接只绑定一个工作区，同一时间只能运行一轮对话。资源链接作为引用传给模型，不会自动读取。
+会话保存在 ZettCode 本地，但 Zed 不能重新打开前一次连接的会话。编辑器为新会话传来 MCP 服务器、额外工作区目录、
+系统提示或配置项时，预览版会拒绝请求、不创建会话；请从编辑器里该 agent 的配置中移除它们，ZettCode 自己的 MCP 配置仍然生效。
+SSH 项目不在本次预览范围内。
+
 ## 下一步
 
 - [它能做什么](/zh/guide/capabilities)：JIT harness、`/code-review`、后台 agent、群和网关。
