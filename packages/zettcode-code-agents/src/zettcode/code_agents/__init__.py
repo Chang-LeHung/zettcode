@@ -1,20 +1,7 @@
-"""Codex and Claude Code as persistent gateway agents.
+"""Run persistent Codex and Claude Code SDK conversations as gateway agents.
 
-Each is an :class:`~zettcode.broker.external.ExternalSession` of its own whose handler runs the tool's own CLI.
-The CLI's session id is kept in ``~/.zettcode/code-agents`` (or ``$ZETTCODE_CODE_AGENTS_DIR``), so the next message
-continues the same conversation. The gateway only sees ordinary external sessions; nothing here re-implements a
-model, a tool loop or a conversation store.
-
-The commands can be changed without changing this package, and so can where the agents work and how far they are
-trusted: see :mod:`zettcode.code_agents.config`. Those settings live in ``~/.zettcode/code-agents/config.json`` and are
-read again for every message, so an edit applies to the next one with no restart. The environment variables still work
-for the command itself:
-
-* ``ZETTCODE_CODEX_ARGS`` / ``ZETTCODE_CODEX_RESUME_ARGS``
-* ``ZETTCODE_CLAUDE_ARGS`` / ``ZETTCODE_CLAUDE_RESUME_ARGS``
-
-They are split with :mod:`shlex` and receive ``{prompt}``, ``{session}`` and ``{cwd}``; they are never run by a shell.
-The word ``{permission}`` on its own stands for the arguments of the trust level the settings choose.
+The vendor owns the conversation; we keep only its ID, handle broker delivery, and expose session tools over MCP.
+Explicit command templates still use the legacy CLI path, with no injected MCP tools.
 """
 
 from __future__ import annotations
@@ -22,18 +9,21 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import logging
 import math
 import os
 import shlex
 import signal
 import uuid
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 
 from zettcode.broker.external import ExternalSession
 from zettcode.broker.models import Incoming, Receipt
 from zettcode.broker.protocol import KIND_EXTERNAL
+from zettcode.code_agents import messaging, sdk
 from zettcode.code_agents.config import (
     TIMEOUT,
     ConfigError,
@@ -49,6 +39,8 @@ from zettcode.gateway.agents import AgentPlugin
 
 #: The one place this plugin's version is written.
 __version__ = "0.5.5"
+
+logger = logging.getLogger(__name__)
 
 
 def _timeout() -> float:
@@ -139,7 +131,7 @@ class _Said(RuntimeError):
 
 
 class CliAgent(ExternalSession):
-    """An external session whose one handler runs a CLI and keeps its session id."""
+    """A broker session that runs one vendor turn at a time and keeps the conversation ID."""
 
     def __init__(self, session_id: str, title: str, source: Tool | Command) -> None:
         self._turns: set[asyncio.Task[None]] = set()
@@ -160,31 +152,74 @@ class CliAgent(ExternalSession):
             return Receipt(False, reason=f"{self.title} has {self._limit} turns waiting", busy=True)
         task = asyncio.ensure_future(self._turn(message))
         self._turns.add(task)
-        task.add_done_callback(self._turns.discard)
+        task.add_done_callback(self._turn_finished)
         return Receipt(True, disposition="queued")
+
+    def _turn_finished(self, task: asyncio.Task[None]) -> None:
+        self._turns.discard(task)
+        if not task.cancelled() and (error := task.exception()) is not None:
+            logger.error("code_agent.turn_failed", exc_info=error)
 
     async def _turn(self, message: Incoming) -> None:
         async with self._lock:
             await self.set_status("working")
+            direct = message.direct and not message.group
+            notice = None
             try:
-                answer = await self._run(message.text)
-            except _Said as error:
-                answer = str(error)
-            except Exception as error:  # noqa: BLE001 - the person gets the reason, the agent stays alive
-                answer = f"{self.title} failed: {error}"
+                answer = await self._run(message.text, incoming=message)
+            except Exception as error:  # noqa: BLE001 - give the sender a reason without ending the session
+                if isinstance(error, _Said):
+                    notice = answer = str(error)
+                else:
+                    notice = f"{self.title} could not process the message"
+                    answer = f"{self.title} failed: {error}"
+                logger.warning("code_agent.run_failed: %s", answer)
             finally:
                 await self.set_status("idle")
-            if message.group:
-                await self.send_group(message.group, answer)
-            else:
-                await self.reply(message, answer)
+            try:
+                if direct:
+                    await self.reply(message, answer)
+                elif notice is not None:
+                    # Errors go privately to the sender, never to the group, and consume hop budget.
+                    await self.send(message.sender.session_id, notice, hops=message.hops)
+            except Exception:  # noqa: BLE001 - failed delivery must not break the mailbox
+                logger.warning("code_agent.reply_failed", exc_info=True)
 
-    def _resolve(self) -> Launch:
-        """Return what this turn runs with, read now: a person's edit of the settings applies from the next message."""
+    async def _run(self, prompt: str, *, incoming: Incoming | None = None) -> str:
         source = self.source
+        state = self._conversation_state(incoming)
+        relayed = incoming is not None and (not incoming.direct or bool(incoming.group))
+        legacy_notice = (
+            f"{self.title} only accepts messages from its gateway chat when custom command templates are set"
+        )
         if isinstance(source, Command):
-            return Launch(source, work_directory(), _timeout(), (), ())
+            if relayed:
+                raise _Said(legacy_notice)
+            return await self._run_cli(prompt, Launch(source, work_directory(), _timeout(), (), ()), state)
         settings: Settings = resolve(source, timeout=_timeout())
+        if settings.use_cli and relayed:
+            raise _Said(legacy_notice)
+        if not settings.use_cli:
+            if incoming is not None and relayed:
+                sender = incoming.sender.handle
+                location = f" in #{incoming.group}" if incoming.group else ""
+                prompt = f"{messaging.INSTRUCTIONS}\n\nIncoming message from @{sender}{location}:\n{prompt}"
+            try:
+                return await asyncio.wait_for(
+                    self._run_sdk(source, settings, prompt, state, hops=incoming.hops if incoming else 0),
+                    settings.timeout,
+                )
+            except asyncio.TimeoutError:
+                raise RuntimeError(f"the {self.title} turn did not finish in {settings.timeout:g} seconds") from None
+        return await self._run_cli(prompt, self._launch(source, settings), state)
+
+    async def _run_sdk(self, source: Tool, settings: Settings, prompt: str, state: Path, *, hops: int) -> str:
+        run = sdk.codex if source.name == "codex" else sdk.claude
+        async with messaging.endpoint(self, hops=hops) as url:
+            return await run(settings, prompt, self._session(state), url, lambda value: self._save(state, value))
+
+    @staticmethod
+    def _launch(source: Tool, settings: Settings) -> Launch:
         command = Command(settings.binary, settings.args, settings.resume_args)
         return Launch(
             command,
@@ -201,10 +236,9 @@ class CliAgent(ExternalSession):
             return missing(binary, source)
         return f"'{binary}' was not found on this gateway's PATH"
 
-    async def _run(self, prompt: str) -> str:
-        launch = self._resolve()
+    async def _run_cli(self, prompt: str, launch: Launch, state: Path) -> str:
         command, timeout = launch.command, launch.timeout
-        session = self._session()
+        session = self._session(state)
         resumed = bool(session)
         if not session and "session-id" in command.new_args:
             session = str(uuid.uuid4())
@@ -253,7 +287,7 @@ class CliAgent(ExternalSession):
             raise RuntimeError(error or f"exit code {process.returncode}")
         text, found = _events(output)
         if found:
-            self._save(found)
+            self._save(state, found)
         if text:
             return text
         if output.strip():
@@ -284,19 +318,30 @@ class CliAgent(ExternalSession):
         except (ProcessLookupError, PermissionError):
             process.kill()
 
-    def _session(self) -> str:
+    def _conversation_state(self, incoming: Incoming | None) -> Path:
+        if incoming is None or (incoming.direct and not incoming.group):
+            # Keep the pre-existing conversation for the user's direct chat only.
+            return self.state
+        scope = "group" if incoming.group else "peer"
+        key = incoming.group or incoming.sender.session_id
+        digest = sha256(key.encode()).hexdigest()
+        return self.state.with_suffix("") / f"{scope}-{digest}.json"
+
+    @staticmethod
+    def _session(state: Path) -> str:
         try:
-            data = json.loads(self.state.read_text(encoding="utf-8"))
+            data = json.loads(state.read_text(encoding="utf-8"))
         except (OSError, ValueError):
             return ""
         value = data.get("session") if isinstance(data, dict) else None
         return value if isinstance(value, str) else ""
 
-    def _save(self, session: str) -> None:
-        self.state.parent.mkdir(parents=True, exist_ok=True)
-        temporary = self.state.with_suffix(".tmp")
+    @staticmethod
+    def _save(state: Path, session: str) -> None:
+        state.parent.mkdir(parents=True, exist_ok=True)
+        temporary = state.with_suffix(".tmp")
         temporary.write_text(json.dumps({"session": session}), encoding="utf-8")
-        os.replace(temporary, self.state)
+        os.replace(temporary, state)
 
 
 _CODEX_FULL = ("--dangerously-bypass-approvals-and-sandbox",)
@@ -338,11 +383,22 @@ CLAUDE = Tool(
 )
 
 
+def _sdk_groups(tool: Tool) -> bool:
+    try:
+        return not resolve(tool).use_cli
+    except ConfigError:
+        return False
+
+
 class CodexAgent(AgentPlugin):
     name = CODEX.name
     title = "Codex"
-    description = "OpenAI Codex CLI, in the same session every time"
+    description = "OpenAI Codex, in the same session every time"
+    accepts_groups = True
     avatar = _logo("codex.svg")
+
+    def group_ready(self) -> bool:
+        return _sdk_groups(CODEX)
 
     def probe(self) -> str:
         return problem(CODEX)
@@ -355,7 +411,11 @@ class ClaudeCodeAgent(AgentPlugin):
     name = CLAUDE.name
     title = "Claude Code"
     description = "Anthropic Claude Code, in the same session every time"
+    accepts_groups = True
     avatar = _logo("claude.svg")
+
+    def group_ready(self) -> bool:
+        return _sdk_groups(CLAUDE)
 
     def probe(self) -> str:
         return problem(CLAUDE)

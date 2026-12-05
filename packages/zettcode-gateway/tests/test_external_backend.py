@@ -107,6 +107,31 @@ async def test_a_damaged_transcript_is_not_replaced_by_the_broker_pair(tmp_path)
         await backend.history(B, str(workspace))
 
 
+async def test_owner_reads_and_writes_follow_a_broker_restart(host, tmp_path):
+    backend = ExternalBackend(tmp_path / "gw")
+    await backend.start(lambda _: Receipt(True), lambda: None)
+    try:
+        await backend.graph()
+        token = host.token
+        await host.stop()
+        await host.start()
+        assert host.token != token
+        # Owner HTTP calls follow the new note independently of the gateway WebSocket's reconnect backoff.
+        member = client_for(host.directory)
+        member.set_session(session(A, "Member"))
+        await member.start()
+        try:
+            assert await member.wait_connected(5)
+            assert await member.wait_registered(5)
+            await backend.create_group("after-restart", [A])
+            graph = await backend.graph()
+            assert any(group["name"] == "after-restart" for group in graph["groups"])
+        finally:
+            await member.close()
+    finally:
+        await backend.close()
+
+
 async def test_owner_reads_report_a_closed_broker(tmp_path):
     backend = ExternalBackend(tmp_path / "gw")
     with pytest.raises(GatewayError):

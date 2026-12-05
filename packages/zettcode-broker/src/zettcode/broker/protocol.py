@@ -469,12 +469,13 @@ class SessionUpdate:
 
 
 def parse_send(
-    raw: Mapping[str, Any], limits: Limits, *, may_be_silent: bool = False
+    raw: Mapping[str, Any], limits: Limits, *, may_be_silent: bool = False, registered_external: bool = False
 ) -> tuple[str, str, str, int, str]:
     """Read and check a ``send``: who it is for, its cleaned text, how it came, its hops, and its mode.
 
     The text is cleaned (see :func:`~.text.clean_text`) before it is measured, so the limit is on what would be
-    delivered. A message a reader typed, or one from outside, starts a chain whatever hop count it claims. The mode
+    delivered. Reader messages and anonymous external sources start a new chain. Registered external senders may
+    carry a hop count, without changing their external origin. The mode
     is :data:`MODE_STEER` unless the sender asked for :data:`MODE_FOLLOWUP`. ``may_be_silent`` allows no words at all,
     for a message that carries pictures.
 
@@ -497,7 +498,8 @@ def parse_send(
         raise Refused("empty", "a message needs some text")
     if len(text) > limits.max_text:
         raise Refused("too_long", f"a message is limited to {limits.max_text} characters")
-    hops = 0 if via != VIA_AGENT else hops
+    if via != VIA_AGENT and not (via == VIA_EXTERNAL and registered_external):
+        hops = 0
     if hops + 1 > limits.max_hops:
         raise Refused("loop", f"this message has already passed through {hops} sessions; not forwarded")
     return to, text, via, hops, mode

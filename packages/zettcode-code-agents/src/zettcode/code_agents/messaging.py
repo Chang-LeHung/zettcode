@@ -1,0 +1,104 @@
+"""A turn-scoped MCP server that speaks through the agent's existing broker session."""
+
+from __future__ import annotations
+
+import asyncio
+import secrets
+import socket
+from collections.abc import AsyncIterator, Iterator
+from contextlib import asynccontextmanager, contextmanager
+from typing import Any, Literal
+
+import uvicorn
+from mcp.server.mcpserver import MCPServer
+
+from zettcode.broker.external import ExternalSession
+from zettcode.broker.models import SendError
+
+INSTRUCTIONS = (
+    "Use the zettcode MCP tools for coordination: list_sessions finds active peers; list_groups shows groups you "
+    "belong to; send_message sends to one peer or group. Delivery does not mean the recipient has finished. "
+    "Not every message needs a reply. Ignore FYIs, acknowledgements, and unrelated group traffic unless you have "
+    "something useful to add. For peer and group messages, call send_message only if a reply or update is needed; "
+    "your final text is not sent. For direct user chats, answer normally without duplicating the answer via this tool."
+)
+
+
+def tools(session: ExternalSession, *, hops: int = 0) -> MCPServer[Any]:
+    """Bind tool calls to this agent's broker identity."""
+    mcp = MCPServer("zettcode", instructions=INSTRUCTIONS)
+
+    @mcp.tool()
+    def list_sessions() -> dict[str, Any]:
+        """List connected sessions and their handles, IDs, titles and status."""
+        return {"self": session.session_id, "sessions": [peer.to_wire() for peer in session.roster]}
+
+    @mcp.tool()
+    def list_groups() -> dict[str, Any]:
+        """List the group chats this session can send to, with member session IDs."""
+        return {"groups": [{"name": group.name, "members": list(group.members)} for group in session.groups]}
+
+    @mcp.tool()
+    async def send_message(
+        message: str,
+        to: str = "",
+        group: str = "",
+        mode: Literal["steer", "followup"] = "followup",
+    ) -> dict[str, Any]:
+        """Send a useful reply or update to one session (to) or one joined group (group).
+
+        Not every message needs a reply. Skip acknowledgements, FYIs and unrelated group traffic unless you have
+        something useful to add. Do not repeat a message or send a courtesy reply that would start a reply loop.
+        """
+        if bool(to.strip()) == bool(group.strip()):
+            raise ValueError("specify exactly one of to or group")
+        try:
+            if group.strip():
+                sent = await session.send_group(group.strip(), message, mode=mode, hops=hops)
+                return {
+                    "group": sent.group,
+                    "delivered": [{"to": peer.handle, "disposition": state} for peer, state in sent.delivered],
+                    "failed": [{"to": handle, "reason": reason} for handle, reason in sent.failed],
+                }
+            delivery = await session.send(to.strip(), message, mode=mode, hops=hops)
+        except SendError as error:
+            raise ValueError(f"{error.reason}: {error}") from None
+        return {"to": delivery.to.handle, "disposition": delivery.disposition}
+
+    return mcp
+
+
+class _TurnServer(uvicorn.Server):
+    @contextmanager
+    def capture_signals(self) -> Iterator[None]:
+        # This is a task in the gateway, not the process's web server.
+        yield
+
+
+@asynccontextmanager
+async def endpoint(session: ExternalSession, *, hops: int = 0) -> AsyncIterator[str]:
+    """Serve MCP on loopback, on a private capability URL that expires with the turn."""
+    port_path = f"/{secrets.token_urlsafe(32)}"
+    app = tools(session, hops=hops).streamable_http_app(streamable_http_path=port_path, stateless_http=True)
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+        server = _TurnServer(
+            uvicorn.Config(app, lifespan="on", access_log=False, log_config=None, timeout_graceful_shutdown=2)
+        )
+        task = asyncio.create_task(server.serve(sockets=[sock]))
+        try:
+            while not server.started:
+                if task.done():
+                    await task
+                    raise RuntimeError("the code agent's messaging tools could not start")
+                await asyncio.sleep(0.01)
+            yield f"http://127.0.0.1:{port}{port_path}"
+        finally:
+            server.should_exit = True
+            try:
+                await asyncio.shield(task)
+            except asyncio.CancelledError:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+                raise

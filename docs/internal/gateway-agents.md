@@ -1,8 +1,8 @@
 # Gateway external agents
 
 An **external agent** is a session the gateway starts for an installed plugin. The plugin runs in the gateway
-process; the session is an ordinary registered broker session, so Chats and the graph see it like any other. Groups
-do not: the gateway keeps external agents out of them (see below).
+process; the session is an ordinary registered broker session, so Chats and the graph see it like any other. Only
+managed plugins that opt in with their current settings are offered for group membership.
 
 This is not the same as a program that connects to the broker by itself (see `docs/internal/broker-external.md`).
 A gateway agent is installed code, and the gateway owns its lifecycle.
@@ -54,19 +54,21 @@ plugins stay `kind="external"`. An ordinary external script that connects by its
 and keeps the narrower permissions. A `kind="zettcode"` agent sends with `via="agent"`; `ExternalSession.send_group`
 and `join_group` stay on the contract, but the gateway does not call them (below).
 
-## No external agent in a group
+Set `AgentPlugin.accepts_groups` to `True` only when the handler never automatically replies to group traffic.
+The echo example above must remain opted out. Override `group_ready()` if current settings can disable group
+support; it must be quick and must not start a runtime. If it fails, the gateway treats the plugin as opted out.
 
-The gateway refuses to put an external agent in a group: `invite_group`, `create_group` and `create_agent` with a
-`group` answer 400 `external_in_group`, and the page neither lists one nor has a Join-group field. "External" is a
-session the broker lists as `kind="external"` (so an offline `external:<handle>` too) **or** one the manager knows by
-type (`agents.kind_of`, which also covers a roster agent that is not connected, or a plugin agent registered as
-`kind="zettcode"`). Why: the broker zeroes the hop count of a message from a `kind="external"` sender
-(`protocol.py`), so `MAX_HOPS` does not bound two of them answering each other; only the throttle does. A `zettcode`
-agent sends as `via="agent"` and is bounded, but the rule is one for both, so it need not know which is which.
+## Group membership
 
-The rule guards the *add* paths only. A membership made before it (the old "Start & invite" and Join-group field)
-stays; nothing removes it, because taking a member out of a group is the owner's act. Remove one with
-`DELETE /api/groups/{name}/members/{id}` or from the group's member list.
+`invite_group` and `create_group` accept a managed plugin agent (online or on the saved roster) only if its current
+settings allow groups. Independently registered external programs are not offered by the gateway. Start an agent
+first, then invite it; `create_agent` does not combine the two operations. The broker still requires owner access
+for membership changes.
+
+SDK code agents automatically answer only direct chats. A peer or group turn sends a normal reply only through its
+messaging tool, which passes on the incoming hop count so the broker stops forwarding at its limit. Custom CLI
+settings disable group eligibility and do not run peer or group prompts even if the agent was already a member. Existing
+memberships are not removed automatically; use the group's member list or `DELETE /api/groups/{name}/members/{id}`.
 
 ## Page API
 
@@ -84,4 +86,4 @@ messages are handled by the plugin's `on_message`.
 - A plugin that raises while loading is logged and skipped; it does not stop the gateway.
 - A duplicate `session_id` is refused.
 - A failed `connect` closes the partial session and is reported on the form.
-- A `group` in the request is refused (see "No external agent in a group").
+- A `group` in the start request is refused; group membership is a separate operation.

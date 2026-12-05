@@ -4,9 +4,8 @@ A plugin is a class under the ``zettcode.gateway.external`` entry-point group. I
 :class:`~zettcode.broker.external.ExternalSession`; the gateway starts it, and the broker lists it like any other
 session. The plugin runs in the gateway process, so only installed, trusted code is loaded.
 
-An agent may register as ``kind="external"`` or as the trusted ``kind="zettcode"``. The gateway does not put one in a
-group (two of them would answer each other), so the manager has no group to join; ``ExternalSession.join_group`` stays
-on the contract for when that is lifted.
+An agent may register as ``kind="external"`` or as the trusted ``kind="zettcode"``. The gateway only puts a
+plugin agent in groups if the plugin explicitly opts in and does not automatically answer group messages.
 """
 
 from __future__ import annotations
@@ -129,8 +128,14 @@ class AgentPlugin(ABC):
     name: str = ""
     title: str = ""
     description: str = ""
+    #: Opt in only if the handler does not automatically reply to group traffic.
+    accepts_groups: bool = False
     #: A data URL shown for the agent when the page has no profile picture of its own.
     avatar: str = ""
+
+    def group_ready(self) -> bool:
+        """Whether this plugin supports group traffic with its current settings."""
+        return self.accepts_groups
 
     @abstractmethod
     def create(self, session_id: str, title: str) -> ExternalSession:
@@ -164,6 +169,7 @@ class AgentManager:
         self._kinds: dict[str, str] = {}
         #: The roster's agents that could not be started at the last try, so that a failure is reported once.
         self._unstartable: set[str] = set()
+        self._group_probe_failures: set[str] = set()
         #: The ids being started right now (the keeper's and a page's starts share the awaits of a connect).
         self._starting: dict[str, asyncio.Event] = {}
         #: The type of each agent on the roster, as the file said when it was last read or written.
@@ -238,6 +244,21 @@ class AgentManager:
                 )
             )
         return types
+
+    def allows_groups(self, kind: str) -> bool:
+        """Whether this installed plugin has opted in to group membership."""
+        plugin = self._plugins.get(kind)
+        if plugin is None:
+            return False
+        try:
+            ready = plugin.group_ready()
+        except Exception:  # noqa: BLE001 - a plugin must not break the thread list or allow an unsafe invite
+            if kind not in self._group_probe_failures:
+                self._group_probe_failures.add(kind)
+                logger.exception("agent.group_probe_failed", extra={"kind": kind})
+            return False
+        self._group_probe_failures.discard(kind)
+        return ready
 
     def avatar(self, kind: str) -> str:
         """Return the default picture a type offers, or an empty string."""
