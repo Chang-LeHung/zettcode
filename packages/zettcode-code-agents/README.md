@@ -1,8 +1,9 @@
 # zettcode-code-agents
 
-Gateway plugins that run **Codex** and **Claude Code** as external agents. Each is a persistent CLI session: the
-session id is kept in `~/.zettcode/code-agents/` (or `$ZETTCODE_CODE_AGENTS_DIR`), so every message continues the same
-conversation.
+Gateway plugins that run **Codex** and **Claude Code** as external agents. By default they use the vendor SDKs to
+run local vendor runtimes. The vendor owns the conversation; the plugin stores its ID under `~/.zettcode/code-agents/`
+(or `$ZETTCODE_CODE_AGENTS_DIR`). The bot's existing `<bot-id>.json` is used for direct chat; it has a separate state
+file for each peer and each group.
 
 The web gateway does not start or restore these plugins. They remain available to embedders using the
 external-agent manager. The settings below are read again when each turn starts. Pictures are not supported.
@@ -32,17 +33,47 @@ section.
 | `timeout` | `900` | Seconds one turn may take before it is stopped. |
 | `bin`, `args`, `resume_args` | see below | The command, per tool. |
 
+### SDK and legacy CLI
+
+- With neither `args` nor `resume_args` explicitly set (in the file or the environment), the plugin uses the SDK. By
+  default the SDK finds its own local runtime; `bin` or `ZETTCODE_*_BIN` alone overrides that runtime without changing
+  mode. An explicit executable is checked when probing the plugin. Authentication and default runtime availability
+  are checked by the SDK at turn time.
+- The SDK path supports optional model and system prompt overrides from the embedder. Role instructions are added to
+  the vendor's base instructions; Claude uses its Claude Code preset. The SDK path also exposes `list_sessions`,
+  `list_groups` and `send_message` over turn-scoped loopback MCP. Direct chat returns the final answer normally; peers
+  and groups only get messages sent explicitly through MCP. Peer and group turn failures are logged by the gateway.
+- Either explicit command template selects the legacy CLI path, including for resumed turns. It does not inject MCP
+  or support SDK overrides. It sends the final output back to the sender, or to the incoming group, as before.
+
+The MCP bearer lets its holder send as that bot for the duration of the turn. It stays out of command arguments:
+Codex gets it in its runtime environment and Claude gets it in a temporary config inside a private directory. The
+listener and temporary config are cleaned up on normal completion and handled failures; an abrupt gateway exit can
+leave the Claude file behind, but not a live listener. This is not a security boundary against same-user processes or
+the vendor runtime itself. Do not give untrusted users access to a bot that can run commands or send messages on your
+behalf.
+
+If an SDK turn using a saved conversation fails, the plugin does not clear the ID or replay the prompt. Timeouts and
+known local startup failures report the failure without suggesting that you move the state file. For other vendor
+errors, the direct reply or gateway log includes the exact state path. If the vendor conversation is gone, move that
+one state file aside before sending a **new** message; this starts fresh only in that chat. Check for side effects
+before resending: a failed or timed-out turn may already have performed work.
+
 ### Permission
 
 The default is `full`: the agent runs on its own and may do anything you may, because nobody is there to answer a
 prompt. **That is the plugin's choice, not the gateway's**: starting the gateway with `--no-full` limits the daemons it
 starts and does not limit these agents. Set `"permission"` to `workspace` or `read` to narrow them.
 
-| `permission` | Codex | Claude Code |
+| `permission` | Codex SDK sandbox | Claude SDK permission mode |
 | --- | --- | --- |
-| `full` | `--dangerously-bypass-approvals-and-sandbox` | `--permission-mode bypassPermissions` |
-| `workspace` | `--sandbox workspace-write` | `--permission-mode acceptEdits` |
-| `read` | `--sandbox read-only` | `--permission-mode plan` |
+| `full` | `full_access` | `bypassPermissions` |
+| `workspace` | `workspace_write` | `acceptEdits` |
+| `read` | `read_only` | `plan` |
+
+Codex denies interactive approval requests. Claude permission modes are not OS sandbox guarantees. For legacy CLI
+commands, `{permission}` expands to the corresponding `--permission-mode` for Claude and `--sandbox` (or
+`--dangerously-bypass-approvals-and-sandbox` for `full`) for new Codex conversations.
 
 `codex exec resume` takes no `--sandbox` (checked against `codex-cli 0.160.1`: it answers "unexpected argument"), so a
 resumed Codex turn is given the same choice as a configuration override, `-c sandbox_mode="workspace-write"` (or

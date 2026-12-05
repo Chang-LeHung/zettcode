@@ -1,4 +1,4 @@
-"""The settings of the Codex and Claude Code agents, which belong to this plugin and not to the gateway.
+"""Settings for the Codex and Claude Code agents, shared by the SDK and legacy command paths.
 
 The gateway only starts an agent. Where it works, how far it is trusted and which command it runs are written in one
 JSON file, ``~/.zettcode/code-agents/config.json`` (``$ZETTCODE_CODE_AGENTS_CONFIG`` names another), and the file is
@@ -82,7 +82,7 @@ class Tool:
 
 @dataclass(frozen=True, slots=True)
 class Settings:
-    """Everything one CLI turn runs with, resolved from the file, the environment and the defaults at that moment."""
+    """Settings for one turn, resolved from the file, the environment and the defaults at that moment."""
 
     cwd: Path
     permission: str
@@ -90,6 +90,8 @@ class Settings:
     binary: str
     args: str
     resume_args: str
+    use_cli: bool
+    sdk_binary: str | None
 
 
 def read_config() -> dict[str, Any]:
@@ -192,11 +194,16 @@ def resolve(tool: Tool, *, timeout: float = TIMEOUT) -> Settings:
     if isinstance(limit, bool) or not isinstance(limit, (int, float)) or not math.isfinite(limit) or limit <= 0:
         raise ConfigError(f'"timeout" in {config_path()} must be a positive number of seconds')
 
+    bin_env = os.environ.get(f"{tool.env}_BIN")
+    binary = _binary(_text("bin", value("bin", bin_env if bin_env is not None else tool.binary, shared=False)))
     return Settings(
         cwd=folder,
         permission=permission,
         timeout=float(limit),
-        binary=_binary(_text("bin", value("bin", os.environ.get(f"{tool.env}_BIN", tool.binary), shared=False))),
+        binary=binary,
+        sdk_binary=binary if "bin" in section or bin_env is not None else None,
+        use_cli=any(key in section for key in ("args", "resume_args"))
+        or any(f"{tool.env}_{suffix}" in os.environ for suffix in ("ARGS", "RESUME_ARGS")),
         args=_template("args", value("args", os.environ.get(f"{tool.env}_ARGS", tool.args), shared=False)),
         resume_args=_template(
             "resume_args",
@@ -219,12 +226,14 @@ def missing(binary: str, tool: Tool) -> str:
 def problem(tool: Tool) -> str:
     """Return why the tool cannot be run now, or an empty string: a settings file that is wrong, or a program not found.
 
-    This does not start the program and does not look at whether it is logged in: the first turn says that.
+    This checks explicit SDK runtime overrides and legacy commands, but leaves SDK default runtime discovery and
+    login to the first turn. It never starts the runtime.
     """
     try:
         settings = resolve(tool)
     except ConfigError as error:
         return str(error)
-    if shutil.which(settings.binary) is None:
-        return missing(settings.binary, tool)
+    binary = settings.binary if settings.use_cli else settings.sdk_binary
+    if binary is not None and shutil.which(binary) is None:
+        return missing(binary, tool)
     return ""

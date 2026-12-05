@@ -9,9 +9,12 @@ import os
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
+from unittest.mock import AsyncMock
 
 import pytest
 
+from zettcode.broker.models import Incoming
+from zettcode.broker.protocol import PeerInfo
 from zettcode.code_agents import (
     CLAUDE,
     CODEX,
@@ -249,7 +252,7 @@ async def test_each_trust_level_becomes_the_arguments_of_its_cli(
     tmp_path, settings_file, monkeypatch, cli, tool, permission, resumed, expected
 ):
     cli(lambda argv, cwd: json.dumps({"session_id": "s-1", "result": json.dumps(argv[1:])}))
-    settings_file({"permission": permission, tool.name: {"bin": "fake"}})
+    settings_file({"permission": permission, tool.name: {"bin": "fake", "args": tool.args}})
     if resumed:
         (tmp_path / "state").mkdir()
         (tmp_path / "state" / "a.json").write_text(json.dumps({"session": "s-0"}), encoding="utf-8")
@@ -270,9 +273,9 @@ async def test_an_edit_of_the_settings_applies_to_the_next_message_with_no_resta
     second.mkdir()
     agent = CliAgent("agent-1", "Codex", dataclasses.replace(CODEX, binary="fake"))
 
-    settings_file({"cwd": str(first), "permission": "read"})
+    settings_file({"cwd": str(first), "permission": "read", "codex": {"args": CODEX.args}})
     one = json.loads(await agent._run("hello"))
-    settings_file({"cwd": str(second), "permission": "workspace"})
+    settings_file({"cwd": str(second), "permission": "workspace", "codex": {"args": CODEX.args}})
     two = json.loads(await agent._run("again"))
 
     assert one["cwd"] == str(first.resolve()) and "read-only" in one["argv"]
@@ -292,8 +295,39 @@ async def test_a_broken_settings_file_fails_the_turn_with_a_sentence_and_the_age
 
     # Mended, the very next turn runs; nothing about the agent had to be rebuilt.
     cli(lambda argv, cwd: '{"result": "ok"}')
-    settings_file({"codex": {"bin": "fake"}})
+    settings_file({"codex": {"bin": "fake", "args": CODEX.args}})
     assert await agent._run("hello") == "ok"
+
+
+@pytest.mark.parametrize("tool", [CODEX, CLAUDE, None])
+@pytest.mark.parametrize("group", ["", "review"])
+async def test_legacy_turn_delivers_its_final_answer_once(tmp_path, monkeypatch, settings_file, cli, tool, group):
+    source = tool or Command("fake", "{prompt}", "resume {session} {prompt}")
+    if tool:
+        settings_file({tool.name: {"bin": "fake", "args": tool.args}})
+
+    def program(argv, cwd):
+        assert "hello" in argv
+        assert cwd == tmp_path.resolve()
+        # Change settings once the CLI starts: this turn must still use legacy delivery.
+        settings_file({})
+        return '{"result":"legacy answer"}'
+
+    cli(program)
+    agent = CliAgent("a", "Legacy", source)
+    reply, send_group = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(agent, "reply", reply)
+    monkeypatch.setattr(agent, "send_group", send_group)
+    message = Incoming(
+        PeerInfo("p", "peer", "Peer", "", "idle", "external", False), "hello", 1, "external", group=group
+    )
+    await agent._turn(message)
+    if group:
+        send_group.assert_awaited_once_with(group, "legacy answer")
+        reply.assert_not_awaited()
+    else:
+        reply.assert_awaited_once_with(message, "legacy answer")
+        send_group.assert_not_awaited()
 
 
 def test_a_command_template_without_the_permission_word_is_run_exactly_as_written(tmp_path):
