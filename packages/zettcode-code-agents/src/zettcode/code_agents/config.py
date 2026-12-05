@@ -159,7 +159,9 @@ def _binary(value: str) -> str:
     return str(Path(value).expanduser()) if value.startswith("~") else value
 
 
-def resolve(tool: Tool, *, timeout: float = TIMEOUT) -> Settings:
+def resolve(
+    tool: Tool, *, timeout: float = TIMEOUT, workspace: Path | None = None, permission_override: str | None = None
+) -> Settings:
     """Return the settings of one tool as they are now.
 
     Args:
@@ -182,12 +184,25 @@ def resolve(tool: Tool, *, timeout: float = TIMEOUT) -> Settings:
             return data[key]
         return fallback
 
-    folder = Path(_text("cwd", value("cwd", str(work_directory())))).expanduser().resolve()
+    if workspace is None:
+        folder = Path(_text("cwd", value("cwd", str(work_directory())))).expanduser().resolve()
+    else:
+        folder = workspace.resolve()
+        if folder != workspace:
+            raise ConfigError("the bot's workspace no longer resolves to its approved path")
     if not folder.is_dir():
-        raise ConfigError(f'the folder {folder} ("cwd" in {config_path()}) does not exist')
+        if workspace is None:
+            raise ConfigError(f'the folder {folder} ("cwd" in {config_path()}) does not exist')
+        raise ConfigError(f"the bot's workspace {folder} does not exist")
 
-    permission = _text("permission", value("permission", DEFAULT_PERMISSION))
+    permission = (
+        permission_override
+        if permission_override is not None
+        else _text("permission", value("permission", DEFAULT_PERMISSION))
+    )
     if permission not in tool.flags:
+        if permission_override is not None:
+            raise ConfigError(f"bot permission must be full, workspace or read, not {permission!r}")
         raise ConfigError(f'"permission" in {config_path()} is full, workspace or read, not {permission!r}')
 
     limit = value("timeout", timeout)

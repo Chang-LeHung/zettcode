@@ -35,7 +35,7 @@ from zettcode.code_agents.config import (
     state_directory,
     work_directory,
 )
-from zettcode.gateway.agents import AgentPlugin
+from zettcode.gateway.agents import AgentError, BotProvider, BotSpec
 
 #: The one place this plugin's version is written.
 __version__ = "0.5.5"
@@ -134,9 +134,16 @@ class CliAgent(ExternalSession):
     """A broker session that runs one vendor turn at a time and keeps the conversation ID."""
 
     def __init__(
-        self, session_id: str, title: str, source: Tool | Command, *, overrides: sdk.Overrides = sdk.NO_OVERRIDES
+        self,
+        session_id: str,
+        title: str,
+        source: Tool | Command,
+        *,
+        overrides: sdk.Overrides = sdk.NO_OVERRIDES,
+        spec: BotSpec | None = None,
     ) -> None:
         self._overrides = overrides
+        self._spec = spec
         self._turns: set[asyncio.Task[None]] = set()
         self._limit = max(1, int(os.environ.get("ZETTCODE_CODE_AGENTS_QUEUE", "4")))
         super().__init__(session_id, title, kind=KIND_EXTERNAL, direct=True, on_message=self._start_turn)
@@ -193,6 +200,16 @@ class CliAgent(ExternalSession):
         source = self.source
         if isinstance(source, Command):
             return Launch(source, work_directory(), _timeout(), (), ())
+        if self._spec is not None:
+            settings = resolve(
+                source,
+                timeout=_timeout(),
+                workspace=self._spec.workspace,
+                permission_override=self._spec.permission,
+            )
+            if settings.use_cli:
+                raise ConfigError("gateway-owned bots require the vendor SDK, not a custom command")
+            return settings
         settings = resolve(source, timeout=_timeout())
         return self._launch(source, settings) if settings.use_cli else settings
 
@@ -411,30 +428,42 @@ CLAUDE = Tool(
 )
 
 
-class CodexAgent(AgentPlugin):
+class _VendorBotProvider(BotProvider):
+    source: Tool
+
+    def probe(self) -> str:
+        return problem(self.source)
+
+    def create(self, session_id: str, title: str) -> ExternalSession:
+        return CliAgent(session_id, title, self.source)
+
+    def create_bot(self, session_id: str, title: str, spec: BotSpec) -> ExternalSession:
+        try:
+            agent = CliAgent(
+                session_id, title, self.source, overrides=sdk.Overrides(spec.model, spec.system_prompt), spec=spec
+            )
+            settings = agent._plan()
+            assert isinstance(settings, Settings)
+            sdk._binary(settings)
+        except (ValueError, RuntimeError, OSError) as error:
+            raise AgentError(str(error)) from error
+        return agent
+
+
+class CodexAgent(_VendorBotProvider):
+    source = CODEX
     name = CODEX.name
     title = "Codex"
     description = "OpenAI Codex, in the same session every time"
     avatar = _logo("codex.svg")
 
-    def probe(self) -> str:
-        return problem(CODEX)
 
-    def create(self, session_id: str, title: str) -> ExternalSession:
-        return CliAgent(session_id, title, CODEX)
-
-
-class ClaudeCodeAgent(AgentPlugin):
+class ClaudeCodeAgent(_VendorBotProvider):
+    source = CLAUDE
     name = CLAUDE.name
     title = "Claude Code"
     description = "Anthropic Claude Code, in the same session every time"
     avatar = _logo("claude.svg")
-
-    def probe(self) -> str:
-        return problem(CLAUDE)
-
-    def create(self, session_id: str, title: str) -> ExternalSession:
-        return CliAgent(session_id, title, CLAUDE)
 
 
 __all__ = [
