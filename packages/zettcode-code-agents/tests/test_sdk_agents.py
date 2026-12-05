@@ -131,6 +131,13 @@ async def test_gateway_group_send_starts_a_vendor_turn_over_the_real_broker(tmp_
             for name in ("Reviewer", "Second reviewer"):
                 bot = await bots.create({"provider": "codex", "name": name, "workspace": str(tmp_path)})
                 bot_ids.append(bot["bot"]["id"])
+
+            # A bot's registration acknowledgement can precede the roster update on the gateway's socket.
+            async def wait_for_gateway_roster():
+                while not set(bot_ids) <= {peer.session_id for peer in gateway.backend.peers()}:
+                    await asyncio.sleep(0.01)
+
+            await asyncio.wait_for(wait_for_gateway_roster(), timeout=5)
             await gateway.create_group("review", bot_ids)
             first, second = (agents.running()[session_id] for session_id in bot_ids)
             # A vendor post still reaches the gateway, but cannot start the other vendor's turn.
