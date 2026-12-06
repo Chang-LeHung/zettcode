@@ -275,6 +275,10 @@ class ShellState:
         """Return whether a follow-up is highlighted."""
         return False
 
+    def _status_shortcuts(self) -> tuple[str, ...]:
+        """The shortcuts available in the current view, in rotation order."""
+        raise NotImplementedError
+
     def _select_follow_up(self, step: int) -> None:
         """Move the follow-up highlight."""
 

@@ -18,6 +18,7 @@ from zettcode.plugin_api.state import (
     UiRegion,
     UiSide,
 )
+from zettcode.presenters.labels import shortcut_slot
 from zettcode.presenters.statusline import Row
 from zettcode.tui import HEADER, SEPARATOR, Span, Style, TextLine
 from zettcode.tui.render import blend, display_width
@@ -198,7 +199,7 @@ class BarsMixin(ShellState):
         cache share, then the tokens — and the end of the side is only cut when nothing more can be spared.
         """
         line = self._side("status", "left")
-        room = self.app.width - self._side("status", "right").width - STATUS_GAP
+        room = self.app.width - self._status_right().width - STATUS_GAP
         spared: tuple[str, ...] = ()
         for name in SPARED_FIRST:
             if line.width <= room:
@@ -208,10 +209,13 @@ class BarsMixin(ShellState):
         return line
 
     def _status_right(self) -> TextLine:
-        """Return the status line's right side, whatever the plugins put there."""
-        return self._side("status", "right")
+        """Show one shortcut at a time in the status line's existing keys slot."""
+        shortcut = shortcut_slot(self._status_shortcuts(), self.app.width, self.root.shortcut_index)
+        return self._side("status", "right", shortcut=shortcut)
 
-    def _side(self, region: UiRegion, side: UiSide, spare: tuple[str, ...] = ()) -> TextLine:
+    def _side(
+        self, region: UiRegion, side: UiSide, spare: tuple[str, ...] = (), *, shortcut: str | None = None
+    ) -> TextLine:
         """Paint one side of one row from the segments the plugins registered.
 
         The shell owns only this loop: the builtin rows are a plugin like any
@@ -221,7 +225,8 @@ class BarsMixin(ShellState):
         the side over — the segments painted before it are dropped. A segment may
         also return a :class:`~zettcode.plugin_api.rows.Row`, which is written out without the parts the
         reader switched off in ``/statusline``. ``spare`` names parts to leave out as well, for a row that
-        has not the room for them.
+        has not the room for them. On the right, ``shortcut`` supplies the current text for the reserved
+        ``keys`` part; an empty shortcut omits that part, and plugin overrides still apply.
         """
         row = next((row for row in self._plugin_rows if row.region == region), None)
         segments = () if row is None else (row.left if side == "left" else row.right)
@@ -240,7 +245,14 @@ class BarsMixin(ShellState):
             if isinstance(value, tuple):
                 value, overrides = value
             if isinstance(value, Row):
-                value = value.text(hidden)
+                if shortcut is None:
+                    value = value.text(hidden)
+                else:
+                    pieces = value.shown(hidden if shortcut else (*hidden, "keys"))
+                    words = (
+                        piece.glue + (shortcut if piece.part.name == "keys" else piece.part.text) for piece in pieces
+                    )
+                    value = "".join(words) + value.trail if pieces else ""
             line = value if isinstance(value, TextLine) else TextLine((Span(str(value)),)) if value else None
             if overrides:
                 spans.clear()

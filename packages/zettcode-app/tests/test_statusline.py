@@ -29,7 +29,7 @@ from zettcode.config_edit import ConfigEditError, set_statusline
 from zettcode.engine.extensions.usage import USAGE_EVENT_NAME, UsageSnapshot
 from zettcode.presenters import labels
 from zettcode.presenters.statusline import NAMES, Part, Row, unknown
-from zettcode.tui import TuiApp
+from zettcode.tui import OPTION, TuiApp
 
 MODEL = '[[models]]\nmodel = "m"\ntoken = "t"\n'
 
@@ -115,7 +115,7 @@ def test_the_rows_read_as_they_always_did():
     assert row.text() == (
         "  \u25cf ready \u00b7 safe \u00b7 self-compact  \u219112 \u21931 \u00b7 5% cached \u00b7 9 tok/s \u00b7 ctx 3%"
     )
-    assert labels.status_right().text() == f"  {labels.KEY_HINTS}  "
+    assert labels.status_right().text() == f"  {OPTION.capitalize()}+↑/↓ jump to message  "
 
 
 def test_a_row_is_appended_to_part_by_part():

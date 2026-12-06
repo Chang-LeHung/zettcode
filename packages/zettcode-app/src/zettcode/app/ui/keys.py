@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from zettcode.error_text import describe_error
+from zettcode.presenters.labels import shortcut_choices
 from zettcode.tui import AnyEvent, Host
 from zettcode.tui.clipboard import copy_route
 
@@ -56,17 +57,7 @@ class KeysMixin(ShellState):
         self.app.keymap.bind("ctrl_t", "toggle_thinking", priority="capture")
         # Capture priority is what lets the predicate win: the composer would
         # otherwise swallow Ctrl-D as "delete forward" even on an empty draft.
-        self.app.keymap.bind(
-            "ctrl_d",
-            "quit",
-            priority="capture",
-            when=lambda: (
-                self.app.screens.top.name != PAGE_SCREEN
-                and not self._busy
-                and not self.composer.text
-                and not self._updating
-            ),
-        )
+        self.app.keymap.bind("ctrl_d", "quit", priority="capture", when=self._can_quit_with_ctrl_d)
         # The follow-up list. The modifier key (Option on a Mac) is the list's own: with
         # nothing highlighted it walks into the list from the composer's side, and with a
         # message highlighted it moves that message. VS Code's terminal rewrites Option-Up and
@@ -132,6 +123,32 @@ class KeysMixin(ShellState):
         # something to be held behind, and the draft (when there is one) is the command's own submit.
         self.app.keymap.bind("enter", "stop_working_command", priority="capture", when=self._stopping_work)
         self.app.keymap.bind("enter", "complete_accept", priority="capture", when=self._accept_on_enter)
+
+    def _status_shortcuts(self) -> tuple[str, ...]:
+        """Only advertise keys whose described action is available."""
+        interrupt = ""
+        if self._escaping_a_run():
+            interrupt = "Ctrl+C/Esc interrupt"
+        elif (
+            self._busy
+            and self._task is not None
+            and not self._task.done()
+            and self.app.screens.top.name not in (PAGE_SCREEN, ASK_SCREEN)
+            and not self.view.has_selection()
+        ):
+            interrupt = "Ctrl+C interrupt"
+        return shortcut_choices(
+            jump=self._messages_can_be_walked(), exit_available=self._can_quit_with_ctrl_d(), interrupt=interrupt
+        )
+
+    def _can_quit_with_ctrl_d(self) -> bool:
+        """Whether Ctrl+D exits instead of editing the draft."""
+        return (
+            self.app.screens.top.name != PAGE_SCREEN
+            and not self._busy
+            and not self.composer.text
+            and not self._updating
+        )
 
     def _messages_can_be_walked(self) -> bool:
         """Return whether Alt/Ctrl with Up or Down mean "another message of mine": no page is open, no follow-up list."""

@@ -21,7 +21,7 @@ from zettcode.config import ModelConfig, ZettCodeConfig, load_config
 from zettcode.engine.plugins.commands import PlainCommandContext
 from zettcode.plugin_api.commands import CommandContext, CommandUi
 from zettcode.plugin_api.entries import TextEntry
-from zettcode.presenters.brand import LOGO_LINES, LOGO_PALETTE, LOGO_PIXELS
+from zettcode.presenters.brand import LOGO_PALETTE, LOGO_PIXELS
 from zettcode.presenters.presenters import WelcomePresenter
 from zettcode.tui import DARK, Canvas, Style
 from zettcode.tui.theme_file import theme_from_toml
@@ -261,25 +261,22 @@ def test_the_terminal_preview_is_offline_deterministic_and_leaves_no_workspace(r
     text = "\n".join("".join(cell.character for cell in row) for row in first.cells)
     assert "~/projects/api" in text
     assert "ZettCode" in text
-    assert all(line.text in text for line in LOGO_LINES)
+    assert "/help commands  ·  /resume sessions" in text
     assert "example-token" not in text
     assert "zettcode-docs-" not in text
 
 
-def test_published_brand_assets_match_the_shared_terminal_pixels(render_terminal):
-    # The site's logo is the brand mark (the same file the editor extension ships); the pixel robot is the terminal's
-    # own face and appears only in the terminal preview.
+def test_published_brand_assets_match_the_terminal_preview(render_terminal):
+    # The site and extension share an SVG; the terminal preview uses the compact text banner.
     assert (ROOT / "docs/public/logo.svg").read_text(encoding="utf-8").replace("<title>ZettCode</title>\n  ", "") == (
         ROOT / "clients/vscode/media/logo.svg"
     ).read_text(encoding="utf-8").replace("<title>ZettCode</title>\n  ", "")
     canvas = render_terminal.preview()
     assert (ROOT / "docs/public/terminal.svg").read_text(encoding="utf-8") == render_terminal.svg(canvas)
-    lines = WelcomePresenter().lines(TextEntry(id=0, kind="welcome", text=WELCOME), 60, DARK, 0)
-    for index, line in enumerate(lines[: len(LOGO_LINES)]):
-        expected = Canvas(line.width, 1)
-        expected.fill(0, 0, line.width, 1, style=Style(background="#232a2e"))
-        expected.draw_spans(0, 0, line.spans)
-        assert canvas.cells[index + 2][2 : 2 + line.width] == expected.cells[0]
+    lines = WelcomePresenter().lines(TextEntry(id=0, kind="welcome", text=WELCOME), canvas.width - 4, DARK, 0)
+    # The conversation follows the tail, so the top of the welcome can scroll out of the preview.
+    title = next(line.text for line in lines if "ZettCode" in line.text)
+    assert any("".join(cell.character for cell in row).startswith("  " + title) for row in canvas.cells)
 
 
 def test_logo_svg_preserves_every_shared_pixel(render_terminal):
@@ -307,27 +304,6 @@ def test_logo_svg_preserves_every_shared_pixel(render_terminal):
     for row in LOGO_PIXELS:
         expected.extend(["." * pad_x + "".join(pixel * 2 for pixel in row) + "." * pad_x] * 2)
     expected.extend(["." * canvas_size] * pad_y)
-    assert ["".join(row) for row in pixels] == expected
-
-
-def test_terminal_svg_preserves_every_welcome_pixel_without_scaling_seams(render_terminal):
-    root = ElementTree.fromstring(render_terminal.svg(render_terminal.preview()))
-    assert root.attrib["shape-rendering"] == "crispEdges"
-    left, top = 40, 40
-    width, height = len(LOGO_PIXELS[0]) * 10, len(LOGO_PIXELS) * 10
-    pixels = [["."] * width for _ in range(height)]
-    palette = {colour: pixel for pixel, colour in LOGO_PALETTE.items()}
-    for rect in root.iter("{http://www.w3.org/2000/svg}rect"):
-        rect_left, rect_top = int(rect.get("x", "0")), int(rect.get("y", "0"))
-        start_x, start_y = max(left, rect_left), max(top, rect_top)
-        end_x = min(left + width, rect_left + int(rect.attrib["width"]))
-        end_y = min(top + height, rect_top + int(rect.attrib["height"]))
-        if start_x >= end_x or start_y >= end_y:
-            continue
-        pixel = palette.get(rect.attrib["fill"], ".")
-        for row in range(start_y - top, end_y - top):
-            pixels[row][start_x - left : end_x - left] = [pixel] * (end_x - start_x)
-    expected = ["".join(pixel * 10 for pixel in row) for row in LOGO_PIXELS for _ in range(10)]
     assert ["".join(row) for row in pixels] == expected
 
 

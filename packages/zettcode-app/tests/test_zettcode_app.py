@@ -706,38 +706,23 @@ def _offer_update(app: ZettCodeApp, tmp_path: Path, latest: str = "99.0.0") -> P
 
 
 def test_welcome_mark_is_compact_and_readable_in_both_themes():
-    assert len(WELCOME.splitlines()) == 6
+    assert len(WELCOME.splitlines()) == 3
     for theme in (DARK, LIGHT):
         transcript = Transcript()
         transcript.welcome(WELCOME)
         source = TranscriptSource(transcript, theme=theme)
-        title = source.line(1, 60)
-        subtitle = source.line(2, 60)
-        more = source.line(3, 60)
-        hint = source.line(4, 60)
-        assert title.text.index("ZettCode") == subtitle.text.index("A coding agent")
-        assert title.text.index("ZettCode") == more.text.index("background daemons")
-        assert title.text.index("ZettCode") == hint.text.index("Type a task")
-        name = next(span for span in title.spans if span.text.strip() == "ZettCode")
-        assert name.style.foreground == theme.text
-        assert name.style.bold
-        # The version follows the name on the same line, in the quiet colour, and is not part of the name.
+        title, subtitle, hint = (source.line(index, 80) for index in range(3))
+        assert title.text.index("ZettCode") == subtitle.text.index("Type a task") == hint.text.index("/help")
+        name = next(span for span in title.spans if span.text == "ZettCode")
+        assert name.style.foreground == theme.text and name.style.bold
         assert title.text.endswith(f"ZettCode  v{__version__}")
-        assert title.spans[-1].text.strip() == f"v{__version__}"
         assert title.spans[-1].style.foreground == theme.subtle
         assert not title.spans[-1].style.bold
         assert subtitle.spans[-1].style.foreground == theme.subtle
-        for index, mark in enumerate(LOGO_LINES):
-            rendered = source.line(index, 60)
-            assert rendered.text.startswith(f"    {mark.text}")
-            assert rendered.spans[0] == Span("    ")
-            assert rendered.spans[1 : 1 + len(mark.spans)] == mark.spans
-            assert all(not span.style.bold for span in mark.spans)
-        assert hint.spans[-1].style.foreground == theme.subtle
-        assert "Type a task, or /help for commands." in hint.text
+        assert hint.text.endswith("/help commands  ·  /resume sessions")
 
 
-def test_welcome_mark_is_even_height_fixed_width_and_uses_every_palette_colour():
+def test_brand_pixel_map_is_even_height_fixed_width_and_uses_every_palette_colour():
     assert len(LOGO_PIXELS) == 12
     assert len(LOGO_LINES) == 6
     assert all(len(row) == 18 for row in LOGO_PIXELS)
@@ -747,26 +732,20 @@ def test_welcome_mark_is_even_height_fixed_width_and_uses_every_palette_colour()
     assert LOGO_PIXELS[5].count("m") == 2
 
 
-@pytest.mark.parametrize("width", [1, 8, 19, 32, 40, 60])
-def test_welcome_labels_stack_without_overflow_on_narrow_windows(width):
+@pytest.mark.parametrize("width", [1, 8, 19, 40, 60, 80])
+def test_welcome_labels_fit_narrow_windows(width):
     from zettcode.plugin_api.entries import TextEntry
     from zettcode.presenters.presenters import WelcomePresenter
 
     rows = WelcomePresenter().lines(TextEntry(id=0, kind="welcome", text=WELCOME), width, DARK, 0)
     assert all(row.width <= width for row in rows)
-    if width >= 60:
-        assert len(rows) == len(LOGO_LINES)
-    else:
-        # The marks, a blank row, then every label under them: one row each, however many lines the banner has.
-        labels = sum(1 for line in WELCOME.splitlines() if line[2 + len(LOGO_LINES[0].text) :].strip())
-        assert labels == 4, "the name and version, the two tagline lines and the hint: a lost line fails here too"
-        assert len(rows) == len(LOGO_LINES) + 1 + labels
-        assert rows[len(LOGO_LINES)].text == ""
-        if width >= 40:
-            assert rows[-1].text == "  Type a task, or /help for commands."
+    assert len(rows) == 3
+    if width >= 40:
+        assert rows[0].text.startswith("  ◈ ZettCode")
+        assert rows[2].text.endswith("/help commands  ·  /resume sessions")
 
 
-def test_welcome_half_blocks_preserve_every_brand_pixel_and_transparent_margin():
+def test_brand_half_blocks_preserve_every_pixel_and_transparent_margin():
     colours = {colour: pixel for pixel, colour in LOGO_PALETTE.items()}
     decoded = []
     for line in LOGO_LINES:
@@ -1740,7 +1719,7 @@ async def test_plugin_segments_join_the_header_and_status_rows():
     assert "plug-header" in text
     # A plugin segment follows the built-in content of its row.
     assert text.index("gpt-5-mini") < text.index("plug-header")
-    assert status_line.index("^C/Esc to interrupt") < status_line.index("plug-status")
+    assert status_line.index("jump to message") < status_line.index("plug-status")
     context = seen[0]
     assert context.model.name == "gpt-5-mini" and context.model.config.model == "gpt-5-mini"
     assert context.session.workspace == app.agent.workspace
@@ -1785,7 +1764,7 @@ async def test_a_plugin_can_take_a_builtin_row_side_over():
     assert app._status_left().text == "mine"
     # The slots it did not touch keep their builtin content.
     assert "gpt-5-mini" in app._header_right().text
-    assert "^C/Esc to interrupt" in app._status_right().text
+    assert "jump to message" in app._status_right().text
 
 
 async def test_a_declared_builder_can_take_the_side_over():
@@ -3586,7 +3565,7 @@ async def test_model_page_esc_restores_composer_without_selecting(height):
     assert page.rect.y > 0
     assert "ZettCode" in text
     if height == 32:
-        assert "Type a task, or /help for commands." in text
+        assert "Type a task to get started." in text
     assert "Select Model" in text
 
     harness.press("down")
@@ -8894,6 +8873,68 @@ async def test_the_alt_and_control_spellings_end_in_exactly_the_same_place():
         await _stop(app)
 
     assert ends[0] == ends[1]
+
+
+async def test_message_navigation_hint_is_at_the_bottom_right_when_the_keys_are_available():
+    from zettcode.tui import OPTION
+
+    hint = f"{OPTION.capitalize()}+↑/↓ jump to message"
+    app = build_app([])
+    harness = _harness(app)
+    harness.resize(120, 24)
+    assert harness.render().text.splitlines()[-1].rstrip().endswith(hint)
+
+    harness.resize(26, 24)
+    bottom = harness.render().text.splitlines()[-1]
+    assert "PgUp/PgDn scroll" in bottom and hint not in bottom
+
+    queued, queued_harness = await _running_with("follow-up")
+    queued_harness.resize(120, 24)
+    assert hint not in queued_harness.render().text.splitlines()[-1]
+    await _stop(queued)
+    queued.app.close()
+    app.app.close()
+
+
+async def test_status_shortcuts_rotate_without_continuous_frames_and_stop_on_close(monkeypatch):
+    monkeypatch.setattr("zettcode.app.ui.widgets.root.SHORTCUT_INTERVAL", 0.01)
+    app = build_app([])
+    harness = _harness(app)
+    harness.resize(80, 24)
+    app._usage = UsageSnapshot(
+        input_tokens=22_000, output_tokens=600, cache_read_tokens=17_000, seconds=6.0, requests=2, context_tokens=64_000
+    )
+    root = app.root
+    scheduler = app.app.scheduler
+    wake = asyncio.Event()
+    scheduler.on_request = wake.set
+    left = app._status_left().text
+    right_width = app._status_right().width
+
+    async def next_hint(expected):
+        scheduler.poll()
+        wake.clear()
+        await asyncio.wait_for(wake.wait(), timeout=2)
+        assert scheduler.pending and not scheduler.animating
+        bottom = harness.render().text.splitlines()[-1].rstrip()
+        assert bottom.endswith(expected)
+        assert sum(key in bottom for key in ("PgUp/PgDn", "Ctrl+L", "Ctrl+D", "+↑/↓")) == 1
+        assert "Ctrl+T" not in bottom
+
+    try:
+        for expected in ("PgUp/PgDn scroll", "Ctrl+L redraw", "Ctrl+D exit", "jump to message"):
+            await next_hint(expected)
+            assert app._status_right().width == right_width
+            assert app._status_left().text == left
+
+        harness.write("draft")
+        for expected in ("Ctrl+L redraw", "jump to message", "PgUp/PgDn scroll"):
+            await next_hint(expected)
+    finally:
+        timer = root._shortcut_timer
+        app.app.close()
+    assert timer is not None and timer.cancelled()
+    assert root._shortcut_timer is None
 
 
 async def test_control_up_is_the_lists_while_there_is_one_and_otherwise_walks_back_through_the_messages():

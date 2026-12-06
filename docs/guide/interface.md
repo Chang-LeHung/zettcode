@@ -203,8 +203,8 @@ hold its own modifier (<kbd>Shift</kbd> or <kbd>Option</kbd>) and drag.
 
 ## The status line
 
-The left half says what is happening and what it cost; the right half keeps `^C/Esc to interrupt` and `^D exit` in
-view.
+The left half says what is happening and what it cost. The right half shows one available keyboard shortcut at a
+time and changes every five seconds. `Ctrl+D` appears only when it can exit rather than edit the draft.
 
 | Piece | Meaning |
 | --- | --- |
