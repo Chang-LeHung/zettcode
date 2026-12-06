@@ -8897,7 +8897,20 @@ async def test_message_navigation_hint_is_at_the_bottom_right_when_the_keys_are_
 
 
 async def test_status_shortcuts_rotate_without_continuous_frames_and_stop_on_close(monkeypatch):
-    monkeypatch.setattr("zettcode.app.ui.widgets.root.SHORTCUT_INTERVAL", 0.01)
+    from zettcode.app.ui.widgets.root import ZettCodeRoot
+
+    loop = asyncio.get_running_loop()
+    call_later = loop.call_later
+    callbacks = []
+
+    def schedule(delay, callback, *args, **kwargs):
+        if getattr(callback, "__func__", None) is ZettCodeRoot._advance_shortcut:
+            assert delay == 5
+            callbacks.append(callback)
+            delay = 3600  # This test drives the registered callback, not the wall clock.
+        return call_later(delay, callback, *args, **kwargs)
+
+    monkeypatch.setattr(loop, "call_later", schedule)
     app = build_app([])
     harness = _harness(app)
     harness.resize(80, 24)
@@ -8911,11 +8924,14 @@ async def test_status_shortcuts_rotate_without_continuous_frames_and_stop_on_clo
     left = app._status_left().text
     right_width = app._status_right().width
 
-    async def next_hint(expected):
+    def next_hint(expected):
         scheduler.poll()
         wake.clear()
-        await asyncio.wait_for(wake.wait(), timeout=2)
-        assert scheduler.pending and not scheduler.animating
+        assert len(callbacks) == 1
+        assert root._shortcut_timer is not None
+        root._shortcut_timer.cancel()
+        callbacks.pop()()
+        assert wake.is_set() and scheduler.pending and not scheduler.animating
         bottom = harness.render().text.splitlines()[-1].rstrip()
         assert bottom.endswith(expected)
         assert sum(key in bottom for key in ("PgUp/PgDn", "Ctrl+L", "Ctrl+D", "+↑/↓")) == 1
@@ -8923,13 +8939,13 @@ async def test_status_shortcuts_rotate_without_continuous_frames_and_stop_on_clo
 
     try:
         for expected in ("PgUp/PgDn scroll", "Ctrl+L redraw", "Ctrl+D exit", "jump to message"):
-            await next_hint(expected)
+            next_hint(expected)
             assert app._status_right().width == right_width
             assert app._status_left().text == left
 
         harness.write("draft")
         for expected in ("Ctrl+L redraw", "jump to message", "PgUp/PgDn scroll"):
-            await next_hint(expected)
+            next_hint(expected)
     finally:
         timer = root._shortcut_timer
         app.app.close()
