@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import TYPE_CHECKING
 
 from zettcode.tui import VBox, Widget
@@ -9,6 +10,9 @@ from zettcode.tui import VBox, Widget
 if TYPE_CHECKING:  # pragma: no cover - the shell imports this module at runtime
     from ..app import ZettCodeApp
     from .pet import PetView
+
+
+SHORTCUT_INTERVAL = 5.0
 
 
 class ZettCodeRoot(Widget):
@@ -26,6 +30,28 @@ class ZettCodeRoot(Widget):
         self.controller = controller
         self.body = body
         self.pet = pet
+        self.shortcut_index = 0
+        self._shortcut_timer: asyncio.TimerHandle | None = None
+
+    def on_mount(self) -> None:
+        """Wake the status row periodically without keeping the animation loop running."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return  # Static renders have no event loop and show the first shortcut.
+        self._shortcut_timer = loop.call_later(SHORTCUT_INTERVAL, self._advance_shortcut)
+
+    def on_unmount(self) -> None:
+        """Cancel the pending wake when the root leaves the screen."""
+        if self._shortcut_timer is not None:
+            self._shortcut_timer.cancel()
+            self._shortcut_timer = None
+
+    def _advance_shortcut(self) -> None:
+        self.shortcut_index += 1
+        if self.app is not None:
+            self.app.invalidate()
+        self._shortcut_timer = asyncio.get_running_loop().call_later(SHORTCUT_INTERVAL, self._advance_shortcut)
 
     @property
     def children(self) -> tuple[Widget, ...]:

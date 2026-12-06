@@ -14,6 +14,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from html import escape
 from pathlib import Path
+from unittest.mock import patch
 
 from zettcode.app.agent.agent import TerminalAgent
 from zettcode.app.plugins.loader import load_terminal_plugins, terminal_plugins
@@ -124,7 +125,9 @@ def preview(dress: Callable[[ZettCodeApp], None] | None = None) -> Canvas:
             if dress is not None:
                 dress(app)
                 app.app.request_layout()
-            return app.app.render()
+            # The checked-in preview shows the Mac shortcut, regardless of the host that renders it.
+            with patch("zettcode.presenters.labels.OPTION", "option"):
+                return app.app.render()
         finally:
             os.chdir(previous)
             if runtime is not None:
@@ -203,7 +206,7 @@ def svg(canvas: Canvas, title: str = DEFAULT_TITLE) -> str:
 
 
 def logo_svg() -> str:
-    """Serialize the same square pixels as the terminal, with transparent margins."""
+    """Export the optional pixel-art rider as an SVG with transparent margins."""
     pixel_size = 2
     canvas_size = max(len(LOGO_PIXELS[0]), len(LOGO_PIXELS)) * pixel_size + 4
     offset_x = (canvas_size - len(LOGO_PIXELS[0]) * pixel_size) // 2
@@ -237,7 +240,7 @@ def main() -> None:
     """Write the preview and optional logo only to the selected asset paths."""
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, default=Path("docs/public/terminal.svg"))
-    parser.add_argument("--logo-output", type=Path, help="also regenerate the logo from the shared terminal pixel map")
+    parser.add_argument("--logo-output", type=Path, help="also regenerate the optional pixel-art logo")
     args = parser.parse_args()
     canvas = preview()
     args.output.write_text(svg(canvas), encoding="utf-8")

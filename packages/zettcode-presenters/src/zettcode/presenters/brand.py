@@ -1,11 +1,10 @@
-"""The pixel sword-riding robot shared by the terminal banner and documentation assets.
+"""The pixel-art variant of the ZettCode rider, used by the optional SVG logo generator.
 
 Each character is one square pixel of the robot, its flowing ribbon, the
 jade-to-gold flying sword, and golden sparks; ``.`` is transparent. One
-eighteen-by-twelve map drives every rendering; the terminal holds two vertically
-stacked pixels per cell for a six-row mark, and the documentation scales those
-same pixels without resampling them. The brand colours stay fixed in both
-themes; only the surrounding text follows the reader's palette.
+eighteen-by-twelve map defines the fixed palette artwork. The optional SVG
+export scales it without resampling, and the half-block form packs it into six
+rows of terminal cells. The terminal welcome no longer uses this artwork.
 """
 
 from __future__ import annotations

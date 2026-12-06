@@ -25,6 +25,7 @@ from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from pathlib import Path, PurePosixPath
 from typing import cast
+from unittest.mock import patch
 
 from render_terminal import preview, preview_plugins, svg
 
@@ -605,15 +606,16 @@ def compact_canvas() -> Canvas:
 
 def statusline_canvas() -> Canvas:
     """Paint ``/statusline``: the two bars as the choices stand, and a switch for every named part."""
-    return full_screen(
-        lambda: StatuslinePage(
-            {"handle", "speed", "cache"},
-            on_apply=lambda shown: None,
-            on_cancel=lambda: None,
-        ),
-        100,
-        22,
-    )
+    with patch("zettcode.presenters.labels.OPTION", "option"):
+        return full_screen(
+            lambda: StatuslinePage(
+                {"handle", "speed", "cache"},
+                on_apply=lambda shown: None,
+                on_cancel=lambda: None,
+            ),
+            100,
+            22,
+        )
 
 
 def pet_canvas() -> Canvas:

@@ -50,6 +50,7 @@ from zettcode.tui import (
     ELLIPSIS,
     EXPANDED,
     FAILED,
+    HEADER,
     MARKER,
     PROMPT,
     SEPARATOR,
@@ -67,7 +68,6 @@ from zettcode.tui.render import (
     blend,
     display_width,
     highlight,
-    inset_line,
     layout_rich_lines,
     sweep_spans,
     truncate,
@@ -75,7 +75,6 @@ from zettcode.tui.render import (
 )
 from zettcode.tui.widgets.markdown import MarkdownSource
 
-from .brand import LOGO_LINES
 from .pulse import RUNNING_GLYPHS, WAIT_RAMP, moving, sweep_column
 from .text import (
     COMPACTING_LABEL,
@@ -133,69 +132,41 @@ def tool_color(tool: str, theme: Theme) -> str:
     return getattr(theme.tools, role, theme.accent)
 
 
-def _welcome_label(label: str, theme: Theme, *, titled: bool) -> list[Span]:
-    """Style one label of the banner: the title in bold, everything after it in the quiet colour.
-
-    The title line is the name and, two spaces after it, the version. The name is the one bold thing; the
-    version is the same line's quiet part, so it reads as a fact about the name rather than as part of it.
-    """
-    quiet = Style(foreground=theme.subtle)
-    if titled:
-        return [Span(label, quiet)]
-    name, gap, rest = _after_indent(label)
-    spans = [Span(name, Style(foreground=theme.text, bold=True))]
-    if rest:
-        spans.append(Span(gap + rest, quiet))
-    return spans
-
-
-def _after_indent(label: str) -> tuple[str, str, str]:
-    """Split an indented title into its name (indent included), the gap, and what follows the gap."""
-    body = label.lstrip()
-    indent = label[: len(label) - len(body)]
-    name, gap, rest = body.partition("  ")
-    return indent + name, gap, rest.strip()
-
-
-def _unindented(spans: list[Span]) -> list[Span]:
-    """Return the spans of a label without the indent it has beside the mark, for stacking under it."""
-    first = spans[0]
-    return [Span(first.text.lstrip(), first.style), *spans[1:]]
-
-
 class WelcomePresenter(Presenter[TextEntry]):
-    """Draw the shared brand pixels unchanged, with themed title and hint text."""
+    """Draw a compact welcome with a brand glyph and short command hints."""
 
     def handle(self, entry: Entry, next: NextPresenter) -> Presenter[Any]:
         """Claim the welcome banner, and nothing else."""
         return self if entry.kind is EntryKind.WELCOME else next(entry)
 
     def lines(self, entry: TextEntry, width: int, theme: Theme, frame: int) -> list[TextLine]:
-        """Keep labels beside the mark, stacking them when the window is narrow."""
+        """Align the title and hints, clipping each row independently on narrow terminals."""
         if width <= 0:
             return []
-        lines: list[TextLine] = []
-        marks: list[TextLine] = []
-        labels: list[TextLine] = []
-        titled = False
-        for index, line in enumerate(entry.text.split("\n")):
-            mark = LOGO_LINES[index] if index < len(LOGO_LINES) else None
-            if mark is not None and line.startswith(f"  {mark.text}"):
-                spans = [Span("  "), *mark.spans]
-                marks.append(TextLine(tuple(spans)))
-                label = line[2 + len(mark.text) :]
-                if label:
-                    shown = _welcome_label(label, theme, titled=titled)
-                    spans.extend(shown)
-                    labels.append(TextLine(tuple(_unindented(shown))))
-                    titled = True
-                lines.append(TextLine(tuple(spans)))
-            else:
-                lines.append(TextLine((Span(line, Style(foreground=theme.subtle)),)))
-        if marks and any(line.width > width for line in lines):
-            stacked = [*marks, TextLine(), *(inset_line(label, 2) for label in labels)]
-            return list(layout_rich_lines(stacked, width, wrap=False))
-        return lines
+        title, *body = entry.text.split("\n")
+        name, gap, version = title.partition("  ")
+        quiet = Style(foreground=theme.subtle)
+        accent = Style(foreground=theme.accent)
+        heading = TextLine(
+            (
+                Span(f"  {HEADER} ", accent),
+                Span(name, Style(foreground=theme.text, bold=True)),
+                Span(gap + version, quiet),
+            )
+        )
+        lines = [heading]
+        for line in body:
+            spans = [Span("    ")]
+            for index, part in enumerate(line.split("  ·  ")):
+                if index:
+                    spans.append(Span("  ·  ", quiet))
+                if part.startswith("/"):
+                    command, space, description = part.partition(" ")
+                    spans.extend((Span(command, accent), Span(space + description, quiet)))
+                else:
+                    spans.append(Span(part, quiet))
+            lines.append(TextLine(tuple(spans)))
+        return list(layout_rich_lines(lines, width, wrap=False))
 
 
 class NoticePresenter(Presenter[TextEntry]):

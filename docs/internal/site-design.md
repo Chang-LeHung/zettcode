@@ -12,20 +12,11 @@ publishes them from `main`. Internal notes in this directory remain excluded.
 
 ## Design responsibilities
 
-- `packages/zettcode-presenters/src/zettcode/presenters/brand.py` holds the single 15×10 pixel map and fixed brand
-  palette used by every surface. There is no separate website interpretation.
-  `docs/public/logo.svg` is generated from it: a green pixel robot
-  with square eyes, side ears, and a warm heart. The navigation, favicon, and
-  README use the same asset. Keep the silhouette recognizable at 16 and 32 px.
-- `packages/zettcode-app/src/zettcode/app/ui/widgets/welcome.py` is the terminal interpretation.
-  Its five-row, fifteen-column mark uses the same pixels as the website, with square
-  eyes and a heart tapering to a single pixel rather than a blunt stem. It packs
-  two pixels per cell without resampling the eyes, ears, or heart. Terminal
-  fonts determine the physical cell proportions; the SVG preview uses 10×20
-  cells and draws block glyphs as crisp-edged rectangles rather than font outlines.
-  `WelcomeProcessor` groups the title, subtitle, and help hint beside the icon;
-  narrow windows stack the labels underneath instead of clipping the icon's
-  right edge. Both themes use the same mark; its margins stay transparent.
+- `docs/public/logo.svg` is the website's illustrated rider mark; the VS Code extension ships the same design.
+  It is separate from the pixel-art variant in `packages/zettcode-presenters/src/zettcode/presenters/brand.py`.
+- `packages/zettcode-app/src/zettcode/app/ui/widgets/welcome.py` holds the terminal welcome text.
+  `WelcomePresenter` draws a small brand glyph, title and version, and two lines of help. Narrow windows clip
+  each line rather than inserting extra rows. The SVG preview renders the actual terminal cells.
 - `docs/.vitepress/navigation.ts` defines page order once, with English and
   Chinese labels. VitePress provides corresponding-page language switching.
 - `docs/.vitepress/theme/home.ts` holds both translations of the homepage;

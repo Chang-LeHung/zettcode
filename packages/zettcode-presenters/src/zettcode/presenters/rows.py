@@ -67,7 +67,7 @@ class ShellRows(TuiPlugin):
         )
 
     def render_status_right(self, context: ShellContext) -> Row:
-        """List the keys worth remembering."""
+        """Provide the keys slot and its initial shortcut."""
         return labels.status_right()
 
 

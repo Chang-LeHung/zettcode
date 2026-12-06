@@ -18,9 +18,9 @@ WIDTH = 70
 HEIGHT = 12
 
 
-def _cells(app: TuiApp) -> list[list]:
+def _cells(app: TuiApp, width: int = WIDTH) -> list[list]:
     """Return every rendered cell, laid out by row."""
-    app.resize(WIDTH, HEIGHT)
+    app.resize(width, HEIGHT)
     app.mount()
     return [list(row) for row in app.render().cells]
 
@@ -52,7 +52,8 @@ def _shell(tmp_path: Path, monkeypatch) -> TuiApp:
     return app.app
 
 
-def test_every_row_the_boot_frame_draws_is_the_row_the_shell_draws(tmp_path: Path, monkeypatch):
+@pytest.mark.parametrize("width", [26, WIDTH])
+def test_every_row_the_boot_frame_draws_is_the_row_the_shell_draws(tmp_path: Path, monkeypatch, width):
     """The swap may only fill rows in, never move or restyle what is on screen.
 
     Every cell the placeholder draws has to be the cell the shell draws in the
@@ -64,11 +65,12 @@ def test_every_row_the_boot_frame_draws_is_the_row_the_shell_draws(tmp_path: Pat
     early = _cells(
         TuiApp(
             boot_tree(tmp_path.resolve(), model=labels.model_name(_config(tmp_path))),
-            width=WIDTH,
+            width=width,
             height=HEIGHT,
-        )
+        ),
+        width,
     )
-    settled = _cells(_shell(tmp_path, monkeypatch))
+    settled = _cells(_shell(tmp_path, monkeypatch), width)
 
     assert len(early) == len(settled) == HEIGHT
     for index, row in enumerate(early):
@@ -160,7 +162,7 @@ def test_the_banner_and_the_composer_share_the_first_frame():
     """The mark and the box arrive together; deferring either is what the reader sees."""
     early = _rows(TuiApp(boot_tree(Path("/tmp")), width=WIDTH, height=HEIGHT))
     composer = next(index for index, row in enumerate(early) if "\u203a" in row)
-    banner = [index for index, row in enumerate(early) if "\u2588" in row or "\u2580" in row or "\u2584" in row]
+    banner = [index for index, row in enumerate(early) if "ZettCode  v" in row or "/help commands" in row]
 
     assert banner, "the banner is not in the first frame"
     assert max(banner) < composer, "the banner is drawn above the composer"

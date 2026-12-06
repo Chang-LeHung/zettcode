@@ -613,8 +613,11 @@ the policy, the store, the model table, the counter and the messenger.
 
 The shell's rows are a plugin too. `PluginUiMixin` names the four slots — the
 header's and the status line's left and right sides — and `ShellRows` fills
-them with the defaults; `app/ui/app.py::_side` is the one renderer, joining the
+them with the defaults; `app/ui/bars.py::_side` is the one renderer, joining the
 segments the merged bundle put on a side and letting `StatusBar` settle the row.
+On the right of the status line, the shell updates the reserved `keys` part of
+structured rows with one context-appropriate shortcut. Hiding `keys` or replacing
+the built-in segment still works.
 A segment registers under a name: reusing a name already in the row replaces it
 in place, which is how overriding a builder takes a builtin slot over, a new
 name appends after the segments already in its side, and ``override=True``

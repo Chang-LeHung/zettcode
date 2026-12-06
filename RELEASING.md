@@ -48,7 +48,7 @@ ten of them for `release.yml`'s tag — which is why the token is what this repo
    behind, and both `test_versions.py` (on every pull request) and the release workflow run it.
 2. Regenerate the terminal preview: the header of `docs/public/terminal.svg` names
    the version, so a committed bump that leaves it alone fails
-   `test_docs.py::test_published_brand_assets_match_the_shared_terminal_pixels`
+   `test_docs.py::test_published_brand_assets_match_the_terminal_preview`
    (CI runs it on every pull request).
 
    ```bash

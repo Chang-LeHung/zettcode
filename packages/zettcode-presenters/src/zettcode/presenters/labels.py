@@ -13,14 +13,32 @@ from __future__ import annotations
 
 from pathlib import Path, PurePath
 
-from zettcode.tui import ARROW_DOWN, ARROW_UP, ELLIPSIS, HEADER, STATUS
+from zettcode.tui import ARROW_DOWN, ARROW_UP, ELLIPSIS, HEADER, OPTION, STATUS
 from zettcode.tui.render import display_width
 
 from .statusline import TURN_PARTS, Row
-from .text import STOP_HINT
 
-#: The keys worth remembering, shown at the right of the status row.
-KEY_HINTS = f"{STOP_HINT}  ^D exit"
+
+def shortcut_choices(*, jump: bool = True, exit_available: bool = True, interrupt: str = "") -> tuple[str, ...]:
+    """The ordered status shortcuts, with the context-sensitive keys supplied by the shell."""
+    hints = ["PgUp/PgDn scroll", "Ctrl+L redraw"]
+    if jump:
+        hints.insert(0, f"{OPTION.capitalize()}+↑/↓ jump to message")
+    if exit_available:
+        hints.append("Ctrl+D exit")
+    if interrupt:
+        hints.insert(0, interrupt)
+    return tuple(hints)
+
+
+def shortcut_slot(hints: tuple[str, ...], width: int, index: int = 0) -> str:
+    """Right-align one fitting shortcut in a slot whose width stays constant as it rotates."""
+    fitting = [(hint, size) for hint in hints if (size := display_width(hint)) + 4 <= width]
+    if not fitting:
+        return ""
+    hint, size = fitting[index % len(fitting)]
+    return " " * (max(cells for _, cells in fitting) - size) + hint
+
 
 #: The reasoning effort a fresh launch shows until ``/effort`` changes it: the
 #: shell's own default, spelled the way the header spells it. The test that
@@ -237,8 +255,9 @@ def turn_line() -> Row:
     return row
 
 
-def status_right() -> Row:
-    """List the keys worth remembering."""
+def status_right(width: int | None = None, *, exit_available: bool = True) -> Row:
+    """Build the initial shortcut slot, optionally fitted to the boot frame."""
+    hints = shortcut_choices(exit_available=exit_available)
     row = Row(lead="  ", trail="  ")
-    row.add("keys", "The keys worth remembering: stop and exit", KEY_HINTS)
+    row.add("keys", "Rotating keyboard shortcuts", hints[0] if width is None else shortcut_slot(hints, width))
     return row

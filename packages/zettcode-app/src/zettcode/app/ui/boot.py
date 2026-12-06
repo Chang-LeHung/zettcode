@@ -78,6 +78,8 @@ def boot_tree(
         max_height=COMPOSER_ROWS,
         surface=True,
     )
+    status = StatusBar(labels.status_left(IDLE_STATUS).text(hidden))
+    status.right = lambda: labels.status_right(status.rect.width, exit_available=not composer.text).text(hidden)
     return VBox(
         [
             Slot(
@@ -94,10 +96,7 @@ def boot_tree(
             Slot(Text("") if resuming else Welcome(), flex=1),
             Slot(Text(""), size=1),
             Slot(composer, size=lambda width: composer.preferred_height(width)),
-            Slot(
-                StatusBar(labels.status_left(IDLE_STATUS).text(hidden), labels.status_right().text(hidden)),
-                size=1,
-            ),
+            Slot(status, size=1),
         ]
     )
 

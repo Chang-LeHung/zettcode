@@ -160,7 +160,7 @@ def test_golden_transcript_blocks():
     transcript.settle_wait("Processed for 1.2 s \u00b7 09:41")
 
     assert render_block(TranscriptView(transcript, theme=DARK), width=44, height=18, theme=DARK) == (
-        "  hi\n"
+        "    ◈ hi\n"
         "\n"
         "\n"
         "› find the bug\n"
@@ -179,7 +179,8 @@ def test_golden_transcript_blocks():
         "\n"
         "  Processed for 1.2 s \u00b7 09:41\n"
         "-- styles --\n"
-        "0:0-4 fg#9da9a0\n"
+        "0:0-6 fg#a7c080\n"
+        "0:6-8 b,fg#f2f5f3\n"
         "2:0-44 fg#f2f5f3,bg#343f44\n"
         "3:0-44 fg#f2f5f3,bg#343f44\n"
         "4:0-44 fg#f2f5f3,bg#343f44\n"
