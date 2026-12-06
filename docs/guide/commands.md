@@ -30,6 +30,7 @@ and `providers`, `/theme ` the palettes, `/model ` the configured models. `Enter
 | `/btw` | Ask a side question that never joins the conversation. | `/btw what is idempotent here?` |
 | `/code-review` | Review the uncommitted changes; text says what to look for. | `/code-review check error handling` |
 | `/bgagent` | Hand a task to a [background daemon](/guide/daemons#delegate-from-the-conversation). | `/bgagent implement a cache and test it` |
+| `/swarm` | Create a [task group](/guide/daemons#swarm), dispatch work to up to four background agents, and collect their results. | `/swarm review the gateway changes for regressions` |
 | `/bash` | Open a full-screen shell over the workspace. See [below](#bash). | `/bash git status` |
 | `/theme` | Choose a palette; the menu previews each. | `/theme nord` |
 | `/pet` | Choose the pet over the conversation. | `/pet whale` |
@@ -53,9 +54,8 @@ you slide; `/context` a page of bars you read.
 Most commands wait until the request in flight ends. These do not: `/help`, `/plugins`, `/context`, `/usage` and
 `/theme` only show something, `/bash` runs your own commands, `/title` writes a name nothing is reading, and
 `/permission`, `/effort` and `/model` change what the next request uses. `/quit` does not wait for the answer, and
-`/btw`, `/code-review` and `/bgagent` wait their turn. `/new`, `/clear`, `/resume`, `/fork`, `/rewind`, `/compact`,
-`/export` and `/config`
-answer "busy".
+`/btw`, `/code-review`, `/bgagent` and `/swarm` wait their turn. `/new`, `/clear`, `/resume`, `/fork`, `/rewind`,
+`/compact`, `/export` and `/config` answer "busy".
 
 ### Rewinding a conversation {#rewind}
 

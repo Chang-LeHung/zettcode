@@ -354,6 +354,7 @@ async def test_the_commands_a_front_end_without_a_screen_can_run(tmp_path: Path)
         listed = {command.name: command for command in client.plugins.plain_commands}
 
         assert {"/code-review", "/bgagent", "/compact", "/title", "/export", "/harness", "/hub"} <= set(listed)
+        assert listed["/swarm"].when_busy == "queue"
         assert "/continue" not in listed, (
             "carrying a request on belongs to the front end that owns the run, not a command"
         )
