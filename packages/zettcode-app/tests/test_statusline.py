@@ -435,6 +435,16 @@ async def test_the_preview_follows_the_switches_before_anything_is_applied(confi
     assert SAMPLE_WORKSPACE not in app._header_left().text, "and the real row is untouched"
 
 
+async def test_preview_reads_platform_shortcut_at_paint_time(config_file, monkeypatch):
+    app, harness = await open_panel(size=(120, 40))
+    try:
+        for modifier in ("alt", "option"):
+            monkeypatch.setattr(labels, "OPTION", modifier)
+            assert f"{modifier.capitalize()}+↑/↓ jump to message" in harness.render().text
+    finally:
+        app.app.close()
+
+
 async def test_enter_writes_the_hidden_parts_and_the_rows_follow(config_file):
     app, harness = await open_panel()
     harness.press("down")

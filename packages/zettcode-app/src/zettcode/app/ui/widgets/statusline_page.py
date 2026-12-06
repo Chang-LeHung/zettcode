@@ -25,6 +25,8 @@ LIST_TOP = 6
 MIN_LIST = 4
 LEFT_FOR_CONVERSATION = 8
 
+STATUS_TITLE = "Status line"
+
 #: The heading of the line a request ends on, and of the plugins' items beside the program's own.
 TURN_TITLE = "Request line"
 
@@ -36,7 +38,7 @@ SAMPLE: dict[str, tuple[Row, Row]] = {
         labels.header_left(PurePosixPath("~/projects/api"), "Fix the parser", "fix-the-parser"),
         labels.header_right("gpt-5", "medium"),
     ),
-    "Status line": (
+    STATUS_TITLE: (
         labels.status_left(
             "ready",
             permission="safe",
@@ -276,9 +278,9 @@ class StatuslinePage(Widget):
         room = max(0, self.rect.width - 4)
         muted = Style(foreground=theme.muted, background=surface)
         bold = Style(foreground=theme.text, background=surface, bold=True)
-        canvas.draw_text(x, self.rect.y + 1, "Status line", bold, max_width=room)
+        canvas.draw_text(x, self.rect.y + 1, STATUS_TITLE, bold, max_width=room)
         count = sum(self.shown.values())
-        gap = room - display_width("Status line") - 2
+        gap = room - display_width(STATUS_TITLE) - 2
         suffix = " (not applied)" if self.changed else ""
         state = next(
             (
@@ -299,8 +301,11 @@ class StatuslinePage(Widget):
             Style(foreground=theme.accent if self.changed else theme.muted, background=surface, bold=self.changed),
             max_width=room,
         )
-        for offset, title in enumerate(SAMPLE):
-            self._draw_preview(canvas, SAMPLE[title], self.rect.y + 3 + offset)
+        for offset, (title, (left, right)) in enumerate(SAMPLE.items()):
+            # Compute the shortcut at paint time so the guide can select a platform-independent example.
+            if title == STATUS_TITLE:
+                right = labels.status_right()
+            self._draw_preview(canvas, (left, right), self.rect.y + 3 + offset)
         self._reveal()
         self._draw_list(canvas)
         part = self.parts[self.mark]
