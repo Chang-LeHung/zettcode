@@ -11,7 +11,7 @@ from dataclasses import replace
 from http.client import HTTPConnection
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, MagicMock
 from urllib.parse import urlsplit
 
 import pytest
@@ -49,6 +49,86 @@ def local_settings(tmp_path, monkeypatch):
     monkeypatch.setenv("ZETTCODE_CODE_AGENTS_DIR", str(tmp_path))
     monkeypatch.setenv("ZETTCODE_CODE_AGENTS_CWD", str(tmp_path))
     monkeypatch.delenv("ZETTCODE_CODE_AGENTS_TIMEOUT", raising=False)
+
+
+async def test_codex_model_discovery_uses_the_list_response(tmp_path, monkeypatch):
+    from openai_codex.types import ModelListResponse
+
+    response = ModelListResponse.model_validate(
+        {
+            "data": [
+                {
+                    "id": "catalog-id",
+                    "model": "model-slug",
+                    "displayName": "Codex model",
+                    "description": "",
+                    "defaultReasoningEffort": "medium",
+                    "supportedReasoningEfforts": [],
+                    "hidden": False,
+                    "isDefault": True,
+                }
+            ]
+        }
+    )
+    client = SimpleNamespace(models=AsyncMock(return_value=response), close=AsyncMock())
+    constructor = MagicMock(return_value=client)
+    monkeypatch.setattr(sdk, "AsyncCodex", constructor)
+    assert await CodexAgent().models() == [("catalog-id", "Codex model")]
+    assert constructor.call_args.args[0].cwd == str(tmp_path.resolve())
+    client.models.assert_awaited_once_with()
+    client.close.assert_awaited_once()
+
+
+async def test_claude_discovery_returns_aliases_except_the_default(tmp_path, monkeypatch):
+    client = SimpleNamespace(connect=AsyncMock(), disconnect=AsyncMock())
+    client.get_server_info = AsyncMock(
+        return_value={
+            "models": [
+                {"value": "default", "displayName": "Default"},
+                {"value": "sonnet", "displayName": "Sonnet", "resolvedModel": "claude-sonnet-version"},
+                {"value": "haiku", "displayName": "Haiku"},
+                {"value": "invalid"},
+            ]
+        }
+    )
+    constructor = MagicMock(return_value=client)
+    monkeypatch.setattr(sdk, "ClaudeSDKClient", constructor)
+    assert await ClaudeCodeAgent().models() == [("sonnet", "Sonnet"), ("haiku", "Haiku")]
+    options = constructor.call_args.kwargs["options"]
+    assert options.cwd == str(tmp_path.resolve())
+    assert options.setting_sources == ["user"]
+    assert options.tools == [] and options.strict_mcp_config
+    client.connect.assert_awaited_once()
+    client.get_server_info.assert_awaited_once_with()
+    client.disconnect.assert_awaited_once()
+
+
+async def test_claude_discovery_disconnects_when_connect_fails(monkeypatch):
+    client = SimpleNamespace(connect=AsyncMock(side_effect=RuntimeError("connect failed")), disconnect=AsyncMock())
+    monkeypatch.setattr(sdk, "ClaudeSDKClient", lambda **_: client)
+    with pytest.raises(AgentError, match="Could not list Claude Code models"):
+        await ClaudeCodeAgent().models()
+    client.disconnect.assert_awaited_once()
+
+
+async def test_discovery_explains_a_missing_sdk_executable(monkeypatch):
+    monkeypatch.setattr(sdk, "codex_models", AsyncMock(side_effect=sdk.LocalRuntimeError("Not on the gateway PATH")))
+    with pytest.raises(AgentError, match="Not on the gateway PATH"):
+        await CodexAgent().models()
+
+
+@pytest.mark.parametrize("provider, discover", [(CodexAgent, "codex_models"), (ClaudeCodeAgent, "claude_models")])
+async def test_models_do_not_expose_runtime_errors_or_use_cli_templates(provider, discover, monkeypatch):
+    listing = AsyncMock(side_effect=RuntimeError("secret from SDK stderr"))
+    monkeypatch.setattr(sdk, discover, listing)
+    with pytest.raises(
+        AgentError, match=rf"^Could not list {provider.title} models\. Check the runtime and login on the gateway\.$"
+    ) as error:
+        await provider().models()
+    assert error.value.__suppress_context__
+    monkeypatch.setenv(f"{provider.source.env}_ARGS", "exec {prompt}")
+    assert await provider().models() == []
+    listing.assert_awaited_once()
 
 
 @pytest.mark.parametrize("provider, vendor", [(CodexAgent, "codex"), (ClaudeCodeAgent, "claude")])
@@ -298,6 +378,7 @@ async def test_claude_loads_the_sdk_tools_and_resumes_its_session(monkeypatch, o
         assert "mcp__zettcode__send_message" in options.allowed_tools
         assert options.permission_mode == "bypassPermissions"
         assert options.model == overrides.model
+        assert options.setting_sources == ["user"]
         assert options.system_prompt["preset"] == "claude_code"
 
 

@@ -170,4 +170,4 @@ takes effect from the next turn. Changing permission restarts a running daemon, 
 
 - [Talking between sessions](/guide/messaging): messages, groups and the broker.
 - [Web gateway](/guide/gateway): start, watch and stop daemons from a page.
-- [Codex & Claude Code](/guide/code-agents): the web gateway no longer starts or restores these sessions.
+- [Codex, Claude Code & Gemini](/guide/code-agents): create vendor bots in the gateway.

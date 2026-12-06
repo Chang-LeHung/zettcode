@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import asyncio
+import builtins
 import logging
 from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from .agents import AgentError, BotSpec, new_bot_id
-from .roles import ExternalRole, Roles
+from .roles import PROVIDERS, ExternalRole, Provider, Roles
 from .service import Gateway, GatewayError
 
 logger = logging.getLogger("zettcode.gateway")
@@ -66,9 +67,28 @@ class VendorBots:
     def list(self) -> dict[str, list[dict[str, str | bool]]]:
         return {"bots": [self._view(role) for role in self.roles.external_roles()]}
 
+    def providers(self) -> builtins.list[Provider]:
+        return [provider for provider in PROVIDERS if self.gateway.agents.has_bot_provider(provider)]
+
+    async def models(self, provider: str) -> dict[str, builtins.list[dict[str, str]]]:
+        self._policy()
+        if provider not in PROVIDERS:
+            raise GatewayError(404, "not_found", "Unknown bot provider")
+        if not self.gateway.agents.has_bot_provider(provider):
+            raise GatewayError(503, "provider_unavailable", "This bot provider is not installed on the gateway.")
+        try:
+            rows = await asyncio.wait_for(self.gateway.agents.bot_models(provider), timeout=15)
+        except AgentError as error:
+            raise GatewayError(502, "model_catalog", str(error)) from None
+        except asyncio.TimeoutError:
+            raise GatewayError(504, "model_catalog", "The provider's model list took too long.") from None
+        except Exception:  # noqa: BLE001 - SDK errors can contain credentials or local configuration
+            raise GatewayError(502, "model_catalog", "Could not load the provider's model list.") from None
+        return {"models": [{"id": model_id, "label": label} for model_id, label in rows]}
+
     def _check_launch(self, role: ExternalRole) -> None:
         self._policy()
-        if self._workspace(str(role.spec.workspace)) != role.spec.workspace:
+        if role.provider != "gemini" and self._workspace(str(role.spec.workspace)) != role.spec.workspace:
             raise GatewayError(
                 400,
                 "invalid",
@@ -139,23 +159,28 @@ class VendorBots:
             ) from error
 
     async def create(self, form: Mapping[str, Any]) -> dict[str, dict[str, str | bool]]:
-        provider = form.get("provider")
-        if provider not in ("codex", "claude"):
-            raise GatewayError(400, "invalid", "The provider must be codex or claude")
+        value = form.get("provider")
+        if value not in PROVIDERS:
+            raise GatewayError(400, "invalid", "The provider must be codex, claude or gemini")
+        provider = cast(Provider, value)
         if form.keys() - {"provider", "name", "workspace", "permission", "model", "system_prompt"}:
             raise GatewayError(400, "invalid", "New external bots accept only a new launch configuration")
         name = _text(form, "name")
         if not name or len(name) > 40 or not name.isprintable():
             raise GatewayError(400, "invalid", "A bot needs a single-line name of at most 40 characters")
-        permission = _text(form, "permission") or "workspace"
+        permission = _text(form, "permission") or ("read" if provider == "gemini" else "workspace")
         if permission not in ("read", "workspace", "full"):
             raise GatewayError(400, "invalid", "External bot permission must be read, workspace or full")
+        if provider == "gemini" and permission != "read":
+            raise GatewayError(400, "invalid", "Gemini is text-only and does not support workspace or full permissions")
         workspace = _text(form, "workspace")
-        if workspace is None:
+        if workspace is None and provider != "gemini":
             raise GatewayError(400, "invalid", "A bot needs a workspace")
         self._policy()
+        if not self.gateway.agents.has_bot_provider(provider):
+            raise GatewayError(503, "provider_unavailable", "This bot provider is not installed on the gateway.")
         spec = BotSpec(
-            self._workspace(workspace),
+            self.gateway.settings.directory.absolute() if provider == "gemini" else self._workspace(workspace or ""),
             permission,
             _text(form, "model"),
             _text(form, "system_prompt"),

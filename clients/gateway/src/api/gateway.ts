@@ -39,6 +39,8 @@ export const gateway = {
       ...(pictures.length ? { images: pictures.map(({ media_type, data }) => ({ media_type, data })) } : {}),
     }),
   spawn: (form: Partial<SpawnForm>) => request<SpawnReply>("POST", "/api/daemons", form),
+  vendorModels: (provider: VendorBotForm["provider"]) =>
+    request<{ models: { id: string; label: string }[] }>("GET", `/api/bots/vendor/models/${id(provider)}`),
   createVendorBot: (form: VendorBotForm) => request<{ bot: { id: string } }>("POST", "/api/bots/vendor", form),
   stopVendorBot: (threadId: string) => request("POST", `/api/bots/vendor/${id(threadId)}/stop`, {}),
   restartVendorBot: (threadId: string) => request("POST", `/api/bots/vendor/${id(threadId)}/restart`, {}),

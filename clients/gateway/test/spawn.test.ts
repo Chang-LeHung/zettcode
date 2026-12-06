@@ -37,6 +37,16 @@ test("vendor creation keeps native model, effort and permissions out of the payl
   assert.equal(vendorPayload(input, { provider: "zettcode", model: "", permission: "workspace" }), null);
 });
 
+test("Gemini cannot inherit elevated permissions from another backend", () => {
+  const withoutWorkspace = { ...input, workspace: "  " };
+  const body = vendorPayload(withoutWorkspace, { provider: "gemini", model: " gemini-flash-latest ", permission: "full" });
+  assert.equal(body?.workspace, "");
+  assert.equal(vendorPayload(withoutWorkspace, { provider: "codex", model: "", permission: "read" }), null);
+  assert.equal(body?.provider, "gemini");
+  assert.equal(body?.model, "gemini-flash-latest");
+  assert.equal(body?.permission, "read");
+});
+
 test("a role requires a non-blank name and workspace", () => {
   for (const field of ["name", "workspace"] as const) {
     assert.equal(rolePayload({ ...input, [field]: " \n " }), null, field);

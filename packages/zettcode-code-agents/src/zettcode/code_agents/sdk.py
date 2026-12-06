@@ -13,7 +13,15 @@ from shutil import which
 from tempfile import TemporaryDirectory
 from typing import TypedDict, cast
 
-from claude_agent_sdk import ClaudeAgentOptions, CLIConnectionError, Message, PermissionMode, ResultMessage, query
+from claude_agent_sdk import (
+    ClaudeAgentOptions,
+    ClaudeSDKClient,
+    CLIConnectionError,
+    Message,
+    PermissionMode,
+    ResultMessage,
+    query,
+)
 from claude_agent_sdk.types import SystemPromptPreset
 from openai_codex import ApprovalMode, AsyncCodex, CodexConfig, Sandbox
 from openai_codex.types import TurnStatus
@@ -68,6 +76,43 @@ class _CodexModel(TypedDict, total=False):
 
 class _CodexThread(_CodexModel, total=False):
     developer_instructions: str
+
+
+async def codex_models(settings: Settings) -> list[tuple[str, str]]:
+    config = CodexConfig(codex_bin=_binary(settings), cwd=str(settings.cwd))
+    # AsyncCodex exposes app-server's model/list as models() in the pinned SDK.
+    client = AsyncCodex(config)
+    try:
+        result = await client.models()
+    finally:
+        # Close even if discovery is cancelled during the lazy initialization.
+        await client.close()
+    return [(model.id, model.display_name) for model in result.data]
+
+
+async def claude_models(settings: Settings) -> list[tuple[str, str]]:
+    options = ClaudeAgentOptions(
+        cwd=str(settings.cwd),
+        cli_path=_binary(settings),
+        setting_sources=["user"],
+        tools=[],
+        strict_mcp_config=True,
+        extra_args={"no-session-persistence": None},
+    )
+    client = ClaudeSDKClient(options=options)
+    try:
+        await client.connect()
+        info = await client.get_server_info()
+    finally:
+        await client.disconnect()
+    models = []
+    for model in (info or {}).get("models", []):
+        if not isinstance(model, dict):
+            continue
+        alias, name = model.get("value"), model.get("displayName")
+        if isinstance(alias, str) and alias and alias != "default" and isinstance(name, str) and name:
+            models.append((alias, name))
+    return models
 
 
 async def codex(
@@ -151,6 +196,8 @@ async def claude(
             resume=session or None,
             permission_mode=_CLAUDE_PERMISSIONS[settings.permission],
             model=overrides.model,
+            # Load the gateway user's defaults, not settings/hooks from the selected workspace.
+            setting_sources=["user"],
             system_prompt=system_prompt,
             mcp_servers=str(path),
             allowed_tools=["mcp__zettcode__list_sessions", "mcp__zettcode__list_groups", "mcp__zettcode__send_message"],

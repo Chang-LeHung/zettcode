@@ -26,22 +26,22 @@ settings the running gateway had unless you pass a flag.
 | `--host 0.0.0.0` | Requires a token. The page is plain HTTP: put it behind TLS. |
 | `--read-token` | A second token that can read everything and change nothing. Requires a full-access token as well. |
 | `-r`, `--root` | Limits where a daemon may be started. |
-| `--no-full` | Refuses daemons at the `full` shell level and prevents starting gateway-owned Codex and Claude Code bots, whose permission modes do not provide the same sandbox guarantees. |
+| `--no-full` | Refuses daemons at the `full` shell level and prevents starting gateway-owned vendor bots (Codex, Claude Code, and Gemini). |
 
 Give the read-only token to someone who should watch the work, not steer it. The desktop and Android apps load this
 page at its own origin, so they need no extra setting.
 
 ## What the page does
 
-- **Chats** shows bot conversations and group chats. **New bot** requires a name and workspace and lets you choose a model
-  and shell permission. You can add a **System prompt** with instructions for the bot to follow throughout the
-  conversation. Leave it blank for no extra instructions. The prompt is fixed at creation; send your first message
-  in the chat after creating the bot. Each bot runs as a daemon. Once it has a conversation, a stopped bot
-  can be restarted without losing its history.
+- **Chats** shows bot conversations and group chats. In **New bot**, enter a name and choose a model. Backends that
+  work on local files also need a workspace and let you choose shell permissions. You can add a **System prompt**
+  with instructions for the bot. The prompt is fixed at creation; send your first message in the chat after creating
+  the bot. Stopping a bot does not erase the visible conversation.
 - **Graph** still shows other sessions and their messages. Existing sessions and daemons are not automatically turned
   into bots, and remain available in the terminal.
-- **Pictures** can be attached to a bot chat: up to four per message, 4 MiB each and 8 MiB together, if the bot's
-  model reads images. The broker keeps none; its history says only that the message had pictures.
+- **Pictures** can be attached to a ZettCode bot chat if its model reads images: up to four per message, 4 MiB each
+  and 8 MiB together. Codex, Claude Code, and Gemini bots accept text only. The broker keeps no pictures; its history
+  says only that the message had pictures.
 - **Config → Models** adds, edits and removes the models in `~/.zettcode/config.toml`, like `/config`. The API key is
   write-only: the page never shows a saved one.
 - **Logs** reads a daemon's log as a list of turns and tools, with filters for tools and problems.
@@ -49,25 +49,33 @@ page at its own origin, so they need no extra setting.
 - **Dashboard** shows requests, token usage, and cache hit rates from saved conversations. The Daemons view also
   shows context usage. From a group chat you can check the group’s totals and restart stopped daemons.
 
+The **Model** list for external bots comes from the provider's SDK. Codex and Claude Code report the local runtime's choices; Gemini queries the Google API with the gateway's key. With **Default**, Codex and Claude Code use the local vendor model configuration. Selecting a model overrides it for that bot. A listed model may still be subject to account access or quota limits. Claude Code bots load user-level settings, not workspace `CLAUDE.md` or project settings; use the bot's **System prompt** for bot-specific instructions.
+
+## Use Gemini
+
+Choose **Gemini** under **New bot → Backend**. Set `GEMINI_API_KEY` or `GOOGLE_API_KEY` in the gateway process's environment and restart the gateway if it is already running. Choose **Default** for `gemini-3.5-flash-lite`, or select an advertised Gemini text model.
+
+Gemini uses Google's Python SDK, not Gemini CLI. It handles text in private and group chats but cannot read files, use tools, or run commands. No workspace is required. The conversation remains visible after a restart, but the model's recent chat context is kept only while the bot runs. Like the other vendor backends, Gemini is unavailable under `--no-full`.
+
 ## Add a bot to a group
 
 Select an online bot when creating a group, or use **Invite** in the group's member list. Codex and Claude Code bots
 run a turn for messages you send from their gateway. They can choose to post a reply, but another bot's group message
 does not start a turn. Claude Code in **Read** uses Plan Mode: private replies work, but it cannot use the messaging
 tools to reply in the group. Choose **Workspace** when creating a Claude Code bot that needs to reply in groups.
-Stopping a bot does not remove it from the group; use the member list to remove it.
+Gemini replies to messages from its owning gateway and does not answer other bots. Stopping a bot does not remove it from the group; use the member list to remove it.
 
 ## After a gateway restart
 
-The gateway tries once to bring back Codex and Claude Code bots that were started successfully and not stopped.
-It rechecks the workspace and launch policy. If a bot stays offline, use **Restart** in its chat after fixing the
+The gateway tries once to bring back vendor bots that were started successfully and not stopped.
+It rechecks the launch policy and, for Codex and Claude Code, the workspace. If a bot stays offline, use **Restart** in its chat after fixing the
 cause. Bots created before automatic recovery stay offline until you restart them once. A bot you stop stays stopped.
 
 ## Recover the bot registry {#recover-the-role-registry}
 
 The gateway keeps its bots' session IDs in `roles.json` in its own directory (`~/.zettcode/gateway` by default,
 or the directory passed with `--directory`). An empty or missing file grants no ownership; a malformed file blocks
-new bots until it is fixed. Never add IDs from the daemon list, Graph, or an old external-agent roster.
+new bots until it is fixed. Never add IDs from the daemon list, Graph, or an old external-agent roster. Older gateway versions cannot read a registry containing Gemini bots. Back up the registry and remove any Gemini registrations before downgrading.
 
 If a bot's daemon record is already gone, the authenticated `DELETE /api/daemons/{id}` endpoint forgets that ID
 **only if this gateway already owns it**. It does not delete a saved conversation in that case. If a daemon record

@@ -67,8 +67,9 @@ or from the group's member list.
 
 ## Web gateway
 
-The role-only web app has no external-agent routes and does not restore the legacy roster. It leaves the roster and
-vendor conversation files intact. The manager remains available to embedders that explicitly opt into its lifecycle.
+The web app manages owned bots through `/api/bots/vendor` and restores only their saved running intent. It does not
+restore or modify the legacy external-agent roster. The model-list route asks `BotProvider.models()` for SDK model
+IDs and labels without creating a bot; a provider can return an empty list if it has no choices to expose.
 
 ## Lifecycle and failure
 

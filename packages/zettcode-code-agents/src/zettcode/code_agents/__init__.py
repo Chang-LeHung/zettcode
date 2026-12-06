@@ -15,6 +15,7 @@ import os
 import shlex
 import signal
 import uuid
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from hashlib import sha256
 from pathlib import Path
@@ -440,6 +441,20 @@ class _VendorBotProvider(BotProvider):
     def probe(self) -> str:
         return problem(self.source)
 
+    async def _models(self, discover: Callable[[Settings], Awaitable[list[tuple[str, str]]]]) -> list[tuple[str, str]]:
+        try:
+            settings = resolve(self.source)
+            if settings.use_cli:
+                return []
+            return await discover(settings)
+        except sdk.LocalRuntimeError as error:
+            raise AgentError(str(error)) from None  # Discovery uses this only for a missing executable.
+        except Exception:
+            # SDK and config errors can contain credentials or local paths.
+            raise AgentError(
+                f"Could not list {self.title} models. Check the runtime and login on the gateway."
+            ) from None
+
     def create(self, session_id: str, title: str) -> ExternalSession:
         return CliAgent(session_id, title, self.source)
 
@@ -463,6 +478,9 @@ class CodexAgent(_VendorBotProvider):
     description = "OpenAI Codex, in the same session every time"
     avatar = _logo("codex.svg")
 
+    async def models(self) -> list[tuple[str, str]]:
+        return await self._models(sdk.codex_models)
+
 
 class ClaudeCodeAgent(_VendorBotProvider):
     source = CLAUDE
@@ -470,6 +488,9 @@ class ClaudeCodeAgent(_VendorBotProvider):
     title = "Claude Code"
     description = "Anthropic Claude Code, in the same session every time"
     avatar = _logo("claude.svg")
+
+    async def models(self) -> list[tuple[str, str]]:
+        return await self._models(sdk.claude_models)
 
 
 __all__ = [

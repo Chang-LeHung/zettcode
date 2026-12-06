@@ -156,4 +156,4 @@ daemon 以其他方式退出（比如重启电脑、Ctrl-C）时，记录也会�
 
 - [会话之间互发消息](/zh/guide/messaging)：消息、群和 broker。
 - [网页网关](/zh/guide/gateway)：在页面里起、看、停 daemon。
-- [Codex 与 Claude Code](/zh/guide/code-agents)：网页网关不再启动或恢复这些会话。
+- [Codex、Claude Code 与 Gemini](/zh/guide/code-agents)：在网关中创建厂商机器人。
