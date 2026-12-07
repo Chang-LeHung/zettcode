@@ -210,6 +210,7 @@ compact_percent = 80                  # 达到窗口的 80% 时压缩
 | `base_url` | 字符串 | 供应商给出的地址 | 客户端在这个地址后拼接口路径。使用 DeepSeek 或其他非 OpenAI 接口时应显式填写。默认是 `https://api.openai.com/v1`，`anthropic` 项则是 `https://api.anthropic.com`。 |
 | `anthropic` | 布尔值 | `false` | `true` 表示调用 Anthropic 的 Messages API，而不是 OpenAI 兼容接口。不能与 `responses_api` 或 `chat` 同时开启。 |
 | `responses_api` | 布尔值 | `false` | `false` 使用 Chat Completions；`true` 使用 Responses。选择接入点支持的协议。`anthropic` 项没有这个选项。 |
+| `defer_loading` | 布尔值 | `false` | 按需加载 MCP 工具。Responses 在本地搜索，只回传命中的工具定义；Anthropic 将工具定义标记为延迟加载后随请求发送，由服务端搜索。内置工具仍可直接调用。需要开启 `anthropic = true` 或 `responses_api = true`，且接入点和模型都支持工具搜索。Chat Completions 不允许开启此项。 |
 | `chat` | 布尔值 | `false` | `true` 明确写出接入点使用 Chat Completions，这也是两个选项都没设置时本来的含义，只是方便读这个文件的人。不能与 `anthropic` 或 `responses_api` 同时开启。 |
 | `temperature` | 数字 | 提供商自己的默认值 | 随每个请求发送的采样温度，从 `0`（最确定）到 `2`；`anthropic` 项最大为 `1`。不写就不发送。有些推理模型会拒绝温度参数，只给接受它的模型设置。 |
 | `multimodal` | 布尔值 | `false` | 只有模型和接口都支持图片输入时才开启。 |

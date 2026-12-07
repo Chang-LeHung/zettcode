@@ -128,13 +128,15 @@ def test_chat_and_temperature_are_written_and_read_back(tmp_path: Path):
 def test_a_key_changed_to_none_is_taken_out_of_the_entry(tmp_path: Path):
     path = config_file(tmp_path)
     path.write_text(
-        '[[models]]\nmodel = "a"\ntoken = "secret"\nanthropic = true\ntemperature = 0.5\n', encoding="utf-8"
+        '[[models]]\nmodel = "a"\ntoken = "secret"\nanthropic = true\ntemperature = 0.5\ndefer_loading = true\n',
+        encoding="utf-8",
     )
 
     update_model("a", {"anthropic": None, "temperature": None, "chat": True}, path=path)
 
     text = path.read_text(encoding="utf-8")
     assert "anthropic" not in text and "temperature" not in text, "removed, not left as false"
+    assert "defer_loading" not in text, "switching to Chat clears dependent settings"
     assert 'token = "secret"' in text and "chat = true" in text
     assert config.read_models(path)[0].api == "chat"
 

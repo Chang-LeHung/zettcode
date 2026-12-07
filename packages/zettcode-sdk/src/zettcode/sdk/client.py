@@ -1334,6 +1334,8 @@ class Client:
                     entry.pop(key, None)
                 else:
                     entry[key] = value
+            if changes.get("chat") is True and "defer_loading" not in changes:
+                entry.pop("defer_loading", None)
             return model_info(self._agent.update_configured_model(index, entry))
         except ValueError as error:
             raise ConfigurationError(str(error)) from error

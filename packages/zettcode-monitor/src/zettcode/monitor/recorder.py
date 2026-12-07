@@ -190,6 +190,7 @@ class MonitorExtension(AgentExtension):
     """Append one record per model call to the calling session's folder while its switch is on."""
 
     name = "monitor"
+    priority = 111  # Observe the request after the engine applies model capabilities.
 
     def __init__(self, root: Path | None = None) -> None:
         self.root = root if root is not None else default_root()

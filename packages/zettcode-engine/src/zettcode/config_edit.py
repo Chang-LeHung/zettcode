@@ -40,6 +40,7 @@ _KEY_ORDER = (
     "chat",
     "anthropic",
     "responses_api",
+    "defer_loading",
     "multimodal",
     "temperature",
     "web_search",
@@ -127,6 +128,8 @@ def entry_from_model(model: ModelConfig, *, token: str | None = None) -> dict[st
         entry["anthropic"] = True
     if model.responses_api:
         entry["responses_api"] = True
+    if model.defer_loading:
+        entry["defer_loading"] = True
     if model.chat:
         entry["chat"] = True
     if model.multimodal:

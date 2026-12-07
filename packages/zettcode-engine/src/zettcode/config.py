@@ -70,6 +70,7 @@ MODEL_KEYS = frozenset(
         "base_url",
         "anthropic",
         "responses_api",
+        "defer_loading",
         "chat",
         "multimodal",
         "temperature",
@@ -290,6 +291,7 @@ class ModelConfig:
             runtime was built; ``None`` when the entry carries its token, has no host to name one, or the variable
             was present. It is shown so a model that cannot work says which key is missing.
         system_prompt: Optional template replacing the built-in system prompt for this model. Blank uses the default.
+        defer_loading: Load MCP tool definitions on demand through tool search.
     """
 
     model: str
@@ -310,6 +312,7 @@ class ModelConfig:
     provider: str | None = None
     token_env: str | None = None
     system_prompt: str | None = None
+    defer_loading: bool = False
 
     def __post_init__(self) -> None:
         """Reject a model that cannot be called."""
@@ -327,6 +330,11 @@ class ModelConfig:
             other = "anthropic" if self.anthropic else "responses_api"
             raise ValueError(
                 f"Model {self.model!r} sets both 'chat' and {other!r}: they are alternatives, so keep one of them"
+            )
+        if self.defer_loading and not (self.anthropic or self.responses_api):
+            raise ValueError(
+                f"Model {self.model!r}: 'defer_loading' requires 'anthropic = true' or 'responses_api = true'; "
+                "Chat Completions does not support it"
             )
         if self.temperature is not None:
             limit = MAX_ANTHROPIC_TEMPERATURE if self.anthropic else MAX_TEMPERATURE
@@ -748,6 +756,7 @@ def _entry_model(entry: dict[str, object], index: int, *, label: str | None = No
             base_url=_setting(entry, "base_url", str, None),
             anthropic=anthropic,
             responses_api=_setting(entry, "responses_api", bool, False),
+            defer_loading=_setting(entry, "defer_loading", bool, False),
             chat=_setting(entry, "chat", bool, False),
             multimodal=_setting(entry, "multimodal", bool, False),
             temperature=None

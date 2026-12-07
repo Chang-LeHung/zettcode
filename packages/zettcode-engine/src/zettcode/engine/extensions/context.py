@@ -16,12 +16,13 @@ from __future__ import annotations
 
 import json
 import os
-from collections.abc import Callable, MutableMapping, Sequence
+from collections.abc import AsyncGenerator, AsyncIterator, Callable, MutableMapping, Sequence
+from contextlib import aclosing
 from dataclasses import dataclass, field
 from typing import TypeAlias, cast
 
 from zett_agent.agent import AgentRunContext
-from zett_agent.extensions.base import AgentExtension
+from zett_agent.extensions.base import AgentExtension, ModelRequestNext
 from zett_agent.extensions.compaction import CompactedMessage
 from zett_agent.messages import (
     AnyMessage,
@@ -31,7 +32,7 @@ from zett_agent.messages import (
     TextContent,
     ToolMessage,
 )
-from zett_agent.model import ModelRequest, ToolDefinition
+from zett_agent.model import ModelEvent, ModelRequest, ToolDefinition
 
 from zettcode.budget import CHARS_PER_TOKEN, SOURCES
 from zettcode.engine.pipeline import DaemonCall
@@ -437,8 +438,20 @@ class ContextExtension(AgentExtension):
         #: when the counter changes, because the estimate and the encoder disagree.
         self._counts: dict[str, SessionCounts] = {}
 
+    priority = 112  # Observe the request after model-specific tool discovery.
+
+    async def on_model_request(
+        self, context: AgentRunContext, request: ModelRequest, call_next: ModelRequestNext
+    ) -> AsyncIterator[ModelEvent]:
+        """Keep the outgoing request after deferred tools have been filtered."""
+        await self.before_model(context, request)
+        stream = cast("AsyncGenerator[ModelEvent]", call_next(request))
+        async with aclosing(stream) as events:
+            async for event in events:
+                yield event
+
     async def before_model(self, context: AgentRunContext, request: ModelRequest) -> None:
-        """Keep the request that is about to leave, replacing the previous one."""
+        """Remember the assembled request; middleware updates it before the send."""
         # The runtime replaces an empty session_id before hooks run.
         session_id = cast(str, context.config.session_id)
         self._requests[session_id] = (tuple(request.messages), tuple(request.tools))

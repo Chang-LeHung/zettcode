@@ -365,6 +365,49 @@ def _call(name: str, call_id: str = "c1") -> ToolCall:
     return ToolCall(id=call_id, name=name, arguments={})
 
 
+async def test_discovered_mcp_tools_defer_but_builtin_tools_stay_eager(tmp_path):
+    from zett_agent.messages import SystemMessage
+    from zett_agent.providers.responses import responses_input, responses_tools
+
+    from zettcode.config import ModelConfig
+    from zettcode.engine.extensions.capabilities import ModelCapabilities
+
+    fake = FakeServers(good={"lookup": "ok", "search": "ok"})
+    extension = _extension(_file(tmp_path, {"good": _entry("g")}), fake, namespace_tools=False)
+
+    class Model(_ScriptedModel):
+        async def stream(self, request):
+            wire = responses_tools(request.tools, request.server_tools)
+            search = next(item for item in wire if item["type"] == "tool_search")
+            assert search["execution"] == "client"
+            names = {item["name"] for item in wire if item["type"] == "function"}
+            assert {"read_file", "edit", "bash"} <= names and not {"lookup", "search"} & names
+            assert "lookup tool" not in search["description"]
+            hints = [msg for msg in request.messages if isinstance(msg, SystemMessage) and not msg.persist]
+            assert any("MCP tools are loaded on demand" in msg.content for msg in hints)
+            assert all("lookup tool" not in msg.content for msg in hints)
+            if self.step == 1:
+                history = responses_input(
+                    request.messages, provider="openai", model="example", local_search_tool="tool_search"
+                )
+                (result,) = [item for item in history if item.get("type") == "tool_search_output"]
+                assert result["execution"] == "client"
+                assert [tool["name"] for tool in result["tools"]] == ["lookup"]
+            async for event in super().stream(request):
+                yield event
+
+    model = Model(ToolCall(id="search1", name="tool_search", arguments={"queries": ["lookup"]}), _call("lookup"))
+    capabilities = ModelCapabilities({ModelConfig("example", responses_api=True, defer_loading=True): model})
+    client = await create_agent(
+        model, config=AgentRunConfig(session_id="s1"), extensions=[CodingBundle(), extension, capabilities]
+    )
+    async for _ in client.stream("go", config=AgentRunConfig(session_id="s1"), model=model):
+        pass
+    search_result, result = model.results
+    assert search_result.name == "tool_search" and search_result.success
+    assert "good.lookup says hi" in result.content
+
+
 async def test_a_tool_that_reports_an_error_comes_back_as_a_failed_result_and_the_task_finishes(tmp_path):
     fake = FakeServers(good={"fine": "ok", "boom": "error"})
     model = _ScriptedModel(_call("good__boom", "c1"), _call("good__fine", "c2"))

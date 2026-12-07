@@ -224,6 +224,16 @@ async def test_the_models_can_be_listed_added_changed_and_removed_while_the_clie
     assert "gamma" not in path.read_text(encoding="utf-8"), "the file was edited, not only the client"
 
 
+async def test_the_live_client_clears_defer_loading_when_switching_the_entry_to_chat(tmp_path, monkeypatch):
+    path = _file_with_models(tmp_path, monkeypatch)
+    async with zc.Client(config=config_for(tmp_path, models=models("alpha", "beta"))) as client:
+        client.add_model({"model": "gamma", "token": "t3", "responses_api": True, "defer_loading": True})
+        updated = client.update_model("gamma", {"chat": True, "responses_api": None})
+        assert updated.api == "chat"
+        assert "defer_loading" not in client.model_entries()[2][1]
+    assert "defer_loading" not in path.read_text(encoding="utf-8")
+
+
 async def test_a_model_that_is_not_there_or_a_file_that_is_missing_is_a_configuration_error(tmp_path, monkeypatch):
     _file_with_models(tmp_path, monkeypatch)
     async with zc.Client(config=config_for(tmp_path, models=models("alpha", "beta"))) as client:

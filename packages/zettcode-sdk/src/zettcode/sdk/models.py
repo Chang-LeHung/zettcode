@@ -138,6 +138,8 @@ def update_model(name: str, changes: Mapping[str, object], *, path: str | Path |
             entry.pop(key, None)
         else:
             entry[key] = value
+    if changes.get("chat") is True and "defer_loading" not in changes:
+        entry.pop("defer_loading", None)
     text = replace_model(before, index, entry, where=target)
     return _infos(_write(target, before, text))
 

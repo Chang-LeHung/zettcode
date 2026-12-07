@@ -34,9 +34,12 @@ from zettcode.engine.pipeline import DaemonCall
 from ..dialogue.side import is_side_run
 from . import context as context_module
 from .context import CHARS_PER_TOKEN, message_text
+from .tool_discovery import without_unusable_search_history
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
+    from zett_agent.extensions.compaction import CompactedMessage
     from zett_agent.messages import AnyMessage
+    from zett_agent.model import AgentModel, ReasoningEffort
 
 #: The encoding zett-agent's own counter asks tiktoken for. It is named here because warming a
 #: different one (the ``/context`` report uses ``cl100k_base``) leaves this one to be loaded on
@@ -252,6 +255,20 @@ class OnDemandCompaction(CompactionExtension):
             await self.on_compact(context)
         else:
             await super().before_model(context, request)
+
+    async def _summarize_checkpoint(
+        self,
+        context: AgentRunContext,
+        older: Sequence[AnyMessage],
+        *,
+        model: AgentModel,
+        reasoning_effort: ReasoningEffort,
+    ) -> CompactedMessage:
+        """The tool-less summary cannot replay transport-specific tool discovery."""
+        portable = without_unusable_search_history(ModelRequest(messages=older))
+        return await super()._summarize_checkpoint(
+            context, portable.messages, model=model, reasoning_effort=reasoning_effort
+        )
 
     async def on_compact(self, context: AgentRunContext) -> None:
         """Compact now, keeping only the turn the reader is still in."""

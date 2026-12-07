@@ -49,6 +49,7 @@ from zett_agent.agent import AgentRunContext
 from zett_agent.events import AgentEvent, AgentEventType
 from zett_agent.extensions.mcp import DEFAULT_MCP_SERVER_KEYS, McpConfiguration, McpExtension, McpStdioServer
 
+from zettcode.engine.extensions.capabilities import record_mcp_tools
 from zettcode.engine.extensions.mcp_notice import MCP_NOTICE_EVENT_NAME, notice_payload
 from zettcode.error_text import describe_error
 
@@ -85,6 +86,7 @@ class ReportingMcpExtension(McpExtension):
         An error the framework does not handle itself — it handles a server that cannot connect or
         list — costs this request its MCP tools and nothing else.
         """
+        existing = set(context.tools)
         token = _DISCOVERING.set(context)
         try:
             await super().on_tool(context)
@@ -95,6 +97,7 @@ class ReportingMcpExtension(McpExtension):
             return
         finally:
             _DISCOVERING.reset(token)
+            record_mcp_tools(context, set(context.tools) - existing)
             # After the discovery, not before: every server of this turn is narrated or none is.
             if self._is_a_reader_session(context):
                 self._narrated.add(cast(str, context.config.session_id))

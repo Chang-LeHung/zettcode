@@ -543,6 +543,7 @@ class ConfigMixin(ShellState):
             entry.update(api.keys)
             if api is Api.CHAT:
                 entry["chat"] = True
+                entry.pop("defer_loading", None)
         readers: dict[str, Callable[[str], object]] = {
             "base_url": lambda text: check_url(text, what="the address"),
             "temperature": lambda text: whole_if_whole(parse_temperature(text, api)),
