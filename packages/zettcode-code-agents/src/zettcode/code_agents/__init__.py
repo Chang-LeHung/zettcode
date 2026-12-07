@@ -188,14 +188,17 @@ class CliAgent(ExternalSession):
                 answer = f"{self.title} failed: {error}"
             finally:
                 await self.set_status("idle")
-            if not legacy and (not message.direct or message.group):
-                # SDK peers/groups reply through MCP, not by broadcasting the final text (or errors).
-                if failed:
-                    logger.warning("code_agent.turn_failed (%s): %s", self.session_id, answer)
+            direct = message.direct and not message.group
+            if failed:
+                logger.warning("code_agent.turn_failed (%s): %s", self.session_id, answer)
+            elif not legacy and not direct:
+                # SDK peers and groups reply through MCP, not by broadcasting the final text.
                 return
             try:
-                if message.group:
-                    await self.send_group(message.group, answer)
+                if failed and not direct:
+                    await self.reply(message, f"{self.title} could not process the message")
+                elif message.group:
+                    await self.send_group(message.group, answer, hops=message.hops)
                 else:
                     await self.reply(message, answer)
             except (SendError, ExternalNotConnected) as error:
@@ -231,20 +234,20 @@ class CliAgent(ExternalSession):
             sender = incoming.sender.handle
             location = f" in #{incoming.group}" if incoming.group else ""
             prompt = f"{messaging.INSTRUCTIONS}\n\nIncoming message from @{sender}{location}:\n{prompt}"
-        return await self._run_sdk(plan, prompt, state)
+        return await self._run_sdk(plan, prompt, state, hops=incoming.hops if incoming is not None else 0)
 
     def _require_cli_defaults(self) -> None:
         if self._overrides != sdk.NO_OVERRIDES:
             raise ConfigError("model and system prompt overrides require the vendor SDK, not a custom command")
 
-    async def _run_sdk(self, settings: Settings, prompt: str, state: Path) -> str:
+    async def _run_sdk(self, settings: Settings, prompt: str, state: Path, *, hops: int) -> str:
         source = self.source
         assert isinstance(source, Tool)
         run = sdk.codex if source.name == "codex" else sdk.claude
         session = self._session(state)
 
         async def turn() -> tuple[str, str]:
-            async with messaging.endpoint(self) as endpoint:
+            async with messaging.endpoint(self, hops=hops) as endpoint:
                 try:
                     return await run(settings, prompt, session, endpoint, overrides=self._overrides)
                 except (asyncio.TimeoutError, OSError, sdk.LocalRuntimeError):

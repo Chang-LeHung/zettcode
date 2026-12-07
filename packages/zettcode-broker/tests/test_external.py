@@ -61,7 +61,8 @@ async def test_an_external_session_registers_receives_and_replies(host):
 
     async with ExternalSession(A, "Build bot", directory=host.directory, on_message=handle) as external:
         await eventually(lambda: external.handle)
-        other = await sender(host, Inbox())
+        inbox = Inbox()
+        other = await sender(host, inbox)
 
         delivered = await other.send(external.handle, "build failed")
         assert delivered.disposition == "started"
@@ -71,7 +72,7 @@ async def test_an_external_session_registers_receives_and_replies(host):
         assert seen[0].text == "build failed"
 
         await external.reply(seen[0], "looking")
-        await eventually(lambda: other.roster and other.others())
+        assert inbox.messages[0].hops == seen[0].hops + 1
 
 
 async def test_a_string_from_a_handler_is_sent_back(host):
@@ -86,7 +87,7 @@ async def test_a_string_from_a_handler_is_sent_back(host):
         delivered = await other.send(external.handle, "ping")
         assert delivered.disposition == "queued"
         await eventually(lambda: inbox.messages)
-        assert inbox.messages[0].text == "echo: ping"
+        assert (inbox.messages[0].text, inbox.messages[0].hops) == ("echo: ping", 2)
 
 
 async def test_the_default_handler_queues_and_receives(host):
@@ -140,10 +141,10 @@ async def test_a_trusted_external_session_joins_and_writes_to_a_group(host):
         await eventually(lambda: [group.name for group in first.groups] == ["review"])
         await eventually(lambda: [group.name for group in second.groups] == ["review"])
 
-        delivered = await first.send_group("review", "hello group")
+        delivered = await first.send_group("review", "hello group", hops=2)
         assert [peer.handle for peer, _ in delivered.delivered] == ["alert-bot"]
         message = await asyncio.wait_for(second.receive(), 3)
-        assert (message.group, message.text) == ("review", "hello group")
+        assert (message.group, message.text, message.hops) == ("review", "hello group", 3)
 
 
 async def test_a_duplicate_id_is_reported(host):

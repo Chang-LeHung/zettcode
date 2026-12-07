@@ -93,13 +93,14 @@ from zettcode.wire import VIA_AGENT, VIA_EXTERNAL, VIA_USER, ImageData, RosterPe
 
 from .text import clean_text, clean_title
 
-#: Bumped whenever this protocol changes meaning. 9: a one-to-one message may carry pictures (``images`` on a send and
+#: Bumped whenever this protocol changes meaning. 10: a registered external sender can carry forward the hop count.
+#: 9: a one-to-one message may carry pictures (``images`` on a send and
 #: on a ``deliver``, with a longer line for the ``deliver``); 8: group chats (``group`` on a send, the ``groups`` line,
 #: ``/groups``),
 #: the persistent ``/history``, and observers (``observe``, the ``traffic`` line); 7: a message says whether a busy recipient should steer its running
 #: request with it or wait behind that request (``mode``, default steer); 6 was the HTTP server and its WebSocket per
 #: session, 5 lines of JSON on a TCP socket.
-PROTOCOL_VERSION = 9
+PROTOCOL_VERSION = 10
 
 #: The longest message, in characters. Longer than anyone types, shorter than a paste of a file.
 MAX_TEXT = 32_000
@@ -469,14 +470,14 @@ class SessionUpdate:
 
 
 def parse_send(
-    raw: Mapping[str, Any], limits: Limits, *, may_be_silent: bool = False
+    raw: Mapping[str, Any], limits: Limits, *, may_be_silent: bool = False, registered_external: bool = False
 ) -> tuple[str, str, str, int, str]:
     """Read and check a ``send``: who it is for, its cleaned text, how it came, its hops, and its mode.
 
     The text is cleaned (see :func:`~.text.clean_text`) before it is measured, so the limit is on what would be
-    delivered. A message a reader typed, or one from outside, starts a chain whatever hop count it claims. The mode
-    is :data:`MODE_STEER` unless the sender asked for :data:`MODE_FOLLOWUP`. ``may_be_silent`` allows no words at all,
-    for a message that carries pictures.
+    delivered. Reader messages and anonymous external sources start a new chain. Registered external senders may
+    carry a hop count without changing their external origin. The mode is :data:`MODE_STEER` unless the sender
+    asked for :data:`MODE_FOLLOWUP`. ``may_be_silent`` allows no words at all for a message that carries pictures.
 
     Raises:
         Refused: ``invalid`` for a field of the wrong kind or a mode the recipient does not know, ``empty`` for
@@ -497,7 +498,8 @@ def parse_send(
         raise Refused("empty", "a message needs some text")
     if len(text) > limits.max_text:
         raise Refused("too_long", f"a message is limited to {limits.max_text} characters")
-    hops = 0 if via != VIA_AGENT else hops
+    if via != VIA_AGENT and not (via == VIA_EXTERNAL and registered_external):
+        hops = 0
     if hops + 1 > limits.max_hops:
         raise Refused("loop", f"this message has already passed through {hops} sessions; not forwarded")
     return to, text, via, hops, mode
