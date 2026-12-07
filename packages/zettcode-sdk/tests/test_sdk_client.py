@@ -343,6 +343,17 @@ async def test_closing_while_a_run_is_in_progress_stops_it_first(tmp_path, monke
     await asyncio.gather(task, return_exceptions=True)
 
 
+async def test_closing_a_started_stream_does_not_turn_its_partial_answer_into_a_result(tmp_path, monkeypatch):
+    wire(monkeypatch, ScriptedModel(lambda request: "answer"))
+    async with client_for(tmp_path) as client:
+        run = client.prompt("go")
+        await anext(run)
+        await run.aclose()
+        with pytest.raises(StopAsyncIteration):
+            await anext(run)
+        assert run.result is None
+
+
 # -- the process's working directory --------------------------------------------------------------
 
 

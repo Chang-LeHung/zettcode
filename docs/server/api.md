@@ -4,6 +4,8 @@ title: HTTP API reference
 
 # HTTP API reference
 
+The same routes are available to local subprocess clients over [stdio](/server/#stdio).
+
 Every endpoint answers JSON unless it says otherwise, and every failure uses the same shape:
 
 ```json

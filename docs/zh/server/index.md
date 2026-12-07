@@ -4,7 +4,7 @@ title: ZettCode server
 
 # ZettCode server
 
-`zettcode-server` 提供 ZettCode 的 HTTP API。它和终端、[Python SDK](/zh/sdk/) 共用同一个智能体和会话存储，从 HTTP 开始的会话可以在终端里继续。
+`zettcode-server` 可以通过 HTTP 提供 ZettCode API，也可以作为本地 [stdio 子进程](#stdio) 运行。它和终端、[Python SDK](/zh/sdk/) 共用同一个智能体和会话存储，从服务端开始的会话可以在终端里继续。
 
 ## 安装与运行
 
@@ -112,6 +112,28 @@ const response = await fetch("http://127.0.0.1:3290/prompts", {
 const reader = response.body!.getReader();
 // 每个 SSE 块以空行结束;从中解析 `event:` 和 `data:`。
 ```
+
+## Stdio
+
+如果本地工具把 ZettCode 作为子进程启动，可以通过标准输入和标准输出调用同一套 [API 端点](/zh/server/api)，
+不用监听网络端口，也不用设置 Bearer token：
+
+```bash
+zettcode-server stdio --workspace ~/projects/api
+```
+
+这里用的是 JSON-RPC 2.0，不是 ACP。向 stdin 写入 UTF-8 编码的紧凑 JSON，每行一个对象；从 stdout 读回复和事件，
+日志走 stderr。例如，写入下面这一行，末尾记得加换行：
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"request","params":{"method":"GET","path":"/health"}}
+```
+
+查询字符串写在 `params.path` 里，JSON 请求体放在 `params.body` 里。回复带回同一个 `id`；即使 API 返回错误，
+`result` 中仍有 `status` 和 `body`。同样可以请求 `GET /openapi.json` 查看 API 定义。
+[流式事件](/zh/server/events)会在最终回复之前以 `event` 通知发出，用 `params.id` 对应原请求；最终回复只返回状态码。
+流还没结束时，可以用不同的 `id` 发送回答、新指令或取消请求。即使在向 stdin 写请求，也要持续读取 stdout：输出管道写满时，服务器会阻塞。
+读完回复之前不要关闭 stdin；服务器读到 EOF 会取消未完成的请求，如果 stdout 仍可写，会为每个请求返回 JSON-RPC 错误 `-32001`。
 
 ## 安全
 
