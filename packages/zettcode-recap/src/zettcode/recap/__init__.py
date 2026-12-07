@@ -135,7 +135,7 @@ class RecapPlugin(TuiPlugin):
             return
         # `/recap` asks the shell's own side question, which takes seconds, so it returns the work to do and the shell
         # shows what it is doing until it is answered; Ctrl-C and Escape stop it.
-        ctx.tui.register_command("recap", "summarise where this session is", self.command, when_busy="refuse")
+        ctx.tui.register_command("recap", "summarise where this session is", self.command, when_busy="queue")
         ctx.tui.register_turn_start_handler(self.turn_started)
         ctx.tui.register_turn_end_handler(self.turn_ended)
 
