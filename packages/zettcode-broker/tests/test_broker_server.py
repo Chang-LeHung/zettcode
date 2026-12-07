@@ -784,7 +784,9 @@ async def test_an_external_source_with_no_session_can_send_and_is_named_as_it_sa
     assert delivery["from"]["kind"] == "external"
 
 
-@pytest.mark.parametrize("claim", [{"via": "user"}, {"via": "agent", "hops": 4}, {"via": "external", "hops": 9}])
+@pytest.mark.parametrize(
+    "claim", [{"via": "user"}, {"via": "agent", "hops": MAX_HOPS}, {"via": "external", "hops": MAX_HOPS}]
+)
 async def test_an_external_source_cannot_pass_itself_off_as_a_reader_or_an_agent(running, claim):
     recipient = await running.peer(B, "beta")
 
@@ -827,10 +829,32 @@ async def test_an_external_program_that_registers_is_listed_and_can_be_answered(
     assert (await pending)["to"]["kind"] == "external"
     assert delivery["from"]["session_id"] == A and delivery["via"] == "agent"
 
-    reply = asyncio.ensure_future(bot.post(**message("alpha", "here it is")))
-    await me.accept()
-    assert "error" not in await reply
+    reply = await sent(bot, me, "alpha", "here it is", hops=delivery["hops"])
+    assert "error" not in reply
     assert me.requests()[0]["via"] == "external" and me.requests()[0]["from"]["kind"] == "external"
+    assert me.requests()[0]["hops"] == 2
+
+
+@pytest.mark.parametrize("target", [{"to": "beta"}, {"group": "review"}], ids=["dm", "group"])
+async def test_registered_external_sends_keep_their_hops_and_stop_at_the_limit(running, target):
+    bot = await running.peer()
+    await bot.register(A, "bot", kind="external")
+    recipient = await running.peer(B, "beta")
+    if "group" in target:
+        made = await http(
+            running.port, "POST", "/groups", json={"action": "create", "name": "review", "members": [A, B]}
+        )
+        assert made.status_code == 200
+        anonymous = await http(running.port, "POST", "/messages", json={**target, "text": "hi", "hops": MAX_HOPS})
+        assert reason(anonymous.json()) == "denied", "anonymous sends start fresh but cannot write to groups"
+
+    # The broker forces the external origin even if the program claims to be a reader.
+    pending = asyncio.ensure_future(bot.post(**target, text="last hop", via="user", hops=MAX_HOPS - 1))
+    delivery = await recipient.accept()
+    assert "error" not in await pending
+    assert delivery["via"] == "external" and delivery["hops"] == MAX_HOPS
+
+    assert reason(await bot.post(**target, text="one too many", via="user", hops=MAX_HOPS)) == "loop"
 
 
 async def test_a_kind_nobody_defined_is_read_as_a_zettcode_session(running):

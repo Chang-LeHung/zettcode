@@ -26,8 +26,8 @@ INSTRUCTIONS = (
 )
 
 
-def tools(session: ExternalSession) -> MCPServer[Any]:
-    """Bind tool calls to this agent's broker identity."""
+def tools(session: ExternalSession, *, hops: int = 0) -> MCPServer[Any]:
+    """Bind tool calls to this agent's broker identity and the turn's relay hop count."""
     mcp = MCPServer("zettcode", instructions=INSTRUCTIONS)
 
     @mcp.tool()
@@ -56,13 +56,13 @@ def tools(session: ExternalSession) -> MCPServer[Any]:
             raise ValueError("specify exactly one of to or group")
         try:
             if group.strip():
-                sent = await session.send_group(group.strip(), message, mode=mode)
+                sent = await session.send_group(group.strip(), message, mode=mode, hops=hops)
                 return {
                     "group": sent.group,
                     "delivered": [{"to": peer.handle, "disposition": state} for peer, state in sent.delivered],
                     "failed": [{"to": handle, "reason": reason} for handle, reason in sent.failed],
                 }
-            delivery = await session.send(to.strip(), message, mode=mode)
+            delivery = await session.send(to.strip(), message, mode=mode, hops=hops)
         except SendError as error:
             raise ValueError(f"{error.reason}: {error}") from None
         return {"to": delivery.to.handle, "disposition": delivery.disposition}
@@ -105,11 +105,11 @@ def _require_bearer(app: ASGIApp, token: bytes) -> ASGIApp:
 
 
 @asynccontextmanager
-async def endpoint(session: ExternalSession) -> AsyncIterator[Endpoint]:
+async def endpoint(session: ExternalSession, *, hops: int = 0) -> AsyncIterator[Endpoint]:
     """Serve MCP on loopback; the bearer is valid only on this turn's listener."""
     path = "/mcp"
     token = secrets.token_urlsafe(32)
-    app = tools(session).streamable_http_app(streamable_http_path=path, stateless_http=True)
+    app = tools(session, hops=hops).streamable_http_app(streamable_http_path=path, stateless_http=True)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]

@@ -28,7 +28,17 @@ from zettcode.broker.files import Note, write_note
 from zettcode.broker.models import Delivered, GroupDelivered, GroupInfo, Incoming, SendError
 from zettcode.broker.protocol import PROTOCOL_VERSION, PeerInfo
 from zettcode.broker.server import Broker
-from zettcode.code_agents import CLAUDE, CODEX, ClaudeCodeAgent, CliAgent, CodexAgent, ConfigError, messaging, sdk
+from zettcode.code_agents import (
+    CLAUDE,
+    CODEX,
+    ClaudeCodeAgent,
+    CliAgent,
+    CodexAgent,
+    Command,
+    ConfigError,
+    messaging,
+    sdk,
+)
 from zettcode.code_agents.config import problem, resolve
 from zettcode.gateway.agents import AgentError, AgentManager, BotSpec
 from zettcode.gateway.bots import VendorBots
@@ -402,6 +412,23 @@ async def test_only_direct_chats_auto_reply(monkeypatch, direct, group):
     send_group.assert_not_awaited()
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("direct,group", [(True, ""), (False, ""), (False, "review")])
+async def test_turn_failures_are_private(monkeypatch, legacy, direct, group):
+    agent = CliAgent("a", "Codex", Command("codex", "{prompt}", "{prompt}") if legacy else CODEX)
+    monkeypatch.setattr(agent, "_execute", AsyncMock(side_effect=RuntimeError("runtime detail")))
+    reply, send_group = AsyncMock(), AsyncMock()
+    monkeypatch.setattr(agent, "reply", reply)
+    monkeypatch.setattr(agent, "send_group", send_group)
+    message = Incoming(PEER, "hello", 3, "external", direct=direct, group=group)
+
+    await agent._turn(message)
+
+    expected = "Codex failed: runtime detail" if direct else "Codex could not process the message"
+    reply.assert_awaited_once_with(message, expected)
+    send_group.assert_not_awaited()
+
+
 @pytest.mark.parametrize("tool", [CODEX, CLAUDE])
 async def test_direct_peer_and_each_group_resume_only_their_own_conversation(tool, monkeypatch):
     calls = []
@@ -508,7 +535,7 @@ async def test_mcp_tools_use_the_existing_broker_session(monkeypatch):
     monkeypatch.setattr(agent, "send", dm)
     monkeypatch.setattr(agent, "send_group", group)
     async with (
-        messaging.endpoint(agent) as endpoint,
+        messaging.endpoint(agent, hops=3) as endpoint,
         AsyncClient(headers={"Authorization": endpoint.authorization}, trust_env=False) as http,
         streamable_http_client(endpoint.url, http_client=http) as (reader, writer),
     ):
@@ -526,8 +553,8 @@ async def test_mcp_tools_use_the_existing_broker_session(monkeypatch):
             ).is_error
             assert not (await client.call_tool("send_message", {"message": "hi", "to": "helper"})).is_error
             assert not (await client.call_tool("send_message", {"message": "hi", "group": "review"})).is_error
-            dm.assert_awaited_once_with("helper", "hi", mode="followup")
-            group.assert_awaited_once_with("review", "hi", mode="followup")
+            dm.assert_awaited_once_with("helper", "hi", mode="followup", hops=3)
+            group.assert_awaited_once_with("review", "hi", mode="followup", hops=3)
             group.side_effect = SendError("denied", "only members can write")
             assert (await client.call_tool("send_message", {"message": "hi", "group": "other"})).is_error
 

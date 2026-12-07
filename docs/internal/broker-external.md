@@ -15,6 +15,7 @@ async with ExternalPublisher("ci") as publisher:
 
 This is a `POST /messages` with the broker's owner token and no session key. The broker names the sender from
 `ci`, marks the message `via="external"`, and does not put the sender in the roster: it cannot be replied to.
+Like a reader's message, a send without a session key starts a new hop chain even if the HTTP body supplies `hops`.
 
 ## Two-way: `ExternalSession`
 
@@ -54,10 +55,14 @@ An async handler is acked `queued` before it runs, so it cannot refuse the messa
 awaiting if the decision is a refusal.
 
 The session is registered with `kind="external"` by default. It can exchange one-to-one messages and appears in the
-roster. The broker's owner may add it to a group; then it receives the group's messages and may write to it. (The web
-gateway does not do this for an external agent: two of them would answer each other without end; see
-`gateway-agents.md`.) It cannot create or manage groups with its own key, read a group's history, or use the `direct`
-chat-window semantics.
+roster. The broker's owner may add it to a group; then it receives the group's messages and may write to it. See
+`gateway-agents.md` for the gateway's group rules. It cannot create or manage groups with its own key, read a group's
+history, or use the `direct` chat-window semantics.
+
+A registered external session can carry a message's hop count forward without changing its `via="external"` origin.
+`reply(message, text)` uses `message.hops` automatically, including when a handler returns a string. For a response
+sent with `send` or `send_group`, pass `hops=message.hops` yourself; the default of zero starts a new chain.
+The broker adds one hop on delivery and refuses a send as `loop` if that would exceed the existing hop limit.
 
 A trusted gateway plugin can pass `kind="zettcode"`; then `send_group`, `join_group` and `groups` are available and
 its messages use `via="agent"`. Only installed gateway code should use that kind.

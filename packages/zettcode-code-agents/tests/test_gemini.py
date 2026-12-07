@@ -240,14 +240,14 @@ async def test_private_and_group_replies_over_the_real_broker_without_starting_a
 
             assert (await gateway.send("first", "private prompt", raw=True)).direct
             private = await asyncio.wait_for(gateway.receive(), timeout=3)
-            assert (private.sender.session_id, private.group, private.text) == ("first", "", "answer")
+            assert (private.sender.session_id, private.group, private.text, private.hops) == ("first", "", "answer", 2)
 
             delivery = await gateway.send_group("review", "group prompt")
             assert {peer.session_id for peer, _ in delivery.delivered} == {"first", "second"}
             answers = [await asyncio.wait_for(gateway.receive(), timeout=3) for _ in range(2)]
-            assert {(item.sender.session_id, item.group, item.text) for item in answers} == {
-                ("first", "review", "answer"),
-                ("second", "review", "answer"),
+            assert {(item.sender.session_id, item.group, item.text, item.hops) for item in answers} == {
+                ("first", "review", "answer", 2),
+                ("second", "review", "answer", 2),
             }
 
             # A message from a bot is ordinary group traffic, never a prompt for another Gemini bot.

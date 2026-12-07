@@ -142,7 +142,7 @@ class GeminiSession(ExternalSession):
             try:
                 if message.group:
                     # Only a gateway-authored group prompt gets here; peer replies cannot start another turn.
-                    await self.send_group(message.group, answer)
+                    await self.send_group(message.group, answer, hops=message.hops)
                 else:
                     await self.reply(message, answer)
             except (ExternalNotConnected, SendError):

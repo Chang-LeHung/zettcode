@@ -323,7 +323,7 @@ async def test_legacy_turn_delivers_its_final_answer_once(tmp_path, monkeypatch,
     )
     await agent._turn(message)
     if group:
-        send_group.assert_awaited_once_with(group, "legacy answer")
+        send_group.assert_awaited_once_with(group, "legacy answer", hops=message.hops)
         reply.assert_not_awaited()
     else:
         reply.assert_awaited_once_with(message, "legacy answer")
