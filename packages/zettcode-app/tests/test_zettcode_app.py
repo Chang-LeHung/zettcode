@@ -1823,6 +1823,29 @@ async def test_the_compact_command_compacts_now():
     assert runtime.client.messages == []
 
 
+async def test_the_compact_command_waits_for_the_current_request():
+    app = build_app(hold=True)
+    harness = _harness(app)
+    client = app.agent.runtime.client
+    await _start_a_request(harness)
+    turn = app.task
+
+    harness.write("/compact")
+    harness.press("enter")
+
+    assert app._pending == ["/compact"]
+    assert app.composer.text == ""
+    assert app.task is turn and not turn.done()
+    assert client.compactions == []
+
+    client.released.set()
+    await asyncio.wait_for(turn, 2.0)
+    assert app.task is not turn
+    await asyncio.wait_for(app.task, 2.0)
+    assert len(client.compactions) == 1
+    assert app._pending == []
+
+
 async def test_the_compact_command_puts_its_row_up_before_the_pass(monkeypatch):
     """The row is a placeholder for work with no await in it, so it exists before the pass starts."""
     app = build_app()
@@ -1886,8 +1909,9 @@ async def test_a_second_compact_without_a_new_message_is_refused(tmp_path):
     ), "a refusal must not leave an empty working row"
 
 
-async def test_the_export_command_writes_an_html_file(tmp_path):
-    """`/export <path>` writes the session and says where it landed."""
+@pytest.mark.parametrize("busy", [False, True])
+async def test_the_export_command_writes_an_html_file(tmp_path, busy):
+    """`/export <path>` writes the session after any active turn and says where it landed."""
     store = SessionStore(tmp_path)
     timing = MessageTiming(
         started_at=datetime.now(timezone.utc), completed_at=datetime.now(timezone.utc), duration_ns=2_000_000_000
@@ -1895,13 +1919,23 @@ async def test_the_export_command_writes_an_html_file(tmp_path):
     await store.append("session-0001", "r1", UserMessage(content="fix <the> parser"), timing=timing)
     await store.append("session-0001", "r1", AssistantMessage(content="Fixed it."), timing=timing)
 
-    app = build_app()
+    app = build_app(hold=busy)
     app.agent.runtime.persistence.store = store
     harness = _harness(app)
     target = tmp_path / "session.html"
+    if busy:
+        await _start_a_request(harness)
+    turn = app.task
 
     harness.write(f"/export {target}")
     harness.press("enter")
+    if busy:
+        assert app._pending == [f"/export {target}"]
+        assert app.task is turn and not turn.done()
+        assert not target.exists()
+        app.agent.runtime.client.released.set()
+        await asyncio.wait_for(turn, 2.0)
+        assert app.task is not turn
     await asyncio.wait_for(app.task, 2.0)
 
     page = target.read_text(encoding="utf-8")
@@ -10299,23 +10333,27 @@ async def test_every_command_the_shell_runs_beside_a_request_is_one_that_cannot_
         "/title",
         "/usage",
     ]
-    assert queued == ["/bgagent", "/btw", "/code-review", "/swarm"]
+    assert queued == ["/bgagent", "/btw", "/code-review", "/compact", "/export", "/swarm"]
     # What a running request is built on stays out: the transcript it writes into, the session, and the window
     # its compaction is sized to.
-    assert {
-        "/clear",
-        "/new",
-        "/resume",
-        "/fork",
-        "/config",
-        "/compact",
-        "/export",
-    } <= set(refused)
+    assert {"/clear", "/new", "/resume", "/fork", "/config", "/rewind", "/continue"} <= set(refused)
 
 
 @pytest.mark.parametrize(
     "command",
-    ["/config", "/clear", "/new", "/resume", "/fork", "/compact", "/export", "/harness reset", "/harness gen a tool"],
+    [
+        "/config",
+        "/config add",
+        "/config remove 1",
+        "/clear",
+        "/new",
+        "/resume",
+        "/fork",
+        "/rewind",
+        "/continue",
+        "/harness reset",
+        "/harness gen a tool",
+    ],
 )
 async def test_a_command_that_touches_what_the_request_stands_on_is_still_turned_away(command):
     app = build_app(block=True)
@@ -10326,6 +10364,21 @@ async def test_a_command_that_touches_what_the_request_stands_on_is_still_turned
 
     assert any("busy" in row for row in _rows(app)) and app._pending == []
     assert app.app.screens.top.name == "main", "and no panel was opened over the request"
+    await _stop(app)
+
+
+async def test_config_list_runs_without_disturbing_the_current_request(monkeypatch):
+    app = build_app(block=True)
+    monkeypatch.setattr(app.client, "model_entries", lambda: ())
+    harness = _harness(app)
+    await _start_a_request(harness)
+    turn = app.task
+
+    await _typed_while_running(app, harness, "/config list")
+
+    assert any("context window" in entry.text for entry in app.transcript.entries)
+    assert app.task is turn and not turn.done()
+    assert app._pending == [] and app.composer.text == ""
     await _stop(app)
 
 
