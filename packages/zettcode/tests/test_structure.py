@@ -829,7 +829,7 @@ class Distribution(NamedTuple):
 
 
 #: Import names that differ from the dependency declared in the manifest.
-PROVIDED_BY = {"acp": "agent_client_protocol", "pydantic_core": "pydantic"}
+PROVIDED_BY = {"acp": "agent_client_protocol", "google.genai": "google_genai", "pydantic_core": "pydantic"}
 
 #: Standard library from 3.11 on, so a 3.10 interpreter's table lacks them while the shims name them anyway (and
 #: declare `tomli`, the backport). Counting the running interpreter's table alone fails this guard on the floor.
@@ -1018,7 +1018,7 @@ def test_every_distribution_imports_only_what_it_declares():
                     or top in distribution.own
                 ):
                     continue
-                provided = PROVIDED_BY.get(top)
+                provided = PROVIDED_BY.get(target) or PROVIDED_BY.get(top)
                 if provided is not None and provided in distribution.external:
                     continue
                 if top not in distribution.external:

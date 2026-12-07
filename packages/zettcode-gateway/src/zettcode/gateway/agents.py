@@ -174,6 +174,10 @@ class BotProvider(AgentPlugin):
     # Opt in only if group turns require a message from spec.gateway_id and never auto-broadcast final text.
     gateway_groups = False
 
+    async def models(self) -> list[tuple[str, str]]:
+        """Return SDK-advertised model IDs and labels; empty means no choices exposed."""
+        return []
+
     @abstractmethod
     def create_bot(self, session_id: str, title: str, spec: BotSpec) -> ExternalSession:
         """Validate the requested settings and return an unconnected session without starting the runtime."""
@@ -269,6 +273,16 @@ class AgentManager:
                 )
             )
         return types
+
+    def has_bot_provider(self, kind: str) -> bool:
+        return isinstance(self._plugins.get(kind), BotProvider)
+
+    async def bot_models(self, kind: str) -> list[tuple[str, str]]:
+        """Ask the installed provider without creating or registering a bot."""
+        plugin = self._plugins.get(kind)
+        if not isinstance(plugin, BotProvider):
+            raise AgentError("This bot provider is not installed on the gateway.")
+        return await plugin.models()
 
     def avatar(self, kind: str) -> str:
         """Return the default picture a type offers, or an empty string."""

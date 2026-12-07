@@ -477,7 +477,7 @@ def create_app(settings: Settings, backend: Backend | None = None, *, static: Pa
         return gateway.status()
 
     async def config(_: Request) -> Any:
-        return gateway.config()
+        return gateway.config() | {"vendor_providers": vendor_bots.providers()}
 
     async def add_model(request: Request) -> Any:
         return await gateway.add_model(await body(request))
@@ -579,6 +579,9 @@ def create_app(settings: Settings, backend: Backend | None = None, *, static: Pa
 
     async def list_vendor_bots(_: Request) -> Any:
         return vendor_bots.list()
+
+    async def list_vendor_models(request: Request) -> Any:
+        return await vendor_bots.models(request.path_params["provider"])
 
     async def create_vendor_bot(request: Request) -> Any:
         return await update_vendor_threads(vendor_bots.create(await body(request)))
@@ -730,6 +733,7 @@ def create_app(settings: Settings, backend: Backend | None = None, *, static: Pa
         Route("/api/groups/{name}/members/{member}", api(remove_group_member), methods=["DELETE"]),
         Route("/api/groups/{name}/leave", api(leave_group), methods=["POST"]),
         Route("/api/bots/vendor", api(list_vendor_bots)),
+        Route("/api/bots/vendor/models/{provider}", api(list_vendor_models, write_only=True)),
         Route("/api/bots/vendor", api(create_vendor_bot), methods=["POST"]),
         Route("/api/bots/vendor/{id}/restart", api(restart_vendor_bot), methods=["POST"]),
         Route("/api/bots/vendor/{id}/stop", api(stop_vendor_bot), methods=["POST"]),

@@ -109,4 +109,4 @@ stored history. [Web gateway: the graph](/guide/gateway#the-graph) shows how to 
 
 - [Web gateway](/guide/gateway): watch sessions and groups, and replay the graph.
 - [Background agents](/guide/daemons): sessions with nobody at the keyboard.
-- [Codex & Claude Code](/guide/code-agents): the web gateway no longer starts or restores these sessions.
+- [Codex, Claude Code & Gemini](/guide/code-agents): create vendor bots in the gateway.

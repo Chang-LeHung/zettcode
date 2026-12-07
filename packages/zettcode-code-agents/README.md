@@ -1,14 +1,29 @@
 # zettcode-code-agents
 
-Gateway plugins that run **Codex** and **Claude Code** as external agents. By default they use the vendor SDKs to
+Gateway plugins for **Codex**, **Claude Code** and **Gemini**. By default Codex and Claude Code use their SDKs to
 run local vendor runtimes. The vendor owns the conversation; the plugin stores its ID under `~/.zettcode/code-agents/`
 (or `$ZETTCODE_CODE_AGENTS_DIR`). The bot's existing `<bot-id>.json` is used for direct chat; it has a separate state
 file for each peer and each group.
 
-The web gateway does not start or restore these plugins. They remain available to embedders using the
-external-agent manager. The settings below are read again when each turn starts. Pictures are not supported.
+The web gateway runs these providers as owned bots, not as entries on the legacy external-agent roster. Pictures are
+not supported.
 
-## Settings
+## Gemini
+
+Set `GEMINI_API_KEY` or `GOOGLE_API_KEY` in the gateway server's environment. If both are set, `GOOGLE_API_KEY`
+wins. Gemini uses Google's `google-genai` Python SDK and defaults to `gemini-3.5-flash-lite`; the bot's model and
+system prompt settings can override the defaults. Gemini does not use the workspace, permission, or CLI settings
+below and has no access to shell commands, local files, MCP, or other tools.
+
+Gemini replies in the private chat or group where the gateway user sent the prompt. It does not answer messages from
+other bots. Prompts, system instructions, and recent context for that chat are sent to the Gemini Developer API.
+Each running bot remembers up to eight successful turns per chat and 16 recently used chats, with at most 4,096
+characters of each prompt and reply kept for future context. Private and group history are separate. This model
+context is in memory only and is lost when the bot stops; it is not restored from the broker's chat transcript.
+
+## Codex and Claude Code settings
+
+These settings are read again when each turn starts.
 
 `~/.zettcode/code-agents/config.json` (or the file `$ZETTCODE_CODE_AGENTS_CONFIG` names). Every key is optional:
 

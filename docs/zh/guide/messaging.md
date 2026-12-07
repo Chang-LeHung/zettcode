@@ -98,4 +98,4 @@ enabled = false
 
 - [网页网关](/zh/guide/gateway)：查看会话和群，回放关系图。
 - [后台 agent](/zh/guide/daemons)：没人坐在键盘前的会话。
-- [Codex 与 Claude Code](/zh/guide/code-agents)：网页网关不再启动或恢复这些会话。
+- [Codex、Claude Code 与 Gemini](/zh/guide/code-agents)：在网关中创建厂商机器人。

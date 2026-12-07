@@ -637,7 +637,8 @@ class Gateway:
             "unread": unread,
             "direct": peer is not None and peer.direct,
             "locked": peer is None and stored and self._locked(session_id, self._workspace_of(daemon, peer)),
-            "avatar": profiled.get("avatar") or self.agents.avatar_for(session_id),
+            "avatar": profiled.get("avatar")
+            or (self.agents.avatar(vendor.provider) if vendor is not None else self.agents.avatar_for(session_id)),
             "agent": vendor.provider if vendor is not None else self.agents.kind_of(session_id),
             **(
                 {"provider": vendor.provider, "group_eligible": self.agents.supports_gateway_groups(vendor.provider)}

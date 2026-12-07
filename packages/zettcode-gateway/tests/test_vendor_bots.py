@@ -42,6 +42,7 @@ def parts(tmp_path, monkeypatch):
         return sessions.pop(session_id, None) is not None
 
     start_calls, stop_calls = AsyncMock(side_effect=start), AsyncMock(side_effect=stop)
+    monkeypatch.setattr(AgentManager, "has_bot_provider", lambda manager, provider: True)
     monkeypatch.setattr(AgentManager, "start_bot", lambda manager, *args: start_calls(manager, *args))
     monkeypatch.setattr(AgentManager, "stop_bot", lambda manager, *args: stop_calls(manager, *args))
     monkeypatch.setattr(AgentManager, "running", lambda _: dict(sessions))
@@ -68,6 +69,34 @@ def form_for(settings):
     }
 
 
+def test_vendor_catalog_lists_sdk_choices_without_starting_a_bot(parts, monkeypatch):
+    settings, start, _ = parts
+    discover = AsyncMock(return_value=[("sonnet", "Sonnet")])
+    monkeypatch.setattr(AgentManager, "bot_models", discover)
+    with client_for(settings) as client:
+        url = f"{URL}/models/claude"
+        assert client.get(url).json() == {"models": [{"id": "sonnet", "label": "Sonnet"}]}
+        assert client.get(url, headers={"Authorization": "Bearer read-secret"}).status_code == 403
+        assert client.get(f"{URL}/models/unknown").status_code == 404
+    discover.assert_awaited_once_with("claude")
+    start.assert_not_awaited()
+
+
+def test_vendor_catalog_hides_sdk_errors_and_uninstalled_providers_cannot_create_bots(parts, monkeypatch):
+    settings, start, _ = parts
+    monkeypatch.setattr(AgentManager, "has_bot_provider", lambda _, name: name == "codex")
+    monkeypatch.setattr(AgentManager, "bot_models", AsyncMock(side_effect=RuntimeError("secret SDK error")))
+    with client_for(settings) as client:
+        assert client.get("/api/config").json()["vendor_providers"] == ["codex"]
+        failure = client.get(f"{URL}/models/codex")
+        assert failure.status_code == 502
+        assert "secret" not in failure.text
+        assert client.get(f"{URL}/models/gemini").status_code == 503
+        assert client.post(URL, json=form_for(settings) | {"provider": "gemini"}).status_code == 503
+        assert client.get(URL).json() == {"bots": []}
+    start.assert_not_awaited()
+
+
 def test_create_stop_restart_and_delete_owned_vendor_bot(parts):
     settings, start, stop = parts
     with client_for(settings) as client:
@@ -91,6 +120,26 @@ def test_create_stop_restart_and_delete_owned_vendor_bot(parts):
         assert client.post(f"{URL}/{session_id}/restart").status_code == 404
     assert start.await_count == 2 and stop.await_count == 3
     assert Roles(settings.directory).external_roles() == ()
+
+
+def test_gemini_registers_and_restores_without_workspace_access(parts):
+    settings, start, _ = parts
+    with client_for(settings) as client:
+        form = form_for(settings) | {"provider": "gemini"}
+        del form["workspace"]
+        assert client.post(URL, json=form | {"permission": "full"}).status_code == 400
+        bot = client.post(URL, json=form).json()["bot"]
+        assert bot["provider"] == "gemini"
+        assert bot["online"]
+    roles = Roles(settings.directory)
+    saved = roles.external(bot["id"])
+    assert saved is not None and saved.provider == "gemini"
+    roles.remove_external(saved.session_id)
+    missing = settings.roots[0] / "missing-workspace"
+    roles.add_external(replace(saved, spec=replace(saved.spec, workspace=missing)))
+    with client_for(settings) as client:
+        assert client.get(URL).json() == {"bots": [bot]}
+    assert start.await_count == 2
 
 
 def test_app_restores_only_saved_running_bots(parts):
@@ -140,7 +189,8 @@ async def test_restore_rechecks_workspace_and_isolates_start_failures(parts):
     assert roles.external(failed).running
 
 
-def test_owned_vendor_chat_uses_direct_text_and_persists_its_transcript(parts):
+def test_owned_vendor_chat_uses_direct_text_and_persists_its_transcript(parts, monkeypatch):
+    monkeypatch.setattr(AgentManager, "avatar", lambda _, kind: f"data:image/svg+xml;base64,{kind}")
     settings, _, _ = parts
     backend = FakeBackend()
     with client_for(settings, backend) as client, client.websocket_connect("/api/events") as socket:
@@ -148,6 +198,7 @@ def test_owned_vendor_chat_uses_direct_text_and_persists_its_transcript(parts):
         session_id = client.post(URL, json=form_for(settings)).json()["bot"]["id"]
         [offline] = client.get("/api/threads").json()["threads"]
         assert offline["id"] == session_id and offline["provider"] == "codex" and not offline["online"]
+        assert offline["avatar"] == "data:image/svg+xml;base64,codex"
         client.portal.call(
             lambda: backend.add_peer(
                 session_id, session_id, kind="external", direct=True, workspace=str(settings.roots[0])

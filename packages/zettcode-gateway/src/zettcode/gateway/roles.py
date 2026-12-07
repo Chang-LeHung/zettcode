@@ -10,13 +10,14 @@ import json
 import os
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal, cast
+from typing import Literal, cast, get_args
 
 from .agents import BOT_ID, BotSpec
 from .jsonfile import write_json
 
 ROLE_FILE = "roles.json"
-Provider = Literal["codex", "claude"]
+Provider = Literal["codex", "claude", "gemini"]
+PROVIDERS = get_args(Provider)
 
 
 @dataclass(frozen=True, slots=True)
@@ -39,7 +40,7 @@ class ExternalRole:
             not isinstance(running, bool)
             or not isinstance(session_id, str)
             or not BOT_ID.fullmatch(session_id)
-            or provider not in ("codex", "claude")
+            or provider not in PROVIDERS
             or not isinstance(name, str)
             or not name.strip()
             or "\x00" in name

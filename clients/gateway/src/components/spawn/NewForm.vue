@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from "vue";
+import { computed, onMounted, ref, watch } from "vue";
 import { gateway } from "../../api/gateway";
 import { ApiError } from "../../api/http";
 import { t } from "../../i18n";
@@ -21,7 +21,34 @@ const busy = ref(false);
 const failure = ref("");
 const blankField = ref(false);
 const vendorSelected = computed(() => vendor.provider !== "zettcode");
-const vendorUnavailable = computed(() => vendorSelected.value && settings.data?.allow_full !== true);
+const installed = computed(() => settings.data?.vendor_providers);
+const vendorUnavailable = computed(() => {
+  const provider = vendor.provider;
+  return provider !== "zettcode" && (settings.data?.allow_full !== true || installed.value?.includes(provider) === false);
+});
+
+const models = ref<{ id: string; label: string }[]>([]);
+const modelsLoading = ref(false);
+const modelsError = ref("");
+const modelsAttempt = ref(0);
+
+watch([() => vendor.provider, vendorUnavailable, modelsAttempt], async ([provider, unavailable], _, onCleanup) => {
+  models.value = [];
+  modelsError.value = "";
+  modelsLoading.value = false;
+  if (provider === "zettcode" || unavailable) return;
+  let current = true;
+  onCleanup(() => { current = false; });
+  modelsLoading.value = true;
+  try {
+    const result = await gateway.vendorModels(provider);
+    if (current) models.value = result.models;
+  } catch (error) {
+    if (current) modelsError.value = error instanceof Error ? error.message : String(error);
+  } finally {
+    if (current) modelsLoading.value = false;
+  }
+}, { immediate: true });
 
 onMounted(() => void loadConfig());
 
@@ -29,7 +56,8 @@ async function start(event: SubmitEvent): Promise<void> {
   if (busy.value) return;
   failure.value = "";
   blankField.value = false;
-  const body = rolePayload(draft);
+  const external = vendorPayload(draft, vendor);
+  const body = external ?? rolePayload(draft);
   if (!body) {
     // Native required fields catch empty values; do not send fields that contain only whitespace either.
     const key = (["name", "workspace"] as const).find((field) => !draft[field].trim());
@@ -39,8 +67,7 @@ async function start(event: SubmitEvent): Promise<void> {
     return;
   }
   if (vendorUnavailable.value) return;
-  const external = vendorPayload(draft, vendor);
-  const launch = external ?? body;
+  const launch = body;
   busy.value = true;
   try {
     // Full has no sandbox and no approval. Confirm the settings that will actually run.
@@ -58,7 +85,7 @@ async function start(event: SubmitEvent): Promise<void> {
     ) return;
     if (external) {
       const { bot } = await gateway.createVendorBot(external);
-      rememberWorkspace(external.workspace);
+      if (external.workspace) rememberWorkspace(external.workspace);
       await loadCreatedBot(bot.id);
       toast(t("Bot created"));
       resetDraft();
@@ -112,35 +139,54 @@ function saveTemplate(): void {
           <label class="card-title" for="bot-provider">{{ t("Backend") }}</label>
           <select id="bot-provider" v-model="vendor.provider" name="provider" :disabled="busy" @change="vendor.model = ''; failure = ''">
             <option value="zettcode">ZettCode</option>
-            <option value="codex">Codex</option>
-            <option value="claude">Claude Code</option>
+            <option value="codex" :disabled="installed?.includes('codex') === false">Codex</option>
+            <option value="claude" :disabled="installed?.includes('claude') === false">Claude Code</option>
+            <option value="gemini" :disabled="installed?.includes('gemini') === false">Gemini</option>
           </select>
-          <p v-if="vendorUnavailable" class="card-hint" role="status">
+          <p v-if="installed?.length === 0" class="card-hint" role="status">
+            {{ t("Install the code-agents plugin on the gateway to use vendor bots.") }}
+          </p>
+          <p v-else-if="vendorUnavailable" class="card-hint" role="status">
             {{ settings.data?.allow_full === false ? t("Vendor bots are disabled by --no-full.") : t("Vendor bot availability could not be confirmed.") }}
           </p>
         </div>
         <SpawnTemplates v-if="!vendorSelected" />
         <SpawnExtra />
-        <SpawnWhere />
+        <SpawnWhere v-if="vendor.provider !== 'gemini'" />
         <template v-if="!vendorSelected">
           <SpawnModel />
           <SpawnShell />
         </template>
         <div v-else class="card">
           <label class="card-title" for="vendor-model">{{ t("Model") }}</label>
-          <input id="vendor-model" v-model="vendor.model" name="model" :placeholder="t('Default')" />
-          <label class="card-title" for="vendor-permission">{{ t("Permission") }}</label>
-          <select id="vendor-permission" v-model="vendor.permission" name="permission" aria-describedby="vendor-permission-hint">
-            <option value="read">{{ t("Read") }}</option>
-            <option value="workspace">{{ t("Workspace") }}</option>
-            <option value="full">{{ t("Full") }}</option>
+          <select id="vendor-model" v-model="vendor.model" name="model" :disabled="busy" aria-describedby="vendor-model-hint">
+            <option value="">{{ t("Default") }}</option>
+            <option v-if="vendor.model && !models.some((model) => model.id === vendor.model)" :value="vendor.model">{{ vendor.model }}</option>
+            <option v-for="model in models" :key="model.id" :value="model.id">{{ model.label === model.id ? model.label : `${model.label} (${model.id})` }}</option>
           </select>
-          <p id="vendor-permission-hint" class="card-hint" aria-live="polite">
-            {{ t("Vendor permissions are not the ZettCode sandbox.") }}
-            <template v-if="vendor.provider === 'claude' && vendor.permission === 'read'">
-              {{ t("Claude Code Read uses Plan Mode: private replies work, but group replies are blocked. Choose Workspace if the bot needs to reply in groups.") }}
-            </template>
+          <p id="vendor-model-hint" class="card-hint" role="status">
+            {{ modelsLoading ? t("Loading models…") : modelsError || (vendor.provider !== 'gemini' ? t("Default uses the provider's model configuration on the gateway machine.") : "") }}
           </p>
+          <button v-if="modelsError" type="button" class="btn sm ghost" :disabled="busy" @click="modelsAttempt++">
+            {{ t("Retry loading models") }}
+          </button>
+          <p v-if="vendor.provider === 'gemini'" class="card-hint">
+            {{ t("Gemini is text-only and cannot access files or run commands. Set GEMINI_API_KEY or GOOGLE_API_KEY on the gateway server.") }}
+          </p>
+          <template v-else>
+            <label class="card-title" for="vendor-permission">{{ t("Permission") }}</label>
+            <select id="vendor-permission" v-model="vendor.permission" name="permission" aria-describedby="vendor-permission-hint">
+              <option value="read">{{ t("Read") }}</option>
+              <option value="workspace">{{ t("Workspace") }}</option>
+              <option value="full">{{ t("Full") }}</option>
+            </select>
+            <p id="vendor-permission-hint" class="card-hint" aria-live="polite">
+              {{ t("Vendor permissions are not the ZettCode sandbox.") }}
+              <template v-if="vendor.provider === 'claude' && vendor.permission === 'read'">
+                {{ t("Claude Code Read uses Plan Mode: private replies work, but group replies are blocked. Choose Workspace if the bot needs to reply in groups.") }}
+              </template>
+            </p>
+          </template>
         </div>
         <div v-if="blankField" class="errcard" role="alert">{{ t("Enter text, not just spaces.") }}</div>
         <div v-if="failure" class="errcard" role="alert">

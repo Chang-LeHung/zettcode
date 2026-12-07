@@ -21,13 +21,15 @@ export const vendor = reactive({
 });
 
 export function vendorPayload(form: SpawnForm, choice: typeof vendor): VendorBotForm | null {
-  const common = rolePayload(form);
-  if (!common || choice.provider === "zettcode") return null;
+  const common = choice.provider === "gemini"
+    ? { name: form.name.trim(), workspace: "", system_prompt: form.system_prompt.trim() }
+    : rolePayload(form);
+  if (!common?.name || choice.provider === "zettcode") return null;
   return {
     provider: choice.provider,
     workspace: common.workspace,
     name: common.name,
-    permission: choice.permission,
+    permission: choice.provider === "gemini" ? "read" : choice.permission,
     ...(choice.model.trim() ? { model: choice.model.trim() } : {}),
     ...(common.system_prompt ? { system_prompt: common.system_prompt } : {}),
   };

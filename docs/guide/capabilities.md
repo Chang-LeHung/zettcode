@@ -68,6 +68,6 @@ From your shell, start the gateway and open the address it prints (normally `htt
 zettcode gateway start
 ```
 
-Use **New bot** to choose a name and workspace. Add a **System prompt** if you want the bot to follow specific instructions throughout the conversation. Open its conversation in **Chats** to send messages, or **Logs** to inspect its turns and tools. Only bots created in this gateway have private chats; other connected sessions still appear in **Graph**. The web gateway does not start or restore [Codex and Claude Code sessions](/guide/code-agents).
+Use **New bot** to choose a name and backend. Backends that work on local files also need a workspace. Add a **System prompt** if you want the bot to follow specific instructions throughout the conversation. Open **Chats** to send messages, or **Logs** to inspect ZettCode daemon turns and tools. With the [code-agents plugin](/guide/code-agents), the gateway can also create and restore Codex, Claude Code, and Gemini bots. Other connected sessions still appear in **Graph** without a private chat.
 
 Run `zettcode gateway stop` when you're done with the web interface. It listens locally by default; read the [sign-in and access settings](/guide/gateway#signing-in-and-who-may-use-it) before connecting from another device.

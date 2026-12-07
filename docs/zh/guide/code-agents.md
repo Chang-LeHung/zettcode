@@ -1,4 +1,3 @@
-# Codex 与 Claude Code
+# Codex、Claude Code 与 Gemini
 
-网页网关不再启动或恢复 Codex 与 Claude Code 会话。要在网关里聊天，请点**新建机器人**；机器人由后台 daemon 运行。
-其他已连接的程序仍会出现在[关系图](/zh/guide/gateway#the-graph)中，但不能在网关里与它们私聊。已有的外部智能体配置和对话文件不会被删除。
+在网关所在的机器上安装 `zettcode[code-agents]`，然后在**新建机器人 → 后端**选择 **Codex**、**Claude Code** 或 **Gemini**。凭据、模型和重启说明见[网关指南](/zh/guide/gateway)。网关单独管理这些机器人；旧版外部会话仍会出现在[关系图](/zh/guide/gateway#the-graph)中，但不能在网关中与其私聊。

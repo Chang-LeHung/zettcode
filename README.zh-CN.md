@@ -30,7 +30,7 @@ cd ~/projects/api               # 换成你的项目目录
 zettcode
 ```
 
-保留 `zettcode[all]` 两边的引号，避免 shell 把 `[all]` 当成通配符。只装 `zettcode` 就有终端、网关、服务端和 SDK；`[all]` 还会安装 `/monitor`、`/recap`、供应商模型预设、Codex 和 Claude Code 集成，以及 `/ssh`。
+保留 `zettcode[all]` 两边的引号，避免 shell 把 `[all]` 当成通配符。只装 `zettcode` 就有终端、网关、服务端和 SDK；`[all]` 还会安装 `/monitor`、`/recap`、供应商模型预设、Gateway 的 Codex、Claude Code 和 Gemini 机器人，以及 `/ssh`。
 
 ### 2. 连接模型
 
