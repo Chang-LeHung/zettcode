@@ -283,6 +283,18 @@ class ExternalSession:
         via = VIA_EXTERNAL if self.kind == KIND_EXTERNAL else VIA_AGENT
         return await self._client.send_group(group, text, via=via, mode=mode, hops=hops)
 
+    async def manage_group(self, action: str, name: str, members: list[str] | None = None) -> GroupInfo | None:
+        """Manage a group using this session's membership, not the broker owner's authority."""
+        if self._closed or not self._client.connected:
+            raise ExternalNotConnected("the external session is not connected")
+        return await self._client.manage_group(action, name, members)
+
+    async def history(self, *, with_: str = "", group: str = "", limit: int = 20) -> tuple[list[dict[str, Any]], str]:
+        """Read broker history visible to this session."""
+        if self._closed or not self._client.connected:
+            raise ExternalNotConnected("the external session is not connected")
+        return await self._client.history(with_=with_, group=group, limit=limit)
+
     async def join_group(self, group: str) -> GroupInfo | None:
         """Join a group as the broker's owner; a gateway-managed session uses this, and the broker decides."""
         if self._closed or not self._client.connected:

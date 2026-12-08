@@ -60,6 +60,8 @@ zettcode-tools = { workspace = true }
 zettcode-memory = { workspace = true }
 zettcode-gateway = { workspace = true }
 zettcode-sdk = { workspace = true }
+zettcode-harness = { workspace = true }
+zettcode-harness-claude = { workspace = true }
 zettcode-server = { workspace = true }
 zettcode-tui = { workspace = true }
 zettcode-plugin-api = { workspace = true }
@@ -97,6 +99,8 @@ mypy_path = [
   "packages/zettcode-tui/src",
   "packages/zettcode-broker/src",
   "packages/zettcode-sdk/src",
+  "packages/zettcode-harness/src",
+  "packages/zettcode-harness-claude/src",
   "packages/zettcode-server/src",
   "packages/zettcode-gateway/src",
   "packages/zettcode-app/src",
@@ -131,6 +135,8 @@ files = [
   "packages/zettcode-tui/src",
   "packages/zettcode-broker/src",
   "packages/zettcode-sdk/src",
+  "packages/zettcode-harness/src",
+  "packages/zettcode-harness-claude/src",
   "packages/zettcode-server/src",
   "packages/zettcode-gateway/src",
   "packages/zettcode-app/src",

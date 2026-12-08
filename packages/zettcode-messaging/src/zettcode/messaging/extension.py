@@ -17,8 +17,6 @@ sending a message is not reading.
 
 from __future__ import annotations
 
-import time
-
 from zett_agent.agent import AgentRunContext
 from zett_agent.extensions.base import AgentExtension
 from zett_agent.tools.base import AgentTool, tool
@@ -27,15 +25,13 @@ from zettcode.broker.client import SendError
 from zettcode.broker.protocol import VIA_AGENT
 from zettcode.modes import MODE_STEER, MODES
 
+from .history import format_history
 from .messenger import Messenger
 
 LIST_SESSIONS_TOOL_NAME = "list_sessions"
 SEND_MESSAGE_TOOL_NAME = "send_message"
 MESSAGE_HISTORY_TOOL_NAME = "message_history"
 MANAGE_GROUP_TOOL_NAME = "manage_group"
-
-#: The most characters of one stored message ``message_history`` shows; a longer one is cut, with its length.
-HISTORY_TEXT = 600
 
 #: What a refused send says, by the reason the broker gave, for the ones a model can do something about.
 _ADVICE = {
@@ -222,24 +218,8 @@ class SessionMessagingExtension(AgentExtension):
                 messages, _ = await messenger.history(with_=session, group=group, limit=max(1, min(limit, 100)))
             except SendError as error:
                 raise ValueError(_sentence(error)) from error
-            if not messages:
-                return "No messages yet."
             me = messenger.client.session.session_id if messenger.client.session is not None else ""
-            lines = [f"{len(messages)} message{'s' if len(messages) != 1 else ''}, oldest first:"]
-            for item in messages:
-                sender = item.get("from", {})
-                to = item.get("to", {})
-                who = "you" if sender.get("session_id") == me else f"@{sender.get('handle', '?')}"
-                if to.get("kind") == "group":
-                    where = f"#{to.get('name', '?')}"
-                else:
-                    where = "you" if to.get("session_id") == me else f"@{to.get('handle', '?')}"
-                text = str(item.get("text", ""))
-                if len(text) > HISTORY_TEXT:
-                    text = f"{text[:HISTORY_TEXT]}... [{len(text)} characters]"
-                when = time.strftime("%Y-%m-%d %H:%M", time.localtime(float(item.get("ts", 0))))
-                lines.append(f"[{when}] {who} -> {where}: {text}")
-            return "\n".join(lines)
+            return format_history(messages, me)
 
         return message_history
 

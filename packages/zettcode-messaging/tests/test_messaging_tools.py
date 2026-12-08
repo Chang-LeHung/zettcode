@@ -521,13 +521,15 @@ async def test_the_history_between_two_sessions_is_what_each_said_to_the_other(w
     ctx = await tools_of(world)
     await call(ctx, SEND_MESSAGE_TOOL_NAME, to="bob", message="first question")
     await bob.send(ME, "the answer", hops=0)
+    await bob.send(ME, "x" * 601, hops=0)
 
     text = await call(ctx, MESSAGE_HISTORY_TOOL_NAME, session="bob")
 
     lines = text.splitlines()
-    assert lines[0] == "2 messages, oldest first:"
+    assert lines[0] == "3 messages, oldest first:"
     assert lines[1].endswith("you -> @bob: first question")
     assert lines[2].endswith("@bob -> you: the answer")
+    assert lines[3].endswith("@bob -> you: " + "x" * 600 + "... [601 characters]")
 
 
 async def test_the_history_with_nobody_yet_says_so(world):

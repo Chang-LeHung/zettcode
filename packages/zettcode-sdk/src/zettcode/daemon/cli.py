@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING
 
 from zettcode.table import block, table
 
-from . import HARNESSES, PERMISSIONS, PLUGIN_ARGS_ENV
+from . import EXTERNAL_BACKENDS, HARNESSES, PERMISSIONS, PLUGIN_ARGS_ENV
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from collections.abc import Sequence
@@ -763,7 +763,7 @@ def _run(args: argparse.Namespace) -> int:
     from .run import Options, serve
 
     permission = (
-        args.permission if args.permission is not None else ("deny" if args.harness == "claude-code" else "full")
+        args.permission if args.permission is not None else ("deny" if args.harness in EXTERNAL_BACKENDS else "full")
     )
     options = Options(
         workspace=args.workspace,

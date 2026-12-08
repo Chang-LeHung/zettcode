@@ -718,11 +718,15 @@ async def serve(options: Options) -> int:
 
     if options.parent_session_id is not None and not SESSION_ID.fullmatch(options.parent_session_id):
         return _failed("--parent-session-id needs an exact session id")
-    if options.harness == "claude-code":
-        from .process import SpawnFailed, _check_claude_options, _resume_harness
+    from . import EXTERNAL_BACKENDS
+
+    if backend := EXTERNAL_BACKENDS.get(options.harness):
+        from .external import serve_external
+        from .process import SpawnFailed, _check_external_options, _resume_harness
 
         try:
-            _check_claude_options(
+            _check_external_options(
+                backend.title,
                 options.permission,
                 options.effort,
                 options.compact_percent,
@@ -735,13 +739,10 @@ async def serve(options: Options) -> int:
         except SpawnFailed as error:
             return _failed(str(error))
         try:
-            from .claude import serve_claude
+            harness = backend.load()
         except ModuleNotFoundError as error:
-            if error.name != "claude_agent_sdk":
-                raise
-            return _failed('install Claude Code daemon support with pip install "zettcode[claude-code]"')
-
-        return await serve_claude(options)
+            return _failed(f"{backend.title} support is incomplete ({error}); reinstall ZettCode with its dependencies")
+        return await serve_external(options, harness)
     if options.harness != "zettcode":
         return _failed(f"unsupported daemon harness: {options.harness!r}")
     try:

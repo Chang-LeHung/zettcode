@@ -22,6 +22,8 @@ members = [
     "zettcode-files",
     "zettcode-gateway",
     "zettcode-guidance",
+    "zettcode-harness",
+    "zettcode-harness-claude",
     "zettcode-im",
     "zettcode-instructions",
     "zettcode-jit-harness",
@@ -3068,11 +3070,7 @@ all = [
     { name = "zettcode-models" },
     { name = "zettcode-monitor" },
     { name = "zettcode-recap" },
-    { name = "zettcode-sdk", extra = ["claude-code"] },
     { name = "zettcode-ssh" },
-]
-claude-code = [
-    { name = "zettcode-sdk", extra = ["claude-code"] },
 ]
 code-agents = [
     { name = "zettcode-code-agents" },
@@ -3120,8 +3118,6 @@ requires-dist = [
     { name = "zettcode-recap", marker = "extra == 'all'", editable = "packages/zettcode-recap" },
     { name = "zettcode-recap", marker = "extra == 'recap'", editable = "packages/zettcode-recap" },
     { name = "zettcode-sdk", editable = "packages/zettcode-sdk" },
-    { name = "zettcode-sdk", extras = ["claude-code"], marker = "extra == 'all'", editable = "packages/zettcode-sdk" },
-    { name = "zettcode-sdk", extras = ["claude-code"], marker = "extra == 'claude-code'", editable = "packages/zettcode-sdk" },
     { name = "zettcode-server", editable = "packages/zettcode-server" },
     { name = "zettcode-skills", editable = "packages/zettcode-skills" },
     { name = "zettcode-ssh", marker = "extra == 'all'", editable = "packages/zettcode-ssh" },
@@ -3330,6 +3326,24 @@ dependencies = [
 requires-dist = [
     { name = "zett-agent", specifier = ">=0.3.4,<0.4" },
     { name = "zettcode-engine", editable = "packages/zettcode-engine" },
+]
+
+[[package]]
+name = "zettcode-harness"
+source = { editable = "packages/zettcode-harness" }
+
+[[package]]
+name = "zettcode-harness-claude"
+source = { editable = "packages/zettcode-harness-claude" }
+dependencies = [
+    { name = "claude-agent-sdk" },
+    { name = "zettcode-harness" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "claude-agent-sdk", specifier = ">=0.2.190,<0.3" },
+    { name = "zettcode-harness", editable = "packages/zettcode-harness" },
 ]
 
 [[package]]
@@ -3577,6 +3591,8 @@ dependencies = [
     { name = "zettcode-engine" },
     { name = "zettcode-files" },
     { name = "zettcode-guidance" },
+    { name = "zettcode-harness" },
+    { name = "zettcode-harness-claude" },
     { name = "zettcode-instructions" },
     { name = "zettcode-jit-harness" },
     { name = "zettcode-mcp" },
@@ -3589,14 +3605,8 @@ dependencies = [
     { name = "zettcode-truncation" },
 ]
 
-[package.optional-dependencies]
-claude-code = [
-    { name = "claude-agent-sdk" },
-]
-
 [package.metadata]
 requires-dist = [
-    { name = "claude-agent-sdk", marker = "extra == 'claude-code'", specifier = ">=0.2.190,<0.3" },
     { name = "httpx", specifier = ">=0.27,<1" },
     { name = "zett-agent", specifier = ">=0.3.4,<0.4" },
     { name = "zettcode-ask-user", editable = "packages/zettcode-ask-user" },
@@ -3604,6 +3614,8 @@ requires-dist = [
     { name = "zettcode-engine", editable = "packages/zettcode-engine" },
     { name = "zettcode-files", editable = "packages/zettcode-files" },
     { name = "zettcode-guidance", editable = "packages/zettcode-guidance" },
+    { name = "zettcode-harness", editable = "packages/zettcode-harness" },
+    { name = "zettcode-harness-claude", editable = "packages/zettcode-harness-claude" },
     { name = "zettcode-instructions", editable = "packages/zettcode-instructions" },
     { name = "zettcode-jit-harness", editable = "packages/zettcode-jit-harness" },
     { name = "zettcode-mcp", editable = "packages/zettcode-mcp" },

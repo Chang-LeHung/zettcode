@@ -927,24 +927,31 @@ def test_claude_rejects_unsupported_spawn_options_before_launch(home, monkeypatc
 
 
 async def test_claude_run_dispatches_before_constructing_a_zettcode_client(home, monkeypatch):
-    import sys
-    from types import ModuleType
-
-    from zettcode.daemon import run
+    from zettcode.daemon import external, run
 
     options = Options(workspace=home, token="t", harness="claude-code", permission="deny")
 
-    async def serve_claude(got):
-        assert got is options
+    async def serve_external(got, harness):
+        assert got is options and harness.id == options.harness
         return 42
 
-    fake = ModuleType("zettcode.daemon.claude")
-    monkeypatch.setattr(fake, "serve_claude", serve_claude, raising=False)
-    monkeypatch.setitem(sys.modules, fake.__name__, fake)
+    monkeypatch.setattr(external, "serve_external", serve_external)
     monkeypatch.setattr(run, "_client", lambda _: pytest.fail("constructed a ZettCode client"))
     assert await run.serve(replace(options, parent_session_id="invalid parent")) == run.EXIT_UNUSABLE
     assert await run.serve(replace(options, permission="full")) == run.EXIT_UNUSABLE
     assert await run.serve(options) == 42
+
+
+async def test_missing_external_dependency_is_reported_as_a_start_error(home, monkeypatch, capsys):
+    from zettcode.daemon import EXTERNAL_BACKENDS, ExternalBackend, run
+
+    def unavailable():
+        raise ModuleNotFoundError("No module named 'claude_agent_sdk'")
+
+    monkeypatch.setitem(EXTERNAL_BACKENDS, "claude-code", ExternalBackend("Claude Code", unavailable))
+    options = Options(workspace=home, token="t", harness="claude-code", permission="deny")
+    assert await run.serve(options) == run.EXIT_UNUSABLE
+    assert "reinstall ZettCode with its dependencies" in capsys.readouterr().err
 
 
 def test_claude_record_update_and_delete_do_not_touch_zettcode_storage(home):

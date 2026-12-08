@@ -97,6 +97,30 @@ async def test_a_claude_harness_survives_status_relay_and_history_without_changi
     assert "harness" not in messages[1]["to"]
 
 
+async def test_external_session_manages_and_reads_groups_as_a_member(host):
+    inbox = Inbox()
+    other = await sender(host, inbox)
+    async with ExternalSession(A, "Claude", directory=host.directory, kind="zettcode", harness="claude-code") as bot:
+        await eventually(lambda: bot.handle)
+        await other.manage_group("create", "private")
+        with pytest.raises(SendError) as refused:
+            await bot.manage_group("add", "private", [A])
+        assert refused.value.reason == "denied"
+        with pytest.raises(SendError) as refused:
+            await bot.history(group="private")
+        assert refused.value.reason == "denied"
+
+        group = await bot.manage_group("create", "review", [B])
+        assert group is not None and set(group.members) == {A, B}
+        await bot.send_group("review", "group conversation")
+        await bot.send(B, "direct conversation")
+        group_messages, _ = await bot.history(group="review")
+        direct_messages, _ = await bot.history(with_=B)
+        assert [item["text"] for item in group_messages] == ["group conversation"]
+        assert [item["text"] for item in direct_messages] == ["direct conversation"]
+        assert await bot.manage_group("delete", "review") is None
+
+
 async def test_a_string_from_a_handler_is_sent_back(host):
     async def handle(message: Incoming) -> str:
         return f"echo: {message.text}"

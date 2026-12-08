@@ -1,0 +1,452 @@
+"""Host an external conversation as a broker daemon; no vendor SDK types cross this boundary."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import time
+from collections import deque
+from collections.abc import Mapping
+from dataclasses import replace
+from typing import TYPE_CHECKING
+from uuid import UUID, uuid4
+
+from zettcode.broker.external import ExternalError, ExternalSession
+from zettcode.broker.models import Incoming, Receipt, SendError
+from zettcode.broker.protocol import KIND_ZETTCODE, MAX_TEXT
+from zettcode.engine.storage.layout import claim_workspace, find_workspace
+from zettcode.harness import (
+    AssistantText,
+    Conversation,
+    Harness,
+    HarnessUnavailable,
+    Image,
+    OpenOptions,
+    Prompt,
+    Tool,
+    ToolActivity,
+    ToolResult,
+    TurnEnd,
+)
+from zettcode.messaging.history import format_history
+from zettcode.messaging.relayed import Relayed
+from zettcode.modes import MODE_STEER, MODES
+from zettcode.sdk.external_history import ExternalHistory
+from zettcode.sdk.types import DIRECT_EMPTY, DIRECT_FAILED, DIRECT_UNFINISHED
+
+from .run import BEAT_SECONDS, EXIT_OK, MAX_WAITING, _failed, _stop_on_signals
+from .state import Registry, State
+
+if TYPE_CHECKING:
+    from .run import Options
+
+
+def history_for(registry: Registry, workspace: str, session_id: str) -> ExternalHistory:
+    # Keep the conversation separate from the process record, including when a record is killed.
+    if str(UUID(session_id)) != session_id:
+        raise ValueError("external daemon history needs the daemon's exact UUID")
+    folder = find_workspace(registry.root / "external-history", workspace)
+    return ExternalHistory((folder / f"{session_id}.sqlite3").absolute())
+
+
+class ExternalDaemon:
+    """One broker identity, a bounded priority inbox and one external conversation."""
+
+    def __init__(self, options: Options, session_id: str, harness: Harness) -> None:
+        self.options = options
+        self.harness = harness
+        registry = Registry()
+        self.record = registry.record(options.workspace, session_id, create=True)
+        self.history = history_for(registry, str(options.workspace), session_id)
+        title = options.title or options.name or harness.title
+        self.broker = ExternalSession(
+            session_id,
+            title,
+            workspace=str(options.workspace),
+            kind=KIND_ZETTCODE,
+            harness=harness.id,
+            direct=True,
+            on_message=self.take,
+        )
+        self.initial = State(
+            session_id=session_id,
+            workspace=str(options.workspace),
+            pid=os.getpid(),
+            status="starting",
+            token=options.token,
+            started_at=time.time(),
+            model=options.model,
+            title=title,
+            name=options.name,
+            permission="deny",
+            system_prompt=options.system_prompt,
+            parent_session_id=options.parent_session_id,
+            harness=harness.id,
+        )
+        self.stopping = asyncio.Event()
+        self.stream_failed = False
+        self.accepting = False
+        self.ready = asyncio.Event()
+        self.steer = asyncio.Event()
+        self.priority: deque[Incoming] = deque()
+        self.followups: deque[Incoming] = deque()
+        self.active: Incoming | None = None
+
+    def take(self, message: Incoming) -> Receipt:
+        if self.stopping.is_set() or self.stream_failed:
+            return Receipt(False, "this daemon is stopping")
+        if not self.accepting:
+            return Receipt(False, "this daemon is still starting", busy=True)
+        if len(self.priority) + len(self.followups) >= MAX_WAITING:
+            return Receipt(False, "this daemon's inbox is full", busy=True)
+        busy = self.active is not None or self.ready.is_set()
+        if message.mode == MODE_STEER and busy:
+            self.priority.append(message)
+            if self.active is not None:
+                self.steer.set()
+        else:
+            self.followups.append(message)
+        self.ready.set()
+        return Receipt(True, disposition="queued" if busy else "started")
+
+    def tools(self) -> tuple[Tool, ...]:
+        async def list_sessions(_args: Mapping[str, object]) -> ToolResult:
+            return ToolResult(json.dumps([peer.to_wire() for peer in self.broker.roster]))
+
+        async def list_groups(_args: Mapping[str, object]) -> ToolResult:
+            return ToolResult(json.dumps([group.name for group in self.broker.groups]))
+
+        async def send_message(args: Mapping[str, object]) -> ToolResult:
+            target, group = args.get("to", ""), args.get("group", "")
+            text, mode = args.get("message", ""), args.get("mode", MODE_STEER)
+            if (
+                not isinstance(target, str)
+                or not isinstance(group, str)
+                or not isinstance(text, str)
+                or not isinstance(mode, str)
+                or bool(target.strip()) == bool(group.strip())
+                or not text.strip()
+                or mode not in MODES
+            ):
+                return ToolResult("Provide exactly one of to/group, a nonblank message, and steer or followup.", True)
+            if self.stopping.is_set() or self.active is None:
+                return ToolResult("No active turn.", True)
+            try:
+                if group.strip():
+                    sent = await self.broker.send_group(
+                        group.strip().removeprefix("#"), text, mode=mode, hops=self.active.hops
+                    )
+                    return ToolResult(
+                        json.dumps(
+                            {
+                                "delivered": [(peer.handle, disposition) for peer, disposition in sent.delivered],
+                                "failed": sent.failed,
+                            }
+                        )
+                    )
+                delivery = await self.broker.send(target.strip(), text, mode=mode, hops=self.active.hops)
+                return ToolResult(f"{delivery.to.handle}: {delivery.disposition}")
+            except (ExternalError, SendError) as error:
+                return ToolResult(str(error), True)
+
+        async def message_history(args: Mapping[str, object]) -> ToolResult:
+            session, group, limit = args.get("session", ""), args.get("group", ""), args.get("limit", 20)
+            if not isinstance(session, str) or not isinstance(group, str) or type(limit) is not int:
+                return ToolResult("Provide session/group names as strings and limit as an integer.", True)
+            if session and group:
+                return ToolResult("Give 'session' or 'group', not both.", True)
+            try:
+                messages, _ = await self.broker.history(with_=session, group=group, limit=max(1, min(limit, 100)))
+            except (ExternalError, SendError) as error:
+                return ToolResult(str(error), True)
+            return ToolResult(format_history(messages, self.initial.session_id))
+
+        actions = ("create", "add", "remove", "leave", "delete")
+
+        async def manage_group(args: Mapping[str, object]) -> ToolResult:
+            action, group, members = args.get("action"), args.get("group"), args.get("members", "")
+            if not isinstance(action, str) or action not in actions or not isinstance(group, str) or not group.strip():
+                return ToolResult("Provide a valid action and a group name.", True)
+            if not isinstance(members, str):
+                return ToolResult("Provide members as comma-separated session names or ids.", True)
+            names = [part.strip() for part in members.split(",") if part.strip()]
+            try:
+                found = await self.broker.manage_group(action, group, names)
+            except (ExternalError, SendError) as error:
+                return ToolResult(str(error), True)
+            if found is None:
+                return ToolResult(f"Group #{group.lstrip('#').lower()} no longer exists.")
+            roster = {peer.session_id: peer.handle for peer in self.broker.roster}
+            who = ", ".join(roster.get(member, f"{member[:8]} (offline)") for member in found.members)
+            return ToolResult(f"Group #{found.name} has {len(found.members)} members: {who}.")
+
+        return (
+            Tool("list_sessions", "List the sessions reachable through the local ZettCode broker.", {}, list_sessions),
+            Tool("list_groups", "List the broker group chats you belong to.", {}, list_groups),
+            Tool(
+                "send_message",
+                "Send to one session or group. Steer (default) changes a busy recipient's task; followup waits.",
+                {
+                    "type": "object",
+                    "properties": {
+                        "to": {"type": "string"},
+                        "group": {"type": "string"},
+                        "message": {"type": "string"},
+                        "mode": {"enum": list(MODES), "default": MODE_STEER},
+                    },
+                    "required": ["message"],
+                    "additionalProperties": False,
+                },
+                send_message,
+            ),
+            Tool(
+                "message_history",
+                "Read your broker messages with one session or in a group. Omit both for your recent messages.",
+                {
+                    "type": "object",
+                    "properties": {
+                        "session": {"type": "string"},
+                        "group": {"type": "string"},
+                        "limit": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20},
+                    },
+                    "additionalProperties": False,
+                },
+                message_history,
+            ),
+            Tool(
+                "manage_group",
+                "Create a group, add/remove members, leave, or delete. Members are comma-separated session names or IDs.",
+                {
+                    "type": "object",
+                    "properties": {
+                        "action": {"enum": list(actions)},
+                        "group": {"type": "string"},
+                        "members": {"type": "string"},
+                    },
+                    "required": ["action", "group"],
+                    "additionalProperties": False,
+                },
+                manage_group,
+            ),
+        )
+
+    def mark(self, status: str, *, starting: bool = False) -> None:
+        def update(current: State | None) -> State:
+            if starting:
+                if self.record.is_live(current):
+                    raise RuntimeError(f"the {self.harness.title} daemon is already running or starting")
+                if current is not None and current.remove:
+                    raise RuntimeError("a kill is removing this daemon record; finish the kill before resuming")
+                if current is not None and current.harness != self.harness.id:
+                    raise RuntimeError("the daemon record belongs to another harness")
+                state = self.initial
+            else:
+                if current is None or current.token != self.options.token:
+                    raise RuntimeError(f"the {self.harness.title} daemon record was replaced")
+                state = current
+            self.record.beat()
+            return replace(
+                state,
+                status=status,
+                broker=self.broker.connected,
+                work_started_at=(state.work_started_at or time.time()) if status == "working" else None,
+            )
+
+        self.record.change(update, wait=0)
+        if self.record.state is not None and self.record.state.title:
+            self.broker.title = self.record.state.title
+
+    async def heartbeat(self) -> None:
+        while not self.stopping.is_set():
+            await asyncio.sleep(BEAT_SECONDS)
+            if not self.stopping.is_set():
+                if self.accepting:
+                    await self.report("working" if self.active is not None else "idle")
+                else:
+                    self.refresh("starting")
+
+    def refresh(self, status: str) -> None:
+        try:
+            self.mark(status)
+        except OSError as error:
+            self.record.log(f"could not refresh daemon state: {error}")
+
+    async def report(self, status: str) -> None:
+        self.refresh(status)
+        await self.broker.set_status(status)
+
+    async def tell(self, message: Incoming, text: str) -> None:
+        try:
+            if not message.sender.session_id.startswith("external:"):
+                await self.broker.reply(message, text[:MAX_TEXT])
+        except (ExternalError, SendError) as error:
+            self.record.log(f"could not reply to {message.sender.handle}: {error}")
+
+    async def work(self, conversation: Conversation) -> None:
+        title = self.harness.title
+        while not self.stopping.is_set():
+            await self.ready.wait()
+            self.active = message = (self.priority or self.followups).popleft()
+            self.steer.clear()
+            if not self.priority and not self.followups:
+                self.ready.clear()
+            await self.report("working")
+            self.record.log(f"turn from {message.sender.handle} ({message.via})")
+            try:
+                result, interrupted = await self.turn(conversation, message)
+                if result.conversation_closed:
+                    self.stream_failed = True
+                if interrupted:
+                    self.record.log("turn interrupted")
+                    if message.direct:
+                        await self.tell(message, DIRECT_UNFINISHED)
+                elif result.error is not None:
+                    self.record.log(f"{title} turn failed: {result.error}")
+                    await self.tell(message, f"{DIRECT_FAILED}{result.error}"[:500])
+                elif message.direct:
+                    await self.tell(message, result.text or DIRECT_EMPTY)
+                if result.conversation_closed:
+                    await self.fail_pending(result.error or f"{title} closed the conversation")
+                    return
+            except Exception as error:  # noqa: BLE001 - unsafe to continue after a stream or history failure
+                self.stream_failed = True
+                self.record.log(f"{title} stream failed: {type(error).__name__}: {error}")
+                reason = str(error) if isinstance(error, HarnessUnavailable) else f"{title} connection lost"
+                advice = (
+                    "; resume the daemon to retry."
+                    if not isinstance(error, HarnessUnavailable) or error.kind == "connection"
+                    else "; resolve the problem before resuming the daemon."
+                )
+                await self.tell(message, f"{DIRECT_FAILED}{reason.rstrip('.')}{advice}"[:500])
+                await self.fail_pending(reason)
+                return
+            finally:
+                self.active = None
+            if not self.ready.is_set():
+                await self.report("idle")
+
+    async def fail_pending(self, reason: str) -> None:
+        for pending in (*self.priority, *self.followups):
+            await self.tell(pending, f"{DIRECT_FAILED}Message not run: {reason}"[:500])
+
+    async def turn(self, conversation: Conversation, message: Incoming) -> tuple[TurnEnd, bool]:
+        visible = Prompt(message.text, tuple(Image(**image.to_wire()) for image in message.images))
+        prompt = visible
+        if not message.direct:
+            relayed = Relayed(
+                message.sender.session_id,
+                message.sender.handle,
+                message.text,
+                message.via,
+                message.hops,
+                group=message.group,
+            )
+            prompt = Prompt(relayed.framed())
+        number = self.history.begin(visible, sender=message.sender.handle, via=message.via, group=message.group)
+        result = asyncio.create_task(self.read_turn(conversation, prompt, number))
+        timeout = self.harness.capabilities.interrupt_timeout
+        steer = asyncio.create_task(self.steer.wait()) if timeout is not None else None
+        tasks = (steer, result) if steer is not None else (result,)
+        try:
+            interrupted = False
+            if timeout is not None:
+                await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+                if not result.done():
+                    await asyncio.wait_for(conversation.interrupt(), timeout)
+                    interrupted = True
+                    await asyncio.wait_for(asyncio.shield(result), timeout)
+            end = await result
+            interrupted |= end.interrupted
+            self.history.set_resume_handle(conversation.resume_handle)
+            detail = {"error_kind": end.error_kind} if end.error_kind is not None else {}
+            self.history.append(number, "end", text=end.text, error=end.error, interrupted=interrupted, **detail)
+            return end, interrupted
+        finally:
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    async def read_turn(self, conversation: Conversation, prompt: Prompt, number: int) -> TurnEnd:
+        end = None
+        async for event in conversation.turn(prompt):
+            if end is not None:
+                raise RuntimeError("external harness emitted an event after its terminal result")
+            if isinstance(event, AssistantText):
+                self.history.append(number, "assistant", text=event.text)
+            elif isinstance(event, ToolActivity):
+                self.history.append(number, "tool", name=event.name)
+            elif isinstance(event, TurnEnd):
+                end = event
+        if end is None:
+            raise RuntimeError("external harness closed its stream without a result")
+        return end
+
+
+async def serve_external(options: Options, harness: Harness) -> int:
+    session_id = str(uuid4()) if options.session is None else options.session
+    try:
+        if str(UUID(session_id)) != session_id or options.parent_session_id == session_id:
+            return _failed(f"invalid {harness.title} session or parent id")
+    except ValueError:
+        return _failed(f"{harness.title} resume needs the daemon's exact UUID")
+    if options.permission != "deny":
+        return _failed(f"{harness.title} daemons only support --permission deny")
+    daemon = ExternalDaemon(options, session_id, harness)
+    _stop_on_signals(daemon.stopping)
+    beat = None
+    try:
+        daemon.mark("starting", starting=True)
+        beat = asyncio.create_task(daemon.heartbeat())
+        claim_workspace(daemon.history.path.parent, options.workspace)
+        daemon.history.initialize(session_id, harness.id, options.model)
+        instructions = (
+            "Use the ZettCode broker tools for messages to other sessions. Do not send unsolicited acknowledgments."
+        )
+        if options.system_prompt:
+            instructions += "\n\n" + options.system_prompt
+        opening = OpenOptions(
+            session_id,
+            options.workspace,
+            options.model,
+            instructions,
+            resuming=options.session is not None,
+            resume_handle=daemon.history.resume_handle(),
+            tools=daemon.tools(),
+            has_turns=daemon.history.has_turns(),
+        )
+        async with daemon.broker, harness.open(opening) as conversation:
+            if daemon.stopping.is_set():
+                return EXIT_OK
+            daemon.history.set_resume_handle(conversation.resume_handle)
+            daemon.mark("idle")
+            daemon.accepting = True
+            worker = asyncio.create_task(daemon.work(conversation))
+            stop = asyncio.create_task(daemon.stopping.wait())
+            try:
+                await asyncio.wait((worker, beat, stop), return_when=asyncio.FIRST_COMPLETED)
+                for task in (worker, beat):
+                    if task.done():
+                        task.result()
+                if not daemon.stopping.is_set():
+                    return _failed(
+                        f"{harness.title} daemon stopped after losing its conversation stream; resume it to retry"
+                    )
+            finally:
+                daemon.stopping.set()
+                for pending in (worker, beat, stop):
+                    pending.cancel()
+                await asyncio.gather(worker, beat, stop, return_exceptions=True)
+        return EXIT_OK
+    except HarnessUnavailable as error:
+        daemon.record.log(f"{harness.title} unavailable ({error.kind}): {error}")
+        return _failed(str(error))
+    except Exception as error:  # noqa: BLE001 - report where the daemon controller reads failures
+        daemon.record.log(f"{harness.title} daemon: {type(error).__name__}: {error}")
+        return _failed(str(error))
+    finally:
+        if beat is not None:
+            beat.cancel()
+            await asyncio.gather(beat, return_exceptions=True)
+        daemon.record.end_owned_beat(options.token)

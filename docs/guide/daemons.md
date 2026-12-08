@@ -63,22 +63,26 @@ and carry on by hand.
 ## Run a Claude Code daemon
 
 ```bash
-pip install 'zettcode[claude-code]'
+pip install zettcode
 zettcode daemon spawn --harness claude-code --name claude
 ```
 
 The default harness is `zettcode`. `claude-code` uses the Claude Agent SDK and Claude Code's own authentication and
 conversation store. Pass a Claude model name with `--model`, or omit it for Claude Code's default. This harness only
 supports `--permission deny` (its default): it gets broker messaging tools, not Claude Code's built-in shell or file
-tools. ZettCode's reasoning and compaction settings don't apply.
+tools. It can list sessions and groups, send messages, read its broker message history, and manage groups it belongs
+to or creates. ZettCode's reasoning and compaction settings don't apply.
 
 Both harnesses can message each other. `/hub` shows the harness type. When Claude Code is busy, `followup` waits and
 `steer` interrupts the current turn, then runs the new message first in the same conversation. Interrupting does not
 undo actions that already happened.
 
 Stop a Claude Code daemon and run `zettcode daemon spawn --resume <id>` to resume it; the daemon record remembers
-its harness. `zettcode resume` does not open Claude Code transcripts, and deleting a daemon record does not delete the
-Claude Code transcript.
+its harness. ZettCode also saves the visible conversation locally, separately from Claude Code's resume data. Deleting
+the daemon record does not delete either copy of the history. The ZettCode copy is under
+`~/.zettcode/daemon/external-history/` (under `$ZETTCODE_DAEMON_DIR` if set). There is no built-in viewer for it yet;
+`zettcode resume` does not open external sessions. Keep the local copy: it lets ZettCode detect when a previous turn's
+Claude transcript is missing. If both copies are removed, resuming may start with no prior context.
 
 ## Give it a role
 
