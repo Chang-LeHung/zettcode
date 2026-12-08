@@ -1,8 +1,7 @@
 """What the daemons leave on disk: the folder each one records itself in, and the registry of those folders.
 
-A daemon's conversation is an ordinary session, so it is stored where every session is
-(``~/.zettcode/sessions/<workspace>/<session-id>/`` where the layout is that of the session store); nothing here
-duplicates it. This module owns the other half — the process:
+A daemon's conversation is stored by its harness: ZettCode uses the session store, while Claude Code keeps its
+own transcript. This module owns the process record, not the conversation:
 
     ~/.zettcode/daemon/<workspace path, levels joined with ->/
     ├── workspace.txt                 <- the path the folder belongs to, as the session store writes it
@@ -29,6 +28,8 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from zettcode.filelock import SingletonLock
+
+from . import HARNESSES
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from collections.abc import Callable
@@ -167,6 +168,8 @@ class State:
     work_started_at: float | None = None
     #: Explicit broker-session attachment, independent of the conversation's storage lineage.
     parent_session_id: str | None = None
+    #: The harness that owns the conversation. Older records are ZettCode sessions.
+    harness: str = "zettcode"
 
     @classmethod
     def load(cls, folder: Path) -> State | None:
@@ -214,7 +217,7 @@ class State:
 
                 if state.parent_session_id == state.session_id or not SESSION_ID.fullmatch(state.parent_session_id):
                     return None
-            if state.permission not in (None, "deny", "safe", "full"):
+            if state.harness not in HARNESSES or state.permission not in (None, "deny", "safe", "full"):
                 return None
             if type(state.keep) is not bool or type(state.remove) is not bool:
                 return None
@@ -313,7 +316,11 @@ class Record:
         A pid alone is not enough: pids are reused, and a daemon that wedged now holds a file forever. The heartbeat
         is the part a wedged process stops writing, so both have to say yes.
         """
-        if self.state is None or self.state.pid <= 0 or not pid_runs(self.state.pid):
+        return self.is_live(self.state)
+
+    def is_live(self, state: State | None) -> bool:
+        """Check the supplied state against the current heartbeat rather than the snapshot taken at construction."""
+        if state is None or state.pid <= 0 or not pid_runs(state.pid):
             return False
         try:
             age = time.time() - (self.folder / BEAT_FILE).stat().st_mtime
@@ -375,6 +382,18 @@ class Record:
             (self.folder / BEAT_FILE).unlink()
         except OSError:
             pass
+
+    def end_owned_beat(self, token: str) -> None:
+        """Clear this process's heartbeat without racing a new owner of the record."""
+        lock = SingletonLock(self.folder / STATE_LOCK)
+        if not lock.acquire(wait=STATE_LOCK_WAIT):
+            return
+        try:
+            current = State.load(self.folder)
+            if current is not None and current.token == token:
+                self.end_beat()
+        finally:
+            lock.release()
 
     def beating(self) -> bool:
         """Return whether a heartbeat file is there to be read, whatever its age."""

@@ -5,6 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from zettcode.modes import MODE_STEER
+from zettcode.wire import HARNESS_ZETTCODE
 
 from .protocol import KIND_ZETTCODE, ImageData, PeerInfo
 
@@ -24,6 +25,7 @@ class SessionInfo:
     direct: bool = False
     work_started_at: float | None = None
     started_at: float | None = None
+    harness: str = HARNESS_ZETTCODE
 
 
 @dataclass(frozen=True, slots=True)

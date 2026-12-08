@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING
 
 from zettcode.table import block, table
 
-from . import PERMISSIONS, PLUGIN_ARGS_ENV
+from . import HARNESSES, PERMISSIONS, PLUGIN_ARGS_ENV
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from collections.abc import Sequence
@@ -109,7 +109,10 @@ def _build_parser(
         help="directory the daemon works in (default: the current directory)",
     )
     spawn.add_argument(
-        "--model", metavar="NAME", default=None, help="the model to run on (default: the first configured)"
+        "--harness", choices=HARNESSES, help="the session harness (default: zettcode, or the saved harness on resume)"
+    )
+    spawn.add_argument(
+        "--model", metavar="NAME", default=None, help="the model to run on (default: the harness default)"
     )
     spawn.add_argument(
         "--effort",
@@ -134,10 +137,9 @@ def _build_parser(
         "--permission",
         metavar="LEVEL",
         choices=PERMISSIONS,
-        default="full",
         help=(
-            "shell level it runs at: safe puts every command in a sandbox, deny allows none (default: full). "
-            "There is no ask: nobody is there to answer"
+            "shell level it runs at: safe puts every command in a sandbox, deny allows none. "
+            "Defaults to full for ZettCode; Claude Code accepts only deny and defaults to it."
         ),
     )
     spawn.add_argument(
@@ -184,8 +186,8 @@ def _build_parser(
         "kill",
         help="stop daemons by session id, and remove their records",
         description=(
-            "Stop each daemon named and remove its record; the session itself stays, so `zettcode resume ID` "
-            "opens the conversation afterwards. A daemon in the middle of a turn is not stopped without --force."
+            "Stop each daemon named and remove its record without deleting its conversation. "
+            "A daemon in the middle of a turn is not stopped without --force."
         ),
     )
     kill.add_argument("session", metavar="SESSION", nargs="+", help="the session id `daemon list` shows")
@@ -194,10 +196,10 @@ def _build_parser(
 
     delete = commands.add_parser(
         "delete",
-        help="remove daemons for good: the record and the conversation, which cannot be brought back",
+        help="remove daemon records and their ZettCode conversations",
         description=(
-            "Delete each daemon named, and the session it ran. This cannot be undone. A daemon that is running is "
-            "refused: stop it first."
+            "Delete each daemon record and, for ZettCode daemons, its stored conversation. Claude Code transcripts "
+            "are not deleted. A daemon that is running is refused: stop it first."
         ),
     )
     delete.add_argument("session", metavar="SESSION", nargs="+", help="the session id `daemon list` shows")
@@ -288,7 +290,8 @@ def _build_parser(
     run.add_argument("--compact", type=_compact_percent, help=argparse.SUPPRESS)
     run.add_argument("--name", default=None, help=argparse.SUPPRESS)
     run.add_argument("--title", default=None, help=argparse.SUPPRESS)
-    run.add_argument("--permission", default="full", choices=PERMISSIONS, help=argparse.SUPPRESS)
+    run.add_argument("--harness", default="zettcode", choices=HARNESSES, help=argparse.SUPPRESS)
+    run.add_argument("--permission", choices=PERMISSIONS, help=argparse.SUPPRESS)
     run.add_argument("--system", default=None, help=argparse.SUPPRESS)
     run.add_argument("--parent-session-id", default=None, help=argparse.SUPPRESS)
     if not with_plugins:
@@ -315,18 +318,21 @@ def daemon_program(argv: Sequence[str] | None = None) -> int:
         return _models(args.workspace, args.json)
     if args.command == "spawn":
         plugin_values: dict[str, dict[str, object]] = {}
+        saved_state = None
         if args.resume:
             from .state import Registry
 
-            saved = Registry().find(args.resume)
-            if saved is not None and saved.state is not None and saved.state.plugin_arguments is not None:
-                plugin_values = {origin: dict(table) for origin, table in saved.state.plugin_arguments.items()}
+            saved = Registry().find(args.resume.strip())
+            saved_state = saved.state if saved is not None else None
+            if saved_state is not None and saved_state.plugin_arguments is not None:
+                plugin_values = {origin: dict(table) for origin, table in saved_state.plugin_arguments.items()}
+        harness = args.harness or (saved_state.harness if saved_state is not None else "zettcode")
         for origin, option, key in plugin_added:
             if hasattr(args, key):
                 plugin_values.setdefault(origin, {})[option.dest] = getattr(args, key)
-            elif not args.resume:
+            elif harness == "zettcode" and not args.resume:
                 plugin_values.setdefault(origin, {})[option.dest] = option.default
-        return _spawn(args, plugin_values if plugin_values or not args.resume else None)
+        return _spawn(args, harness, plugin_values if plugin_values or not args.resume else None)
     if args.command == "update":
         return _update(args)
     if args.command == "prompt":
@@ -373,6 +379,7 @@ def _entry(record: Record) -> list[str]:
         ("name", state.name or "-"),
         ("title", state.title or "-"),
         ("workspace", _short_path(state.workspace)),
+        ("harness", state.harness),
         ("model", f"{state.model or '?'}" + (f" · effort {state.effort}" if state.effort else "")),
         ("context", _context_cell(state)),
         ("input", _tokens_cell(state.input_tokens)),
@@ -431,6 +438,7 @@ def _record_json(record: Record) -> dict[str, object]:
         "session": record.session_id,
         "name": state.name if state is not None else None,
         "workspace": state.workspace if state is not None else None,
+        "harness": state.harness if state is not None else None,
         "model": state.model if state is not None else None,
         "effort": state.effort if state is not None else None,
         "permission": state.permission if state is not None else None,
@@ -452,7 +460,7 @@ def _record_json(record: Record) -> dict[str, object]:
     }
 
 
-def _spawn(args: argparse.Namespace, plugin_arguments: dict[str, dict[str, object]] | None) -> int:
+def _spawn(args: argparse.Namespace, harness: str, plugin_arguments: dict[str, dict[str, object]] | None) -> int:
     """Start one daemon, wait until it can be messaged, and print what to do with it."""
     from zettcode.sdk.daemons import default_effort
 
@@ -464,8 +472,9 @@ def _spawn(args: argparse.Namespace, plugin_arguments: dict[str, dict[str, objec
             model=args.model,
             # Nobody named a level: the middle of what this model takes, so the daemon reasons as much as the
             # provider is willing to by default instead of the model's own (often the cheapest) setting.
-            effort=args.effort or default_effort(args.model) or None,
+            effort=(args.effort or default_effort(args.model) or None) if harness == "zettcode" else args.effort,
             resume=args.resume,
+            harness=args.harness,
             name=args.name,
             title=args.title,
             permission=args.permission,
@@ -486,6 +495,7 @@ def _spawn(args: argparse.Namespace, plugin_arguments: dict[str, dict[str, objec
         return EXIT_OK
     print(f"session  {record.session_id}")
     if state is not None:
+        print(f"harness  {state.harness}")
         if state.parent_session_id is not None:
             print(f"parent   {state.parent_session_id}")
         if state.name:
@@ -652,6 +662,7 @@ def _update(args: argparse.Namespace) -> int:
     state = updated.state
     print(f"session  {updated.session_id}")
     if state is not None:
+        print(f"harness  {state.harness}")
         if state.parent_session_id is not None:
             print(f"parent   {state.parent_session_id}")
         print(f"name     {state.name or '-'}")
@@ -751,6 +762,9 @@ def _run(args: argparse.Namespace) -> int:
 
     from .run import Options, serve
 
+    permission = (
+        args.permission if args.permission is not None else ("deny" if args.harness == "claude-code" else "full")
+    )
     options = Options(
         workspace=args.workspace,
         token=args.token,
@@ -759,7 +773,8 @@ def _run(args: argparse.Namespace) -> int:
         effort=args.effort,
         name=args.name,
         title=args.title,
-        permission=args.permission,
+        permission=permission,
+        harness=args.harness,
         system_prompt=args.system,
         plugin_arguments=_plugin_arguments(),
         plugin_state=_plugin_state(),

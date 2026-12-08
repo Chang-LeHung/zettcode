@@ -19,6 +19,10 @@ VIA_USER = "user"
 VIA_AGENT = "agent"
 VIA_EXTERNAL = "external"
 
+# Harness identifies the program running the session, not its broker permissions.
+HARNESS_ZETTCODE = "zettcode"
+HARNESS_CLAUDE_CODE = "claude-code"
+
 
 class RosterPeer(ABC):
     """Another session as completion and addressing read it.
@@ -64,6 +68,11 @@ class RosterPeer(ABC):
     def started_at(self) -> float | None:
         """Epoch seconds when the reporting client started, or ``None`` for legacy peers."""
         return None
+
+    @property
+    def harness(self) -> str:
+        """The harness running the peer, independently of its broker permissions."""
+        return HARNESS_ZETTCODE
 
 
 @dataclass(frozen=True, slots=True)

@@ -46,7 +46,7 @@ A *session* â€” ZettCode's, or any program that wants to be listed and reached â
 
 and the session says::
 
-    {"op": "session", "n": 1, "session_id", "title", "workspace", "status", "kind"?}   who I am now
+    {"op": "session", "n": 1, "session_id", "title", "workspace", "status", "kind"?, "harness"?}   who I am now
     {"op": "observe"} / {"op": "unobserve"}                          be told of all traffic (the gateway's graph)
     {"op": "leave", "n": 2}                                          I am no one, but stay connected
     {"op": "ack", "id": 9, "accepted": true, "reason": "", "disposition": "started"}  how it took it
@@ -89,7 +89,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from zettcode.modes import MODE_STEER, MODES
-from zettcode.wire import VIA_AGENT, VIA_EXTERNAL, VIA_USER, ImageData, RosterPeer
+from zettcode.wire import HARNESS_ZETTCODE, VIA_AGENT, VIA_EXTERNAL, VIA_USER, ImageData, RosterPeer
 
 from .text import clean_text, clean_title
 
@@ -301,6 +301,7 @@ class PeerInfo(RosterPeer):
     direct: bool = False
     work_started_at: float | None = None
     started_at: float | None = None
+    harness: str = HARNESS_ZETTCODE
 
     def to_wire(self) -> dict[str, str | bool | float | None]:
         """Return the entry as it goes over the wire."""
@@ -314,6 +315,7 @@ class PeerInfo(RosterPeer):
             "direct": self.direct,
             **({"work_started_at": self.work_started_at} if self.work_started_at is not None else {}),
             **({"started_at": self.started_at} if self.started_at is not None else {}),
+            **({"harness": self.harness} if self.harness != HARNESS_ZETTCODE else {}),
         }
 
     @classmethod
@@ -336,6 +338,7 @@ class PeerInfo(RosterPeer):
             raw.get("direct") is True,
             work_start(raw),
             timestamp(raw, "started_at"),
+            _harness(raw),
         )
 
 
@@ -369,6 +372,13 @@ def _description(raw: Mapping[str, Any]) -> tuple[str, str, str]:
 def _kind(raw: Mapping[str, Any]) -> str:
     kind = raw.get("kind")
     return kind if isinstance(kind, str) and kind in KINDS else KIND_ZETTCODE
+
+
+def _harness(raw: Mapping[str, Any]) -> str:
+    harness = raw.get("harness")
+    if not isinstance(harness, str):
+        return HARNESS_ZETTCODE
+    return clean_text(harness)[:MAX_NAME].strip() or HARNESS_ZETTCODE
 
 
 def spell_group(raw: object) -> str:
@@ -452,6 +462,7 @@ class SessionUpdate:
     direct: bool = False
     work_started_at: float | None = None
     started_at: float | None = None
+    harness: str = HARNESS_ZETTCODE
 
     @classmethod
     def parse(cls, raw: Mapping[str, Any]) -> SessionUpdate:
@@ -466,6 +477,7 @@ class SessionUpdate:
             raw.get("direct") is True,
             work_start(raw),
             timestamp(raw, "started_at"),
+            _harness(raw),
         )
 
 

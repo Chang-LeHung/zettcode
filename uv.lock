@@ -3068,7 +3068,11 @@ all = [
     { name = "zettcode-models" },
     { name = "zettcode-monitor" },
     { name = "zettcode-recap" },
+    { name = "zettcode-sdk", extra = ["claude-code"] },
     { name = "zettcode-ssh" },
+]
+claude-code = [
+    { name = "zettcode-sdk", extra = ["claude-code"] },
 ]
 code-agents = [
     { name = "zettcode-code-agents" },
@@ -3116,6 +3120,8 @@ requires-dist = [
     { name = "zettcode-recap", marker = "extra == 'all'", editable = "packages/zettcode-recap" },
     { name = "zettcode-recap", marker = "extra == 'recap'", editable = "packages/zettcode-recap" },
     { name = "zettcode-sdk", editable = "packages/zettcode-sdk" },
+    { name = "zettcode-sdk", extras = ["claude-code"], marker = "extra == 'all'", editable = "packages/zettcode-sdk" },
+    { name = "zettcode-sdk", extras = ["claude-code"], marker = "extra == 'claude-code'", editable = "packages/zettcode-sdk" },
     { name = "zettcode-server", editable = "packages/zettcode-server" },
     { name = "zettcode-skills", editable = "packages/zettcode-skills" },
     { name = "zettcode-ssh", marker = "extra == 'all'", editable = "packages/zettcode-ssh" },
@@ -3126,7 +3132,7 @@ requires-dist = [
     { name = "zettcode-truncation", editable = "packages/zettcode-truncation" },
     { name = "zettcode-tui", editable = "packages/zettcode-tui" },
 ]
-provides-extras = ["all", "code-agents", "models", "monitor", "recap", "ssh"]
+provides-extras = ["all", "claude-code", "code-agents", "models", "monitor", "recap", "ssh"]
 
 [[package]]
 name = "zettcode-app"
@@ -3583,8 +3589,14 @@ dependencies = [
     { name = "zettcode-truncation" },
 ]
 
+[package.optional-dependencies]
+claude-code = [
+    { name = "claude-agent-sdk" },
+]
+
 [package.metadata]
 requires-dist = [
+    { name = "claude-agent-sdk", marker = "extra == 'claude-code'", specifier = ">=0.2.190,<0.3" },
     { name = "httpx", specifier = ">=0.27,<1" },
     { name = "zett-agent", specifier = ">=0.3.4,<0.4" },
     { name = "zettcode-ask-user", editable = "packages/zettcode-ask-user" },
@@ -3603,6 +3615,7 @@ requires-dist = [
     { name = "zettcode-tool-output", editable = "packages/zettcode-tool-output" },
     { name = "zettcode-truncation", editable = "packages/zettcode-truncation" },
 ]
+provides-extras = ["claude-code"]
 
 [[package]]
 name = "zettcode-server"

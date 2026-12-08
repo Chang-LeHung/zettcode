@@ -21,6 +21,7 @@ from pathlib import Path
 from typing import Any, TypeAlias
 
 from zettcode.modes import MODE_FOLLOWUP, MODE_STEER
+from zettcode.wire import HARNESS_ZETTCODE
 
 from .client import BrokerClient
 from .files import broker_dir, read_note
@@ -82,6 +83,7 @@ class ExternalSession:
         inbox_size: Messages the default handler may queue before it refuses with ``busy``; ``0`` is unbounded.
         connect_timeout: Seconds to wait for the connection and registration.
         request_timeout: Seconds to wait for an answer from the broker.
+        harness: The program running the session (for example, ``claude-code``); does not grant permissions.
     """
 
     #: Defaults for a subclass that does not pass them to ``__init__``.
@@ -105,6 +107,7 @@ class ExternalSession:
         inbox_size: int = 1000,
         connect_timeout: float = 5.0,
         request_timeout: float = 5.0,
+        harness: str = HARNESS_ZETTCODE,
     ) -> None:
         if inbox_size < 0:
             raise ValueError("inbox_size is 0 (unbounded) or a positive count")
@@ -117,6 +120,7 @@ class ExternalSession:
         self.workspace = workspace
         self.kind = kind
         self.direct = direct
+        self.harness = harness
         self.inbox: asyncio.Queue[Incoming] = asyncio.Queue(maxsize=inbox_size)
         self._handler = on_message
         self._on_roster = on_roster
@@ -141,6 +145,7 @@ class ExternalSession:
                 status="idle",
                 kind=kind,
                 direct=direct,
+                harness=harness,
             )
         )
 
@@ -298,6 +303,7 @@ class ExternalSession:
                 status=status,
                 kind=self.kind,
                 direct=self.direct,
+                harness=self.harness,
             )
         )
 

@@ -17,8 +17,8 @@ def state(session: str, **more) -> State:
         status="idle",
         token="t",
         started_at=0.0,
-        model="fast",
-        effort="high",
+        model=more.pop("model", "fast"),
+        effort=more.pop("effort", "high"),
         name=more.pop("name", "review"),
         permission=more.pop("permission", "full"),
         **more,
@@ -85,6 +85,16 @@ def test_stopped_daemons_are_started_again_on_the_same_session_with_the_same_set
         ("c", "docs", "safe", "fast", "high", None),
     ]
     assert fake.started[0]["workspace"] == Path("/work/a")
+
+
+def test_a_claude_companion_restarts_on_the_same_harness_with_deny():
+    made, fake = companions([FakeRecord(state("c", harness="claude-code", permission="deny", effort=None))])
+
+    made.stop()
+    assert made.start() == [(True, "c  started again")]
+    assert fake.started[0]["harness"] == "claude-code"
+    assert fake.started[0]["permission"] == "deny"
+    assert fake.started[0]["resume"] == "c"
 
 
 def test_one_that_cannot_start_is_reported_and_the_others_still_start():

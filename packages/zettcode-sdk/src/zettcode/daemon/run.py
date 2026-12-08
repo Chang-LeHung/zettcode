@@ -143,6 +143,7 @@ class Options:
     parent_session_id: str | None = None
     #: Process-only override of the selected model's automatic compaction percentage.
     compact_percent: float | None = None
+    harness: str = "zettcode"
 
 
 class Daemon:
@@ -717,6 +718,32 @@ async def serve(options: Options) -> int:
 
     if options.parent_session_id is not None and not SESSION_ID.fullmatch(options.parent_session_id):
         return _failed("--parent-session-id needs an exact session id")
+    if options.harness == "claude-code":
+        from .process import SpawnFailed, _check_claude_options, _resume_harness
+
+        try:
+            _check_claude_options(
+                options.permission,
+                options.effort,
+                options.compact_percent,
+                options.plugin_arguments,
+                options.plugin_state,
+            )
+            if options.session is not None:
+                saved = Registry().find(options.session)
+                _resume_harness(options.harness, options.session, saved.state if saved is not None else None)
+        except SpawnFailed as error:
+            return _failed(str(error))
+        try:
+            from .claude import serve_claude
+        except ModuleNotFoundError as error:
+            if error.name != "claude_agent_sdk":
+                raise
+            return _failed('install Claude Code daemon support with pip install "zettcode[claude-code]"')
+
+        return await serve_claude(options)
+    if options.harness != "zettcode":
+        return _failed(f"unsupported daemon harness: {options.harness!r}")
     try:
         client = _client(options)
     except (ConfigurationError, SessionLockedError, SessionNotFoundError, WorkspaceConflictError) as error:

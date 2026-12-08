@@ -114,6 +114,7 @@ def _info(record: Record) -> DaemonInfo:
         requested_error=state.requested_error,
         broker=state.broker,
         parent_session_id=state.parent_session_id,
+        harness=state.harness,
     )
 
 
@@ -298,9 +299,10 @@ async def spawn_daemon(
     resume: str | None = None,
     name: str | None = None,
     title: str | None = None,
-    permission: str = "full",
+    permission: str | None = None,
     system_prompt: str | None = None,
     plugin_state: dict[str, dict[str, object]] | None = None,
+    harness: str | None = None,
 ) -> DaemonInfo:
     """Start a background agent and return it once it can be messaged.
 
@@ -310,12 +312,11 @@ async def spawn_daemon(
             first configured.
         effort: The reasoning level, or ``None`` for the model's own.
         resume: A stored session of that workspace to continue instead of starting an empty one.
+        harness: The harness to run, defaulting to the saved harness on resume or ZettCode for a new daemon.
         name: A label saying what the daemon is for, recorded beside it.
         title: What to call the session. ``None`` lets it name itself from its first answer.
-        permission: Its shell level: ``deny`` (no shell), ``safe`` (every command in a sandbox) or ``full``. The
-            default is ``full``, the same one the command line starts with: a daemon nobody is watching has no one
-            to answer a sandbox's questions, and a start that silently changes what it may do is worse than one
-            that says so. ``safe`` and ``deny`` are asked for, not assumed.
+        permission: Its shell level: ``deny`` (no shell), ``safe`` (every command in a sandbox) or ``full``.
+            ZettCode defaults to ``full``. Claude Code only accepts ``deny`` and defaults to it.
         system_prompt: A role, added to the system prompt of every request the daemon makes: how one background
             agent is a reviewer and another a builder. It belongs to the process, so ``resume`` by hand opens the
             conversation without it; every restart that stays on the session keeps it — :func:`update_daemon`, the
@@ -329,7 +330,7 @@ async def spawn_daemon(
             the role is blank (whitespace only), which would run as no role at all.
         DaemonStartError: The process exited, or never became reachable; the message is what it said.
     """
-    if permission not in PERMISSIONS:
+    if permission is not None and permission not in PERMISSIONS:
         raise ConfigurationError(f"A daemon's permission is one of {', '.join(PERMISSIONS)}, not {permission!r}")
     if system_prompt is not None and not system_prompt.strip():
         # The same refusal the process makes, said as a configuration error so a caller is not told a start failed
@@ -348,6 +349,7 @@ async def spawn_daemon(
             model=model,
             effort=effort,
             resume=resume,
+            harness=harness,
             name=name or None,
             title=title or None,
             permission=permission,
@@ -393,7 +395,7 @@ async def stop_daemon(session_id: str, *, force: bool = False, keep: bool = Fals
 
 
 async def delete_daemon(session_id: str) -> str:
-    """Remove a daemon for good: its record and its conversation. This cannot be undone.
+    """Remove a daemon record and, for ZettCode only, its stored conversation. This cannot be undone.
 
     Raises:
         SessionNotFoundError: No daemon has that session.

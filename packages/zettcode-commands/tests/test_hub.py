@@ -606,6 +606,33 @@ def test_children_reads_parent_links_from_the_daemon_listing(tmp_path, daemons_o
     assert [row.value for row in opened.list.items] == ["child-1"]
 
 
+def test_hub_labels_claude_in_the_roster_and_daemon_records(tmp_path, daemons_on_disk):
+    from zettcode.commands import hub
+
+    graph = {
+        "sessions": [
+            {"session_id": "c-1", "handle": "review", "kind": "external", "harness": "claude-code"},
+            {"session_id": "p-1", "handle": "parser", "kind": "zettcode"},
+            {"session_id": "e-1", "handle": "bot", "kind": "external"},
+        ],
+        "edges": [],
+    }
+    info = _daemon_info("c-1", "dead", str(tmp_path), "review")
+    info.harness = "claude-code"
+    daemons_on_disk.append(info)
+    reading = _read(_FakeClient(tmp_path, graph))
+    sessions = hub._session_table(reading)
+    assert "TYPE" in sessions.titles
+    found = {row.value: row.description for row in sessions.items}
+    assert "Claude Code" in found["c-1"] and "external" in found["c-1"]
+    assert "ZettCode" in found["p-1"]
+    assert "External" in found["e-1"] and "ZettCode" not in found["e-1"]
+    assert "TYPE" not in hub._session_table(_read(_FakeClient(tmp_path))).titles
+    daemons = hub._daemon_table(reading)
+    assert "TYPE" in daemons.titles
+    assert "Claude Code" in next(row.description for row in daemons.items if row.value == "c-1")
+
+
 def test_the_sessions_tab_is_the_roster_and_no_stored_session_is_added_to_it(tmp_path, daemons_on_disk):
     """The store has a session the roster does not (`old-9`); it is not listed, the reader has /resume for those."""
     reading = _read(_FakeClient(tmp_path))

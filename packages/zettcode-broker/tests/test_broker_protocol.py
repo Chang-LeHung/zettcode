@@ -68,6 +68,17 @@ def test_a_session_as_the_others_see_it_round_trips():
     info = PeerInfo("abc", "fix-parser", "Fix the parser", "/work", "working")
 
     assert PeerInfo.from_wire(info.to_wire()) == info
+    assert "harness" not in info.to_wire()
+
+
+@pytest.mark.parametrize("raw,expected", [(None, "zettcode"), (42, "zettcode"), ("claude-code", "claude-code")])
+def test_harness_is_optional_and_independent_of_kind(raw, expected):
+    description = {"session_id": "abc", "handle": "review", "harness": raw, "kind": "external"}
+    update = SessionUpdate.parse(description)
+    assert (update.kind, update.harness) == ("external", expected)
+    peer = PeerInfo.from_wire(description)
+    assert (peer.kind, peer.harness) == ("external", expected)
+    assert PeerInfo.from_wire(peer.to_wire()) == peer
 
 
 @pytest.mark.parametrize(

@@ -31,6 +31,7 @@ from pathlib import Path
 from typing import Any
 
 from zettcode.modes import MODE_FOLLOWUP, MODE_STEER, MODES
+from zettcode.wire import HARNESS_ZETTCODE
 
 from .finder import Finder
 from .models import Delivered, GroupDelivered, GroupInfo, Incoming, Receipt, RosterEntry, SendError, SessionInfo
@@ -850,6 +851,7 @@ def _describe(info: SessionInfo) -> dict[str, Any]:
         "direct": info.direct,
         "work_started_at": info.work_started_at,
         "started_at": info.started_at,
+        **({"harness": info.harness} if info.harness != HARNESS_ZETTCODE else {}),
     }
 
 

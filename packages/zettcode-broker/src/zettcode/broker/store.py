@@ -26,6 +26,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+from zettcode.wire import HARNESS_ZETTCODE
+
 logger = logging.getLogger("zettcode.broker")
 
 #: How many messages are kept; older ones are deleted as new ones arrive. Chat-sized messages fill a file of about 60 MB.
@@ -41,7 +43,7 @@ MAX_ROWS = 2_000
 #: The most messages a replay may read at once: the stretch it plays is read whole, not a page at a time.
 MAX_WINDOW = 20_000
 
-#: The shape of the file; changed whenever a table or column does, which rebuilds it (see :meth:`Store._versioned`).
+#: The incompatible shape of the file; changed when a layout change requires a rebuild (see :meth:`Store._versioned`).
 SCHEMA_VERSION = 1
 
 KIND_SESSION = "session"
@@ -99,6 +101,11 @@ def _wire(row: sqlite3.Row) -> dict[str, Any]:
         if row["kind"] == KIND_GROUP
         else {"kind": KIND_SESSION, "session_id": row["to_id"], "handle": row["to_handle"], "title": row["to_title"]}
     )
+    sender = {"session_id": row["from_id"], "handle": row["from_handle"], "title": row["from_title"]}
+    if row["from_harness"]:
+        sender["harness"] = row["from_harness"]
+    if row["to_harness"]:
+        to["harness"] = row["to_harness"]
     try:
         recipients = json.loads(row["recipients"])
     except ValueError:
@@ -106,7 +113,7 @@ def _wire(row: sqlite3.Row) -> dict[str, Any]:
     return {
         "id": row["id"],
         "ts": row["ts"],
-        "from": {"session_id": row["from_id"], "handle": row["from_handle"], "title": row["from_title"]},
+        "from": sender,
         "to": to,
         "recipients": recipients if isinstance(recipients, list) else [],
         "text": row["text"],
@@ -145,6 +152,11 @@ class Store:
         self._db = self._connect()
         self._versioned()
         self._db.executescript(_SCHEMA)
+        # These optional columns are additive: older brokers can still read and write the same history.
+        columns = {row["name"] for row in self._db.execute("PRAGMA table_info(messages)")}
+        for name in ("from_harness", "to_harness"):
+            if name not in columns:
+                self._db.execute(f"ALTER TABLE messages ADD COLUMN {name} TEXT")  # noqa: S608 - fixed names
         self._added = 0
         #: The totals :meth:`edges` returns, by pair of session ids, as ``[count, last]``. Counted when the file is
         #: opened, which is before any session is served, so that no look at the graph has to read every message.
@@ -202,6 +214,8 @@ class Store:
         mode: str,
         status: str,
         disposition: str,
+        from_harness: str = HARNESS_ZETTCODE,
+        to_harness: str | None = None,
     ) -> dict[str, Any]:
         """Remember a message and return it as it goes over the wire.
 
@@ -214,8 +228,23 @@ class Store:
         now = float(self.clock())
         cursor = self._db.execute(
             "INSERT INTO messages (ts, from_id, from_handle, from_title, kind, to_id, to_handle, to_title,"
-            " recipients, text, via, hops, mode, status, disposition) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-            (now, *sender, kind, *to, json.dumps(recipients), text, via, hops, mode, status, disposition),
+            " recipients, text, via, hops, mode, status, disposition, from_harness, to_harness)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (
+                now,
+                *sender,
+                kind,
+                *to,
+                json.dumps(recipients),
+                text,
+                via,
+                hops,
+                mode,
+                status,
+                disposition,
+                from_harness if from_harness != HARNESS_ZETTCODE else None,
+                to_harness if kind == KIND_SESSION and to_harness != HARNESS_ZETTCODE else None,
+            ),
         )
         self._added += 1
         if kind == KIND_SESSION and self._pairs is not None:

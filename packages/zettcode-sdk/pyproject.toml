@@ -39,6 +39,9 @@ dependencies = [
   "httpx>=0.27,<1",
 ]
 
+[project.optional-dependencies]
+claude-code = ["claude-agent-sdk>=0.2.190,<0.3"]
+
 # The plugins that compose the agent. A part of the program, not a plugin: the `[tool.zettcode] plugin = true`
 # marker is what the plugin release line looks for. They are activated by the rank `builtins.py` gives them, then by their `deps`.
 [project.entry-points."zettcode.plugin"]

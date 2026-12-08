@@ -427,6 +427,7 @@ class Hub:
             mode,
             "held" if held is not None else "delivered",
             ack["disposition"],
+            to_harness=target.harness,
         )
         if held is not None and stored is not None:
             try:
@@ -512,6 +513,8 @@ class Hub:
         mode: str,
         status: str,
         disposition: str,
+        *,
+        to_harness: str | None = None,
     ) -> dict[str, Any] | None:
         """Write a handed-over message down and tell the observers; a store that fails loses the record, not the send."""
         try:
@@ -526,6 +529,8 @@ class Hub:
                 mode=mode,
                 status=status,
                 disposition=disposition,
+                from_harness=sender.info.harness,
+                to_harness=to_harness,
             )
         except Exception:  # noqa: BLE001 - messages flow whether or not they are remembered
             logger.exception("store.failed")

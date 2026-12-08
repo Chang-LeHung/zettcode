@@ -75,6 +75,28 @@ async def test_an_external_session_registers_receives_and_replies(host):
         assert inbox.messages[0].hops == seen[0].hops + 1
 
 
+async def test_a_claude_harness_survives_status_relay_and_history_without_changing_permissions(host):
+    inbox = Inbox()
+    other = await sender(host, inbox)
+    async with ExternalSession(A, "Reviewer", directory=host.directory, harness="claude-code") as claude:
+        await claude.set_status("working")
+        await eventually(lambda: any(peer.session_id == A and peer.status == "working" for peer in other.roster))
+        peer = next(peer for peer in other.roster if peer.session_id == A)
+        assert (peer.kind, peer.harness) == ("external", "claude-code")
+        assert next(entry for entry in (await other.graph())["sessions"] if entry["session_id"] == A) == peer.to_wire()
+
+        delivered = await other.send(A, "review this")
+        assert delivered.to.harness == "claude-code"
+        await claude.send(B, "review complete")
+        assert (inbox.messages[0].sender.kind, inbox.messages[0].sender.harness) == ("external", "claude-code")
+        assert inbox.messages[0].via == "external"
+
+    messages, _ = await other.history()
+    assert messages[0]["to"]["harness"] == messages[1]["from"]["harness"] == "claude-code"
+    assert "harness" not in messages[0]["from"]
+    assert "harness" not in messages[1]["to"]
+
+
 async def test_a_string_from_a_handler_is_sent_back(host):
     async def handle(message: Incoming) -> str:
         return f"echo: {message.text}"
