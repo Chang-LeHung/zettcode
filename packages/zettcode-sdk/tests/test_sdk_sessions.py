@@ -816,7 +816,8 @@ async def test_steering_with_a_non_text_message_is_a_type_error(tmp_path, monkey
         await task
 
 
-async def test_steering_a_running_request_is_accepted_and_reaches_the_model(tmp_path, monkeypatch):
+@pytest.mark.parametrize("instructions", [None, "Review the changes without editing them."])
+async def test_steering_a_running_request_is_accepted_and_reaches_the_model(tmp_path, monkeypatch, instructions):
     gate = asyncio.Event()
     started = asyncio.Event()
 
@@ -830,12 +831,17 @@ async def test_steering_a_running_request_is_accepted_and_reaches_the_model(tmp_
         task = asyncio.create_task(client.run("start"))
         await asyncio.wait_for(started.wait(), 2.0)
 
-        accepted = client.session.steer("actually do it differently")
+        shown = "actually do it differently"
+        accepted = client.session.steer(shown, instructions=instructions)
         gate.set()
         result = await task
 
-    assert accepted == "actually do it differently" and result.text == "adjusted"
-    assert "actually do it differently" in str(model.requests[1].messages)
+    expected = f"{shown}\n\n{instructions}" if instructions else shown
+    assert accepted == expected and result.text == "adjusted"
+    steered = model.requests[1].messages[-1]
+    assert steered.text == expected
+    if instructions:
+        assert steered.attributes["prompt"] == shown
 
 
 @pytest.mark.parametrize("tool_boundary", [False, True])

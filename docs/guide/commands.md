@@ -54,9 +54,11 @@ you slide; `/context` a page of bars you read.
 Most commands wait until the request in flight ends. These do not: `/help`, `/plugins`, `/context`, `/usage` and
 `/theme` only show something, `/bash` runs your own commands, `/title` writes a name nothing is reading, and
 `/permission`, `/effort` and `/model` change what the next request uses. `/quit` does not wait for the answer, and
-`/config list` can run immediately because it only reads model settings. `/btw`, `/code-review`, `/bgagent`, `/swarm`,
-`/compact`, `/export` and `/recap` (if installed) queue until the current request ends. `/new`, `/clear`, `/resume`,
-`/fork`, `/rewind`, `/continue` and other forms of `/config` answer "busy".
+`/config list` can run immediately because it only reads model settings. `/btw`, `/bgagent`, `/swarm`, `/compact`,
+`/export` and `/recap` (if installed) queue until the current request ends. While a reply is running, `/code-review`
+offers the same choice as a message: **Follow up** waits in the same queue as your other messages, and **Steer**
+hands the review to the running turn. If the current work cannot be steered, the review waits as a follow-up.
+`/new`, `/clear`, `/resume`, `/fork`, `/rewind`, `/continue` and other forms of `/config` answer "busy".
 
 ### Rewinding a conversation {#rewind}
 

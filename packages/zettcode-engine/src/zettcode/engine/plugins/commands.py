@@ -150,9 +150,9 @@ class PlainCommand:
     """One registered plain command: the name typed, the summary shown, and what runs it.
 
     ``when_busy`` is what a front end does with the command while a request is in flight (``"refuse"``,
-    ``"queue"`` or ``"now"``), and ``subcommands`` are the words it takes first, for a menu that offers them. Both are
-    the shell's vocabulary rather than a second one: a command that a process without a screen runs later should not
-    need a different spelling.
+    ``"queue"``, ``"now"`` or ``"prompt"``), and ``subcommands`` are the words it takes first, for a menu that offers
+    them. ``"prompt"`` means the handler synchronously builds a :class:`TurnCommandResult` without side effects,
+    so the front end can use it either as steering or as a new turn.
     """
 
     name: str

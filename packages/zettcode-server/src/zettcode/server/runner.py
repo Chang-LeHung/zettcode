@@ -455,7 +455,8 @@ class Runner:
             {
                 "name": command.name,
                 "summary": command.summary,
-                "when_busy": command.when_busy,
+                # Clients without the terminal's picker already know how to queue a command preset.
+                "when_busy": "queue" if command.when_busy == "prompt" else command.when_busy,
                 "subcommands": [getattr(word, "name", str(word)) for word in command.subcommands],
                 "needs_more": [
                     getattr(word, "name", str(word))

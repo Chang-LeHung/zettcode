@@ -18,14 +18,14 @@ def _context(tmp_path: Path) -> PluginContext:
     )
 
 
-def test_it_registers_one_plain_command_that_queues_behind_a_run(tmp_path: Path):
+def test_it_registers_one_plain_prompt_command(tmp_path: Path):
     ctx = _context(tmp_path)
 
     CodeReview().register(ctx)
 
     (command,) = ctx.commands.commands
     assert command.name == "/code-review"
-    assert command.when_busy == "queue"
+    assert command.when_busy == "prompt"
     assert command.summary.startswith("review the uncommitted changes")
 
 

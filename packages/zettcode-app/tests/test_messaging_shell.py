@@ -20,6 +20,7 @@ from broker_helpers import Host, Inbox, client_for, eventually, session
 from zettcode.app import ZettCodeApp
 from zettcode.app.agent.agent import TerminalAgent
 from zettcode.app.ui import updating as updating_module
+from zettcode.app.ui.followups import FollowUp
 from zettcode.broker.client import BrokerClient, SendError
 from zettcode.messaging.messenger import SESSION_LINK, Messenger
 from zettcode.messaging.relayed import Relayed
@@ -628,7 +629,7 @@ async def test_a_message_that_steers_the_running_request_explains_the_at_sign_to
     await asyncio.sleep(0.02)
     shell.harness.write("also tell @bob")
 
-    taken = shell.app._steer_now("also tell @bob", shell.app.composer.parts())
+    taken = shell.app._steer_now(FollowUp("also tell @bob", tuple(shell.app.composer.parts())))
 
     assert taken is True
     event, _ = shell.model.agent.emitted[-1]

@@ -196,8 +196,8 @@ class ShellState:
     #: Steering messages queued for this run, and how many were queued in all.
     _steering: list[str]
     #: What each queued steering message was made of, in step with :attr:`_steering`: the text the
-    #: agent will report it by when it adopts it, and the parts it was sent as.
-    _steering_meta: list[tuple[str, tuple[PromptPart, ...]]]
+    #: agent will report it by when it adopts it, and the item to recover if it goes unread.
+    _steering_meta: list[tuple[str, FollowUp]]
     _steering_sent: int
     #: The follow-ups waiting in send order, the highlighted one, and the slot a message
     #: taken out for editing will return to.
@@ -299,8 +299,18 @@ class ShellState:
         """Send the highlighted follow-up to the running request as steering."""
         raise NotImplementedError
 
-    def _queue_steering(self, value: str, key: str | None = None, parts: Sequence[PromptPart] = ()) -> None:
+    def _queue_steering(
+        self, value: str, key: str | None = None, parts: Sequence[PromptPart] = (), *, command: bool = False
+    ) -> None:
         """Show one message waiting for the agent to adopt it."""
+
+    async def _run_command(self, value: str) -> None:
+        """Run a slash command taken from the follow-up list."""
+        raise NotImplementedError
+
+    def _steer_command(self, value: str) -> bool:
+        """Expand a prompt command and hand it to the running turn."""
+        raise NotImplementedError
 
     def _clear_steering(self) -> None:
         """Drop the steering list."""

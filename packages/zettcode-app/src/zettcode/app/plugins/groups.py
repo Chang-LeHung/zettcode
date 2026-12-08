@@ -352,7 +352,8 @@ class TuiGroups(TuiGroup):
                 a running request is built on — it reads or reports, or changes a
                 setting the request reads when it needs it — because it is run
                 without the busy state to itself. A synchronous function can choose the policy from the argument
-                alone; it must not run the command or change any state.
+                alone; it must not run the command or change any state. Use the plain command registry for
+                the ``"prompt"`` policy, which needs a synchronous prompt builder.
             subcommands: The words the command takes first, offered by the completion menu
                 once the command and a space are typed: names, or
                 :class:`~zettcode.plugin_api.commands.Subcommand` for a name with a description. A

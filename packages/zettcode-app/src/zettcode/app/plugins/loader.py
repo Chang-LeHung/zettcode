@@ -33,7 +33,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.engine.plugins.commands import PlainCommand
     from zettcode.engine.plugins.loader import OfferedPlugin
     from zettcode.engine.plugins.plugin import Plugin
-    from zettcode.plugin_api.commands import Command
+    from zettcode.plugin_api.commands import Command, CommandContext
     from zettcode.plugin_api.pets import PetSource
     from zettcode.plugin_api.presenters import Presenter
     from zettcode.tui import ThemeSource
@@ -112,9 +112,25 @@ def plain_commands(context: PluginContext) -> list[Command]:
                 handler=_plain_handler(plain),
                 when_busy=plain.when_busy,  # type: ignore[arg-type]  # the shell validates the word
                 subcommands=plain.subcommands,  # type: ignore[arg-type]
+                build_prompt=_prompt_builder(plain) if plain.when_busy == "prompt" else None,
             )
         )
     return adapted
+
+
+def _prompt_builder(plain: PlainCommand) -> Callable[[CommandContext], TurnCommandResult]:
+    """Adapt an opted-in plain command without letting its normal handler start another turn."""
+
+    def build(context: CommandContext) -> TurnCommandResult:
+        level = context.host.client.permission if context.host is not None else "ask"
+        result = plain.handler(PlainCommandContext(argument=context.argument, level=level))
+        if isinstance(result, TurnCommandResult):
+            return result
+        if inspect.iscoroutine(result):
+            result.close()
+        raise TypeError(f'{plain.name}: the "prompt" policy requires a synchronous TurnCommandResult')
+
+    return build
 
 
 def _plain_handler(plain: PlainCommand):
