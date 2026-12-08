@@ -8,9 +8,8 @@ from __future__ import annotations
 
 import asyncio
 import hmac
-import json
 import tempfile
-from collections.abc import AsyncIterator, Callable, Mapping
+from collections.abc import AsyncIterator, Callable
 from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any
@@ -112,6 +111,7 @@ from .serialize import (
     usage_out,
 )
 from .settings import Settings
+from .sse import sse_frame
 
 #: Builds the client a server runs on; a test passes a stand-in that answers without a model.
 ClientFactory = Callable[[], Any]
@@ -143,12 +143,6 @@ def failure_of(error: BaseException) -> tuple[int, str]:
 def error_body(code: str, message: str) -> dict[str, str]:
     """Return the one shape a failure is written in."""
     return ErrorOut(error=code, message=message).model_dump()
-
-
-def sse_frame(event: str, payload: Mapping[str, object]) -> bytes:
-    """Return one server-sent event: its name, and its JSON on one ``data:`` line."""
-    body = json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-    return f"event: {event}\ndata: {body}\n\n".encode()
 
 
 def stream_of(runner: Runner, request: RunRequest, *, resume: bool = False) -> StreamingResponse:

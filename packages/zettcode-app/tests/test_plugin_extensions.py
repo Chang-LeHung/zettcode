@@ -381,7 +381,8 @@ def test_a_run_with_the_optional_tools_off_hands_the_agent_the_extensions_in_reg
     # `ShellApprovalExtension`, the store and the counters, so among those their new registration order is the order
     # the agent runs them in: `LongOutputExtension` before the store (as before, and required), the guidance and the
     # shell's kept output before the approval. Nothing they compete with moved: `AgentsMdExtension` is still first on
-    # its 10, the permissions still run at 50, and the capabilities and side questions at 110 and 120.
+    # its 10, the permissions still run at 50, and context (112) sees the tools capabilities (110) resolved before
+    # side questions (120).
     assert [extension.name for extension in sorted(extensions, key=lambda extension: extension.priority)] == [
         "AgentsMdExtension",
         "DaemonGuideExtension",
@@ -481,9 +482,9 @@ def test_the_order_the_agent_runs_them_in_is_the_priority_of_each(tmp_path):
     `tool-guidelines` and `tool-output` left it the same way. All of them are activated at rank 0 with a priority of
     their own (100 for these five, 80 for the skills), so with the helper they are handed over, and so run, first among the 100 band.
     `AgentsMdExtension` is still first on its 10, the permissions still run at 50 (the deny before the approval),
-    the skills at 80, and the capabilities and side questions at 110 and 120. Nothing is ordered against anything it
-    competes with: the question tool, the plan tool, the guidance and the two output keepers are features of their
-    own, and the store still comes after `LongOutputExtension`, which is the one ordering that matters.
+    the skills at 80, and context (112) sees the tools capabilities (110) resolved before side questions (120).
+    The question tool, the plan tool, the guidance and the two output keepers are features of their own, and the
+    store still comes after `LongOutputExtension`.
     """
     extensions = agent_extensions(make_config(tmp_path, todowrite_enabled=True))
 

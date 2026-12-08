@@ -4,6 +4,8 @@ title: HTTP API 参考
 
 # HTTP API 参考
 
+本地工具也可以通过子进程的 [stdio](/zh/server/#stdio) 调用同一套端点。
+
 除非另有说明,每个端点都返回 JSON,失败时都用同一种形状:
 
 ```json

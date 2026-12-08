@@ -663,10 +663,15 @@ class Runner:
 
         The stream of a cancelled run sees its events end and reports ``cancelled``; its reader is not an error.
         """
-        run = None if self._slot is None else self._slot.run
-        if run is None:
+        slot = self._slot
+        if slot is None or (run := slot.run) is None:
             return False
-        await run.aclose()
+        try:
+            await run.aclose()
+        finally:
+            # Closing the SDK stream cannot wake a transport-side wait for an answer.
+            if slot.run is run and (pending := slot.pending) is not None:
+                pending.answered.set()
         return True
 
     # -- looking at another conversation -------------------------------------

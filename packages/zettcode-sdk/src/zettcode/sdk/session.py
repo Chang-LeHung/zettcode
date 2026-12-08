@@ -453,8 +453,8 @@ class RunStream:
         self._client._release(self)
 
     def _complete(self) -> None:
-        """The source ran dry: build the result from what went past, then give the client back."""
-        if self.result is None:
+        """Give the client back; only natural exhaustion can turn collected events into a result."""
+        if self.result is None and not self._closing:
             self.result = self._collector.result(self._session.id, self._session.usage.since(self._baseline))
         self._release()
 

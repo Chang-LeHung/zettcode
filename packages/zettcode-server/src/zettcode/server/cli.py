@@ -16,14 +16,16 @@ from zettcode.version import __version__
 from .settings import DEFAULT_HOST, DEFAULT_PERMISSION, DEFAULT_PORT, TOKEN_VARIABLE, Settings
 
 
-def build_parser() -> argparse.ArgumentParser:
-    """Return the parser: the workspace, the socket, the token, and how a run starts."""
+def build_parser(*, stdio: bool = False) -> argparse.ArgumentParser:
+    """Return the parser for HTTP or stdio, with the same workspace and run settings."""
     parser = argparse.ArgumentParser(
-        prog="zettcode-server",
+        prog="zettcode-server stdio" if stdio else "zettcode-server",
         description=(
-            "Serve the ZettCode coding agent over HTTP, for one workspace. Prompts stream as server-sent events; "
-            "sessions, models, settings, usage and the context report are plain JSON."
+            "Use JSON-RPC 2.0 over stdin/stdout to serve the ZettCode coding agent."
+            if stdio
+            else "Serve the ZettCode coding agent over HTTP, for one workspace. Prompts stream as server-sent events."
         ),
+        epilog=None if stdio else "Use 'zettcode-server stdio --help' for JSON-RPC over stdin/stdout.",
     )
     parser.add_argument(
         "-w",
@@ -33,13 +35,14 @@ def build_parser() -> argparse.ArgumentParser:
         default=Path.cwd(),
         help="directory the agent works in (default: the current directory)",
     )
-    parser.add_argument("--host", default=DEFAULT_HOST, help=f"interface to bind (default: {DEFAULT_HOST})")
-    parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"port to bind (default: {DEFAULT_PORT})")
-    parser.add_argument(
-        "--token",
-        default=None,
-        help=f"bearer token every endpoint but /health requires (default: ${TOKEN_VARIABLE}, or none)",
-    )
+    if not stdio:
+        parser.add_argument("--host", default=DEFAULT_HOST, help=f"interface to bind (default: {DEFAULT_HOST})")
+        parser.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"port to bind (default: {DEFAULT_PORT})")
+        parser.add_argument(
+            "--token",
+            default=None,
+            help=f"bearer token every endpoint but /health requires (default: ${TOKEN_VARIABLE}, or none)",
+        )
     parser.add_argument(
         "--permission",
         choices=("deny", "ask", "safe", "full", "auto"),
@@ -62,7 +65,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--log-level",
         choices=("critical", "error", "warning", "info", "debug", "trace"),
         default="info",
-        help="uvicorn's log level (default: info)",
+        help="log level (default: info)",
     )
     parser.add_argument("--version", action="version", version=version_text())
     return parser
@@ -73,19 +76,19 @@ def version_text() -> str:
     return f"zettcode-server {__version__}"
 
 
-def settings_from(argv: list[str] | None = None) -> Settings:
+def settings_from(argv: list[str] | None = None, *, stdio: bool = False) -> Settings:
     """Return the settings the arguments name; ``--help`` and ``--version`` exit here, before any import."""
-    args = build_parser().parse_args(argv)
-    if not 0 < args.port < 65536:
+    args = build_parser(stdio=stdio).parse_args(argv)
+    if not stdio and not 0 < args.port < 65536:
         raise SystemExit(f"zettcode-server: --port must be between 1 and 65535, not {args.port}")
     workspace = args.workspace.expanduser()
     if not workspace.is_dir():
         raise SystemExit(f"zettcode-server: no such directory: {workspace}")
     return Settings(
         workspace=workspace.resolve(),
-        host=args.host,
-        port=args.port,
-        token=args.token or os.environ.get(TOKEN_VARIABLE) or None,
+        host=DEFAULT_HOST if stdio else args.host,
+        port=DEFAULT_PORT if stdio else args.port,
+        token=None if stdio else args.token or os.environ.get(TOKEN_VARIABLE) or None,
         permission=args.permission,
         harness=args.harness,
         model=args.model,
@@ -97,7 +100,14 @@ def settings_from(argv: list[str] | None = None) -> Settings:
 
 def main(argv: list[str] | None = None) -> None:
     """Installed console-script entry point: serve until interrupted."""
-    settings = settings_from(sys.argv[1:] if argv is None else argv)
+    arguments = sys.argv[1:] if argv is None else argv
+    if arguments[:1] == ["stdio"]:
+        settings = settings_from(arguments[1:], stdio=True)
+        from .stdio import run_stdio
+
+        run_stdio(settings)
+        return
+    settings = settings_from(arguments)
     from .app import create_app
 
     try:

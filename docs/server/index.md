@@ -4,8 +4,9 @@ title: ZettCode server
 
 # ZettCode server
 
-`zettcode-server` exposes ZettCode over HTTP. It uses the same agent and session store as the terminal and the
-[Python SDK](/sdk/), so you can start a session over HTTP and resume it in the terminal.
+`zettcode-server` exposes ZettCode over HTTP or as a local [stdio subprocess](#stdio). It uses the same agent and
+session store as the terminal and the [Python SDK](/sdk/), so you can start a session through the server and resume it
+in the terminal.
 
 ## Install and run
 
@@ -117,6 +118,29 @@ const response = await fetch("http://127.0.0.1:3290/prompts", {
 const reader = response.body!.getReader();
 // Each SSE block ends in a blank line; parse `event:` and `data:` from it.
 ```
+
+## Stdio
+
+When a local tool launches ZettCode as a child process, it can use the same [API routes](/server/api) without opening
+an HTTP listener or setting a bearer token:
+
+```bash
+zettcode-server stdio --workspace ~/projects/api
+```
+
+This is JSON-RPC 2.0, not ACP. Write one compact UTF-8 JSON object per line to stdin and read replies and events
+from stdout; logs go to stderr. For example, write this line, including the final newline:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"request","params":{"method":"GET","path":"/health"}}
+```
+
+Put any query string in `params.path` and any JSON request body in `params.body`. The reply has the same `id` and a
+`result` with `status` and `body`, even for API errors. Use `GET /openapi.json` the same way to discover the schema.
+[Stream frames](/server/events) arrive as `event` notifications keyed by `params.id` before the final status-only
+reply. Use distinct IDs to answer, steer, or cancel while a stream is open. Drain stdout continuously, including
+while writing to stdin: a full output pipe blocks the server. Keep stdin open until you have read your replies;
+EOF cancels unfinished requests and reports JSON-RPC error `-32001` for each if stdout is still writable.
 
 ## Security
 

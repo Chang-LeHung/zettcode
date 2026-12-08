@@ -230,6 +230,15 @@ def test_the_parser_is_what_help_describes():
     assert "deny" in text and "safe" in text
 
 
+def test_stdio_help_names_the_subcommand_and_has_no_http_flags(monkeypatch):
+    monkeypatch.setenv("ZETTCODE_SERVER_TOKEN", "http-only")
+    assert "stdio --help" in build_parser().format_help()
+    text = build_parser(stdio=True).format_help()
+    assert "zettcode-server stdio" in text and "JSON-RPC 2.0" in text
+    assert all(flag not in text for flag in ("--host", "--port", "--token"))
+    assert settings_from([], stdio=True).token is None
+
+
 def test_the_harness_is_left_to_the_configuration_unless_a_flag_names_it():
     assert settings_from([]).harness is None, "no flag: [harness] jit decides"
     assert settings_from(["--harness"]).harness is True

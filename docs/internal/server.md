@@ -1,7 +1,7 @@
-# The HTTP server
+# The server
 
-`packages/zettcode-server/src/zettcode/server/` is the HTTP face of the package. It is the same agent as the terminal, behind HTTP,
-and it holds no agent of its own: `app.py` maps endpoints onto `zettcode.sdk`, which maps them onto the
+`packages/zettcode-server/src/zettcode/server/` exposes the same agent as the terminal over HTTP or stdio. It holds
+no agent of its own: `app.py` maps endpoints onto `zettcode.sdk`, which maps them onto the
 released `zett-agent` runtime. A bug in tools, compaction, sessions or message types is never fixed there; the SDK is
 the place to add what the server needs. `AGENTS.md` states the rule.
 
@@ -10,7 +10,7 @@ the place to add what the server needs. `AGENTS.md` states the rule.
 The SDK keeps one conversation per client and the process's working directory *is* the workspace: the file tools
 resolve relative paths against it, and two clients for different workspaces in one process raise
 `WorkspaceConflictError`. The server does not fight that. `Settings.workspace` is fixed at startup, `Runner` builds one
-`Client`, and a second project is a second process (and a second port).
+`Client`, and a second project is a second process (and, for HTTP, a second port).
 
 ## Why SSE plus answer endpoints
 
@@ -33,12 +33,78 @@ denies it itself, so a client that vanishes cannot leave a command hanging. A qu
 A policy can also decide without the client: `deny`, `auto`, and `commands` answer inside the SDK's handler before the
 frame is emitted, which is what makes an unattended run possible.
 
+## Stdio transport (v1)
+
+`zettcode-server stdio --workspace DIR [--config FILE ...]` exposes the same routes and lifecycle without starting an
+HTTP listener or requiring a bearer token. It is not ACP. The existing `zettcode-server --workspace DIR ...`
+invocation, with no subcommand, still serves HTTP.
+
+The client writes to stdin and reads from stdout. Each message is one compact UTF-8 JSON object terminated by a
+newline; logs go to stderr. Drain stdout continuously (including while writing input): a full pipe applies
+backpressure. Keep stdin open until all expected replies arrive. EOF cancels unfinished requests, reports
+JSON-RPC error `-32001` for each if stdout is still writable, then shuts the server down.
+
+The only JSON-RPC 2.0 method is `request`. Each request needs a unique string or integer `id` and a `params` object
+with `method` (the HTTP verb), `path` (the route, including any query string), and optional `body` (a JSON value).
+There are no batches or client notifications. The connection allows up to 64 outstanding requests and up to
+64 MiB per input line; an overlong line ends the connection. `GET /openapi.json` returns the same schema as over HTTP.
+
+A non-streaming reply has `result: {status, body}`. `status` is the HTTP status code; JSON bodies are unchanged and
+text bodies (for example, an HTML export) are strings. API failures such as HTTP 409 or 422 use the same `result`
+shape with their original status and body. A malformed envelope, unknown RPC method, invalid RPC parameters or
+internal transport failure instead produces a JSON-RPC `error`.
+
+For example, write this line to stdin:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"request","params":{"method":"GET","path":"/health"}}
+```
+
+An example reply from a workspace with no model configured:
+
+```json
+{"jsonrpc":"2.0","id":1,"result":{"status":200,"body":{"status":"ok","version":"0.1.0","workspace":"/work/project","ready":false,"session":null,"models":0,"busy":false}}}
+```
+
+For a streaming route, each SSE frame becomes an `event` notification: `params.id` is the original request ID,
+`params.event` is the SSE event name, and `params.data` is the unchanged API payload. The final RPC reply follows
+all notifications for that request and has only `result: {status}`. In particular, these are two different things:
+an SSE `error` frame describes the run, while a JSON-RPC `error` describes a protocol or transport failure.
+
+With a model configured, send a prompt; it can remain outstanding while other requests are processed:
+
+```json
+{"jsonrpc":"2.0","id":"prompt","method":"request","params":{"method":"POST","path":"/prompts","body":{"text":"Summarize the README"}}}
+```
+
+For example, the server could send this notification:
+
+```json
+{"jsonrpc":"2.0","method":"event","params":{"id":"prompt","event":"event","data":{"type":"text_delta","text":"The README describes"}}}
+```
+
+Write another request with a different ID to answer an approval or question or to steer or cancel the run. For example:
+
+```json
+{"jsonrpc":"2.0","id":"cancel","method":"request","params":{"method":"POST","path":"/runs/cancel"}}
+```
+
+On cancellation, the prompt's last two lines are the `cancelled` notification and its final reply. The cancel
+request gets a separate reply with `id: "cancel"`, which may interleave with the prompt's lines.
+
+```json
+{"jsonrpc":"2.0","method":"event","params":{"id":"prompt","event":"cancelled","data":{"type":"cancelled"}}}
+{"jsonrpc":"2.0","id":"prompt","result":{"status":200}}
+```
+
 ## The files
 
 ```
 packages/zettcode-server/src/zettcode/server/
-  cli.py        zettcode-server: arguments, then uvicorn; --help imports neither FastAPI nor the agent
-  app.py        create_app: endpoints, the SSE helper, the error mapping, the token check
+  cli.py        zettcode-server: arguments, then HTTP or stdio; --help imports neither FastAPI nor the agent
+  app.py        create_app: endpoints, the error mapping, the token check
+  sse.py        encode and decode JSON events in SSE frames
+  stdio.py      JSON-RPC framing and concurrent dispatch into the same ASGI app, without a socket
   runner.py     the client, the one run, pending approvals and questions, steering, resuming
   schemas.py    the wire format: requests and responses, so the SDK may change without changing it
   serialize.py  SDK values and events into those schemas
