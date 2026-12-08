@@ -393,7 +393,9 @@ async def test_the_harness_words_that_need_more_cross_the_wire(tmp_path: Path):
             async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
                 body = (await http.get("/commands")).json()
 
-    harness = next(entry for entry in body["commands"] if entry["name"] == "/harness")
+    commands = {entry["name"]: entry for entry in body["commands"]}
+    assert commands["/code-review"]["when_busy"] == "queue", "clients without the picker still queue prompts"
+    harness = commands["/harness"]
     assert harness["subcommands"] == ["gen", "reset", "use", "save", "fork"]
     assert harness["needs_more"] == ["gen", "reset", "use", "save", "fork"]
 

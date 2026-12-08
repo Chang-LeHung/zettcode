@@ -50,6 +50,7 @@ from zettcode.app.ui import demo
 from zettcode.app.ui import keys as keys_module
 from zettcode.app.ui import updating as updating_module
 from zettcode.app.ui.boot import boot_tree
+from zettcode.app.ui.followups import FollowUp
 from zettcode.app.ui.shell import MAX_FOLLOW_UPS, MAX_STEERING
 from zettcode.app.ui.widgets import (
     SEND_KIND_ROWS,
@@ -6996,7 +6997,7 @@ async def test_rewind_side_prompt_is_omitted_and_callback_rejected(tmp_path, sid
     assert side.id not in [item.value for item in page.list.items]
     assert side_prompt not in harness.render().text
     app.composer.set_text("keep my draft")
-    app._queue_follow_up("followup", ("followup",))
+    app._queue_follow_up(FollowUp("followup", ("followup",)))
     before = app.agent.runtime.persistence.session_path("previous").read_bytes()
     _select_rewind(app, side.id)
     await asyncio.wait_for(app.task, 2.0)
@@ -7018,8 +7019,8 @@ async def test_rewind_preserves_existing_draft_and_queued_or_held_followups(tmp_
     await asyncio.wait_for(app.task, 2.0)
     users = [node for node in await app.client.session.tree() if node.message and node.message.role == "user"]
     app.composer.set_text(existing)
-    app._queue_follow_up("first follow-up", ("first follow-up",))
-    app._queue_follow_up("second follow-up", ("second follow-up",))
+    app._queue_follow_up(FollowUp("first follow-up", ("first follow-up",)))
+    app._queue_follow_up(FollowUp("second follow-up", ("second follow-up",)))
     if held:
         app._settle_queues(False, turn=True)
     assert app._follow_ups_held is held
@@ -7062,7 +7063,7 @@ async def test_rewind_tool_rows_omitted_and_callbacks_rejected(tmp_path):
     screen = harness.render().text
     assert "assistant:" not in screen and "tool:" not in screen
     app.composer.set_text("keep draft")
-    app._queue_follow_up("followup", ("followup",))
+    app._queue_follow_up(FollowUp("followup", ("followup",)))
     before = store.session_path("previous").read_bytes()
     for node in nodes[1:]:
         _select_rewind(app, node.id)
@@ -7084,7 +7085,7 @@ async def test_rewind_instruction_callback_rejected_without_mutation(tmp_path, r
     app.select_session("previous")
     await asyncio.wait_for(app.task, 2.0)
     app.composer.set_text("keep draft")
-    app._queue_follow_up("followup", ("followup",))
+    app._queue_follow_up(FollowUp("followup", ("followup",)))
     before = store.session_path("previous").read_bytes()
     _select_rewind(app, identity)
     await asyncio.wait_for(app.task, 2.0)
@@ -7102,7 +7103,7 @@ async def test_rewind_latest_assistant_rejected_without_replay_or_repaint(tmp_pa
     head = app.agent.runtime.persistence.read("previous").head_id
     before = app.agent.runtime.persistence.session_path("previous").read_bytes()
     app.composer.set_text("keep draft")
-    app._queue_follow_up("followup", ("followup",))
+    app._queue_follow_up(FollowUp("followup", ("followup",)))
     monkeypatch.setattr(app, "_load_session", lambda *args: pytest.fail("no-op replayed history"))
     monkeypatch.setattr(app, "_install_session", lambda *args: pytest.fail("no-op replaced transcript"))
     _select_rewind(app, head)
@@ -7134,7 +7135,7 @@ async def test_rewind_earlier_assistant_callback_preserves_draft_and_followups(t
     assert [item.value for item in page.list.items] == [nodes[index].id for index in (0, 2, 4)]
     assert nodes[3].id not in [item.value for item in page.list.items]
     app.composer.set_text("keep draft")
-    app._queue_follow_up("followup", ("followup",))
+    app._queue_follow_up(FollowUp("followup", ("followup",)))
     before = app.agent.runtime.persistence.session_path("previous").read_bytes()
     _select_rewind(app, nodes[3].id)
     await asyncio.wait_for(app.task, 2.0)
@@ -7878,6 +7879,75 @@ async def test_choosing_steer_hands_the_message_to_the_agent_and_clears_the_draf
     assert event.payload == {"content": "stop and explain"}
     assert app.composer.text == "" and app.composer.history[-1] == "stop and explain"
     await _stop(app)
+
+
+async def test_review_follow_up_waits_in_order_before_building_its_prompt(monkeypatch):
+    built = []
+    review = CodeReview.review
+
+    def record(self, context):
+        built.append(context.argument)
+        return review(self, context)
+
+    monkeypatch.setattr(CodeReview, "review", record)
+    app = build_app(hold=True)
+    harness = _harness(app)
+    harness.write("first")
+    harness.press("enter")
+    await asyncio.sleep(0)
+    await _send_during_run(harness, "add a test", "f")
+    await _send_during_run(harness, "/code-review error handling", "f")
+
+    assert app.follow_ups.messages == ("add a test", "/code-review error handling")
+    assert built == []
+    model = app.agent.runtime.client
+    model.released.set()
+    await _until_idle(app)
+
+    assert built == ["error handling"]
+    assert model.messages[:2] == ["first", "add a test"]
+    assert "Review the uncommitted changes" in _text_of(model.messages[2])
+
+
+@pytest.mark.parametrize("queued_first", [False, True])
+async def test_review_steers_with_the_brief_without_starting_a_second_turn(queued_first):
+    app = build_app(block=True)
+    harness = _harness(app)
+    harness.write("first")
+    harness.press("enter")
+    await asyncio.sleep(0)
+    typed = "/code-review error handling"
+    await _send_during_run(harness, typed, "f" if queued_first else "s")
+    if queued_first:
+        harness.press("alt_up")
+        harness.press("ctrl_s")
+
+    model = app.agent.runtime.client
+    assert model.messages == ["first"]
+    assert app.steering.messages == (typed,) and app.follow_ups.messages == ()
+    event, _ = model.agent.emitted[-1]
+    steered = event.payload["message"]
+    assert steered.attributes["prompt"] == typed
+    assert "Review the uncommitted changes" in steered.text
+    assert steered.text.endswith("error handling")
+    await app.projector.dispatch(AgentEvent(AgentEventType.STEERING_STARTED, "session-0001", steering_message=steered))
+    assert app.steering.messages == ()
+    assert [entry.text for entry in app.transcript.entries if entry.kind == "user"] == ["first", typed]
+    await _stop(app)
+
+
+async def test_unread_review_steering_still_runs_as_a_command_after_the_turn():
+    app = build_app(hold=True)
+    harness = _harness(app)
+    harness.write("first")
+    harness.press("enter")
+    await asyncio.sleep(0)
+    await _send_during_run(harness, "/code-review parser", "s")
+    model = app.agent.runtime.client
+    model.released.set()
+    await _until_idle(app)
+    assert len(model.messages) == 2
+    assert "Review the uncommitted changes" in _text_of(model.messages[-1])
 
 
 async def test_enter_alone_answers_the_question_with_the_safe_kind():
@@ -9963,7 +10033,7 @@ async def test_a_command_running_rather_than_a_turn_cannot_be_steered():
     harness.press("ctrl_s")
 
     assert app.follow_ups.messages == ("later",) and _steering_payloads(app) == []
-    assert "only a reply can be steered" in harness.render().text
+    assert "the running command cannot accept steering" in harness.render().text
     app._turn_running = True
     await _stop(app)
 
@@ -10333,7 +10403,8 @@ async def test_every_command_the_shell_runs_beside_a_request_is_one_that_cannot_
         "/title",
         "/usage",
     ]
-    assert queued == ["/bgagent", "/btw", "/code-review", "/compact", "/export", "/swarm"]
+    assert queued == ["/bgagent", "/btw", "/compact", "/export", "/swarm"]
+    assert [c.name for c in app.commands if c.busy_policy("") == "prompt"] == ["/code-review"]
     # What a running request is built on stays out: the transcript it writes into, the session, and the window
     # its compaction is sized to.
     assert {"/clear", "/new", "/resume", "/fork", "/config", "/rewind", "/continue"} <= set(refused)

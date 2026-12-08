@@ -39,20 +39,21 @@ class FollowUp:
     Attributes:
         text: The message as the reader wrote it, pasted text put back; what the row
             shows and what editing it returns to the composer.
-        parts: The same message as the ordered parts of a turn, taken when it was sent so
-            an ``@`` reference is read the way it was typed.
+        parts: The same message as the ordered parts of a turn.
+        command: Whether to dispatch this as a slash command rather than send it as text.
     """
 
     text: str
     parts: tuple[PromptPart, ...]
+    command: bool = False
 
 
 class FollowUpsMixin(ShellState):
     """Ask what a message sent mid-request is, hold the follow-ups, and send them in turn."""
 
     # -- a message typed while busy ---------------------------------------------------
-    def _send_while_busy(self, value: str) -> bool:
-        """Decide what one plain message typed during a request becomes.
+    def _send_while_busy(self, value: str, *, command: bool = False) -> bool:
+        """Decide what one message or prompt command typed during a request becomes.
 
         When it could be either kind the reader is asked, and the draft stays in the
         composer meanwhile — which is why this answers ``False`` then: the draft is only
@@ -62,17 +63,17 @@ class FollowUpsMixin(ShellState):
         Returns:
             What :meth:`submit` returns: whether the draft was taken.
         """
-        parts = self.composer.parts()
+        item = FollowUp(value, (value,) if command else tuple(self.composer.parts()), command=command)
         if self._editing_slot is not None:
-            # A message taken out to be edited goes back where it was, as what it was.
-            return self._queue_follow_up(value, parts, slot=self._editing_slot)
+            # A message taken out to be edited goes back where it was.
+            return self._queue_follow_up(item, slot=self._editing_slot)
         blocked = self._steer_blocked()
         if blocked is None:
-            self._ask_send_kind(value, parts)
+            self._ask_send_kind(item)
             return False
         if blocked:
             self.transcript.notice(f"queued as a follow-up \u2014 {blocked}")
-        return self._queue_follow_up(value, parts)
+        return self._queue_follow_up(item)
 
     def _steer_blocked(self) -> str | None:
         """Return why the running work cannot be steered, or ``None`` when it can.
@@ -87,38 +88,31 @@ class FollowUpsMixin(ShellState):
             return f"steering limit reached ({MAX_STEERING}, messages from other sessions included)"
         return None
 
-    def _ask_send_kind(self, value: str, parts: Sequence[PromptPart]) -> None:
+    def _ask_send_kind(self, item: FollowUp) -> None:
         """Put the question on screen; its answer comes back through :meth:`_kind_chosen`."""
         page = SendKindPage(
-            value,
-            on_choice=lambda kind: self._kind_chosen(kind, value, parts),
+            item.text,
+            on_choice=lambda kind: self._kind_chosen(kind, item),
             on_cancel=self.close_page,
         )
         self.app.push_screen(Screen(bottom_panel(page, rows=SEND_KIND_ROWS), name=PAGE_SCREEN, modal=True))
         self.app.invalidate()
 
-    def _kind_chosen(self, kind: SendKind, value: str, parts: Sequence[PromptPart]) -> None:
-        """Carry out the answer, then clear the draft it was about.
-
-        The request may have ended while the question was open, so the state is read again
-        rather than trusted: with nothing running there is nothing to steer or to follow, and
-        the message is simply sent.
-        """
+    def _kind_chosen(self, kind: SendKind, item: FollowUp) -> None:
+        """Carry out the answer, checking whether the request ended while the question was open."""
         self.close_page()
         if not self._busy:
-            self.submit(value, command=False)  # it was asked about, so it is a message
-            self.composer.commit(value)
-            return
-        if kind is SendKind.STEER:
-            if self._steer_now(value, parts):
-                self.composer.commit(value)
-            else:
+            accepted = self.submit(item.text, command=item.command)
+        elif kind is SendKind.STEER:
+            accepted = self._steer_now(item)
+            if not accepted:
                 self._refuse_busy()
-            return
-        if self._queue_follow_up(value, parts):
-            self.composer.commit(value)
+        else:
+            accepted = self._queue_follow_up(item)
+        if accepted:
+            self.composer.commit(item.text)
 
-    def _steer_now(self, value: str, parts: Sequence[PromptPart]) -> bool:
+    def _steer_now(self, item: FollowUp) -> bool:
         """Hand one message to the running request as steering, and show it waiting to be adopted.
 
         Text goes as it was typed. A message with pictures, or an ``@`` reference that needs explaining, is built the
@@ -130,16 +124,18 @@ class FollowUpsMixin(ShellState):
         """
         # A reference that needs explaining (a session) makes the message a built one, as a picture does:
         # the model is told what the @ means whether the turn started with it or it arrived mid-request.
-        parts = mention_parts(parts, self.mentions)
         if self._steer_blocked() is not None:
             return False
+        if item.command:
+            return self._steer_command(item.text)
+        parts = mention_parts(item.parts, self.mentions)
         try:
-            key = self.client.session.steer(prompt_pieces(parts or (value,)), mentions=True)
+            key = self.client.session.steer(prompt_pieces(parts or (item.text,)), mentions=True)
         except COMMAND_ERRORS:
             return False  # e.g. a picture for a model that takes none
         if key is None:
             return False
-        self._queue_steering(value, key, parts)
+        self._queue_steering(item.text, key, parts)
         return True
 
     def _steer_follow_up(self) -> bool:
@@ -162,10 +158,10 @@ class FollowUpsMixin(ShellState):
             return False
         blocked = self._steer_blocked()
         if blocked is not None:
-            self.flash(blocked or "only a reply can be steered, not a command")
+            self.flash(blocked or "the running command cannot accept steering; only a reply can")
             return False
         item = self._follow_ups[index]
-        if not self._steer_now(item.text, item.parts):
+        if not self._steer_now(item):
             self._refuse_busy()
             return False
         del self._follow_ups[index]
@@ -178,23 +174,12 @@ class FollowUpsMixin(ShellState):
         return True
 
     # -- the follow-up list ------------------------------------------------------------
-    def _queue_follow_up(self, value: str, parts: Sequence[PromptPart], *, slot: int | None = None) -> bool:
-        """Hold one message until the request ends.
-
-        Args:
-            value: The message, pasted text put back.
-            parts: The message as the parts of a turn.
-            slot: Where in the list it goes; ``None`` is the end. A message taken out to be
-                edited goes back to the slot it left.
-
-        Returns:
-            Whether it was taken; ``False`` leaves the draft where it is.
-        """
+    def _queue_follow_up(self, item: FollowUp, *, slot: int | None = None) -> bool:
+        """Hold one message until the request ends; an edited item goes back to its original slot."""
         if len(self._follow_ups) >= MAX_FOLLOW_UPS:
             self.transcript.error(f"follow-up limit reached ({MAX_FOLLOW_UPS}) \u2014 wait for the queue to drain")
             self.app.invalidate()
             return False
-        item = FollowUp(value, tuple(parts))
         if slot is None:
             self._follow_ups.append(item)
         else:
@@ -341,7 +326,7 @@ class FollowUpsMixin(ShellState):
         """
         # Each with the parts it was sent as, so a picture is not lost on the way back.
         unread = [
-            (value, (self._steering_meta[index][1] if index < len(self._steering_meta) else ()) or (value,))
+            self._steering_meta[index][1] if index < len(self._steering_meta) else FollowUp(value, (value,))
             for index, value in enumerate(self._steering)
         ]
         self._clear_steering()
@@ -351,13 +336,17 @@ class FollowUpsMixin(ShellState):
             # A request that answered normally with one still unread hands it on, ahead of
             # the follow-ups: it was sent first.
             if unread:
-                self._follow_ups[:0] = [FollowUp(text, tuple(parts)) for text, parts in unread]
+                self._follow_ups[:0] = unread
+                if self._follow_up_selected is not None:
+                    self._follow_up_selected += len(unread)
+                if self._editing_slot is not None:
+                    self._editing_slot += len(unread)
                 self._sync_follow_ups()
         else:
             if unread:
                 noun = "steering message was" if len(unread) == 1 else "steering messages were"
                 self._return_to_draft(
-                    unread,
+                    [(item.text, item.parts) for item in unread],
                     f"{len(unread)} {noun} never read by the agent and {'is' if len(unread) == 1 else 'are'} back in the draft",
                 )
             if self._follow_ups:
@@ -426,5 +415,8 @@ class FollowUpsMixin(ShellState):
         # Busy before the task has run: between here and its first step a keystroke must not
         # be able to start a second turn beside it.
         self._set_busy(True)
-        parts = mention_parts(item.parts, self.mentions)
-        self._task = asyncio.create_task(self._run_prompt(item.text, parts))
+        if item.command:
+            self._task = asyncio.create_task(self._run_command(item.text))
+        else:
+            parts = mention_parts(item.parts, self.mentions)
+            self._task = asyncio.create_task(self._run_prompt(item.text, parts))

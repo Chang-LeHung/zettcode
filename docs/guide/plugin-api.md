@@ -587,7 +587,10 @@ another process, or when a request is already running — a command that means t
 A command whose instructions are longer than what it wants to show passes them apart: `prompt(brief, shown="/review")`
 shows `/review` in the conversation — now, and when the session is restored — and puts the brief in front of the model.
 The brief stays part of that turn, so the model reads it again on later turns; only the display is short. `/code-review`
-is built this way.
+is built this way. A plain command can opt into the terminal's **Follow up / Steer** picker with
+`ctx.commands.register(..., when_busy="prompt")`. Its handler must be synchronous, have no side effects and return
+`TurnCommandResult`. Clients using the server see this policy as `"queue"`. A steer joins the current request and
+cannot change its cache mode.
 
 A turn reads the conversation's cached prefix and, by default, extends it for the next one — that is what makes a long
 conversation cheap. A command whose answer nobody will build on can say otherwise: `prompt(text, cache="read")` reuses
@@ -633,6 +636,7 @@ ctx.tui.register_command("status", "show the build status", self.status, when_bu
 | `"refuse"` (default) | It is turned away with "busy". |
 | `"queue"` | It is held and runs the moment the request ends, like `/btw`. |
 | `"now"` | It runs at once, beside the request, which carries on undisturbed. |
+| `"prompt"` (plain commands only) | The terminal offers Follow up or Steer; server clients see `"queue"`. |
 
 For a terminal command whose behavior depends on its arguments, pass a synchronous function instead. The shell calls
 it only while busy, with the trimmed argument, and uses the returned policy. The function must not execute the command

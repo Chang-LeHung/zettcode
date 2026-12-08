@@ -874,11 +874,13 @@ class Session:
             )
         ).text
 
-    def steer(self, prompt: Prompt, *, images: Sequence[Image] = (), mentions: bool = False) -> str | None:
+    def steer(
+        self, prompt: Prompt, *, images: Sequence[Image] = (), mentions: bool = False, instructions: str | None = None
+    ) -> str | None:
         """Send a message to the run in progress, which drops what it was doing to take it into account.
 
         The message is built as a prompt is: text and pictures in order, and ``@`` references resolved when
-        ``mentions`` is on.
+        ``mentions`` is on. ``instructions`` adds text for the model without changing the displayed prompt.
 
         Returns:
             The text the run will report the message by (the ``text`` of the :class:`~zettcode.sdk.events.Steered`
@@ -903,7 +905,7 @@ class Session:
             )
         except ValueError:
             return None  # blank: there is nothing to steer with
-        return self._hand_to_run(client._agent.turn(parts, hint=hint))
+        return self._hand_to_run(client._agent.turn(parts, hint=_with_instructions(hint, instructions)))
 
     def _steer_incoming(self, message: IncomingMessage) -> str | None:
         """Hand a message another session sent to the run in progress, framed for the model.

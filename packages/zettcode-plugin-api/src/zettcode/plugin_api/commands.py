@@ -16,6 +16,7 @@ from .subcommand import Subcommand
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only; the agent and the config are not imported by this module
     from zettcode.engine.core import ZettCodeEngine
+    from zettcode.engine.plugins.commands import TurnCommandResult
     from zettcode.sdk.client import Client
     from zettcode.sdk.types import ModelInfo
 
@@ -288,7 +289,8 @@ CommandHandler: TypeAlias = Callable[[CommandContext], Awaitable["CommandResult"
 #: ``/title``, ``/theme``). A command that touches what a running request is built on — the
 #: transcript it is writing into, the session, the model it started with — must not say
 #: ``"now"``; it never gets the busy state to itself, because it runs without taking it.
-BusyPolicy: TypeAlias = Literal["refuse", "queue", "now"]
+#: ``"prompt"`` offers the same steering/follow-up choice as text, using a synchronous prompt builder.
+BusyPolicy: TypeAlias = Literal["refuse", "queue", "now", "prompt"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -362,7 +364,8 @@ class Command:
             state.
         when_busy: How to handle the command during a request, as a fixed policy or a pure synchronous function
             of the trimmed argument. ``"refuse"`` (the default) turns the draft away, ``"queue"`` waits for the
-            request to end, and ``"now"`` runs beside it (see :data:`BusyPolicy`).
+            request to end, ``"now"`` runs beside it, and ``"prompt"`` uses ``build_prompt`` to offer the
+            same choices as a message (see :data:`BusyPolicy`).
         subcommands: The words the command takes first (``/config add``), offered by the
             completion menu once the command and a space are typed. A function is asked each
             time the menu opens. They only suggest: the handler still receives whatever was
@@ -380,6 +383,8 @@ class Command:
     when_busy: BusyPolicy | Callable[[str], BusyPolicy] = "refuse"
     subcommands: Subcommands = ()
     preview: Callable[[str | None], None] | None = None
+    #: A side-effect-free synchronous builder required by the ``"prompt"`` busy policy.
+    build_prompt: Callable[[CommandContext], TurnCommandResult] | None = None
 
     def busy_policy(self, argument: str) -> BusyPolicy:
         """Resolve the policy for the argument that will be handed to the handler."""

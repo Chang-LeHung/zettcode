@@ -132,7 +132,8 @@ class CommandInfoOut(BaseModel):
     Attributes:
         name: How it is typed, with its leading slash.
         summary: One line, for a menu.
-        when_busy: What a front end does with it while a request is in flight.
+        when_busy: What a front end does while a request is in flight. The terminal's ``"prompt"`` policy
+            is advertised to HTTP clients as ``"queue"``.
         subcommands: The words it takes first, for a menu that offers them.
         needs_more: The words that cannot be run alone: a menu that picks one fills it in and waits for the rest.
     """

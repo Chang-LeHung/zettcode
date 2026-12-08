@@ -324,7 +324,7 @@ class ZettCodeApp(
         #: When the garbage collector may run: while work is in flight, and not while the reader types.
         self.collector = CollectorPolicy()
         self._steering: list[str] = []
-        self._steering_meta: list[tuple[str, tuple[PromptPart, ...]]] = []
+        self._steering_meta: list[tuple[str, FollowUp]] = []
         self._steering_sent = 0
         self._follow_ups: list[FollowUp] = []
         self._follow_up_selected: int | None = None
@@ -1088,6 +1088,8 @@ class ZettCodeApp(
                     self.transcript.error(f"{chosen.name}: {describe_error(error)}")
                     self.app.invalidate()
                     return False
+                if policy == "prompt" and chosen.build_prompt is not None:
+                    return self._send_while_busy(value, command=True)
                 if policy not in ("now", "queue"):
                     self._refuse_busy()
                     return False
@@ -1131,7 +1133,31 @@ class ZettCodeApp(
             self._task = asyncio.create_task(self._run_prompt(value, parts, instructions=None))
         return True
 
-    def _queue_steering(self, value: str, key: str | None = None, parts: Sequence[PromptPart] = ()) -> None:
+    def _steer_command(self, value: str) -> bool:
+        """Expand an opted-in command without starting a turn or running a UI handler."""
+        command, argument = self._lookup(value)
+        if command is None or command.build_prompt is None:
+            return False
+        try:
+            result = command.build_prompt(CommandContext(argument=argument, ui=self, host=self))
+            if not result.prompt.strip():
+                return False
+            shown = result.shown or value
+            instructions = result.prompt if shown != result.prompt else None
+            key = self.client.session.steer(shown, mentions=True, instructions=instructions)
+        except Exception as error:  # noqa: BLE001 - report failed plugin builders without losing the draft
+            self.transcript.error(f"{command.name}: {describe_error(error)}")
+            return False
+        if key is None:
+            return False
+        self._queue_steering(value, key, (value,), command=True)
+        if result.notification:
+            self.notify(result.notification, level="success")
+        return True
+
+    def _queue_steering(
+        self, value: str, key: str | None = None, parts: Sequence[PromptPart] = (), *, command: bool = False
+    ) -> None:
         """Show one message waiting for the agent to adopt it.
 
         Args:
@@ -1144,7 +1170,7 @@ class ZettCodeApp(
                 read can be handed back with its pictures.
         """
         self._steering.append(value)
-        self._steering_meta.append((value if key is None else key, tuple(parts)))
+        self._steering_meta.append((value if key is None else key, FollowUp(value, tuple(parts) or (value,), command)))
         self._steering_sent += 1
         self.steering.set_messages(self._steering)
         self.app.request_layout()
@@ -1211,15 +1237,13 @@ class ZettCodeApp(
             self.app.request_layout()
         self.app.invalidate()
 
-    def _steering_started(self, text: str) -> Relayed | None:
-        """Drop a message the agent just adopted; the projector echoes its row.
-
-        Returns:
-            The message, when it came from another session, so its row can be drawn as that session's message
-            rather than as the reader's own; ``None`` for the reader's own message, which is drawn as typed.
-        """
+    def _steering_started(self, text: str) -> Relayed | str | None:
+        """Drop the adopted message; echo commands as typed, without their expanded prompt."""
+        index = self._steering_index(text)
+        item = self._steering_meta[index][1] if index is not None and index < len(self._steering_meta) else None
         self._drop_steering(text)
-        return self._adopted_relayed(text)
+        relayed = self._adopted_relayed(text)
+        return relayed if relayed is not None else (item.text if item is not None and item.command else None)
 
     def _steering_interrupted(self, text: str) -> None:
         """Drop a queued message a newer steering message superseded.

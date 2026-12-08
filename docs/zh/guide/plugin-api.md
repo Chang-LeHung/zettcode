@@ -535,7 +535,9 @@ async def greet(self, context: CommandContext) -> CommandResult:
 
 指令比想展示的长时，命令把它们分开传：`prompt(brief, shown="/review")` 在对话里显示 `/review`
 ——现在显示，会话恢复后也显示——而把 brief 放进模型面前。brief 仍属于那一轮，之后的轮次模型还会读到它；只有
-显示是短的。`/code-review` 就是这么写的。
+显示是短的。`/code-review` 就是这么写的。plain 命令可以用 `ctx.commands.register(..., when_busy="prompt")`
+启用终端的 **Follow up / Steer** 选择框。处理函数必须是同步的、没有副作用，并返回 `TurnCommandResult`。
+通过服务器接入的客户端仍会看到 `"queue"`。Steer 加入当前请求，不改变该请求的缓存模式。
 
 一轮读取对话缓存的 prefix，默认还会为下一轮延长它——长对话便宜的原因就在这里。回答没人接着用的命令可以另说：
 `prompt(text, cache="read")` 复用已经热的 prefix，但不把这次请求自己的话标成可缓存；`cache="off"` 完全
@@ -579,6 +581,7 @@ ctx.tui.register_command("status", "show the build status", self.status, when_bu
 | `"refuse"`（默认） | 被挡掉，回一句 "busy" |
 | `"queue"` | 先存着，请求一结束就跑，像 `/btw` |
 | `"now"` | 立刻跑，和请求并排，请求不受影响 |
+| `"prompt"`（仅限 plain 命令） | 终端让读者选择 Follow up 或 Steer；服务端客户端看到的是 `"queue"` |
 
 如果终端命令的行为取决于参数，可以传一个同步函数。外壳只在忙碌时把去掉首尾空白的参数传给它，再按返回的策略处理。
 这个函数不能执行命令或修改状态。

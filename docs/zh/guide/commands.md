@@ -51,9 +51,11 @@
 
 多数命令要等手上的请求结束。这些不用等：`/help`、`/plugins`、`/context`、`/usage`、`/theme` 只是展示，
 `/bash` 跑的是你自己的命令，`/title` 写的名字没有人在读，`/permission`、`/effort` 和 `/model` 改的是下一个
-请求要用的东西。`/quit` 不等回答；`/config list` 只读模型配置，也可以立即执行。`/btw`、`/code-review`、`/bgagent`、
-`/swarm`、`/compact`、`/export` 和 `/recap`（如果已安装）会排队，等当前请求结束后再执行。`/new`、`/clear`、
-`/resume`、`/fork`、`/rewind`、`/continue` 和 `/config` 的其他用法仍会回答 “busy”。
+请求要用的东西。`/quit` 不等回答；`/config list` 只读模型配置，也可以立即执行。`/btw`、`/bgagent`、`/swarm`、
+`/compact`、`/export` 和 `/recap`（如果已安装）会排队，等当前请求结束后再执行。模型正在回答时，`/code-review`
+会像普通消息一样让你选：**Follow up** 和其他消息一起排队，**Steer** 则把评审交给当前轮。如果当前工作不接受
+steering，评审就作为 follow-up 等待。`/new`、`/clear`、`/resume`、`/fork`、`/rewind`、`/continue` 和 `/config`
+的其他用法仍会回答 “busy”。
 
 ### 回退对话 {#rewind}
 
