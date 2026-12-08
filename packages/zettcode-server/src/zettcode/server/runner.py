@@ -253,6 +253,7 @@ class _SessionHost(PlainCommandHost):
                     "workspace": peer.workspace,
                     "status": peer.status,
                     "kind": peer.kind,
+                    "harness": peer.harness,
                 }
                 for peer in self._client.peers()
             ]
@@ -266,6 +267,7 @@ class _SessionHost(PlainCommandHost):
                     "workspace": str(entry.get("workspace", "")),
                     "status": str(entry.get("status", "")),
                     "kind": str(entry.get("kind", "")),
+                    "harness": str(entry.get("harness", "zettcode")),
                 }
                 for entry in graph.get("sessions", ())
                 if isinstance(entry, dict) and str(entry.get("session_id", "")) != me
@@ -277,6 +279,7 @@ class _SessionHost(PlainCommandHost):
                 "title": daemon.title,
                 "workspace": daemon.workspace,
                 "status": daemon.status,
+                "harness": getattr(daemon, "harness", "zettcode"),
             }
             for daemon in await asyncio.to_thread(list_daemons)
         ]

@@ -15,6 +15,8 @@ from __future__ import annotations
 import itertools
 from dataclasses import dataclass
 
+from zettcode.wire import HARNESS_ZETTCODE
+
 from .protocol import KIND_ZETTCODE, PeerInfo, Refused, SessionUpdate
 from .text import folder_name, short_id, slug, tail_id
 
@@ -48,6 +50,7 @@ class Entry:
     direct: bool = False
     work_started_at: float | None = None
     started_at: float | None = None
+    harness: str = HARNESS_ZETTCODE
 
     def public(self) -> PeerInfo:
         """Return the entry as the others see it."""
@@ -61,6 +64,7 @@ class Entry:
             self.direct,
             self.work_started_at,
             self.started_at,
+            self.harness,
         )
 
 
@@ -116,6 +120,7 @@ class Roster:
             direct=update.direct,
             work_started_at=update.work_started_at if update.status == "working" else None,
             started_at=update.started_at,
+            harness=update.harness,
             order=previous.order
             if previous is not None and previous.session_id == update.session_id
             else next(self._sequence),

@@ -16,4 +16,6 @@ from zettcode.engine.plugins.children import CHILD_STATE_ENV, PLUGIN_ARGS_ENV
 #: The shell levels a daemon can be given. There is no ``ask``: nobody is there to answer it.
 PERMISSIONS = ("deny", "safe", "full")
 
-__all__ = ["CHILD_STATE_ENV", "PERMISSIONS", "PLUGIN_ARGS_ENV", "cli", "process", "run", "state"]
+HARNESSES = ("zettcode", "claude-code")
+
+__all__ = ["CHILD_STATE_ENV", "HARNESSES", "PERMISSIONS", "PLUGIN_ARGS_ENV", "cli", "process", "run", "state"]

@@ -446,9 +446,12 @@ def test_each_extra_names_a_plugin_this_workspace_builds_in_a_range_that_admits_
     """
     project = tomllib.loads((PROJECT / "pyproject.toml").read_text(encoding="utf-8"))
     extras = project["project"]["optional-dependencies"]
-    assert set(extras) == {"all", "code-agents", "models", "monitor", "recap", "ssh"}, (
-        "one extra per plugin this repository publishes"
-    )
+    assert set(extras) == {"all", "claude-code", "code-agents", "models", "monitor", "recap", "ssh"}
+    (claude_sdk,) = (Requirement(line) for line in extras["claude-code"])
+    assert (claude_sdk.name, claude_sdk.extras) == ("zettcode-sdk", {"claude-code"})
+    sdk = tomllib.loads((ROOT / "packages/zettcode-sdk/pyproject.toml").read_text(encoding="utf-8"))
+    (vendor,) = sdk["project"]["optional-dependencies"]["claude-code"]
+    assert Requirement(vendor).name == "claude-agent-sdk"
 
     built = {path.name for path in (ROOT / "packages").iterdir() if (path / "pyproject.toml").is_file()}
     plugins = {
@@ -460,8 +463,8 @@ def test_each_extra_names_a_plugin_this_workspace_builds_in_a_range_that_admits_
     }
     for extra, distribution in plugins.items():
         assert distribution in built, f"packages/{distribution} is what the {extra!r} extra names"
-    carried = {Requirement(line) for extra in plugins for line in extras[extra]}
-    assert {Requirement(line) for line in extras["all"]} == carried, "the `all` extra names every plugin extra"
+    carried = {Requirement(line) for extra in (*plugins, "claude-code") for line in extras[extra]}
+    assert {Requirement(line) for line in extras["all"]} == carried, "the `all` extra includes every optional feature"
 
     for extra, lines in extras.items():
         for line in lines:

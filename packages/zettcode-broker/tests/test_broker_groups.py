@@ -302,6 +302,7 @@ def test_messages_and_groups_survive_the_store_being_reopened(tmp_path: Path):
         mode="steer",
         status="delivered",
         disposition="started",
+        to_harness="claude-code",
     )
     first.close()
 
@@ -310,6 +311,7 @@ def test_messages_and_groups_survive_the_store_being_reopened(tmp_path: Path):
     assert second.group("team")["members"] == [A, B]
     assert [m["text"] for m in second.between(A, B)] == ["kept"]
     assert second.between(A, B)[0]["from"] == {"session_id": A, "handle": "alpha", "title": "Alpha"}
+    assert second.between(A, B)[0]["to"]["harness"] == "claude-code"
     second.close()
 
 

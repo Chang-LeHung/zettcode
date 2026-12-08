@@ -54,10 +54,10 @@ class DaemonCompanions(Companions):
                     model=state.model,
                     effort=state.effort,
                     resume=state.session_id,
+                    harness=state.harness,
                     name=state.name,
-                    # `safe` for a record with no level: it predates the full default, so it was started
-                    # at safe, and a restart must not quietly give it more than it had.
-                    permission=state.permission or "safe",
+                    # Legacy ZettCode records without a level predate the full default.
+                    permission=state.permission or ("deny" if state.harness == "claude-code" else "safe"),
                     # The role it was started with, so the agent that comes back is the one that stopped, and not
                     # the same conversation in another part.
                     system_prompt=state.system_prompt,

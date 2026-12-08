@@ -62,6 +62,17 @@ def test_a_state_round_trips_and_names_the_folder_it_is_in(tmp_path):
     assert (folder / "state.json").read_text(encoding="utf-8").startswith("{")
 
 
+def test_state_without_a_harness_is_legacy_zettcode(tmp_path):
+    data = asdict(state_for(tmp_path))
+    del data["harness"]
+    path = tmp_path / "state.json"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    assert State.load(tmp_path).harness == "zettcode"
+
+    path.write_text(json.dumps({**data, "harness": "unknown"}), encoding="utf-8")
+    assert State.load(tmp_path) is None
+
+
 def test_a_state_from_another_protocol_or_nonsense_is_not_believed(tmp_path):
     folder = tmp_path / "f"
     folder.mkdir()
@@ -839,6 +850,117 @@ def test_daemon_compact_round_trips_from_spawn_to_run(home, monkeypatch, capsys,
         expected = None
         expected_session = "01compact"
         assert daemon_program(["spawn", "-w", str(home), "--resume", expected_session]) == 0
+
+
+def test_claude_spawn_and_resume_keep_the_harness_and_use_deny(home, monkeypatch, capsys):
+    from uuid import uuid4
+
+    from zettcode.daemon import run
+    from zettcode.engine.plugins.cli import CliOption
+
+    session = str(uuid4())
+    seen = []
+
+    def child(argv, workspace, log, *, env):
+        assert daemon_program(argv[3:]) == 0
+        return object()
+
+    async def serve(options):
+        seen.append(options)
+        record = Registry().record(home, session, create=True)
+        record.save(
+            replace(
+                state_for(home, pid=0),
+                session_id=session,
+                harness=options.harness,
+                permission=options.permission,
+                name=options.name,
+                title=options.title,
+            )
+        )
+        return 0
+
+    monkeypatch.setattr(process, "_Child", child)
+    monkeypatch.setattr(process.Daemons, "_await", lambda *_: Registry().find(session))
+    monkeypatch.setattr(run, "serve", serve)
+    monkeypatch.setattr(
+        "zettcode.engine.plugins.cli.load_cached_options",
+        lambda **_: (("origin", CliOption(("--target",), "target", default="local")),),
+    )
+    spawn = ["spawn", "-w", str(home), "--json"]
+    assert daemon_program([*spawn, "--harness", "claude-code", "--name", "Review", "--title", "Parser"]) == 0
+    assert json.loads(capsys.readouterr().out)["harness"] == "claude-code"
+    assert daemon_program([*spawn, "--resume", session]) == 0
+    assert [options.session for options in seen] == [None, session]
+    for options in seen:
+        assert options.harness == "claude-code" and options.permission == "deny"
+        assert options.name == "Review" and options.title == "Parser"
+        assert options.effort is None and not options.plugin_arguments
+
+    assert daemon_program([*spawn, "--resume", session, "--harness", "zettcode"]) == 1
+    assert "cannot resume" in capsys.readouterr().err
+    assert daemon_program([*spawn, "--harness", "claude-code", "--target", "local"]) == 1
+    assert "plugin arguments" in capsys.readouterr().err
+    assert daemon_program(["list", "--json"]) == 0
+    assert json.loads(capsys.readouterr().out)[0]["harness"] == "claude-code"
+
+
+@pytest.mark.parametrize(
+    ("options", "reason"),
+    [
+        ({"permission": "full"}, "--permission deny"),
+        ({"permission": "safe"}, "--permission deny"),
+        ({"effort": "high"}, "--effort"),
+        ({"compact_percent": 80}, "--compact"),
+        ({"plugin_state": {"example": {"value": 1}}}, "plugin"),
+        ({"resume": "01a1"}, "cannot resume a zettcode daemon"),
+        ({"resume": "unrecorded"}, "requires a saved Claude Code daemon"),
+    ],
+)
+def test_claude_rejects_unsupported_spawn_options_before_launch(home, monkeypatch, options, reason):
+    record = Registry().record(home, "01a1", create=True)
+    record.save(state_for(home, pid=0))
+    monkeypatch.setattr(process, "_Child", lambda *a, **k: pytest.fail("launched an invalid daemon"))
+
+    with pytest.raises(process.SpawnFailed, match=reason):
+        process.Daemons().start(home, harness="claude-code", **options)
+
+
+async def test_claude_run_dispatches_before_constructing_a_zettcode_client(home, monkeypatch):
+    import sys
+    from types import ModuleType
+
+    from zettcode.daemon import run
+
+    options = Options(workspace=home, token="t", harness="claude-code", permission="deny")
+
+    async def serve_claude(got):
+        assert got is options
+        return 42
+
+    fake = ModuleType("zettcode.daemon.claude")
+    monkeypatch.setattr(fake, "serve_claude", serve_claude, raising=False)
+    monkeypatch.setitem(sys.modules, fake.__name__, fake)
+    monkeypatch.setattr(run, "_client", lambda _: pytest.fail("constructed a ZettCode client"))
+    assert await run.serve(replace(options, parent_session_id="invalid parent")) == run.EXIT_UNUSABLE
+    assert await run.serve(replace(options, permission="full")) == run.EXIT_UNUSABLE
+    assert await run.serve(options) == 42
+
+
+def test_claude_record_update_and_delete_do_not_touch_zettcode_storage(home):
+    record = Registry().record(home, "01a1", create=True)
+    record.save(replace(state_for(home, pid=0), harness="claude-code", permission="deny"))
+    folder = _stored_session(home, "01a1")
+    daemons = process.Daemons()
+
+    with pytest.raises(process.UpdateFailed, match="--model or --effort"):
+        daemons.update(record, model="other")
+    with pytest.raises(process.UpdateFailed, match="--permission deny"):
+        daemons.update(record, permission="full")
+    changed = daemons.update(record, name=" reviewer ", title=" Review the parser ")
+    assert changed.state.name == "reviewer" and changed.state.title == "Review the parser"
+    assert daemons.delete(changed) == "its record was removed"
+    assert folder.exists() and Registry().find("01a1") is None
 
 
 def test_daemon_start_rejects_an_invalid_compact_percentage(home):

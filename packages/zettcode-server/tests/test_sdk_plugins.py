@@ -430,7 +430,14 @@ async def test_the_hub_takes_the_graphs_sessions_not_the_stale_roster(tmp_path: 
         return {
             "sessions": [
                 {"session_id": "me", "handle": "me", "title": "Mine", "status": "idle", "kind": "zettcode"},
-                {"session_id": "live", "handle": "live", "title": "Live", "status": "working", "kind": "zettcode"},
+                {
+                    "session_id": "live",
+                    "handle": "live",
+                    "title": "Live",
+                    "status": "working",
+                    "kind": "external",
+                    "harness": "claude-code",
+                },
             ],
             "edges": [{"a": "me", "b": "live", "count": 2}],
         }
@@ -449,5 +456,6 @@ async def test_the_hub_takes_the_graphs_sessions_not_the_stale_roster(tmp_path: 
     snapshot = await _SessionHost(client).hub()  # type: ignore[arg-type]
 
     assert [entry["session_id"] for entry in snapshot["sessions"]] == ["live"]
+    assert snapshot["sessions"][0]["harness"] == "claude-code"
     assert snapshot["you"] == "me"
     assert snapshot["edges"] == [{"a": "me", "b": "live", "count": 2}]

@@ -888,6 +888,7 @@ class Client:
                 entry.direct,
                 entry.work_started_at,
                 entry.started_at,
+                entry.harness,
             )
             for entry in messenger.peers()
         )

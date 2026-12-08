@@ -57,8 +57,28 @@ Nobody approves a daemon's commands, so its shell level matters:
   follows `[shell] network` (off by default). `pip install --user`, `git push` over SSH and `gh` will fail.
 - `deny`: no shell at all; it reads, edits and talks.
 
-A daemon's conversation is an ordinary stored session. After `daemon kill` you can `zettcode resume <id>` and carry on
-by hand.
+A ZettCode daemon's conversation is an ordinary stored session. After `daemon kill` you can `zettcode resume <id>`
+and carry on by hand.
+
+## Run a Claude Code daemon
+
+```bash
+pip install 'zettcode[claude-code]'
+zettcode daemon spawn --harness claude-code --name claude
+```
+
+The default harness is `zettcode`. `claude-code` uses the Claude Agent SDK and Claude Code's own authentication and
+conversation store. Pass a Claude model name with `--model`, or omit it for Claude Code's default. This harness only
+supports `--permission deny` (its default): it gets broker messaging tools, not Claude Code's built-in shell or file
+tools. ZettCode's reasoning and compaction settings don't apply.
+
+Both harnesses can message each other. `/hub` shows the harness type. When Claude Code is busy, `followup` waits and
+`steer` interrupts the current turn, then runs the new message first in the same conversation. Interrupting does not
+undo actions that already happened.
+
+Stop a Claude Code daemon and run `zettcode daemon spawn --resume <id>` to resume it; the daemon record remembers
+its harness. `zettcode resume` does not open Claude Code transcripts, and deleting a daemon record does not delete the
+Claude Code transcript.
 
 ## Give it a role
 

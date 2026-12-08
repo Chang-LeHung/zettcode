@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
 from zettcode.engine.inbox import WaitingLike
 from zettcode.modes import MODE_STEER
-from zettcode.wire import RosterPeer
+from zettcode.wire import HARNESS_ZETTCODE, RosterPeer
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from .events import Event
@@ -403,6 +403,7 @@ class Peer(RosterPeer):
         direct: Whether it runs a message sent with ``direct=True`` as its reader's own prompt.
         work_started_at: Epoch seconds when the current turn began, or ``None`` when idle or unknown.
         started_at: Epoch seconds when the reporting client was built, or ``None`` for legacy peers.
+        harness: The program running the session, independently of its broker permissions.
     """
 
     session_id: str
@@ -414,6 +415,7 @@ class Peer(RosterPeer):
     direct: bool = False
     work_started_at: float | None = None
     started_at: float | None = None
+    harness: str = HARNESS_ZETTCODE
 
 
 #: What a session sends back for a turn that did not end in an answer, so the sender is not left waiting.
@@ -540,6 +542,7 @@ class DaemonInfo:
         requested_error: Why the last requested model or level could not be put in force, or ``None``.
         broker: Whether the session broker was reachable at the last check, or ``None`` before one.
         parent_session_id: The broker session this daemon was explicitly attached to, or ``None``.
+        harness: The harness that owns the conversation, or ``None`` for an unreadable record.
     """
 
     session_id: str
@@ -564,6 +567,7 @@ class DaemonInfo:
     broker: bool | None = None
     work_started_at: float | None = None
     parent_session_id: str | None = None
+    harness: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

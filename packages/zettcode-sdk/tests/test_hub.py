@@ -42,6 +42,22 @@ def test_the_document_names_the_sessions_daemons_and_messages():
     assert "`api` ↔ `review-api`: 3 messages" in document
 
 
+def test_the_document_labels_claude_sessions_and_offline_daemons_without_relabelling_external_sessions():
+    document = hub_markdown(
+        {
+            "sessions": [
+                {"handle": "review", "kind": "zettcode", "harness": "claude-code"},
+                {"handle": "bot", "kind": "external", "harness": "zettcode"},
+            ],
+            "daemons": [{"name": "review", "status": "dead", "harness": "claude-code"}],
+        }
+    )
+
+    assert "`review` — untitled (idle, Claude Code)" in document
+    assert "`bot` — untitled (idle, external)" in document
+    assert "`review` — untitled (dead, Claude Code)" in document
+
+
 def test_an_unreadable_graph_does_not_claim_nobody_is_connected():
     error = "The message graph could not be read: broker is down"
     document = hub_markdown({"sessions": [], "daemons": [], "edges": [], "error": error})

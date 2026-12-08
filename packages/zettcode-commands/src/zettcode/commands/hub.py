@@ -58,6 +58,7 @@ from zettcode.plugin_api.commands import CommandContext, CommandHost, CommandRes
 from zettcode.plugin_api.plugin import TuiPlugin
 from zettcode.tui import SEPARATOR, Canvas, ListItem, ListPage, PasteEvent, Rect, TextEvent, Theme, event_key
 from zettcode.tui.render import Style, display_width, truncate
+from zettcode.wire import HARNESS_CLAUDE_CODE, HARNESS_ZETTCODE
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.plugin_api import PluginContext
@@ -116,6 +117,7 @@ class Peer:
     activity: float = 0.0
     work_started_at: float | None = None
     started_at: float | None = None
+    harness: str = HARNESS_ZETTCODE
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,6 +146,7 @@ class Daemon:
     work_started_at: float | None = None
     started_at: float | None = None
     parent_session_id: str | None = None
+    harness: str = HARNESS_ZETTCODE
 
 
 class _ResumeOptions(TypedDict, total=False):
@@ -326,6 +329,7 @@ def _session_table(data: HubData) -> Table:
     retitled session changes, and the mark follows the value (see :meth:`HubPage._place_of`). A peer the broker has
     not given an id yet falls back to the handle, which is all there is to know it by.
     """
+    show_type = any(peer.harness == HARNESS_CLAUDE_CODE for peer in data.peers)
     rows = [
         (
             peer.session_id or peer.handle,
@@ -341,13 +345,20 @@ def _session_table(data: HubData) -> Table:
                 _duration(peer.started_at, data.now),
                 _ago(peer.activity, data.now),
                 truncate(peer.title or "untitled", TABLE_TITLE_WIDTH),
+                *((_peer_type(peer),) if show_type else ()),
                 peer.workspace,
             ),
-            f"{peer.handle} {peer.title} {peer.session_id}",
+            f"{peer.handle} {peer.title} {peer.session_id} {_peer_type(peer) if show_type else ''}",
         )
         for peer in sorted(data.peers, key=lambda peer: peer.activity, reverse=True)
     ]
-    return _table(("NAME", "STATE", "UPTIME", "LAST", "TITLE", "WORKSPACE"), rows)
+    return _table(("NAME", "STATE", "UPTIME", "LAST", "TITLE", *(("TYPE",) if show_type else ()), "WORKSPACE"), rows)
+
+
+def _peer_type(peer: Peer) -> str:
+    if peer.harness == HARNESS_CLAUDE_CODE:
+        return "Claude Code"
+    return "External" if peer.kind == "external" else "ZettCode"
 
 
 def _daemon_table(data: HubData) -> Table:
@@ -367,6 +378,7 @@ def _history_table(data: HubData) -> Table:
 
 
 def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Table:
+    show_type = any(daemon.harness == HARNESS_CLAUDE_CODE for daemon in items)
     rows = []
     for daemon in sorted(items, key=lambda daemon: daemon.activity, reverse=True):
         # No process is one word, whether it was a daemon that was stopped or a session that was only stored: the
@@ -374,6 +386,7 @@ def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Tab
         state = OFFLINE if daemon.status in STARTABLE else hub_graph.state_of(daemon.status, "")
         # The state word already says working or idle or offline; the daemon's own word follows only when it says more.
         said = state if daemon.status in (state, "dead") else f"{state} ({daemon.status})"
+        runtime = "Claude Code" if daemon.harness == HARNESS_CLAUDE_CODE else "ZettCode"
         rows.append(
             (
                 daemon.session_id,
@@ -385,12 +398,22 @@ def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Tab
                     _ago(daemon.activity, data.now),
                     truncate(daemon.title or "untitled", TABLE_TITLE_WIDTH),
                     daemon.model or "no model",
+                    *((runtime,) if show_type else ()),
                     daemon.workspace,
                 ),
-                f"{daemon.label} {daemon.name} {daemon.title} {daemon.session_id}",
+                f"{daemon.label} {daemon.name} {daemon.title} {daemon.session_id} {runtime if show_type else ''}",
             )
         )
-    titles = ("NAME", "STATE", *(("UPTIME",) if not notice else ()), "LAST", "TITLE", "MODEL", "WORKSPACE")
+    titles = (
+        "NAME",
+        "STATE",
+        *(("UPTIME",) if not notice else ()),
+        "LAST",
+        "TITLE",
+        "MODEL",
+        *(("TYPE",) if show_type else ()),
+        "WORKSPACE",
+    )
     table = _table(titles, rows)
     if notice and data.offline_cut:
         # A row of words, not a session: it cannot be marked, so no key acts on it, and it has no `find`, so no search
@@ -1269,6 +1292,7 @@ class HubCommand(TuiPlugin):
                 session_id=peer.session_id,
                 work_started_at=getattr(peer, "work_started_at", None),
                 started_at=getattr(peer, "started_at", None),
+                harness=getattr(peer, "harness", HARNESS_ZETTCODE),
             )
             for peer in client.peers()  # type: ignore[attr-defined]
         )
@@ -1291,6 +1315,7 @@ class HubCommand(TuiPlugin):
                 work_started_at=getattr(info, "work_started_at", None),
                 started_at=info.started_at,
                 parent_session_id=info.parent_session_id,
+                harness=getattr(info, "harness", HARNESS_ZETTCODE),
             )
             for info in await asyncio.to_thread(list_daemons)
         )
@@ -1377,6 +1402,7 @@ class HubCommand(TuiPlugin):
                     session_id=str(entry.get("session_id", "")),
                     work_started_at=entry.get("work_started_at"),
                     started_at=entry.get("started_at"),
+                    harness=str(entry.get("harness", HARNESS_ZETTCODE)),
                 )
                 for entry in graph.get("sessions", ())
                 if str(entry.get("session_id", "")) != me

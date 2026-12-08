@@ -168,6 +168,7 @@ def test_the_daemons_are_listed_newest_first_with_what_each_recorded_and_a_gone_
         permission="safe",
         pid=os.getpid(),
         started_at=2_000_000_000.0,
+        harness="zettcode",
     )
     assert found[1].status == "dead" and found[1].title == "Old one"
 
@@ -210,7 +211,7 @@ async def test_spawn_refuses_what_it_can_see_is_wrong_before_it_starts_anything(
         await daemons.spawn_daemon(folders, system_prompt=" \n\t ")
 
 
-async def test_spawn_starts_with_the_level_given_and_full_when_none_is(folders, monkeypatch):
+async def test_spawn_forwards_an_omitted_permission_to_the_process_layer(folders, monkeypatch):
     started: list[dict[str, object]] = []
 
     def start(self, workspace, **options):
@@ -230,14 +231,16 @@ async def test_spawn_starts_with_the_level_given_and_full_when_none_is(folders, 
             "model": "deep",
             "effort": "low",
             "resume": None,
+            "harness": None,
             "name": "review",
             "title": "Fix the parser",
-            "permission": "full",
+            "permission": None,
             "system_prompt": None,
             "plugin_state": None,
         }
     ]
-    assert made.session_id == "01made" and made.permission == "full" and made.name == "review"
+    assert made.session_id == "01made" and made.name == "review"
+    assert made.harness == "zettcode"
 
 
 async def test_spawn_hands_the_role_to_the_daemon_and_a_record_lists_it_back(folders, monkeypatch):
