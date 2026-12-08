@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, NoReturn
 
-from . import CHILD_STATE_ENV, HARNESSES, PERMISSIONS, PLUGIN_ARGS_ENV
+from . import CHILD_STATE_ENV, EXTERNAL_BACKENDS, HARNESSES, PERMISSIONS, PLUGIN_ARGS_ENV
 from .state import START_SECONDS, Record, Registry, pid_runs
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
@@ -30,9 +30,6 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
 
     from .run import Options
     from .state import State
-
-#: Broker startup plus the Claude Code subprocess handshake can exceed the normal daemon deadline.
-_CLAUDE_START_SECONDS = 30.0
 
 #: How long a stop may take before the process is killed outright.
 KILL_GRACE = 5.0
@@ -162,15 +159,16 @@ class Daemons:
                     )
             saved_state = previous.state if previous is not None else None
             harness = _resume_harness(harness, resume, saved_state)
+            backend = EXTERNAL_BACKENDS.get(harness)
             if permission is None:
-                permission = "deny" if harness == "claude-code" else "full"
+                permission = "deny" if backend is not None else "full"
             if previous is not None:
                 assert saved_state is not None
                 if previous.alive:
                     raise SpawnFailed("the daemon is already running; stop it before resuming")
                 if Path(saved_state.workspace).resolve() != workspace:
                     raise SpawnFailed("the saved daemon belongs to another workspace")
-                if harness == "claude-code":
+                if backend is not None:
                     name = saved_state.name if name is None else name
                     title = saved_state.title if title is None else title
                     model = saved_state.model if model is None else model
@@ -192,8 +190,8 @@ class Daemons:
                 raise SpawnFailed("Combined plugin JSON handoff exceeds 16384 bytes (16 KiB)")
         except ValueError as error:
             raise SpawnFailed(str(error)) from error
-        if harness == "claude-code":
-            _check_claude_options(permission, effort, compact_percent, arguments, inherited)
+        if backend is not None:
+            _check_external_options(backend.title, permission, effort, compact_percent, arguments, inherited)
         saved_parent = saved_state.parent_session_id if saved_state is not None else None
         if saved_parent is not None:
             if parent_session_id is not None and parent_session_id != saved_parent:
@@ -244,7 +242,7 @@ class Daemons:
                     log,
                     env=env,
                 )
-            timeout = _CLAUDE_START_SECONDS if harness == "claude-code" else START_SECONDS
+            timeout = backend.startup_timeout if backend is not None else START_SECONDS
             record = self._await(child, token, timeout)
             if record is None:
                 raise SpawnFailed(_tail(log_path), log_path)
@@ -326,11 +324,11 @@ class Daemons:
         """Undo a failed start, restoring a resumed daemon's descriptor instead of deleting it."""
         if previous is not None and previous.state is not None:
             saved = previous.state
-            if saved.harness != "claude-code":
+            if saved.harness not in EXTERNAL_BACKENDS:
                 previous.folder.mkdir(parents=True, exist_ok=True)
 
             def restore(current: State | None) -> State:
-                if saved.harness == "claude-code" and (current is None or current.token != token or current.remove):
+                if saved.harness in EXTERNAL_BACKENDS and (current is None or current.token != token or current.remove):
                     raise SpawnFailed("the failed launch no longer owns the record or a kill is removing it")
                 if current is not None and current.token not in (token, saved.token):
                     raise SpawnFailed("another start replaced this daemon's record; refusing to overwrite it")
@@ -389,7 +387,7 @@ class Daemons:
             # folder going is the proof it stopped — a pid can outlive the process it named, as a zombie its parent has not reaped. A
             # record that was asked to stay has no folder to go, and its proof is the heartbeat the daemon takes away.
             gone = not record.folder.exists()
-            if gone or not pid_runs(pid) or ((keep or state.harness == "claude-code") and not record.beating()):
+            if gone or not pid_runs(pid) or ((keep or state.harness in EXTERNAL_BACKENDS) and not record.beating()):
                 if not keep:
                     record.remove()
                     return "stopped"
@@ -506,11 +504,11 @@ class Daemons:
         state = record.state
         if state is None:
             raise UpdateFailed("this daemon never recorded what it was, so there is nothing to change")
-        if state.harness == "claude-code":
+        if backend := EXTERNAL_BACKENDS.get(state.harness):
             if model is not None or effort is not None:
-                raise UpdateFailed("Claude Code daemons do not support --model or --effort updates")
+                raise UpdateFailed(f"{backend.title} daemons do not support --model or --effort updates")
             if permission is not None and permission != "deny":
-                raise UpdateFailed("Claude Code daemons only support --permission deny")
+                raise UpdateFailed(f"{backend.title} daemons only support --permission deny")
             if title is not None and not title.strip():
                 raise UpdateFailed("a title needs at least one character")
             return self._write(
@@ -865,32 +863,33 @@ def _options(
 
 
 def _resume_harness(harness: str | None, resume: str | None, saved: State | None) -> str:
-    """Only a saved Claude daemon can authorize resuming a Claude conversation."""
+    """Only a saved daemon can authorize resuming its external conversation."""
     if saved is not None:
         if harness is not None and harness != saved.harness:
             raise SpawnFailed(f"cannot resume a {saved.harness} daemon with --harness {harness}")
         return saved.harness
-    if harness == "claude-code" and resume is not None:
-        raise SpawnFailed("Claude Code --resume requires a saved Claude Code daemon record")
+    if resume is not None and harness is not None and (backend := EXTERNAL_BACKENDS.get(harness)):
+        raise SpawnFailed(f"{backend.title} --resume requires a saved {backend.title} daemon record")
     return harness if harness is not None else "zettcode"
 
 
-def _check_claude_options(
+def _check_external_options(
+    title: str,
     permission: str,
     effort: str | None,
     compact_percent: float | None,
     plugin_arguments: Mapping[str, Mapping[str, object]],
     plugin_state: Mapping[str, Mapping[str, object]],
 ) -> None:
-    """Fail closed on permissions and on ZettCode settings the Claude backend cannot apply."""
+    """Fail closed on permissions and settings the external daemon host does not apply."""
     if permission != "deny":
-        raise SpawnFailed("Claude Code daemons only support --permission deny")
+        raise SpawnFailed(f"{title} daemons only support --permission deny")
     if effort is not None:
-        raise SpawnFailed("Claude Code daemons do not support --effort")
+        raise SpawnFailed(f"{title} daemons do not support --effort")
     if compact_percent is not None:
-        raise SpawnFailed("Claude Code daemons do not support --compact")
+        raise SpawnFailed(f"{title} daemons do not support --compact")
     if plugin_arguments or plugin_state:
-        raise SpawnFailed("Claude Code daemons do not support ZettCode plugin arguments or inherited plugin state")
+        raise SpawnFailed(f"{title} daemons do not support ZettCode plugin arguments or inherited plugin state")
 
 
 def _check_live_parent(session_id: str) -> None:

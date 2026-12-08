@@ -12,6 +12,7 @@ from pathlib import Path
 
 from zettcode.broker.cli import Companions
 
+from . import EXTERNAL_BACKENDS
 from .process import Daemons, SpawnFailed
 from .state import Registry, State
 
@@ -57,7 +58,7 @@ class DaemonCompanions(Companions):
                     harness=state.harness,
                     name=state.name,
                     # Legacy ZettCode records without a level predate the full default.
-                    permission=state.permission or ("deny" if state.harness == "claude-code" else "safe"),
+                    permission=state.permission or ("deny" if state.harness in EXTERNAL_BACKENDS else "safe"),
                     # The role it was started with, so the agent that comes back is the one that stopped, and not
                     # the same conversation in another part.
                     system_prompt=state.system_prompt,

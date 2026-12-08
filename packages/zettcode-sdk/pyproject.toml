@@ -19,6 +19,8 @@ classifiers = [
 dependencies = [
   "zettcode-engine>=0.5.5,<0.6",
   "zettcode-broker>=0.5.5,<0.6",
+  "zettcode-harness>=0.5.5,<0.6",
+  "zettcode-harness-claude>=0.5.5,<0.6",
   # Parts of the agent that live in distributions of their own, found through the same `zettcode.plugin` group as
   # the ones published here. An SDK client offers skills and MCP servers and runs the same agent, so it installs them
   # all.
@@ -40,7 +42,8 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-claude-code = ["claude-agent-sdk>=0.2.190,<0.3"]
+# Kept for existing install commands; the adapter is now a required dependency.
+claude-code = []
 
 # The plugins that compose the agent. A part of the program, not a plugin: the `[tool.zettcode] plugin = true`
 # marker is what the plugin release line looks for. They are activated by the rank `builtins.py` gives them, then by their `deps`.

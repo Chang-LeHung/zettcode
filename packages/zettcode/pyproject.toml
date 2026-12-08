@@ -72,7 +72,8 @@ recap = ["zettcode-recap>=0.5.5,<0.6"]
 models = ["zettcode-models>=0.5.5,<0.6"]
 # Gateway bot backends. Codex and Claude Code use local vendor runtimes; Gemini needs a server-side API key.
 code-agents = ["zettcode-code-agents>=0.5.5,<0.6"]
-claude-code = ["zettcode-sdk[claude-code]>=0.5.5,<0.6"]
+# Kept for existing install commands; the SDK now installs the Claude adapter by default.
+claude-code = []
 ssh = ["zettcode-ssh>=0.5.5,<0.6"]
 # Every plugin this repository publishes, for a reader who wants the lot: `pip install "zettcode[all]"`.
 all = [
@@ -80,7 +81,6 @@ all = [
   "zettcode-recap>=0.5.5,<0.6",
   "zettcode-models>=0.5.5,<0.6",
   "zettcode-code-agents>=0.5.5,<0.6",
-  "zettcode-sdk[claude-code]>=0.5.5,<0.6",
   "zettcode-ssh>=0.5.5,<0.6",
 ]
 

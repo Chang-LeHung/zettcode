@@ -56,19 +56,23 @@ ZettCode daemon 的对话就是一个普通的已存会话。`daemon kill` 之�
 ## 启动 Claude Code daemon
 
 ```bash
-pip install 'zettcode[claude-code]'
+pip install zettcode
 zettcode daemon spawn --harness claude-code --name claude
 ```
 
 不传 `--harness` 仍默认使用 `zettcode`。`claude-code` 通过 Claude Agent SDK 运行，沿用 Claude Code 自己的登录和会话存储。
 `--model` 接受 Claude 的模型名，不传则用 Claude Code 的默认模型。这个 harness 只支持 `--permission deny`（也是默认值）：
-它能用 broker 工具收发消息，但不能调用 Claude Code 内置的 shell 和文件工具。ZettCode 的推理级别和压缩设置不适用。
+它能用 broker 工具查看会话和群组、收发消息、查询自己的消息历史，也能创建群组或管理自己所在的群组，
+但不能调用 Claude Code 内置的 shell 和文件工具。ZettCode 的推理级别和压缩设置不适用。
 
 两种 harness 可以互发消息，`/hub` 会显示类型。Claude Code 忙时，`followup` 排队；`steer` 打断当前轮，等它结束后，
 在同一个会话里优先处理新消息。打断不会撤销已经完成的操作。
 
 停止后用 `zettcode daemon spawn --resume <id>` 可以接着运行，daemon 记录会记住 harness 类型。
-`zettcode resume` 不打开 Claude Code 的会话，删除 daemon 记录也不会删掉 Claude Code 的会话。
+ZettCode 也会在本地保存一份可见的对话历史，与 Claude Code 用于恢复的数据分开。删除 daemon 记录不会删除这两份历史。
+ZettCode 的副本存放在 `~/.zettcode/daemon/external-history/`；如果设置了 `$ZETTCODE_DAEMON_DIR`，则存放在其下的
+`external-history/`。目前没有内置查看入口，`zettcode resume` 也不会打开外部会话。请保留这份副本：ZettCode 用它判断
+Claude 的对话记录是否丢失。如果两份记录都被删除，恢复时可能会从空白上下文开始。
 
 ## 给它一个角色
 

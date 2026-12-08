@@ -29,6 +29,9 @@ from the root.
     distribution); `zettcode-server` and `zettcode-gateway` are the faces of the SDK; `zettcode-app` is the terminal
     application (`agent/` for the conversation model and the event projection, `ui/` for the shell and the views;
     `docs/internal/tui.md` has the map and `packages/zettcode/tests/test_structure.py` the import order).
+  - `zettcode-harness` is the standard-library-only contract for external agent conversations. Vendor adapters such
+    as `zettcode-harness-claude` implement it without importing the daemon, broker or UI. The SDK owns daemon
+    supervision and the local external conversation history; the vendor owns its own resume state.
   - `zettcode-plugin-api` is the plugin contract, and the bottom of the graph a plugin lives in: the base classes and
     hooks, the command a handler returns, the row model and the presenter base class, the pet format, the link to the
     shell and the few widgets a panel is drawn with are *defined* there, and it depends on the engine and the widget

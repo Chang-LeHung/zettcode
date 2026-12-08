@@ -1,0 +1,155 @@
+"""Exercise the host and its persistent history without a vendor SDK or broker process."""
+
+from __future__ import annotations
+
+import asyncio
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
+from dataclasses import replace
+from unittest.mock import AsyncMock
+from uuid import UUID
+
+from zettcode.broker.models import Incoming
+from zettcode.broker.protocol import VIA_USER, PeerInfo
+from zettcode.daemon import external, state
+from zettcode.daemon.run import EXIT_OK, Options
+from zettcode.harness import (
+    AssistantText,
+    Capabilities,
+    Conversation,
+    Harness,
+    OpenOptions,
+    Prompt,
+    ToolActivity,
+    TurnEnd,
+    TurnEvent,
+)
+from zettcode.modes import MODE_FOLLOWUP, MODE_STEER
+from zettcode.sdk.external_history import ExternalHistory, HistoryEvent
+
+SESSION_ID = "00112233-4455-6677-8899-aabbccddeeff"
+HANDLE = "vendor:conversation/session?opaque=1"
+
+
+class _Conversation(Conversation):
+    def __init__(self, handle: str | None) -> None:
+        self._handle = handle
+        self.prompts: asyncio.Queue[Prompt] = asyncio.Queue()
+        self.answers: asyncio.Queue[str] = asyncio.Queue()
+
+    @property
+    def resume_handle(self) -> str | None:
+        return self._handle
+
+    async def turn(self, prompt: Prompt) -> AsyncIterator[TurnEvent]:
+        self.prompts.put_nowait(prompt)
+        answer = await self.answers.get()
+        self._handle = HANDLE
+        yield AssistantText(answer)
+        yield ToolActivity("list_sessions")
+        yield TurnEnd(answer)
+
+
+class _Harness(Harness):
+    id = "fake-harness"
+    title = "Fake Harness"
+    capabilities = Capabilities(resume=True)
+
+    def __init__(self) -> None:
+        self.opened: asyncio.Queue[tuple[OpenOptions, _Conversation]] = asyncio.Queue()
+
+    @asynccontextmanager
+    async def open(self, options: OpenOptions) -> AsyncIterator[Conversation]:
+        conversation = _Conversation(options.resume_handle)
+        self.opened.put_nowait((options, conversation))
+        yield conversation
+
+
+def _message(text: str, *, mode: str = MODE_FOLLOWUP) -> Incoming:
+    return Incoming(PeerInfo("peer-id", "peer", "Peer", "", "idle"), text, 4, VIA_USER, direct=True, mode=mode)
+
+
+async def test_external_daemon_queues_without_interrupt_and_reopens_history(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    monkeypatch.setenv("ZETTCODE_BROKER_DIR", str(tmp_path / "broker"))
+    monkeypatch.setattr(external, "_stop_on_signals", lambda _: None)
+    monkeypatch.setattr(external, "uuid4", lambda: UUID(SESSION_ID))
+
+    harness = _Harness()
+    # The CLI's state loader only recognizes registered harness IDs; admit the test harness locally.
+    monkeypatch.setattr(state, "HARNESSES", (*state.HARNESSES, harness.id))
+    options = Options(workspace, "first", permission="deny", harness=harness.id, system_prompt="Review only.")
+    first = external.ExternalDaemon(options, SESSION_ID, harness)
+    reopening = replace(options, session=SESSION_ID, token="second")
+    second = external.ExternalDaemon(reopening, SESSION_ID, harness)
+    daemons = iter((first, second))
+    monkeypatch.setattr(external, "ExternalDaemon", lambda *_: next(daemons))
+    replies: asyncio.Queue[tuple[Incoming, str]] = asyncio.Queue()
+
+    async def reply(message, text):
+        replies.put_nowait((message, text))
+
+    for daemon in (first, second):
+        monkeypatch.setattr(daemon.broker, "connect", AsyncMock())
+        monkeypatch.setattr(daemon.broker, "close", AsyncMock())
+        monkeypatch.setattr(daemon.broker, "reply", reply)
+
+    async def finish(conversation, message):
+        answer = f"answer to {message.text}"
+        conversation.answers.put_nowait(answer)
+        assert await asyncio.wait_for(replies.get(), 2) == (message, answer)
+
+    worker = asyncio.create_task(external.serve_external(options, harness))
+    try:
+        opening, conversation = await asyncio.wait_for(harness.opened.get(), 2)
+        assert opening.session_id == SESSION_ID and opening.resume_handle is None and not opening.resuming
+        assert opening.instructions.endswith("\n\nReview only.")
+        active, followup, steer = _message("active"), _message("followup"), _message("steer", mode=MODE_STEER)
+        assert first.take(active).disposition == "started"
+        assert await asyncio.wait_for(conversation.prompts.get(), 2) == Prompt(active.text)
+        assert first.take(followup).disposition == "queued"
+        assert first.take(steer).disposition == "queued"
+        await finish(conversation, active)
+        for message in (steer, followup):
+            assert await asyncio.wait_for(conversation.prompts.get(), 2) == Prompt(message.text)
+            await finish(conversation, message)
+    finally:
+        first.stopping.set()
+        assert await asyncio.wait_for(worker, 2) == EXIT_OK
+
+    def turn_events(turn: int, text: str) -> list[HistoryEvent]:
+        answer = f"answer to {text}"
+        return [
+            HistoryEvent(turn, "user", {"text": text, "images": [], "sender": "peer", "via": VIA_USER, "group": ""}),
+            HistoryEvent(turn, "assistant", {"text": answer}),
+            HistoryEvent(turn, "tool", {"name": "list_sessions"}),
+            HistoryEvent(turn, "end", {"text": answer, "error": None, "interrupted": False}),
+        ]
+
+    saved = [HistoryEvent(0, "open", {"model": None})]
+    for turn, text in enumerate(("active", "steer", "followup"), 1):
+        saved.extend(turn_events(turn, text))
+    journal = ExternalHistory(first.history.path)
+    assert journal.resume_handle() == HANDLE
+    assert list(journal.events()) == saved
+
+    worker = asyncio.create_task(external.serve_external(reopening, harness))
+    try:
+        opening, conversation = await asyncio.wait_for(harness.opened.get(), 2)
+        assert opening.resuming and opening.session_id == SESSION_ID and opening.resume_handle == HANDLE
+        resumed = _message("resumed")
+        assert second.take(resumed).disposition == "started"
+        assert await asyncio.wait_for(conversation.prompts.get(), 2) == Prompt(resumed.text)
+        await finish(conversation, resumed)
+    finally:
+        second.stopping.set()
+        assert await asyncio.wait_for(worker, 2) == EXIT_OK
+
+    assert journal.resume_handle() == HANDLE
+    expected = [*saved, HistoryEvent(0, "open", {"model": None}), *turn_events(4, "resumed")]
+    assert list(journal.events()) == expected
+    second.record.remove()
+    assert state.Registry().find(SESSION_ID) is None
+    assert list(journal.events()) == expected

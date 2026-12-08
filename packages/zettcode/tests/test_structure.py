@@ -447,11 +447,7 @@ def test_each_extra_names_a_plugin_this_workspace_builds_in_a_range_that_admits_
     project = tomllib.loads((PROJECT / "pyproject.toml").read_text(encoding="utf-8"))
     extras = project["project"]["optional-dependencies"]
     assert set(extras) == {"all", "claude-code", "code-agents", "models", "monitor", "recap", "ssh"}
-    (claude_sdk,) = (Requirement(line) for line in extras["claude-code"])
-    assert (claude_sdk.name, claude_sdk.extras) == ("zettcode-sdk", {"claude-code"})
-    sdk = tomllib.loads((ROOT / "packages/zettcode-sdk/pyproject.toml").read_text(encoding="utf-8"))
-    (vendor,) = sdk["project"]["optional-dependencies"]["claude-code"]
-    assert Requirement(vendor).name == "claude-agent-sdk"
+    assert extras["claude-code"] == [], "the old install extra is an alias for the default installation"
 
     built = {path.name for path in (ROOT / "packages").iterdir() if (path / "pyproject.toml").is_file()}
     plugins = {
@@ -463,7 +459,7 @@ def test_each_extra_names_a_plugin_this_workspace_builds_in_a_range_that_admits_
     }
     for extra, distribution in plugins.items():
         assert distribution in built, f"packages/{distribution} is what the {extra!r} extra names"
-    carried = {Requirement(line) for extra in (*plugins, "claude-code") for line in extras[extra]}
+    carried = {Requirement(line) for extra in plugins for line in extras[extra]}
     assert {Requirement(line) for line in extras["all"]} == carried, "the `all` extra includes every optional feature"
 
     for extra, lines in extras.items():
@@ -474,6 +470,25 @@ def test_each_extra_names_a_plugin_this_workspace_builds_in_a_range_that_admits_
                 f"the {extra!r} extra requires {requirement}, which excludes {requirement.name} {built}, "
                 "the version this workspace builds"
             )
+
+
+def test_the_sdk_installs_the_harness_and_claude_adapter_by_default():
+    packages = ROOT / "packages"
+    sdk = tomllib.loads((packages / "zettcode-sdk/pyproject.toml").read_text(encoding="utf-8"))["project"]
+    assert sdk["optional-dependencies"]["claude-code"] == []
+    dependencies = {req.name: req for req in map(Requirement, sdk["dependencies"])}
+    for name in ("zettcode-harness", "zettcode-harness-claude"):
+        assert dependencies[name].marker is None
+        assert not dependencies[name].extras
+    assert "claude-agent-sdk" not in dependencies, "the vendor SDK belongs to the adapter"
+
+    harness = tomllib.loads((packages / "zettcode-harness/pyproject.toml").read_text(encoding="utf-8"))["project"]
+    assert harness["dependencies"] == []
+    adapter = tomllib.loads((packages / "zettcode-harness-claude/pyproject.toml").read_text(encoding="utf-8"))
+    requirements = {req.name: req for req in map(Requirement, adapter["project"]["dependencies"])}
+    assert requirements.keys() == {"zettcode-harness", "claude-agent-sdk"}
+    assert requirements["zettcode-harness"].marker is None
+    assert requirements["claude-agent-sdk"] == Requirement("claude-agent-sdk>=0.2.190,<0.3")
 
 
 def test_a_facade_maps_every_name_to_the_module_it_statically_imports():

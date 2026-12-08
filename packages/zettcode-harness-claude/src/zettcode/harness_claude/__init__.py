@@ -1,0 +1,190 @@
+"""Claude Agent SDK adapter; gives Claude only the tools supplied by its host."""
+
+from __future__ import annotations
+
+from collections.abc import AsyncIterator
+from contextlib import AsyncExitStack, asynccontextmanager
+from typing import Any
+from uuid import UUID
+
+from claude_agent_sdk import (
+    AssistantMessage,
+    ClaudeAgentOptions,
+    ClaudeSDKClient,
+    ClaudeSDKError,
+    CLINotFoundError,
+    ResultError,
+    ResultMessage,
+    SdkMcpTool,
+    TextBlock,
+    ToolUseBlock,
+    create_sdk_mcp_server,
+    get_session_info,
+    tool,
+)
+from claude_agent_sdk.types import SystemPromptPreset
+
+from zettcode.harness import (
+    AssistantText,
+    Capabilities,
+    Conversation,
+    FailureKind,
+    Harness,
+    HarnessUnavailable,
+    OpenOptions,
+    Prompt,
+    Tool,
+    ToolActivity,
+    TurnEnd,
+    TurnEvent,
+)
+
+
+def _sdk_tool(spec: Tool) -> SdkMcpTool[Any]:
+    @tool(spec.name, spec.description, spec.schema)
+    async def invoke(args: dict[str, Any]) -> dict[str, Any]:
+        result = await spec.call(args)
+        return {"content": [{"type": "text", "text": result.text}], "is_error": result.error}
+
+    return invoke
+
+
+def _options(options: OpenOptions, *, session_id: str, resume: bool) -> ClaudeAgentOptions:
+    system: SystemPromptPreset = {"type": "preset", "preset": "claude_code"}
+    if options.instructions:
+        system["append"] = options.instructions
+    return ClaudeAgentOptions(
+        cwd=options.workspace,
+        model=options.model,
+        session_id=None if resume else session_id,
+        resume=session_id if resume else None,
+        setting_sources=[],
+        tools=[],
+        permission_mode="dontAsk",
+        strict_mcp_config=True,
+        system_prompt=system,
+        mcp_servers={"zettcode": create_sdk_mcp_server("zettcode", tools=[_sdk_tool(spec) for spec in options.tools])}
+        if options.tools
+        else {},
+        allowed_tools=[f"mcp__zettcode__{spec.name}" for spec in options.tools],
+    )
+
+
+async def _image_prompt(prompt: Prompt) -> AsyncIterator[dict[str, Any]]:
+    content = [
+        {"type": "image", "source": {"type": "base64", "media_type": image.media_type, "data": image.data}}
+        for image in prompt.images
+    ]
+    yield {
+        "type": "user",
+        "message": {"role": "user", "content": [*content, {"type": "text", "text": prompt.text}]},
+        "parent_tool_use_id": None,
+    }
+
+
+def _failure_kind(code: str | None, status: int | None) -> FailureKind:
+    if code == "authentication_failed" or status == 401:
+        return "authentication"
+    if status == 403:
+        return "permission"
+    if code == "billing_error" or status == 402:
+        return "quota"
+    if code == "rate_limit" or status == 429:
+        return "rate_limit"
+    if code == "invalid_request" or status in (400, 404):
+        return "configuration"
+    if code == "server_error" or (status is not None and status >= 500):
+        return "connection"
+    return "unknown"
+
+
+class ClaudeConversation(Conversation):
+    def __init__(self, client: ClaudeSDKClient, session_id: str) -> None:
+        self.client = client
+        self._resume_handle = session_id
+
+    @property
+    def resume_handle(self) -> str:
+        return self._resume_handle
+
+    async def turn(self, prompt: Prompt) -> AsyncIterator[TurnEvent]:
+        code = None
+        try:
+            await self.client.query(_image_prompt(prompt) if prompt.images else prompt.text)
+            async for event in self.client.receive_messages():
+                if isinstance(event, AssistantMessage):
+                    code = event.error or code
+                    for block in event.content:
+                        if isinstance(block, TextBlock):
+                            yield AssistantText(block.text)
+                        elif isinstance(block, ToolUseBlock):
+                            yield ToolActivity(block.name.removeprefix("mcp__zettcode__"))
+                elif isinstance(event, ResultMessage):
+                    if event.session_id != self._resume_handle:
+                        raise HarnessUnavailable("connection", "Claude Code returned another conversation's result")
+                    interrupted = event.terminal_reason in ("aborted_streaming", "aborted_tools")
+                    if event.is_error and not interrupted:
+                        fallback = (
+                            f"Claude Code API error (HTTP {event.api_error_status})"
+                            if event.api_error_status is not None
+                            else "Claude Code reported an error"
+                        )
+                        detail = (
+                            event.result
+                            or "; ".join(event.errors or ())
+                            or code
+                            or (event.subtype if event.subtype != "success" else fallback)
+                        )
+                        # The SDK's CLI can exit nonzero after an error result. Do not reuse that connection.
+                        yield TurnEnd(
+                            error=detail,
+                            error_kind=_failure_kind(code, event.api_error_status),
+                            conversation_closed=True,
+                        )
+                    else:
+                        yield TurnEnd(event.result, interrupted=interrupted)
+                    return
+        except ClaudeSDKError as error:
+            raise HarnessUnavailable(
+                "connection", "Claude Code lost its connection before completing the turn"
+            ) from error
+        raise HarnessUnavailable("connection", "Claude Code closed its stream without a result")
+
+    async def interrupt(self) -> None:
+        await self.client.interrupt()
+
+
+class ClaudeHarness(Harness):
+    id = "claude-code"
+    title = "Claude Code"
+    capabilities = Capabilities(resume=True, select_model=True, interrupt_timeout=15.0)
+
+    @asynccontextmanager
+    async def open(self, options: OpenOptions) -> AsyncIterator[Conversation]:
+        # Pre-adapter daemon records used the host UUID on the Claude side, too. Claude also does not
+        # create a transcript for a daemon that was opened and stopped without sending a prompt.
+        session_id = options.resume_handle if options.resume_handle is not None else options.session_id
+        if str(UUID(session_id)) != session_id:
+            raise ValueError("Claude Code resume needs the daemon's exact UUID")
+        resume = options.resuming and get_session_info(session_id, directory=str(options.workspace)) is not None
+        if options.resuming and options.has_turns and not resume:
+            raise RuntimeError("Claude Code's transcript is missing; the ZettCode copy of the history is intact")
+        # Claude owns AnyIO task groups: connect and disconnect in this same task, including failed startup.
+        async with AsyncExitStack() as stack:
+            try:
+                client = ClaudeSDKClient(options=_options(options, session_id=session_id, resume=resume))
+                stack.push_async_callback(client.disconnect)
+                await client.connect()
+            except (CLINotFoundError, FileNotFoundError) as error:
+                raise HarnessUnavailable(
+                    "unavailable", "Claude Code executable not found; reinstall the adapter or install Claude Code"
+                ) from error
+            except PermissionError as error:
+                raise HarnessUnavailable("permission", "Permission denied starting Claude Code") from error
+            except ResultError as error:
+                raise HarnessUnavailable(
+                    _failure_kind(None, error.api_error_status), f"Could not start Claude Code: {error}"
+                ) from error
+            except (ClaudeSDKError, OSError) as error:
+                raise HarnessUnavailable("connection", f"Could not start Claude Code: {error}") from error
+            yield ClaudeConversation(client, session_id)

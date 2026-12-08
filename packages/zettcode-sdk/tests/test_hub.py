@@ -58,6 +58,15 @@ def test_the_document_labels_claude_sessions_and_offline_daemons_without_relabel
     assert "`review` — untitled (dead, Claude Code)" in document
 
 
+@pytest.mark.parametrize(
+    ("harness", "label"),
+    [("zettcode", "zettcode"), ("other-agent", "other-agent"), (None, "zettcode"), ("", "zettcode")],
+)
+def test_the_document_handles_native_unknown_and_missing_harness_names(harness, label):
+    document = hub_markdown({"sessions": [{"handle": "peer", "harness": harness}]})
+    assert f"`peer` — untitled (idle, {label})" in document
+
+
 def test_an_unreadable_graph_does_not_claim_nobody_is_connected():
     error = "The message graph could not be read: broker is down"
     document = hub_markdown({"sessions": [], "daemons": [], "edges": [], "error": error})

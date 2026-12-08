@@ -54,11 +54,12 @@ from typing import TYPE_CHECKING, Any, TypedDict
 
 from zettcode.commands import hub_graph
 from zettcode.commands.hub_graph import Link, Node, Picture
+from zettcode.daemon import external_harness_title
 from zettcode.plugin_api.commands import CommandContext, CommandHost, CommandResult
 from zettcode.plugin_api.plugin import TuiPlugin
 from zettcode.tui import SEPARATOR, Canvas, ListItem, ListPage, PasteEvent, Rect, TextEvent, Theme, event_key
 from zettcode.tui.render import Style, display_width, truncate
-from zettcode.wire import HARNESS_CLAUDE_CODE, HARNESS_ZETTCODE
+from zettcode.wire import HARNESS_ZETTCODE
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.plugin_api import PluginContext
@@ -329,7 +330,7 @@ def _session_table(data: HubData) -> Table:
     retitled session changes, and the mark follows the value (see :meth:`HubPage._place_of`). A peer the broker has
     not given an id yet falls back to the handle, which is all there is to know it by.
     """
-    show_type = any(peer.harness == HARNESS_CLAUDE_CODE for peer in data.peers)
+    show_type = any(external_harness_title(peer.harness) for peer in data.peers)
     rows = [
         (
             peer.session_id or peer.handle,
@@ -356,9 +357,7 @@ def _session_table(data: HubData) -> Table:
 
 
 def _peer_type(peer: Peer) -> str:
-    if peer.harness == HARNESS_CLAUDE_CODE:
-        return "Claude Code"
-    return "External" if peer.kind == "external" else "ZettCode"
+    return external_harness_title(peer.harness) or ("External" if peer.kind == "external" else "ZettCode")
 
 
 def _daemon_table(data: HubData) -> Table:
@@ -378,7 +377,7 @@ def _history_table(data: HubData) -> Table:
 
 
 def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Table:
-    show_type = any(daemon.harness == HARNESS_CLAUDE_CODE for daemon in items)
+    show_type = any(external_harness_title(daemon.harness) for daemon in items)
     rows = []
     for daemon in sorted(items, key=lambda daemon: daemon.activity, reverse=True):
         # No process is one word, whether it was a daemon that was stopped or a session that was only stored: the
@@ -386,7 +385,7 @@ def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Tab
         state = OFFLINE if daemon.status in STARTABLE else hub_graph.state_of(daemon.status, "")
         # The state word already says working or idle or offline; the daemon's own word follows only when it says more.
         said = state if daemon.status in (state, "dead") else f"{state} ({daemon.status})"
-        runtime = "Claude Code" if daemon.harness == HARNESS_CLAUDE_CODE else "ZettCode"
+        runtime = external_harness_title(daemon.harness) or "ZettCode"
         rows.append(
             (
                 daemon.session_id,
@@ -1402,7 +1401,7 @@ class HubCommand(TuiPlugin):
                     session_id=str(entry.get("session_id", "")),
                     work_started_at=entry.get("work_started_at"),
                     started_at=entry.get("started_at"),
-                    harness=str(entry.get("harness", HARNESS_ZETTCODE)),
+                    harness=str(entry.get("harness") or HARNESS_ZETTCODE),
                 )
                 for entry in graph.get("sessions", ())
                 if str(entry.get("session_id", "")) != me
