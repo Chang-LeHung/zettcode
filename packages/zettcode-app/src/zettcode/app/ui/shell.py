@@ -105,6 +105,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only, so the imports stay la
     from ..agent.conversation.shimmer import ShimmerFrame
     from ..agent.conversation.transcript import Transcript
     from .followups import FollowUp
+    from .foreground import ForegroundChoice
     from .gc_policy import CollectorPolicy
     from .widgets import Composer, FollowUpQueue, PetView, SteeringQueue, TranscriptView, ZettCodeRoot
 
@@ -189,6 +190,9 @@ class ShellState:
     _session_title: str | None
     #: Cumulative token counters for the active session.
     _usage: Usage
+    #: An empty conversation can still choose its harness. An external choice never changes the native client.
+    _harness_draft: bool
+    _foreground_choice: ForegroundChoice | None
     #: Whether a turn or a command is in flight.
     _busy: bool
     #: When the garbage collector may run: while work is in flight, and not while the reader types.

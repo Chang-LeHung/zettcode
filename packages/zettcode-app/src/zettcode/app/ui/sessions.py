@@ -200,6 +200,10 @@ class SessionMixin(ShellState):
         the visible conversation. While it runs the interface keeps drawing and
         taking keys, which a resume that parsed the file in the handler did not.
         """
+        if self._foreground_choice is not None:
+            raise ValueError(
+                f"Use /new to leave the {self._foreground_choice.title} conversation before resuming a native session."
+            )
         stored = await asyncio.to_thread(self._load_session, session_id)
         self._install_session(stored)
 
@@ -346,6 +350,8 @@ class SessionMixin(ShellState):
         previous_effort = self.client.effort
         self.transcript.replace(loaded.replayed.transcript.entries)
         self.client.sessions.install(loaded.stored)
+        self._harness_draft = False
+        self._refresh_completions()
         if not self.transcript.entries:
             self.transcript.welcome(WELCOME)
         self._announce_restored_model(previous, loaded.stored)

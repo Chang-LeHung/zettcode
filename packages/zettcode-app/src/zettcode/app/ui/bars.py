@@ -78,6 +78,9 @@ class BarsMixin(ShellState):
         registered, which is a trade worth making for one second and the one
         moment a reader changed something here.
         """
+        if (choice := self._foreground_choice) is not None:
+            state = " (draft)" if self._harness_draft else ""
+            return TextLine((Span(f"{choice.title} {SEPARATOR} {choice.model}{state}  "),))
         gauge = self._effort_gauge()
         model = self.model
         if gauge is None or model is None:

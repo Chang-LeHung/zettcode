@@ -17,6 +17,14 @@ ZettCode 能对接任何 OpenAI 兼容的接入点：云上的 API、聚了多�
 环境变量里读一次 token。某行写着 `needs $ACME_API_KEY`，说明当时那个变量没设：导出它，再重启会话。`/config`
 只列出文件里的模型。
 
+`/new` 打开尚未绑定 harness 的会话。发第一条消息前，可以执行 `/model` 打开选择面板，也可以在 `/model` 后敲一个空格，
+用 `Enter` 选中补全项。两个菜单都会标明每个模型用哪个 harness。Claude Code 提供 **Claude Sonnet**、**Claude Opus** 和
+**Claude Haiku**。想直接选，可以带上 harness 前缀，例如 `/model claude-code:opus`。不带前缀的 `/model opus` 仍然指
+名为 `opus` 的 ZettCode 模型（如果配了这一项）。
+
+发出第一条消息后，harness 就固定了。Claude Code 会话里，两个菜单都只显示当前模型，再选一次也不会改变会话。
+Claude Code 只接收文本。要换模型或 harness，用 `/new` 开一个新会话。原会话的本地日志仍保留，但终端暂不支持重新打开它。
+
 每个模型有自己的 token、接入点和窗口，所以在本地服务和云服务之间切换只要按一个键，不用改配置再重启。
 
 例如按[双模型配置](/zh/guide/config#配置多个模型)加好 `DeepSeek Pro` 和 `DeepSeek Flash`，再试：

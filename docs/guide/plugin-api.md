@@ -426,13 +426,15 @@ A plain command's `host` may be `None`: the terminal adapter passes `None`, whil
 `PlainCommandHost`. Check it before using it. `hub()` answers with `you`, `sessions`, `daemons`, `edges` and `error`;
 the per-entry keys are on the ABC's docstring.
 
-`CommandHost` is the terminal command's shell API: `client`, `agent`, `transcript`, `commands`,
+`CommandHost` is the terminal command's shell API: `client`, `native_session_visible`, `agent`, `transcript`, `commands`,
 `prompt(text, *, shown=None, cache=None)`, `close_page`, `request_layout`, `wait_for_frame`, `offer`, `quit`,
 `select_session`, `resume_session`, `fork_session`, `run_operation(label, operation)`, `draft`, `set_draft(text)`,
 `rename_session`, `run_continue`,
 `run_side_question`, `change_model`, `select_model`, `change_effort` and `change_permission`.
 `CommandContext.require_host()` returns it or raises `RuntimeError`. `CommandAgent` exposes `session_id`, `workspace` and `require_session()`;
 `CommandTranscript` exposes `notice`, `error`, `markdown`, `start_compaction`, `complete_compaction` and `clear`.
+`native_session_visible` is false when the terminal shows a foreground harness conversation instead of the native
+session exposed by `client`. Check it before starting native background work or drawing its result.
 `run_operation(label, operation)` asks the shell to run a synchronous or asynchronous callback exclusively. If the
 shell accepts, it reserves the slot and closes the panel before calling back. If busy, it leaves the panel open and
 neither runs nor queues the callback. `draft` reads composer text and `set_draft(text)` replaces it without sending a turn.
@@ -986,6 +988,23 @@ does. `mode="followup"` is the polite choice for work nobody is waiting on: it n
 
 A plugin that opens something longer-lived than a turn — a connection, a background worker — releases it in
 `async def aclose(self)`. The runtime calls it when the session closes, newest plugin first.
+
+## Registering an external harness
+
+An external harness runs a whole conversation turn, unlike a model provider. Depend on `zettcode-harness` and
+publish a `HarnessRegistration` as an installed Python entry point. For example:
+
+```toml
+[project.entry-points."zettcode.harnesses"]
+example = "example_adapter.catalog:registration"
+```
+
+Set `registration` to `HarnessRegistration(descriptor, factory)`. The `HarnessDescriptor` ID must match the
+entry-point name. It declares a title, `Capabilities`, and optional `HarnessModel(id, label)` entries. Model IDs
+cannot contain whitespace or colons. Selectable foreground models require both `resume` and `select_model`;
+`select_model` means passing a model at opening, not switching it in an existing conversation. Keep the catalog
+module free of vendor SDK imports. Import the vendor SDK inside the factory, which returns a `Harness` with the
+same ID, title, and capabilities. The SDK ignores malformed or duplicate registrations.
 
 ## Plugin API reference
 

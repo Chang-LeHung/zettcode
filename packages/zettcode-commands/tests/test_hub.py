@@ -440,8 +440,8 @@ def test_an_arrow_goes_to_the_nearest_node_that_way_and_the_first_one_selects_th
     centres = _centres(opened)
     assert len(centres) == 9
 
-    opened.capture_event(_key("right"), None)
-    assert opened.selected == "me", "nothing was selected, so the first arrow selects the reader's own"
+    opened.capture_event(_key("up"), None)
+    assert opened.selected == "me", "nothing was selected, so the first vertical arrow selects the reader's own"
 
     moved = 0
     for arrow, ahead in (
@@ -472,18 +472,27 @@ def test_an_arrow_with_nothing_that_way_stays_put():
     assert opened.selected == leftmost
 
 
-def test_only_tab_and_shift_tab_change_tab_and_the_sideways_arrows_stay_on_the_graph():
+def test_sideways_arrows_switch_tabs_unless_a_graph_node_is_selected():
     opened = HubPage(_graph_data(), on_close=lambda: None)
     _rendered(opened, 110, 32)
 
-    opened.capture_event(_key("right"), None)
-    opened.capture_event(_key("left"), None)
+    assert opened.capture_event(_key("right"), None)
+    assert opened.tab == SESSIONS
+    assert opened.capture_event(_key("right"), None)
+    assert opened.tab == DAEMONS
+    assert opened.capture_event(_key("left"), None)
+    assert opened.tab == SESSIONS
+    assert opened.capture_event(_key("left"), None)
     assert opened.tab == GRAPH
 
-    opened._show(SESSIONS)
-    opened.capture_event(_key("right"), None)
-    opened.capture_event(_key("left"), None)
-    assert opened.tab == SESSIONS, "on a list the sideways arrows do not change tab either"
+    assert opened.capture_event(_key("up"), None)
+    assert opened.selected is not None
+    assert opened.capture_event(_key("right"), None)
+    assert opened.tab == GRAPH
+    assert opened.capture_event(_key("tab"), None)
+    assert opened.tab == SESSIONS
+    assert opened.capture_event(_key("backtab"), None)
+    assert opened.tab == GRAPH
 
 
 def test_escape_deselects_a_node_and_only_then_closes():
@@ -543,7 +552,7 @@ def test_the_graph_tab_draws_the_summary_the_legend_and_a_picture():
     assert "3 nodes" in rows[2] and "58 messages" in rows[2]
     assert "main (you)" in text and "review" in text and "docs" in text
     assert "n = messages" in rows[-2] and "offline" in rows[-2] and "stopped" not in rows[-2]
-    assert "arrows move to the nearest node" in rows[-1]
+    assert "up/down select a node" in rows[-1] and "←/→ switch tabs" in rows[-1]
 
 
 def test_selecting_a_node_says_what_it_is_part_of():
@@ -568,7 +577,7 @@ def test_the_page_renders_at_any_size_and_keeps_its_tab_line_and_footer(size):
 
     if height >= 5:
         assert rows[1].split()[:2] == ["Hub", "Graph"] or width < 20, "nothing is written over the tab line"
-        assert rows[-1].lstrip().startswith("arrows") or width < 20
+        assert rows[-1].lstrip().startswith("up/down") or width < 20
         if width >= 60:
             assert rows[1].split()[:6] == ["Hub", *TABS]
     if height >= 6 and width >= 40:
@@ -591,7 +600,7 @@ def test_a_page_too_small_for_the_picture_says_so_instead_of_drawing_boxes_over_
 def test_a_window_too_small_for_the_picture_forgets_the_selection_so_no_arrow_moves_an_unseen_node():
     opened = HubPage(_graph_data(), on_close=lambda: None)
     _rendered(opened, 110, 32)
-    opened.capture_event(_key("right"), None)
+    opened.capture_event(_key("up"), None)
     assert opened.selected == "me"
 
     rows = _rendered(opened, 30, 12)

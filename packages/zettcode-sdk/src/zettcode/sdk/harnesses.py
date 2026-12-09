@@ -1,0 +1,134 @@
+"""Discover installed external harness catalogs without loading their adapters."""
+
+from __future__ import annotations
+
+import logging
+import re
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass
+from functools import cache
+from importlib.metadata import EntryPoint, entry_points
+from math import isfinite
+from types import MappingProxyType
+
+from zettcode.harness import (
+    HARNESS_ID_MAX,
+    Capabilities,
+    Harness,
+    HarnessDescriptor,
+    HarnessModel,
+    HarnessRegistration,
+    HarnessUnavailable,
+)
+from zettcode.wire import HARNESS_ZETTCODE
+
+ENTRY_POINT_GROUP = "zettcode.harnesses"
+_ID = re.compile(r"[a-z0-9]+(?:[-_][a-z0-9]+)*")
+_LOG = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True, slots=True)
+class ExternalBackend:
+    descriptor: HarnessDescriptor
+    factory: Callable[[], Harness]
+
+    @property
+    def title(self) -> str:
+        return self.descriptor.title
+
+    def load(self) -> Harness:
+        """Load an adapter only for a session that is about to run."""
+        try:
+            adapter = self.factory()
+            if not isinstance(adapter, Harness) or (adapter.id, adapter.title, adapter.capabilities) != (
+                self.descriptor.id,
+                self.title,
+                self.descriptor.capabilities,
+            ):
+                raise TypeError("adapter does not match its harness descriptor")
+            return adapter
+        except HarnessUnavailable:
+            raise
+        except Exception as error:
+            raise HarnessUnavailable("unavailable", f"{self.title} adapter could not load: {error}") from error
+
+
+def _positive_timeout(value: object) -> bool:
+    return type(value) in (int, float) and isinstance(value, (int, float)) and isfinite(value) and value > 0
+
+
+def _descriptor_matches(descriptor: HarnessDescriptor, name: str) -> bool:
+    if not isinstance(descriptor, HarnessDescriptor) or descriptor.id != name:
+        return False
+    capabilities = descriptor.capabilities
+    if (
+        not isinstance(descriptor.title, str)
+        or not descriptor.title.strip()
+        or not isinstance(capabilities, Capabilities)
+        or type(capabilities.resume) is not bool
+        or type(capabilities.select_model) is not bool
+        or (capabilities.interrupt_timeout is not None and not _positive_timeout(capabilities.interrupt_timeout))
+        or not _positive_timeout(descriptor.startup_timeout)
+        or not isinstance(descriptor.models, tuple)
+        or (descriptor.models and not capabilities.select_model)
+    ):
+        return False
+    seen: set[str] = set()
+    for model in descriptor.models:
+        if (
+            not isinstance(model, HarnessModel)
+            or not isinstance(model.id, str)
+            or not model.id
+            or ":" in model.id
+            or any(character.isspace() for character in model.id)
+            or model.id in seen
+            or not isinstance(model.label, str)
+            or not model.label.strip()
+        ):
+            return False
+        seen.add(model.id)
+    return True
+
+
+def discover_harnesses(points: Iterable[EntryPoint]) -> dict[str, ExternalBackend]:
+    """Ignore unusable registrations. Reject all claimants to a duplicate ID, even if one is broken."""
+    by_name: dict[str, list[EntryPoint]] = {}
+    for point in points:
+        if point.group == ENTRY_POINT_GROUP:
+            by_name.setdefault(point.name, []).append(point)
+    found: dict[str, ExternalBackend] = {}
+    for name, candidates in sorted(by_name.items()):
+        if name == HARNESS_ZETTCODE or len(name) > HARNESS_ID_MAX or not _ID.fullmatch(name) or len(candidates) != 1:
+            _LOG.warning("Ignoring reserved, invalid or duplicate harness entry point: %r", name)
+            continue
+        try:
+            registration = candidates[0].load()
+            if (
+                not isinstance(registration, HarnessRegistration)
+                or not callable(registration.factory)
+                or not _descriptor_matches(registration.descriptor, name)
+            ):
+                raise TypeError("invalid harness registration")
+            found[name] = ExternalBackend(registration.descriptor, registration.factory)
+        except Exception as error:  # noqa: BLE001 - one broken package must not hide the other catalogs
+            _LOG.warning("Ignoring unusable harness entry point %r: %s", name, error)
+    return found
+
+
+@cache
+def external_backends() -> Mapping[str, ExternalBackend]:
+    """Installed harnesses, in stable ID order, for the lifetime of this process."""
+    return MappingProxyType(discover_harnesses(entry_points(group=ENTRY_POINT_GROUP)))
+
+
+def harness_ids() -> tuple[str, ...]:
+    """Actionable harness IDs for daemon spawn and run."""
+    return (HARNESS_ZETTCODE, *external_backends())
+
+
+def external_harness_title(value: object) -> str:
+    """Display the catalog title, or the stored ID if the plugin is not installed."""
+    if not isinstance(value, str) or not value or value == HARNESS_ZETTCODE:
+        return ""
+    backend = external_backends().get(value)
+    return backend.title if backend else value

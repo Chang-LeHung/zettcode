@@ -9,6 +9,8 @@ from zettcode.sdk.client import Client
 from zettcode.sdk.types import ModelInfo
 from zettcode.tui import SEPARATOR, ListItem, ListPage
 
+from ..foreground import ForegroundChoice
+
 
 class ModelPage(ListPage):
     """The configured models as a selectable :class:`ListPage`.
@@ -34,7 +36,15 @@ class ModelPage(ListPage):
     """
 
     def __init__(
-        self, client: Client, *, on_select: Callable[[ModelInfo], None], on_cancel: Callable[[], None]
+        self,
+        client: Client,
+        *,
+        on_select: Callable[[ModelInfo], None],
+        on_cancel: Callable[[], None],
+        external: tuple[ForegroundChoice, ...] = (),
+        on_external: Callable[[ForegroundChoice], None] | None = None,
+        current: ForegroundChoice | None = None,
+        bound: bool = False,
     ) -> None:
         """List every configured model, starting on the active one.
 
@@ -44,23 +54,41 @@ class ModelPage(ListPage):
                 twice with different endpoints, so the whole entry is passed.
             on_cancel: Called when the user presses Escape.
         """
-        models = client.models
-        # As many columns as the largest number needs, so the names line up.
-        digits = len(str(len(models))) if models else 1
-        super().__init__(
-            [
-                ListItem(
-                    entry,
-                    f"{index:>{digits}}. {entry.name}{' (current)' if entry.active else ''}",
-                    _subtitle(entry),
-                )
-                for index, entry in enumerate(models, start=1)
-            ],
-            title="Select Model · using ZettCode harness",
-            on_select=lambda item: on_select(cast(ModelInfo, item.value)),
-            on_cancel=on_cancel,
-            selected=next((i for i, entry in enumerate(models) if entry.active), 0),
+        models = () if bound else client.models
+        digits = len(str(len(models) + len(external)))
+        rows = [
+            ListItem(
+                entry,
+                f"{index:>{digits}}. {entry.name}{' (current)' if entry.active and current is None else ''}",
+                f"ZettCode {SEPARATOR} {_subtitle(entry)}" if external else _subtitle(entry),
+            )
+            for index, entry in enumerate(models, start=1)
+        ]
+        rows.extend(
+            ListItem(
+                choice,
+                f"{index:>{digits}}. {choice.label}{' (current)' if choice == current else ''}",
+                f"{choice.title} {SEPARATOR} {'fixed for this session' if bound else 'text'}",
+            )
+            for index, choice in enumerate(external, start=len(models) + 1)
         )
+        title = "Select Model · using ZettCode harness"
+        if external:
+            title = f"Model · bound to {external[0].title}" if bound else "Select Model · choose a harness"
+        selected = (
+            len(models) + external.index(current)
+            if current is not None and current in external
+            else next((i for i, entry in enumerate(models) if entry.active), 0)
+        )
+
+        def select(item: ListItem) -> None:
+            if isinstance(item.value, ForegroundChoice):
+                if on_external is not None:
+                    on_external(item.value)
+            else:
+                on_select(cast(ModelInfo, item.value))
+
+        super().__init__(rows, title=title, on_select=select, on_cancel=on_cancel, selected=selected)
 
 
 def _subtitle(entry: ModelInfo) -> str:

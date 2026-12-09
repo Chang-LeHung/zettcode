@@ -129,6 +129,11 @@ class CommandHost(ABC):
         """Return the SDK client over the application agent."""
 
     @property
+    def native_session_visible(self) -> bool:
+        """Whether the visible conversation is the session exposed by ``client``."""
+        return True
+
+    @property
     @abstractmethod
     def commands(self) -> tuple[Command, ...]:
         """Return every command the shell knows, in the order ``/help`` lists them."""

@@ -628,7 +628,7 @@ async def async_main(
     theme = chosen if chosen is not None else DARK
     if auto:
         agent.runtime.approve_all_shell_commands()
-    app = ZettCodeApp(agent, theme=theme, auto_theme=chosen is None)
+    app = ZettCodeApp(agent, theme=theme, auto_theme=chosen is None, fresh_session=resume is None)
     if resume is not None:
         app.restore_session(resume)
     if dry_run:
@@ -698,7 +698,7 @@ def build_application(options: Options, *, terminal: TuiApp | None = None) -> Ze
         # the shell exists: nothing is announced, because there is no conversation
         # to announce it in and the status line already reads `· full`.
         agent.runtime.approve_all_shell_commands()
-    app = ZettCodeApp(agent, theme=theme, auto_theme=chosen is None)
+    app = ZettCodeApp(agent, theme=theme, auto_theme=chosen is None, fresh_session=options.resume is None)
     if options.resume is not None:
         window = None
         if terminal is not None:

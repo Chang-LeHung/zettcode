@@ -230,7 +230,8 @@ def model_words(host: CommandHost | None) -> tuple[Subcommand, ...]:
     return tuple(
         Subcommand(
             name,
-            f"{'plugin ' + model.provider if model.provider is not None else 'file'} · {model.api} · {model.model}",
+            f"using ZettCode harness · {'plugin ' + model.provider if model.provider is not None else 'file'} "
+            f"· {model.api} · {model.model}",
         )
         for name, model in zip(shown, models, strict=True)
         if shown.count(name) == 1

@@ -28,6 +28,7 @@ from zettcode.tui import (
     ELLIPSIS,
     PROMPT,
     SEPARATOR,
+    CompletionItem,
     CompletionPopup,
     FocusEvent,
     Rect,
@@ -69,8 +70,13 @@ from zettcode.prompt import PromptPart, carries_image, mention_parts
 from zettcode.registry import Registry
 from zettcode.sdk.errors import SessionBusyError
 from zettcode.sdk.events import QuestionAsked
+from zettcode.sdk.harnesses import external_backends
 from zettcode.sdk.relay import incoming_of
 from zettcode.sdk.types import CacheMode, Usage
+
+if TYPE_CHECKING:
+    from zettcode.harness import AssistantText, ToolCall, ToolOutcome
+    from zettcode.sdk.external_session import ForegroundSession
 
 from ..agent.agent import SessionLink, TerminalAgent
 from ..agent.conversation.effort_gauge import EFFORT_SECONDS, EffortFrame, effort_frame
@@ -87,6 +93,7 @@ from ..agent.conversation.transcript import Transcript
 from .bars import BarsMixin
 from .commands import ShellCommands
 from .followups import FollowUp, FollowUpsMixin
+from .foreground import ForegroundChoice, draw_event, foreground_choices
 from .gc_policy import CollectorPolicy, freeze_long_lived
 from .keys import KeysMixin
 from .messaging import MessagingMixin
@@ -113,13 +120,18 @@ from .widgets import (
     CommandCompleter,
     Composer,
     FollowUpQueue,
+    ModelPage,
     PetView,
     SteeringQueue,
     TranscriptView,
     ZettCodeRoot,
+    bottom_panel,
 )
 
 logger = logging.getLogger("zettcode.terminal")
+
+# Do not run native prompt commands through an external conversation.
+FOREGROUND_COMMANDS = frozenset({"/help", "/hub", "/model", "/new"})
 
 
 # The contract is last on purpose: the mixins above implement its methods and must be found first.
@@ -155,6 +167,10 @@ class ZettCodeApp(
         return self._client
 
     @property
+    def native_session_visible(self) -> bool:
+        return self._foreground_choice is None
+
+    @property
     def transcript(self) -> Transcript:
         """Return the conversation as drawn."""
         return self._transcript
@@ -169,7 +185,9 @@ class ZettCodeApp(
         """Replace the command list, as a test that adds one does."""
         self._commands = commands
 
-    def __init__(self, agent: TerminalAgent, *, theme: Theme = DARK, auto_theme: bool = True) -> None:
+    def __init__(
+        self, agent: TerminalAgent, *, theme: Theme = DARK, auto_theme: bool = True, fresh_session: bool = False
+    ) -> None:
         """Wire the agent into the transcript, composer, panel, and keymap.
 
         Args:
@@ -178,9 +196,16 @@ class ZettCodeApp(
             auto_theme: Let the terminal's own background choose between the
                 light and dark palettes at startup; a configured theme file
                 passes ``False``, because then the palette was a choice.
+            fresh_session: The launcher created the native placeholder and did not restore a session.
         """
         self._agent = agent
         self._client = agent.client
+        self._harness_draft = fresh_session
+        # The launcher builds this shell off the input loop. A restored native shell defers
+        # discovery until /new. Completion only reads the cached aliases, never the vendor SDK.
+        self._foreground_catalog: tuple[ForegroundChoice, ...] | None = foreground_choices() if fresh_session else None
+        self._foreground_choice = None
+        self._foreground_session: ForegroundSession | None = None
         self._plugin_rows: tuple[UiRow, ...] = agent.plugin_rows
         # The plugins' commands are listed first, then the shell's, then the agent's. A name the shell or the agent
         # already has is theirs: a plugin can add a command and can never shadow one of those.
@@ -229,7 +254,12 @@ class ZettCodeApp(
         self.composer = Composer(
             prompt=f"{PROMPT} ",
             placeholder="Ask ZettCode to do anything",
-            completer=CommandCompleter(self.commands, self.mentions),
+            completer=CommandCompleter(
+                self.commands,
+                self.mentions,
+                offer_mentions=lambda: self._foreground_choice is None,
+                subcommand_items=self._subcommand_items,
+            ),
             max_height=8,
             on_submit=self.submit,
             on_change=self._composer_changed,
@@ -237,7 +267,9 @@ class ZettCodeApp(
         )
         # What is painted and taken whole as a command or a reference is only what exists.
         self.composer.is_command = lambda name: self._lookup(name)[0] is not None
-        self.composer.is_mention = lambda token: self.mentions.expand_token(token) is not None
+        self.composer.is_mention = lambda token: (
+            self._foreground_choice is None and self.mentions.expand_token(token) is not None
+        )
         self.composer.on_locked_enter = self._retry_lock
         #: The row between the conversation and the composer: blank until something
         #: the reader just did needs saying, then a centred line that expires.
@@ -935,6 +967,95 @@ class ZettCodeApp(
             self._refresh_tasks()
             self.app.invalidate()
 
+    def _external_model_choices(self) -> tuple[ForegroundChoice, ...]:
+        """Offer the same external choices inline, in the picker, and as command arguments."""
+        if not self._harness_draft:
+            return (self._foreground_choice,) if self._foreground_choice is not None else ()
+        return self._foreground_catalog or ()
+
+    def _subcommand_items(self, command: Command, items: tuple[CompletionItem, ...]) -> tuple[CompletionItem, ...]:
+        """Keep native command words unless the conversation is already bound to an external harness."""
+        if command.name != "/model":
+            return items
+        current = self._foreground_choice
+        bound = current is not None and not self._harness_draft
+        native = () if bound else tuple(item for item in items if not self._external_model_argument(item.value))
+        external = tuple(
+            CompletionItem(
+                choice.argument,
+                label=choice.label,
+                description=f"using {choice.title} harness" + (" · fixed for this session" if bound else ""),
+                final=True,
+                current=choice == current,
+            )
+            for choice in self._external_model_choices()
+        )
+        return (*native, *external)
+
+    @staticmethod
+    def _external_model_argument(argument: str) -> bool:
+        """Reserve installed harness prefixes; other colons can occur in native model names."""
+        prefix, separator, _ = argument.partition(":")
+        return bool(separator and prefix in external_backends())
+
+    def _harness_model(self, argument: str) -> CommandResult | None:
+        """Handle external model selection; leave native-only behavior to the registered command."""
+        current = self._foreground_choice
+        bound = current is not None and not self._harness_draft
+        choices = self._external_model_choices()
+        if argument:
+            if current is not None and not self._harness_draft:
+                if argument == current.argument:
+                    return CommandResult()
+                raise ValueError(f"{current.title} cannot switch models in this session. Use /new.")
+            if not self._external_model_argument(argument):
+                return None
+            if not self._harness_draft:
+                raise ValueError("This session is bound to ZettCode. Use /new to choose another harness.")
+            choice = next((choice for choice in choices if choice.argument == argument), None)
+            if choice is None:
+                title = external_backends()[argument.partition(":")[0]].title
+                raise ValueError(f"Unknown or unavailable {title} model: {argument}")
+            self._use_foreground(choice)
+            return CommandResult(relayout=True)
+        if not choices:
+            return None
+        page = ModelPage(
+            self.client,
+            on_select=self.select_model,
+            on_cancel=self.close_page,
+            external=choices,
+            on_external=self._select_foreground,
+            current=current,
+            bound=bound,
+        )
+        return CommandResult(widget=bottom_panel(page, rows=14))
+
+    def _select_foreground(self, choice: ForegroundChoice) -> None:
+        """Apply an actual external picker row, never a guess from a native model name."""
+        self.close_page()
+        if not self._harness_draft:
+            if choice != self._foreground_choice:
+                self.flash("The harness is already bound. Use /new to choose another.", level="error")
+            return
+        try:
+            if self._busy:
+                raise ValueError(f"Cannot choose {choice.title} while the native session is busy or read-only.")
+            self._use_foreground(choice)
+        except ValueError as error:
+            self.transcript.error(str(error))
+
+    def _use_foreground(self, choice: ForegroundChoice) -> None:
+        """Apply an unbound external choice without changing the native placeholder's model."""
+        if self.client.busy or self.client.session.locked:
+            raise ValueError(f"Cannot choose {choice.title} while the native session is busy or read-only.")
+        self._foreground_choice = choice
+        # Native turn hooks are not fired by a picker or a foreground turn: their host client still
+        # points at the native placeholder, not the vendor conversation.
+        self._sync_messaging()
+        self.composer._hits = None
+        self._refresh_completions()
+
     def _lookup(self, value: str) -> tuple[Command | None, str]:
         """Split a typed line into the command it names and its argument.
 
@@ -989,7 +1110,9 @@ class ZettCodeApp(
     async def _execute_now(self, command: Command, argument: str) -> None:
         """Await one handler and show what it returned, or why it could not."""
         try:
-            result = await command.handler(CommandContext(argument=argument, ui=self, host=self))
+            result = self._harness_model(argument) if command.name == "/model" else None
+            if result is None:
+                result = await command.handler(CommandContext(argument=argument, ui=self, host=self))
         except COMMAND_ERRORS as error:
             logger.warning("command.refused", extra={"command": command.name, "reason": str(error)})
             self.transcript.error(self._refused_line(error))
@@ -1020,7 +1143,7 @@ class ZettCodeApp(
         — the runtime counts a request as ended before the shell does — so it is asked again here, where nothing runs
         and :meth:`~zettcode.messaging.inbox.Inbox.start_with` drains what waited.
         """
-        if self._busy:
+        if self._busy or self._foreground_choice is not None:
             return
         if self._pending:
             self._task = asyncio.create_task(self._run_command(self._pending.pop(0)))
@@ -1060,6 +1183,21 @@ class ZettCodeApp(
             # half-installed package is not a thing to hand a prompt to.
             self.flash("updating ZettCode \u2014 this window takes no input until it is done", level="info")
             return False
+        if not self._busy and (self._harness_draft or self._foreground_choice is not None):
+            if self._task is not None and not self._task.done() and self._task is not asyncio.current_task():
+                self._refuse_busy()
+                return False
+        if (choice := self._foreground_choice) is not None:
+            if self._busy:
+                self._refuse_busy()
+                return False
+            if command:
+                chosen, _ = self._lookup(value)
+                if chosen is None or chosen.name not in FOREGROUND_COMMANDS:
+                    self.flash(f"This command is not available with {choice.title}. Use /new to leave.", level="error")
+                    return False
+            else:
+                return self._submit_foreground(value)
         if self.client.session.locked and not command:
             # Only commands are taken, which is how a reader leaves: the composer does not let anything else be
             # typed, and this is for what arrives some other way (a draft that was there already, a recall).
@@ -1132,6 +1270,78 @@ class ZettCodeApp(
                 return False
             self._task = asyncio.create_task(self._run_prompt(value, parts, instructions=None))
         return True
+
+    def _submit_foreground(self, value: str) -> bool:
+        """Validate without expanding host references, then reserve the foreground request slot."""
+        if not value.strip():
+            return False
+        choice = self._foreground_choice
+        assert choice is not None
+        if carries_image(self.composer.parts()):
+            self.flash(f"{choice.title} foreground sessions take plain text only (no images).", level="error")
+            return False
+        self._harness_draft = False
+        self._refresh_completions()
+        self._set_busy(True)
+        self._activity = Activity.RUNNING
+        self._task = asyncio.create_task(self._run_foreground(value))
+        self._task.add_done_callback(self._foreground_done)
+        self.app.invalidate()
+        return True
+
+    def _foreground_done(self, task: asyncio.Task[None]) -> None:
+        # A cancellation before the coroutine first runs cannot execute its finally block.
+        if task.cancelled() and self._task is task:
+            if (choice := self._foreground_choice) is not None:
+                self._settle_wait(f"{choice.title} stopped")
+            self._finish_foreground()
+
+    def _finish_foreground(self) -> None:
+        self._set_busy(False)
+        self._activity = Activity.READY
+        self.app.invalidate()
+
+    async def _run_foreground(self, value: str) -> None:
+        """Open the bound harness and stream into the transcript without calling the native client."""
+        from zettcode.harness import AssistantText, Prompt
+        from zettcode.sdk.external_session import ForegroundSession
+
+        choice = self._foreground_choice
+        assert choice is not None
+        outcome = f"{choice.title} failed"
+        streamed = False
+
+        def on_event(event: AssistantText | ToolCall | ToolOutcome) -> None:
+            nonlocal streamed
+            streamed |= isinstance(event, AssistantText) and bool(event.text)
+            draw_event(self.transcript, event)
+            self.app.invalidate()
+
+        try:
+            self.transcript.user_message(value)
+            self.transcript.wait_for_model(choice.title, tips=False)
+            if self._foreground_session is None:
+                self._foreground_session = ForegroundSession.create(self.client.workspace, choice.harness, choice.model)
+            end = await self._foreground_session.prompt(Prompt(value), on_event=on_event)
+            if end.interrupted:
+                outcome = f"{choice.title} stopped"
+            elif end.error:
+                self.transcript.error(end.error)
+            else:
+                outcome = f"{choice.title} finished"
+                if end.text and not streamed:
+                    self.transcript.append_answer(end.text)
+                if self.transcript.turn_said_nothing():
+                    self.transcript.notice(f"{choice.title} returned no reply.")
+        except asyncio.CancelledError:
+            outcome = f"{choice.title} stopped"
+        except Exception as error:
+            logger.exception("foreground_turn.failed")
+            self.transcript.error(f"{choice.title}: {describe_error(error)}")
+        finally:
+            self._close_run()
+            self._settle_wait(outcome)
+            self._finish_foreground()
 
     def _steer_command(self, value: str) -> bool:
         """Expand an opted-in command without starting a turn or running a UI handler."""
@@ -1290,6 +1500,11 @@ class ZettCodeApp(
                 that, the model is told where it came from, and the session stores as that.
             cache: How the turn may use the provider's prompt cache; see :meth:`CommandHost.prompt`.
         """
+        if self._foreground_choice is not None:
+            raise ValueError(f"A native turn cannot run in a {self._foreground_choice.title} conversation.")
+        if self._harness_draft:
+            self._harness_draft = False
+            self._refresh_completions()
         if relayed is None:
             self.projector.begin_turn(prompt)
         else:
@@ -1459,9 +1674,19 @@ class ZettCodeApp(
                 completed = True
             else:
                 try:
-                    result = await command.handler(CommandContext(argument=argument, ui=self, host=self))
+                    if name == "/new" and self._foreground_catalog is None:
+                        # Discover before changing the visible session so cancellation cannot leave it half reset.
+                        self._foreground_catalog = await asyncio.to_thread(foreground_choices)
+                    result = self._harness_model(argument) if name == "/model" else None
+                    if result is None:
+                        result = await command.handler(CommandContext(argument=argument, ui=self, host=self))
                     result = await self._finish_command(result)
                     if name == "/new" and self.client.session.id != previous_session:
+                        self._foreground_choice = None
+                        self._foreground_session = None
+                        self._harness_draft = True
+                        self.composer._hits = None
+                        self._refresh_completions()
                         self.transcript.clear()
                         self.transcript.welcome(WELCOME)
                         self.view.scroll_end()

@@ -77,6 +77,7 @@ class FakeHost:
         self.client = type("Client", (), {"session": session or FakeSession()})()
         self.transcript = FakeTranscript()
         self.redraws = 0
+        self.native_session_visible = True
 
     def request_layout(self) -> None:
         self.redraws += 1
@@ -122,6 +123,25 @@ async def test_coming_back_does_not_cancel_a_recap_the_reader_asked_for(tmp_path
     result = await asyncio.wait_for(asked, 1.0)
 
     assert result.notification == "Recap ready", "the command finished instead of being cancelled"
+    plugin._cancel()
+
+
+async def test_an_idle_recap_does_not_run_or_draw_over_an_external_conversation(tmp_path):
+    session = FakeSession()
+    session.gate = asyncio.Event()
+    host = FakeHost(session)
+    plugin, _ctx, _link = build(tmp_path, {"after_seconds": 0}, host=host)
+    for _ in range(3):
+        plugin.turn_ended(True)
+    await settled(lambda: bool(session.asked))
+    host.native_session_visible = False
+    session.gate.set()
+    assert plugin._timer is not None
+    await asyncio.wait_for(plugin._timer, 1)
+    assert not host.transcript.messages
+
+    await plugin._wait_then_recap(plugin._generation)
+    assert len(session.asked) == 1
     plugin._cancel()
 
 

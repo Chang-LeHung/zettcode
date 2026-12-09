@@ -105,8 +105,6 @@ async def test_external_daemon_queues_without_interrupt_and_reopens_history(tmp_
     monkeypatch.setattr(external, "uuid4", lambda: UUID(SESSION_ID))
 
     harness = _Harness()
-    # The CLI's state loader only recognizes registered harness IDs; admit the test harness locally.
-    monkeypatch.setattr(state, "HARNESSES", (*state.HARNESSES, harness.id))
     options = Options(workspace, "first", permission="deny", harness=harness.id, system_prompt="Review only.")
     first = external.ExternalDaemon(options, SESSION_ID, harness)
     reopening = replace(options, session=SESSION_ID, token="second")

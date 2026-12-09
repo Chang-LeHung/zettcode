@@ -7,13 +7,13 @@ from dataclasses import dataclass
 from pathlib import Path
 from uuid import uuid4
 
-from zettcode.daemon import EXTERNAL_BACKENDS
 from zettcode.engine.storage.layout import claim_workspace
-from zettcode.harness import AssistantText, Prompt, ToolCall, ToolOutcome, TurnEnd
+from zettcode.harness import AssistantText, HarnessUnavailable, OpenOptions, Prompt, ToolCall, ToolOutcome, TurnEnd
 
 from .errors import ConfigurationError, SessionLockedError, SessionNotFoundError
 from .external_history import ExternalHistory
 from .external_turn import read_external_turn
+from .harnesses import external_backends
 
 
 def _journal(workspace: Path, session_id: str) -> ExternalHistory:
@@ -35,8 +35,12 @@ class ForegroundSession:
     @classmethod
     def create(cls, workspace: Path, harness: str, model: str) -> ForegroundSession:
         """Bind a fresh local session without asking the vendor to run anything."""
-        if harness not in EXTERNAL_BACKENDS:
+        backend = external_backends().get(harness)
+        if backend is None:
             raise ConfigurationError(f"Unknown external harness: {harness}")
+        capabilities = backend.descriptor.capabilities
+        if not (capabilities.resume and capabilities.select_model):
+            raise ConfigurationError(f"{backend.title} does not support resumable model-bound sessions")
         model = model.strip()
         if not model:
             raise ConfigurationError("Select a model for the external session")
@@ -70,9 +74,7 @@ class ForegroundSession:
         on_event: Callable[[AssistantText | ToolCall | ToolOutcome], None] | None = None,
     ) -> TurnEnd:
         """Run one turn using the saved binding. Cancellation leaves a started turn unconfirmed."""
-        from zettcode.harness import OpenOptions
-
-        backend = EXTERNAL_BACKENDS.get(self.harness)
+        backend = external_backends().get(self.harness)
         if backend is None:
             raise ConfigurationError(f"Unknown external harness: {self.harness}")
         journal = _journal(self.workspace, self.id)
@@ -84,9 +86,13 @@ class ForegroundSession:
         try:
             if self.read(self.workspace, self.id) != self:
                 raise ConfigurationError("The requested harness or model does not match the saved session")
-            adapter = backend.load()
-            if not adapter.capabilities.resume or not adapter.capabilities.select_model:
+            capabilities = backend.descriptor.capabilities
+            if not (capabilities.resume and capabilities.select_model):
                 raise ConfigurationError(f"{backend.title} does not support resumable model-bound sessions")
+            try:
+                adapter = backend.load()
+            except HarnessUnavailable as error:
+                raise ConfigurationError(str(error)) from error
             handle = journal.resume_handle()
             has_turns = journal.has_turns()
             if has_turns and handle is None:

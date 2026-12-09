@@ -627,9 +627,11 @@ def build_app(
     block: bool = False,
     hold: bool = False,
     plugins: TuiPlugins | None = None,
+    fresh_session: bool = False,
 ) -> ZettCodeApp:
     app = ZettCodeApp(
-        TerminalAgent(FakeRuntime(FakeClient(events, block=block, hold=hold), plugins=plugins or rows_and_commands()))
+        TerminalAgent(FakeRuntime(FakeClient(events, block=block, hold=hold), plugins=plugins or rows_and_commands())),
+        fresh_session=fresh_session,
     )
     app.app.resize(60, 14)
     app.app.mount()
@@ -3573,6 +3575,139 @@ async def test_model_command_lists_and_switches_models_for_the_next_request():
     harness.press("enter")
     await asyncio.wait_for(app.task, 2.0)
     assert app.agent.runtime.client.models[-1] == "gpt-4o"
+
+
+@pytest.mark.parametrize("fresh_at_launch", [False, True])
+async def test_foreground_picker_binds_only_on_first_text_and_new_resets(monkeypatch, fresh_at_launch):
+    from zettcode.app.ui.foreground import ForegroundChoice, foreground_choices
+    from zettcode.harness import AssistantText, TurnEnd
+    from zettcode.sdk.external_session import ForegroundSession
+
+    choices = foreground_choices()
+    assert [(choice.harness, choice.model) for choice in choices] == [
+        ("claude-code", "sonnet"),
+        ("claude-code", "opus"),
+        ("claude-code", "haiku"),
+    ]
+    app = build_app(fresh_session=fresh_at_launch)
+    # Unlike the legacy fake (whose one expected /new result is always 0002), every /new gets a new ID.
+    native_ids = iter(("session-0002", "session-0003"))
+    runtime = app.agent.runtime
+
+    def new_session():
+        session_id = next(native_ids)
+        runtime.use_session(session_id)
+        return session_id
+
+    monkeypatch.setattr(runtime, "new_session", new_session)
+    harness = _harness(app)
+    original = app.model
+    created = []
+    prompts = []
+    seen = asyncio.Event()
+    release = asyncio.Event()
+
+    class External:
+        async def prompt(self, prompt, *, on_event):
+            prompts.append(prompt.text)
+            on_event(AssistantText("external answer"))
+            seen.set()
+            await release.wait()
+            return TurnEnd("external answer")
+
+    def create(workspace, backend, model):
+        created.append((workspace, backend, model))
+        return External()
+
+    monkeypatch.setattr(ForegroundSession, "create", create)
+
+    async def command(line):
+        assert app.submit(line)
+        await asyncio.wait_for(app.task, 2)
+
+    async def choose(model):
+        await command("/model")
+        page = _presented_page(app)
+        index = next(i for i, item in enumerate(page.list.items) if getattr(item.value, "model", None) == model)
+        page.list.select(index)
+        harness.press("enter")
+
+    if not fresh_at_launch:
+        await command("/new")
+    await choose("opus")
+    assert not created
+    assert app.model == original
+    assert "opus (draft)" in app._header_right().text
+    assert app.submit("/compact") is False
+    app.composer.attach_image(b"picture", "image/png")
+    assert app.submit(app.composer.value) is False
+    app.composer.clear()
+    assert not created
+    assert app.submit("first")
+    assert app.submit("duplicate") is False
+    await asyncio.wait_for(seen.wait(), 2)
+    assert any(entry.text == "external answer" for entry in app.transcript.entries)
+    assert app.submit("/new") is False
+    release.set()
+    await asyncio.wait_for(app.task, 2)
+    assert app.model == original
+    assert not app.agent.runtime.client.models
+    await command("/model GPT-4o")
+    assert app.model == original
+    await command("/model")
+    current = ForegroundChoice("claude-code", "Claude Code", "opus", "Claude Opus")
+    assert [item.value for item in _presented_page(app).list.items] == [current]
+    harness.press("enter")
+    assert app._foreground_choice == current
+
+    await command("/model")
+    app._select_foreground(ForegroundChoice("claude-code", "Claude Code", "haiku", "Claude Haiku"))
+    assert app._foreground_choice == current
+    assert "The harness is already bound" in app._flash_text()
+    await command("explain @media and @native")
+    assert prompts == ["first", "explain @media and @native"]
+    assert created == [(app.client.workspace, "claude-code", "opus")]
+    await command("/new")
+    await choose("haiku")
+    await command("/model GPT-4o")
+    assert app.model.name == "GPT-4o"
+    await command("native now")
+    assert app.agent.runtime.client.models == ["gpt-4o"]
+    await command("/model")
+    assert all(not isinstance(item.value, ForegroundChoice) for item in _presented_page(app).list.items)
+
+
+async def test_cancelling_foreground_before_start_releases_busy_but_keeps_binding(monkeypatch):
+    from zettcode.app.ui.foreground import ForegroundChoice
+    from zettcode.sdk.external_session import ForegroundSession
+
+    monkeypatch.setattr(
+        app_module,
+        "foreground_choices",
+        lambda: (ForegroundChoice("claude-code", "Claude Code", "sonnet", "Claude Sonnet"),),
+    )
+    app = build_app(fresh_session=True)
+    harness = _harness(app)
+
+    def unexpected_create(*args):
+        pytest.fail("a turn cancelled before startup must not create its journal")
+
+    monkeypatch.setattr(ForegroundSession, "create", unexpected_create)
+    assert app.submit("/model")
+    await asyncio.wait_for(app.task, 2)
+    page = _presented_page(app)
+    page.list.select(len(page.list.items) - 1)
+    harness.press("enter")
+    assert app.submit("first")
+    assert app.busy
+    app.task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await app.task
+    assert not app.busy
+    assert "sonnet (draft)" not in app._header_right().text
+    assert app.submit("/model")
+    await asyncio.wait_for(app.task, 2)
+    assert len(_presented_page(app).list.items) == 1
 
 
 def test_the_model_picker_says_where_a_model_came_from():

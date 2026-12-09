@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
-from zettcode.daemon import external_harness_title
+from .harnesses import external_harness_title
 
 __all__ = ["hub_markdown"]
 

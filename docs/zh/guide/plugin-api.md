@@ -387,13 +387,15 @@ quiet = true
 plain 命令的 `host` 可能是 `None`：终端适配器传 `None`，服务器传真的 `PlainCommandHost`。用它之前先判空。
 `hub()` 返回 `you`、`sessions`、`daemons`、`edges` 和 `error`；每个条目的字段写在 ABC 的 docstring 里。
 
-`CommandHost` 是终端命令的 shell API：`client`、`agent`、`transcript`、`commands`、
+`CommandHost` 是终端命令的 shell API：`client`、`native_session_visible`、`agent`、`transcript`、`commands`、
 `prompt(text, *, shown=None, cache=None)`、`close_page`、`request_layout`、`wait_for_frame`、`offer`、`quit`、
 `select_session`、`resume_session`、`fork_session`、`run_operation(label, operation)`、`draft`、`set_draft(text)`、
 `rename_session`、`run_continue`、`run_side_question`、
 `change_model`、`select_model`、`change_effort`、`change_permission`。`CommandContext.require_host()` 返回它，
 否则抛 `RuntimeError`。`CommandAgent` 暴露 `session_id`、`workspace` 和 `require_session()`；
 `CommandTranscript` 暴露 `notice`、`error`、`markdown`、`start_compaction`、`complete_compaction` 和 `clear`。
+如果终端显示的是外部 harness 会话，而不是 `client` 提供的原生会话，`native_session_visible` 就是 `False`。
+启动原生后台任务或显示其结果前，先检查这个属性。
 `run_operation(label, operation)` 请外壳独占执行一个同步或异步回调。外壳接受时先占用执行槽、关闭面板，再调用回调；
 忙碌时保留面板，既不执行也不排队。
 `draft` 读取输入框文字，`set_draft(text)` 替换草稿但不发送请求。
@@ -903,6 +905,17 @@ trigger 只是报告“发生了什么”。要让 agent 真的动手，把事�
 
 会打开比一轮更久的东西——连接、后台线程——的插件在 `async def aclose(self)` 里释放它。运行时在会话关闭时调用
 它，最新的插件先。
+
+## 注册外部 harness
+
+外部 harness 执行整个对话回合，不只是提供模型接口。依赖 `zettcode-harness`，并通过安装包的 Python 入口点发布 `HarnessRegistration`：
+
+```toml
+[project.entry-points."zettcode.harnesses"]
+example = "example_adapter.catalog:registration"
+```
+
+将 `registration` 设为 `HarnessRegistration(descriptor, factory)`。`HarnessDescriptor` 的 ID 必须与入口点名称一致；描述中声明显示名称、`Capabilities` 和可选的 `HarnessModel(id, label)` 列表。模型 ID 不能包含空白或冒号。要在终端显示可选模型，需要声明 `resume` 和 `select_model`；后者表示打开会话时可指定模型，不表示在线换模型。目录模块不能导入厂商 SDK；把导入放进工厂函数，并返回 ID、名称和能力与描述一致的 `Harness`。SDK 会忽略无效或重复的注册。
 
 ## 插件 API 参考
 
