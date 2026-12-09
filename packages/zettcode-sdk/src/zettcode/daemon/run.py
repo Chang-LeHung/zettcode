@@ -714,13 +714,13 @@ def tool_detail(arguments: Mapping[str, object]) -> str:
 async def serve(options: Options) -> int:
     """Run the daemon ``options`` describes until it is stopped, and return the exit status."""
     from zettcode.broker.protocol import SESSION_ID
+    from zettcode.harness import HarnessUnavailable
     from zettcode.sdk.errors import ConfigurationError, SessionLockedError, SessionNotFoundError, WorkspaceConflictError
+    from zettcode.sdk.harnesses import external_backends
 
     if options.parent_session_id is not None and not SESSION_ID.fullmatch(options.parent_session_id):
         return _failed("--parent-session-id needs an exact session id")
-    from . import EXTERNAL_BACKENDS
-
-    if backend := EXTERNAL_BACKENDS.get(options.harness):
+    if backend := external_backends().get(options.harness):
         from .external import serve_external
         from .process import SpawnFailed, _check_external_options, _resume_harness
 
@@ -734,14 +734,16 @@ async def serve(options: Options) -> int:
                 options.plugin_state,
             )
             if options.session is not None:
+                if not backend.descriptor.capabilities.resume:
+                    raise SpawnFailed(f"{backend.title} does not support resuming daemons")
                 saved = Registry().find(options.session)
                 _resume_harness(options.harness, options.session, saved.state if saved is not None else None)
         except SpawnFailed as error:
             return _failed(str(error))
         try:
             harness = backend.load()
-        except ModuleNotFoundError as error:
-            return _failed(f"{backend.title} support is incomplete ({error}); reinstall ZettCode with its dependencies")
+        except HarnessUnavailable as error:
+            return _failed(str(error))
         return await serve_external(options, harness)
     if options.harness != "zettcode":
         return _failed(f"unsupported daemon harness: {options.harness!r}")

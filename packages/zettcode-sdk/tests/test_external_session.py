@@ -7,11 +7,21 @@ from dataclasses import replace
 
 import pytest
 
-from zettcode.daemon import ExternalBackend
-from zettcode.harness import AssistantText, Capabilities, Conversation, Harness, OpenOptions, Prompt, TurnEnd, TurnEvent
+from zettcode.harness import (
+    AssistantText,
+    Capabilities,
+    Conversation,
+    Harness,
+    HarnessDescriptor,
+    OpenOptions,
+    Prompt,
+    TurnEnd,
+    TurnEvent,
+)
 from zettcode.sdk import external_session
 from zettcode.sdk.errors import ConfigurationError, SessionLockedError, SessionNotFoundError
 from zettcode.sdk.external_session import ForegroundSession
+from zettcode.sdk.harnesses import ExternalBackend, external_backends
 
 
 class ScriptedConversation(Conversation):
@@ -48,7 +58,9 @@ class ScriptedHarness(Harness):
 def setup(tmp_path, monkeypatch):
     monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
     adapter = ScriptedHarness()
-    monkeypatch.setitem(external_session.EXTERNAL_BACKENDS, adapter.id, ExternalBackend(adapter.title, lambda: adapter))
+    descriptor = HarnessDescriptor(adapter.id, adapter.title, adapter.capabilities)
+    backends = {**external_backends(), adapter.id: ExternalBackend(descriptor, lambda: adapter)}
+    monkeypatch.setattr(external_session, "external_backends", lambda: backends)
     workspace = tmp_path / "workspace"
     workspace.mkdir()
     return workspace, adapter
@@ -124,7 +136,7 @@ async def test_a_turn_requires_a_resumable_model_bound_adapter(setup, capabiliti
     workspace, adapter = setup
     session = ForegroundSession.create(workspace, adapter.id, "model-a")
     adapter.capabilities = capabilities
-    with pytest.raises(ConfigurationError, match="resumable model-bound"):
+    with pytest.raises(ConfigurationError, match="does not match its harness descriptor"):
         await session.prompt(Prompt("unsupported"))
     assert not adapter.opened
 

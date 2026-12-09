@@ -20,6 +20,7 @@ dependencies = [
   "zettcode-engine>=0.5.5,<0.6",
   "zettcode-tui>=0.5.5,<0.6",
   "zettcode-sdk>=0.5.5,<0.6",
+  "zettcode-harness>=0.5.5,<0.6",
   "zettcode-broker>=0.5.5,<0.6",
   # The line to the other sessions, which the shell's agent carries and matches messages against.
   "zettcode-messaging>=0.5.5,<0.6",

@@ -201,12 +201,16 @@ class RecapPlugin(TuiPlugin):
             await asyncio.sleep(self.delay)
         except asyncio.CancelledError:
             return
-        if generation != self._generation or not self.due():
+        if generation != self._generation or not self.due() or not self._on_native_session():
             return
         with suppress(Exception):  # the timer has no reader to tell; the next turn may try again
             text = await self._recap(cancellable=True)
-            if text:
+            if text and generation == self._generation and self._on_native_session():
                 self._show(text)
+
+    def _on_native_session(self) -> bool:
+        host = self._host()
+        return host is not None and host.native_session_visible and host.client.session.id == self._session
 
     # -- the summary -------------------------------------------------------------------------------
     async def _seed(self) -> None:

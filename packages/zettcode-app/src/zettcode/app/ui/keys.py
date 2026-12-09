@@ -294,6 +294,9 @@ class KeysMixin(ShellState):
         image" and sending the reader to copy it again. ``ZETTCODE_CLIPBOARD=system`` is the
         reader saying the server's clipboard is the right one.
         """
+        if (choice := self._foreground_choice) is not None:
+            self.flash(f"{choice.title} foreground sessions take text only", level="error")
+            return True
         if copy_route() == "terminal":
             self.transcript.notice(
                 "Ctrl-V cannot reach your clipboard over ssh — a terminal carries text, not pictures. "

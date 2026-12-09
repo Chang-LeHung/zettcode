@@ -3,13 +3,23 @@
 from __future__ import annotations
 
 import asyncio
+import sys
+from importlib.metadata import EntryPoint
+from types import ModuleType
 
-from test_zettcode_app import FakeConfig, _harness, build_app, rows_and_commands
+import pytest
+from test_zettcode_app import FakeConfig, _harness, _presented_page, build_app, rows_and_commands
 
 from zettcode.app.plugins.loader import terminal_context
 from zettcode.app.ui import ZettCodeApp
+from zettcode.app.ui import app as app_module
+from zettcode.app.ui.foreground import ForegroundChoice, foreground_choices
 from zettcode.app.ui.widgets.completer import CommandCompleter
+from zettcode.config import ModelConfig
+from zettcode.harness import Capabilities, HarnessDescriptor, HarnessModel, HarnessRegistration, TurnEnd
 from zettcode.plugin_api.commands import Command, CommandContext, CommandResult, Subcommand
+from zettcode.sdk import harnesses
+from zettcode.sdk.external_session import ForegroundSession
 
 
 async def nothing(context: CommandContext) -> CommandResult:
@@ -218,7 +228,141 @@ async def test_the_models_are_offered_by_the_name_model_accepts():
 
     assert values(app.completions.items) == ["gpt-5-mini", "GPT-4o"]
     assert [item.description for item in app.completions.items] == [
-        "file \u00b7 chat \u00b7 gpt-5-mini",
-        "file \u00b7 chat \u00b7 gpt-4o",
+        "using ZettCode harness · file · chat · gpt-5-mini",
+        "using ZettCode harness · file · chat · gpt-4o",
     ]
     assert all(app.agent.find_model(name) is not None for name in values(app.completions.items))
+
+    app.composer.clear()
+    harness.write("/model claude-code:opus")
+    assert not app.completions.items
+    harness.press("enter")
+    await asyncio.wait_for(app.task, 2)
+    assert "bound to ZettCode" in app.transcript.entries[-1].text
+
+
+async def test_model_enter_distinguishes_native_and_claude_and_keeps_the_bound_alias(monkeypatch):
+    catalog = foreground_choices()
+    calls = []
+
+    def discover():
+        calls.append(True)
+        return catalog
+
+    monkeypatch.setattr(app_module, "foreground_choices", discover)
+    app = build_app(fresh_session=True)
+    harness = _harness(app)
+    app.agent.runtime.config.models += (ModelConfig(model="opus"), ModelConfig(model="local:latest"))
+    created = []
+
+    class External:
+        async def prompt(self, prompt, *, on_event):
+            return TurnEnd("external answer")
+
+    def create(workspace, backend, model):
+        created.append((backend, model))
+        return External()
+
+    monkeypatch.setattr(ForegroundSession, "create", create)
+
+    async def enter(line):
+        harness.write(line)
+        harness.press("enter")
+        await asyncio.wait_for(app.task, 2)
+
+    await enter("/model")
+    external = [item for item in _presented_page(app).list.items if isinstance(item.value, ForegroundChoice)]
+    assert [item.label for item in external] == ["5. Claude Sonnet", "6. Claude Opus", "7. Claude Haiku"]
+    assert all("Claude Code" in item.description for item in external)
+    harness.press("escape")
+
+    harness.write("/model ")
+    assert values(app.completions.items) == [
+        "gpt-5-mini",
+        "GPT-4o",
+        "opus",
+        "local:latest",
+        "claude-code:sonnet",
+        "claude-code:opus",
+        "claude-code:haiku",
+    ]
+    assert [item.display for item in app.completions.items[-3:]] == ["Claude Sonnet", "Claude Opus", "Claude Haiku"]
+    assert all("Claude Code" in item.description for item in app.completions.items[-3:])
+    app.composer.clear()
+    harness.write("/model claude-code:o")
+    assert app.completions.current.value == "claude-code:opus"
+    assert "Claude Opus" in harness.text()
+    harness.press("enter")
+    await asyncio.wait_for(app.task, 2)
+    assert app._foreground_choice.model == "opus"
+    assert app.agent.active_model.model == "gpt-5-mini"
+    assert app.app.screens.top.name == "main"
+    assert not created
+
+    await enter("/model opus")
+    assert app.agent.active_model.model == "opus"
+    assert app._foreground_choice is None
+    await enter("/model local:latest")
+    assert app.agent.active_model.model == "local:latest"
+    await enter("/model claude-code:unknown")
+    assert any("Unknown or unavailable Claude Code model" in row.text for row in app.transcript.entries)
+    assert app._foreground_choice is None
+    await enter("/model claude-code:opus")
+    await enter("first")
+    assert created == [("claude-code", "opus")]
+    session = app._foreground_session
+    choice = app._foreground_choice
+
+    harness.write("/model ")
+    assert values(app.completions.items) == ["claude-code:opus"]
+    assert app.completions.current.display == "Claude Opus"
+    assert app.completions.current.current
+    assert "fixed for this session" in app.completions.current.description
+    count = len(app.transcript.entries)
+    harness.press("enter")
+    await asyncio.wait_for(app.task, 2)
+    assert app._foreground_choice is choice and app._foreground_session is session
+    assert len(app.transcript.entries) == count
+    for rejected in ("opus", "GPT-4o", "claude-code:haiku"):
+        await enter(f"/model {rejected}")
+        assert "cannot switch models" in app.transcript.entries[-1].text
+    assert app._foreground_choice is choice and app._foreground_session is session
+    assert app.agent.active_model.model == "local:latest"
+    await enter("/model")
+    assert [item.label for item in _presented_page(app).list.items] == ["1. Claude Opus (current)"]
+    assert calls == [True]
+
+
+async def test_second_harness_model_picker_uses_entry_point_metadata_only(monkeypatch):
+    descriptor = HarnessDescriptor(
+        "second-harness",
+        "Second Harness",
+        Capabilities(resume=True, select_model=True),
+        (HarnessModel("unusual-model", "Official Display Label"),),
+    )
+    module = ModuleType("synthetic_harness_catalog")
+    module.registration = HarnessRegistration(descriptor, lambda: pytest.fail("the picker loaded the adapter"))
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(
+        harnesses,
+        "entry_points",
+        lambda *, group: [EntryPoint(descriptor.id, f"{module.__name__}:registration", group)],
+    )
+    harnesses.external_backends.cache_clear()
+    try:
+        app = build_app(fresh_session=True)
+        terminal = _harness(app)
+        terminal.write("/model")
+        terminal.press("enter")
+        await asyncio.wait_for(app.task, 2)
+        external = [item for item in _presented_page(app).list.items if isinstance(item.value, ForegroundChoice)]
+        assert [item.value for item in external] == [
+            ForegroundChoice(descriptor.id, descriptor.title, "unusual-model", "Official Display Label")
+        ]
+        terminal.press("escape")
+        terminal.write("/model second-harness:unusual-model")
+        terminal.press("enter")
+        await asyncio.wait_for(app.task, 2)
+        assert app._foreground_choice == external[0].value
+    finally:
+        harnesses.external_backends.cache_clear()

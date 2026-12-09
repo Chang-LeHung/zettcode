@@ -22,7 +22,10 @@ import time
 from pathlib import Path
 from typing import IO, TYPE_CHECKING, NoReturn
 
-from . import CHILD_STATE_ENV, EXTERNAL_BACKENDS, HARNESSES, PERMISSIONS, PLUGIN_ARGS_ENV
+from zettcode.sdk.harnesses import external_backends, external_harness_title, harness_ids
+from zettcode.wire import HARNESS_ZETTCODE
+
+from . import CHILD_STATE_ENV, PERMISSIONS, PLUGIN_ARGS_ENV
 from .state import START_SECONDS, Record, Registry, pid_runs
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
@@ -116,8 +119,8 @@ class Daemons:
         workspace = workspace.expanduser().resolve()
         if permission is not None and permission not in PERMISSIONS:
             raise SpawnFailed(f"a daemon's permission is one of {', '.join(PERMISSIONS)}, not {permission!r}")
-        if harness is not None and harness not in HARNESSES:
-            raise SpawnFailed(f"a daemon's harness is one of {', '.join(HARNESSES)}, not {harness!r}")
+        if harness is not None and harness not in harness_ids():
+            raise SpawnFailed(f"a daemon's harness is one of {', '.join(harness_ids())}, not {harness!r}")
         if not workspace.is_dir():
             # Popen's own refusal for a missing cwd is a FileNotFoundError that says nothing about the argument.
             raise SpawnFailed(f"{workspace} is not a directory, so a daemon has nowhere to work")
@@ -159,7 +162,11 @@ class Daemons:
                     )
             saved_state = previous.state if previous is not None else None
             harness = _resume_harness(harness, resume, saved_state)
-            backend = EXTERNAL_BACKENDS.get(harness)
+            backend = external_backends().get(harness)
+            if harness != HARNESS_ZETTCODE and backend is None:
+                raise SpawnFailed(f"the saved daemon's harness {harness!r} is not available")
+            if backend is not None and resume is not None and not backend.descriptor.capabilities.resume:
+                raise SpawnFailed(f"{backend.title} does not support resuming daemons")
             if permission is None:
                 permission = "deny" if backend is not None else "full"
             if previous is not None:
@@ -242,7 +249,7 @@ class Daemons:
                     log,
                     env=env,
                 )
-            timeout = backend.startup_timeout if backend is not None else START_SECONDS
+            timeout = backend.descriptor.startup_timeout if backend is not None else START_SECONDS
             record = self._await(child, token, timeout)
             if record is None:
                 raise SpawnFailed(_tail(log_path), log_path)
@@ -324,11 +331,11 @@ class Daemons:
         """Undo a failed start, restoring a resumed daemon's descriptor instead of deleting it."""
         if previous is not None and previous.state is not None:
             saved = previous.state
-            if saved.harness not in EXTERNAL_BACKENDS:
+            if saved.harness == HARNESS_ZETTCODE:
                 previous.folder.mkdir(parents=True, exist_ok=True)
 
             def restore(current: State | None) -> State:
-                if saved.harness in EXTERNAL_BACKENDS and (current is None or current.token != token or current.remove):
+                if saved.harness != HARNESS_ZETTCODE and (current is None or current.token != token or current.remove):
                     raise SpawnFailed("the failed launch no longer owns the record or a kill is removing it")
                 if current is not None and current.token not in (token, saved.token):
                     raise SpawnFailed("another start replaced this daemon's record; refusing to overwrite it")
@@ -387,7 +394,7 @@ class Daemons:
             # folder going is the proof it stopped — a pid can outlive the process it named, as a zombie its parent has not reaped. A
             # record that was asked to stay has no folder to go, and its proof is the heartbeat the daemon takes away.
             gone = not record.folder.exists()
-            if gone or not pid_runs(pid) or ((keep or state.harness in EXTERNAL_BACKENDS) and not record.beating()):
+            if gone or not pid_runs(pid) or ((keep or state.harness != HARNESS_ZETTCODE) and not record.beating()):
                 if not keep:
                     record.remove()
                     return "stopped"
@@ -504,11 +511,12 @@ class Daemons:
         state = record.state
         if state is None:
             raise UpdateFailed("this daemon never recorded what it was, so there is nothing to change")
-        if backend := EXTERNAL_BACKENDS.get(state.harness):
+        if state.harness != HARNESS_ZETTCODE:
+            harness_title = external_harness_title(state.harness)
             if model is not None or effort is not None:
-                raise UpdateFailed(f"{backend.title} daemons do not support --model or --effort updates")
+                raise UpdateFailed(f"{harness_title} daemons do not support --model or --effort updates")
             if permission is not None and permission != "deny":
-                raise UpdateFailed(f"{backend.title} daemons only support --permission deny")
+                raise UpdateFailed(f"{harness_title} daemons only support --permission deny")
             if title is not None and not title.strip():
                 raise UpdateFailed("a title needs at least one character")
             return self._write(
@@ -868,7 +876,7 @@ def _resume_harness(harness: str | None, resume: str | None, saved: State | None
         if harness is not None and harness != saved.harness:
             raise SpawnFailed(f"cannot resume a {saved.harness} daemon with --harness {harness}")
         return saved.harness
-    if resume is not None and harness is not None and (backend := EXTERNAL_BACKENDS.get(harness)):
+    if resume is not None and harness is not None and (backend := external_backends().get(harness)):
         raise SpawnFailed(f"{backend.title} --resume requires a saved {backend.title} daemon record")
     return harness if harness is not None else "zettcode"
 

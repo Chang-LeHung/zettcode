@@ -97,8 +97,8 @@ class MessagingMixin(ShellState):
         if messenger is None or not self._messaging_live:
             return
         session = self.client.session.id
-        if self.client.session.locked:
-            # Not this session's to answer for: a message sent to it would be a turn, which is a write.
+        if self._foreground_choice is not None or self.client.session.locked:
+            # Foreground Claude conversations are not broker-addressable in this shell.
             messenger.retire()
             self._messaging_session = session
             return
@@ -140,6 +140,8 @@ class MessagingMixin(ShellState):
         """
         if not self._messaging_live:
             return Receipt(False, "this session is closing")
+        if self._foreground_choice is not None:
+            return Receipt(False, f"{self._foreground_choice.title} foreground sessions do not accept relayed messages")
         if self._updating:
             return Receipt(False, "this window is installing an update; try again when it is done")
         if self.client.session.locked:
@@ -203,7 +205,7 @@ class MessagingMixin(ShellState):
         A message another session sent comes back with the ``Relayed`` in its payload, and runs the way it always has:
         drawn as that session's, answering a window when it is one. Anything else is a turn of the reader's own.
         """
-        if self._busy:
+        if self._busy or self._foreground_choice is not None:
             return False
         if isinstance(item.payload, Relayed):
             self._start_relayed(item.payload)
@@ -255,6 +257,6 @@ class MessagingMixin(ShellState):
         answers them together instead of one turn each, and a chat window's message is always a turn of its own. The
         queue is the relay's; this only refuses while the window is installing an update.
         """
-        if self._updating:
+        if self._updating or self._foreground_choice is not None:
             return False
         return self._relay.start_next()

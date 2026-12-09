@@ -121,9 +121,50 @@ class Conversation(ABC):
 
 @dataclass(frozen=True, slots=True)
 class Capabilities:
+    """Opening a new conversation is required; these are the optional operations."""
+
     resume: bool = False
-    select_model: bool = False
-    interrupt_timeout: float | None = None
+    select_model: bool = False  # Pass a model when opening, not switch an open conversation.
+    interrupt_timeout: float | None = None  # None means interruption is not supported.
+
+
+HARNESS_ID_MAX = 40
+
+
+@dataclass(frozen=True, slots=True)
+class HarnessModel:
+    """An advertised model; the ID contains no whitespace or colon."""
+
+    id: str
+    label: str
+
+
+@dataclass(frozen=True, slots=True)
+class HarnessDescriptor:
+    """Catalog for a harness, usable without importing or constructing its adapter.
+
+    The ID is a stable lowercase alphanumeric slug (up to ``HARNESS_ID_MAX`` characters, with hyphen or underscore separators).
+    The catalog lists advertised opening models;
+    the adapter may accept other model IDs through its programmatic interface.
+    """
+
+    id: str
+    title: str
+    capabilities: Capabilities
+    models: tuple[HarnessModel, ...] = ()
+    startup_timeout: float = 30.0
+
+
+@dataclass(frozen=True, slots=True)
+class HarnessRegistration:
+    """Value published under the descriptor ID in the ``zettcode.harnesses`` entry-point group.
+
+    The entry-point module must not import the vendor runtime. The host calls the factory
+    only when it needs an adapter to open a conversation.
+    """
+
+    descriptor: HarnessDescriptor
+    factory: Callable[[], Harness]
 
 
 class Harness(ABC):

@@ -29,8 +29,6 @@ from typing import TYPE_CHECKING
 
 from zettcode.filelock import SingletonLock
 
-from . import HARNESSES
-
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from collections.abc import Callable
 
@@ -217,7 +215,10 @@ class State:
 
                 if state.parent_session_id == state.session_id or not SESSION_ID.fullmatch(state.parent_session_id):
                     return None
-            if state.harness not in HARNESSES or state.permission not in (None, "deny", "safe", "full"):
+            # The adapter might not be installed anymore; a stored ID still identifies local history.
+            if not isinstance(state.harness, str) or not state.harness.strip():
+                return None
+            if state.permission not in (None, "deny", "safe", "full"):
                 return None
             if type(state.keep) is not bool or type(state.remove) is not bool:
                 return None

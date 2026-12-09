@@ -28,7 +28,6 @@ from claude_agent_sdk.types import SystemPromptPreset
 
 from zettcode.harness import (
     AssistantText,
-    Capabilities,
     Conversation,
     FailureKind,
     Harness,
@@ -41,6 +40,7 @@ from zettcode.harness import (
     TurnEnd,
     TurnEvent,
 )
+from zettcode.harness_claude_catalog import CLAUDE_CODE
 
 
 def _sdk_tool(spec: Tool) -> SdkMcpTool[Any]:
@@ -178,9 +178,9 @@ class ClaudeConversation(Conversation):
 
 
 class ClaudeHarness(Harness):
-    id = "claude-code"
-    title = "Claude Code"
-    capabilities = Capabilities(resume=True, select_model=True, interrupt_timeout=15.0)
+    id = CLAUDE_CODE.id
+    title = CLAUDE_CODE.title
+    capabilities = CLAUDE_CODE.capabilities
 
     @asynccontextmanager
     async def open(self, options: OpenOptions) -> AsyncIterator[Conversation]:

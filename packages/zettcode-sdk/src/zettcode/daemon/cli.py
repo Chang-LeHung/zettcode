@@ -27,9 +27,10 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from zettcode.sdk.harnesses import external_backends, harness_ids
 from zettcode.table import block, table
 
-from . import EXTERNAL_BACKENDS, HARNESSES, PERMISSIONS, PLUGIN_ARGS_ENV
+from . import PERMISSIONS, PLUGIN_ARGS_ENV
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from collections.abc import Sequence
@@ -109,7 +110,9 @@ def _build_parser(
         help="directory the daemon works in (default: the current directory)",
     )
     spawn.add_argument(
-        "--harness", choices=HARNESSES, help="the session harness (default: zettcode, or the saved harness on resume)"
+        "--harness",
+        choices=harness_ids(),
+        help="the session harness (default: zettcode, or the saved harness on resume)",
     )
     spawn.add_argument(
         "--model", metavar="NAME", default=None, help="the model to run on (default: the harness default)"
@@ -290,7 +293,7 @@ def _build_parser(
     run.add_argument("--compact", type=_compact_percent, help=argparse.SUPPRESS)
     run.add_argument("--name", default=None, help=argparse.SUPPRESS)
     run.add_argument("--title", default=None, help=argparse.SUPPRESS)
-    run.add_argument("--harness", default="zettcode", choices=HARNESSES, help=argparse.SUPPRESS)
+    run.add_argument("--harness", default="zettcode", choices=harness_ids(), help=argparse.SUPPRESS)
     run.add_argument("--permission", choices=PERMISSIONS, help=argparse.SUPPRESS)
     run.add_argument("--system", default=None, help=argparse.SUPPRESS)
     run.add_argument("--parent-session-id", default=None, help=argparse.SUPPRESS)
@@ -763,7 +766,7 @@ def _run(args: argparse.Namespace) -> int:
     from .run import Options, serve
 
     permission = (
-        args.permission if args.permission is not None else ("deny" if args.harness in EXTERNAL_BACKENDS else "full")
+        args.permission if args.permission is not None else ("deny" if args.harness in external_backends() else "full")
     )
     options = Options(
         workspace=args.workspace,

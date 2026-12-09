@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from zettcode.mentions import MentionRegistry
 from zettcode.plugin_api.commands import Command
@@ -24,10 +24,19 @@ class CommandCompleter(Completer):
     anything down to nothing.
     """
 
-    def __init__(self, commands: Sequence[Command], mentions: MentionRegistry | None = None) -> None:
-        """Keep the commands to offer; the shell builds them once at startup."""
+    def __init__(
+        self,
+        commands: Sequence[Command],
+        mentions: MentionRegistry | None = None,
+        *,
+        offer_mentions: Callable[[], bool] | None = None,
+        subcommand_items: Callable[[Command, tuple[CompletionItem, ...]], tuple[CompletionItem, ...]] | None = None,
+    ) -> None:
+        """Let the host adjust subcommand items without changing the registered command."""
         self.commands = tuple(commands)
         self.mentions = mentions
+        self.offer_mentions = offer_mentions
+        self.subcommand_items = subcommand_items
 
     def __call__(self, text: str, position: int) -> tuple[CompletionItem, ...]:
         """Return the matching commands for the token ending at ``position``.
@@ -43,7 +52,7 @@ class CommandCompleter(Completer):
             start -= 1
         token = text[start:position]
         if token.startswith("@"):
-            if self.mentions is None or any(character.isspace() for character in token):
+            if self.mentions is None or (self.offer_mentions is not None and not self.offer_mentions()):
                 return ()
             return tuple(
                 CompletionItem(mention.token, description=mention.description, type=mention.kind)
@@ -70,7 +79,7 @@ class CommandCompleter(Completer):
         command = next((command for command in self.commands if command.name == match.group(1)), None)
         if command is None:
             return ()
-        return tuple(
+        items = tuple(
             CompletionItem(
                 option.name,
                 description=" ".join(
@@ -82,3 +91,6 @@ class CommandCompleter(Completer):
             for option in command.options()
             if option.name.startswith(token)
         )
+        if self.subcommand_items is None:
+            return items
+        return tuple(item for item in self.subcommand_items(command, items) if item.value.startswith(token))

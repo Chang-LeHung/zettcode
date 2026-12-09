@@ -22,6 +22,17 @@ variable the plugin names, once, when it is built. A row that says `needs $ACME_
 variable was not set at that moment: export it and start the session again. `/config` lists the file's
 models only.
 
+`/new` opens an unbound conversation. Before your first message, run `/model` to open the picker, or type
+`/model` followed by a space and choose a suggestion with `Enter`. Both show which harness each model uses.
+Claude Code offers **Claude Sonnet**, **Claude Opus**, and **Claude Haiku**. To choose one directly, type its
+qualified alias, for example `/model claude-code:opus`. A bare name such as `/model opus` still refers to a
+configured ZettCode model, if there is one.
+
+After the first message, the harness is fixed. In a Claude Code conversation, both menus show only the
+current model; selecting it leaves the conversation unchanged. Claude Code accepts text only. Use `/new`
+to choose a different model or harness. This keeps the Claude Code conversation's local log, but the terminal
+cannot reopen it yet.
+
 Each model keeps its own token, endpoint, and window, so switching between a
 local server and a hosted one is one keystroke rather than an edit and a
 restart.

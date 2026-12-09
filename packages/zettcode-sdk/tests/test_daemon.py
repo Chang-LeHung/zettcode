@@ -70,7 +70,10 @@ def test_state_without_a_harness_is_legacy_zettcode(tmp_path):
     assert State.load(tmp_path).harness == "zettcode"
 
     path.write_text(json.dumps({**data, "harness": "unknown"}), encoding="utf-8")
-    assert State.load(tmp_path) is None
+    assert State.load(tmp_path).harness == "unknown"
+    for invalid in (None, 1, "", " "):
+        path.write_text(json.dumps({**data, "harness": invalid}), encoding="utf-8")
+        assert State.load(tmp_path) is None
 
 
 def test_a_state_from_another_protocol_or_nonsense_is_not_believed(tmp_path):
@@ -943,15 +946,20 @@ async def test_claude_run_dispatches_before_constructing_a_zettcode_client(home,
 
 
 async def test_missing_external_dependency_is_reported_as_a_start_error(home, monkeypatch, capsys):
-    from zettcode.daemon import EXTERNAL_BACKENDS, ExternalBackend, run
+    from zettcode.daemon import run
+    from zettcode.sdk.harnesses import external_backends
 
     def unavailable():
         raise ModuleNotFoundError("No module named 'claude_agent_sdk'")
 
-    monkeypatch.setitem(EXTERNAL_BACKENDS, "claude-code", ExternalBackend("Claude Code", unavailable))
+    from zettcode.sdk import harnesses
+
+    backends = dict(external_backends())
+    backends["claude-code"] = replace(backends["claude-code"], factory=unavailable)
+    monkeypatch.setattr(harnesses, "external_backends", lambda: backends)
     options = Options(workspace=home, token="t", harness="claude-code", permission="deny")
     assert await run.serve(options) == run.EXIT_UNUSABLE
-    assert "reinstall ZettCode with its dependencies" in capsys.readouterr().err
+    assert "Claude Code adapter could not load: No module named 'claude_agent_sdk'" in capsys.readouterr().err
 
 
 def test_claude_record_update_and_delete_do_not_touch_zettcode_storage(home):

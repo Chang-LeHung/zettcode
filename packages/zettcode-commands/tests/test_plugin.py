@@ -88,4 +88,5 @@ def test_the_model_menu_offers_a_name_with_spaces_beside_the_plain_ones():
     words = model_words(host)  # type: ignore[arg-type]
 
     assert [word.name for word in words] == ["plain-model", "DeepSeek V4.1 Flash"]
-    assert words[1].description == "plugin deepseek · anthropic · deepseek-flash"
+    assert words[0].description == "using ZettCode harness · file · anthropic · plain-model"
+    assert words[1].description == "using ZettCode harness · plugin deepseek · anthropic · deepseek-flash"

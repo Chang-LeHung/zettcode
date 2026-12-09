@@ -36,7 +36,8 @@ dash and goes last, which is what a session that has only just connected is.
 contain every word of it, ignoring case. ``Enter`` stops typing and keeps the filter (``s`` and ``r`` act again),
 ``Esc`` clears it and only then closes the page. Each tab has its own search.
 
-``Tab`` and ``Shift-Tab`` are the only keys that change tab, ``r`` reads everything again, and the top right of the
+``Tab``/``Shift-Tab`` and ``Right``/``Left`` change tabs; with a Graph node selected, arrows navigate the graph.
+``r`` reads everything again, and the top right of the
 page says when the last reading was and how long it took. While open it reads live state every five seconds;
 current-turn clocks advance once a second. A working row without a known start shows no invented duration.
 """
@@ -55,9 +56,9 @@ from typing import TYPE_CHECKING, Any, TypedDict
 from zettcode.commands import hub_graph
 from zettcode.commands.external_history import HistoryView
 from zettcode.commands.hub_graph import Link, Node, Picture
-from zettcode.daemon import external_harness_title
 from zettcode.plugin_api.commands import CommandContext, CommandHost, CommandResult
 from zettcode.plugin_api.plugin import TuiPlugin
+from zettcode.sdk.harnesses import external_harness_title
 from zettcode.sdk.history import HistorySource
 from zettcode.tui import (
     SEPARATOR,
@@ -549,14 +550,15 @@ class HubPage(ListPage):
         if self.tab == GRAPH:
             leave = "esc deselect" if self.selected is not None else "esc close"
             return (
-                f"arrows move to the nearest node {SEPARATOR} tab next tab {SEPARATOR} shift-tab back {SEPARATOR} "
+                f"{'arrows move between nodes' if self.selected is not None else 'up/down select a node'} {SEPARATOR} "
+                f"{'tab/shift-tab' if self.selected is not None else 'tab/shift-tab or ←/→'} switch tabs {SEPARATOR} "
                 f"r refresh {SEPARATOR} {leave}"
             )
         if self.searching:
             return f"type to search {SEPARATOR} enter keep the filter {SEPARATOR} esc clear it"
         filtered = bool(self.queries[self.tab])
         common = (
-            f"tab next tab {SEPARATOR} shift-tab back {SEPARATOR} / search {SEPARATOR} r refresh {SEPARATOR} "
+            f"tab/shift-tab or ←/→ switch tabs {SEPARATOR} / search {SEPARATOR} r refresh {SEPARATOR} "
             f"{'esc clear the filter' if filtered else 'esc close'}"
         )
         history = f"h history {SEPARATOR} " if self._read_history is not None else ""
@@ -870,7 +872,7 @@ class HubPage(ListPage):
 
     # -- the keys ---------------------------------------------------------------------------------------
     def capture_event(self, event, host) -> bool:
-        """Take Tab and Shift-Tab (the only keys that change tab), the search, the node selection and the daemon keys."""
+        """Route Hub keys; Left/Right switch tabs unless a Graph node is selected."""
         key = event_key(event)
         if (history := self._external_history) is not None:
             if key == "escape":
@@ -915,13 +917,11 @@ class HubPage(ListPage):
             if 0 <= index < len(rows):
                 self.list.select(index)
             return True
-        if key == "tab":
+        tab_arrows = self.tab != GRAPH or self.selected is None
+        if key in ("tab", "backtab") or (tab_arrows and key in ("left", "right")):
+            step = 1 if key in ("tab", "right") else -1
             self._hold_mark()
-            self._show((self.tab + 1) % len(TABS))
-            return True
-        if key == "backtab":
-            self._hold_mark()
-            self._show((self.tab - 1) % len(TABS))
+            self._show((self.tab + step) % len(TABS))
             return True
         if key == "/" and self.tab != GRAPH:
             self.searching = True
