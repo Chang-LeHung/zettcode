@@ -25,7 +25,8 @@ from zettcode.harness import (
     OpenOptions,
     Prompt,
     Tool,
-    ToolActivity,
+    ToolCall,
+    ToolOutcome,
     ToolResult,
     TurnEnd,
 )
@@ -375,8 +376,8 @@ class ExternalDaemon:
                 raise RuntimeError("external harness emitted an event after its terminal result")
             if isinstance(event, AssistantText):
                 self.history.append(number, "assistant", text=event.text)
-            elif isinstance(event, ToolActivity):
-                self.history.append(number, "tool", name=event.name)
+            elif isinstance(event, (ToolCall, ToolOutcome)):
+                self.history.append_tool(number, event)
             elif isinstance(event, TurnEnd):
                 end = event
         if end is None:

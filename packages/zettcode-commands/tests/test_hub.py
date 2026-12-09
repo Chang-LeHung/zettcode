@@ -26,7 +26,7 @@ from zettcode.commands.hub import (
     Peer,
 )
 from zettcode.commands.hub_graph import Link, Node
-from zettcode.tui import KeyEvent, Rect, Theme
+from zettcode.tui import EXPANDED, KeyEvent, MouseAction, MouseEvent, Rect, Theme, TuiApp
 
 #: The clock a page is read at in a test, so an age is a number and not whatever today is.
 NOW = 1_800_000_000.0
@@ -287,6 +287,143 @@ def _rendered(opened: HubPage, width: int, height: int) -> list[str]:
     canvas = Canvas(width, height)
     opened.render(canvas)
     return ["".join(cell.character or " " for cell in row) for row in canvas.cells]
+
+
+@pytest.mark.parametrize("tab", [SESSIONS, DAEMONS, CHILDREN, HISTORY])
+def test_hub_table_wheel_and_click_only_move_the_mark(tab):
+    daemons = tuple(Daemon(f"d-{i}", f"daemon-{i}", "dead", parent_session_id="me") for i in range(12))
+    peers = tuple(Peer(f"p-{i}", f"peer-{i}", "idle", "/work") for i in range(12))
+    acted = []
+    opened = HubPage(
+        data(peers=peers, daemons=daemons, stored=daemons, me_id="me"),
+        on_close=lambda: None,
+        on_start=acted.append,
+    )
+    opened._show(tab)
+    app = TuiApp(opened, width=80, height=9)
+    app.mount()
+    try:
+        _rendered(opened, 80, 9)
+        assert app.dispatch(MouseEvent(x=4, y=5, action=MouseAction.DOWN))
+        assert opened.list.selected == 1
+        for _ in range(6):
+            assert app.dispatch(MouseEvent(x=4, y=5, action=MouseAction.SCROLL_DOWN))
+        _rendered(opened, 80, 9)
+        assert opened.list.selected == 7 and opened.list.top > 0
+        assert app.dispatch(MouseEvent(x=4, y=5, action=MouseAction.SCROLL_UP))
+        assert opened.list.selected == 6 and not acted
+    finally:
+        opened.unmount()
+
+
+@pytest.mark.parametrize("tab", [DAEMONS, CHILDREN])
+async def test_external_history_reads_older_events_and_does_not_run_daemon_actions(monkeypatch, tmp_path, tab):
+    from zettcode.commands import external_history
+    from zettcode.harness import ToolCall, ToolOutcome
+    from zettcode.sdk.external_history import ExternalHistory, HistoryEvent, HistoryPage
+
+    journal = ExternalHistory(tmp_path / "external.sqlite3")
+    journal.initialize("claude", "claude-code", None)
+    journal.append_tool(2, ToolCall("c", "list", {"quiet": True}))
+    journal.append_tool(2, ToolOutcome("c", "denied", error=True))
+    journal.append_tool(2, ToolCall("other", "send", {}))
+    journal.append(2, "end", interrupted=True)
+
+    async def read(workspace, session_id, harness, *, before):
+        assert (workspace, session_id, harness) == ("/other", "claude", "claude-code")
+        if before is None:
+            saved = journal.page(session_id=session_id, harness=harness)
+            return HistoryPage(saved.events, older=6)
+        assert before == 6
+        return HistoryPage((HistoryEvent(1, "tool", {"name": "legacy"}),), older=None)
+
+    monkeypatch.setattr(external_history, "daemon_history_page", read)
+    chosen = Daemon("claude", "reviewer", "dead", workspace="/other", parent_session_id="me", harness="claude-code")
+    acted: list[str] = []
+    opened = HubPage(
+        data(daemons=(chosen,), me_id="me"),
+        on_close=lambda: acted.append("close"),
+        on_start=acted.append,
+        on_delete=acted.append,
+        history_workspace="/current",
+    )
+    opened._show(tab)
+    app = TuiApp(opened, width=88, height=24)
+    app.mount()
+    try:
+        assert app.dispatch(KeyEvent(key="h"))
+        view = opened._external_history
+        assert view is not None and view.task is not None
+        await view.task
+        rows = _rendered(opened, 88, 24)
+        screen = "\n".join(rows)
+        for text in ("External history · reviewer", '"quiet": true', "Result not confirmed", "Interrupted"):
+            assert text in screen
+        tool = view.transcript.entries[0]
+        assert tool.status == "failed" and "denied" in tool.text and not tool.expanded
+        y = next(index for index, row in enumerate(rows) if "list" in row)
+        assert app.dispatch(MouseEvent(x=4, y=y, action=MouseAction.DOWN))
+        assert app.dispatch(MouseEvent(x=4, y=y, button=3, action=MouseAction.UP))
+        assert tool.expanded
+        for key in ("enter", "d", "d", "tab"):
+            assert app.dispatch(KeyEvent(key=key))
+        assert app.dispatch(MouseEvent(x=4, y=4, action=MouseAction.SCROLL_UP))
+        assert view.task is not None
+        await view.task
+        rows = _rendered(opened, 88, 24)
+        assert "legacy (older record; no details)" in "\n".join(rows)
+        assert any("list" in row and EXPANDED in row for row in rows)
+        assert view.view.top == 0
+        assert view.view.badge_rect() is None
+        assert app.dispatch(KeyEvent(key="escape"))
+        assert app.focused_widget() is opened.list
+        assert opened._external_history is None and opened.tab == tab and opened.list.selected == 0
+        assert not acted
+    finally:
+        opened.unmount()
+
+
+@pytest.mark.parametrize("tab,status", [(DAEMONS, "working"), (CHILDREN, "dead"), (HISTORY, "offline")])
+async def test_native_history_uses_the_saved_workspace_without_resuming(tab, status):
+    from zettcode.sdk.types import Message, Relay, ToolCallInfo
+
+    async def read(session_id, workspace):
+        assert (session_id, workspace) == ("native", "/other")
+        return [
+            Message("user", "check the tests", relay=Relay("sender-id", "reviewer")),
+            Message("assistant", "checking", tool_calls=(ToolCallInfo("call", "read", {"path": "tests.py"}),)),
+            Message("tool", "missing file", tool_name="read", tool_call_id="call", ok=False),
+            Message("assistant", "", tool_calls=(ToolCallInfo("pending", "list", {}),)),
+        ]
+
+    row = Daemon("native", "builder", status, workspace="/other", parent_session_id="me")
+    started = []
+    opened = HubPage(
+        data(daemons=() if tab == HISTORY else (row,), stored=(row,) if tab == HISTORY else (), me_id="me"),
+        on_close=lambda: None,
+        on_start=started.append,
+        read_native_history=read,
+    )
+    opened._show(tab)
+    assert opened.capture_event(_key("h"), None)
+    view = opened._external_history
+    assert view is not None and view.task is not None
+    await view.task
+    screen = "\n".join(_rendered(opened, 90, 24))
+    for text in (
+        "ZettCode history · builder",
+        "reviewer",
+        "check the tests",
+        "tests.py",
+        "missing file",
+    ):
+        assert text in screen
+    assert view.transcript.entries[-2].status == "failed"
+    assert "Result not recorded in this snapshot" in screen
+    assert "session interrupted" not in screen
+    assert opened.capture_event(_key("enter"), None)
+    assert opened.capture_event(_key("escape"), None)
+    assert opened.tab == tab and opened._external_history is None and not started
 
 
 def _centres(opened: HubPage) -> dict[str, tuple[float, float]]:

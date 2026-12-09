@@ -69,9 +69,13 @@ zettcode daemon spawn --harness claude-code --name claude
 在同一个会话里优先处理新消息。打断不会撤销已经完成的操作。
 
 停止后用 `zettcode daemon spawn --resume <id>` 可以接着运行，daemon 记录会记住 harness 类型。
-ZettCode 也会在本地保存一份可见的对话历史，与 Claude Code 用于恢复的数据分开。删除 daemon 记录不会删除这两份历史。
-ZettCode 的副本存放在 `~/.zettcode/daemon/external-history/`；如果设置了 `$ZETTCODE_DAEMON_DIR`，则存放在其下的
-`external-history/`。目前没有内置查看入口，`zettcode resume` 也不会打开外部会话。请保留这份副本：ZettCode 用它判断
+ZettCode 也会在本地保存一份可见的对话历史，与 Claude Code 用于恢复的数据分开。其中包括工具参数和文本结果，可能含有敏感信息。
+没有记录到结果的调用只表示结果未确认，不代表操作已撤销。删除 daemon 记录不会删除这两份历史。
+在 `/hub` 的 **Daemons** 或 **Children** 页选中外部 daemon，按 `h` 可查看本地历史，不会启动或恢复会话。
+用滚轮或方向键浏览，点击工具行可展开或折叠。到顶部后继续向上滚动可加载更早的记录，按 Esc 返回。
+`zettcode resume` 仍不能打开外部会话。
+副本存放在 `~/.zettcode/daemon/external-history/`；如果设置了 `$ZETTCODE_DAEMON_DIR`，则存放在其下的
+`external-history/`。请保留这份副本：ZettCode 用它判断
 Claude 的对话记录是否丢失。如果两份记录都被删除，恢复时可能会从空白上下文开始。
 
 ## 给它一个角色
@@ -150,6 +154,7 @@ daemon 以其他方式退出（比如重启电脑、Ctrl-C）时，记录也会�
 
 | 按键 | 在 Daemons 和 Children 页上 |
 | --- | --- |
+| `h` | 查看已保存的对话，daemon 运行中或已停止都可以。**History** 页的原生会话也支持。 |
 | `Enter` | 启动；离线的会恢复它原来的会话。 |
 | `t` | 重启——正在跑的会先停掉。 |
 | `s` | 停掉但**保留**记录，之后可以恢复会话。 |

@@ -20,11 +20,13 @@ from zettcode.harness import (
     Harness,
     OpenOptions,
     Prompt,
-    ToolActivity,
+    ToolCall,
+    ToolOutcome,
     TurnEnd,
     TurnEvent,
 )
 from zettcode.modes import MODE_FOLLOWUP, MODE_STEER
+from zettcode.sdk.daemons import daemon_history_page
 from zettcode.sdk.external_history import ExternalHistory, HistoryEvent
 
 SESSION_ID = "00112233-4455-6677-8899-aabbccddeeff"
@@ -46,7 +48,10 @@ class _Conversation(Conversation):
         answer = await self.answers.get()
         self._handle = HANDLE
         yield AssistantText(answer)
-        yield ToolActivity("list_sessions")
+        yield ToolCall("first", "send_message", {"to": "peer", "text": answer})
+        yield ToolCall("second", "list_sessions", {})
+        yield ToolOutcome("second", "Peer")
+        yield ToolOutcome("first", "Not delivered", error=True)
         yield TurnEnd(answer)
 
 
@@ -124,7 +129,14 @@ async def test_external_daemon_queues_without_interrupt_and_reopens_history(tmp_
         return [
             HistoryEvent(turn, "user", {"text": text, "images": [], "sender": "peer", "via": VIA_USER, "group": ""}),
             HistoryEvent(turn, "assistant", {"text": answer}),
-            HistoryEvent(turn, "tool", {"name": "list_sessions"}),
+            HistoryEvent(
+                turn,
+                "tool_call",
+                {"call_id": "first", "name": "send_message", "arguments": {"to": "peer", "text": answer}},
+            ),
+            HistoryEvent(turn, "tool_call", {"call_id": "second", "name": "list_sessions", "arguments": {}}),
+            HistoryEvent(turn, "tool_result", {"call_id": "second", "text": "Peer", "error": False}),
+            HistoryEvent(turn, "tool_result", {"call_id": "first", "text": "Not delivered", "error": True}),
             HistoryEvent(turn, "end", {"text": answer, "error": None, "interrupted": False}),
         ]
 
@@ -153,3 +165,11 @@ async def test_external_daemon_queues_without_interrupt_and_reopens_history(tmp_
     second.record.remove()
     assert state.Registry().find(SESSION_ID) is None
     assert list(journal.events()) == expected
+
+    # The viewer can still read after record deletion, in row order and without mixing in new appends.
+    visible = [event for event in expected if event.turn]
+    latest = await daemon_history_page(workspace, SESSION_ID, harness.id, limit=4)
+    assert latest.events == tuple(visible[-4:]) and latest.older is not None
+    journal.begin(Prompt("newer"), sender="peer", via=VIA_USER, group=None)
+    older = await daemon_history_page(workspace, SESSION_ID, harness.id, before=latest.older, limit=200)
+    assert older.events + latest.events == tuple(visible) and older.older is None

@@ -78,10 +78,14 @@ Both harnesses can message each other. `/hub` shows the harness type. When Claud
 undo actions that already happened.
 
 Stop a Claude Code daemon and run `zettcode daemon spawn --resume <id>` to resume it; the daemon record remembers
-its harness. ZettCode also saves the visible conversation locally, separately from Claude Code's resume data. Deleting
-the daemon record does not delete either copy of the history. The ZettCode copy is under
-`~/.zettcode/daemon/external-history/` (under `$ZETTCODE_DAEMON_DIR` if set). There is no built-in viewer for it yet;
-`zettcode resume` does not open external sessions. Keep the local copy: it lets ZettCode detect when a previous turn's
+its harness. ZettCode also saves the visible conversation locally, separately from Claude Code's resume data. This
+includes tool arguments and text results, which may contain sensitive information. A call with no recorded result is
+unconfirmed, not necessarily undone. Deleting the daemon record does not delete either copy of the history.
+In `/hub`, highlight the daemon on **Daemons** or **Children** and press `h` to read its local history without
+resuming it. Scroll with the mouse wheel or arrow keys, click a tool row to expand it, and press Esc to return.
+Scroll up at the top to load older events. `zettcode resume` still does not open
+external sessions. The local copy is under `~/.zettcode/daemon/external-history/` (under `$ZETTCODE_DAEMON_DIR` if
+set). Keep it: it lets ZettCode detect when a previous turn's
 Claude transcript is missing. If both copies are removed, resuming may start with no prior context.
 
 ## Give it a role
@@ -167,6 +171,7 @@ daemons explicitly linked to the current session via `--parent-session-id`, incl
 
 | Key | On the Daemons and Children tabs |
 | --- | --- |
+| `h` | Read the saved conversation, whether the daemon is running or stopped. Also works for native sessions on **History**. |
 | `Enter` | Start the daemon; an offline one resumes its session. |
 | `t` | Restart it — a running one is stopped first. |
 | `s` | Stop it and **keep** its record so you can resume it later. |

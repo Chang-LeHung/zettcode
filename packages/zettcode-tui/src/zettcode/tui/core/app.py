@@ -131,7 +131,7 @@ class TuiApp(Host):
         if self._mounted:
             return
         for screen in self.screens:
-            self._attach(screen.widget)
+            screen.widget.app = self
             screen.widget.mount()
         self._mounted = True
         if self.focus_manager.focused is None:
@@ -164,19 +164,13 @@ class TuiApp(Host):
         self._main.widget = root
         if not self._mounted:
             return
-        self._attach(root)
+        root.app = self
         root.mount()
         if previous is not None:
             previous.unmount()
         candidates = self.focus_manager.focusables(root)
         self.focus_manager.focus(candidates[0] if candidates else None)
         self.refresh()
-
-    def _attach(self, widget: Widget) -> None:
-        """Give every widget in the subtree a back reference to this app."""
-        widget.app = self
-        for child in widget.children:
-            self._attach(child)
 
     # -- Host ---------------------------------------------------------------
     def focus(self, widget: Widget | None) -> None:
@@ -321,7 +315,7 @@ class TuiApp(Host):
         self.screens.top.remembered_focus = self.focus_manager.focused
         self.screens.push(screen)
         if self._mounted:
-            self._attach(screen.widget)
+            screen.widget.app = self
             screen.widget.mount()
         candidates = self.focus_manager.focusables(screen.widget)
         if candidates:

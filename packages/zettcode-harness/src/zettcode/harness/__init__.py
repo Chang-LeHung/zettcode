@@ -55,8 +55,17 @@ class AssistantText:
 
 
 @dataclass(frozen=True, slots=True)
-class ToolActivity:
+class ToolCall:
+    call_id: str
     name: str
+    arguments: dict[str, object]  # JSON-compatible values.
+
+
+@dataclass(frozen=True, slots=True)
+class ToolOutcome:
+    call_id: str
+    text: str | None
+    error: bool = False
 
 
 FailureKind = Literal[
@@ -82,7 +91,7 @@ class TurnEnd:
     conversation_closed: bool = False
 
 
-TurnEvent = AssistantText | ToolActivity | TurnEnd
+TurnEvent = AssistantText | ToolCall | ToolOutcome | TurnEnd
 
 
 class Conversation(ABC):
@@ -91,6 +100,9 @@ class Conversation(ABC):
     A turn has exactly one terminal event, emitted last. An exception or missing terminal event poisons the stream.
     After requesting an interrupt, the host must wait for both its acknowledgement and the turn's terminal event
     before starting another turn. Closing a conversation never deletes its vendor state.
+
+    Tool call IDs are unique within a turn. A ToolOutcome follows its matching ToolCall at most once.
+    A call without an outcome is unconfirmed, even if the turn has a terminal event.
     """
 
     @property

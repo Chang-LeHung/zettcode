@@ -3,10 +3,19 @@
 from unittest.mock import AsyncMock
 
 import pytest
-from claude_agent_sdk import AssistantMessage, CLIConnectionError, CLINotFoundError, ResultMessage
+from claude_agent_sdk import (
+    AssistantMessage,
+    CLIConnectionError,
+    CLINotFoundError,
+    ResultMessage,
+    TextBlock,
+    ToolResultBlock,
+    ToolUseBlock,
+    UserMessage,
+)
 
 from zettcode import harness_claude
-from zettcode.harness import HarnessUnavailable, OpenOptions, Prompt, TurnEnd
+from zettcode.harness import AssistantText, HarnessUnavailable, OpenOptions, Prompt, ToolCall, ToolOutcome, TurnEnd
 
 HOST_ID = "f10fbf61-3895-480d-90ad-663a0bedaa30"
 VENDOR_ID = "1df081fc-c334-420e-ada9-98ad844ce553"
@@ -74,4 +83,42 @@ async def test_terminal_model_failure_keeps_its_category_and_details(code, statu
     conversation = harness_claude.ClaudeConversation(client, VENDOR_ID)
     assert [event async for event in conversation.turn(Prompt("hello"))] == [
         TurnEnd(error="provider explanation", error_kind=kind, conversation_closed=True)
+    ]
+
+
+async def test_tool_events_pair_by_id_and_keep_only_visible_results():
+    client = AsyncMock()
+    first = ToolUseBlock("1", "mcp__zettcode__list_sessions", {"filter": ["quiet", None]})
+    second = ToolUseBlock("2", "mcp__zettcode__send_message", {"text": "hi"})
+
+    async def events():
+        yield UserMessage([TextBlock("echoed prompt"), ToolResultBlock("old", "stale result")])
+        yield AssistantMessage([first, second], "fake-model")
+        yield UserMessage([ToolResultBlock("2", "not delivered", True)])
+        yield AssistantMessage([first, ToolResultBlock("2", "duplicate")], "fake-model")
+        yield UserMessage(
+            [
+                ToolResultBlock(
+                    "1",
+                    [
+                        {"type": "text", "text": "one"},
+                        {"type": "image", "source": "private"},
+                        {"type": "text", "text": "two"},
+                    ],
+                )
+            ],
+            tool_use_result={"private": "metadata"},
+        )
+        yield AssistantMessage([TextBlock("done")], "fake-model")
+        yield ResultMessage("success", 1, 1, False, 1, VENDOR_ID, result="done")
+
+    client.receive_messages = events
+    conversation = harness_claude.ClaudeConversation(client, VENDOR_ID)
+    assert [event async for event in conversation.turn(Prompt("hello"))] == [
+        ToolCall("1", "list_sessions", {"filter": ["quiet", None]}),
+        ToolCall("2", "send_message", {"text": "hi"}),
+        ToolOutcome("2", "not delivered", error=True),
+        ToolOutcome("1", "one\ntwo"),
+        AssistantText("done"),
+        TurnEnd("done"),
     ]

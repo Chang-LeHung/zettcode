@@ -23,9 +23,11 @@ import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
+from sqlite3 import DatabaseError
 from typing import TYPE_CHECKING, Any
 
 from .errors import ConfigurationError, DaemonStartError, SessionNotFoundError
+from .external_history import HistoryPage
 from .types import DaemonInfo, SessionStatsInfo
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
@@ -34,6 +36,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
 __all__ = [
     "PERMISSIONS",
     "UsageReaders",
+    "daemon_history_page",
     "daemon_log",
     "default_effort",
     "delete_daemon",
@@ -467,6 +470,29 @@ async def update_daemon(
     except UpdateFailed as error:
         raise ConfigurationError(str(error)) from error
     return _info(updated)
+
+
+async def daemon_history_page(
+    workspace: str | Path, session_id: str, harness: str, *, before: int | None = None, limit: int = 50
+) -> HistoryPage:
+    """Read a page of the local external transcript without opening the vendor conversation.
+
+    Pass the returned ``older`` cursor as ``before`` to read backwards. Events in each page are chronological;
+    tool calls and results may span pages. The daemon record need not still exist.
+    """
+    from zettcode.daemon.external import history_for
+    from zettcode.daemon.state import Registry
+
+    def read() -> HistoryPage:
+        history = history_for(Registry(), str(workspace), session_id)
+        if not history.path.is_file():
+            raise SessionNotFoundError("No local external history for this daemon; it may predate local recording")
+        try:
+            return history.page(session_id=session_id, harness=harness, before=before, limit=limit)
+        except (DatabaseError, OSError) as error:
+            raise SessionNotFoundError(f"Cannot read local external history: {error}") from error
+
+    return await asyncio.to_thread(read)
 
 
 def daemon_log(session_id: str, *, lines: int = 200) -> str:

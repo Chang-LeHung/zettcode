@@ -10,7 +10,7 @@ from dataclasses import replace
 from unittest.mock import AsyncMock
 
 import pytest
-from claude_agent_sdk import AssistantMessage, ResultMessage, SystemMessage, TextBlock
+from claude_agent_sdk import AssistantMessage, ResultMessage, SystemMessage, TextBlock, ToolUseBlock
 
 from zettcode import harness_claude
 from zettcode.broker.models import Delivered, GroupDelivered, Incoming, SendError
@@ -112,7 +112,12 @@ async def test_steering_waits_for_both_gates_then_runs_fifo_before_followups(dae
         assert daemon.take(followup2).disposition == "queued"
         assert daemon.take(steer2).disposition == "queued"
 
-        client.events.put_nowait(AssistantMessage([TextBlock("partial answer")], "fake-model"))
+        client.events.put_nowait(
+            AssistantMessage(
+                [TextBlock("partial answer"), ToolUseBlock("pending", "mcp__zettcode__list_sessions", {})],
+                "fake-model",
+            )
+        )
         if first_gate == "interrupt-ack":
             client.acknowledge_interrupt.set()
             client.events.put_nowait(SystemMessage("init", {}))
@@ -138,6 +143,7 @@ async def test_steering_waits_for_both_gates_then_runs_fifo_before_followups(dae
 
     assert [event for event in daemon.history.events() if event.turn == 1 and event.kind != "user"] == [
         HistoryEvent(1, "assistant", {"text": "partial answer"}),
+        HistoryEvent(1, "tool_call", {"call_id": "pending", "name": "list_sessions", "arguments": {}}),
         HistoryEvent(1, "end", {"text": "discard this old direct result", "error": None, "interrupted": True}),
     ]
 
