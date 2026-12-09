@@ -15,7 +15,7 @@ class ModelPage(ListPage):
 
     Shape::
 
-        Select Model
+        Select Model · using ZettCode harness
           >  1. GPT-4o (current)    file \u00b7 chat \u00b7 multimodal
              2. Acme Large         plugin acme \u00b7 chat \u00b7 text
             10. Claude Sonnet 4.5   file \u00b7 anthropic \u00b7 text
@@ -56,7 +56,7 @@ class ModelPage(ListPage):
                 )
                 for index, entry in enumerate(models, start=1)
             ],
-            title="Select Model",
+            title="Select Model · using ZettCode harness",
             on_select=lambda item: on_select(cast(ModelInfo, item.value)),
             on_cancel=on_cancel,
             selected=next((i for i, entry in enumerate(models) if entry.active), 0),

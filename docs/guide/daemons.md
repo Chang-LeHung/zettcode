@@ -84,9 +84,11 @@ unconfirmed, not necessarily undone. Deleting the daemon record does not delete 
 In `/hub`, highlight the daemon on **Daemons** or **Children** and press `h` to read its local history without
 resuming it. Scroll with the mouse wheel or arrow keys, click a tool row to expand it, and press Esc to return.
 Scroll up at the top to load older events. `zettcode resume` still does not open
-external sessions. The local copy is under `~/.zettcode/daemon/external-history/` (under `$ZETTCODE_DAEMON_DIR` if
-set). Keep it: it lets ZettCode detect when a previous turn's
-Claude transcript is missing. If both copies are removed, resuming may start with no prior context.
+external sessions. ZettCode keeps an `events.jsonl` log and a metadata file per session under
+`~/.zettcode/daemon/external-history/` (under `$ZETTCODE_DAEMON_DIR` if set). Keep them: they let ZettCode detect when a previous turn's
+Claude transcript is missing. If the local log is missing but its metadata remains, ZettCode refuses to recreate
+it: restore the log from a backup or spawn a fresh daemon without resuming. If both ZettCode's local history and
+the Claude transcript are removed, resuming may start with no prior context.
 
 ## Give it a role
 

@@ -22,8 +22,8 @@ import asyncio
 import threading
 import time
 from collections.abc import Callable, Mapping, Sequence
+from json import JSONDecodeError
 from pathlib import Path
-from sqlite3 import DatabaseError
 from typing import TYPE_CHECKING, Any
 
 from .errors import ConfigurationError, DaemonStartError, SessionNotFoundError
@@ -489,7 +489,7 @@ async def daemon_history_page(
             raise SessionNotFoundError("No local external history for this daemon; it may predate local recording")
         try:
             return history.page(session_id=session_id, harness=harness, before=before, limit=limit)
-        except (DatabaseError, OSError) as error:
+        except (JSONDecodeError, UnicodeError, TypeError, OSError) as error:
             raise SessionNotFoundError(f"Cannot read local external history: {error}") from error
 
     return await asyncio.to_thread(read)

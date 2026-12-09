@@ -12,7 +12,7 @@ from uuid import UUID
 from zettcode.broker.models import Incoming
 from zettcode.broker.protocol import VIA_USER, PeerInfo
 from zettcode.daemon import external, state
-from zettcode.daemon.run import EXIT_OK, Options
+from zettcode.daemon.run import EXIT_OK, EXIT_UNUSABLE, Options
 from zettcode.harness import (
     AssistantText,
     Capabilities,
@@ -74,6 +74,28 @@ def _message(text: str, *, mode: str = MODE_FOLLOWUP) -> Incoming:
     return Incoming(PeerInfo("peer-id", "peer", "Peer", "", "idle"), text, 4, VIA_USER, direct=True, mode=mode)
 
 
+async def test_external_daemon_refuses_a_held_journal_writer_lock(tmp_path, monkeypatch, capsys):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    monkeypatch.setenv("ZETTCODE_BROKER_DIR", str(tmp_path / "broker"))
+    monkeypatch.setattr(external, "_stop_on_signals", lambda _: None)
+    monkeypatch.setattr(external, "uuid4", lambda: UUID(SESSION_ID))
+    harness = _Harness()
+    options = Options(workspace, None, permission="deny", harness=harness.id)
+    daemon = external.ExternalDaemon(options, SESSION_ID, harness)
+    lock = daemon.history.writer_lock()
+    # Claim the same workspace the daemon will use before the lock creates the session directory.
+    external.claim_workspace(daemon.history.path.parent.parent, workspace)
+    assert lock.acquire()
+    try:
+        assert await external.serve_external(options, harness) == EXIT_UNUSABLE
+        assert "already has a writer" in capsys.readouterr().err
+        assert harness.opened.empty() and not daemon.history.path.exists()
+    finally:
+        lock.release()
+
+
 async def test_external_daemon_queues_without_interrupt_and_reopens_history(tmp_path, monkeypatch):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -111,6 +133,8 @@ async def test_external_daemon_queues_without_interrupt_and_reopens_history(tmp_
         opening, conversation = await asyncio.wait_for(harness.opened.get(), 2)
         assert opening.session_id == SESSION_ID and opening.resume_handle is None and not opening.resuming
         assert opening.instructions.endswith("\n\nReview only.")
+        contender = first.history.writer_lock()
+        assert not contender.acquire(), "the daemon holds the writer lock for its entire lifetime"
         active, followup, steer = _message("active"), _message("followup"), _message("steer", mode=MODE_STEER)
         assert first.take(active).disposition == "started"
         assert await asyncio.wait_for(conversation.prompts.get(), 2) == Prompt(active.text)

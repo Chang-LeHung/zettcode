@@ -322,7 +322,7 @@ async def test_external_history_reads_older_events_and_does_not_run_daemon_actio
     from zettcode.sdk.external_history import ExternalHistory, HistoryEvent, HistoryPage
     from zettcode.sdk.history import HistorySource
 
-    journal = ExternalHistory(tmp_path / "external.sqlite3")
+    journal = ExternalHistory(tmp_path / "external.jsonl")
     journal.initialize("claude", "claude-code", None)
     journal.append_tool(2, ToolCall("c", "list", {"quiet": True}))
     journal.append_tool(2, ToolOutcome("c", "denied", error=True))

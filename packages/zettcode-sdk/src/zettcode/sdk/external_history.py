@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import json
 import os
-import sqlite3
 from collections.abc import Iterator
-from contextlib import contextmanager
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import Literal
+from tempfile import NamedTemporaryFile
+from typing import BinaryIO, Literal
 
+from zettcode.filelock import SingletonLock
 from zettcode.harness import Prompt, ToolCall, ToolOutcome
 
 USER = "user"
@@ -48,89 +48,179 @@ class HistoryPage:
     older: int | None
 
 
+@dataclass(frozen=True, slots=True)
+class _Metadata:
+    session_id: str
+    harness: str
+    model: str | None
+    foreground: bool
+    handle: str | None = None
+
+
+_CHUNK_SIZE = 64 * 1024
+
+
+def _tail_chunks(journal: BinaryIO, end: int) -> Iterator[tuple[int, bytes]]:
+    while end:
+        start = max(0, end - _CHUNK_SIZE)
+        journal.seek(start)
+        yield start, journal.read(end - start)
+        end = start
+
+
+def _complete_end(journal: BinaryIO, end: int) -> int:
+    for start, chunk in _tail_chunks(journal, end):
+        if (newline := chunk.rfind(b"\n")) != -1:
+            return start + newline + 1
+    return 0
+
+
+def _reverse_events(journal: BinaryIO, end: int) -> Iterator[tuple[int, HistoryEvent]]:
+    # Collect fragments only after seeing a terminator, so a torn tail is never decoded.
+    parts: list[bytes] = []
+    terminated = False
+    for start, chunk in _tail_chunks(journal, end):
+        right = len(chunk)
+        while (newline := chunk.rfind(b"\n", 0, right)) != -1:
+            if terminated:
+                parts.append(chunk[newline + 1 : right])
+                yield start + newline + 1, HistoryEvent(**json.loads(b"".join(reversed(parts))))
+                parts.clear()
+            terminated = True
+            right = newline
+        if terminated:
+            parts.append(chunk[:right])
+    if terminated:
+        yield 0, HistoryEvent(**json.loads(b"".join(reversed(parts))))
+
+
 class ExternalHistory:
-    """A local, append-only journal. A prompt without an end was not confirmed complete."""
+    """A journal whose writers must hold ``writer_lock()`` for all mutations.
+
+    Readers need no lock. A prompt without an end was not confirmed complete.
+    """
 
     def __init__(self, path: Path) -> None:
         self.path = path
+        self._metadata_path = path.with_name(path.name + ".meta.json")
 
-    @contextmanager
-    def _connect(self, *, write: bool = False) -> Iterator[sqlite3.Connection]:
-        connection = sqlite3.connect(self.path.as_uri() + ("?mode=rw" if write else "?mode=ro"), uri=True, timeout=1.0)
-        try:
-            with connection:
-                yield connection
-        finally:
-            connection.close()
+    def writer_lock(self) -> SingletonLock:
+        """Both daemon and foreground writers hold this lock while changing the journal or its metadata."""
+        return SingletonLock(self.path.with_suffix(".lock"))
 
-    def initialize(self, session_id: str, harness: str, model: str | None) -> None:
+    def _metadata(self) -> _Metadata:
+        with self._metadata_path.open(encoding="utf-8") as source:
+            return _Metadata(**json.load(source))
+
+    def _save_metadata(self, metadata: _Metadata) -> None:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent, delete=False) as target:
+            temporary = Path(target.name)
+            try:
+                json.dump(asdict(metadata), target, ensure_ascii=False)
+                target.write("\n")
+                target.close()
+                temporary.replace(self._metadata_path)
+            finally:
+                temporary.unlink(missing_ok=True)
+
+    def initialize(self, session_id: str, harness: str, model: str | None, *, foreground: bool = False) -> None:
+        if foreground and not model:
+            raise ValueError("an interactive external conversation needs a model")
         self.path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
-        fd = os.open(self.path, os.O_CREAT | os.O_WRONLY, 0o600)
-        os.close(fd)
-        with self._connect(write=True) as db:
-            db.execute("PRAGMA journal_mode = WAL")
-            db.execute("CREATE TABLE IF NOT EXISTS session (id TEXT PRIMARY KEY, harness TEXT, handle TEXT)")
-            db.execute("CREATE TABLE IF NOT EXISTS event (turn INTEGER, kind TEXT, payload TEXT)")
-            identity = db.execute("SELECT id, harness FROM session").fetchone()
-            if identity is None:
-                db.execute("INSERT INTO session VALUES (?, ?, NULL)", (session_id, harness))
-            elif identity != (session_id, harness):
+        try:
+            metadata = self._metadata()
+        except FileNotFoundError:
+            fd = os.open(self.path, os.O_CREAT | os.O_WRONLY, 0o600)
+            try:
+                if os.fstat(fd).st_size:
+                    raise ValueError("external history has no session metadata") from None
+            finally:
+                os.close(fd)
+            metadata = _Metadata(session_id, harness, model, foreground)
+        else:
+            if not self.path.is_file():
+                raise ValueError("external history journal is missing; refusing to recreate it")
+            if (metadata.session_id, metadata.harness) != (session_id, harness):
                 raise ValueError("external history belongs to another session or harness")
-            self._append(db, 0, "open", {"model": model})
+            if foreground or metadata.foreground:
+                raise ValueError("an interactive external conversation cannot be reinitialized")
+            metadata = replace(metadata, model=model)
+        self._save_metadata(metadata)
+        self._append(0, "open", {"model": model})
+
+    def foreground_binding(self) -> tuple[str, str, str] | None:
+        """Return the session, harness and model of a foreground journal, or None for a daemon journal."""
+        metadata = self._metadata()
+        if metadata.foreground and metadata.model:
+            return metadata.session_id, metadata.harness, metadata.model
+        return None
 
     def has_turns(self) -> bool:
-        with self._connect() as db:
-            return db.execute("SELECT 1 FROM event WHERE turn > 0 LIMIT 1").fetchone() is not None
+        return self._latest_turn() > 0
 
     def resume_handle(self) -> str | None:
-        with self._connect() as db:
-            row = db.execute("SELECT handle FROM session").fetchone()
-        return str(row[0]) if row and row[0] is not None else None
+        return self._metadata().handle
 
     def set_resume_handle(self, handle: str | None) -> None:
-        with self._connect(write=True) as db:
-            db.execute("UPDATE session SET handle = ?", (handle,))
+        self._save_metadata(replace(self._metadata(), handle=handle))
+
+    def _latest_turn(self) -> int:
+        with self.path.open("rb") as journal:
+            end = journal.seek(0, os.SEEK_END)
+            # The owner serializes turns; reopen events (turn zero) can occur between them.
+            return next((event.turn for _, event in _reverse_events(journal, end) if event.turn > 0), 0)
 
     def begin(self, prompt: Prompt, *, sender: str, via: str, group: str | None) -> int:
-        with self._connect(write=True) as db:
-            turn = int(db.execute("SELECT coalesce(max(turn), 0) + 1 FROM event").fetchone()[0])
-            self._append(db, turn, USER, {**asdict(prompt), "sender": sender, "via": via, "group": group})
+        turn = self._latest_turn() + 1
+        self._append(turn, USER, {**asdict(prompt), "sender": sender, "via": via, "group": group})
         return turn
 
     def append(self, turn: int, kind: Literal["assistant", "end"], **payload: object) -> None:
-        with self._connect(write=True) as db:
-            self._append(db, turn, kind, payload)
+        self._append(turn, kind, payload)
 
     def append_tool(self, turn: int, event: ToolCall | ToolOutcome) -> None:
-        with self._connect(write=True) as db:
-            self._append(db, turn, TOOL_CALL if isinstance(event, ToolCall) else TOOL_RESULT, asdict(event))
+        self._append(turn, TOOL_CALL if isinstance(event, ToolCall) else TOOL_RESULT, asdict(event))
 
     def events(self) -> Iterator[HistoryEvent]:
-        with self._connect() as db:
-            for turn, kind, payload in db.execute("SELECT turn, kind, payload FROM event ORDER BY rowid"):
-                yield HistoryEvent(turn, kind, json.loads(payload))
+        with self.path.open("rb") as journal:
+            remaining = journal.seek(0, os.SEEK_END)
+            journal.seek(0)
+            while remaining and (line := journal.readline(remaining)).endswith(b"\n"):
+                remaining -= len(line)
+                yield HistoryEvent(**json.loads(line))
 
     def page(self, *, session_id: str, harness: str, before: int | None = None, limit: int = 50) -> HistoryPage:
-        """Read the newest visible events or the page strictly before its oldest row."""
+        """Read visible events strictly before a byte offset, or the newest events without a cursor."""
         if not 1 <= limit <= 200 or (before is not None and before < 1):
             raise ValueError("invalid external history page bounds")
-        sql = "SELECT rowid, turn, kind, payload FROM event WHERE turn > 0"
-        params: tuple[int, ...] = (limit + 1,)
-        if before is not None:
-            sql += " AND rowid < ?"
-            params = (before, *params)
-        with self._connect() as db:
-            if db.execute("SELECT id, harness FROM session").fetchone() != (session_id, harness):
-                raise ValueError("external history belongs to another session or harness")
-            rows = db.execute(sql + " ORDER BY rowid DESC LIMIT ?", params).fetchall()
-        selected = rows[:limit]
-        events = tuple(HistoryEvent(turn, kind, json.loads(payload)) for _, turn, kind, payload in reversed(selected))
-        return HistoryPage(events, selected[-1][0] if len(rows) > limit else None)
+        metadata = self._metadata()
+        if (metadata.session_id, metadata.harness) != (session_id, harness):
+            raise ValueError("external history belongs to another session or harness")
+        events: list[HistoryEvent] = []
+        older = None
+        with self.path.open("rb") as journal:
+            end = journal.seek(0, os.SEEK_END)
+            for offset, event in _reverse_events(journal, min(before, end) if before is not None else end):
+                if event.turn <= 0:
+                    continue
+                if len(events) == limit:
+                    return HistoryPage(tuple(reversed(events)), older)
+                events.append(event)
+                older = offset
+        return HistoryPage(tuple(reversed(events)), None)
 
-    @staticmethod
-    def _append(db: sqlite3.Connection, turn: int, kind: str, payload: dict[str, object]) -> None:
+    def _append(self, turn: int, kind: str, payload: dict[str, object]) -> None:
         try:
-            encoded = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+            record = {"turn": turn, "kind": kind, "payload": payload}
+            encoded = (json.dumps(record, ensure_ascii=False, allow_nan=False) + "\n").encode("utf-8")
         except (TypeError, ValueError) as error:
             raise ValueError(f"Cannot encode external history event {kind!r} for turn {turn}") from error
-        db.execute("INSERT INTO event VALUES (?, ?, ?)", (turn, kind, encoded))
+        with self.path.open("r+b") as journal:
+            end = journal.seek(0, os.SEEK_END)
+            if end:
+                journal.seek(end - 1)
+                if journal.read(1) != b"\n":
+                    complete = _complete_end(journal, end)
+                    journal.truncate(complete)
+                    journal.seek(complete)
+            journal.write(encoded)
