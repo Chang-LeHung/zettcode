@@ -40,6 +40,7 @@ async with zc.Client(".") as client:
 | `await client.sessions.open(id)` | Continues a stored conversation and makes it current. |
 | `await client.sessions.latest()` | Continues the most recently active one, or returns `None`. |
 | `await client.sessions.history_of(id, *, workspace=None, full=True)` | The messages of any stored session by its id, without making it current or taking its lock. |
+| `await client.sessions.read_history(source, *, before=None)` | Reads a native snapshot or a page of external history without opening the session. |
 | `client.sessions.stamp(id, *, workspace=None)` | A value that changes whenever a stored session's file does (one `stat`), or `None`; poll it and read the conversation only when it moved. |
 | `client.sessions.open_elsewhere(id, *, workspace=None)` | Whether some process has the stored session open, which is what holds its lock; a snapshot. |
 | `Client(resume=id)` | Starts the client on a stored conversation. |
@@ -89,6 +90,15 @@ for message in messages:
 | `tool_calls` | For an assistant message, a tuple of `ToolCallInfo(id, name, arguments)`. |
 | `tool_call_id`, `tool_name`, `ok` | For a tool message, the call it answers, the tool, and whether it succeeded. |
 | `images` | How many images the message carries. |
+
+### Reading another conversation without opening it
+
+Pass `HistorySource(session_id, workspace=None, harness="zettcode")` from `zettcode.sdk.history` to `client.sessions.read_history()`. Omit `workspace` to use the client's workspace. Use the recorded harness ID (for example, `claude-code`) for an external conversation, and ZettCode's session ID, not the vendor's resume handle.
+
+- `NativeHistory.messages` contains the active native branch, including compacted messages. Native history does not accept `before`.
+- `HistoryPage.events` contains a page of external journal events in chronological order. If `page.older` is not `None`, pass it as `before=page.older` with the same source. A turn or a tool call and its result can span pages. See `zettcode.sdk.external_history.HistoryEvent` for the event kinds and payload fields.
+
+Both result types are available from `zettcode.sdk.history`. Reading does not change the current session or resume a daemon or a vendor conversation.
 
 ### Reconstructing what the agent did
 

@@ -40,6 +40,7 @@ async with zc.Client(".") as client:
 | `await client.sessions.open(id)` | 继续一段已保存的对话并设为当前。 |
 | `await client.sessions.latest()` | 继续最近活跃的那段，没有则返回 `None`。 |
 | `await client.sessions.history_of(id, *, workspace=None, full=True)` | 按 id 读取任意已存储会话的消息，不会把它设为当前会话，也不会取它的锁。 |
+| `await client.sessions.read_history(source, *, before=None)` | 读取原生会话的快照或一页外部历史，不打开会话。 |
 | `client.sessions.stamp(id, *, workspace=None)` | 一个值，已存储会话的文件一变它就变(只需一次 `stat`)，没有文件时为 `None`；轮询它，只在它变了之后才读对话。 |
 | `client.sessions.open_elsewhere(id, *, workspace=None)` | 是否有某个进程正打开着这个已存储会话(也就是持有它的锁)；只是一个快照。 |
 | `Client(resume=id)` | 让 client 从一段已保存的对话开始。 |
@@ -89,6 +90,15 @@ for message in messages:
 | `tool_calls` | 对 assistant 消息，是一组 `ToolCallInfo(id, name, arguments)`。 |
 | `tool_call_id`、`tool_name`、`ok` | 对 tool 消息，是它回应的调用、工具名，以及是否成功。 |
 | `images` | 消息带了多少张图片。 |
+
+### 不打开会话，读取它的历史
+
+从 `zettcode.sdk.history` 导入 `HistorySource(session_id, workspace=None, harness="zettcode")`，传给 `client.sessions.read_history()`。省略 `workspace` 时使用 client 的工作区。读外部会话时，指定记录中的 harness ID（例如 `claude-code`），并使用 ZettCode 的会话 ID，而不是厂商的恢复句柄。
+
+- `NativeHistory.messages` 包含原生会话当前分支上的消息，包括已压缩的旧消息。原生历史不接受 `before`。
+- `HistoryPage.events` 是按时间顺序排列的一页外部事件。如果 `page.older` 不是 `None`，用同一个来源再读一次，传入 `before=page.older`。一轮对话、一次工具调用及其结果都可能跨页。事件类型和载荷字段见 `zettcode.sdk.external_history.HistoryEvent`。
+
+两种结果类型都可以从 `zettcode.sdk.history` 导入。读取不会切换当前会话，也不会恢复 daemon 或厂商会话。
 
 ### 还原 agent 做过什么
 

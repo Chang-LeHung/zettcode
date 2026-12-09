@@ -317,10 +317,10 @@ def test_hub_table_wheel_and_click_only_move_the_mark(tab):
 
 
 @pytest.mark.parametrize("tab", [DAEMONS, CHILDREN])
-async def test_external_history_reads_older_events_and_does_not_run_daemon_actions(monkeypatch, tmp_path, tab):
-    from zettcode.commands import external_history
+async def test_external_history_reads_older_events_and_does_not_run_daemon_actions(tmp_path, tab):
     from zettcode.harness import ToolCall, ToolOutcome
     from zettcode.sdk.external_history import ExternalHistory, HistoryEvent, HistoryPage
+    from zettcode.sdk.history import HistorySource
 
     journal = ExternalHistory(tmp_path / "external.sqlite3")
     journal.initialize("claude", "claude-code", None)
@@ -329,15 +329,14 @@ async def test_external_history_reads_older_events_and_does_not_run_daemon_actio
     journal.append_tool(2, ToolCall("other", "send", {}))
     journal.append(2, "end", interrupted=True)
 
-    async def read(workspace, session_id, harness, *, before):
-        assert (workspace, session_id, harness) == ("/other", "claude", "claude-code")
+    async def read(source, before):
+        assert source == HistorySource("claude", "/other", "claude-code")
         if before is None:
-            saved = journal.page(session_id=session_id, harness=harness)
+            saved = journal.page(session_id=source.session_id, harness=source.harness)
             return HistoryPage(saved.events, older=6)
         assert before == 6
         return HistoryPage((HistoryEvent(1, "tool", {"name": "legacy"}),), older=None)
 
-    monkeypatch.setattr(external_history, "daemon_history_page", read)
     chosen = Daemon("claude", "reviewer", "dead", workspace="/other", parent_session_id="me", harness="claude-code")
     acted: list[str] = []
     opened = HubPage(
@@ -346,6 +345,7 @@ async def test_external_history_reads_older_events_and_does_not_run_daemon_actio
         on_start=acted.append,
         on_delete=acted.append,
         history_workspace="/current",
+        read_history=read,
     )
     opened._show(tab)
     app = TuiApp(opened, width=88, height=24)
@@ -385,16 +385,19 @@ async def test_external_history_reads_older_events_and_does_not_run_daemon_actio
 
 @pytest.mark.parametrize("tab,status", [(DAEMONS, "working"), (CHILDREN, "dead"), (HISTORY, "offline")])
 async def test_native_history_uses_the_saved_workspace_without_resuming(tab, status):
+    from zettcode.sdk.history import HistorySource, NativeHistory
     from zettcode.sdk.types import Message, Relay, ToolCallInfo
 
-    async def read(session_id, workspace):
-        assert (session_id, workspace) == ("native", "/other")
-        return [
-            Message("user", "check the tests", relay=Relay("sender-id", "reviewer")),
-            Message("assistant", "checking", tool_calls=(ToolCallInfo("call", "read", {"path": "tests.py"}),)),
-            Message("tool", "missing file", tool_name="read", tool_call_id="call", ok=False),
-            Message("assistant", "", tool_calls=(ToolCallInfo("pending", "list", {}),)),
-        ]
+    async def read(source, before):
+        assert source == HistorySource("native", "/other") and before is None
+        return NativeHistory(
+            (
+                Message("user", "check the tests", relay=Relay("sender-id", "reviewer")),
+                Message("assistant", "checking", tool_calls=(ToolCallInfo("call", "read", {"path": "tests.py"}),)),
+                Message("tool", "missing file", tool_name="read", tool_call_id="call", ok=False),
+                Message("assistant", "", tool_calls=(ToolCallInfo("pending", "list", {}),)),
+            )
+        )
 
     row = Daemon("native", "builder", status, workspace="/other", parent_session_id="me")
     started = []
@@ -402,7 +405,7 @@ async def test_native_history_uses_the_saved_workspace_without_resuming(tab, sta
         data(daemons=() if tab == HISTORY else (row,), stored=(row,) if tab == HISTORY else (), me_id="me"),
         on_close=lambda: None,
         on_start=started.append,
-        read_native_history=read,
+        read_history=read,
     )
     opened._show(tab)
     assert opened.capture_event(_key("h"), None)
