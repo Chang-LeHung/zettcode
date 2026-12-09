@@ -23,6 +23,18 @@ LEGACY_TOOL = "tool"
 
 @dataclass(frozen=True, slots=True)
 class HistoryEvent:
+    """A visible journal event. ``payload`` depends on ``kind``:
+
+    * ``user``: ``text``, ``images``, ``sender``, ``via``, ``group``.
+    * ``assistant``: ``text``.
+    * ``tool_call``: ``call_id``, ``name``, ``arguments``.
+    * ``tool_result``: ``call_id``, ``text`` (possibly ``None``), ``error``; pair with a call in the same turn.
+    * ``end``: turn outcome (``text``, ``error``, ``interrupted`` when recorded). No end means unconfirmed.
+    * ``tool``: legacy entry; only the ``name`` is available.
+
+    Older records can omit fields. Readers should tolerate additional kinds and payload keys.
+    """
+
     turn: int
     kind: str
     payload: dict[str, object]
@@ -30,6 +42,8 @@ class HistoryEvent:
 
 @dataclass(frozen=True, slots=True)
 class HistoryPage:
+    """Chronological events; pass ``older`` back for the preceding page if it is not ``None``."""
+
     events: tuple[HistoryEvent, ...]
     older: int | None
 

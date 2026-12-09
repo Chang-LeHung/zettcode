@@ -34,6 +34,7 @@ rest is in the submodules, which are just as light to import:
   ``CompactionStarted``/``CompactionFinished``, ``RawEvent``) and ``AnyEvent`` for annotations.
 * :mod:`zettcode.sdk.types` — ``ModelInfo``, ``SessionInfo``, ``Message``, ``ToolRecord``, ``ContextReport``,
   ``Compaction``, ``ResumeInfo`` and the other values the methods return.
+* :mod:`zettcode.sdk.history` — ``HistorySource``, ``NativeHistory`` and ``HistoryPage`` for reading local history.
 * :mod:`zettcode.sdk.errors` — every error; they all derive from :class:`ZettCodeError`.
 * :mod:`zettcode.sdk.handlers` — ``ApprovalHandler``/``QuestionHandler`` for annotations.
 

@@ -15,6 +15,8 @@ The package exports the everyday names from `zettcode.sdk`. Everything else is i
 | [`zettcode.sdk.session`](#zettcode-sdk-session) | `Session`, `RunStream` |
 | [`zettcode.sdk.events`](#zettcode-sdk-events) | every event, `AnyEvent` |
 | [`zettcode.sdk.types`](#zettcode-sdk-types) | the values methods return |
+| [`zettcode.sdk.history`](#zettcode-sdk-history) | `HistorySource`, `NativeHistory`, `HistoryRead` |
+| [`zettcode.sdk.external_history`](#zettcode-sdk-external-history) | `HistoryPage`, `HistoryEvent` |
 | [`zettcode.sdk.handlers`](#zettcode-sdk-handlers) | approval rules and handler types |
 | [`zettcode.sdk.models`](#zettcode-sdk-models) | `list_models`, `add_model`, `update_model`, `remove_model` |
 | [`zettcode.sdk.errors`](#zettcode-sdk-errors) | every error |
@@ -200,6 +202,7 @@ The agent for one workspace. An async context manager. Every configuration field
 | `new()` | `Session` | Starts an empty conversation and makes it current. |
 | `await open(session_id)` | `Session` | Continues a stored conversation and makes it current. |
 | `await latest()` | `Session \| None` | Continues the most recently active one. |
+| `await read_history(source, *, before=None)` | `NativeHistory \| HistoryPage` | Reads [local conversation history](./sessions#reading-history) without opening the session. |
 | `await read(session_id)` | `StoredSession` | Reads a stored conversation without making it current: the expensive half of `open`. Safe beside a run. |
 | `read_blocking(session_id)` | `StoredSession` | The same on the calling thread, for code that is already on a worker. |
 | `install(stored)` | `Session` | Makes a `StoredSession` current: the cheap half of `open`. Raises `SessionBusyError` during a run. |
@@ -518,6 +521,16 @@ What a tally in the usage ledger holds: `requests`, `input_tokens`, `output_toke
 ### `Compaction` and `ResumeInfo`
 
 `Compaction(summary, compressed, kept)`. `ResumeInfo(kind, description)`.
+
+## zettcode.sdk.history
+
+`HistorySource(session_id, workspace=None, harness="zettcode")` identifies local history. An omitted or blank workspace uses the client's workspace; an omitted or empty harness selects native history.
+
+`HistoryRead` is `NativeHistory | HistoryPage`. `NativeHistory.messages` contains the active native branch, including compacted messages. It is a snapshot and does not accept a cursor.
+
+## zettcode.sdk.external_history
+
+`HistoryPage(events, older)` contains chronological `HistoryEvent(turn, kind, payload)` records. Pass a non-`None` `older` back as `before` with the same source to read the preceding page. A page can split a turn or a tool call and its result; pair tools by turn and call ID. See the [history guide](./sessions#reading-history) for the reading contract.
 
 ## zettcode.sdk.handlers
 

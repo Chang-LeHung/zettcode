@@ -16,6 +16,8 @@ from zettcode.daemon.state import STATE_FILE, Registry, State
 from zettcode.sdk import daemons
 from zettcode.sdk.client import Client
 from zettcode.sdk.errors import ConfigurationError, DaemonStartError, SessionNotFoundError
+from zettcode.sdk.external_history import HistoryPage
+from zettcode.sdk.history import HistorySource, NativeHistory
 from zettcode.sdk.types import DaemonInfo, IncomingMessage, SendLimits
 
 
@@ -74,6 +76,72 @@ async def test_a_session_of_another_workspace_is_read_by_naming_the_workspace(tm
             await reader.sessions.history_of("no-such-session", workspace=project)
         with pytest.raises(SessionNotFoundError):
             await reader.sessions.history_of("../escape", workspace=project)
+
+
+async def test_read_history_dispatches_by_source_without_switching_sessions(folders, monkeypatch):
+    from uuid import uuid4
+
+    from zettcode.daemon.external import history_for
+    from zettcode.harness import Prompt, ToolCall, ToolOutcome
+
+    wire(monkeypatch, ScriptedModel("reply"))
+    config = config_for(folders)
+    async with Client(config=config) as writer:
+        await run_relayed(writer, IncomingMessage("peer-id", "reviewer", "native input"))
+        native = HistorySource(writer.session.id, config.workspace)
+        expected = tuple(await writer.session.history(full=True))
+        default_source = HistorySource(native.session_id, harness="")
+        assert await writer.sessions.read_history(default_source) == NativeHistory(expected)
+
+    external = HistorySource(str(uuid4()), config.workspace, "claude-code")
+    journal = history_for(Registry(), str(external.workspace), external.session_id)
+    journal.initialize(external.session_id, external.harness, None)
+    turn = journal.begin(Prompt("external input"), sender="reviewer", via="agent", group=None)
+    journal.append_tool(turn, ToolCall("call", "read", {"path": "notes.md"}))
+    for _ in range(48):
+        journal.append(turn, "assistant", text="fragment")
+    journal.append_tool(turn, ToolOutcome("call", "not found", error=True))
+    journal.append(turn, "end", interrupted=True)
+    journal.set_resume_handle("vendor-only")
+    assert Registry().find(external.session_id) is None
+
+    other = folders / "other"
+    other.mkdir()
+    async with Client(config=config_for(folders, workspace=other)) as reader:
+        current = reader.session.id
+        snapshot = await reader.sessions.read_history(native)
+        assert snapshot == NativeHistory(expected)
+        assert snapshot.messages[0].relay.sender_id == "peer-id"
+        with pytest.raises(ValueError, match="cursor"):
+            await reader.sessions.read_history(native, before=1)
+
+        latest = await reader.sessions.read_history(external)
+        assert isinstance(latest, HistoryPage) and latest.older is not None
+        assert len(latest.events) == 50
+        assert latest.events[-2].payload == {"call_id": "call", "text": "not found", "error": True}
+        assert latest.events[-1].payload == {"interrupted": True}
+        older = await reader.sessions.read_history(external, before=latest.older)
+        assert isinstance(older, HistoryPage) and older.older is None
+        assert [event.kind for event in older.events] == ["user", "tool_call"]
+        assert older.events[0].payload["text"] == "external input"
+        assert older.events[1].payload["arguments"] == {"path": "notes.md"}
+
+        with pytest.raises(ValueError, match="another session or harness"):
+            await reader.sessions.read_history(dataclasses.replace(external, harness="codex"))
+        with pytest.raises(SessionNotFoundError):
+            await reader.sessions.read_history(dataclasses.replace(external, workspace=other))
+        with pytest.raises(SessionNotFoundError):
+            await reader.sessions.read_history(dataclasses.replace(native, harness=external.harness))
+        with pytest.raises(SessionNotFoundError):
+            await reader.sessions.read_history(dataclasses.replace(native, session_id="no-such-session"))
+        with pytest.raises(SessionNotFoundError):
+            await reader.sessions.read_history(dataclasses.replace(native, workspace=None))
+        assert reader.session.id == current
+
+    async with Client(config=config) as reader:
+        monkeypatch.chdir(other)
+        for workspace in (None, "", "  "):
+            assert await reader.sessions.read_history(dataclasses.replace(external, workspace=workspace)) == latest
 
 
 async def test_the_stamp_of_a_stored_session_moves_when_it_does_and_is_nothing_for_a_session_that_is_not_there(

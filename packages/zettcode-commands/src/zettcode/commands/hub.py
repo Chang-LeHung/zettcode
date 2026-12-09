@@ -58,6 +58,7 @@ from zettcode.commands.hub_graph import Link, Node, Picture
 from zettcode.daemon import external_harness_title
 from zettcode.plugin_api.commands import CommandContext, CommandHost, CommandResult
 from zettcode.plugin_api.plugin import TuiPlugin
+from zettcode.sdk.history import HistorySource
 from zettcode.tui import (
     SEPARATOR,
     Canvas,
@@ -77,7 +78,9 @@ from zettcode.wire import HARNESS_ZETTCODE
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.plugin_api import PluginContext
-    from zettcode.sdk.types import Message
+    from zettcode.sdk.history import HistoryRead
+
+    HistoryReader = Callable[[HistorySource, int | None], Awaitable[HistoryRead]]
 
 __all__ = ["HubCommand", "HubData", "HubPage"]
 
@@ -466,7 +469,7 @@ class HubPage(ListPage):
         on_delete: Callable[[str], None] | None = None,
         on_refresh: Callable[[], None] | None = None,
         history_workspace: str = "",
-        read_native_history: Callable[[str, str], Awaitable[list[Message]]] | None = None,
+        read_history: HistoryReader | None = None,
     ) -> None:
         """Start on the graph, with the first row of each list marked and no node selected."""
         self.data = data
@@ -494,7 +497,7 @@ class HubPage(ListPage):
         self._delete_asked: str | None = None
         self.on_refresh = on_refresh
         self._history_workspace = history_workspace
-        self._read_native_history = read_native_history
+        self._read_history = read_history
         self._external_history: HistoryView | None = None
         self._picture = Picture()
         self._picture_key: tuple[object, ...] | None = None
@@ -556,11 +559,10 @@ class HubPage(ListPage):
             f"tab next tab {SEPARATOR} shift-tab back {SEPARATOR} / search {SEPARATOR} r refresh {SEPARATOR} "
             f"{'esc clear the filter' if filtered else 'esc close'}"
         )
+        history = f"h history {SEPARATOR} " if self._read_history is not None else ""
         if self.tab in DAEMON_TABS:
-            history = f"h history {SEPARATOR} " if self._history_workspace else ""
             return f"{history}enter start {SEPARATOR} t restart {SEPARATOR} s stop {SEPARATOR} d delete {SEPARATOR} {common}"
         if self.tab == HISTORY:
-            history = f"h history {SEPARATOR} " if self._read_native_history is not None else ""
             return f"{history}enter resume it in a daemon {SEPARATOR} {common}"
         return common
 
@@ -952,7 +954,7 @@ class HubPage(ListPage):
             # A stored session has no daemon record: there is nothing to restart or delete here, and enter starts one.
             self.note("a stored session has no daemon to restart or delete; enter starts one")
             return True
-        if self.tab in START_TABS and key == "h" and (self._history_workspace or self._read_native_history):
+        if self.tab in START_TABS and key == "h" and self._read_history is not None:
             self._show_history()
             if (history := self._external_history) is not None:
                 history.parent = self
@@ -988,22 +990,16 @@ class HubPage(ListPage):
         if chosen is None:
             self.note("no session under the mark")
             return
-        workspace = chosen.workspace or self._history_workspace
+        read_history = self._read_history
+        if read_history is None:
+            return
+        source = HistorySource(chosen.session_id, chosen.workspace or self._history_workspace or None, chosen.harness)
         label = chosen.label or chosen.session_id[:8]
-        read_native = self._read_native_history
-        if chosen.harness == HARNESS_ZETTCODE:
-            if read_native is None:
-                self.note("cannot read local ZettCode history")
-                return
 
-            async def read() -> list[Message]:
-                return await read_native(chosen.session_id, workspace)
+        async def read(before: int | None) -> HistoryRead:
+            return await read_history(source, before)
 
-            self._external_history = HistoryView(
-                workspace, chosen.session_id, chosen.harness, label, self._repaint, read
-            )
-        else:
-            self._external_history = HistoryView(workspace, chosen.session_id, chosen.harness, label, self._repaint)
+        self._external_history = HistoryView(source.harness, label, self._repaint, read)
 
     def _ask_to_delete(self) -> None:
         """``d`` on Daemons or Children: ask, and delete on the second press of the same row.
@@ -1145,8 +1141,8 @@ class HubCommand(TuiPlugin):
         client = host.client
         data = await self._read(client)
 
-        async def read_history(session_id: str, workspace: str) -> list[Message]:
-            return await client.sessions.history_of(session_id, workspace=workspace or None)
+        async def read_history(source: HistorySource, before: int | None) -> HistoryRead:
+            return await client.sessions.read_history(source, before=before)
 
         page = HubPage(
             data,
@@ -1157,7 +1153,7 @@ class HubCommand(TuiPlugin):
             on_restart=lambda session_id: self._start(self._restart(page, client, session_id), page),
             on_delete=lambda session_id: self._start(self._delete(page, client, session_id), page),
             history_workspace=str(client.workspace) if getattr(client, "workspace", None) else "",
-            read_native_history=read_history,
+            read_history=read_history,
         )
         self._page = page
         self._start(self._follow(page, client), page)

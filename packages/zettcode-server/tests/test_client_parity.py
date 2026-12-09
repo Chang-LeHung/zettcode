@@ -94,6 +94,7 @@ PYTHON_ONLY: dict[str, dict[str, str]] = {
     },
     "Sessions": {
         "history_of": "the web gateway reads sessions of other workspaces in process; the server has one workspace",
+        "read_history": "the terminal Hub reads local history across workspaces and harnesses in process",
         "stamp": "the same: a stat of a stored session's file, for a front end that polls",
         "open_elsewhere": "the same: a probe of a stored session's lock file, which only a process on this machine can take",
         "read": "returns the engine's parsed records for a front end that draws the conversation itself; over HTTP "

@@ -10,14 +10,16 @@ from typing import TYPE_CHECKING
 from zettcode.app.agent.conversation.transcript import Transcript
 from zettcode.app.ui.widgets.transcript import TranscriptView
 from zettcode.plugin_api.entries import EntryStatus, ToolEntry
-from zettcode.sdk.daemons import daemon_history_page
 from zettcode.sdk.external_history import ASSISTANT, LEGACY_TOOL, TOOL_CALL, TOOL_RESULT, TURN_END, USER
+from zettcode.sdk.history import NativeHistory
 from zettcode.sdk.relay import relayed_of
 from zettcode.sdk.types import IncomingMessage
 from zettcode.tui import SEPARATOR, Canvas, Rect, Style, Widget
+from zettcode.wire import HARNESS_ZETTCODE
 
 if TYPE_CHECKING:
     from zettcode.sdk.external_history import HistoryEvent
+    from zettcode.sdk.history import HistoryRead
     from zettcode.sdk.types import Message
 
 
@@ -92,20 +94,16 @@ class HistoryView(Widget):
 
     def __init__(
         self,
-        workspace: str,
-        session_id: str,
         harness: str,
         label: str,
         repaint: Callable[[], None],
-        read_native: Callable[[], Awaitable[list[Message]]] | None = None,
+        read_history: Callable[[int | None], Awaitable[HistoryRead]],
     ) -> None:
         super().__init__()
-        self.workspace = workspace
-        self.session_id = session_id
         self.harness = harness
         self.label = label
         self.repaint = repaint
-        self.read_native = read_native
+        self.read_history = read_history
         self.events: list[HistoryEvent] = []
         self.older: int | None = None
         self.task: asyncio.Task[None] | None = None
@@ -127,12 +125,12 @@ class HistoryView(Widget):
 
     async def _read(self) -> None:
         try:
-            if self.read_native is not None:
-                messages = await self.read_native()
-                _native(self.transcript, messages)
+            batch = await self.read_history(self.older)
+            if isinstance(batch, NativeHistory):
+                self.transcript.clear()
+                _native(self.transcript, batch.messages)
                 self.transcript.finish_running_rows("Result not recorded in this snapshot")
             else:
-                batch = await daemon_history_page(self.workspace, self.session_id, self.harness, before=self.older)
                 expanded = {
                     entry.call_id
                     for entry in self.transcript.entries
@@ -178,7 +176,7 @@ class HistoryView(Widget):
         muted = Style(foreground=theme.muted, background=theme.surface)
         canvas.fill(rect.x, rect.y, rect.width, rect.height, normal)
         x, width = rect.x + 2, max(0, rect.width - 4)
-        title = "ZettCode history" if self.read_native is not None else "External history"
+        title = "ZettCode history" if self.harness == HARNESS_ZETTCODE else "External history"
         canvas.draw_text(x, rect.y, f"{title} · {self.label}", normal, max_width=width)
         if self.error:
             status = f"r retry · {self.error}"

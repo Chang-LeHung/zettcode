@@ -28,6 +28,7 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from zettcode.modes import MODE_FOLLOWUP, MODE_STEER
+from zettcode.wire import HARNESS_ZETTCODE
 
 from .errors import (
     ClientClosedError,
@@ -78,6 +79,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.messaging.messenger import Messenger
     from zettcode.messaging.relayed import Relayed
 
+    from .history import HistoryRead, HistorySource
     from .types import DaemonInfo
 
 __all__ = ["Client", "PluginReport", "SETTINGS", "Sessions", "TriggerInfo", "prompt", "prompt_sync"]
@@ -1949,6 +1951,29 @@ class Sessions:
         if stored.header is None:
             raise SessionNotFoundError(f"Session {session_id} has no messages yet")
         return messages_of(stored, full=full)
+
+    async def read_history(self, source: HistorySource, *, before: int | None = None) -> HistoryRead:
+        """Read local history by workspace, session ID and harness, without opening the conversation.
+
+        Native history is a snapshot of the active branch, including compacted messages. External history is a page
+        of chronological journal events. To read older events, pass the page's ``older`` cursor as ``before`` with
+        the same source. Native snapshots do not accept a cursor. A missing history raises SessionNotFoundError;
+        a different harness never falls back to the native store. An omitted or blank workspace uses the client's
+        workspace. An omitted or empty harness ID selects the native store.
+        """
+        self._client._check_open()
+        workspace = source.workspace if source.workspace is not None else self._client.workspace
+        if source.harness == HARNESS_ZETTCODE:
+            from .history import NativeHistory
+
+            if before is not None:
+                raise ValueError("native history does not accept a page cursor")
+            messages = await self.history_of(source.session_id, workspace=workspace)
+            return NativeHistory(tuple(messages))
+
+        from .daemons import daemon_history_page
+
+        return await daemon_history_page(workspace, source.session_id, source.harness, before=before)
 
     def stamp(self, session_id: str, *, workspace: str | Path | None = None) -> tuple[int, int] | None:
         """Return a value that changes whenever a stored session's file does, or ``None`` when it has none.

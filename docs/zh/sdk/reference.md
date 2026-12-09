@@ -15,6 +15,8 @@ SDK 的每一个公开名字，按模块分组。签名取自已发布的包；�
 | [`zettcode.sdk.session`](#zettcode-sdk-session) | `Session`、`RunStream` |
 | [`zettcode.sdk.events`](#zettcode-sdk-events) | 所有事件、`AnyEvent` |
 | [`zettcode.sdk.types`](#zettcode-sdk-types) | 方法返回的值 |
+| [`zettcode.sdk.history`](#zettcode-sdk-history) | `HistorySource`、`NativeHistory`、`HistoryRead` |
+| [`zettcode.sdk.external_history`](#zettcode-sdk-external-history) | `HistoryPage`、`HistoryEvent` |
 | [`zettcode.sdk.handlers`](#zettcode-sdk-handlers) | 审批规则与处理函数类型 |
 | [`zettcode.sdk.models`](#zettcode-sdk-models) | `list_models`、`add_model`、`update_model`、`remove_model` |
 | [`zettcode.sdk.errors`](#zettcode-sdk-errors) | 所有错误 |
@@ -198,6 +200,7 @@ class Client:
 | `new()` | `Session` | 开始一段空对话并设为当前。 |
 | `await open(session_id)` | `Session` | 继续一段已保存的对话并设为当前。 |
 | `await latest()` | `Session \| None` | 继续最近活跃的那段。 |
+| `await read_history(source, *, before=None)` | `NativeHistory \| HistoryPage` | 读取[本地会话历史](./sessions#读取历史)，不打开会话。 |
 | `await read(session_id)` | `StoredSession` | 读取一段已保存的对话但不把它设为当前：`open` 里昂贵的那一半，可以在 run 进行时调用。 |
 | `read_blocking(session_id)` | `StoredSession` | 同上，在调用线程里执行，给已经在工作线程里的代码用。 |
 | `install(stored)` | `Session` | 把 `StoredSession` 设为当前：`open` 里便宜的那一半。run 进行中抛 `SessionBusyError`。 |
@@ -496,6 +499,16 @@ SDK 分页保留对话角色和旁路消息；终端 `/rewind` 对每批结果�
 ### `Compaction` 和 `ResumeInfo`
 
 `Compaction(summary, compressed, kept)`。`ResumeInfo(kind, description)`。
+
+## zettcode.sdk.history
+
+`HistorySource(session_id, workspace=None, harness="zettcode")` 指定要读取的本地历史。省略 `workspace` 或传空白字符串时使用 client 的工作区；省略 `harness` 或传空字符串时读取原生历史。
+
+`HistoryRead` 是 `NativeHistory | HistoryPage`。`NativeHistory.messages` 包含原生会话当前分支的消息，包括已压缩的旧消息。这是一份快照，不接受分页游标。
+
+## zettcode.sdk.external_history
+
+`HistoryPage(events, older)` 包含按时间顺序排列的 `HistoryEvent(turn, kind, payload)` 记录。如果 `older` 不是 `None`，用同一来源再读一次，传入 `before=older` 就能读取上一页。一轮对话、一次工具调用及其结果都可能跨页；按轮次和调用 ID 配对。读取规则见[历史指南](./sessions#读取历史)。
 
 ## zettcode.sdk.handlers
 
