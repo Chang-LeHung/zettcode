@@ -3558,7 +3558,7 @@ async def test_model_command_lists_and_switches_models_for_the_next_request():
     harness.press("enter")
     await asyncio.wait_for(app.task, 2.0)
     assert app.app.screens.top.name == "page"
-    assert "Select Model" in harness.render().text
+    assert "Select Model · using ZettCode harness" in harness.render().text
     assert "GPT-4o" in harness.render().text
     harness.press("down")
     harness.press("enter")

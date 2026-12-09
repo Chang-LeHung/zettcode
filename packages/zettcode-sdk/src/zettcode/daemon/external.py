@@ -17,7 +17,6 @@ from zettcode.broker.models import Incoming, Receipt, SendError
 from zettcode.broker.protocol import KIND_ZETTCODE, MAX_TEXT
 from zettcode.engine.storage.layout import claim_workspace, find_workspace
 from zettcode.harness import (
-    AssistantText,
     Conversation,
     Harness,
     HarnessUnavailable,
@@ -25,8 +24,6 @@ from zettcode.harness import (
     OpenOptions,
     Prompt,
     Tool,
-    ToolCall,
-    ToolOutcome,
     ToolResult,
     TurnEnd,
 )
@@ -34,6 +31,7 @@ from zettcode.messaging.history import format_history
 from zettcode.messaging.relayed import Relayed
 from zettcode.modes import MODE_STEER, MODES
 from zettcode.sdk.external_history import ExternalHistory
+from zettcode.sdk.external_turn import read_external_turn
 from zettcode.sdk.types import DIRECT_EMPTY, DIRECT_FAILED, DIRECT_UNFINISHED
 
 from .run import BEAT_SECONDS, EXIT_OK, MAX_WAITING, _failed, _stop_on_signals
@@ -48,7 +46,7 @@ def history_for(registry: Registry, workspace: str, session_id: str) -> External
     if str(UUID(session_id)) != session_id:
         raise ValueError("external daemon history needs the daemon's exact UUID")
     folder = find_workspace(registry.root / "external-history", workspace)
-    return ExternalHistory((folder / f"{session_id}.sqlite3").absolute())
+    return ExternalHistory((folder / session_id / "events.jsonl").absolute())
 
 
 class ExternalDaemon:
@@ -345,7 +343,7 @@ class ExternalDaemon:
             )
             prompt = Prompt(relayed.framed())
         number = self.history.begin(visible, sender=message.sender.handle, via=message.via, group=message.group)
-        result = asyncio.create_task(self.read_turn(conversation, prompt, number))
+        result = asyncio.create_task(read_external_turn(conversation, prompt, self.history, number))
         timeout = self.harness.capabilities.interrupt_timeout
         steer = asyncio.create_task(self.steer.wait()) if timeout is not None else None
         tasks = (steer, result) if steer is not None else (result,)
@@ -369,21 +367,6 @@ class ExternalDaemon:
                     task.cancel()
             await asyncio.gather(*tasks, return_exceptions=True)
 
-    async def read_turn(self, conversation: Conversation, prompt: Prompt, number: int) -> TurnEnd:
-        end = None
-        async for event in conversation.turn(prompt):
-            if end is not None:
-                raise RuntimeError("external harness emitted an event after its terminal result")
-            if isinstance(event, AssistantText):
-                self.history.append(number, "assistant", text=event.text)
-            elif isinstance(event, (ToolCall, ToolOutcome)):
-                self.history.append_tool(number, event)
-            elif isinstance(event, TurnEnd):
-                end = event
-        if end is None:
-            raise RuntimeError("external harness closed its stream without a result")
-        return end
-
 
 async def serve_external(options: Options, harness: Harness) -> int:
     session_id = str(uuid4()) if options.session is None else options.session
@@ -397,10 +380,13 @@ async def serve_external(options: Options, harness: Harness) -> int:
     daemon = ExternalDaemon(options, session_id, harness)
     _stop_on_signals(daemon.stopping)
     beat = None
+    journal_lock = daemon.history.writer_lock()
     try:
+        claim_workspace(daemon.history.path.parent.parent, options.workspace)
+        if not journal_lock.acquire():
+            return _failed(f"External session {session_id} already has a writer")
         daemon.mark("starting", starting=True)
         beat = asyncio.create_task(daemon.heartbeat())
-        claim_workspace(daemon.history.path.parent, options.workspace)
         daemon.history.initialize(session_id, harness.id, options.model)
         instructions = (
             "Use the ZettCode broker tools for messages to other sessions. Do not send unsolicited acknowledgments."
@@ -450,4 +436,5 @@ async def serve_external(options: Options, harness: Harness) -> int:
         if beat is not None:
             beat.cancel()
             await asyncio.gather(beat, return_exceptions=True)
+        journal_lock.release()
         daemon.record.end_owned_beat(options.token)

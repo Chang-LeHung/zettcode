@@ -74,9 +74,9 @@ ZettCode 也会在本地保存一份可见的对话历史，与 Claude Code 用�
 在 `/hub` 的 **Daemons** 或 **Children** 页选中外部 daemon，按 `h` 可查看本地历史，不会启动或恢复会话。
 用滚轮或方向键浏览，点击工具行可展开或折叠。到顶部后继续向上滚动可加载更早的记录，按 Esc 返回。
 `zettcode resume` 仍不能打开外部会话。
-副本存放在 `~/.zettcode/daemon/external-history/`；如果设置了 `$ZETTCODE_DAEMON_DIR`，则存放在其下的
-`external-history/`。请保留这份副本：ZettCode 用它判断
-Claude 的对话记录是否丢失。如果两份记录都被删除，恢复时可能会从空白上下文开始。
+ZettCode 为每个会话保存一份 `events.jsonl` 日志和一个元数据文件，放在 `~/.zettcode/daemon/external-history/` 下；
+如果设置了 `$ZETTCODE_DAEMON_DIR`，就放在其下的 `external-history/`。请保留这两个文件：ZettCode 用它们判断
+Claude 的对话记录是否丢失。如果本地日志丢失但元数据还在，ZettCode 不会重建日志：请从备份恢复日志，或不带恢复参数启动新的 daemon。如果 ZettCode 的本地历史和 Claude 的对话记录都被删除，恢复时可能会从空白上下文开始。
 
 ## 给它一个角色
 
