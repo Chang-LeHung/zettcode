@@ -17,7 +17,9 @@ from claude_agent_sdk import (
     ResultMessage,
     SdkMcpTool,
     TextBlock,
+    ToolResultBlock,
     ToolUseBlock,
+    UserMessage,
     create_sdk_mcp_server,
     get_session_info,
     tool,
@@ -34,7 +36,8 @@ from zettcode.harness import (
     OpenOptions,
     Prompt,
     Tool,
-    ToolActivity,
+    ToolCall,
+    ToolOutcome,
     TurnEnd,
     TurnEvent,
 )
@@ -62,6 +65,7 @@ def _options(options: OpenOptions, *, session_id: str, resume: bool) -> ClaudeAg
         tools=[],
         permission_mode="dontAsk",
         strict_mcp_config=True,
+        extra_args={"replay-user-messages": None},
         system_prompt=system,
         mcp_servers={"zettcode": create_sdk_mcp_server("zettcode", tools=[_sdk_tool(spec) for spec in options.tools])}
         if options.tools
@@ -98,6 +102,14 @@ def _failure_kind(code: str | None, status: int | None) -> FailureKind:
     return "unknown"
 
 
+def _result_text(block: ToolResultBlock) -> str | None:
+    # Keep only visible text, not vendor metadata or opaque content blocks.
+    if not isinstance(block.content, list):
+        return block.content
+    texts = [item["text"] for item in block.content if item.get("type") == "text" and isinstance(item.get("text"), str)]
+    return "\n".join(texts) if texts else None
+
+
 class ClaudeConversation(Conversation):
     def __init__(self, client: ClaudeSDKClient, session_id: str) -> None:
         self.client = client
@@ -109,16 +121,27 @@ class ClaudeConversation(Conversation):
 
     async def turn(self, prompt: Prompt) -> AsyncIterator[TurnEvent]:
         code = None
+        calls: set[str] = set()
+        pending: set[str] = set()
         try:
             await self.client.query(_image_prompt(prompt) if prompt.images else prompt.text)
             async for event in self.client.receive_messages():
-                if isinstance(event, AssistantMessage):
-                    code = event.error or code
+                if isinstance(event, (AssistantMessage, UserMessage)):
+                    assistant = isinstance(event, AssistantMessage)
+                    if isinstance(event, AssistantMessage):
+                        code = event.error or code
+                    if isinstance(event.content, str):
+                        continue
                     for block in event.content:
-                        if isinstance(block, TextBlock):
+                        if assistant and isinstance(block, TextBlock):
                             yield AssistantText(block.text)
-                        elif isinstance(block, ToolUseBlock):
-                            yield ToolActivity(block.name.removeprefix("mcp__zettcode__"))
+                        elif assistant and isinstance(block, ToolUseBlock) and block.id not in calls:
+                            calls.add(block.id)
+                            pending.add(block.id)
+                            yield ToolCall(block.id, block.name.removeprefix("mcp__zettcode__"), block.input)
+                        elif isinstance(block, ToolResultBlock) and block.tool_use_id in pending:
+                            pending.remove(block.tool_use_id)
+                            yield ToolOutcome(block.tool_use_id, _result_text(block), bool(block.is_error))
                 elif isinstance(event, ResultMessage):
                     if event.session_id != self._resume_handle:
                         raise HarnessUnavailable("connection", "Claude Code returned another conversation's result")

@@ -53,16 +53,31 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
 from zettcode.commands import hub_graph
+from zettcode.commands.external_history import HistoryView
 from zettcode.commands.hub_graph import Link, Node, Picture
 from zettcode.daemon import external_harness_title
 from zettcode.plugin_api.commands import CommandContext, CommandHost, CommandResult
 from zettcode.plugin_api.plugin import TuiPlugin
-from zettcode.tui import SEPARATOR, Canvas, ListItem, ListPage, PasteEvent, Rect, TextEvent, Theme, event_key
+from zettcode.tui import (
+    SEPARATOR,
+    Canvas,
+    ListItem,
+    ListPage,
+    MouseAction,
+    MouseEvent,
+    PasteEvent,
+    Rect,
+    TextEvent,
+    Theme,
+    Widget,
+    event_key,
+)
 from zettcode.tui.render import Style, display_width, truncate
 from zettcode.wire import HARNESS_ZETTCODE
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.plugin_api import PluginContext
+    from zettcode.sdk.types import Message
 
 __all__ = ["HubCommand", "HubData", "HubPage"]
 
@@ -450,6 +465,8 @@ class HubPage(ListPage):
         on_restart: Callable[[str], None] | None = None,
         on_delete: Callable[[str], None] | None = None,
         on_refresh: Callable[[], None] | None = None,
+        history_workspace: str = "",
+        read_native_history: Callable[[str, str], Awaitable[list[Message]]] | None = None,
     ) -> None:
         """Start on the graph, with the first row of each list marked and no node selected."""
         self.data = data
@@ -476,6 +493,9 @@ class HubPage(ListPage):
         #: with no other key between, is what deletes. Any other key forgets it.
         self._delete_asked: str | None = None
         self.on_refresh = on_refresh
+        self._history_workspace = history_workspace
+        self._read_native_history = read_native_history
+        self._external_history: HistoryView | None = None
         self._picture = Picture()
         self._picture_key: tuple[object, ...] | None = None
         #: The table of the tab in front: its titles are drawn over the list, its widths line them up with the cells.
@@ -516,6 +536,8 @@ class HubPage(ListPage):
         if timer is not None:
             timer.cancel()
         self.closed = True
+        if self._external_history is not None:
+            self._external_history.close()
 
     # -- what the reader sees ---------------------------------------------------------------------------
     def _footer(self) -> str:
@@ -535,21 +557,34 @@ class HubPage(ListPage):
             f"{'esc clear the filter' if filtered else 'esc close'}"
         )
         if self.tab in DAEMON_TABS:
-            return f"enter start {SEPARATOR} t restart {SEPARATOR} s stop {SEPARATOR} d delete {SEPARATOR} {common}"
+            history = f"h history {SEPARATOR} " if self._history_workspace else ""
+            return f"{history}enter start {SEPARATOR} t restart {SEPARATOR} s stop {SEPARATOR} d delete {SEPARATOR} {common}"
         if self.tab == HISTORY:
-            return f"enter resume it in a daemon {SEPARATOR} {common}"
+            history = f"h history {SEPARATOR} " if self._read_native_history is not None else ""
+            return f"{history}enter resume it in a daemon {SEPARATOR} {common}"
         return common
 
     def layout(self, rect: Rect) -> None:
         """Lay the list one row lower than a plain list page does, to make room for the titles of its columns."""
         super().layout(rect)
         self.list.layout(Rect(rect.x + 2, rect.y + 4, max(0, rect.width - 4), max(0, rect.height - 5)))
+        if self._external_history is not None:
+            self._external_history.layout(rect)
+
+    @property
+    def children(self) -> tuple[Widget, ...]:
+        if self._external_history is not None:
+            return (self._external_history,)
+        return (self.list,)
 
     def render(self, canvas: Canvas) -> None:
         """Fill the page, then the tabs (the open one in the accent colour), the tab's body, and the keys."""
         if self.rect.empty:
             return
         theme = self.theme
+        if self._external_history is not None:
+            self._external_history.render(canvas)
+            return
         canvas.fill(self.rect.x, self.rect.y, self.rect.width, self.rect.height, Style(background=theme.surface_alt))
         heading = Style(foreground=theme.text, background=theme.surface_alt, bold=True)
         open_tab = Style(foreground=theme.surface_alt, background=theme.accent, bold=True)
@@ -835,6 +870,27 @@ class HubPage(ListPage):
     def capture_event(self, event, host) -> bool:
         """Take Tab and Shift-Tab (the only keys that change tab), the search, the node selection and the daemon keys."""
         key = event_key(event)
+        if (history := self._external_history) is not None:
+            if key == "escape":
+                history.close()
+                history.unmount()
+                self._external_history = None
+                if host is not None:
+                    host.focus(self.list)
+                return True
+            if key == "r" and history.error:
+                history.load()
+                return True
+            wheel_up = (
+                isinstance(event, MouseEvent)
+                and event.action is MouseAction.SCROLL_UP
+                and history.view.rect.contains(event.x, event.y)
+            )
+            if (key in ("up", "page_up") or wheel_up) and history.view.top == 0 and history.older is not None:
+                history.load()
+                return True
+            # Let the real transcript receive navigation and pointer events, not the Hub table.
+            return key in ("enter", "tab", "backtab", "d", "s", "t", "h")
         if key != "d":
             # A question about a delete is answered by the next key being the same `d` on the same row, and by nothing
             # else. Every way to somewhere a `d` is not a delete (`/` for a search, Tab for another page) is another key,
@@ -843,6 +899,20 @@ class HubPage(ListPage):
         if self.searching and self.tab != GRAPH and key not in ("tab", "backtab"):
             # What is typed is the query, whatever it spells: `s` and `r` are letters here, not stop and refresh.
             return self._type(event, key) or super().capture_event(event, host)
+        if (
+            self.tab != GRAPH
+            and isinstance(event, MouseEvent)
+            and event.action in (MouseAction.SCROLL_UP, MouseAction.SCROLL_DOWN)
+            and self.list.rect.contains(event.x, event.y)
+        ):
+            step = -1 if event.action is MouseAction.SCROLL_UP else 1
+            rows = self.list.items
+            index = self.list.selected + step
+            while 0 <= index < len(rows) and rows[index].disabled:
+                index += step
+            if 0 <= index < len(rows):
+                self.list.select(index)
+            return True
         if key == "tab":
             self._hold_mark()
             self._show((self.tab + 1) % len(TABS))
@@ -882,6 +952,16 @@ class HubPage(ListPage):
             # A stored session has no daemon record: there is nothing to restart or delete here, and enter starts one.
             self.note("a stored session has no daemon to restart or delete; enter starts one")
             return True
+        if self.tab in START_TABS and key == "h" and (self._history_workspace or self._read_native_history):
+            self._show_history()
+            if (history := self._external_history) is not None:
+                history.parent = self
+                history.app = self.app
+                history.mount()
+                history.layout(self.rect)
+                if host is not None:
+                    host.focus(history.view)
+            return True
         if self.tab in DAEMON_TABS and key == "t" and self.on_restart is not None:
             chosen = self._daemon()
             if chosen is None:
@@ -902,6 +982,28 @@ class HubPage(ListPage):
                 self.on_stop(chosen.session_id)
             return True
         return super().capture_event(event, host)
+
+    def _show_history(self) -> None:
+        chosen = self._daemon()
+        if chosen is None:
+            self.note("no session under the mark")
+            return
+        workspace = chosen.workspace or self._history_workspace
+        label = chosen.label or chosen.session_id[:8]
+        read_native = self._read_native_history
+        if chosen.harness == HARNESS_ZETTCODE:
+            if read_native is None:
+                self.note("cannot read local ZettCode history")
+                return
+
+            async def read() -> list[Message]:
+                return await read_native(chosen.session_id, workspace)
+
+            self._external_history = HistoryView(
+                workspace, chosen.session_id, chosen.harness, label, self._repaint, read
+            )
+        else:
+            self._external_history = HistoryView(workspace, chosen.session_id, chosen.harness, label, self._repaint)
 
     def _ask_to_delete(self) -> None:
         """``d`` on Daemons or Children: ask, and delete on the second press of the same row.
@@ -924,7 +1026,10 @@ class HubPage(ListPage):
             self.on_delete(chosen.session_id)
         else:
             self._delete_asked = chosen.session_id
-            self.note(f"delete {label} and its conversation for good? press d again")
+            if chosen.harness == HARNESS_ZETTCODE:
+                self.note(f"delete {label} and its conversation for good? press d again")
+            else:
+                self.note(f"delete the daemon record for {label}? history stays; press d again")
 
     def _type(self, event: object, key: str | None) -> bool:
         """Take one key while the search is being typed; return whether it was taken (``False`` leaves it to the list,
@@ -1039,6 +1144,10 @@ class HubCommand(TuiPlugin):
         host = context.require_host()
         client = host.client
         data = await self._read(client)
+
+        async def read_history(session_id: str, workspace: str) -> list[Message]:
+            return await client.sessions.history_of(session_id, workspace=workspace or None)
+
         page = HubPage(
             data,
             on_close=self._closer(host),
@@ -1047,6 +1156,8 @@ class HubCommand(TuiPlugin):
             on_start=lambda session_id: self._start(self._resume(page, client, session_id), page),
             on_restart=lambda session_id: self._start(self._restart(page, client, session_id), page),
             on_delete=lambda session_id: self._start(self._delete(page, client, session_id), page),
+            history_workspace=str(client.workspace) if getattr(client, "workspace", None) else "",
+            read_native_history=read_history,
         )
         self._page = page
         self._start(self._follow(page, client), page)

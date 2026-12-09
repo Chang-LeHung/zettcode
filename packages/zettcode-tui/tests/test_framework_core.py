@@ -260,6 +260,20 @@ def test_widget_mount_runs_once_and_links_children():
     assert (root.unmounts, child.unmounts) == (1, 1)
 
 
+def test_mounting_a_subtree_inherits_the_apps_theme():
+    app = TuiApp(Widget(), width=4, height=1)
+    app.mount()
+    try:
+        leaf = Tracked()
+        subtree = Tracked((Tracked((leaf,)),))
+        subtree.app = app
+        subtree.mount()
+        assert leaf.app is app and leaf.theme is app.theme
+        subtree.unmount()
+    finally:
+        app.close()
+
+
 def test_widget_reports_resize_only_when_the_rectangle_changes():
     demo = Demo()
 

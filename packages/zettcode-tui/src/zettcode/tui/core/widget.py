@@ -66,6 +66,7 @@ class Widget:
         self._mounted = True
         for child in self.children:
             child.parent = self
+            child.app = self.app
             child.mount()
         self.on_mount()
 

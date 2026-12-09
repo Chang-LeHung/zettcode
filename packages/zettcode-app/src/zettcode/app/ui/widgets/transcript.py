@@ -196,7 +196,9 @@ class TranscriptView(ScrollView):
     including double clicks and copying, belongs to ScrollView.
     """
 
-    def __init__(self, transcript: Transcript, *, theme: Theme, wheel_speed: float = 1.0) -> None:
+    def __init__(
+        self, transcript: Transcript, *, theme: Theme, wheel_speed: float = 1.0, back_badge: bool = True
+    ) -> None:
         """Scroll the transcript and keep its line source in sync with the theme.
 
         Args:
@@ -208,6 +210,7 @@ class TranscriptView(ScrollView):
         self.transcript_source = TranscriptSource(transcript, theme=theme, frame=lambda: transcript.frame)
         super().__init__(self.transcript_source, follow_tail=True, selectable=True, wheel_speed=wheel_speed)
         self._fold_press: _FoldPress | None = None
+        self._back_badge = back_badge
 
     def render(self, canvas: Canvas) -> None:
         """Refresh the source theme, then float the return badge over the rows."""
@@ -260,7 +263,7 @@ class TranscriptView(ScrollView):
         margin the header, the status bar, and the composer keep, so it lines up
         with the rest of the frame instead of the edge.
         """
-        if not self.scrolled_up or self.rect.empty:
+        if not self._back_badge or not self.scrolled_up or self.rect.empty:
             return None
         width = display_width(BACK_TO_BOTTOM) + 2
         if width > self.rect.width:
