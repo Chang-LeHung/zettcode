@@ -22,10 +22,18 @@ def test_bgagent_registers_a_plain_command_that_queues(tmp_path: Path):
         ZettCodeConfig(workspace=tmp_path, models=(ModelConfig(model="m", token="t"),)), {}, name="bgagent"
     )
     BackgroundAgent().activate(ctx)
-    (command,) = ctx.commands.commands
-    assert command.name == "/bgagent"
-    assert command.when_busy == "queue"
-    assert "/bgagent <prompt>" in command.summary
+    commands = {command.name: command for command in ctx.commands.commands}
+    assert set(commands) == {"/bgagent", "/daemon"}
+    assert commands["/daemon"].handler == commands["/bgagent"].handler
+    for name, argument in [("/bgagent", "prompt"), ("/daemon", "task")]:
+        command = commands[name]
+        assert command.when_busy == "queue"
+        assert f"{name} <{argument}>" in command.summary
+        with pytest.raises(ValueError, match="Usage: /bgagent <prompt>"):
+            command.handler(PlainCommandContext(argument=""))
+        denied = command.handler(PlainCommandContext(argument="run tests", level="deny"))
+        assert isinstance(denied, TextCommandResult)
+        assert "no task was sent" in denied.notification
 
 
 def test_bgagent_returns_a_prompt_without_starting_a_process(monkeypatch: pytest.MonkeyPatch):

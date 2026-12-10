@@ -29,7 +29,7 @@ and `providers`, `/theme ` the palettes, `/model ` the configured models. `Enter
 | `/harness` | The terminal's panel browses harnesses, tools and files; the chat gets the same command's state and its `gen` / `reset` / `use` / `save` / `fork` words. `gen` takes up to 4000 characters (120 shown in the row). | `/harness gen a tool that lists TODOs` |
 | `/btw` | Ask a side question that never joins the conversation. | `/btw what is idempotent here?` |
 | `/code-review` | Review the uncommitted changes; text says what to look for. | `/code-review check error handling` |
-| `/bgagent` | Hand a task to a [background daemon](/guide/daemons#delegate-from-the-conversation). | `/bgagent implement a cache and test it` |
+| `/daemon` (`/bgagent`) | Hand a task to a [background daemon](/guide/daemons#delegate-from-the-conversation). | `/daemon implement a cache and test it` |
 | `/swarm` | Create a [task group](/guide/daemons#swarm), dispatch work to up to four background agents, and collect their results. | `/swarm review the gateway changes for regressions` |
 | `/bash` | Open a full-screen shell over the workspace. See [below](#bash). | `/bash git status` |
 | `/theme` | Choose a palette; the menu previews each. | `/theme nord` |
@@ -54,11 +54,12 @@ you slide; `/context` a page of bars you read.
 Most commands wait until the request in flight ends. These do not: `/help`, `/plugins`, `/context`, `/usage` and
 `/theme` only show something, `/bash` runs your own commands, `/title` writes a name nothing is reading, and
 `/permission`, `/effort` and `/model` change what the next request uses. `/quit` does not wait for the answer, and
-`/config list` can run immediately because it only reads model settings. `/btw`, `/bgagent`, `/swarm`, `/compact`,
-`/export` and `/recap` (if installed) queue until the current request ends. While a reply is running, `/code-review`
-offers the same choice as a message: **Follow up** waits in the same queue as your other messages, and **Steer**
-hands the review to the running turn. If the current work cannot be steered, the review waits as a follow-up.
-`/new`, `/clear`, `/resume`, `/fork`, `/rewind`, `/continue` and other forms of `/config` answer "busy".
+`/config list` can run immediately because it only reads model settings. `/btw`, `/daemon` (an alias for `/bgagent`),
+`/swarm`, `/compact`, `/export` and `/recap` (if installed) queue until the current request ends. While a reply is
+running, `/code-review` offers the same choice as a message: **Follow up** waits in the same queue as your other
+messages, and **Steer** hands the review to the running turn. If the current work cannot be steered, the review
+waits as a follow-up. `/new`, `/clear`, `/resume`, `/fork`, `/rewind`, `/continue` and other forms of `/config`
+answer "busy".
 
 ### Rewinding a conversation {#rewind}
 

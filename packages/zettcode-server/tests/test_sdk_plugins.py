@@ -364,12 +364,13 @@ async def test_the_commands_a_front_end_without_a_screen_can_run(tmp_path: Path)
         assert review.prompt.startswith("Review the uncommitted changes") and "the parser" in review.prompt
         assert "git diff HEAD" in review.prompt and "daemon spawn" in review.prompt
 
-        background = listed["/bgagent"].handler(PlainCommandContext(argument="implement a cache", level="safe"))
-        assert isinstance(background, TurnCommandResult)
-        assert background.shown == "/bgagent implement a cache"
-        assert "spawn --name BG_NAME --permission safe" in background.prompt
-        assert background.prompt.endswith("implement a cache")
-        assert listed["/bgagent"].when_busy == "queue"
+        for name in ("/daemon", "/bgagent"):
+            background = listed[name].handler(PlainCommandContext(argument="implement a cache", level="safe"))
+            assert isinstance(background, TurnCommandResult)
+            assert background.shown == "/bgagent implement a cache"
+            assert "spawn --name BG_NAME --permission safe" in background.prompt
+            assert background.prompt.endswith("implement a cache")
+            assert listed[name].when_busy == "queue"
 
         host = Host()
         answered = await listed["/title"].handler(PlainCommandContext(argument="x", host=host))

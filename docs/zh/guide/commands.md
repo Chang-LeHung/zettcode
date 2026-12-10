@@ -28,7 +28,7 @@
 | `/harness` | 终端里打开 harness、工具和文件的面板；聊天里是同一条命令的状态和 `gen` / `reset` / `use` / `save` / `fork` 几个词。`gen` 最多接收 4000 个字符（行内显示前 120 个）。 | `/harness gen 一个列出 TODO 的工具` |
 | `/btw` | 问一件只在当场回答、不进入对话的事。 | `/btw 这里的幂等是什么意思？` |
 | `/code-review` | 评审尚未提交的改动；文字说明重点看什么。 | `/code-review 检查错误处理` |
-| `/bgagent` | 把任务交给[后台 daemon](/zh/guide/daemons#delegate-from-the-conversation)。 | `/bgagent 实现缓存并补测试` |
+| `/daemon`（`/bgagent`） | 把任务交给[后台 daemon](/zh/guide/daemons#delegate-from-the-conversation)。 | `/daemon 实现缓存并补测试` |
 | `/swarm` | 新建[任务群](/zh/guide/daemons#swarm)，派给最多四个后台智能体并汇总回报。 | `/swarm 评审网关改动的回归风险` |
 | `/bash` | 在工作区里打开一个全屏 shell。见[下文](#bash)。 | `/bash git status` |
 | `/theme` | 选择配色，菜单里会预览每一套。 | `/theme nord` |
@@ -51,7 +51,7 @@
 
 多数命令要等手上的请求结束。这些不用等：`/help`、`/plugins`、`/context`、`/usage`、`/theme` 只是展示，
 `/bash` 跑的是你自己的命令，`/title` 写的名字没有人在读，`/permission`、`/effort` 和 `/model` 改的是下一个
-请求要用的东西。`/quit` 不等回答；`/config list` 只读模型配置，也可以立即执行。`/btw`、`/bgagent`、`/swarm`、
+请求要用的东西。`/quit` 不等回答；`/config list` 只读模型配置，也可以立即执行。`/btw`、`/daemon`（或 `/bgagent`）、`/swarm`、
 `/compact`、`/export` 和 `/recap`（如果已安装）会排队，等当前请求结束后再执行。模型正在回答时，`/code-review`
 会像普通消息一样让你选：**Follow up** 和其他消息一起排队，**Steer** 则把评审交给当前轮。如果当前工作不接受
 steering，评审就作为 follow-up 等待。`/new`、`/clear`、`/resume`、`/fork`、`/rewind`、`/continue` 和 `/config`

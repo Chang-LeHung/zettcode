@@ -19,12 +19,14 @@ class BackgroundAgent(Plugin[PluginContext]):
 
     def activate(self, ctx: PluginContext) -> None:
         """Offer the same command in terminal and headless clients."""
-        ctx.commands.register(
-            "/bgagent",
-            "delegate a task to a background daemon: /bgagent <prompt>",
-            self.delegate,
-            when_busy="queue",
-        )
+        for name, usage in (("/bgagent", "prompt"), ("/daemon", "task")):
+            alias = " (alias for /bgagent)" if name == "/daemon" else ""
+            ctx.commands.register(
+                name,
+                f"delegate a task to a background daemon{alias}: {name} <{usage}>",
+                self.delegate,
+                when_busy="queue",
+            )
 
     def delegate(self, context: PlainCommandContext) -> TextCommandResult | TurnCommandResult:
         """Return only words; the ordinary agent turn owns all process and messaging work."""

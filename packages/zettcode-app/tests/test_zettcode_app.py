@@ -1346,19 +1346,21 @@ def _text_of(message: object) -> str:
     return "".join(str(getattr(part, "text", "")) for part in content)
 
 
-async def test_bgagent_runs_the_daemon_handoff_as_a_turn():
+@pytest.mark.parametrize("name", ["/bgagent", "/daemon"])
+async def test_bgagent_runs_the_daemon_handoff_as_a_turn(name):
     app = build_app([])
     harness = _harness(app)
-    typed = "/bgagent implement a cache and test it"
+    typed = f"{name} implement a cache and test it"
 
     await _type_command(app, harness, typed)
 
-    assert any(entry.kind == "user" and entry.text == typed for entry in app.transcript.entries)
+    shown = "/bgagent implement a cache and test it"
+    assert any(entry.kind == "user" and entry.text == shown for entry in app.transcript.entries)
     read = _text_of(app.agent.runtime.client.messages[-1])
-    assert read.startswith(f"{typed}\n\nDelegate the task below to a background daemon")
+    assert read.startswith(f"{shown}\n\nDelegate the task below to a background daemon")
     assert f"{CodeReview.command()} spawn --name BG_NAME --permission" in read
     assert read.endswith("implement a cache and test it")
-    assert "`/bgagent`" in help_text(app.commands)
+    assert f"`{name}`" in help_text(app.commands)
 
 
 async def test_swarm_runs_task_group_handoff():
@@ -10739,7 +10741,7 @@ async def test_every_command_the_shell_runs_beside_a_request_is_one_that_cannot_
         "/title",
         "/usage",
     ]
-    assert queued == ["/bgagent", "/btw", "/compact", "/export", "/swarm"]
+    assert queued == ["/bgagent", "/btw", "/compact", "/daemon", "/export", "/swarm"]
     assert [c.name for c in app.commands if c.busy_policy("") == "prompt"] == ["/code-review"]
     # What a running request is built on stays out: the transcript it writes into, the session, and the window
     # its compaction is sized to.
