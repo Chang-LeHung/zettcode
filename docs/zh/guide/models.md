@@ -18,9 +18,13 @@ ZettCode 能对接任何 OpenAI 兼容的接入点：云上的 API、聚了多�
 只列出文件里的模型。
 
 `/new` 打开尚未绑定 harness 的会话。发第一条消息前，可以执行 `/model` 打开选择面板，也可以在 `/model` 后敲一个空格，
-用 `Enter` 选中补全项。两个菜单都会标明每个模型用哪个 harness。Claude Code 提供 **Claude Sonnet**、**Claude Opus** 和
-**Claude Haiku**。想直接选，可以带上 harness 前缀，例如 `/model claude-code:opus`。不带前缀的 `/model opus` 仍然指
-名为 `opus` 的 ZettCode 模型（如果配了这一项）。
+用 `Enter` 选中补全项。两个菜单都会标明每个模型用哪个 harness。在终端里第一次打开任一菜单时，ZettCode 会向
+Claude Code 查询当前工作区的可选模型，不会发送消息。如果 Claude Code 报告了实际使用的模型，菜单就显示它，
+并在别名不同时一并标出。这里选的是会话主模型，不会设置 Claude Code 用于生成标题等内部工作的模型。
+ZettCode 保存的是选中的 ID（可能是别名），不是查询时看到的映射；如果在 Claude Code 中改了别名配置，实际指向的模型可能变化。
+查询还没完成或失败时，**Sonnet**、**Opus** 和 **Haiku** 会标为备用别名（`fallback alias`）。查询失败后，不带参数执行 `/model` 可重试。
+如果第一条消息还没发出，选中的备用别名就不再可选，用 `/model` 重新选一次。想直接选，可以带上 harness 前缀，
+例如 `/model claude-code:opus`。不带前缀的 `/model opus` 仍然指名为 `opus` 的 ZettCode 模型（如果配了这一项）。
 
 发出第一条消息后，harness 就固定了。Claude Code 会话里，两个菜单都只显示当前模型，再选一次也不会改变会话。
 Claude Code 只接收文本。要换模型或 harness，用 `/new` 开一个新会话；要切到另一个已保存的会话，用 `/resume`。

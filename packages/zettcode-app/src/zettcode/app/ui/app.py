@@ -93,7 +93,7 @@ from ..agent.conversation.transcript import Transcript
 from .bars import BarsMixin
 from .commands import ShellCommands
 from .followups import FollowUp, FollowUpsMixin
-from .foreground import ForegroundChoice, draw_event, foreground_choices
+from .foreground import ForegroundChoice, discover_foreground_choices, draw_event, foreground_choices
 from .gc_policy import CollectorPolicy, freeze_long_lived
 from .keys import KeysMixin
 from .messaging import MessagingMixin
@@ -127,6 +127,7 @@ from .widgets import (
     ZettCodeRoot,
     bottom_panel,
 )
+from .widgets.completer import COMMAND_PREFIX
 
 logger = logging.getLogger("zettcode.terminal")
 
@@ -201,9 +202,11 @@ class ZettCodeApp(
         self._agent = agent
         self._client = agent.client
         self._harness_draft = fresh_session
-        # The launcher builds this shell off the input loop. A restored native shell defers
-        # discovery until /new. Completion only reads the cached aliases, never the vendor SDK.
+        # The launcher builds this shell off the input loop. A restored native shell defers static catalog
+        # loading until /new. The live probe is a separate task that only starts on demand.
         self._foreground_catalog: tuple[ForegroundChoice, ...] | None = foreground_choices() if fresh_session else None
+        self._foreground_catalog_task: asyncio.Task[None] | None = None
+        self._foreground_catalog_fallback = False
         self._foreground_choice = None
         self._foreground_session: ForegroundSession | None = None
         self._plugin_rows: tuple[UiRow, ...] = agent.plugin_rows
@@ -644,6 +647,10 @@ class ZettCodeApp(
         self._stop_lock_watch()
         await self._stop_title_task()
         await self._stop_update_task()
+        catalog = self._foreground_catalog_task
+        if catalog is not None and not catalog.done():
+            catalog.cancel()
+            await asyncio.gather(catalog, return_exceptions=True)
         self.collector.close()
         self._effort_animation = None
         self.app.scheduler.animate(EFFORT_TOKEN, active=False)
@@ -967,6 +974,53 @@ class ZettCodeApp(
             self._refresh_tasks()
             self.app.invalidate()
 
+    def _start_model_discovery(self, *, retry: bool = False) -> None:
+        """Probe on demand; only explicitly opening the picker retries a failed probe."""
+        if not self._harness_draft:
+            return
+        task = self._foreground_catalog_task
+        if task is not None and not (task.done() and retry and self._foreground_catalog_fallback):
+            return
+        if not any(backend.model_discovery for backend in external_backends().values()):
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._foreground_catalog_task = loop.create_task(self._discover_model_catalog())
+
+    async def _discover_model_catalog(self) -> None:
+        catalog, self._foreground_catalog_fallback = await discover_foreground_choices(self.client.workspace)
+        prefix = COMMAND_PREFIX.fullmatch(self.composer.text[: self.composer.token_start()])
+        # Refresh an open inline model menu, or one whose prefix matched no rows yet. Do not undo Escape.
+        refresh_inline = bool(
+            self._harness_draft
+            and prefix
+            and prefix.group(1) == "/model"
+            and (self.completions.visible or not self.composer.completion_candidates())
+        )
+        self._foreground_catalog = catalog
+        if not self._harness_draft:
+            return  # The first submitted turn (or a resume) already fixed the binding.
+        current = self._foreground_choice
+        if current is not None:
+            updated = next((item for item in self._foreground_catalog if item.argument == current.argument), None)
+            if updated is not None:
+                self._foreground_choice = updated
+            else:
+                # Do not silently send the next draft to a different model or to the native provider.
+                self.flash(f"{current.argument} is no longer offered. Use /model to choose again.", level="error")
+        for screen in self.app.screens:
+            for widget in walk(screen.widget):
+                if isinstance(widget, ModelPage):
+                    widget.update_choices(
+                        self.client, self._foreground_catalog, current=self._foreground_choice, bound=False
+                    )
+        self.composer._hits = None
+        if refresh_inline:
+            self._refresh_completions(keep_selection=True)
+        self.app.request_layout()
+
     def _external_model_choices(self) -> tuple[ForegroundChoice, ...]:
         """Offer the same external choices inline, in the picker, and as command arguments."""
         if not self._harness_draft:
@@ -977,6 +1031,7 @@ class ZettCodeApp(
         """Keep native command words unless the conversation is already bound to an external harness."""
         if command.name != "/model":
             return items
+        self._start_model_discovery()
         current = self._foreground_choice
         bound = current is not None and not self._harness_draft
         native = () if bound else tuple(item for item in items if not self._external_model_argument(item.value))
@@ -984,7 +1039,8 @@ class ZettCodeApp(
             CompletionItem(
                 choice.argument,
                 label=choice.label,
-                description=f"using {choice.title} harness" + (" · fixed for this session" if bound else ""),
+                description=f"using {choice.title} harness · session model"
+                + (" · fixed for this session" if bound else ""),
                 final=True,
                 current=choice == current,
             )
@@ -1002,6 +1058,10 @@ class ZettCodeApp(
         """Handle external model selection; leave native-only behavior to the registered command."""
         current = self._foreground_choice
         bound = current is not None and not self._harness_draft
+        if not argument:
+            self._start_model_discovery(retry=True)
+        elif self._external_model_argument(argument):
+            self._start_model_discovery()
         choices = self._external_model_choices()
         if argument:
             if current is not None and not self._harness_draft:
@@ -1280,6 +1340,9 @@ class ZettCodeApp(
             return False
         choice = self._foreground_choice
         assert choice is not None
+        if self._harness_draft and not any(item.argument == choice.argument for item in self._external_model_choices()):
+            self.flash(f"{choice.argument} is no longer offered. Use /model to choose again.", level="error")
+            return False
         if carries_image(self.composer.parts()):
             self.flash(f"{choice.title} foreground sessions take plain text only (no images).", level="error")
             return False

@@ -24,9 +24,16 @@ models only.
 
 `/new` opens an unbound conversation. Before your first message, run `/model` to open the picker, or type
 `/model` followed by a space and choose a suggestion with `Enter`. Both show which harness each model uses.
-Claude Code offers **Claude Sonnet**, **Claude Opus**, and **Claude Haiku**. To choose one directly, type its
-qualified alias, for example `/model claude-code:opus`. A bare name such as `/model opus` still refers to a
-configured ZettCode model, if there is one.
+The first time you open either menu in a terminal workspace, ZettCode asks Claude Code which models you can select,
+without sending a prompt. Both menus show the effective model when Claude Code reports one, alongside the alias if
+it differs. This selects the conversation's main model, not the models Claude Code uses for titles or other
+internal work. ZettCode saves the selected ID (which may be an alias), not the reported mapping. Changing
+that alias in Claude Code can change which model it resolves to. Until the check finishes, or if it fails,
+you can see **Sonnet**, **Opus**, and **Haiku** marked as fallback
+aliases. Run `/model` without an argument to retry a failed check. If a selected fallback is no longer offered
+before you send a message, choose again in `/model`.
+To select a model directly, type its qualified alias, for example `/model claude-code:opus`. A bare name such as
+`/model opus` still refers to a configured ZettCode model, if there is one.
 
 After the first message, the harness is fixed. In a Claude Code conversation, both menus show only the
 current model; selecting it leaves the conversation unchanged. Claude Code accepts text only. Use `/new`

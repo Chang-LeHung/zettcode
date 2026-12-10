@@ -160,11 +160,14 @@ class HarnessRegistration:
     """Value published under the descriptor ID in the ``zettcode.harnesses`` entry-point group.
 
     The entry-point module must not import the vendor runtime. The host calls the factory
-    only when it needs an adapter to open a conversation.
+    only when it needs an adapter to open a conversation. The optional discovery hook reads
+    the selectable models for a workspace without starting a conversation or sending a prompt.
+    Returning no models or failing leaves the descriptor's fallback catalog in place.
     """
 
     descriptor: HarnessDescriptor
     factory: Callable[[], Harness]
+    discover_models: Callable[[Path], Awaitable[tuple[HarnessModel, ...]]] | None = None
 
 
 class Harness(ABC):
