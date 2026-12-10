@@ -7,17 +7,19 @@ an explorer that runs the failing tests while you keep editing.
 ## Delegate from the conversation
 
 ```text
-/bgagent implement a cache and add regression tests
+/daemon implement a cache and add regression tests
 ```
 
-Give `/bgagent` a task, not a daemon command. It asks the current agent to start a named daemon in this session's
-workspace and send it the task with the context and checks it needs. The agent reports the name and session id after
-the handoff, without waiting for completion; the daemon sends its result or blocker back later. Use `/hub` to watch it
-or `@` its name to follow up. The command is available in the terminal and through the server's command API.
+`/daemon` is an alias for `/bgagent`. The text after it is a task: `/daemon list the failing tests` delegates work.
+To list daemons instead, use `/hub` in the conversation or `zettcode daemon list` from the shell.
+The current agent starts a named daemon in this session's workspace and sends it the task with the context and
+checks it needs. Both names work in the terminal and the server's command API; the conversation and usage messages
+use `/bgagent`. The agent reports the name and session id after the handoff, without waiting for completion; the
+daemon sends its result or blocker back later. Use `/hub` to watch it or `@` its name to follow up.
 
 The daemon uses the session's shell level: `full` stays `full`, `safe` stays `safe`, and `ask` becomes `safe` because
 nobody can answer an approval in the background. Under `deny`, the command refuses to start it. An empty task shows
-usage instead of opening a turn. If a request is already running, `/bgagent` waits its turn.
+usage instead of opening a turn. If a request is already running, `/daemon` waits its turn.
 
 The command creates a prompt, not a process: the current agent performs the handoff. If startup or delivery fails,
 it reports why rather than claiming the work is running. This is not a separate worktree automatically; say so in

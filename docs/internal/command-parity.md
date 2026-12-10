@@ -48,6 +48,7 @@ question, `HARNESS` for the harness switch, `SESSION_STORE`/`USAGE_LEDGER` where
 | Command | Kind | Plain | Terminal | Editor | Notes |
 | --- | --- | --- | --- | --- | --- |
 | `/code-review` | Turn | yes | same plain command | same plain command | moved to `zettcode-sdk`; `GET /commands` lists it |
+| `/bgagent`, `/daemon` | Turn | yes | same plain handler | same plain handler | both names are listed so `/daemon` can be found; both queue and record `/bgagent` |
 | `/harness` | Turn + View | `gen` / `reset` | panel + TUI preset | plain form | the panel needs a screen; the switch and the preset do not |
 | `/recap` | Turn | `LLM.ask` | own TUI form | plain form | the idle recap is terminal-only until turn hooks leave `ctx.tui` |
 | `/monitor` | View + state | `on` / `off` / `images` / `export` | panel | text + exported file | the panel needs a screen; the switches and export are the host's session and workspace |
@@ -60,6 +61,7 @@ question, `HARNESS` for the harness switch, `SESSION_STORE`/`USAGE_LEDGER` where
 
 Editor-only names — `/rename`, `/name`, `/doctor`, `/stop` — are the editor's spellings of a state change or an
 endpoint it already has. `/rename` is an alias of `/title` and must not be a second visible command in the menu.
+Unlike that editor-only spelling, `/daemon` is listed alongside `/bgagent` in both clients so users can find it.
 
 The first pass is in place: `/code-review` reaches both front ends; the editor queues a preset with
 `when_busy="queue"` (and a side question), takes `/resume <id>` and `/export <path>`, spells `/title` with `/rename`
