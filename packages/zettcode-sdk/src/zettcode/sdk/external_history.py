@@ -151,9 +151,13 @@ class ExternalHistory:
     def foreground_binding(self) -> tuple[str, str, str] | None:
         """Return the session, harness and model of a foreground journal, or None for a daemon journal."""
         metadata = self._metadata()
-        if metadata.foreground and metadata.model:
-            return metadata.session_id, metadata.harness, metadata.model
-        return None
+        if metadata.foreground is False:
+            return None
+        binding = (metadata.session_id, metadata.harness, metadata.model)
+        if metadata.foreground is not True or not all(isinstance(item, str) and item.strip() for item in binding):
+            raise ValueError("invalid interactive external session binding")
+        assert metadata.model is not None
+        return metadata.session_id, metadata.harness, metadata.model
 
     def has_turns(self) -> bool:
         return self._latest_turn() > 0
@@ -201,6 +205,12 @@ class ExternalHistory:
         with self.path.open("rb") as journal:
             end = journal.seek(0, os.SEEK_END)
             for offset, event in _reverse_events(journal, min(before, end) if before is not None else end):
+                if (
+                    not isinstance(event.turn, int)
+                    or not isinstance(event.kind, str)
+                    or not isinstance(event.payload, dict)
+                ):
+                    raise ValueError("invalid external history event")
                 if event.turn <= 0:
                     continue
                 if len(events) == limit:

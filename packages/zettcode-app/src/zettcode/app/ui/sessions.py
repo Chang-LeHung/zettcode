@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING
 
 from zettcode.app.errors import COMMAND_ERRORS
 from zettcode.collector import collector_paused
+from zettcode.plugin_api.entries import Entry, ToolEntry
 from zettcode.plugin_api.state import Activity
 from zettcode.presenters.presenters import block_for
 from zettcode.sdk.errors import SessionBusyError, SessionNotFoundError
@@ -29,6 +30,7 @@ from .shell import ShellState
 from .widgets import LOCK_CAPTIONS, UPDATING_CAPTIONS, WELCOME
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
+    from zettcode.sdk.external_history import HistoryEvent
     from zettcode.sdk.types import ModelInfo
 
 
@@ -49,6 +51,16 @@ class LoadedSession:
 
     stored: StoredSession
     replayed: Replayed
+
+
+@dataclass(frozen=True, slots=True)
+class ForegroundHistory:
+    """A replayed journal prefix and the cursor strictly before it."""
+
+    events: tuple[HistoryEvent, ...]
+    older: int | None
+    rows: list[Entry]
+    anchors: dict[int | str, Entry]
 
 
 class SessionMixin(ShellState):
@@ -221,23 +233,101 @@ class SessionMixin(ShellState):
         stored = await asyncio.to_thread(self._load_session, session_id)
         self._install_session(stored)
 
-    def _load_foreground(self, session_id: str) -> tuple[ForegroundSession, Transcript]:
-        session = ForegroundSession.read(self.client.workspace, session_id)
-        page = session.history(limit=FOREGROUND_REPLAY_LIMIT)
-        live = self.transcript
-        rows = Transcript(renderers=live.renderers, presenters=live.presenters, max_entries=live.max_entries)
-        rows.frame = live.frame
-        if page.older is not None:
-            rows.notice(f"Showing the latest {FOREGROUND_REPLAY_LIMIT} events. Older events remain in the local log.")
-        replay_external(rows, page.events, has_older=page.older is not None, show_sender=False)
-        return session, rows
+    _foreground_history: ForegroundHistory | None = None
+    _foreground_history_task: asyncio.Task[None] | None = None
 
-    def _install_foreground(self, session: ForegroundSession, rows: Transcript) -> None:
+    def _load_foreground(self, session_id: str) -> tuple[ForegroundSession, ForegroundHistory]:
+        session = ForegroundSession.read(self.client.workspace, session_id)
+        return session, self._read_foreground_page(session)
+
+    def _read_foreground_page(
+        self, session: ForegroundSession, history: ForegroundHistory | None = None
+    ) -> ForegroundHistory:
+        page = session.history(before=history.older if history else None, limit=FOREGROUND_REPLAY_LIMIT)
+        events = page.events + history.events if history is not None else page.events
+        live = self.transcript
+        # A loaded page stays visible; the normal display cap still applies to the live suffix.
+        rows = Transcript(renderers=live.renderers, presenters=live.presenters, max_entries=len(events) + 1)
+        if page.older is not None:
+            rows.notice("Scroll up at the top to load older events.")
+        anchors: dict[int | str, Entry] = {}
+        replay_external(rows, events, has_older=page.older is not None, show_sender=False, anchors=anchors)
+        return ForegroundHistory(events, page.older, rows.entries, anchors)
+
+    def _load_older_foreground(self) -> None:
+        session, history = self._foreground_session, self._foreground_history
+        if session is not None and history is not None and history.older is not None:
+            if self._foreground_history_task is None:
+                self._foreground_history_task = asyncio.create_task(self._prepend_foreground(session, history))
+
+    def _cancel_foreground_history(self) -> asyncio.Task[None] | None:
+        task, self._foreground_history_task = self._foreground_history_task, None
+        if task is not None:
+            task.cancel()
+        return task
+
+    def _leave_foreground(self) -> None:
+        self._cancel_foreground_history()
+        self._foreground_history = None
+        self._foreground_session = None
+        self._foreground_choice = None
+
+    async def _prepend_foreground(self, session: ForegroundSession, previous: ForegroundHistory) -> None:
+        try:
+            history = await asyncio.to_thread(self._read_foreground_page, session, previous)
+            if self._foreground_history is not previous:
+                return
+            view = self.view
+            source, width = view.transcript_source, view.line_width
+            top = view.top
+            old = source.entry_at(top, width)
+            start = source.entry_start(old, width) if old is not None else None
+            # A placeholder tool result can move to its real call on the older page.
+            expanded = {row.call_id for row in previous.rows if isinstance(row, ToolEntry) and row.expanded}
+            for row in history.rows:
+                if isinstance(row, ToolEntry) and row.call_id in expanded:
+                    row.expanded = True
+            target = old
+            if old is not None and any(old is row for row in previous.rows):
+                target = next(
+                    (
+                        history.anchors[key]
+                        for key, row in previous.anchors.items()
+                        if row is old and key in history.anchors
+                    ),
+                    None,
+                )
+                if target is None:
+                    # The older-page hint (or a now-merged row) is not a useful anchor.
+                    target = next((history.anchors[key] for key in previous.anchors if key in history.anchors), None)
+            follow_tail = view.follow_tail and top > 0
+            view.clear_selection()
+            self.transcript.replace_history(history.rows)
+            self._foreground_history = history
+            if not follow_tail:
+                new_start = source.entry_start(target, width) if target is not None else None
+                view.scroll_to(0 if new_start is None else new_start + max(0, top - (start or 0)))
+            self.app.request_layout()
+        except COMMAND_ERRORS + (OSError,) as error:
+            if self._foreground_history is previous:
+                self.flash(str(error), level="error")
+        finally:
+            if self._foreground_history_task is asyncio.current_task():
+                self._foreground_history_task = None
+
+    def restore_foreground(self, session: ForegroundSession) -> None:
+        """Restore a CLI-resolved binding without scheduling work or loading its adapter."""
+        self._install_foreground(session, self._read_foreground_page(session))
+
+    def _install_foreground(self, session: ForegroundSession, history: ForegroundHistory) -> None:
         choice = saved_choice(session.harness, session.model)
+        self._cancel_foreground_history()
         self._foreground_session = session
+        self._foreground_history = history
         self._foreground_choice = choice
         self._harness_draft = False
-        self.transcript.replace(rows.entries)
+        self.transcript.clear()
+        self.transcript.replace_history(history.rows)
         if not self.transcript.entries:
             self.transcript.notice(f"{choice.title} session {session.id[:8]} has no recorded turns.")
         self._session_title = choice.title
@@ -395,8 +485,7 @@ class SessionMixin(ShellState):
         self.client.sessions.install(loaded.stored)
         self.transcript.replace(loaded.replayed.transcript.entries)
         if self._foreground_choice is not None:
-            self._foreground_choice = None
-            self._foreground_session = None
+            self._leave_foreground()
             self.composer._hits = None
         self._harness_draft = False
         self._refresh_completions()

@@ -396,6 +396,86 @@ def test_resuming_a_long_session_decodes_only_the_window_the_transcript_keeps(tm
     assert app._usage.input_tokens == 200 * 1_000, "every reply on the branch is in the totals"
 
 
+@pytest.mark.parametrize("startup", ["worker", "async"])
+def test_cli_resumes_external_history_without_loading_an_unavailable_adapter(tmp_path, monkeypatch, capsys, startup):
+    from zettcode.app import ZettCodeApp
+    from zettcode.config import ZettCodeConfig
+    from zettcode.harness import Prompt
+    from zettcode.sdk import external_session
+
+    config = ZettCodeConfig(workspace=tmp_path, models=(), store=tmp_path / "native")
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    monkeypatch.setattr(cli, "resolve_config", lambda **_: config)
+    session_id = "00112233-4455-6677-8899-aabbccddeeff"
+    journal = external_session._journal(tmp_path, session_id)
+    journal.initialize(session_id, "uninstalled", "fixed", foreground=True)
+    turn = journal.begin(Prompt("saved question"), sender="User", via="user", group=None)
+    journal.append(turn, "end", text="saved answer")
+    checked = []
+
+    def backends():
+        checked.append("send")
+        return {}
+
+    monkeypatch.setattr(external_session, "external_backends", backends)
+    monkeypatch.setattr(cli, "session_exists", lambda *_: pytest.fail("a foreground hit must not check native storage"))
+
+    async def run(app):
+        assert app.foreground_session.id == session_id
+        assert not app.native_session_visible
+        assert [row.text for row in app.transcript.entries] == ["saved question", "saved answer"]
+        assert not checked
+        assert app.submit("follow up")
+        await asyncio.wait_for(app.task, 2)
+        assert checked == ["send"]
+        assert any("Unknown external harness: uninstalled" in row.text for row in app.transcript.entries)
+
+    if startup == "worker":
+        app = cli.build_application(Options(workspace=tmp_path, resume=session_id))
+        asyncio.run(run(app))
+        cli._report_app_resume(app)
+    else:
+        monkeypatch.setattr(ZettCodeApp, "run", run)
+        asyncio.run(cli.async_main(config, resume=session_id))
+    assert resume_command(session_id, tmp_path) in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("problem", ["invalid", "wrong workspace", "daemon", "metadata", "journal", "events"])
+def test_cli_rejects_unusable_external_ids_without_falling_back_on_corruption(tmp_path, monkeypatch, problem):
+    from zett_agent.messages import UserMessage
+
+    from zettcode.config import ZettCodeConfig
+    from zettcode.engine.storage import SessionStore
+    from zettcode.sdk import external_session
+
+    config = ZettCodeConfig(workspace=tmp_path, models=(), store=tmp_path / "native")
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    monkeypatch.setattr(cli, "resolve_config", lambda **_: config)
+    session_id = "00112233-4455-6677-8899-aabbccddeeff"
+    workspace = tmp_path / "other" if problem == "wrong workspace" else tmp_path
+    journal = external_session._journal(workspace, session_id)
+    journal.initialize(session_id, "uninstalled", "fixed", foreground=problem != "daemon")
+    expected = "no session"
+    if problem in ("metadata", "journal", "events"):
+        # Even a native session with the same explicit ID must not hide a broken foreground binding.
+        asyncio.run(SessionStore(config.store, workspace).append(session_id, "r", UserMessage(content="native")))
+        if problem == "metadata":
+            journal.path.with_name(journal.path.name + ".meta.json").write_text("{}", encoding="utf-8")
+            expected = "Cannot read metadata"
+        elif problem == "journal":
+            journal.path.unlink()
+            expected = "Missing journal"
+        else:
+            with journal.path.open("ab") as output:
+                output.write(b'{"turn": 1, "kind": "user", "payload": null}\n')
+            expected = "Cannot read history"
+    elif problem == "invalid":
+        session_id = "../invalid"
+        expected = "Unsafe session id"
+    with pytest.raises(SystemExit, match=expected):
+        cli.build_application(Options(workspace=tmp_path, resume=session_id))
+
+
 def test_an_unknown_session_is_refused_before_the_terminal_is_taken(tmp_path: Path, monkeypatch):
     path = tmp_path / "config.toml"
     path.write_text('[[models]]\nmodel = "m"\ntoken = "t"\n', encoding="utf-8")
@@ -430,6 +510,9 @@ def test_a_resumed_run_reports_the_command_that_reopens_it(tmp_path: Path, monke
     resumed: list[str] = []
 
     class FakeApp:
+        foreground_session = None
+        native_session_visible = True
+
         def __init__(self, agent, **kwargs):
             self.agent = agent
 
@@ -888,7 +971,7 @@ async def test_the_launch_hands_the_build_the_terminal_it_is_painting(tmp_path, 
     monkeypatch.setattr(tui_module, "TerminalRunner", QuietRunner)
     monkeypatch.setattr(tui_module, "Terminal", NoTerminal)
     monkeypatch.setattr(cli, "build_application", build)
-    monkeypatch.setattr(cli, "report_resume", lambda agent: None)
+    monkeypatch.setattr(cli, "_report_app_resume", lambda app: None)
 
     await cli.launch(Options(workspace=tmp_path, resume="anything"))
 
@@ -972,7 +1055,7 @@ async def test_the_runtime_warms_up_after_the_real_frame_is_painted_not_when_it_
     monkeypatch.setattr(tui_module, "TerminalRunner", QuietRunner)
     monkeypatch.setattr(tui_module, "Terminal", NoTerminal)
     monkeypatch.setattr(cli, "build_application", lambda options, *, terminal=None: stub)
-    monkeypatch.setattr(cli, "report_resume", lambda agent: None)
+    monkeypatch.setattr(cli, "_report_app_resume", lambda app: None)
 
     await cli.launch(Options(workspace=tmp_path))
 
@@ -1119,7 +1202,7 @@ async def test_the_boot_frame_is_the_chosen_palette_and_the_terminal_cannot_over
     monkeypatch.setattr(tui_module, "TerminalRunner", QuietRunner)
     monkeypatch.setattr(tui_module, "Terminal", NoTerminal)
     monkeypatch.setattr(cli, "build_application", lambda options, *, terminal=None: stub)
-    monkeypatch.setattr(cli, "report_resume", lambda agent: None)
+    monkeypatch.setattr(cli, "_report_app_resume", lambda app: None)
 
     await cli.launch(Options(workspace=tmp_path))
 
@@ -1155,7 +1238,7 @@ async def test_without_a_chosen_palette_the_boot_frame_still_follows_the_termina
     monkeypatch.setattr(tui_module, "TerminalRunner", QuietRunner)
     monkeypatch.setattr(tui_module, "Terminal", NoTerminal)
     monkeypatch.setattr(cli, "build_application", lambda options, *, terminal=None: stub)
-    monkeypatch.setattr(cli, "report_resume", lambda agent: None)
+    monkeypatch.setattr(cli, "_report_app_resume", lambda app: None)
 
     await cli.launch(Options(workspace=tmp_path))
 

@@ -44,6 +44,7 @@ if TYPE_CHECKING:
     from zettcode.app.ui.app import ZettCodeApp
     from zettcode.config import ZettCodeConfig
     from zettcode.engine.plugins.cli import CliOption
+    from zettcode.sdk.external_session import ForegroundSession
     from zettcode.tui import Theme, TuiApp
 
 
@@ -226,7 +227,7 @@ def _add_global_options(parser: argparse.ArgumentParser) -> None:
         "--resume",
         metavar="SESSION",
         default=None,
-        help="open a stored session by id instead of starting a new one",
+        help="open a saved native or interactive external session by id",
     )
     parser.add_argument(
         "--full",
@@ -494,6 +495,45 @@ def session_exists(config: ZettCodeConfig, session_id: str) -> bool:
     return SessionStore(config.store, config.workspace).exists(session_id)
 
 
+def _resolve_resume(config: ZettCodeConfig, session_id: str | None) -> ForegroundSession | None:
+    """Resolve an explicit ID without listing either store or mistaking corruption for absence."""
+    if session_id is None:
+        return None
+    from zettcode.sdk.errors import SessionNotFoundError, ZettCodeError
+    from zettcode.sdk.external_session import ForegroundSession
+
+    try:
+        try:
+            return ForegroundSession.read(config.workspace, session_id)
+        except SessionNotFoundError:
+            if not session_exists(config, session_id):
+                raise SystemExit(f"zettcode: no session {session_id} in this workspace") from None
+    except (ZettCodeError, ValueError, OSError) as error:
+        raise SystemExit(f"zettcode: {error}") from error
+    return None
+
+
+def _restore_cli_session(
+    app: ZettCodeApp,
+    session_id: str,
+    foreground: ForegroundSession | None,
+    *,
+    window: Callable[[], tuple[int, Theme]] | None = None,
+) -> None:
+    from zettcode.sdk.errors import ZettCodeError
+
+    try:
+        if foreground is not None:
+            app.restore_foreground(foreground)
+        elif window is not None:
+            app.restore_session(session_id, window=window)
+        else:
+            app.restore_session(session_id)
+    except (ZettCodeError, ValueError, OSError) as error:
+        app.agent.runtime.session_locks.release()
+        raise SystemExit(f"zettcode: {error}") from error
+
+
 def resume_hint(agent: TerminalAgent) -> str | None:
     """Return the command that reopens this session, or None if there is nothing to reopen.
 
@@ -507,10 +547,21 @@ def resume_hint(agent: TerminalAgent) -> str | None:
 
 
 def report_resume(agent: TerminalAgent) -> None:
-    """Print one line naming the way back into the session that just ended."""
+    """Print one line naming the way back into the native session that just ended."""
     hint = resume_hint(agent)
     if hint is not None:
-        print(f"\nresume this session: {hint}\n")
+        _print_resume(hint)
+
+
+def _report_app_resume(app: ZettCodeApp) -> None:
+    if (foreground := app.foreground_session) is not None:
+        _print_resume(resume_command(foreground.id, foreground.workspace))
+    elif app.native_session_visible:
+        report_resume(app.agent)
+
+
+def _print_resume(command: str) -> None:
+    print(f"\nresume this session: {command}\n")
 
 
 def resolve_config(argv: list[str] | None = None, *, require_models: bool = False) -> ZettCodeConfig:
@@ -621,8 +672,7 @@ async def async_main(
     from zettcode.app.agent.agent import TerminalAgent
     from zettcode.tui import DARK
 
-    if resume is not None and not session_exists(config, resume):
-        raise SystemExit(f"zettcode: no session {resume} in {config.store}")
+    foreground = _resolve_resume(config, resume)
     agent = TerminalAgent.preview(config, shared=shared)
     chosen = chosen_theme(agent)
     theme = chosen if chosen is not None else DARK
@@ -630,7 +680,7 @@ async def async_main(
         agent.runtime.approve_all_shell_commands()
     app = ZettCodeApp(agent, theme=theme, auto_theme=chosen is None, fresh_session=resume is None)
     if resume is not None:
-        app.restore_session(resume)
+        _restore_cli_session(app, resume, foreground)
     if dry_run:
         # Nothing is printed: a profiler's own output is the report, and a line
         # of ours would only mix into it.
@@ -643,7 +693,7 @@ async def async_main(
         await app.run()
     finally:
         await agent.aclose()
-        report_resume(agent)
+        _report_app_resume(app)
 
 
 def _name_process() -> None:
@@ -685,8 +735,7 @@ def build_application(options: Options, *, terminal: TuiApp | None = None) -> Ze
     from zettcode.tui import DARK
 
     config = resolve_config(require_models=False)
-    if options.resume is not None and not session_exists(config, options.resume):
-        raise SystemExit(f"zettcode: no session {options.resume} in {config.store}")
+    foreground = _resolve_resume(config, options.resume)
     from zettcode.engine.plugins.services import PLUGIN_CLI
 
     shared = {PLUGIN_CLI: options.plugin_arguments} if options.plugin_arguments else None
@@ -708,7 +757,7 @@ def build_application(options: Options, *, terminal: TuiApp | None = None) -> Ze
                 # none, the terminal chooses and the running app already has its answer.
                 return terminal.width, chosen if chosen is not None else terminal.theme
 
-        app.restore_session(options.resume, window=window)
+        _restore_cli_session(app, options.resume, foreground, window=window)
     return app
 
 
@@ -890,7 +939,7 @@ async def launch(options: Options) -> None:
         tui.exit()
         await asyncio.gather(running, return_exceptions=True)
         logger.info("cli.stop", extra={"session": session_id()})
-    report_resume(app.agent)
+    _report_app_resume(app)
 
 
 def freeze_heap() -> None:
