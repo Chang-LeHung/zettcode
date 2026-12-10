@@ -2,25 +2,79 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
+from datetime import datetime, timezone
+from heapq import nlargest
+from json import JSONDecodeError
 from pathlib import Path
-from uuid import uuid4
+from uuid import UUID, uuid4
 
-from zettcode.engine.storage.layout import claim_workspace
+from zettcode.engine.storage.layout import claim_workspace, find_workspace
 from zettcode.harness import AssistantText, HarnessUnavailable, OpenOptions, Prompt, ToolCall, ToolOutcome, TurnEnd
 
 from .errors import ConfigurationError, SessionLockedError, SessionNotFoundError
-from .external_history import ExternalHistory
+from .external_history import ExternalHistory, HistoryPage
 from .external_turn import read_external_turn
 from .harnesses import external_backends
+from .types import SessionInfo
+
+
+def _workspace_folder(workspace: Path) -> Path:
+    from zettcode.daemon.state import Registry
+
+    return find_workspace(Registry().root / "external-history", workspace)
 
 
 def _journal(workspace: Path, session_id: str) -> ExternalHistory:
-    from zettcode.daemon.external import history_for
-    from zettcode.daemon.state import Registry
+    if not _is_uuid(session_id):
+        raise SessionNotFoundError(f"No interactive external session {session_id} in this workspace")
+    return ExternalHistory((_workspace_folder(workspace) / session_id / "events.jsonl").absolute())
 
-    return history_for(Registry(), str(workspace), session_id)
+
+def _is_uuid(value: str) -> bool:
+    try:
+        return str(UUID(value)) == value
+    except ValueError:
+        return False
+
+
+@dataclass(frozen=True, slots=True)
+class ForegroundSessionInfo(SessionInfo):
+    """A local interactive session in a picker; ``harness`` is its saved harness ID."""
+
+    harness: str
+    model: str
+
+
+def list_foreground_sessions(workspace: Path, *, limit: int = 20) -> list[ForegroundSessionInfo]:
+    """List the newest interactive journals in this workspace without reading turns or loading adapters."""
+    folder = _workspace_folder(workspace)
+    if not folder.is_dir():
+        return []
+
+    def summaries() -> Iterator[ForegroundSessionInfo]:
+        for directory in folder.iterdir():
+            session_id = directory.name
+            if not _is_uuid(session_id):
+                continue
+            journal = ExternalHistory(directory / "events.jsonl")
+            try:
+                session = ForegroundSession._read_journal(workspace, session_id, journal)
+                stat = journal.path.stat()
+                yield ForegroundSessionInfo(
+                    session.id,
+                    None,
+                    # On platforms without birth time, creation is only a best-effort estimate.
+                    datetime.fromtimestamp(getattr(stat, "st_birthtime", stat.st_ctime), timezone.utc),
+                    datetime.fromtimestamp(stat.st_mtime, timezone.utc),
+                    session.harness,
+                    session.model,
+                )
+            except (OSError, ValueError, TypeError, ConfigurationError, SessionNotFoundError):
+                continue  # missing or invalid metadata must not hide the other sessions
+
+    return nlargest(limit, summaries(), key=lambda info: (info.updated_at, info.id))
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,11 +115,32 @@ class ForegroundSession:
     def read(cls, workspace: Path, session_id: str) -> ForegroundSession:
         """Read a binding by local ID; a daemon journal is not a foreground session."""
         workspace = workspace.expanduser().resolve()
-        journal = _journal(workspace, session_id)
-        if not journal.path.is_file() or (binding := journal.foreground_binding()) is None or binding[0] != session_id:
-            raise SessionNotFoundError(f"No interactive external session {session_id} in this workspace")
+        return cls._read_journal(workspace, session_id, _journal(workspace, session_id))
+
+    @classmethod
+    def _read_journal(cls, workspace: Path, session_id: str, journal: ExternalHistory) -> ForegroundSession:
+        missing = f"No interactive external session {session_id} in this workspace"
+        try:
+            binding = journal.foreground_binding() if journal.path.is_file() else None
+        except FileNotFoundError as error:
+            raise ConfigurationError(f"Missing metadata for external session {session_id}") from error
+        except (JSONDecodeError, UnicodeError, TypeError) as error:
+            raise ConfigurationError(f"Cannot read metadata for external session {session_id}: {error}") from error
+        if binding is None or binding[0] != session_id:
+            raise SessionNotFoundError(missing)
         _, harness, model = binding
         return cls(workspace, session_id, harness, model)
+
+    def history(self, *, before: int | None = None, limit: int = 50) -> HistoryPage:
+        """Read a page of local visible events without opening the harness or taking a writer lock."""
+        if self.read(self.workspace, self.id) != self:
+            raise ConfigurationError("The requested harness or model does not match the saved session")
+        try:
+            return _journal(self.workspace, self.id).page(
+                session_id=self.id, harness=self.harness, before=before, limit=limit
+            )
+        except (JSONDecodeError, UnicodeError, TypeError, OSError) as error:
+            raise ConfigurationError(f"Cannot read history for external session {self.id}: {error}") from error
 
     async def prompt(
         self,

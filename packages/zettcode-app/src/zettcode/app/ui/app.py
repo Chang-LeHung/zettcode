@@ -131,7 +131,7 @@ from .widgets import (
 logger = logging.getLogger("zettcode.terminal")
 
 # Do not run native prompt commands through an external conversation.
-FOREGROUND_COMMANDS = frozenset({"/help", "/hub", "/model", "/new"})
+FOREGROUND_COMMANDS = frozenset({"/help", "/hub", "/model", "/new", "/resume"})
 
 
 # The contract is last on purpose: the mixins above implement its methods and must be found first.
@@ -1194,7 +1194,10 @@ class ZettCodeApp(
             if command:
                 chosen, _ = self._lookup(value)
                 if chosen is None or chosen.name not in FOREGROUND_COMMANDS:
-                    self.flash(f"This command is not available with {choice.title}. Use /new to leave.", level="error")
+                    self.flash(
+                        f"This command is not available with {choice.title}. Use /new or /resume to leave.",
+                        level="error",
+                    )
                     return False
             else:
                 return self._submit_foreground(value)
@@ -1650,7 +1653,8 @@ class ZettCodeApp(
 
     def _refresh_tasks(self) -> None:
         """Mirror the agent's current plan into the panel above the composer."""
-        if self.panel.set_tasks(plan_rows(self.client.session.tasks())):
+        tasks = plan_rows(self.client.session.tasks()) if self.native_session_visible else ()
+        if self.panel.set_tasks(tasks):
             self.app.request_layout()
 
     async def _run_command(self, value: str) -> None:

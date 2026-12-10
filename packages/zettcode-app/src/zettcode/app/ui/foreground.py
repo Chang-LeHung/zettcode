@@ -38,6 +38,15 @@ def foreground_choices() -> tuple[ForegroundChoice, ...]:
     )
 
 
+def saved_choice(harness: str, model: str) -> ForegroundChoice:
+    """Display a saved binding even when its catalog or model is gone."""
+    backend = external_backends().get(harness)
+    if backend is None:
+        return ForegroundChoice(harness, harness, model, model)
+    label = next((item.label for item in backend.descriptor.models if item.id == model), model)
+    return ForegroundChoice(harness, backend.title, model, label)
+
+
 def draw_event(transcript: Transcript, event: AssistantText | ToolCall | ToolOutcome) -> None:
     """Draw visible harness events without projecting them as native provider events."""
     from zettcode.harness import AssistantText, ToolCall

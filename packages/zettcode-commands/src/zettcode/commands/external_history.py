@@ -3,14 +3,13 @@
 from __future__ import annotations
 
 import asyncio
-import json
 from collections.abc import Awaitable, Callable, Sequence
 from typing import TYPE_CHECKING
 
+from zettcode.app.agent.conversation.external_replay import replay_external
 from zettcode.app.agent.conversation.transcript import Transcript
 from zettcode.app.ui.widgets.transcript import TranscriptView
 from zettcode.plugin_api.entries import EntryStatus, ToolEntry
-from zettcode.sdk.external_history import ASSISTANT, LEGACY_TOOL, TOOL_CALL, TOOL_RESULT, TURN_END, USER
 from zettcode.sdk.history import NativeHistory
 from zettcode.sdk.relay import relayed_of
 from zettcode.sdk.types import IncomingMessage
@@ -44,49 +43,6 @@ def _native(transcript: Transcript, messages: Sequence[Message]) -> None:
             transcript.complete_tool(message.tool_call_id, text, status=status, wait=False)
         elif message.role == "summary":
             transcript.notice(f"Compaction summary: {text}")
-
-
-def _external(transcript: Transcript, events: Sequence[HistoryEvent], *, has_older: bool) -> None:
-    def call_key(event: HistoryEvent) -> str:
-        return f"{event.turn}:{event.payload.get('call_id')}"
-
-    calls = {call_key(event) for event in events if event.kind == TOOL_CALL}
-    assistant_turns = {event.turn for event in events if event.kind == ASSISTANT}
-    arguments: dict[str, str] = {}
-    for event in events:
-        data = event.payload
-        call = call_key(event)
-        if event.kind == USER:
-            text = str(data.get("text", "")) + ("\n[Image attachments]" if data.get("images") else "")
-            transcript.user_message(f"{data.get('sender') or 'User'}: {text}")
-        elif event.kind == ASSISTANT:
-            transcript.append_answer(str(data.get("text", "")))
-        elif event.kind == TOOL_CALL:
-            args = data.get("arguments")
-            arguments[call] = json.dumps(args, ensure_ascii=False, indent=2)
-            transcript.start_tool(call, str(data.get("name", "Tool")), {})
-        elif event.kind == TOOL_RESULT:
-            status = EntryStatus.FAILED if data.get("error") else EntryStatus.COMPLETED
-            text = str(data.get("text") or "(no text)")
-            if call not in calls:
-                transcript.start_tool(call, "Tool result", {})  # the call may be on an older page
-            body = f"Arguments: {arguments.pop(call)}\n\n{text}" if call in arguments else text
-            transcript.complete_tool(call, body, status=status, wait=False)
-        elif event.kind == LEGACY_TOOL:
-            transcript.notice(f"{data.get('name')} (older record; no details)")
-        elif event.kind == TURN_END:
-            if data.get("interrupted"):
-                transcript.notice("Interrupted")
-            elif error := data.get("error"):
-                transcript.error(str(error))
-            # At a partial turn boundary an older page may already contain the answer text.
-            elif event.turn not in assistant_turns and not (has_older and event.turn == events[0].turn):
-                if answer := data.get("text"):
-                    transcript.append_answer(str(answer))
-    for call, args in arguments.items():
-        transcript.complete_tool(
-            call, f"Result not confirmed\nArguments: {args}", status=EntryStatus.SKIPPED, wait=False
-        )
 
 
 class HistoryView(Widget):
@@ -140,7 +96,7 @@ class HistoryView(Widget):
                 self.older = batch.older
                 self.view.clear_selection()
                 self.transcript.clear()
-                _external(self.transcript, self.events, has_older=self.older is not None)
+                replay_external(self.transcript, self.events, has_older=self.older is not None)
                 for entry in self.transcript.entries:
                     if isinstance(entry, ToolEntry) and entry.call_id in expanded:
                         self.transcript.toggle(entry.id)
