@@ -4,6 +4,7 @@ import pytest
 
 from zettcode.tui import Markdown, MarkdownView
 from zettcode.tui.testing import Harness
+from zettcode.tui.widgets._math import render_formula
 from zettcode.tui.widgets.markdown import inline_markdown, render_markdown, stable_cut
 
 
@@ -269,6 +270,55 @@ def test_review_regressions():
     assert _lines(r"\(x\)'s value") == ["x's value"]
     assert _lines(r"array \( index **bold** here") == [r"array \( index bold here"]
     assert _lines(r"\[x _i_") == [r"\[x _i_"]
+
+
+@pytest.mark.parametrize(
+    ("body", "labels"),
+    [
+        (
+            r"L=-\frac{1}{G}\sum_{i=1}^{G}A_i\underbrace{\sum_t \log \pi_\theta(y_{i,t}\mid x,y_{i,<t})}"
+            r"_{\text{这条回答的序列对数概率}}",
+            ("这条回答的序列对数概率",),
+        ),
+        (
+            r"L_{\text{PPO}}=\underbrace{-\min(\rho A,\ \mathrm{clip}(\rho)A)}_{\text{策略}}\;+\;"
+            r"c_1\underbrace{\big(V_\phi(s)-\hat R\big)^2}_{\text{评论家}}\;-\;"
+            r"c_2\underbrace{H(\pi)}_{\text{熵}}",
+            ("策略", "评论家", "熵"),
+        ),
+    ],
+)
+def test_annotated_losses_render_at_wide_and_narrow_widths(body, labels):
+    source = f"$${body}$$"
+    wide = _lines(source, width=120)
+    assert sum(row.count("┬") for row in wide) == len(labels)
+    assert all(any(label in row for row in wide) for label in labels)
+
+    inline = "".join(span.text for span in inline_markdown(f"${body}$"))
+    assert "\\" not in inline
+    assert all(f"[{label}]" in inline for label in labels)
+    assert render_formula(body, width=16) == (inline,)
+    assert all(line.width <= 16 for line in render_markdown(source, 16))
+
+
+def test_underbrace_stays_below_a_fraction_and_centers_a_wide_label():
+    assert _lines(r"$$\underbrace{\frac{a}{b}}_{\text{宽注}}+c$$") == [" a", " ─  +c", " b", "╰┬╯", "宽注"]
+    assert _lines(r"$$\underbrace{x}$$") == [" x", "╰┬╯"]
+    assert _lines(r"$$\underbrace{x}_{\text{未关闭}$$") == [r"$$\underbrace{x}_{\text{未关闭}$$"]
+
+
+@pytest.mark.parametrize("marker", ["^", "_"])
+def test_overbrace_keeps_its_label_above_the_body(marker):
+    body = rf"\overbrace{{a+b}} {marker}{{\text{{和}}}}-c"
+    assert _lines(f"$${body}$$") == ["和", "╭┴╮", "a+b-c"]
+    assert _lines(f"${body}$") == ["(a+b) [和]-c"]
+    assert _lines(f"$${body.replace('overbrace', 'underbrace')}$$") == ["a+b-c", "╰┬╯", "和"]
+
+
+@pytest.mark.parametrize("body", [r"\underbrace{x}_a _b", r"\overbrace{x}^a_b"])
+def test_multiple_brace_labels_preserve_source(body):
+    source = f"$${body}$$"
+    assert _lines(source) == [source]
 
 
 def test_unsupported_text_command_keeps_the_formula_literal():

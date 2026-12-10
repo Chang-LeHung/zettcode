@@ -240,6 +240,25 @@ def _center(row: str, width: int) -> str:
     return " " * ((width - display_width(row)) // 2) + row
 
 
+def _brace(part: _Part, label: str | None, *, above: bool) -> _Part:
+    # The brace spans the expression, not its label. A wide label reserves
+    # columns in the enclosing box so it cannot collide with the next term.
+    span = max(3, part.box.width)
+    left, point, right = "╭┴╮" if above else "╰┬╯"
+    tip = (span - 1) // 2
+    mark = left + RULE * (tip - 1) + point + RULE * (span - tip - 2) + right
+    width = max(span, display_width(label or ""))
+    body = tuple(" " * ((width - part.box.width) // 2) + row for row in part.box.rows)
+    annotation = (_center(label, width),) if label is not None else ()
+    brace = _center(mark, width)
+    if above:
+        box = _Box((*annotation, brace, *body), part.box.baseline + 1 + len(annotation))
+    else:
+        box = _Box((*body, brace, *annotation), part.box.baseline)
+    inline = f"({part.inline})" + (f" [{label}]" if label is not None else "")
+    return _Part(inline, box)
+
+
 def _attach_scripts(part: _Part, scripts: dict[str, str], *, limits: bool = False) -> _Part:
     if not scripts:
         return part
@@ -470,6 +489,22 @@ class _Parser:
             return _parenthesize(self.argument(depth), prefix)
         if token in _FONT_COMMANDS:
             return self.argument(depth)
+        if token in (r"\underbrace", r"\overbrace"):
+            part = self.argument(depth)
+            over = token == r"\overbrace"
+            after_body = self.index
+            self.skip_space()
+            if self.peek() not in ("^", "_"):
+                self.index = after_body
+                return _brace(part, None, above=over)
+            self.take()
+            label = self.argument(depth).inline
+            after_label = self.index
+            self.skip_space()
+            if self.peek() in ("^", "_"):
+                raise ValueError("multiple math brace labels")
+            self.index = after_label
+            return _brace(part, label, above=over)
         if token in _LABELED_ARROWS:
             self.skip_space()
             below = None
