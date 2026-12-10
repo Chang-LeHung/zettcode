@@ -172,6 +172,11 @@ class ZettCodeApp(
         return self._foreground_choice is None
 
     @property
+    def foreground_session(self) -> ForegroundSession | None:
+        """The saved external binding, if the visible conversation has one."""
+        return self._foreground_session
+
+    @property
     def transcript(self) -> Transcript:
         """Return the conversation as drawn."""
         return self._transcript
@@ -253,7 +258,12 @@ class ZettCodeApp(
             side_running=self._side_question_running,
         )
         self.agent.set_event_dispatcher(self.projector)
-        self.view = TranscriptView(self.transcript, theme=theme, wheel_speed=agent.runtime.config.mouse_scroll_speed)
+        self.view = TranscriptView(
+            self.transcript,
+            theme=theme,
+            wheel_speed=agent.runtime.config.mouse_scroll_speed,
+            on_scroll_above=self._load_older_foreground,
+        )
         self.composer = Composer(
             prompt=f"{PROMPT} ",
             placeholder="Ask ZettCode to do anything",
@@ -643,6 +653,9 @@ class ZettCodeApp(
 
     async def stop_background(self) -> None:
         """Release what :meth:`start_background` began, and end a request still in flight."""
+        history = self._cancel_foreground_history()
+        if history is not None:
+            await asyncio.gather(history, return_exceptions=True)
         await self._stop_messaging()
         self._stop_lock_watch()
         await self._stop_title_task()
@@ -1749,8 +1762,7 @@ class ZettCodeApp(
                         result = await command.handler(CommandContext(argument=argument, ui=self, host=self))
                     result = await self._finish_command(result)
                     if name == "/new" and self.client.session.id != previous_session:
-                        self._foreground_choice = None
-                        self._foreground_session = None
+                        self._leave_foreground()
                         self._harness_draft = True
                         self.composer._hits = None
                         self._refresh_completions()

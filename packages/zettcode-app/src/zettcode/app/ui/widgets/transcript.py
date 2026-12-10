@@ -88,6 +88,11 @@ class TranscriptSource(LineSource):
             return None
         return self.transcript.entries[self._owner(index)]
 
+    def entry_start(self, entry: Entry, width: int) -> int | None:
+        """Return the first line of this entry if it is still in the transcript."""
+        self._sync(width)
+        return next((self._starts[i] for i, item in enumerate(self.transcript.entries) if item is entry), None)
+
     def content_at(self, index: int, width: int) -> Entry | None:
         """Return the owner of a nonblank row, whether it is a heading or body text."""
         entry = self.entry_at(index, width)
@@ -197,7 +202,13 @@ class TranscriptView(ScrollView):
     """
 
     def __init__(
-        self, transcript: Transcript, *, theme: Theme, wheel_speed: float = 1.0, back_badge: bool = True
+        self,
+        transcript: Transcript,
+        *,
+        theme: Theme,
+        wheel_speed: float = 1.0,
+        back_badge: bool = True,
+        on_scroll_above: Callable[[], None] | None = None,
     ) -> None:
         """Scroll the transcript and keep its line source in sync with the theme.
 
@@ -211,6 +222,12 @@ class TranscriptView(ScrollView):
         super().__init__(self.transcript_source, follow_tail=True, selectable=True, wheel_speed=wheel_speed)
         self._fold_press: _FoldPress | None = None
         self._back_badge = back_badge
+        self._on_scroll_above = on_scroll_above
+
+    def scroll_by(self, amount: int) -> None:
+        if amount < 0 and self.top == 0 and self._on_scroll_above is not None:
+            self._on_scroll_above()
+        super().scroll_by(amount)
 
     def render(self, canvas: Canvas) -> None:
         """Refresh the source theme, then float the return badge over the rows."""
@@ -320,6 +337,13 @@ class TranscriptView(ScrollView):
         if not isinstance(event, MouseEvent):
             self._fold_press = None
             return super().handle(event, host)
+        if (
+            event.action is MouseAction.SCROLL_UP
+            and self.top == 0
+            and self.rect.contains(event.x, event.y)
+            and self._on_scroll_above is not None
+        ):
+            self._on_scroll_above()
         unmodified = not (event.shift or event.alt or event.control or event.meta)
         primary = event.button == 0 and unmodified
         primary_release = event.action is MouseAction.UP and event.button == 3 and unmodified

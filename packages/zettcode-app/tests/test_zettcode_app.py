@@ -6862,6 +6862,111 @@ async def test_resume_foreground_from_mixed_picker_and_return_to_native(tmp_path
     assert app.agent.runtime.client.models
 
 
+def _saved_foreground_pages(app, tmp_path, monkeypatch):
+    from zettcode.harness import Prompt, ToolCall, ToolOutcome
+    from zettcode.sdk import external_session
+
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    monkeypatch.setattr("zettcode.app.ui.sessions.FOREGROUND_REPLAY_LIMIT", 4)
+    session_id = "00112233-4455-6677-8899-aabbccddeeff"
+    journal = external_session._journal(app.client.workspace, session_id)
+    journal.initialize(session_id, "scripted", "fixed", foreground=True)
+    turn = journal.begin(Prompt("old question"), sender="User", via="user", group=None)
+    journal.append(turn, "end", text="old answer")
+    turn = journal.begin(Prompt("recent question"), sender="User", via="user", group=None)
+    journal.append_tool(turn, ToolCall("call", "inspect", {"path": "saved"}))
+    journal.append_tool(turn, ToolOutcome("call", "\n".join(f"result {i}" for i in range(40))))
+    journal.append(turn, "assistant", text="recent answer")
+    journal.append(turn, "end", text="recent answer")
+    return session_id
+
+
+async def test_scrolling_foreground_history_orders_pages_and_keeps_the_visible_tool(tmp_path, monkeypatch):
+    from zettcode.plugin_api.entries import ToolEntry
+
+    app = await _seeded_app(tmp_path, turns=1)
+    session_id = _saved_foreground_pages(app, tmp_path, monkeypatch)
+    await app.resume_session(session_id, allow_foreground=True)
+    harness = _harness(app)
+    harness.render()
+    tool = next(row for row in app.transcript.entries if isinstance(row, ToolEntry))
+    assert app.transcript.toggle(tool.id)
+    harness.render()
+    app.view.scroll_to(0)
+    harness.press("page_up")
+    task = app._foreground_history_task
+    assert task is not None
+    await asyncio.wait_for(task, 2)
+    assert app._foreground_history.older is None
+    assert [row.text for row in app.transcript.entries if row.kind in ("user", "answer")] == [
+        "old question",
+        "old answer",
+        "recent question",
+        "recent answer",
+    ]
+    tools = [row for row in app.transcript.entries if isinstance(row, ToolEntry)]
+    assert len(tools) == 1 and tools[0].expanded and tools[0].tool == "inspect"
+    assert app.view.transcript_source.entry_at(app.view.top, app.view.line_width) is tools[0]
+    app.view.scroll_to(0)
+    harness.press("page_up")
+    assert app._foreground_history_task is None
+
+
+@pytest.mark.parametrize("leave", ["switch", "close", None])
+async def test_foreground_page_in_flight_keeps_live_turn_or_is_discarded(tmp_path, monkeypatch, leave):
+    import threading
+
+    from zettcode.harness import AssistantText, TurnEnd
+    from zettcode.sdk.external_session import ForegroundSession
+
+    app = await _seeded_app(tmp_path, turns=1)
+    session_id = _saved_foreground_pages(app, tmp_path, monkeypatch)
+    await app.resume_session(session_id, allow_foreground=True)
+    harness = _harness(app)
+    harness.render()
+    started, release = threading.Event(), threading.Event()
+    original = ForegroundSession.history
+
+    def history(self, **kwargs):
+        if kwargs.get("before") is not None:
+            started.set()
+            assert release.wait(2)
+        return original(self, **kwargs)
+
+    async def prompt(self, prompt, *, on_event):
+        on_event(AssistantText(f"answer to {prompt.text}"))
+        return TurnEnd()
+
+    monkeypatch.setattr(ForegroundSession, "history", history)
+    monkeypatch.setattr(ForegroundSession, "prompt", prompt)
+    app.view.scroll_to(0)
+    harness.dispatch(MouseEvent(x=app.view.rect.x, y=app.view.rect.y, action=MouseAction.SCROLL_UP))
+    task = app._foreground_history_task
+    assert task is not None
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        if leave == "switch":
+            await app.resume_session("previous", allow_foreground=True)
+        elif leave == "close":
+            await app.stop_background()
+        else:
+            for question in ("first live", "second live"):
+                assert app.submit(question)
+                await asyncio.wait_for(app.task, 2)
+    finally:
+        release.set()
+    await asyncio.gather(task, return_exceptions=True)
+    texts = [getattr(row, "text", "") for row in app.transcript.entries]
+    if leave is None:
+        assert texts.count("old answer") == 1
+        for question in ("first live", "second live"):
+            assert texts.count(question) == texts.count(f"answer to {question}") == 1
+    else:
+        assert task.cancelled()
+        assert "old answer" not in texts
+        assert app.native_session_visible == (leave == "switch")
+
+
 async def test_resuming_from_the_panel_reads_the_session_off_the_event_loop(tmp_path):
     """The parse and the rebuilding of rows run on a worker, so the interface keeps turning.
 

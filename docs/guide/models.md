@@ -41,9 +41,14 @@ to choose a different model or harness, or `/resume` to switch to another saved 
 
 `/resume` lists native and interactive external sessions in the current workspace, with the harness and model on
 external rows. It does not list external daemon conversations. Choose a row or pass its full local ID to
-`/resume`. Reopening shows up to the latest 200 recorded events without starting Claude Code. Older events
-remain in the local log. Your next message uses the saved harness, model, and vendor resume handle. If the
-adapter or vendor conversation is unavailable, the message fails rather than starting a native conversation.
+`/resume`. From a shell, `zettcode --resume SESSION -w DIR` (or `zettcode resume SESSION -w DIR`) opens either
+kind of saved interactive session in that workspace. The command line requires an ID; use `/resume` inside
+ZettCode to browse. The terminal prints a command to reopen the saved session when you exit.
+
+Reopening an external session shows the latest 200 recorded events without starting Claude Code. At the top,
+scroll up again or press Page Up to load the preceding events. Loaded history stays visible in this view.
+Your next message uses the saved harness, model, and vendor resume handle. If the adapter or vendor conversation
+is unavailable, the message fails rather than starting a native conversation.
 
 Each model keeps its own token, endpoint, and window, so switching between a
 local server and a hosted one is one keystroke rather than an edit and a

@@ -54,6 +54,8 @@ class EntryLog:
         self._trim_threshold = max_entries + max(MIN_TRIM_SLACK, max_entries // TRIM_SLACK_SHARE)
         self.version = 0
         self._next_id = 1
+        # A resumed external session can explicitly load more of its saved prefix.
+        self._history_entries = 0
         # Where the current request's own rows begin: the wait row is opened
         # against the content already there, and everything above it until the
         # next request is this request's work. The animation walks this range
@@ -146,13 +148,13 @@ class EntryLog:
         per trim batch, so the amortized cost per new entry stays flat. The
         store keeps the full conversation; this bounds what is shown.
         """
-        if len(self.entries) <= self._trim_threshold:
+        start = self._history_entries
+        if len(self.entries) - start <= self._trim_threshold:
             return
-        dropped = len(self.entries) - self.max_entries
-        del self.entries[:dropped]
-        # Every index the transcript is holding on to moves with the list.
-        self._turn_from = max(0, self._turn_from - dropped)
-        self._dirty_from = 0
+        dropped = len(self.entries) - start - self.max_entries
+        del self.entries[start : start + dropped]
+        self._turn_from = max(start, self._turn_from - dropped)
+        self._touch(start)
 
     # -- finding and replacing ------------------------------------------------
     def _last(self, entry_type: type[E]) -> E | None:
@@ -166,13 +168,27 @@ class EntryLog:
     def clear(self) -> None:
         """Drop every entry, for instance when starting a new session."""
         self.entries.clear()
+        self._history_entries = 0
         self._turn_from = 0
+        self._dirty_from = 0
+        self.version += 1
+
+    def replace_history(self, entries: list[Entry]) -> None:
+        """Replace the saved prefix, preserving live entries, IDs and the current turn."""
+        previous = self._history_entries
+        for entry in entries:
+            entry.id = self._next_id
+            self._next_id += 1
+        self.entries[:previous] = entries
+        self._history_entries = len(entries)
+        self._turn_from = self._history_entries + max(0, self._turn_from - previous)
         self._dirty_from = 0
         self.version += 1
 
     def replace(self, entries: list[Entry]) -> None:
         """Replace visible entries with the chosen session's rebuilt history."""
         self.entries[:] = entries
+        self._history_entries = 0
         self._next_id = max((entry.id for entry in entries), default=0) + 1
         # A rebuilt history is all in the past: no request is open in it, so the
         # animation has no range of its own to walk.

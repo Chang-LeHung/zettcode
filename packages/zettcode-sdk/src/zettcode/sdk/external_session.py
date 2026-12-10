@@ -6,7 +6,6 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from heapq import nlargest
-from json import JSONDecodeError
 from pathlib import Path
 from uuid import UUID, uuid4
 
@@ -121,13 +120,19 @@ class ForegroundSession:
     def _read_journal(cls, workspace: Path, session_id: str, journal: ExternalHistory) -> ForegroundSession:
         missing = f"No interactive external session {session_id} in this workspace"
         try:
-            binding = journal.foreground_binding() if journal.path.is_file() else None
+            binding = journal.foreground_binding()
         except FileNotFoundError as error:
-            raise ConfigurationError(f"Missing metadata for external session {session_id}") from error
-        except (JSONDecodeError, UnicodeError, TypeError) as error:
+            if journal.path.exists():
+                raise ConfigurationError(f"Missing metadata for external session {session_id}") from error
+            raise SessionNotFoundError(missing) from error
+        except (ValueError, TypeError, OSError) as error:
             raise ConfigurationError(f"Cannot read metadata for external session {session_id}: {error}") from error
-        if binding is None or binding[0] != session_id:
+        if binding is None:
             raise SessionNotFoundError(missing)
+        if binding[0] != session_id:
+            raise ConfigurationError(f"Metadata for external session {session_id} names a different session")
+        if not journal.path.is_file():
+            raise ConfigurationError(f"Missing journal for external session {session_id}")
         _, harness, model = binding
         return cls(workspace, session_id, harness, model)
 
@@ -139,7 +144,7 @@ class ForegroundSession:
             return _journal(self.workspace, self.id).page(
                 session_id=self.id, harness=self.harness, before=before, limit=limit
             )
-        except (JSONDecodeError, UnicodeError, TypeError, OSError) as error:
+        except (ValueError, TypeError, OSError) as error:
             raise ConfigurationError(f"Cannot read history for external session {self.id}: {error}") from error
 
     async def prompt(
