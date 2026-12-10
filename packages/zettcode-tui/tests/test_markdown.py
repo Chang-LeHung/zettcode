@@ -220,6 +220,23 @@ def test_an_indent_spelled_with_entities_keeps_its_cells():
     assert display_width(lines[0].text) == display_width("  2.1 ①–⑬ 分阶段 µs 探针表")
 
 
+def test_adjacent_circled_numbers_use_portable_cells_in_prose_only():
+    source = "走了 **①&#9314;④** 三步：第 6 章；`①③④`"
+    line = render_markdown(source, 80, DARK)[0]
+
+    assert line.text == "走了 (1)(3)(4) 三步：第 6 章；①③④"
+    assert any(span.text == "(1)(3)(4)" and span.style.bold for span in line.spans)
+    assert render_markdown("第 ① 步", 80, DARK)[0].text == "第 ① 步"
+    assert render_markdown("⓪⑩⑳㉑", 80, DARK)[0].text == "(0)(10)(20)㉑"
+
+
+def test_a_table_column_is_measured_after_circled_numbers_expand():
+    lines = render_markdown("| A | B |\n| --- | --- |\n| ①③④ | X |", 30, DARK)
+
+    assert lines[1].text == "─────────   ────"
+    assert lines[2].text == "(1)(3)(4)   X"
+
+
 def test_a_table_column_is_measured_after_its_entities_decode():
     """Widths come from the visible cell, so a column of ``&nbsp;`` stays at the floor."""
     lines = render_markdown("| A | B |\n| --- | --- |\n| &nbsp; | &amp; |", 30, DARK)

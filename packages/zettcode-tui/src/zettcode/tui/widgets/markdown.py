@@ -69,6 +69,14 @@ _MAX_CODE_POINT = 0x10FFFF
 #: What a reference to no character becomes: U+FFFD, the same glyph the canvas
 #: uses for a control character it will not paint.
 _REPLACEMENT = "\ufffd"
+# Adjacent circled digits can overprint in terminal fonts: these code points
+# have ambiguous East Asian width. Give runs an ASCII spelling before layout.
+_CIRCLED_NUMBERS = re.compile(r"[\u2460-\u2473\u24ea]{2,}")
+_CIRCLED_FALLBACK = {0x24EA: "(0)", **{0x2460 + n - 1: f"({n})" for n in range(1, 21)}}
+
+
+def _prose(text: str) -> str:
+    return _CIRCLED_NUMBERS.sub(lambda match: match[0].translate(_CIRCLED_FALLBACK), decode_entities(text))
 
 
 @lru_cache(maxsize=1)
@@ -372,12 +380,12 @@ def inline_markdown(value: str, *, base: Style | None = None, theme: Theme = DAR
         cursor = 0
         for match in _ATOMIC_MARK.finditer(fragment.text):
             if match.start() > cursor:
-                revealed.append(Span(decode_entities(fragment.text[cursor : match.start()]), fragment.style))
+                revealed.append(Span(_prose(fragment.text[cursor : match.start()]), fragment.style))
             text, style = atoms[int(match.group(1))]
             revealed.append(Span(text, style if style is not None else fragment.style))
             cursor = match.end()
         if cursor < len(fragment.text):
-            revealed.append(Span(decode_entities(fragment.text[cursor:]), fragment.style))
+            revealed.append(Span(_prose(fragment.text[cursor:]), fragment.style))
     return revealed
 
 

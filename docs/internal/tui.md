@@ -369,6 +369,11 @@ and fenced blocks are not decoded, so an escape in code stays part of the
 program, and a control character spelled as an entity is stopped by the canvas
 like any other.
 
+Adjacent circled numbers from `①`–`⑳` and `⓪` within a prose run use ASCII
+`(1)(2)…` before layout to avoid glyphs that can overprint in some terminal
+fonts. A copied terminal selection uses the displayed spelling; the stored
+Markdown, literal code, and isolated circled numbers are unchanged.
+
 Terminal Markdown recognizes `$…$` and `\(…\)` inline and display formulas
 with `$$…$$` or `\[…\]`, either on a single standalone line or with separate
 opening and closing lines. A compact display does not open a streaming fence.
@@ -384,6 +389,10 @@ where possible; a display moves complex scripts to rows above or below the
 base. An outer script clears its base's existing rows, and display limits on
 sums, products, and large unions/intersections are centered on the operator.
 Binomial coefficients stack inside parentheses and use `(n choose k)` inline.
+`\underbrace` and `\overbrace` place the brace and optional label outside the
+body's rows. Either script marker can introduce the single label; the brace
+command determines which side it appears on. A wide label reserves terminal
+columns; linear notation keeps it as `(expression) [label]`.
 Inline and narrow displays use `^{…}` or `_{…}` when Unicode cannot
 represent a script. A fraction under a square root, in a script, carrying a
 script, or enclosed in a separate brace group uses linear notation.
