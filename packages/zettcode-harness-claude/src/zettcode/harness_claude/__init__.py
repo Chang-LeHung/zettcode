@@ -4,7 +4,9 @@ from __future__ import annotations
 
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
+from pathlib import Path
 from typing import Any
+from unicodedata import category
 from uuid import UUID
 
 from claude_agent_sdk import (
@@ -31,6 +33,7 @@ from zettcode.harness import (
     Conversation,
     FailureKind,
     Harness,
+    HarnessModel,
     HarnessUnavailable,
     OpenOptions,
     Prompt,
@@ -72,6 +75,55 @@ def _options(options: OpenOptions, *, session_id: str, resume: bool) -> ClaudeAg
         else {},
         allowed_tools=[f"mcp__zettcode__{spec.name}" for spec in options.tools],
     )
+
+
+def _catalog_text(value: object) -> str | None:
+    if isinstance(value, str) and value.strip() and not any(category(char).startswith("C") for char in value):
+        return value
+    return None
+
+
+async def discover_models(workspace: Path) -> tuple[HarnessModel, ...]:
+    """Read the initialization catalog; the host bounds this probe and handles fallback."""
+    client = ClaudeSDKClient(
+        options=ClaudeAgentOptions(
+            cwd=workspace,
+            setting_sources=[],
+            tools=[],
+            allowed_tools=[],
+            permission_mode="dontAsk",
+            strict_mcp_config=True,
+            extra_args={"no-session-persistence": None},
+            mcp_servers={},
+        )
+    )
+    try:
+        await client.connect()
+        info = await client.get_server_info()
+    finally:
+        await client.disconnect()
+    rows = info.get("models") if isinstance(info, dict) else None
+    if not isinstance(rows, list):
+        return ()
+    models: dict[str, HarnessModel] = {}
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        alias = _catalog_text(row.get("value"))
+        if alias is None or ":" in alias or any(char.isspace() for char in alias) or alias in models:
+            continue
+        resolved = _catalog_text(row.get("resolvedModel"))
+        display = _catalog_text(row.get("displayName"))
+        if resolved is not None:
+            effective = resolved.strip()
+            label = effective if effective == alias else f"{effective} ({alias})"
+        else:
+            # displayName can also be a marketing name or a family; it is not an effective ID.
+            label = f"{alias} (unresolved alias)"
+            if display and display.strip() != alias:
+                label = f"{display.strip()} ({alias}, unresolved alias)"
+        models[alias] = HarnessModel(alias, label)
+    return tuple(models.values())
 
 
 async def _image_prompt(prompt: Prompt) -> AsyncIterator[dict[str, Any]]:

@@ -54,7 +54,30 @@ class ModelPage(ListPage):
                 twice with different endpoints, so the whole entry is passed.
             on_cancel: Called when the user presses Escape.
         """
+
+        def select(item: ListItem) -> None:
+            if isinstance(item.value, ForegroundChoice):
+                if on_external is not None:
+                    on_external(item.value)
+            else:
+                on_select(cast(ModelInfo, item.value))
+
+        super().__init__((), title="", on_select=select, on_cancel=on_cancel)
+        self.update_choices(client, external, current=current, bound=bound)
+
+    def update_choices(
+        self,
+        client: Client,
+        external: tuple[ForegroundChoice, ...],
+        *,
+        current: ForegroundChoice | None,
+        bound: bool,
+    ) -> None:
+        """Replace the catalog, preserving the highlighted ID if it still exists."""
+        previous = self.list.current
         models = () if bound else client.models
+        if current not in external:
+            current = None
         digits = len(str(len(models) + len(external)))
         rows = [
             ListItem(
@@ -68,27 +91,30 @@ class ModelPage(ListPage):
             ListItem(
                 choice,
                 f"{index:>{digits}}. {choice.label}{' (current)' if choice == current else ''}",
-                f"{choice.title} {SEPARATOR} {'fixed for this session' if bound else 'text'}",
+                f"{choice.title} {SEPARATOR} session model" + (f" {SEPARATOR} fixed for this session" if bound else ""),
             )
             for index, choice in enumerate(external, start=len(models) + 1)
         )
-        title = "Select Model · using ZettCode harness"
+        self.title = "Select Model · using ZettCode harness"
         if external:
-            title = f"Model · bound to {external[0].title}" if bound else "Select Model · choose a harness"
+            self.title = f"Model · bound to {external[0].title}" if bound else "Select Model · choose a harness"
         selected = (
             len(models) + external.index(current)
             if current is not None and current in external
             else next((i for i, entry in enumerate(models) if entry.active), 0)
         )
 
-        def select(item: ListItem) -> None:
-            if isinstance(item.value, ForegroundChoice):
-                if on_external is not None:
-                    on_external(item.value)
+        if previous is not None:
+            value = previous.value
+            if isinstance(value, ForegroundChoice):
+                selected = next(
+                    (i for i, choice in enumerate(external, start=len(models)) if choice.argument == value.argument),
+                    selected,
+                )
             else:
-                on_select(cast(ModelInfo, item.value))
-
-        super().__init__(rows, title=title, on_select=select, on_cancel=on_cancel, selected=selected)
+                selected = next((i for i, entry in enumerate(models) if entry == value), selected)
+        self.list.set_items(rows)
+        self.list.select(selected, notify=False)
 
 
 def _subtitle(entry: ModelInfo) -> str:

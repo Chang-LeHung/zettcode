@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import sys
 from contextlib import asynccontextmanager
 from importlib.metadata import EntryPoint
@@ -80,6 +81,39 @@ async def test_a_second_installed_harness_routes_only_execution_to_its_factory(t
     options = run.Options(tmp_path, "token", harness=DESCRIPTOR.id, model="m", permission="deny")
     assert await run.serve(options) == 42
     assert loaded == [adapter]
+
+
+@pytest.mark.parametrize("result", ["live", "empty", "invalid", "error", "timeout"])
+async def test_optional_workspace_model_discovery(tmp_path, monkeypatch, result):
+    live = (HarnessModel("fable", "claude-fable-5-2 (fable)"),)
+    calls = []
+    cancelled = asyncio.Event()
+
+    async def discover(workspace):
+        calls.append(workspace)
+        if result == "live":
+            return live
+        if result == "invalid":
+            return (HarnessModel("bad:id", "Bad"),)
+        if result == "error":
+            raise OSError("CLI failed")
+        if result == "timeout":
+            try:
+                await asyncio.Future()
+            finally:
+                cancelled.set()
+        return ()
+
+    module = ModuleType("test_harness_probe")
+    module.registration = HarnessRegistration(DESCRIPTOR, lambda: pytest.fail("loaded adapter"), discover)
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(harnesses, "_MODEL_DISCOVERY_TIMEOUT", 0.05)
+    backend = harnesses.discover_harnesses([point(DESCRIPTOR.id, "test_harness_probe:registration")])[DESCRIPTOR.id]
+    assert backend.descriptor.models == DESCRIPTOR.models
+    assert not calls
+    assert await backend.discover_models(tmp_path) == ((live, False) if result == "live" else (DESCRIPTOR.models, True))
+    assert calls == [tmp_path]
+    assert cancelled.is_set() == (result == "timeout")
 
 
 def test_duplicate_reserved_and_unusable_entries_do_not_hide_other_catalogs(monkeypatch, caplog):

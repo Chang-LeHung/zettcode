@@ -371,7 +371,7 @@ class KeysMixin(ShellState):
         token = self.composer.text[self.composer.token_start() : self.composer.position]
         return item is not None and not item.final and bool(token) and item.value != token
 
-    def _refresh_completions(self) -> None:
+    def _refresh_completions(self, *, keep_selection: bool = False) -> None:
         """Mirror the composer's slash-command candidates into the menu."""
         # Nothing is offered over an entry the reader is only walking past: the menu would own
         # Up and Down from then on, and the walk through the history would stop at the first
@@ -382,6 +382,9 @@ class KeysMixin(ShellState):
         # The highlight starts on what is in force (a setting the reader is choosing among), so Enter
         # straight after the space asks for no change.
         start = next((index for index, item in enumerate(candidates) if item.current), 0)
+        previous = self.completions.current
+        if keep_selection and previous is not None:
+            start = next((index for index, item in enumerate(candidates) if item.value == previous.value), start)
         self.completions.set_items(candidates, selected=start)
         self._sync_preview()
         self.app.request_layout()

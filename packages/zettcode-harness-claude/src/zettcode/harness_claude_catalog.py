@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from zettcode.harness import Capabilities, Harness, HarnessDescriptor, HarnessModel, HarnessRegistration
 
 CLAUDE_CODE = HarnessDescriptor(
@@ -9,9 +11,9 @@ CLAUDE_CODE = HarnessDescriptor(
     title="Claude Code",
     capabilities=Capabilities(resume=True, select_model=True, interrupt_timeout=15.0),
     models=(
-        HarnessModel("sonnet", "Claude Sonnet"),
-        HarnessModel("opus", "Claude Opus"),
-        HarnessModel("haiku", "Claude Haiku"),
+        HarnessModel("sonnet", "Claude Sonnet (fallback alias)"),
+        HarnessModel("opus", "Claude Opus (fallback alias)"),
+        HarnessModel("haiku", "Claude Haiku (fallback alias)"),
     ),
 )
 
@@ -22,4 +24,10 @@ def _create_adapter() -> Harness:
     return ClaudeHarness()
 
 
-registration = HarnessRegistration(CLAUDE_CODE, _create_adapter)
+async def _discover_models(workspace: Path) -> tuple[HarnessModel, ...]:
+    from zettcode.harness_claude import discover_models
+
+    return await discover_models(workspace)
+
+
+registration = HarnessRegistration(CLAUDE_CODE, _create_adapter, _discover_models)

@@ -1,5 +1,6 @@
 """Pin the Claude adapter's resume negotiation without starting the vendor process."""
 
+import asyncio
 from unittest.mock import AsyncMock
 
 import pytest
@@ -15,7 +16,76 @@ from claude_agent_sdk import (
 )
 
 from zettcode import harness_claude
-from zettcode.harness import AssistantText, HarnessUnavailable, OpenOptions, Prompt, ToolCall, ToolOutcome, TurnEnd
+from zettcode.harness import (
+    AssistantText,
+    HarnessModel,
+    HarnessUnavailable,
+    OpenOptions,
+    Prompt,
+    ToolCall,
+    ToolOutcome,
+    TurnEnd,
+)
+
+
+async def test_discovery_is_tool_free_and_keeps_the_selectable_alias(tmp_path, monkeypatch):
+    client = AsyncMock()
+    client.get_server_info.return_value = {
+        "models": [
+            {"value": "opus", "resolvedModel": "deepseek-v4-pro[1m]", "displayName": "Opus"},
+            {"value": "sonnet", "resolvedModel": "deepseek-v4-pro[1m]", "description": "ignored"},
+            {"value": "fable", "resolvedModel": "claude-fable-5-2"},
+            {"value": "haiku", "resolvedModel": "deepseek-v4-flash"},
+            {"value": "opus", "resolvedModel": "duplicate"},
+            {"value": "custom", "resolvedModel": "\x1b[31m", "displayName": "Custom"},
+            {"value": "invalid:alias"},
+            {"value": " leading"},
+            {"value": 2},
+            None,
+        ]
+    }
+
+    def make_client(*, options):
+        assert options.cwd == tmp_path
+        assert options.setting_sources == options.tools == options.allowed_tools == []
+        assert options.mcp_servers == {}
+        assert options.strict_mcp_config and options.permission_mode == "dontAsk"
+        assert options.extra_args == {"no-session-persistence": None}
+        assert options.model is options.session_id is options.resume is None
+        return client
+
+    monkeypatch.setattr(harness_claude, "ClaudeSDKClient", make_client)
+    assert await harness_claude.discover_models(tmp_path) == (
+        HarnessModel("opus", "deepseek-v4-pro[1m] (opus)"),
+        HarnessModel("sonnet", "deepseek-v4-pro[1m] (sonnet)"),
+        HarnessModel("fable", "claude-fable-5-2 (fable)"),
+        HarnessModel("haiku", "deepseek-v4-flash (haiku)"),
+        HarnessModel("custom", "Custom (custom, unresolved alias)"),
+    )
+    client.connect.assert_awaited_once_with()
+    client.get_server_info.assert_awaited_once_with()
+    client.query.assert_not_called()
+    client.disconnect.assert_awaited_once_with()
+
+
+async def test_discovery_disconnects_on_cancelled_startup(tmp_path, monkeypatch):
+    client = AsyncMock()
+    started = asyncio.Event()
+
+    async def connect():
+        started.set()
+        await asyncio.Future()
+
+    client.connect.side_effect = connect
+    monkeypatch.setattr(harness_claude, "ClaudeSDKClient", lambda **_: client)
+    probe = asyncio.create_task(harness_claude.discover_models(tmp_path))
+    await started.wait()
+    probe.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await probe
+    client.get_server_info.assert_not_called()
+    client.disconnect.assert_awaited_once_with()
+
 
 HOST_ID = "f10fbf61-3895-480d-90ad-663a0bedaa30"
 VENDOR_ID = "1df081fc-c334-420e-ada9-98ad844ce553"

@@ -324,7 +324,7 @@ class ShellState:
     def _refuse_busy(self) -> None:
         """Tell the reader a draft cannot be taken while a request runs."""
 
-    def _refresh_completions(self) -> None:
+    def _refresh_completions(self, *, keep_selection: bool = False) -> None:
         """Mirror the composer's slash-command candidates into the menu."""
 
     def _dismiss_completions(self) -> None:

@@ -3656,7 +3656,7 @@ async def test_foreground_picker_binds_only_on_first_text_and_new_resets(monkeyp
     await command("/model GPT-4o")
     assert app.model == original
     await command("/model")
-    current = ForegroundChoice("claude-code", "Claude Code", "opus", "Claude Opus")
+    current = ForegroundChoice("claude-code", "Claude Code", "opus", "Claude Opus (fallback alias)")
     assert [item.value for item in _presented_page(app).list.items] == [current]
     harness.press("enter")
     assert app._foreground_choice == current

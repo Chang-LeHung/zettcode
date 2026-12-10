@@ -5,6 +5,8 @@ from __future__ import annotations
 import pathlib
 import sys
 
+import pytest
+
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 
 #: Where the fakes and the shared setup live, and where the other suites are: a few tests share a harness with the
@@ -17,3 +19,13 @@ for _suite in sorted((ROOT / "packages").glob("*/tests")):
 # Executed into this module, so the fixtures it defines are this conftest's and pytest collects them as usual.
 _SHARED = ROOT / "support" / "conftest.py"
 exec(compile(_SHARED.read_text(encoding="utf-8"), str(_SHARED), "exec"), globals())
+
+
+@pytest.fixture(autouse=True)
+def no_live_model_discovery(monkeypatch):
+    """A terminal test must not start a vendor process or read its settings."""
+    from zettcode.app.ui import app as app_module
+
+    original = app_module.ZettCodeApp._start_model_discovery
+    monkeypatch.setattr(app_module.ZettCodeApp, "_start_model_discovery", lambda self, *, retry=False: None)
+    return original

@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+import asyncio
 from dataclasses import dataclass
+from pathlib import Path
 from typing import TYPE_CHECKING
 
-from zettcode.sdk.harnesses import external_backends
+from zettcode.sdk.harnesses import ExternalBackend, external_backends
 
 if TYPE_CHECKING:
     from zettcode.harness import AssistantText, ToolCall, ToolOutcome
@@ -28,14 +30,33 @@ class ForegroundChoice:
         return f"{self.harness}:{self.model}"
 
 
-def foreground_choices() -> tuple[ForegroundChoice, ...]:
-    """Offer catalog models for adapters that can reopen a fixed-model conversation."""
+def _foreground_backends() -> tuple[ExternalBackend, ...]:
     return tuple(
-        ForegroundChoice(descriptor.id, descriptor.title, model.id, model.label)
-        for descriptor in (backend.descriptor for backend in external_backends().values())
-        if descriptor.capabilities.resume and descriptor.capabilities.select_model
-        for model in descriptor.models
+        backend
+        for backend in external_backends().values()
+        if backend.descriptor.capabilities.resume and backend.descriptor.capabilities.select_model
     )
+
+
+def foreground_choices() -> tuple[ForegroundChoice, ...]:
+    """Read only the static catalogs, without starting vendor discovery."""
+    return tuple(
+        ForegroundChoice(backend.descriptor.id, backend.title, model.id, model.label)
+        for backend in _foreground_backends()
+        for model in backend.descriptor.models
+    )
+
+
+async def discover_foreground_choices(workspace: Path) -> tuple[tuple[ForegroundChoice, ...], bool]:
+    """Read the catalogs and report whether any optional probe fell back."""
+    backends = _foreground_backends()
+    catalogs = await asyncio.gather(*(backend.discover_models(workspace) for backend in backends))
+    choices = tuple(
+        ForegroundChoice(backend.descriptor.id, backend.title, model.id, model.label)
+        for backend, (catalog, _) in zip(backends, catalogs, strict=True)
+        for model in catalog
+    )
+    return choices, any(fallback for _, fallback in catalogs)
 
 
 def saved_choice(harness: str, model: str) -> ForegroundChoice:
@@ -43,7 +64,11 @@ def saved_choice(harness: str, model: str) -> ForegroundChoice:
     backend = external_backends().get(harness)
     if backend is None:
         return ForegroundChoice(harness, harness, model, model)
-    label = next((item.label for item in backend.descriptor.models if item.id == model), model)
+    label = (
+        model
+        if backend.model_discovery is not None  # A fallback label is not a claim about a saved binding.
+        else next((item.label for item in backend.descriptor.models if item.id == model), model)
+    )
     return ForegroundChoice(harness, backend.title, model, label)
 
 

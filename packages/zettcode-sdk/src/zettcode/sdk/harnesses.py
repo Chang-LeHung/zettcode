@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import re
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass
 from functools import cache
 from importlib.metadata import EntryPoint, entry_points
 from math import isfinite
+from pathlib import Path
 from types import MappingProxyType
+from unicodedata import category
 
 from zettcode.harness import (
     HARNESS_ID_MAX,
@@ -25,12 +28,27 @@ from zettcode.wire import HARNESS_ZETTCODE
 ENTRY_POINT_GROUP = "zettcode.harnesses"
 _ID = re.compile(r"[a-z0-9]+(?:[-_][a-z0-9]+)*")
 _LOG = logging.getLogger(__name__)
+_MODEL_DISCOVERY_TIMEOUT = 8.0
 
 
 @dataclass(frozen=True, slots=True)
 class ExternalBackend:
     descriptor: HarnessDescriptor
     factory: Callable[[], Harness]
+    model_discovery: Callable[[Path], Awaitable[tuple[HarnessModel, ...]]] | None = None
+
+    async def discover_models(self, workspace: Path) -> tuple[tuple[HarnessModel, ...], bool]:
+        """Return the catalog and whether an optional probe fell back to static models."""
+        if self.model_discovery is None:
+            return self.descriptor.models, False
+        try:
+            models = await asyncio.wait_for(self.model_discovery(workspace), _MODEL_DISCOVERY_TIMEOUT)
+            if models and _valid_models(models):
+                return models, False
+            _LOG.debug("Model discovery returned no usable models for harness %s", self.descriptor.id)
+        except Exception:  # noqa: BLE001 - discovery is optional; never log vendor metadata or errors
+            _LOG.debug("Model discovery failed for harness %s", self.descriptor.id)
+        return self.descriptor.models, True
 
     @property
     def title(self) -> str:
@@ -69,21 +87,28 @@ def _descriptor_matches(descriptor: HarnessDescriptor, name: str) -> bool:
         or type(capabilities.select_model) is not bool
         or (capabilities.interrupt_timeout is not None and not _positive_timeout(capabilities.interrupt_timeout))
         or not _positive_timeout(descriptor.startup_timeout)
-        or not isinstance(descriptor.models, tuple)
         or (descriptor.models and not capabilities.select_model)
     ):
         return False
+    return _valid_models(descriptor.models)
+
+
+def _valid_models(models: object) -> bool:
+    if not isinstance(models, tuple):
+        return False
+    # Catalog labels are drawn in the terminal; do not trust control or format characters.
     seen: set[str] = set()
-    for model in descriptor.models:
+    for model in models:
         if (
             not isinstance(model, HarnessModel)
             or not isinstance(model.id, str)
             or not model.id
             or ":" in model.id
-            or any(character.isspace() for character in model.id)
+            or any(character.isspace() or category(character).startswith("C") for character in model.id)
             or model.id in seen
             or not isinstance(model.label, str)
             or not model.label.strip()
+            or any(category(character).startswith("C") for character in model.label)
         ):
             return False
         seen.add(model.id)
@@ -107,9 +132,16 @@ def discover_harnesses(points: Iterable[EntryPoint]) -> dict[str, ExternalBacken
                 not isinstance(registration, HarnessRegistration)
                 or not callable(registration.factory)
                 or not _descriptor_matches(registration.descriptor, name)
+                or (
+                    registration.discover_models is not None
+                    and (
+                        not callable(registration.discover_models)
+                        or not registration.descriptor.capabilities.select_model
+                    )
+                )
             ):
                 raise TypeError("invalid harness registration")
-            found[name] = ExternalBackend(registration.descriptor, registration.factory)
+            found[name] = ExternalBackend(registration.descriptor, registration.factory, registration.discover_models)
         except Exception as error:  # noqa: BLE001 - one broken package must not hide the other catalogs
             _LOG.warning("Ignoring unusable harness entry point %r: %s", name, error)
     return found

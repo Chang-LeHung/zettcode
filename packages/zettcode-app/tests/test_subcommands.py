@@ -272,7 +272,11 @@ async def test_model_enter_distinguishes_native_and_claude_and_keeps_the_bound_a
 
     await enter("/model")
     external = [item for item in _presented_page(app).list.items if isinstance(item.value, ForegroundChoice)]
-    assert [item.label for item in external] == ["5. Claude Sonnet", "6. Claude Opus", "7. Claude Haiku"]
+    assert [item.label for item in external] == [
+        "5. Claude Sonnet (fallback alias)",
+        "6. Claude Opus (fallback alias)",
+        "7. Claude Haiku (fallback alias)",
+    ]
     assert all("Claude Code" in item.description for item in external)
     harness.press("escape")
 
@@ -286,7 +290,11 @@ async def test_model_enter_distinguishes_native_and_claude_and_keeps_the_bound_a
         "claude-code:opus",
         "claude-code:haiku",
     ]
-    assert [item.display for item in app.completions.items[-3:]] == ["Claude Sonnet", "Claude Opus", "Claude Haiku"]
+    assert [item.display for item in app.completions.items[-3:]] == [
+        "Claude Sonnet (fallback alias)",
+        "Claude Opus (fallback alias)",
+        "Claude Haiku (fallback alias)",
+    ]
     assert all("Claude Code" in item.description for item in app.completions.items[-3:])
     app.composer.clear()
     harness.write("/model claude-code:o")
@@ -315,7 +323,7 @@ async def test_model_enter_distinguishes_native_and_claude_and_keeps_the_bound_a
 
     harness.write("/model ")
     assert values(app.completions.items) == ["claude-code:opus"]
-    assert app.completions.current.display == "Claude Opus"
+    assert app.completions.current.display == "Claude Opus (fallback alias)"
     assert app.completions.current.current
     assert "fixed for this session" in app.completions.current.description
     count = len(app.transcript.entries)
@@ -329,8 +337,108 @@ async def test_model_enter_distinguishes_native_and_claude_and_keeps_the_bound_a
     assert app._foreground_choice is choice and app._foreground_session is session
     assert app.agent.active_model.model == "local:latest"
     await enter("/model")
-    assert [item.label for item in _presented_page(app).list.items] == ["1. Claude Opus (current)"]
+    assert [item.label for item in _presented_page(app).list.items] == ["1. Claude Opus (fallback alias) (current)"]
     assert calls == [True]
+
+
+@pytest.mark.parametrize("binding", ["picker", "removed", "bound", "inline"])
+async def test_model_catalog_updates_once_without_changing_bound_sessions(
+    monkeypatch, no_live_model_discovery, binding
+):
+    monkeypatch.setattr(app_module.ZettCodeApp, "_start_model_discovery", no_live_model_discovery)
+    release = asyncio.Event()
+    calls = []
+    live = (
+        ForegroundChoice("claude-code", "Claude Code", "fable", "claude-fable-5-2 (fable)"),
+        ForegroundChoice("claude-code", "Claude Code", "opus", "deepseek-v4-pro[1m] (opus)"),
+    )
+
+    async def discover(workspace):
+        calls.append(workspace)
+        await release.wait()
+        return live, False
+
+    class External:
+        async def prompt(self, prompt, *, on_event):
+            return TurnEnd("external answer")
+
+    opened = []
+
+    def create(workspace, backend, model):
+        opened.append((backend, model))
+        return External()
+
+    monkeypatch.setattr(app_module, "discover_foreground_choices", discover)
+    monkeypatch.setattr(ForegroundSession, "create", create)
+    app = build_app(fresh_session=True)
+    terminal = _harness(app)
+    if binding == "picker":
+        assert app.submit("/model")
+        await asyncio.wait_for(app.task, 2)
+        page = _presented_page(app)
+        page.list.select(
+            next(i for i, row in enumerate(page.list.items) if getattr(row.value, "model", None) == "opus")
+        )
+        assert "fallback alias" in page.list.current.label
+    elif binding == "inline":
+        terminal.write("/model claude-code:o")
+        assert app.completions.current.value == "claude-code:opus"
+    else:
+        assert app.submit("/model claude-code:haiku")
+        await asyncio.wait_for(app.task, 2)
+        if binding == "bound":
+            assert app.submit("first")
+            await asyncio.wait_for(app.task, 2)
+    release.set()
+    await asyncio.wait_for(app._foreground_catalog_task, 2)
+    if binding == "picker":
+        assert page.list.current.value == live[1]
+        terminal.press("enter")
+        assert app._foreground_choice == live[1]
+        assert app.submit("first")
+        await asyncio.wait_for(app.task, 2)
+        assert opened == [("claude-code", "opus")]
+    elif binding == "removed":
+        assert app.submit("do not reroute this") is False
+        assert "no longer offered" in app._flash_text()
+        assert not opened
+    elif binding == "bound":
+        assert app._foreground_choice.model == "haiku"
+        assert opened == [("claude-code", "haiku")]
+    else:
+        assert app.completions.current.display == live[1].label
+        app.composer.clear()
+    terminal.write("/model ")
+    expected = [app._foreground_choice.argument] if not app._harness_draft else [choice.argument for choice in live]
+    assert [item.value for item in app.completions.items if item.value.startswith("claude-code:")] == expected
+    assert calls == [app.client.workspace]
+
+
+async def test_failed_model_discovery_only_retries_on_explicit_picker_open(monkeypatch, no_live_model_discovery):
+    monkeypatch.setattr(app_module.ZettCodeApp, "_start_model_discovery", no_live_model_discovery)
+    app = build_app(fresh_session=True)
+    terminal = _harness(app)
+    calls = []
+    live = (ForegroundChoice("claude-code", "Claude Code", "opus", "Reported model (opus)"),)
+
+    async def discover(workspace):
+        calls.append(workspace)
+        return (app._foreground_catalog, True) if len(calls) == 1 else (live, False)
+
+    monkeypatch.setattr(app_module, "discover_foreground_choices", discover)
+    terminal.write("/model ")
+    await asyncio.wait_for(app._foreground_catalog_task, 2)
+    first = app._foreground_catalog_task
+    terminal.write("claude-code:o")
+    assert app._foreground_catalog_task is first
+    assert len(calls) == 1
+    app.composer.clear()
+    assert app.submit("/model")
+    await asyncio.wait_for(app.task, 2)
+    await asyncio.wait_for(app._foreground_catalog_task, 2)
+    assert app._foreground_catalog_task is not first
+    assert calls == [app.client.workspace] * 2
+    assert live[0] in [item.value for item in _presented_page(app).list.items]
 
 
 async def test_second_harness_model_picker_uses_entry_point_metadata_only(monkeypatch):
