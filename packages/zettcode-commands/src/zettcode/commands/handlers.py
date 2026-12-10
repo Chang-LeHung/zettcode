@@ -113,26 +113,41 @@ class SessionCommands(TuiPlugin):
     async def resume(self, context: CommandContext) -> CommandResult:
         """Open the stored sessions with what each holds, or resume the one named in the argument.
 
-        The picker is a widget, so the command needs the shell; the agent owns the stored sessions and the
-        totals beside them. The same call opens the session `--resume` names on the command line. A store whose
-        totals cannot be read still lists its sessions, only without the figures.
+        The shell opens the chosen session; the SDK reads both stores and supplies totals for the native rows.
+        A store whose totals cannot be read still lists its sessions, only without the figures.
         """
         host = context.require_host()
         if context.argument:
-            await host.resume_session(context.argument)
+            await host.resume_session(context.argument, allow_foreground=True)
             return CommandResult(notification=f"resumed session {context.argument[:8]}", relayout=True)
         from zettcode.app.ui.widgets import SessionsPage
+        from zettcode.sdk.external_session import ForegroundSessionInfo, list_foreground_sessions
+        from zettcode.sdk.harnesses import external_backends
 
-        sessions = await host.client.sessions.list(limit=RESUME_LIMIT)
+        def read_external() -> list[ForegroundSessionInfo]:
+            rows = list_foreground_sessions(host.client.workspace, limit=RESUME_LIMIT)
+            if rows:
+                external_backends()  # Warm the label catalog off the UI loop, without opening an adapter.
+            return rows
+
+        native = await host.client.sessions.list(limit=RESUME_LIMIT)
+        external = await asyncio.to_thread(read_external)
+        sessions = sorted([*native, *external], key=lambda session: session.updated_at, reverse=True)[:RESUME_LIMIT]
         if not sessions:
             return CommandResult(message="No persisted sessions.")
+        native_ids = [session.id for session in sessions if not isinstance(session, ForegroundSessionInfo)]
         try:
-            found = await host.client.session_stats([session.id for session in sessions])
+            found = await host.client.session_stats(native_ids) if native_ids else []
             stats = {item.id: item for item in found}
         except Exception as error:  # noqa: BLE001 - the figures are a courtesy; a list without them is still a list
             context.ui.notice(f"Session totals unavailable: {error}")
             stats = None
-        page = SessionsPage(sessions, stats=stats, on_select=host.select_session, on_cancel=host.close_page)
+        page = SessionsPage(
+            sessions,
+            stats=stats,
+            on_select=lambda session_id: host.select_session(session_id, allow_foreground=True),
+            on_cancel=host.close_page,
+        )
         return CommandResult(widget=_panel(page, rows=RESUME_ROWS))
 
     async def continue_(self, context: CommandContext) -> CommandResult:

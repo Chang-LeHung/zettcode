@@ -7,6 +7,7 @@ import base64
 import sys
 import threading
 import time
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, fields, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -6764,6 +6765,101 @@ async def _seeded_app(tmp_path, turns: int = 30) -> ZettCodeApp:
     app.agent.runtime.persistence.store = store
     app.agent.runtime.persistence.sessions = await store.list_sessions()
     return app
+
+
+@pytest.mark.parametrize("installed", [True, False])
+async def test_resume_foreground_from_mixed_picker_and_return_to_native(tmp_path, monkeypatch, installed):
+    from zettcode.harness import AssistantText, Capabilities, Conversation, Harness, HarnessDescriptor, Prompt, TurnEnd
+    from zettcode.sdk import external_session
+    from zettcode.sdk.external_session import ForegroundSession
+    from zettcode.sdk.harnesses import ExternalBackend
+
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    app = await _seeded_app(tmp_path / "native", turns=1)
+    harness = _harness(app)
+    workspace = app.client.workspace
+    session_id = "00112233-4455-6677-8899-aabbccddeeff"
+    daemon_id = "00112233-4455-6677-8899-aabbccddeeee"
+    journal = external_session._journal(workspace, session_id)
+    journal.initialize(session_id, "scripted", "fixed", foreground=True)
+    journal.set_resume_handle("saved-vendor-handle")
+    turn = journal.begin(Prompt("previous external question"), sender="User", via="user", group=None)
+    journal.append(turn, "end", text="previous external answer")
+    daemon = external_session._journal(workspace, daemon_id)
+    daemon.initialize(daemon_id, "scripted", "fixed")
+    calls = []
+
+    class ScriptedConversation(Conversation):
+        resume_handle = "saved-vendor-handle"
+
+        async def turn(self, prompt):
+            calls.append(prompt.text)
+            yield AssistantText("fresh external reply")
+            yield TurnEnd()
+
+    class ScriptedHarness(Harness):
+        id = "scripted"
+        title = "Scripted"
+        capabilities = Capabilities(resume=True, select_model=True)
+
+        @asynccontextmanager
+        async def open(self, options):
+            calls.append((options.model, options.resuming, options.resume_handle))
+            yield ScriptedConversation()
+
+    def load():
+        calls.append("load")
+        return ScriptedHarness()
+
+    descriptor = HarnessDescriptor("scripted", "Scripted", ScriptedHarness.capabilities)
+    backends = {"scripted": ExternalBackend(descriptor, load)} if installed else {}
+    monkeypatch.setattr(external_session, "external_backends", lambda: backends)
+
+    async def submit(line):
+        assert app.submit(line)
+        await asyncio.wait_for(app.task, 2)
+
+    await submit("/resume")
+    page = _sessions_page(app)
+    assert {item.value for item in page.list.items} == {"previous", session_id}
+    assert any("scripted" in item.label for item in page.list.items if item.value == session_id)
+    harness.render()
+    page.list.select(next(index for index, item in enumerate(page.list.items) if item.value == session_id))
+    harness.press("enter")
+    await asyncio.wait_for(app.task, 2)
+    assert not calls
+    assert not app.native_session_visible
+    assert app._foreground_session == ForegroundSession.read(workspace, session_id)
+    assert [entry.text for entry in app.transcript.entries] == [
+        "previous external question",
+        "previous external answer",
+    ]
+    assert app.submit("/compact") is False
+    assert app.submit("/continue") is False
+    await submit("/resume missing")
+    assert not app.native_session_visible
+    await submit(f"/resume {session_id}")
+    assert not calls
+    await submit("next question")
+    assert not app.agent.runtime.client.models
+    if installed:
+        assert calls == ["load", ("fixed", True, "saved-vendor-handle"), "next question"]
+        assert any(entry.text == "fresh external reply" for entry in app.transcript.entries)
+    else:
+        assert not calls
+        assert any("Unknown external harness: scripted" in entry.text for entry in app.transcript.entries)
+    await submit("/resume")
+    page = _sessions_page(app)
+    harness.render()
+    page.list.select(next(index for index, item in enumerate(page.list.items) if item.value == "previous"))
+    harness.press("enter")
+    await asyncio.wait_for(app.task, 2)
+    assert app.native_session_visible
+    assert app._foreground_session is None
+    assert app.client.session.id == "previous"
+    assert any(entry.text == "answer 0" for entry in app.transcript.entries)
+    await submit("back to native")
+    assert app.agent.runtime.client.models
 
 
 async def test_resuming_from_the_panel_reads_the_session_off_the_event_loop(tmp_path):

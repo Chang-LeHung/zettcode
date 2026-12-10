@@ -95,6 +95,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only, so the imports stay la
     from zettcode.prompt import PromptPart
     from zettcode.sdk.client import Client
     from zettcode.sdk.events import QuestionAsked
+    from zettcode.sdk.external_session import ForegroundSession
     from zettcode.sdk.types import ModelInfo, Usage
     from zettcode.tui import CompletionPopup, StatusBar, Theme, TuiApp
     from zettcode.update import UpdateState
@@ -193,6 +194,7 @@ class ShellState:
     #: An empty conversation can still choose its harness. An external choice never changes the native client.
     _harness_draft: bool
     _foreground_choice: ForegroundChoice | None
+    _foreground_session: ForegroundSession | None
     #: Whether a turn or a command is in flight.
     _busy: bool
     #: When the garbage collector may run: while work is in flight, and not while the reader types.
@@ -255,7 +257,7 @@ class ShellState:
         """Start the runtime's provider and imports behind the frame, once there is a model to build one from."""
         raise NotImplementedError
 
-    async def resume_session(self, session_id: str) -> None:
+    async def resume_session(self, session_id: str, *, allow_foreground: bool = False) -> None:
         """Restore a stored session behind the interface rather than in front of it."""
 
     def _set_busy(self, busy: bool) -> None:

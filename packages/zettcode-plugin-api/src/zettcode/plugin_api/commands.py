@@ -174,12 +174,12 @@ class CommandHost(ABC):
         """Leave the application."""
 
     @abstractmethod
-    def select_session(self, session_id: str) -> None:
-        """Switch to a session picked in a panel: close the panel and resume behind the interface."""
+    def select_session(self, session_id: str, *, allow_foreground: bool = False) -> None:
+        """Close the picker and resume. Opt in when the picker explicitly switches foreground sessions."""
 
     @abstractmethod
-    async def resume_session(self, session_id: str) -> None:
-        """Restore a stored session without holding the event loop for the work."""
+    async def resume_session(self, session_id: str, *, allow_foreground: bool = False) -> None:
+        """Restore a stored session. Opt in when the command explicitly switches foreground sessions."""
 
     @abstractmethod
     async def fork_session(self) -> str:

@@ -16,10 +16,15 @@ from zettcode.app.errors import COMMAND_ERRORS
 from zettcode.collector import collector_paused
 from zettcode.plugin_api.state import Activity
 from zettcode.presenters.presenters import block_for
-from zettcode.sdk.types import StoredSession
+from zettcode.sdk.errors import SessionBusyError, SessionNotFoundError
+from zettcode.sdk.external_session import ForegroundSession
+from zettcode.sdk.types import StoredSession, Usage
 from zettcode.tui import ELLIPSIS, SEPARATOR, Theme
 
+from ..agent.conversation.external_replay import replay_external
 from ..agent.conversation.replay import Replayed, replay
+from ..agent.conversation.transcript import Transcript
+from .foreground import saved_choice
 from .shell import ShellState
 from .widgets import LOCK_CAPTIONS, UPDATING_CAPTIONS, WELCOME
 
@@ -30,6 +35,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
 #: Seconds between the tries to take the lock of a session another process has open: long enough to cost
 #: nothing, short enough that the session is the reader's within a moment of the other process letting go.
 LOCK_POLL_SECONDS = 2.0
+FOREGROUND_REPLAY_LIMIT = 200
 
 
 @dataclass(frozen=True, slots=True)
@@ -67,7 +73,7 @@ class SessionMixin(ShellState):
         disagree about it.
         """
         updating = self._updating
-        held = self.client.session.locked
+        held = self._foreground_choice is None and self.client.session.locked
         self.composer.lock_captions = UPDATING_CAPTIONS if updating else LOCK_CAPTIONS
         self.composer.locked = held or updating
         # The notice and the watcher are about a session another process holds: an upgrade locks the window for a
@@ -157,7 +163,7 @@ class SessionMixin(ShellState):
         self.app.invalidate()
         return renamed
 
-    def select_session(self, session_id: str) -> None:
+    def select_session(self, session_id: str, *, allow_foreground: bool = False) -> None:
         """Switch to the session picked in the panel, and close the panel.
 
         Resuming reads and rebuilds a whole session, which on a long one is a
@@ -165,22 +171,22 @@ class SessionMixin(ShellState):
         front of it, as a command does, so the panel closes at once and the status
         line says what is happening while the rows are made.
         """
-        if self._busy:
+        if self._busy or self._updating:
             return  # a request or an earlier resume is already in flight
         # Close the panel first: the toast is its own screen, and closing it
         # instead of the panel would leave the picker on top.
         self.close_page()
-        self._task = asyncio.create_task(self._switch_session(session_id))
+        self._task = asyncio.create_task(self._switch_session(session_id, allow_foreground=allow_foreground))
 
-    async def _switch_session(self, session_id: str) -> None:
+    async def _switch_session(self, session_id: str, *, allow_foreground: bool = False) -> None:
         """Resume a session as a task, holding the busy flag the way a command does."""
         self._activity = Activity.RUNNING
         self._note = f"resume {ELLIPSIS}"
         self._set_busy(True)
         self.app.invalidate()
         try:
-            await self.resume_session(session_id)
-        except COMMAND_ERRORS as error:
+            await self.resume_session(session_id, allow_foreground=allow_foreground)
+        except COMMAND_ERRORS + (OSError,) as error:
             self.transcript.error(str(error))
         else:
             self.notify(f"using session {session_id[:8]}", level="success")
@@ -191,7 +197,7 @@ class SessionMixin(ShellState):
             self.app.invalidate()
             self._start_next_command()
 
-    async def resume_session(self, session_id: str) -> None:
+    async def resume_session(self, session_id: str, *, allow_foreground: bool = False) -> None:
         """Restore a session without holding the event loop for the work.
 
         The reading, the parsing, and the building of rows — and the first
@@ -200,12 +206,50 @@ class SessionMixin(ShellState):
         the visible conversation. While it runs the interface keeps drawing and
         taking keys, which a resume that parsed the file in the handler did not.
         """
-        if self._foreground_choice is not None:
-            raise ValueError(
-                f"Use /new to leave the {self._foreground_choice.title} conversation before resuming a native session."
-            )
+        if self._foreground_choice is not None and not allow_foreground:
+            raise ValueError(f"Use /resume or /new to leave the {self._foreground_choice.title} conversation.")
+        if allow_foreground:
+            try:
+                session, history = await asyncio.to_thread(self._load_foreground, session_id)
+            except SessionNotFoundError:
+                pass  # not an interactive external ID; the native store can still resolve it
+            else:
+                if self.client.busy:
+                    raise SessionBusyError("A run is already in progress on this client")
+                self._install_foreground(session, history)
+                return
         stored = await asyncio.to_thread(self._load_session, session_id)
         self._install_session(stored)
+
+    def _load_foreground(self, session_id: str) -> tuple[ForegroundSession, Transcript]:
+        session = ForegroundSession.read(self.client.workspace, session_id)
+        page = session.history(limit=FOREGROUND_REPLAY_LIMIT)
+        live = self.transcript
+        rows = Transcript(renderers=live.renderers, presenters=live.presenters, max_entries=live.max_entries)
+        rows.frame = live.frame
+        if page.older is not None:
+            rows.notice(f"Showing the latest {FOREGROUND_REPLAY_LIMIT} events. Older events remain in the local log.")
+        replay_external(rows, page.events, has_older=page.older is not None, show_sender=False)
+        return session, rows
+
+    def _install_foreground(self, session: ForegroundSession, rows: Transcript) -> None:
+        choice = saved_choice(session.harness, session.model)
+        self._foreground_session = session
+        self._foreground_choice = choice
+        self._harness_draft = False
+        self.transcript.replace(rows.entries)
+        if not self.transcript.entries:
+            self.transcript.notice(f"{choice.title} session {session.id[:8]} has no recorded turns.")
+        self._session_title = choice.title
+        self._usage = Usage()
+        self.composer._hits = None
+        self._refresh_completions()
+        self.view.follow_tail = True
+        self.view.clear_selection()
+        self._sync_lock()
+        self._refresh_tasks()
+        self._return_follow_ups_to_draft()
+        self.app.request_layout()
 
     @property
     def draft(self) -> str:
@@ -348,8 +392,12 @@ class SessionMixin(ShellState):
         """Make a loaded session the visible one. Assignment only; runs on the loop."""
         previous = self.model
         previous_effort = self.client.effort
-        self.transcript.replace(loaded.replayed.transcript.entries)
         self.client.sessions.install(loaded.stored)
+        self.transcript.replace(loaded.replayed.transcript.entries)
+        if self._foreground_choice is not None:
+            self._foreground_choice = None
+            self._foreground_session = None
+            self.composer._hits = None
         self._harness_draft = False
         self._refresh_completions()
         if not self.transcript.entries:

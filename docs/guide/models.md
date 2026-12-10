@@ -30,8 +30,13 @@ configured ZettCode model, if there is one.
 
 After the first message, the harness is fixed. In a Claude Code conversation, both menus show only the
 current model; selecting it leaves the conversation unchanged. Claude Code accepts text only. Use `/new`
-to choose a different model or harness. This keeps the Claude Code conversation's local log, but the terminal
-cannot reopen it yet.
+to choose a different model or harness, or `/resume` to switch to another saved conversation.
+
+`/resume` lists native and interactive external sessions in the current workspace, with the harness and model on
+external rows. It does not list external daemon conversations. Choose a row or pass its full local ID to
+`/resume`. Reopening shows up to the latest 200 recorded events without starting Claude Code. Older events
+remain in the local log. Your next message uses the saved harness, model, and vendor resume handle. If the
+adapter or vendor conversation is unavailable, the message fails rather than starting a native conversation.
 
 Each model keeps its own token, endpoint, and window, so switching between a
 local server and a hosted one is one keystroke rather than an edit and a

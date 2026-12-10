@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from typing import NamedTuple
 
 from zettcode.presenters.usage_charts import compact
+from zettcode.sdk.external_session import ForegroundSessionInfo
 from zettcode.sdk.types import SessionInfo, SessionStatsInfo
 from zettcode.tui import (
     ELLIPSIS,
@@ -29,6 +30,7 @@ from zettcode.tui.render.text import truncate
 from zettcode.tui.widgets.list import Part, draw_parts
 from zettcode.wording import UNTITLED_SESSION
 
+from ..foreground import saved_choice
 from .search_field import BOX_ROWS, draw_search
 
 #: Columns the marker takes at the left of a row, and the gap between the title and the figures, as the list lays them.
@@ -76,6 +78,13 @@ def format_ago(moment: datetime, *, now: datetime | None = None) -> str:
     if seconds < 86_400:
         return f"{seconds // 3600}h ago"
     return f"{seconds // 86_400}d ago"
+
+
+def _session_label(session: SessionInfo) -> str:
+    if isinstance(session, ForegroundSessionInfo):
+        choice = saved_choice(session.harness, session.model)
+        return f"{choice.title} {SEPARATOR} {choice.label}"
+    return session.title or UNTITLED_SESSION
 
 
 def _plain(theme: Theme) -> str:
@@ -228,7 +237,7 @@ class SessionsPage(ListPage):
         return tuple(
             session
             for session in self._sessions
-            if wanted in (session.title or UNTITLED_SESSION).casefold() or wanted in session.id.casefold()
+            if wanted in _session_label(session).casefold() or wanted in session.id.casefold()
         )
 
     def search(self, text: str) -> None:
@@ -342,9 +351,7 @@ class SessionsPage(ListPage):
         """Return the rows for a list ``width`` columns wide and remember the heading that goes over them."""
         sessions = self._visible
         digits = len(str(len(sessions))) if sessions else 1
-        titles = [
-            f"{index:>{digits}}. {session.title or UNTITLED_SESSION}" for index, session in enumerate(sessions, 1)
-        ]
+        titles = [f"{index:>{digits}}. {_session_label(session)}" for index, session in enumerate(sessions, 1)]
         widest = max((display_width(title) for title in titles), default=0)
         columns = self.columns()
         # Give up the columns on the right while the title would be cut below what is readable.
