@@ -370,6 +370,9 @@ def test_the_decoded_names_are_the_ones_the_editor_waits_for():
     [
         (b"\x1b[1;3A", "alt_up"),  # xterm and every terminal that reports modifiers
         (b"\x1b[1;3B", "alt_down"),
+        (b"\x1b[1;3C", "alt_right"),
+        (b"\x1b[1;3D", "alt_left"),
+        (b"\x1b\x1b[C", "alt_right"),
         (b"\x1b[1;2A", "shift_up"),
         (b"\x1b[1;2B", "shift_down"),
         # "Option sends Esc+": the key is ESC [ A and Alt is one more ESC in front.

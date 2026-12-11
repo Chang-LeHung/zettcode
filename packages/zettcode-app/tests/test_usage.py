@@ -346,9 +346,9 @@ def test_the_context_fragment_reports_the_newest_call_against_the_window():
     assert context_text(UsageSnapshot(), 128_000) == ""
     measured = UsageSnapshot(context_tokens=64_000, requests=1)
 
-    assert context_text(measured, 128_000) == " \u00b7 ctx 50.0%"
+    assert context_text(measured, 128_000) == " \u00b7 ctx 50.0% (64.0k)"
     assert context_text(measured, 0) == ""  # a model without a declared window
-    assert context_text(measured, 32_000) == " \u00b7 ctx 100.0%"  # never claims more than the window
+    assert context_text(measured, 32_000) == " \u00b7 ctx 100.0% (64.0k)"  # never claims more than the window
 
 
 async def test_each_session_keeps_its_own_totals():
@@ -412,7 +412,7 @@ def test_a_call_that_reported_no_input_leaves_the_last_reading_of_the_context_in
 
     assert silent.context_tokens == 64_000
     assert silent.requests == 2
-    assert context_text(silent, 128_000) == " \u00b7 ctx 50.0%"
+    assert context_text(silent, 128_000) == " \u00b7 ctx 50.0% (64.0k)"
     assert UsageSnapshot().with_usage(ModelUsage(), 0.1).context_tokens == 0, "and before any reading, none"
 
 

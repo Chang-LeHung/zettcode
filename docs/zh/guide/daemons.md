@@ -181,7 +181,9 @@ daemon 以其他方式退出（比如重启电脑、Ctrl-C）时，记录也会�
 ![`/hub` 的 Daemons 页：三个 daemon 的状态和当前回合时长、启动时长、最后活动时间、标题、模型和工作区，下面是作用于标记那一行的按键](/screens/hub.svg)
 
 在 `/hub` 中按 `Tab`，可以在 Graph、Sessions、Daemons、Children、History 之间切换。**Children** 只显示通过
-`--parent-session-id` 明确关联到当前会话的 daemon，包括已经停止的。
+`--parent-session-id` 明确关联到当前会话的 daemon，包括已经停止的。`CTX` 列显示最近一次测得的上下文 token 数；只有记录的模型窗口大于这个数时，才显示占比。
+窗口放不下所有列时，用 `[` / `]`，或在表格上按住 `Shift` 滚动鼠标滚轮。终端能传递 `Alt+←` / `Alt+→` 时也可以用这组键。名称固定在左侧，当前选中行不变；不带修饰键的方向键仍按原来的方式工作。
+在任一表格页，按 `i` 查看选中行的完整名称、标题、工作区路径和其他详情。长内容可以滚动阅读，按 `Esc` 返回表格。
 
 | 按键 | 在 Daemons 和 Children 页上 |
 | --- | --- |
