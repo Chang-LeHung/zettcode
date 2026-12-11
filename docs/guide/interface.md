@@ -124,8 +124,12 @@ external conversation headers and on panels with room for the hint. The count co
 file with live choices on the connected session broker. An answer in another window clears the live choice there too;
 local notes and their count refresh within a few seconds. No badge is shown at zero.
 
-Opening an item does not clear it. For a local note, press `Enter` to read, then `Enter` to open its choices or mark it
-handled. Press `Enter` to record; `Esc` backs out. Handled items and recorded choices stay in the list.
+The inbox opens on **Pending**. Press `Tab` or click **History** to see handled notes with their recorded choices
+and the latest 200 read-only tool approval receipts. Older receipts stay in the SQLite file. History items never count
+toward the red badge.
+
+Opening an item does not clear it. For a pending local note, press `Enter` to read, then `Enter` to open its choices
+or mark it handled. Press `Enter` to record; `Esc` backs out.
 
 From a shell or a local script, post a regular text note or a Markdown item with choices:
 
@@ -140,9 +144,16 @@ different SQLite file, for example in a test.
 
 Stored inbox contents are display data, not agent chat. Choosing a note option records a label; it does not run a
 command, approve a tool, or change any permissions. With messaging enabled, [live daemon choices](/guide/daemons#daemon-choices)
-appear above the notes and update while the inbox is open. Selecting a live option sends the selection over the existing
-session broker, not SQLite. Ordinary choices do not grant tool permissions. Claude Code Auto requests marked
+appear above the notes and update while the inbox is open. Live answers go over the session broker without waiting for
+SQLite. Ordinary choices do not grant tool permissions. Claude Code Auto requests marked
 **Tool approval** can authorize one exact call. Foreground approvals keep their own panels.
+
+If the broker acknowledges a terminal's **Deny** or **Allow once** answer, that terminal saves a local receipt. It
+records the time the terminal received confirmation (UTC), the requesting session's exact ID, the outcome, and a
+request ID to avoid duplicates. It does not save the prompt, arguments, or answer text. Terminals that share the
+inbox file can read the same receipts, even when they are no longer connected to the broker. Receipts are not
+replayed and do not prove the tool ran. This is not a broker-wide audit log: answers sent by other clients without this feature,
+withdrawals, and decisions whose acknowledgement or local write was lost do not appear.
 
 ## Panels and approvals
 

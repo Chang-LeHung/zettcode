@@ -1,18 +1,20 @@
-"""Local notes and a separate in-memory view of broker choices."""
+"""Pending local notes and live choices, with a read-only history of approvals."""
 
 from __future__ import annotations
 
 import asyncio
 import sqlite3
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
 from zettcode.broker.choices import MAX_ANSWER_LENGTH, Choice, ChoiceAnswer, valid_answer_text
+from zettcode.broker.client import REQUEST_TIMEOUT
 from zettcode.harness import ApprovalCapability, ApprovalDecision, ApprovalRequest
 from zettcode.presenters.text import terminal_safe
 from zettcode.sdk.daemons import list_daemons
-from zettcode.tui import Host, KeyEvent, ListItem, ListPage, Screen
+from zettcode.tui import Host, KeyEvent, ListItem, ListPage, MouseAction, MouseEvent, Screen
 
-from ..operator_inbox import InboxItem
+from ..operator_inbox import APPROVAL_HISTORY_LIMIT, ApprovalReceipt, InboxItem
 from .shell import PAGE_SCREEN, ShellState
 from .widgets.document_page import DocumentPage
 from .widgets.harness_approval_page import HarnessApprovalPage
@@ -44,21 +46,64 @@ def _one_line(text: str) -> str:
     return terminal_safe(text).replace("\n", "�")
 
 
-class _InboxPage(ListPage):
-    notes: tuple[InboxItem, ...] = ()
+def _decision(receipt: ApprovalReceipt) -> str:
+    return "Allowed once" if receipt.allowed else "Denied"
 
-    def show(self, items: tuple[Choice, ...], status: str, source: Callable[[str], tuple[str, ...]]) -> None:
-        rows = [
-            ListItem(
-                item,
-                f"{'Tool approval' if item.approval else 'Live choice'} · {terminal_safe(item.title)}",
-                " · ".join(map(_one_line, source(item.session_id))),
-            )
-            for item in items
-        ]
+
+class _InboxPage(ListPage):
+    _TAB_WIDTH = len("[Pending]")  # Both labels take nine cells, including brackets or padding.
+    _TAB_GAP = 2
+
+    def __init__(
+        self,
+        source: Callable[[str], tuple[str, ...]],
+        on_select: Callable[[ListItem], None],
+        on_cancel: Callable[[], None],
+        on_history: Callable[[], None],
+    ) -> None:
+        super().__init__(
+            [],
+            title="Operator inbox",
+            footer="Tab switch · Enter read · Esc back",
+            on_select=on_select,
+            on_cancel=on_cancel,
+        )
+        self.source = source
+        self.on_history = on_history
+        self.notes: tuple[InboxItem, ...] = ()
+        self.receipts: tuple[ApprovalReceipt, ...] = ()
+        self.notes_error = ""
+        self.history_status = ""
+        self.receipt_warning = ""
+        self.history_active = False
+        self._choices: tuple[Choice, ...] = ()
+        self._status = ""
+
+    def show(self, choices: tuple[Choice, ...], status: str) -> None:
+        self._choices = choices
+        self._status = status
+        if self.history_active:
+            rows = [
+                ListItem(
+                    receipt,
+                    f"Tool approval · {_decision(receipt)}",
+                    f"{receipt.decided_at:%Y-%m-%d %H:%M:%S} UTC · Session: {_one_line(receipt.session_id)}",
+                )
+                for receipt in self.receipts
+            ]
+        else:
+            rows = [
+                ListItem(
+                    item,
+                    f"{'Tool approval' if item.approval else 'Live choice'} · {terminal_safe(item.title)}",
+                    " · ".join(map(_one_line, self.source(item.session_id))),
+                )
+                for item in choices
+            ]
         rows.extend(
             ListItem(item, f"{'Pending' if item.pending else 'Handled'} · {terminal_safe(item.title)}")
             for item in self.notes
+            if item.pending != self.history_active
         )
         current = self.list.current
         if tuple(rows) != self.list.items:
@@ -67,7 +112,42 @@ class _InboxPage(ListPage):
                 index = next((i for i, row in enumerate(rows) if row.value == current.value), None)
                 if index is not None:
                     self.list.select(index, notify=False)
-        self.subtitle = status
+        pending_tab = " Pending " if self.history_active else "[Pending]"
+        history_tab = "[History]" if self.history_active else " History "
+        tabs = pending_tab + " " * self._TAB_GAP + history_tab
+        history_status = ""
+        if self.history_active:
+            history_status = self.history_status
+            if not history_status and len(self.receipts) == APPROVAL_HISTORY_LIMIT:
+                history_status = f"Latest {APPROVAL_HISTORY_LIMIT} approvals"
+        messages = tuple(filter(None, (status if not self.history_active else "", self.notes_error, history_status)))
+        if not messages and not rows:
+            messages = ("Nothing here yet.",)
+        self.subtitle = " · ".join((tabs, *messages))
+        self.title = f"Operator inbox · {self.receipt_warning}" if self.receipt_warning else "Operator inbox"
+
+    def capture_event(self, event: object, host: Host) -> bool:
+        history = self.history_active
+        if isinstance(event, KeyEvent) and event.key == "tab" and not (event.alt or event.control or event.meta):
+            history = not history
+        elif isinstance(event, MouseEvent) and event.action is MouseAction.DOWN and event.button == 0:
+            x = event.x - self.rect.x - 2
+            if event.y != self.rect.y + 2:
+                return super().capture_event(event, host)
+            if 0 <= x < self._TAB_WIDTH:
+                history = False
+            elif self._TAB_WIDTH + self._TAB_GAP <= x < 2 * self._TAB_WIDTH + self._TAB_GAP:
+                history = True
+            else:
+                return super().capture_event(event, host)
+        else:
+            return super().capture_event(event, host)
+        if history != self.history_active:
+            self.history_active = history
+            if history:
+                self.on_history()
+            self.show(self._choices, self._status)
+        return True
 
 
 class _InboxDocument(DocumentPage):
@@ -101,6 +181,9 @@ class OperatorInboxMixin(ShellState):
         self._operator_inbox_write: asyncio.Task[None] | None = None
         self._choice_client: BrokerClient | None = None
         self._choice_send: asyncio.Task[None] | None = None
+        self._receipt_read: asyncio.Task[None] | None = None
+        self._receipt_writes: set[asyncio.Task[None]] = set()
+        self._receipt_warning = ""
         self._choices: tuple[Choice, ...] = ()
         self._choice_review: tuple[Choice, LiveQuestionPage | HarnessApprovalPage] | None = None
         self._choice_daemons: dict[str, DaemonInfo] = {}
@@ -116,13 +199,22 @@ class OperatorInboxMixin(ShellState):
     async def _stop_operator_inbox(self) -> None:
         self._choice_client = None
         self._receive_choices(())
-        for watch in (self._choice_send, self._operator_inbox_watch):
-            if watch is not None:
-                watch.cancel()
-                await asyncio.gather(watch, return_exceptions=True)
-        self._operator_inbox_watch = None
+        watches = (self._operator_inbox_watch, self._receipt_read)
+        tasks = tuple(watch for watch in watches if watch is not None)
+        for watch in tasks:
+            watch.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
+        self._operator_inbox_watch = self._receipt_read = None
+        if (send := self._choice_send) is not None:
+            # Let the broker's correlated reply reach the sender before draining its receipt write.
+            _, unfinished = await asyncio.wait((send,), timeout=REQUEST_TIMEOUT)
+            for task in unfinished:
+                task.cancel()
+            await asyncio.gather(send, return_exceptions=True)
         if (write := self._operator_inbox_write) is not None:
             await write
+        if self._receipt_writes:
+            await asyncio.gather(*self._receipt_writes)
 
     def _receive_choices(self, items: tuple[Choice, ...]) -> None:
         self._choices = items if self._choice_client is not None else ()
@@ -140,7 +232,8 @@ class OperatorInboxMixin(ShellState):
     def _refresh_inbox_sources(self) -> None:
         for screen in self.app.screens:
             if isinstance(page := screen.widget, _InboxPage):
-                page.show(self._choices, self._choice_status or self._notes_status(page.notes), self._choice_source)
+                page.receipt_warning = self._receipt_warning
+                page.show(self._choices, self._choice_status)
         self.app.request_layout()
 
     def _choice_source(self, session_id: str) -> tuple[str, ...]:
@@ -154,35 +247,78 @@ class OperatorInboxMixin(ShellState):
         except (OSError, asyncio.TimeoutError):
             self._choice_status = "Could not confirm the live choice."
         else:
-            self._choice_status = "Live choice recorded." if accepted else "Choice no longer pending."
+            self._choice_status = "Live choice accepted." if accepted else "Choice no longer pending."
+            if accepted and item.approval and type(answer) is int and answer in (0, 1):
+                # Only this answering connection receives the correlated acceptance. A choice_close by
+                # itself could be a withdrawal, disconnect, or someone else's answer.
+                receipt = ApprovalReceipt(item.session_id, item.id, datetime.now(timezone.utc), answer == 1)
+                write = asyncio.create_task(self._save_approval_receipt(receipt))
+                self._receipt_writes.add(write)
+                write.add_done_callback(self._receipt_writes.discard)
         finally:
             self._choice_send = None
             self._refresh_operator_pages()
 
+    async def _save_approval_receipt(self, receipt: ApprovalReceipt) -> None:
+        # Neither dispatching the next choice nor applying this decision waits for SQLite.
+        try:
+            await asyncio.to_thread(self._operator_inbox.record_approval, receipt)
+        except (OSError, sqlite3.Error):
+            self._receipt_warning = "An approval receipt could not be saved."
+            self._refresh_inbox_sources()
+        # The History tab reads committed receipts, including writes by other terminals.
+
     async def _watch_operator_inbox(self) -> None:
         while True:
             pages = tuple(s.widget for s in self.app.screens if isinstance(s.widget, _InboxPage))
-            notes_changed = False
-            try:
-                if pages:
-                    # This read also supplies the count; never poll both queries in one tick.
-                    notes = await asyncio.to_thread(self._operator_inbox.items)
-                    pending = sum(note.pending for note in notes)
-                    for page in pages:
-                        if page.notes != notes:
-                            page.notes = notes
-                            notes_changed = True
-                else:
-                    pending = await asyncio.to_thread(self._operator_inbox.pending_count)
-            except (OSError, sqlite3.Error):
-                pass  # Opening /inbox reports the error; do not interrupt the conversation periodically.
-            else:
-                self._show_inbox_count(pending)
-            if self._choice_client is not None and pages:
+            if pages:
+                self._refresh_approval_history()
+                await self._read_inbox_notes(pages)
                 await self._read_inbox_sources()
-            if notes_changed or (self._choice_client is not None and pages):
                 self._refresh_inbox_sources()
+            else:
+                try:
+                    pending = await asyncio.to_thread(self._operator_inbox.pending_count)
+                except (OSError, sqlite3.Error):
+                    pass  # Report read errors on the inbox page, not in the conversation.
+                else:
+                    self._show_inbox_count(pending)
             await asyncio.sleep(2)
+
+    async def _read_inbox_notes(self, pages: tuple[_InboxPage, ...]) -> None:
+        try:
+            notes = await asyncio.to_thread(self._operator_inbox.items)
+        except (OSError, sqlite3.Error, ValueError):
+            for page in pages:
+                page.notes_error = "Cannot read local notes."
+        else:
+            self._show_inbox_count(sum(item.pending for item in notes))
+            for page in pages:
+                page.notes = notes
+                page.notes_error = ""
+
+    def _history_pages(self) -> tuple[_InboxPage, ...]:
+        return tuple(
+            page for screen in self.app.screens if isinstance(page := screen.widget, _InboxPage) and page.history_active
+        )
+
+    def _refresh_approval_history(self) -> None:
+        if self._receipt_read is None and self._history_pages():
+            self._receipt_read = asyncio.create_task(self._read_approval_history())
+
+    async def _read_approval_history(self) -> None:
+        try:
+            receipts = await asyncio.to_thread(self._operator_inbox.approval_receipts)
+        except (OSError, sqlite3.Error, ValueError):
+            for page in self._history_pages():
+                page.history_status = "Cannot read approval history."
+        else:
+            for page in self._history_pages():
+                page.receipts = receipts
+                page.history_status = ""
+        finally:
+            self._receipt_read = None
+        self._refresh_inbox_sources()
 
     async def _read_inbox_sources(self) -> None:
         if self._choice_client is None:
@@ -202,24 +338,8 @@ class OperatorInboxMixin(ShellState):
             self._operator_pending = total
             self.app.invalidate()
 
-    @staticmethod
-    def _notes_status(items: tuple[InboxItem, ...]) -> str:
-        return "Local notes and choices never grant permissions" if items else "No local notes posted yet."
-
     async def operator_inbox_page(self) -> ListPage:
-        """Open local notes alongside live choices, without matching across the two sources."""
-        status = ""
-        try:
-            items = await asyncio.to_thread(self._operator_inbox.items)
-        except (OSError, sqlite3.Error) as error:
-            if self._choice_client is None:
-                raise ValueError(f"Cannot read the inbox: {error}") from error
-            items = ()  # A broken notes database must not suppress live choices.
-            status = "Cannot read local notes."
-        else:
-            self._show_inbox_count(sum(item.pending for item in items))
-
-        await self._read_inbox_sources()
+        """Open the two inbox tabs without matching notes or history to live choices."""
 
         def open_item(row: ListItem) -> None:
             item = row.value
@@ -227,16 +347,27 @@ class OperatorInboxMixin(ShellState):
                 self._open_inbox_item(item, page)
             elif isinstance(item, Choice):
                 self._open_live_choice(item)
+            elif isinstance(item, ApprovalReceipt):
+                detail = _InboxDocument(
+                    f"Decision: {_decision(item)}\n"
+                    f"Time: {item.decided_at:%Y-%m-%d %H:%M:%S} UTC\n"
+                    f"Session: {_one_line(item.session_id)}",
+                    "Tool approval receipt",
+                    plain=True,
+                    on_cancel=self.close_page,
+                    action=None,
+                )
+                self.app.push_screen(Screen(detail, name=PAGE_SCREEN, modal=True))
 
-        page = _InboxPage(
-            [],
-            title="Operator inbox",
-            footer="Enter read · Esc back",
-            on_select=open_item,
-            on_cancel=self.close_page,
-        )
-        page.notes = items
-        page.show(self._choices, status or self._choice_status or self._notes_status(items), self._choice_source)
+        def open_history() -> None:
+            page.history_status = "Loading approval history…"
+            self._refresh_approval_history()
+
+        page = _InboxPage(self._choice_source, open_item, self.close_page, open_history)
+        await self._read_inbox_notes((page,))
+        await self._read_inbox_sources()
+        page.receipt_warning = self._receipt_warning
+        page.show(self._choices, self._choice_status)
         return page
 
     def _open_live_choice(self, item: Choice) -> None:
@@ -352,7 +483,7 @@ class OperatorInboxMixin(ShellState):
             inbox.notes = items
             self._show_inbox_count(sum(row.pending for row in items))
             status = "Recorded in the inbox." if changed else "That item was already handled."
-            inbox.show(self._choices, status, self._choice_source)
+            inbox.show(self._choices, status)
             if self.app.screens.top.widget is picker:
                 self.close_page()
                 if self.app.screens.top.widget is detail:

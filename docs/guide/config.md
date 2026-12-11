@@ -774,7 +774,7 @@ contrast after changing a surface colour.
 | `TIKTOKEN_CACHE_DIR` | Where the token counter keeps the vocabulary it downloads once. Defaults to `~/.zettcode/cache/tiktoken`; the OS temp directory would be emptied sooner or later, and refilling it takes seconds. |
 | `ZETTCODE_REDUCED_MOTION` | Set to `1` to suppress decorative sweep motion. |
 | `ZETTCODE_BROKER_DIR` | Where the session broker keeps its files. Defaults to `~/.zettcode/broker`. |
-| `ZETTCODE_INBOX_DB` | SQLite file for posted [operator inbox](./interface#operator-inbox) items. Defaults to `~/.zettcode/inbox.sqlite3`. Set the same path in the terminal and the posting process. Live choices do not use this file. |
+| `ZETTCODE_INBOX_DB` | SQLite file for [operator inbox](./interface#operator-inbox) notes and approval receipts. Defaults to `~/.zettcode/inbox.sqlite3`. Set the same path in the terminals and the posting process to share it. The file is not used to send or apply live decisions. |
 | `ZETTCODE_BROKER_IDLE` | Seconds the broker stays after the last session leaves. Defaults to `30`. |
 | `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` | Standard proxy settings used by the model's HTTP client. |
 

@@ -709,7 +709,7 @@ inline = "#9bddad"            # Markdown `行内代码`
 | `TIKTOKEN_CACHE_DIR` | 分词器下载的词表缓存位置。默认 `~/.zettcode/cache/tiktoken`；放在系统临时目录里迟早会被清掉，而重新下载要好几秒。 |
 | `ZETTCODE_REDUCED_MOTION` | 设置为 `1`，抑制装饰性的扫光动画。 |
 | `ZETTCODE_BROKER_DIR` | 会话 broker 存放文件的目录，默认 `~/.zettcode/broker`。 |
-| `ZETTCODE_INBOX_DB` | [个人收件箱](./interface#operator-inbox)存放投递事项的 SQLite 文件，默认 `~/.zettcode/inbox.sqlite3`。终端和投递进程须设置为同一路径；实时选择请求不写入此文件。 |
+| `ZETTCODE_INBOX_DB` | [个人收件箱](./interface#operator-inbox)存放便笺和审批回执的 SQLite 文件，默认 `~/.zettcode/inbox.sqlite3`。需要共享时，请让终端和投递进程使用同一路径。发送或执行实时决定不依赖此文件。 |
 | `ZETTCODE_BROKER_IDLE` | 最后一个会话离开后 broker 保留的秒数，默认 `30`。 |
 | `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY` | 模型 HTTP 客户端使用的标准代理设置。 |
 
