@@ -764,14 +764,15 @@ class Client:
     ) -> DaemonInfo:
         """Spawn from this active client, inheriting its plugins and current shell policy.
 
-        An omitted permission uses the current policy; ``ask`` becomes ``deny`` because a daemon has nobody to
-        approve commands. Trusted callers may explicitly choose another level, including ``full``. Model and
-        effort keep the module helper's defaults; the workspace defaults to this one.
+        An omitted permission keeps a recorded daemon's saved level. Without a record, it uses the current policy,
+        with ``ask`` mapped to ``deny`` so a live inbox is not required. Trusted callers may explicitly choose
+        another level, including ``ask`` for live inbox approvals. Model and effort keep the module helper's
+        defaults; the workspace defaults to this one.
         """
         from .daemons import spawn_daemon
 
         self._check_open()
-        level = permission if permission is not None else ("deny" if self.permission == "ask" else self.permission)
+        inherited = "deny" if self.permission == "ask" else self.permission
         return await spawn_daemon(
             self.workspace if workspace is None else workspace,
             model=model,
@@ -779,9 +780,10 @@ class Client:
             resume=resume,
             name=name,
             title=title,
-            permission=level,
+            permission=permission,
             system_prompt=system_prompt,
             plugin_state=self._export_daemon_state(),
+            _inherited_permission=inherited,
         )
 
     def _export_daemon_state(self) -> dict[str, dict[str, Any]]:

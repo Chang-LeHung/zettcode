@@ -851,7 +851,7 @@ def test_list_says_so_when_nothing_runs(home, capsys):
 
 
 def test_a_daemon_runs_at_the_shell_level_it_was_started_with(home, monkeypatch):
-    """The level is a choice: `full` unless it said otherwise, and never `ask`, which nobody is there to answer."""
+    """The level is a choice: `full` unless the daemon was told otherwise."""
     seen: list[dict[str, object]] = []
 
     class Recorder:
@@ -862,10 +862,9 @@ def test_a_daemon_runs_at_the_shell_level_it_was_started_with(home, monkeypatch)
 
     _client(Options(workspace=home, token="t"))
     _client(Options(workspace=home, token="t", permission="safe"))
-    _client(Options(workspace=home, token="t", system_prompt="You are a reviewer."))
+    _client(Options(workspace=home, token="t", permission="ask", system_prompt="You are a reviewer."))
 
-    assert seen[0]["permission"] == "full", "the default, for a daemon that fetched nothing and approved nothing"
-    assert seen[1]["permission"] == "safe", "a sandboxed daemon is a sandboxed daemon"
+    assert [entry["permission"] for entry in seen] == ["full", "safe", "ask"]
     assert all(entry["sessions_enabled"] is True for entry in seen), "being messaged is what a daemon is for"
     assert all(entry["ask_user_enabled"] is True for entry in seen), "daemon questions can reach the terminal inbox"
     assert [entry.get("system_prompt") for entry in seen] == [None, None, "You are a reviewer."], (
@@ -873,27 +872,46 @@ def test_a_daemon_runs_at_the_shell_level_it_was_started_with(home, monkeypatch)
     )
 
 
-def test_ask_is_not_a_permission_a_daemon_can_be_given():
-    """`ask` needs a reader, so the command refuses it before anything starts."""
+def test_native_ask_survives_spawn_and_resume_without_an_explicit_level(home, monkeypatch, capsys):
+    from zettcode.daemon import run
+
+    entry = Registry().record(home, "01a1", create=True)
+    seen = []
+
+    async def serve(options):
+        seen.append((options.session, options.permission))
+        entry.save(replace(state_for(home, pid=0), permission=options.permission))
+        return 0
+
+    def child(argv, workspace, log, *, env):
+        assert daemon_program(argv[3:]) == 0
+        return object()
+
+    monkeypatch.setattr(run, "serve", serve)
+    monkeypatch.setattr(process, "_Child", child)
+    monkeypatch.setattr(process.Daemons, "_await", lambda *_: entry)
+    spawn = ["spawn", "-w", str(home), "--json"]
+    assert daemon_program([*spawn, "--permission", "ask"]) == 0
+    assert json.loads(capsys.readouterr().out)["permission"] == "ask"
+    assert daemon_program([*spawn, "--resume", "01a1"]) == 0
+    assert json.loads(capsys.readouterr().out)["permission"] == "ask"
+    assert daemon_program([*spawn, "--resume", "01a1", "--permission", "deny"]) == 0
+    assert seen == [(None, "ask"), ("01a1", "ask"), ("01a1", "deny")]
+
+
+def test_daemon_worker_cannot_default_a_resume_to_full(home, monkeypatch):
+    from zettcode.daemon import run
+
+    monkeypatch.setattr(run, "serve", lambda *_: pytest.fail("started without a resolved permission"))
     with pytest.raises(SystemExit) as raised:
-        daemon_program(["spawn", "--permission", "ask"])
-
-    assert raised.value.code == 2
-
-
-def test_the_process_spawn_starts_refuses_ask_as_well(home):
-    """`spawn` is not the only door into `run`: the hidden command refuses it too."""
-    with pytest.raises(SystemExit) as raised:
-        daemon_program(["run", "--token", "t", "--workspace", str(home), "--permission", "ask"])
-
+        daemon_program(["run", "--token", "t", "--workspace", str(home), "--session", " 01a1 "])
     assert raised.value.code == 2
 
 
 def test_a_start_at_a_level_nobody_can_give_is_refused_before_a_process_is_made(home):
-    with pytest.raises(process.SpawnFailed) as raised:
-        process.Daemons().start(home, permission="ask")
+    with pytest.raises(process.SpawnFailed, match="one of deny, ask, safe, full"):
+        process.Daemons().start(home, permission="invalid")
 
-    assert "one of deny, safe, full" in str(raised.value)
     assert Registry().all() == ()
 
 
@@ -1006,6 +1024,7 @@ def test_claude_spawn_and_resume_keep_the_harness_and_mode(home, monkeypatch, ca
     [
         ({"permission": "full"}, "--permission deny"),
         ({"permission": "safe"}, "--permission deny"),
+        ({"permission": "ask"}, "--permission deny"),
         ({"effort": "high"}, "--effort"),
         ({"compact_percent": 80}, "--compact"),
         ({"plugin_state": {"example": {"value": 1}}}, "plugin"),
@@ -1875,15 +1894,15 @@ def _daemon_with(
         def _next(self) -> Run:
             return Run(self.outcomes.pop(0))
 
-        def relay(self, message):
+        def relay(self, message, *, on_approval=None):
             self.relays += 1
             return self._next()
 
-        def resume_stream(self):
+        def resume_stream(self, *, on_approval=None):
             self.resumes += 1
             return self._next()
 
-        def prompt(self, text, images=()):
+        def prompt(self, text, images=(), *, on_approval=None):
             self.prompts += 1
             return self._next()
 
@@ -2243,11 +2262,11 @@ class _Session:
     def __init__(self) -> None:
         self.calls: list[tuple[str, str]] = []
 
-    def prompt(self, text, images=()):
+    def prompt(self, text, images=(), *, on_approval=None):
         self.calls.append(("prompt", text))
         return _Stream("final answer")
 
-    def relay(self, incoming):
+    def relay(self, incoming, *, on_approval=None):
         self.calls.append(("relay", incoming.text))
         return _Stream("ignored")
 
@@ -2286,12 +2305,12 @@ async def test_a_direct_turn_that_fails_or_writes_nothing_is_still_answered_so_t
     client = _Client()
     daemon = Daemon(client, Options(workspace=home, token="t"))
 
-    def failing(text, images=()):
+    def failing(text, images=(), *, on_approval=None):
         raise RunError("the model stopped")
 
     client.session.prompt = failing  # type: ignore[method-assign]
     await daemon._turn(IncomingMessage("web", "web-gateway", "run it", via="user", direct=True))
-    client.session.prompt = lambda text, images=(): _Stream("   ")  # type: ignore[method-assign]
+    client.session.prompt = lambda text, images=(), *, on_approval=None: _Stream("   ")  # type: ignore[method-assign]
     await daemon._turn(IncomingMessage("web", "web-gateway", "again", via="user", direct=True))
     await daemon._turn(IncomingMessage("peer", "peer", "not direct"))
 
@@ -2379,7 +2398,7 @@ async def test_the_pictures_of_a_chat_message_go_into_the_prompt_with_its_text(h
     from zettcode.sdk.types import Image
 
     class Session(_Session):
-        def prompt(self, text, images=()):
+        def prompt(self, text, images=(), *, on_approval=None):
             self.calls.append(("prompt", text))
             self.images = tuple(images)
             return super().prompt(text, images)
@@ -2438,12 +2457,12 @@ def test_a_new_shell_level_is_recorded_and_put_in_force_by_a_restart_on_the_same
     monkeypatch.setattr(process.Daemons, "stop", stop)
     monkeypatch.setattr(process.Daemons, "start", start)
 
-    updated = process.Daemons().update(record, permission="deny")
+    updated = process.Daemons().update(record, permission="ask")
 
     assert [name for name, _ in calls] == ["stop", "start"], "a restart, in that order"
     assert calls[0][1] == {"keep": True}, "the record stays, so the session can be resumed"
-    assert calls[1][1] == {"permission": "deny", "resume": "01a1"}, "the same conversation, the new level"
-    assert updated.state is not None and updated.state.permission == "deny", "and the record says so"
+    assert calls[1][1] == {"permission": "ask", "resume": "01a1"}, "the same conversation, the new level"
+    assert updated.state is not None and updated.state.permission == "ask", "and the record says so"
 
 
 def test_a_shell_level_for_a_daemon_that_is_gone_is_only_recorded(home, monkeypatch):

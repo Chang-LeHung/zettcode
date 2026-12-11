@@ -249,6 +249,32 @@ def test_the_real_approval_event_becomes_a_request():
     assert request.answered is False and request.approved is None
 
 
+def test_approval_exposes_original_shell_arguments_not_the_normalized_payload():
+    command = "  printf '%s' hello\n"
+    work_dir = " dir "
+    real = ShellApprovalRequestedEvent(
+        "s1",
+        ToolCall("c1", "bash", {"command": command, "work_dir": work_dir}),
+        command=command.strip(),
+        work_dir=work_dir.strip(),
+        timeout_seconds=60,
+        remember_supported=True,
+    )
+    request = one(real, Bridge())
+    assert (request.command, request.work_dir) == (command, work_dir)
+
+
+def test_invalid_original_command_does_not_fall_back_to_approval_payload_text():
+    bridge = Bridge()
+    real = ShellApprovalRequestedEvent(
+        "s1", ToolCall("c1", "bash", {"command": 42}), command="echo hello", timeout_seconds=60, remember_supported=True
+    )
+    request = one(real, bridge)
+    assert request.command == ""
+    request.deny()
+    assert bridge.approvals == [("s1", "c1", False, False)]
+
+
 def test_approving_sends_execute_once_to_the_session_that_asked():
     bridge = Bridge()
     request = approval(bridge)

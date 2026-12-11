@@ -409,6 +409,7 @@ class OperatorInboxMixin(ShellState):
                 deny_on_unmount=False,
                 source_fields=source,
                 on_back=back,
+                formatted_details=True,
             )
         else:
 

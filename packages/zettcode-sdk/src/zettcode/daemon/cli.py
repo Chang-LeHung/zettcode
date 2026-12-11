@@ -140,8 +140,8 @@ def _build_parser(
         metavar="LEVEL",
         choices=SPAWN_PERMISSIONS,
         help=(
-            "ZettCode shell level (deny, safe or full; default full), or Claude Code permission "
-            "(auto or deny; new sessions default to auto, resumes keep the saved mode)."
+            "ZettCode shell level (deny, ask, safe or full; ask uses the live inbox, new sessions default to full), "
+            "or Claude Code permission (auto or deny; new sessions default to auto). Resumes keep the saved level."
         ),
     )
     spawn.add_argument(
@@ -246,7 +246,7 @@ def _build_parser(
         choices=PERMISSIONS,
         default=None,
         help=(
-            "its shell level: deny, safe or full. The daemon is restarted on the same session to take it, so the "
+            "its shell level: deny, ask, safe or full. The daemon is restarted on the same session to take it, so the "
             "conversation is kept and a turn in flight is not"
         ),
     )
@@ -293,7 +293,7 @@ def _build_parser(
     run.add_argument("--name", default=None, help=argparse.SUPPRESS)
     run.add_argument("--title", default=None, help=argparse.SUPPRESS)
     run.add_argument("--harness", default="zettcode", choices=harness_ids(), help=argparse.SUPPRESS)
-    run.add_argument("--permission", choices=SPAWN_PERMISSIONS, help=argparse.SUPPRESS)
+    run.add_argument("--permission", required=True, choices=SPAWN_PERMISSIONS, help=argparse.SUPPRESS)
     run.add_argument("--system", default=None, help=argparse.SUPPRESS)
     run.add_argument("--parent-session-id", default=None, help=argparse.SUPPRESS)
     if not with_plugins:
@@ -762,14 +762,8 @@ def _run(args: argparse.Namespace) -> int:
     """Run the daemon process itself; this is what ``spawn`` starts."""
     import asyncio
 
-    from .process import _default_permission
     from .run import Options, serve
-    from .state import Registry
 
-    record = Registry().find(args.session) if args.permission is None and args.session else None
-    permission = args.permission or _default_permission(
-        args.harness, resuming=args.session is not None, saved=record.state if record is not None else None
-    )
     options = Options(
         workspace=args.workspace,
         token=args.token,
@@ -778,7 +772,7 @@ def _run(args: argparse.Namespace) -> int:
         effort=args.effort,
         name=args.name,
         title=args.title,
-        permission=permission,
+        permission=args.permission,
         harness=args.harness,
         system_prompt=args.system,
         plugin_arguments=_plugin_arguments(),

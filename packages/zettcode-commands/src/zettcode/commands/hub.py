@@ -181,7 +181,6 @@ class _ResumeOptions(TypedDict, total=False):
 
     effort: str
     name: str
-    permission: str
     system_prompt: str
 
 
@@ -1513,14 +1512,12 @@ class HubCommand(TuiPlugin):
                     raise RuntimeError(
                         "that session is open in another ZettCode process, so a daemon cannot write to it"
                     )
-                # Spell out the typed keys: omit fields that were never recorded.
+                # The process reads the current shell level from the record, not this potentially stale row.
                 kept: _ResumeOptions = {}
                 if chosen.effort:
                     kept["effort"] = chosen.effort
                 if chosen.name:
                     kept["name"] = chosen.name
-                if chosen.permission:
-                    kept["permission"] = chosen.permission
                 if chosen.system_prompt:
                     kept["system_prompt"] = chosen.system_prompt
                 started = await spawn_daemon(workspace, model=chosen.model or None, resume=session_id, **kept)

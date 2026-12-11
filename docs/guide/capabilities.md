@@ -38,7 +38,7 @@ The current agent hands off the task and reports the daemon's name and session I
 
 ![The Daemons tab in /hub, showing each agent's state, current turn duration, and workspace](/screens/hub.svg)
 
-The handoff uses the same workspace, not a new Git worktree. Use different worktrees if both sessions will edit in parallel. A daemon cannot ask for shell approval: `/bgagent` converts `ask` to `safe`. See [Background agents](/guide/daemons) to start, stop, or assign a role to one yourself.
+The handoff uses the same workspace, not a new Git worktree. Use different worktrees if both sessions will edit in parallel. `/bgagent` converts `ask` to `safe` so the daemon can work without waiting for inbox approval. See [Background agents](/guide/daemons) to start, stop, or assign a role to one yourself.
 
 ## Messaging between sessions
 

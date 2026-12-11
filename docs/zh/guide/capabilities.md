@@ -38,7 +38,7 @@
 
 ![/hub 的 Daemons 标签页，显示后台智能体的状态、当前一轮的耗时和工作区](/screens/hub.svg)
 
-交办任务默认用同一个工作区，不会自动创建 Git worktree。如果两边都要改文件，先分开工作树。后台没有人审批 shell 命令，所以 `/bgagent` 会把 `ask` 转为 `safe`。手动启动、停止和给 daemon 指定角色的方法见[后台智能体](/zh/guide/daemons)。
+交办任务默认用同一个工作区，不会自动创建 Git worktree。如果两边都要改文件，先分开工作树。`/bgagent` 会把 `ask` 转为 `safe`，这样 daemon 不需要等待收件箱中的审批。手动启动、停止和给 daemon 指定角色的方法见[后台智能体](/zh/guide/daemons)。
 
 ## 会话之间互发消息
 

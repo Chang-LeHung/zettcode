@@ -15,7 +15,7 @@ daemon 是一个没人守在键盘前的会话。它在你关掉终端后仍在�
 启动一个有名字的 daemon，把任务、相关上下文和验收要求发给它。交付后告诉你名字和会话 ID，不等它做完；daemon
 之后会发回结果或说明阻碍。用 `/hub` 看进度，或者 `@` 它的名字继续提要求。
 
-后台 shell 级别跟随当前会话：`full` 和 `safe` 保持不变，`ask` 转为 `safe`，因为后台没人回答审批。
+交办时，`full` 和 `safe` 保持不变，`ask` 转为 `safe`，这样 daemon 不需要等收件箱里的审批也能工作。
 `deny` 下拒绝启动；不写任务就显示用法，不开启一轮请求。当前请求还在跑时，`/daemon` 排队等轮到它。
 
 命令本身只生成提示词，不启动进程，交付由当前 agent 执行。启动或发送失败时说明原因，不把失败说成已经开工。
@@ -38,7 +38,7 @@ zettcode daemon spawn --name builder --title "tool builder" --permission safe
 | `-n`、`--name LABEL` | 给 `daemon list` 看的标签。 |
 | `--title TEXT` | 会话的名字；不给就由它第一次回答后自己起。 |
 | `--system TEXT` | 设定角色的 system prompt，会加在它每次请求的 system prompt 里（默认没有）。 |
-| `--permission LEVEL` | `safe`、`deny` 或 `full`（默认）。没有 `ask`。 |
+| `--permission LEVEL` | `deny`、`ask`、`safe` 或 `full`（新 daemon 的默认值）。恢复已有记录的 daemon 时，不传则沿用保存的级别。 |
 | `--resume SESSION` | 接着一个已存会话，而不是从空会话开始。 |
 | `--parent-session-id SESSION` | 可选，记录父会话。填写在线会话的完整 ID。 |
 | `--json` | 把同样的信息打成 JSON。 |
@@ -46,9 +46,11 @@ zettcode daemon spawn --name builder --title "tool builder" --permission safe
 `daemon list` 会显示记录的父会话。只有首次关联时才要求父会话在线；恢复 daemon 时，即使父会话已离线也会保留关联。
 这个关联不影响消息投递，父会话退出也不会自动停止 daemon。
 
-没有人批准 daemon 的命令，所以它的 shell 级别很要紧：
+启动原生 daemon 前，先选好 shell 级别：
 
-- `full`（默认）：每条命令都以你的权限运行，没有沙箱，网络可用。只在你愿意把 shell 交给它的工作区里用。
+- `ask`：每条 shell 命令都要在[实时收件箱](#daemon-choices)审批。批准后，该命令以你的权限运行一次，不经过沙箱。
+  如果希望命令始终在沙箱内运行，用 `safe`。
+- `full`（新 daemon 的默认值）：每条命令都以你的权限运行，没有沙箱，网络可用。只在你愿意把 shell 交给它的工作区里用。
 - `safe`：每条命令都在沙箱里跑，只能写工作区和临时目录；网络跟 `[shell] network` 走（默认关闭）。
   `pip install --user`、SSH 推代码和 `gh` 都会失败。
 - `deny`：完全不给 shell，它只读文件、改文件、说话。
@@ -101,11 +103,15 @@ broker 收到第一份合规的提交后会收起该题。在聊天里打字不�
 
 如果没有终端订阅、最后一个订阅者断开，或者 daemon 在等待时接收了新消息，请求会结束，不会提交答案。
 中途撤回的一组问题不会向 Claude 提交部分答案。普通问题和答案不会存进收件箱，也不授予工具权限。
-在 Auto 模式下，如果 Claude Code 通过 SDK 发来工具权限请求，`/inbox` 会将它单独标为 **Tool approval**。
-按 `Enter` 直接打开审批，查看来源、完整参数与作用范围，再选 **Deny**（拒绝）或 **Allow once**（仅允许这一次）。
+原生 daemon 用 `--permission ask` 启动后，待审批的 shell 命令会作为 **Tool approval** 出现在 `/inbox` 里。
+Claude Code 在 Auto 模式下通过 SDK 发来的工具权限请求也用同一个审批页。按 `Enter` 直接打开，核对请求来源和完整范围；审批
+原生 shell 命令时，核对完整命令和工作目录，引号中的字符串会保留空格和特殊字符。再选 **Deny**（拒绝）或 **Allow once**（仅允许这一次）。
 请求较长时，用 `PgUp` 和 `PgDn` 翻页；只有完整范围都显示过之后才能批准。按 `Esc` 返回收件箱，不提交决定。
-允许一次不会改写 Claude 的权限规则，也不批准后续调用。ZettCode 不设回答时限，但 Claude Code 仍可以撤回请求。
-没有订阅者或最后一个订阅者断开时，请求会被拒绝。daemon 接收新消息时会撤回待审批请求，即使新消息是 `followup`；旧一轮结束后才会开始下一轮。
+允许一次不会更改 shell 级别、改写 Claude 的权限规则或批准后续调用。ZettCode 不设回答时限。
+即使模型并行发起多个命令，原生 daemon 也会逐条审批，每条命令都需要单独回答。
+没有订阅者或最后一个订阅者断开时，请求会被拒绝。等待实时选项的回答时，如果 daemon 接收了新消息（包括 `followup`），
+它会撤回该请求，并拒绝这一轮后续的 shell 审批。旧一轮结束后才会开始下一轮。
+重启原生 `ask` daemon 时，请用 `/hub` 或 `zettcode daemon spawn --resume <id>`，不要从网关重启。
 
 持有 broker token、直接使用协议的客户端也能查看和回答这些请求。选中的答案并不能证明是人输入的。
 

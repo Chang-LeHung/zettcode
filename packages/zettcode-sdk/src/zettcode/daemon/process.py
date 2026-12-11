@@ -92,6 +92,7 @@ class Daemons:
         parent_session_id: str | None = None,
         compact_percent: float | None = None,
         harness: str | None = None,
+        inherited_permission: str | None = None,
     ) -> Record:
         """Start one daemon in ``workspace`` and return the record it wrote once it was reachable.
 
@@ -104,7 +105,8 @@ class Daemons:
             name: A label to record beside the session, so ``daemon list`` says what it is for.
             title: What to call the session. ``None`` lets it name itself from its first answer.
             permission: Defaults to ``full`` for ZettCode and ``auto`` for new Claude Code daemons.
-                An omitted Claude permission on resume retains the saved mode.
+                An omitted permission on resume retains the level in the daemon's record.
+            inherited_permission: An active client's default for a native session with no daemon record.
             system_prompt: A role for the daemon, appended to the system prompt of every request it makes.
             plugin_arguments: Values the plugin options parsed, handed to the child as JSON.
             parent_session_id: Attach to this live broker session. A saved attachment survives resuming, even if
@@ -169,7 +171,15 @@ class Daemons:
             if backend is not None and resume is not None and not backend.descriptor.capabilities.resume:
                 raise SpawnFailed(f"{backend.title} does not support resuming daemons")
             if permission is None:
-                permission = _default_permission(harness, resuming=resume is not None, saved=saved_state)
+                if (
+                    saved_state is None
+                    and harness == HARNESS_ZETTCODE
+                    and inherited_permission is not None
+                    and inherited_permission in PERMISSIONS
+                ):
+                    permission = inherited_permission
+                else:
+                    permission = _default_permission(harness, resuming=resume is not None, saved=saved_state)
             if backend is None and permission not in PERMISSIONS:
                 raise SpawnFailed("--permission auto is only available for Claude Code daemons")
             if previous is not None:
@@ -898,7 +908,8 @@ def _resume_harness(harness: str | None, resume: str | None, saved: State | None
 
 def _default_permission(harness: str, *, resuming: bool, saved: State | None) -> str:
     if harness == HARNESS_ZETTCODE:
-        return "full"
+        # A legacy record with no level dates from the safe default. Resuming it must not widen access.
+        return (saved.permission or "safe") if saved is not None else "full"
     if resuming:
         return saved.permission if saved is not None and saved.permission is not None else "deny"
     return "auto" if harness == HARNESS_CLAUDE_CODE else "deny"

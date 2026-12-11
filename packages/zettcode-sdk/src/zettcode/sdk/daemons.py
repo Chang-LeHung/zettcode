@@ -47,8 +47,8 @@ __all__ = [
     "update_daemon",
 ]
 
-#: The shell levels a daemon can be given. There is no ``ask``: nobody is there to answer it.
-PERMISSIONS = ("deny", "safe", "full")
+#: Native daemon shell levels. ``ask`` uses live approvals in the terminal inbox.
+PERMISSIONS = ("deny", "ask", "safe", "full")
 
 
 def default_effort(model: str | None = None, *, path: str | Path | None = None) -> str:
@@ -306,6 +306,7 @@ async def spawn_daemon(
     system_prompt: str | None = None,
     plugin_state: dict[str, dict[str, object]] | None = None,
     harness: str | None = None,
+    _inherited_permission: str | None = None,
 ) -> DaemonInfo:
     """Start a background agent and return it once it can be messaged.
 
@@ -318,9 +319,9 @@ async def spawn_daemon(
         harness: The harness to run, defaulting to the saved harness on resume or ZettCode for a new daemon.
         name: A label saying what the daemon is for, recorded beside it.
         title: What to call the session. ``None`` lets it name itself from its first answer.
-        permission: ZettCode shell level (``deny``, ``safe``, or ``full``) or Claude Code mode (``auto`` or
-            ``deny``). New Claude Code daemons default to Auto; resumes retain the saved mode unless explicit.
-            ZettCode daemons default to ``full``.
+        permission: ZettCode shell level (``deny``, ``ask``, ``safe``, or ``full``) or Claude Code mode
+            (``auto`` or ``deny``). New daemons default to ``full`` or Claude Code Auto respectively.
+            Resumes retain the saved level unless explicit.
         system_prompt: A role, added to the system prompt of every request the daemon makes: how one background
             agent is a reviewer and another a builder. It belongs to the process, so ``resume`` by hand opens the
             conversation without it; every restart that stays on the session keeps it — :func:`update_daemon`, the
@@ -361,6 +362,7 @@ async def spawn_daemon(
             permission=permission,
             system_prompt=role,
             plugin_state=plugin_state,
+            inherited_permission=_inherited_permission,
         )
 
     try:
@@ -445,7 +447,7 @@ async def update_daemon(
         name: The label to record, ``""`` to clear it, or ``None`` to leave it.
         model: The model it should run from the next turn on, by display name or id, or ``None`` to leave it.
         effort: The reasoning level it should run from the next turn on, or ``None`` to leave it.
-        permission: Its shell level — ``deny``, ``safe`` or ``full`` — or ``None`` to leave it.
+        permission: Its native shell level — ``deny``, ``ask``, ``safe`` or ``full`` — or ``None`` to leave it.
 
     Raises:
         SessionNotFoundError: No daemon has that session.
