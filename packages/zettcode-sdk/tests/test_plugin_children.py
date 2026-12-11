@@ -396,7 +396,8 @@ async def test_client_spawn_defaults_to_current_policy_but_allows_explicit_choic
         client.use_permission(level, remember=False)
         await client.spawn_daemon()
         await client.spawn_daemon(permission="full")
-    assert [item["permission"] for item in seen] == [expected, "full"]
+    assert [item["permission"] for item in seen] == [None, "full"]
+    assert [item["_inherited_permission"] for item in seen] == [expected, expected]
 
 
 async def test_actual_safe_shell_preserves_only_validated_task_handoff(tmp_path, monkeypatch):

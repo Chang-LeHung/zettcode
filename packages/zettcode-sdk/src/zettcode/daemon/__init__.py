@@ -13,8 +13,8 @@ from __future__ import annotations
 
 from zettcode.engine.plugins.children import CHILD_STATE_ENV, PLUGIN_ARGS_ENV
 
-#: Native daemon shell levels. Native shell approvals (``ask``) are not routed to the inbox.
-PERMISSIONS = ("deny", "safe", "full")
+#: Native daemon shell levels. ``ask`` uses live approvals in the terminal inbox.
+PERMISSIONS = ("deny", "ask", "safe", "full")
 #: Spawn also accepts the Claude-specific operator approval mode.
 SPAWN_PERMISSIONS = (*PERMISSIONS, "auto")
 

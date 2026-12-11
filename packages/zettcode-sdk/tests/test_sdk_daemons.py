@@ -264,15 +264,15 @@ def test_a_daemon_with_no_state_is_still_listed_by_the_name_of_its_folder(folder
 
 
 def test_the_levels_the_sdk_offers_are_the_daemons_own():
-    """The SDK and the daemon each spell the three levels; a test keeps the two spellings one list."""
+    """The SDK and the daemon spell the same native shell levels."""
     from zettcode.daemon import PERMISSIONS
 
     assert daemons.PERMISSIONS == PERMISSIONS
 
 
 async def test_spawn_refuses_what_it_can_see_is_wrong_before_it_starts_anything(folders):
-    with pytest.raises(ConfigurationError, match="deny, safe, full"):
-        await daemons.spawn_daemon(folders, permission="ask")
+    with pytest.raises(ConfigurationError, match="deny, ask, safe, full"):
+        await daemons.spawn_daemon(folders, permission="invalid")
     with pytest.raises(ConfigurationError, match="No such directory"):
         await daemons.spawn_daemon(folders / "absent")
     with pytest.raises(ConfigurationError, match="system prompt"):
@@ -305,10 +305,30 @@ async def test_spawn_forwards_an_omitted_permission_to_the_process_layer(folders
             "permission": None,
             "system_prompt": None,
             "plugin_state": None,
+            "inherited_permission": None,
         }
     ]
     assert made.session_id == "01made" and made.name == "review"
     assert made.harness == "zettcode"
+
+
+async def test_active_client_resume_does_not_replace_saved_ask_with_full(folders, monkeypatch):
+    config = config_for(folders)
+    entry = Registry().record(config.workspace, "01saved", create=True)
+    entry.save(State("01saved", str(config.workspace.resolve()), 0, "idle", "token", 1.0, permission="ask"))
+    levels = []
+
+    def child(argv, *_args, **_kwargs):
+        levels.append(argv[argv.index("--permission") + 1])
+        return object()
+
+    monkeypatch.setattr("zettcode.daemon.process._Child", child)
+    monkeypatch.setattr(Daemons, "_await", lambda *_args: entry)
+    async with Client(config=config, permission="full") as client:
+        await client.spawn_daemon(resume=" 01saved ")
+        await client.spawn_daemon(resume="01saved", permission="deny")
+        await client.spawn_daemon()
+    assert levels == ["ask", "deny", "full"]
 
 
 async def test_spawn_hands_the_role_to_the_daemon_and_a_record_lists_it_back(folders, monkeypatch):

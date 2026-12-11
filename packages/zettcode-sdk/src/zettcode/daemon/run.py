@@ -6,8 +6,8 @@ answered with ``send_message`` if the model chooses to reply. :class:`Daemon` is
 
 * one turn at a time, and up to :data:`MAX_WAITING` messages waiting behind it (the sender is told "busy" beyond
   that), because a model call is not something to run several of at once in one session;
-* the daemon runs at its selected shell level (``full`` by default; shell ``ask`` is not supported).
-  The ``ask_user`` tool sends questions to a listening terminal through the broker;
+* the daemon runs at its selected shell level (``full`` by default). At ``ask``, shell approvals go to a
+  listening terminal through the broker, as do questions from the ``ask_user`` tool;
 * a role, when ``spawn --system`` gave it one: the text is appended to the system prompt of every request, so one
   daemon can review and another can build without either being told its part in every message;
 * a state file and a heartbeat, so ``daemon list`` can say what it is doing and whether it is still doing it.
@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import asyncio
 import contextlib
+import json
 import os
 import signal
 import time
@@ -26,10 +27,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
-from zettcode.broker.choices import MAX_QUESTION_BODY, Choice, ChoiceAnswer
+from zettcode.broker.choices import APPROVAL_OPTIONS, MAX_QUESTION_BODY, Choice, ChoiceAnswer
 from zettcode.error_text import may_pass
 from zettcode.messaging.relayed import batch_size
-from zettcode.sdk.events import QuestionAsked
+from zettcode.sdk.events import ApprovalRequested, QuestionAsked
 from zettcode.sdk.types import DIRECT_EMPTY, DIRECT_FAILED, IncomingMessage, Receipt
 
 from .state import Record, Registry, State
@@ -125,7 +126,7 @@ class Options:
         effort: The reasoning level, or ``None`` for the model's own default.
         name: A label the reader gave this daemon, so ``daemon list`` says what it is for.
         title: What to call the session, when the reader named it at the start; ``None`` lets it name itself.
-        permission: Native shell level (``deny``, ``safe``, or ``full``) or Claude Code mode (``auto`` or ``deny``).
+        permission: Native shell level (``deny``, ``ask``, ``safe``, or ``full``) or Claude Code mode (``auto`` or ``deny``).
         system_prompt: A role for this daemon, appended to the system prompt of every request it makes; ``None`` adds
             none. It is the process's, not the session's: `zettcode resume` opens the conversation without it.
         plugin_arguments: Values the plugin options parsed, by entry-point name.
@@ -173,6 +174,7 @@ class Daemon:
         #: When each running tool call began, by call id, so its end can say how long it took.
         self._calls: dict[str, float] = {}
         self._choice_task: asyncio.Task[ChoiceAnswer | None] | None = None
+        self._approval_revoked = False
 
     # -- the life of the process -------------------------------------------------------------------
     def take(self, message: IncomingMessage) -> Receipt:
@@ -195,9 +197,17 @@ class Daemon:
                 return Receipt(False, f"{name} does not accept pictures; send the text alone or choose another model")
         receipt = self.inbox.offer(message)
         if receipt.accepted and self._choice_task is not None:
+            # The SDK may already have more approval events queued for this turn. Do not reopen review
+            # after an inbound message withdraws the first choice.
+            self._approval_revoked = True
+            self._withdraw_choice()
+        return receipt
+
+    def _withdraw_choice(self) -> None:
+        if self._choice_task is not None:
+            # Discard even a result already received but not yet applied by the run.
             task, self._choice_task = self._choice_task, None
             task.cancel()
-        return receipt
 
     async def serve(self) -> int:
         """Answer messages until the process is asked to stop; return the exit status."""
@@ -237,6 +247,8 @@ class Daemon:
         try:
             await self.stopping.wait()
         finally:
+            self.stopping.set()
+            self._withdraw_choice()
             beating.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await beating
@@ -366,11 +378,10 @@ class Daemon:
         """
         from zettcode.sdk.errors import RunError
 
+        self._approval_revoked = False
         began = time.monotonic()
         text = " ".join(message.text.split())
         self.record.log(f"turn from {message.sender or message.sender_id[:8]} ({message.via}): {text[:120]}")
-        # Native shell approvals are not offered through the inbox: `safe` runs within the sandbox and
-        # must not escalate on the daemon's behalf. The inbox handles model questions separately.
         why = ""
         answer: str | None = None
         succeeded = False
@@ -423,7 +434,7 @@ class Daemon:
         if message.direct:
             await self._direct(message)
             return
-        async with self.client.session.relay(message) as run:
+        async with self.client.session.relay(message, on_approval=self._approve) as run:
             async for event in run:
                 self._see(event)
                 if isinstance(event, QuestionAsked):
@@ -431,7 +442,7 @@ class Daemon:
 
     async def _resume(self) -> str:
         """Pick up the request that failed where it stopped, so nobody's prompt is sent a second time."""
-        async with self.client.session.resume_stream() as run:
+        async with self.client.session.resume_stream(on_approval=self._approve) as run:
             async for event in run:
                 self._see(event)
                 if isinstance(event, QuestionAsked):
@@ -444,7 +455,7 @@ class Daemon:
         Nobody at a daemon reads its conversation as it runs, so the window is told how the turn ended: its answer, or
         that it ended without one.
         """
-        async with self.client.session.prompt(message.text, images=message.images) as run:
+        async with self.client.session.prompt(message.text, images=message.images, on_approval=self._approve) as run:
             async for event in run:
                 self._see(event)
                 if isinstance(event, QuestionAsked):
@@ -452,12 +463,36 @@ class Daemon:
         answer = run.result.text if run.result is not None else ""
         await self._tell(message, answer if answer.strip() else DIRECT_EMPTY, what="how the turn ended")
 
+    async def _approve(self, event: ApprovalRequested) -> bool:
+        """Offer the exact native shell call in the live inbox; the SDK applies a one-shot decision."""
+        if (
+            self.options.permission != "ask"
+            or self._approval_revoked
+            or self.stopping.is_set()
+            or not event.command.strip()
+        ):
+            return False
+        # Quote each value losslessly, including whitespace and control characters. A relative directory
+        # is resolved by the shell tool from this workspace; show both, not an unanchored relative path.
+        body = f"Workspace: {json.dumps(str(self.client.workspace))}"
+        if event.work_dir is not None:
+            body += f"\nWorking directory argument: {json.dumps(event.work_dir)}"
+        body += f"\nCommand (JSON string): {json.dumps(event.command)}"
+        # The daemon owns the broker connection even when the approval came from its subagent. The SDK
+        # still delivers the answer to the original tool call, with its original owner, exactly once.
+        choice = Choice(
+            self.client.session.id, str(uuid4()), "ZettCode: shell command", body, APPROVAL_OPTIONS, approval=True
+        )
+        if Choice.parse(choice.session_id, choice.line()) != choice:
+            return False  # Never offer approval for a truncated scope.
+        answer = await self._request_choice(choice, kind="approval")
+        return type(answer) is int and answer == 1
+
     async def _question(self, event: QuestionAsked) -> None:
         """Ask through the existing session connection, without changing tool approval policy."""
         if event.answered:
             return
-        link = self.client._link
-        if link is None or self.stopping.is_set() or not 1 <= len(event.question) <= MAX_QUESTION_BODY:
+        if not 1 <= len(event.question) <= MAX_QUESTION_BODY:
             event.decline()
             return
         choice = Choice(
@@ -478,26 +513,41 @@ class Daemon:
         if Choice.parse(choice.session_id, choice.line()) is None:
             event.decline()
             return
-        task = self._choice_task = asyncio.create_task(link.client.request_choice(choice))
-        try:
-            # The broker withdraws on task cancellation. Return a decline for inbound withdrawal,
-            # but do not swallow cancellation of the daemon's own turn.
-            await asyncio.wait((task,))
-            answer = None if task.cancelled() else task.result()
-        except ValueError:
-            self.record.log("native question declined: the broker client rejected the choice")
-            answer = None
-        finally:
-            self._choice_task = None
-            if not task.done():
-                task.cancel()
-                await asyncio.gather(task, return_exceptions=True)
+        answer = await self._request_choice(choice, kind="question")
         if answer is None:
             event.decline()
         elif isinstance(answer, tuple):
             event.answer(", ".join(choice.options[index] for index in answer))
         else:
             event.answer(choice.options[answer] if isinstance(answer, int) else answer)
+
+    async def _request_choice(self, choice: Choice, *, kind: str) -> ChoiceAnswer | None:
+        link = self.client._link
+        if link is None or self.stopping.is_set() or self._choice_task is not None:
+            return None
+        task = self._choice_task = asyncio.create_task(link.client.request_choice(choice))
+        try:
+            # Inbound withdrawal cancels the child alone. Cancellation of the run must still propagate.
+            await asyncio.wait((task,))
+            answer = None if task.cancelled() else task.result()
+            if (
+                self._choice_task is not task
+                or self.stopping.is_set()
+                or self.client._link is not link
+                or not link.client.connected
+            ):
+                return None
+            return answer
+        except asyncio.CancelledError:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+            raise
+        except ValueError:
+            self.record.log(f"native {kind} declined: the broker client rejected the choice")
+            return None
+        finally:
+            if self._choice_task is task:
+                self._choice_task = None
 
     async def _failed(self, message: IncomingMessage, why: str) -> None:
         """Tell the sender that its turn failed, so it is not left waiting for an answer that will not come.
@@ -843,13 +893,12 @@ async def serve(options: Options) -> int:
 
 
 def _client(options: Options) -> Client:
-    """Return the client a daemon runs on: its shell level, reachable, and with nobody to ask.
+    """Return the client a daemon runs on, with its own shell level and broker connection.
 
     These settings are the daemon's own, whatever the configuration says:
 
-    * ``permission=options.permission`` — chosen when it was started, and ``full`` unless that said otherwise. There
-      is no reader here to approve a command, so ``ask`` is refused before a daemon is made: it would only make
-      every command fail.
+    * ``permission=options.permission`` — chosen when it was started. At ``ask`` the daemon requests
+      one-shot approvals through the live inbox; at other levels it never uses the inbox for approvals.
     * ``sessions_enabled=True`` — being messaged is what a daemon is for; without the broker it can do nothing.
     * ``ask_user_enabled=True`` — questions go through the broker to the terminal inbox. Without a listener,
       the question is declined.

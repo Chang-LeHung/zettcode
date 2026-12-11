@@ -1372,7 +1372,6 @@ def test_starting_a_daemon_again_keeps_the_role_and_the_level_it_was_started_wit
             {
                 "model": "m",
                 "resume": "d-2",
-                "permission": "safe",
                 "system_prompt": "You are a reviewer.",
             },
         )
@@ -2424,11 +2423,8 @@ def test_the_steps_of_a_reading_are_named_once_and_each_has_its_letter():
 # -- what a start gives back to the daemon it starts again ------------------------------------------------
 
 
-def test_starting_a_stopped_daemon_gives_it_back_the_shell_level_effort_and_label_its_record_says(
-    monkeypatch, tmp_path
-):
-    """The SDK's default is `safe`, `zettcode daemon spawn`'s is `full`, and a record carries whatever it was started
-    with: Enter on a daemon that was denied a shell must not give it one, nor take it from one that had it."""
+def test_starting_a_stopped_daemon_does_not_override_a_newer_shell_level_with_a_stale_row(monkeypatch, tmp_path):
+    """Enter passes no shell override; the SDK reads the record even if the row still says `full`."""
     calls: list[tuple[object, dict[str, object]]] = []
     _fake_spawn(monkeypatch, calls)
     client = type("Client", (), {"workspace": tmp_path})()
@@ -2442,9 +2438,9 @@ def test_starting_a_stopped_daemon_gives_it_back_the_shell_level_effort_and_labe
     asyncio.run(HubCommand()._resume(page(daemons=(trusted,)), client, "d-full"))
 
     assert calls == [
-        ("/w", {"model": "m", "resume": "d-deny", "effort": "high", "name": "reviewer", "permission": "deny"}),
-        ("/w", {"model": "m", "resume": "d-full", "name": "builder", "permission": "full"}),
-    ], "what each record says, and only what it says"
+        ("/w", {"model": "m", "resume": "d-deny", "effort": "high", "name": "reviewer"}),
+        ("/w", {"model": "m", "resume": "d-full", "name": "builder"}),
+    ], "no override from the potentially stale row"
 
 
 def test_a_stored_session_with_no_record_starts_on_the_sdks_defaults(monkeypatch, tmp_path):

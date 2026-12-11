@@ -209,9 +209,8 @@ class ApprovalRequested(Event):
         command: The command the model wants to run.
         timeout_seconds: The limit the command would run under, when the tool states one.
         remember_supported: Whether approving can be remembered for the rest of the run.
-        work_dir: The directory the command runs in, when the call names one instead of the workspace. What is
-            remembered is still the command text alone, so an approval remembered in one directory is offered for
-            the same command anywhere; the panel says where this one runs.
+        work_dir: The directory the command names, or ``None`` when it runs in the workspace. Remembered
+            decisions are specific to the command and the directory.
     """
 
     call_id: str

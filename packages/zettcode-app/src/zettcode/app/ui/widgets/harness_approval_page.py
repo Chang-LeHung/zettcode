@@ -37,6 +37,7 @@ class HarnessApprovalPage(ListPage):
         deny_on_unmount: bool = True,
         source_fields: tuple[str, ...] = (),
         on_back: Callable[[], None] | None = None,
+        formatted_details: bool = False,
     ) -> None:
         self.on_answer = on_answer
         self._on_cancel = on_back if on_back is not None else self._deny
@@ -44,7 +45,13 @@ class HarnessApprovalPage(ListPage):
         self._deny_on_unmount = deny_on_unmount
         self.title_review = f"{_literal(harness)} · Approve escalation?"
         self.fields = [_literal(field) for field in source_fields]
-        self.fields.extend([f"Action: {_literal(request.action)}", f"Details: {_literal(request.details)}"])
+        self.fields.append(f"Action: {_literal(request.action)}")
+        lines = request.details.split("\n")
+        if formatted_details and all(not line or (line.isascii() and line.isprintable()) for line in lines):
+            # Broker scope already contains its own quoting. Preserve it verbatim only when every row is safe.
+            self.fields.extend(["Details:", *lines])
+        else:
+            self.fields.append(f"Details: {_literal(request.details)}")
         if request.work_dir is not None:
             self.fields.append(f"Directory: {_literal(request.work_dir)}")
         if request.reason is not None:

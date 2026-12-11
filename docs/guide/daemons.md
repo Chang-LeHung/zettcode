@@ -17,8 +17,8 @@ checks it needs. Both names work in the terminal and the server's command API; t
 use `/bgagent`. The agent reports the name and session id after the handoff, without waiting for completion; the
 daemon sends its result or blocker back later. Use `/hub` to watch it or `@` its name to follow up.
 
-The daemon uses the session's shell level: `full` stays `full`, `safe` stays `safe`, and `ask` becomes `safe` because
-nobody can answer an approval in the background. Under `deny`, the command refuses to start it. An empty task shows
+The handoff uses the session's shell level: `full` stays `full`, `safe` stays `safe`, and `ask` becomes `safe` so the
+daemon can work without a live inbox. Under `deny`, the command refuses to start it. An empty task shows
 usage instead of opening a turn. If a request is already running, `/daemon` waits its turn.
 
 The command creates a prompt, not a process: the current agent performs the handoff. If startup or delivery fails,
@@ -42,7 +42,7 @@ It prints the session id. The daemon is reachable as soon as `spawn` returns.
 | `-n`, `--name LABEL` | A label for `daemon list`. |
 | `--title TEXT` | The session's name; otherwise it names itself after the first answer. |
 | `--system TEXT` | A role, added to the system prompt of every request it makes (default: none). |
-| `--permission LEVEL` | `safe`, `deny` or `full` (default). There is no `ask`. |
+| `--permission LEVEL` | `deny`, `ask`, `safe` or `full` (the default for a new daemon). A recorded daemon resumes at its saved level unless you pass a new one. |
 | `--resume SESSION` | Continue a stored session instead of starting empty. |
 | `--parent-session-id SESSION` | Record a parent for this daemon. Use the exact ID of an online session. Optional. |
 | `--json` | Print the same facts as JSON. |
@@ -51,9 +51,11 @@ It prints the session id. The daemon is reachable as soon as `spawn` returns.
 resuming the daemon keeps the link even if the parent has gone offline. The link does not route messages or stop
 the daemon when the parent exits.
 
-Nobody approves a daemon's commands, so its shell level matters:
+Choose the native daemon's shell level before starting it:
 
-- `full` (default): every command runs with your access, no sandbox, network allowed. Use it only in a workspace you
+- `ask`: each shell command requires a [live inbox approval](#daemon-choices). An approved command runs once with
+  your access, without a sandbox. Use `safe` instead when commands should stay sandboxed.
+- `full` (default for a new daemon): every command runs with your access, no sandbox, network allowed. Use it only in a workspace you
   would give a shell to.
 - `safe`: every command runs in the sandbox, which writes only the workspace and temporary directories; the network
   follows `[shell] network` (off by default). `pip install --user`, `git push` over SSH and `gh` will fail.
@@ -122,13 +124,17 @@ If nobody is listening, the last listener disconnects, or the daemon accepts a n
 ends without an answer. An interrupted batch sends no partial answers back to Claude. Ordinary questions and their
 answers are not stored in the inbox and do not grant permission to run tools.
 
-In Auto, if Claude Code sends a tool permission request to the SDK, `/inbox` shows it separately as **Tool approval**.
-Press `Enter` to open the review directly. Review the source, exact tool arguments, and scope, then choose **Deny** or
-**Allow once**. Use `PgUp` and `PgDn` to review long requests; every part must be shown before you can approve.
-Press `Esc` to return to the inbox without answering. Allowing it does not change Claude's
-rules or approve subsequent calls. ZettCode sets no answer deadline; Claude Code can still withdraw the request.
-The request is denied if nobody is listening or the last listener disconnects. A new accepted message withdraws
-the pending approval, even for `followup`; the old turn must end before another starts.
+With native `--permission ask`, each shell command appears under **Tool approval**. Claude Code in Auto uses the
+same review when it sends a tool permission request to the SDK. Press `Enter` to open the review directly. For native
+shell calls, check the full command and working directory; the quoted strings preserve whitespace and special characters.
+Choose **Deny** or **Allow once**. Use `PgUp` and `PgDn` for long requests; every part must be shown before you can
+approve. Press `Esc` to return to the inbox without answering. Allowing a call does not change the shell level,
+change Claude's rules, or approve later calls. ZettCode sets no answer deadline.
+A native daemon reviews one command at a time, even if the model requests several in parallel. Each command needs
+its own answer. A request is denied if nobody is listening or the last listener disconnects. A new accepted message,
+even a `followup`, withdraws an outstanding choice and denies further shell approvals in that turn. The old turn must
+end before another starts. To restart a native `ask`
+daemon, use `/hub` or `zettcode daemon spawn --resume <id>` rather than the gateway.
 
 A direct protocol client with the broker token can see and answer these requests too. A selection is not proof that a
 human entered it.

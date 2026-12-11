@@ -1,0 +1,276 @@
+"""Native tool approval with a scripted model and the broker's real choice protocol (no sockets)."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import sys
+from pathlib import Path
+
+import pytest
+from zett_agent.messages import ToolMessage
+
+from broker_helpers import eventually
+from sdk_helpers import ScriptedModel, asks_for, call, config_for, wire
+from zettcode.broker.choices import MAX_APPROVAL_BODY, Choice
+from zettcode.broker.client import BrokerClient
+from zettcode.broker.hub import Hub
+from zettcode.daemon.run import Daemon, Options
+from zettcode.messaging.messenger import Messenger
+from zettcode.sdk import Client, IncomingMessage
+from zettcode.sdk.errors import RunTimeoutError
+from zettcode.sdk.events import ApprovalRequested
+
+
+class ChoiceWire:
+    """Deliver the broker client's JSON lines through a Hub without binding a TCP socket."""
+
+    def __init__(self, hub: Hub, client: BrokerClient, session_id: str | None = None):
+        self.hub, self.client = hub, client
+        self.peer = hub.admit(lambda _code: None)
+        client._ws = self
+        client._connected = True
+        if session_id is not None:
+            hub.hear(self.peer, {"op": "session", "session_id": session_id})
+        self.reading = asyncio.create_task(self._read())
+
+    async def send(self, raw: str) -> None:
+        self.hub.hear(self.peer, json.loads(raw))
+
+    async def _read(self) -> None:
+        while True:
+            await self.client._heard(self, json.dumps(await self.peer.next_line()))
+
+    async def close(self) -> None:
+        if self.reading.done():
+            return
+        self.hub.release(self.peer)
+        self.client._drop()
+        self.reading.cancel()
+        await asyncio.gather(self.reading, return_exceptions=True)
+
+
+@pytest.fixture
+async def world(tmp_path):
+    config = config_for(tmp_path)
+    async with Client(config=config, permission="ask") as client:
+        hub = Hub()
+        messenger = client._messenger = Messenger(workspace=config.workspace)
+        messenger.describe(client.session.id, "Native daemon", busy=False)
+        owner = ChoiceWire(hub, messenger.client, client.session.id)
+        reader = BrokerClient()
+        viewer = ChoiceWire(hub, reader)
+        daemon = Daemon(client, Options(config.workspace, "test", permission="ask"))
+        try:
+            yield daemon, reader, owner, viewer
+        finally:
+            await viewer.close()
+            await owner.close()
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX shell syntax")
+@pytest.mark.parametrize("direct", [False, True])
+async def test_native_shell_asks_for_each_exact_call_and_only_runs_the_allowed_one(world, monkeypatch, direct):
+    daemon, reader, _, viewer = world
+    # A relative path with spaces tests both the workspace anchor and the unnormalized work_dir argument.
+    directory = daemon.client.workspace / " chosen dir "
+    directory.mkdir()
+    marker = directory / "marker"
+    command = "  printf '%s\\n' hello >> marker\n"
+    calls = [
+        asks_for(call("bash", {"command": command, "work_dir": directory.name}, call_id=f"shell-{i}")) for i in range(2)
+    ]
+    model = wire(monkeypatch, ScriptedModel(*calls, "done"))
+    seen: list[Choice] = []
+    reader.subscribe_choices(lambda choices: seen.__setitem__(slice(None), choices))
+    await eventually(lambda: viewer.peer.choosing)
+
+    async def no_remote_reply(*args):
+        return None
+
+    monkeypatch.setattr(daemon.client, "send_back", no_remote_reply)
+    work = asyncio.create_task(daemon._once(IncomingMessage("sender", "sender", "run", direct=direct)))
+    try:
+        first = await eventually(lambda: seen and seen[0])
+        assert first.approval and first.options == ("Deny", "Allow once")
+        assert not first.allow_text and not first.multiple
+        fields = {line.split(": ", 1)[0]: json.loads(line.split(": ", 1)[1]) for line in first.body.splitlines()}
+        assert fields == {
+            "Workspace": str(daemon.client.workspace),
+            "Working directory argument": directory.name,
+            "Command (JSON string)": command,
+        }
+        assert not marker.exists(), "the real shell extension is holding the call"
+        assert await reader.answer_choice(first, 1)
+        second = await eventually(lambda: seen and seen[0].id != first.id and seen[0])
+        assert second.body == first.body and marker.read_text(encoding="utf-8") == "hello\n"
+        assert not await reader.answer_choice(first, 1)
+        assert await reader.answer_choice(second, 0)
+        await asyncio.wait_for(work, 3)
+        assert marker.read_text(encoding="utf-8") == "hello\n"
+        results = [m for m in model.requests[-1].messages if isinstance(m, ToolMessage)]
+        assert [result.success for result in results] == [True, False]
+        assert daemon.client.permission == "ask"
+    finally:
+        work.cancel()
+        await asyncio.gather(work, return_exceptions=True)
+
+
+async def test_a_concurrent_native_shell_approval_does_not_replace_or_share_the_pending_choice(world):
+    daemon, reader, owner, viewer = world
+    seen: list[Choice] = []
+    reader.subscribe_choices(lambda choices: seen.__setitem__(slice(None), choices))
+    await eventually(lambda: viewer.peer.choosing)
+    session_id = daemon.client.session.id
+    first = asyncio.create_task(daemon._approve(ApprovalRequested(session_id, "first", "echo first")))
+    try:
+        pending = await eventually(lambda: seen and seen[0])
+        assert 'Command (JSON string): "echo first"' in pending.body
+        second = ApprovalRequested(session_id, "second", "echo second")
+        assert await asyncio.wait_for(daemon._approve(second), 2) is False
+        assert not first.done() and seen == [pending] and owner.peer.choice == pending
+        assert await reader.answer_choice(pending, 1)
+        assert await asyncio.wait_for(first, 2) is True
+    finally:
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+
+
+@pytest.mark.parametrize("withdraw", [False, True])
+async def test_parallel_model_calls_review_separately_until_withdrawn(world, monkeypatch, withdraw):
+    daemon, reader, _, viewer = world
+    calls = [call("bash", {"command": f"echo {word} > {word}"}, call_id=word) for word in ("first", "second")]
+    model = wire(monkeypatch, ScriptedModel(asks_for(*calls), "done"))
+    seen: list[Choice] = []
+    reader.subscribe_choices(lambda choices: seen.__setitem__(slice(None), choices))
+    await eventually(lambda: viewer.peer.choosing)
+    daemon.inbox._busy = True  # Keep any accepted followup behind this turn.
+    work = asyncio.create_task(daemon._turn(IncomingMessage("sender", "sender", "run")))
+    try:
+        first = await eventually(lambda: seen and seen[0])
+        if withdraw:
+            receipt = daemon.take(IncomingMessage("sender", "sender", "next", mode="followup"))
+            assert receipt.accepted and receipt.disposition == "queued"
+        else:
+            assert await reader.answer_choice(first, 0)
+            second = await eventually(lambda: seen and seen[0].id != first.id and seen[0])
+            assert first.body != second.body
+            assert not await reader.answer_choice(first, 1)
+            assert await reader.answer_choice(second, 0)
+        await asyncio.wait_for(work, 3)
+        results = [m for m in model.requests[-1].messages if isinstance(m, ToolMessage)]
+        assert {m.tool_call_id: m.success for m in results} == {"first": False, "second": False}
+        assert not Path("first").exists() and not Path("second").exists()
+    finally:
+        work.cancel()
+        await asyncio.gather(work, return_exceptions=True)
+
+
+async def test_native_shell_approval_is_routed_on_an_interrupted_runs_continuation(world, monkeypatch):
+    daemon, reader, _, viewer = world
+    client = daemon.client
+
+    async def blocked(_request):
+        await asyncio.Event().wait()
+        return "unreachable"
+
+    model = wire(monkeypatch, ScriptedModel(blocked, asks_for(call("bash", {"command": "echo hello"})), "continued"))
+    with pytest.raises(RunTimeoutError):
+        await client.session.prompt("original prompt", timeout=0.2)
+    assert await client.session.resumable() is not None
+    seen: list[Choice] = []
+    reader.subscribe_choices(lambda choices: seen.__setitem__(slice(None), choices))
+    await eventually(lambda: viewer.peer.choosing)
+
+    work = asyncio.create_task(daemon._resume())
+    try:
+        pending = await eventually(lambda: seen and seen[0])
+        assert pending.approval and 'Command (JSON string): "echo hello"' in pending.body
+        assert await reader.answer_choice(pending, 0)
+        assert await asyncio.wait_for(work, 3) == "continued"
+        result = next(m for m in model.requests[-1].messages if isinstance(m, ToolMessage))
+        assert not result.success
+    finally:
+        work.cancel()
+        await asyncio.gather(work, return_exceptions=True)
+
+
+async def test_native_shell_reconnect_does_not_reopen_or_reuse_an_approval(world, monkeypatch):
+    daemon, reader, owner, viewer = world
+    approval = asks_for(call("bash", {"command": "echo hello > marker"}))
+    wire(monkeypatch, ScriptedModel(approval, "first", approval, "second"))
+    seen: list[Choice] = []
+    reader.subscribe_choices(lambda choices: seen.__setitem__(slice(None), choices))
+    await eventually(lambda: viewer.peer.choosing)
+    incoming = IncomingMessage("sender", "sender", "run")
+
+    first = asyncio.create_task(daemon._once(incoming))
+    try:
+        stale = await eventually(lambda: seen and seen[0])
+        await owner.close()
+        await asyncio.wait_for(first, 3)
+        await eventually(lambda: not seen)
+    finally:
+        first.cancel()
+        await asyncio.gather(first, return_exceptions=True)
+
+    reconnected = ChoiceWire(owner.hub, owner.client, daemon.client.session.id)
+    fresh = asyncio.create_task(daemon._once(incoming))
+    try:
+        pending = await eventually(lambda: seen and seen[0])
+        assert pending.id != stale.id
+        assert not await reader.answer_choice(stale, 1)
+        assert await reader.answer_choice(pending, 0)
+        await asyncio.wait_for(fresh, 3)
+        assert not Path("marker").exists()
+    finally:
+        fresh.cancel()
+        await asyncio.gather(fresh, return_exceptions=True)
+        await reconnected.close()
+
+
+@pytest.mark.parametrize(
+    "lost", ["no listener", "owner", "terminal", "inbound", "inbound after answer", "run closed", "oversize"]
+)
+async def test_native_shell_approval_loss_never_runs_the_command(world, monkeypatch, lost):
+    daemon, reader, owner, viewer = world
+    command = "echo hello > marker"
+    if lost == "oversize":
+        command += " " * MAX_APPROVAL_BODY
+    wire(monkeypatch, ScriptedModel(asks_for(call("bash", {"command": command})), "done"))
+    seen: list[Choice] = []
+    if lost != "no listener":
+        reader.subscribe_choices(lambda choices: seen.__setitem__(slice(None), choices))
+        await eventually(lambda: viewer.peer.choosing)
+
+    work = asyncio.create_task(daemon._once(IncomingMessage("sender", "sender", "run")))
+    try:
+        if lost not in ("no listener", "oversize"):
+            pending = await eventually(lambda: seen and seen[0])
+            assert not Path("marker").exists()
+            if lost == "terminal":
+                await viewer.close()
+            elif lost == "owner":
+                await owner.close()
+            elif lost.startswith("inbound"):
+                if lost == "inbound after answer":
+                    # Finish the broker request without yielding back to the SDK's approval handler yet.
+                    pending_task = daemon._choice_task
+                    assert pending_task is not None
+                    assert await reader.answer_choice(pending, 1)
+                    assert await pending_task == 1
+                    assert daemon._choice_task is pending_task
+                daemon.inbox._busy = True
+                receipt = daemon.take(IncomingMessage("sender", "sender", "next", mode="followup"))
+                assert receipt.accepted and receipt.disposition == "queued"
+            else:
+                assert daemon.client._stream is not None
+                await daemon.client._stream.aclose()
+            await eventually(lambda: not seen)
+            assert not await reader.answer_choice(pending, 1)
+        await asyncio.wait_for(work, 3)
+        assert not Path("marker").exists()
+        assert daemon._choice_task is None and owner.peer.choice is None
+    finally:
+        work.cancel()
+        await asyncio.gather(work, return_exceptions=True)
