@@ -691,6 +691,9 @@ class ZettCodeApp(
 
     async def stop_background(self) -> None:
         """Release what :meth:`start_background` began, and end a request still in flight."""
+        # Keep the broker socket alive to receive any outstanding approval acknowledgement,
+        # but reject inbound chat from the moment shutdown starts.
+        self._messaging_live = False
         await self._stop_operator_inbox()
         history = self._cancel_foreground_history()
         if history is not None:

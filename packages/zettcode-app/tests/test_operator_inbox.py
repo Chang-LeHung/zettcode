@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import asyncio
+import sqlite3
 import threading
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from dataclasses import replace
+from datetime import datetime, timedelta, timezone
+from uuid import uuid4
 
 import pytest
 from test_zettcode_app import build_app
 
-from zettcode.app.operator_inbox import InboxStore
+from zettcode.app.operator_inbox import APPROVAL_HISTORY_LIMIT, ApprovalReceipt, InboxStore
 from zettcode.tui.testing import Harness
 
 
@@ -40,6 +45,44 @@ def test_pending_to_handled_is_durable_and_only_one_answer_wins(tmp_path):
     assert plain.id == note and plain.selection is None and not plain.pending
 
 
+def test_receipts_are_minimal_durable_and_deduplicated_across_connections(tmp_path):
+    path = tmp_path / "inbox.sqlite3"
+    store = InboxStore(path)
+    assert store.approval_receipts() == () and not path.exists()
+    now = datetime.now(timezone.utc)
+    first = ApprovalReceipt("requesting-session", str(uuid4()), now, allowed=False)
+    with ThreadPoolExecutor(2) as workers:
+        list(workers.map(lambda receipt: InboxStore(path).record_approval(receipt), (first, first)))
+    store.record_approval(replace(first, decided_at=now + timedelta(seconds=1), allowed=True))
+    other = replace(first, session_id="another-session", decided_at=now + timedelta(seconds=2), allowed=True)
+    store.record_approval(other)
+    reopened = InboxStore(path)
+    assert reopened.approval_receipts() == (other, first)
+    with closing(sqlite3.connect(path)) as db:
+        assert [column[1] for column in db.execute("PRAGMA table_info(approval_receipts)")] == [
+            "session_id",
+            "request_id",
+            "decided_at",
+            "allowed",
+        ]
+    assert reopened.items() == () and reopened.pending_count() == 0
+    assert reopened.post("A note", "Separate from approvals")
+    assert reopened.pending_count() == 1 and reopened.approval_receipts() == (other, first)
+
+
+def test_only_the_latest_receipts_are_listed_without_pruning_storage(tmp_path):
+    store = InboxStore(tmp_path / "inbox.sqlite3")
+    now = datetime.now(timezone.utc)
+    for second in range(APPROVAL_HISTORY_LIMIT + 1):
+        store.record_approval(ApprovalReceipt("daemon", str(uuid4()), now + timedelta(seconds=second), True))
+    receipts = store.approval_receipts()
+    assert len(receipts) == APPROVAL_HISTORY_LIMIT
+    assert receipts[0].decided_at == now + timedelta(seconds=APPROVAL_HISTORY_LIMIT)
+    assert receipts[-1].decided_at == now + timedelta(seconds=1)
+    with closing(sqlite3.connect(store.path)) as db:
+        assert db.execute("SELECT count(*) FROM approval_receipts").fetchone() == (APPROVAL_HISTORY_LIMIT + 1,)
+
+
 @pytest.mark.asyncio
 async def test_operator_inbox_is_a_local_page_with_inert_text_and_choices(tmp_path, monkeypatch):
     monkeypatch.setenv("ZETTCODE_INBOX_DB", str(tmp_path / "inbox.sqlite3"))
@@ -62,16 +105,25 @@ async def test_operator_inbox_is_a_local_page_with_inert_text_and_choices(tmp_pa
     harness.press("down")
     harness.press("enter")
     await app._operator_inbox_write
-    assert "Handled · Review" in harness.text()
+    assert "Handled · Review" not in harness.text()
     assert "Pending · Literal" in harness.text()
+    harness.press("tab")
+    assert "[History]" in harness.text() and "Handled · Review" in harness.text()
+    assert "Pending · Literal" not in harness.text()
+    tab_row = next(i for i, line in enumerate(harness.text().splitlines()) if "[History]" in line)
+    harness.click(4, tab_row)  # Click Pending from History.
+    assert "[Pending]" in harness.text()
     harness.press("enter")
     assert "**Not bold**" in harness.text() and "/permission full" in harness.text()
     assert "[2J" not in harness.text()
     harness.press("enter")
     harness.press("enter")
     await app._operator_inbox_write
+    assert "Handled · Literal" not in harness.text()
+    harness.press("tab")
     harness.press("enter")
     assert "Selected: /permission full" in harness.text()
+    assert "Enter to choose" not in harness.text()
     harness.press("escape")
     harness.press("escape")
     assert "Pick a time" not in harness.text()
@@ -79,6 +131,43 @@ async def test_operator_inbox_is_a_local_page_with_inert_text_and_choices(tmp_pa
     assert app.client.permission == permission
     assert app.agent.runtime.client.messages == []
     assert [(row.id, row.selection, row.pending) for row in store.items()] == [(choice, 1, False), (plain, None, False)]
+
+
+async def test_pending_stays_usable_while_history_loads(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZETTCODE_INBOX_DB", str(tmp_path / "inbox.sqlite3"))
+    InboxStore().post("Note", "Pending body")
+    app = build_app()
+    drive = Harness(app=app.app, width=110, height=14)
+    started = threading.Event()
+    release = threading.Event()
+
+    def load_history(self):
+        started.set()
+        release.wait(4)
+        raise sqlite3.OperationalError("inbox locked")
+
+    monkeypatch.setattr(InboxStore, "approval_receipts", load_history)
+    try:
+        assert app.submit("/inbox")
+        await asyncio.wait_for(app.task, 2)
+        assert "Pending · Note" in drive.text() and not started.is_set()
+        drive.press("tab")
+        read = app._receipt_read
+        assert read is not None and await asyncio.to_thread(started.wait, 2)
+        assert "Loading approval history" in drive.text()
+        drive.press("tab")
+        drive.press("enter")
+        assert "Pending body" in drive.text() and not read.done()
+        drive.press("escape")
+        drive.press("tab")
+        release.set()
+        await read
+        assert "Cannot read approval history." in drive.text()
+        drive.press("tab")
+        assert "Cannot read approval history." not in drive.text()
+    finally:
+        release.set()
+        await app._stop_operator_inbox()
 
 
 @pytest.mark.asyncio

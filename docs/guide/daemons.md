@@ -119,8 +119,8 @@ No additional flags or credentials are needed. The first answer accepted by the 
 Typing a reply in chat does not answer the request.
 
 If nobody is listening, the last listener disconnects, or the daemon accepts a new message while waiting, the request
-ends without an answer. An interrupted batch sends no partial answers back to Claude. Live choices do not go into
-SQLite and do not grant permission to run tools.
+ends without an answer. An interrupted batch sends no partial answers back to Claude. Ordinary questions and their
+answers are not stored in the inbox and do not grant permission to run tools.
 
 In Auto, if Claude Code sends a tool permission request to the SDK, `/inbox` shows it separately as **Tool approval**.
 Press `Enter` to open the review directly. Review the source, exact tool arguments, and scope, then choose **Deny** or

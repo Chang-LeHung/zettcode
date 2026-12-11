@@ -1,4 +1,4 @@
-"""Local operator notes and choices. This store has no authority over an agent or its permissions."""
+"""Local operator notes and approval receipts. This store has no authority over an agent or its permissions."""
 
 from __future__ import annotations
 
@@ -7,13 +7,14 @@ import os
 import sqlite3
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from collections.abc import Iterator
 
-_SCHEMA = """
+_NOTES_SCHEMA = """
 CREATE TABLE IF NOT EXISTS inbox (
     id INTEGER PRIMARY KEY,
     title TEXT NOT NULL,
@@ -22,6 +23,19 @@ CREATE TABLE IF NOT EXISTS inbox (
     options TEXT NOT NULL,
     status TEXT NOT NULL DEFAULT 'pending' CHECK (status IN ('pending', 'handled')),
     selection INTEGER CHECK (status = 'handled' OR selection IS NULL)
+)
+"""
+APPROVAL_HISTORY_LIMIT = 200
+_RECENT_RECEIPTS_INDEX = """
+CREATE INDEX IF NOT EXISTS approval_receipts_recent ON approval_receipts (decided_at DESC, session_id, request_id)
+"""
+_RECEIPTS_SCHEMA = """
+CREATE TABLE IF NOT EXISTS approval_receipts (
+    session_id TEXT NOT NULL,
+    request_id TEXT NOT NULL,
+    decided_at TEXT NOT NULL,
+    allowed INTEGER NOT NULL CHECK (allowed IN (0, 1)),
+    PRIMARY KEY (session_id, request_id)
 )
 """
 
@@ -39,8 +53,18 @@ class InboxItem:
     selection: int | None
 
 
+@dataclass(frozen=True, slots=True)
+class ApprovalReceipt:
+    """An acknowledged live inbox decision, not a pending request or a permission grant."""
+
+    session_id: str
+    request_id: str
+    decided_at: datetime
+    allowed: bool
+
+
 class InboxStore:
-    """Independent of workspaces and sessions. Call on a worker thread from a running TUI."""
+    """Per-user display data shared across workspaces. Call on a worker thread from a running TUI."""
 
     def __init__(self, path: Path | None = None) -> None:
         if path is None:
@@ -49,25 +73,37 @@ class InboxStore:
         self.path = path.expanduser().absolute()
 
     @contextmanager
-    def _read(self) -> Iterator[sqlite3.Connection | None]:
+    def _read(self, table: str) -> Iterator[sqlite3.Connection | None]:
         try:
             self.path.stat()
         except FileNotFoundError:
             yield None
             return
         with closing(sqlite3.connect(f"{self.path.as_uri()}?mode=ro", uri=True, timeout=1)) as db:
-            # A concurrent first post can have created the file but not committed the schema yet.
-            exists = db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'inbox'").fetchone()
+            # A concurrent first write can have created the file but not committed the schema yet.
+            exists = db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone()
             yield db if exists else None
+
+    @contextmanager
+    def _write(self) -> Iterator[sqlite3.Connection]:
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        try:
+            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+        except FileExistsError:
+            pass
+        else:
+            os.close(fd)
+        with closing(sqlite3.connect(self.path, timeout=1)) as db, db:
+            yield db
 
     def pending_count(self) -> int:
         """Count pending items without creating an inbox."""
-        with self._read() as db:
+        with self._read("inbox") as db:
             return int(db.execute("SELECT count(*) FROM inbox WHERE status = 'pending'").fetchone()[0]) if db else 0
 
     def items(self) -> tuple[InboxItem, ...]:
         """Read pending first, newest first within each status."""
-        with self._read() as db:
+        with self._read("inbox") as db:
             if db is None:
                 return ()
             rows = db.execute(
@@ -77,6 +113,37 @@ class InboxStore:
             return tuple(
                 InboxItem(id_, title, body, bool(markdown), tuple(json.loads(options)), status == "pending", choice)
                 for id_, title, body, markdown, options, status, choice in rows
+            )
+
+    def approval_receipts(self) -> tuple[ApprovalReceipt, ...]:
+        """Read up to APPROVAL_HISTORY_LIMIT recent decisions without creating a table or an inbox."""
+        with self._read("approval_receipts") as db:
+            if db is None:
+                return ()
+            rows = db.execute(
+                "SELECT session_id, request_id, decided_at, allowed FROM approval_receipts "
+                "ORDER BY decided_at DESC, session_id, request_id LIMIT ?",
+                (APPROVAL_HISTORY_LIMIT,),
+            )
+            return tuple(
+                ApprovalReceipt(session_id, request_id, datetime.fromisoformat(decided_at), bool(allowed))
+                for session_id, request_id, decided_at, allowed in rows
+            )
+
+    def record_approval(self, receipt: ApprovalReceipt) -> None:
+        """Keep the first receipt for an exact session/request pair across writers."""
+        with self._write() as db:
+            db.execute(_RECEIPTS_SCHEMA)
+            db.execute(_RECENT_RECEIPTS_INDEX)
+            db.execute(
+                "INSERT INTO approval_receipts (session_id, request_id, decided_at, allowed) VALUES (?, ?, ?, ?) "
+                "ON CONFLICT(session_id, request_id) DO NOTHING",
+                (
+                    receipt.session_id,
+                    receipt.request_id,
+                    receipt.decided_at.astimezone(timezone.utc).isoformat(timespec="microseconds"),
+                    int(receipt.allowed),
+                ),
             )
 
     def post(self, title: str, body: str, *, markdown: bool = False, options: tuple[str, ...] = ()) -> int:
@@ -89,15 +156,8 @@ class InboxStore:
             not label.strip() or len(label) > 100 or not label.isprintable() for label in options
         ):
             raise ValueError("Give at most 12 options, each a single-line label of 1–100 characters.")
-        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-        try:
-            fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        except FileExistsError:
-            pass
-        else:
-            os.close(fd)
-        with closing(sqlite3.connect(self.path, timeout=1)) as db, db:
-            db.execute(_SCHEMA)
+        with self._write() as db:
+            db.execute(_NOTES_SCHEMA)
             result = db.execute(
                 "INSERT INTO inbox (title, body, markdown, options) VALUES (?, ?, ?, ?)",
                 (title, body, markdown, json.dumps(options)),
