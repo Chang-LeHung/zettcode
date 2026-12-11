@@ -199,6 +199,11 @@ class TuiApp(Host):
         """Request a repaint on the next frame."""
         self.scheduler.request_repaint()
 
+    @property
+    def presenting(self) -> bool:
+        """Whether a live runner is painting the mounted UI."""
+        return self.running and self._mounted and self._painting
+
     def begin_painting(self) -> None:
         """Mark the app as driven by a runner that will report painted frames.
 

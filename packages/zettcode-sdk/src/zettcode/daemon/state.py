@@ -116,7 +116,7 @@ class State:
         effort: The reasoning level it was started on, or ``None`` for the model's own default.
         title: The session's name, once it has one: what a reader recognises it by.
         name: The label the reader gave this daemon when starting it, if any: what it is *for*.
-        permission: The shell level it runs at: ``deny``, ``safe`` or ``full``.
+        permission: Native shell level (``deny``, ``safe``, or ``full``) or Claude Code mode (``auto`` or ``deny``).
         system_prompt: The role it was started with, or ``None`` when it was given none. Kept so a restart (a new
             shell level, a companion coming back) is the same agent, and shown so a reader can tell which daemon is
             which.
@@ -218,7 +218,9 @@ class State:
             # The adapter might not be installed anymore; a stored ID still identifies local history.
             if not isinstance(state.harness, str) or not state.harness.strip():
                 return None
-            if state.permission not in (None, "deny", "safe", "full"):
+            if state.permission not in (None, "deny", "safe", "full") and not (
+                state.harness == "claude-code" and state.permission == "auto"
+            ):
                 return None
             if type(state.keep) is not bool or type(state.remove) is not bool:
                 return None

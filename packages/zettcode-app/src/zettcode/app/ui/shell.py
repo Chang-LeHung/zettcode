@@ -195,6 +195,8 @@ class ShellState:
     _harness_draft: bool
     _foreground_choice: ForegroundChoice | None
     _foreground_session: ForegroundSession | None
+    #: Cached total of pending personal inbox notes and authenticated live requests.
+    _operator_pending: int
     #: Whether a turn or a command is in flight.
     _busy: bool
     #: When the garbage collector may run: while work is in flight, and not while the reader types.

@@ -17,6 +17,7 @@ from zettcode.tui.clipboard import copy_route
 from .clipboard import read_image
 from .shell import ASK_SCREEN, NO_MODEL_CHOSEN_IMAGE, NO_MODEL_IMAGE, PAGE_SCREEN, ShellState
 from .widgets.completer import COMMAND_PREFIX
+from .widgets.transcript import MESSAGE_JUMP_KEYS
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.plugin_api.commands import Command
@@ -99,12 +100,8 @@ class KeysMixin(ShellState):
         # list's keys too, and the list wins them while it has something in it (bound above, with a predicate), so a
         # reader with follow-ups queued keeps what they had and everyone else gets the jump. Capture priority, or the
         # composer would read Up and Down as history.
-        for key, command in (
-            ("alt_up", "previous_message"),
-            ("ctrl_up", "previous_message"),
-            ("alt_down", "next_message"),
-            ("ctrl_down", "next_message"),
-        ):
+        for key, direction in MESSAGE_JUMP_KEYS.items():
+            command = "previous_message" if direction < 0 else "next_message"
             self.app.keymap.bind(key, command, priority="capture", when=self._messages_can_be_walked)
         # Escape is the keyboard twin of the transcript's return badge; capture
         # priority lets it win, because the composer would otherwise swallow Esc.
@@ -455,12 +452,7 @@ class KeysMixin(ShellState):
 
     def _interrupt(self, event: AnyEvent, host: Host) -> bool:
         """Copy a selection, otherwise stop the running turn or clear the draft."""
-        selected = self.view.selected_text() or host.screen_selection_text()
-        if selected:
-            host.copy(selected)
-            self.view.clear_selection()
-            host.clear_screen_selection()
-            host.invalidate()
+        if self.view.copy_selection(host):
             return True
         # A question the model is waiting on is answered or declined here: Ctrl-C
         # means the same thing Escape does on that panel, never a silent close

@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock
 
 import pytest
 from claude_agent_sdk import AssistantMessage, ResultMessage, SystemMessage, TextBlock, ToolUseBlock
+from claude_agent_sdk.types import PermissionResultAllow, PermissionResultDeny, ToolPermissionContext
 
 from zettcode import harness_claude
 from zettcode.broker.models import Delivered, GroupDelivered, Incoming, SendError
@@ -18,7 +19,7 @@ from zettcode.broker.protocol import VIA_AGENT, VIA_USER, PeerInfo
 from zettcode.daemon import external
 from zettcode.daemon.run import EXIT_UNUSABLE, Options
 from zettcode.daemon.state import State
-from zettcode.harness import OpenOptions, Prompt
+from zettcode.harness import OpenOptions, Prompt, QuestionOption, QuestionRequest, UserQuestion
 from zettcode.harness_claude import ClaudeConversation, ClaudeHarness
 from zettcode.modes import MODE_FOLLOWUP, MODE_STEER
 from zettcode.sdk.external_history import HistoryEvent
@@ -297,7 +298,7 @@ async def test_group_and_history_tools_use_session_scoped_broker_calls(daemon, m
 
 
 @pytest.mark.parametrize("resume", [False, True])
-def test_sdk_options_grant_only_broker_tools_without_settings_or_permission_prompts(options, resume):
+def test_sdk_options_without_question_opt_in_remain_broker_only(options, resume):
     daemon = external.ExternalDaemon(options, SESSION_ID, ClaudeHarness())
     opening = OpenOptions(
         SESSION_ID, options.workspace, model="fake-model", instructions="Review only.", tools=daemon.tools()
@@ -309,6 +310,7 @@ def test_sdk_options_grant_only_broker_tools_without_settings_or_permission_prom
     assert (configured.session_id, configured.resume) == ((None, SESSION_ID) if resume else (SESSION_ID, None))
     assert configured.system_prompt["append"] == "Review only."
     assert configured.permission_mode == "dontAsk"
+    assert configured.can_use_tool is None
     assert configured.tools == []
     assert configured.setting_sources == []
     assert configured.strict_mcp_config is True
@@ -385,7 +387,7 @@ async def test_resume_refuses_missing_vendor_transcript_but_keeps_local_history(
 
 
 @pytest.mark.parametrize("permission", ["ask", "safe", "full"])
-async def test_serve_refuses_non_deny_permissions_before_constructing_a_daemon(
+async def test_serve_refuses_non_claude_permissions_before_constructing_a_daemon(
     options, monkeypatch, capsys, permission
 ):
     def unexpected_daemon(*args):
@@ -394,3 +396,230 @@ async def test_serve_refuses_non_deny_permissions_before_constructing_a_daemon(
     monkeypatch.setattr(external, "ExternalDaemon", unexpected_daemon)
     assert await external.serve_external(replace(options, permission=permission), ClaudeHarness()) == EXIT_UNUSABLE
     assert "only support --permission deny" in capsys.readouterr().err
+
+
+async def test_serve_wires_native_questions_and_keeps_only_broker_tools(options, monkeypatch):
+    harness = ClaudeHarness()
+    daemon = external.ExternalDaemon(options, SESSION_ID, harness)
+    client = _StreamingClient()
+    started = asyncio.Event()
+    asked = []
+    configured = None
+
+    def make_client(*, options):
+        nonlocal configured
+        configured = options
+        return client
+
+    async def report(status):
+        if status == "working":
+            started.set()
+
+    async def request(choice):
+        asked.append(choice)
+        return ("Amber", (0, 1), "Amber, Violet")[len(asked) - 1]
+
+    monkeypatch.setattr(harness_claude, "ClaudeSDKClient", make_client)
+    monkeypatch.setattr(external, "ExternalDaemon", lambda *_: daemon)
+    monkeypatch.setattr(external, "_stop_on_signals", lambda _: None)
+    monkeypatch.setattr(daemon.broker, "connect", AsyncMock())
+    monkeypatch.setattr(daemon.broker, "close", AsyncMock())
+    monkeypatch.setattr(daemon.broker, "request_choice", request)
+    monkeypatch.setattr(daemon, "report", report)
+    client.connect = client.disconnect = AsyncMock()
+    monkeypatch.setattr(harness_claude, "get_session_info", lambda *_, **__: None)
+    running = asyncio.create_task(external.serve_external(replace(options, session=SESSION_ID), harness))
+
+    async def accept_message():
+        while not daemon.accepting:
+            await asyncio.sleep(0)
+        assert daemon.take(_message("ask a harmless question")).accepted
+        await started.wait()
+
+    try:
+        await asyncio.wait_for(accept_message(), 2)
+        await _expect_query(client, "ask a harmless question")
+        assert configured.tools == ["AskUserQuestion"]
+        assert configured.permission_mode == "default"
+        assert configured.setting_sources == configured.skills == []
+        assert configured.strict_mcp_config and configured.hooks is None
+        assert set(configured.allowed_tools) == {f"mcp__zettcode__{tool.name}" for tool in daemon.tools()}
+        assert set(configured.allowed_tools) == {
+            "mcp__zettcode__list_sessions",
+            "mcp__zettcode__list_groups",
+            "mcp__zettcode__send_message",
+            "mcp__zettcode__message_history",
+            "mcp__zettcode__manage_group",
+        }
+        callback = configured.can_use_tool
+        context = ToolPermissionContext(tool_use_id="vendor-call")
+        assert isinstance(await callback("Read", {}, context), PermissionResultDeny)
+        args = {
+            "questions": [
+                {"header": "Color", "question": "Which color?", "options": [{"label": "Red"}, {"label": "Blue"}]},
+                {
+                    "header": "Colors",
+                    "question": "Which colors?",
+                    "multiSelect": True,
+                    "options": [{"label": "Blue", "description": "A cool color"}, {"label": "Green"}],
+                },
+                {
+                    "header": "Other colors",
+                    "question": "Any other colors?",
+                    "multiSelect": True,
+                    "options": [{"label": "Yellow"}, {"label": "Orange"}],
+                },
+            ]
+        }
+        result = await asyncio.wait_for(callback("AskUserQuestion", args, context), 2)
+        assert isinstance(result, PermissionResultAllow)
+        assert result.updated_input == {
+            **args,
+            "answers": {"Which color?": "Amber", "Which colors?": "Blue, Green", "Any other colors?": "Amber, Violet"},
+        }
+        assert result.updated_permissions is None
+        assert all(choice.session_id == SESSION_ID for choice in asked)
+        assert len({choice.id for choice in asked}) == 3
+        assert asked[0].options == ("Red", "Blue") and asked[0].allow_text and not asked[0].multiple
+        assert asked[1].options == ("Blue", "Green") and asked[1].allow_text and asked[1].multiple
+        assert "1. Blue — A cool color" in asked[1].body
+        assert asked[2].multiple and asked[2].allow_text
+    finally:
+        daemon.stopping.set()
+        assert await asyncio.wait_for(running, 2) == 0
+
+
+async def test_live_choice_is_revoked_by_an_accepted_followup(options, monkeypatch):
+    daemon = external.ExternalDaemon(options, SESSION_ID, ClaudeHarness())
+    daemon.accepting = True
+    daemon.active = _message("old")
+    asked = asyncio.Event()
+    withdrawn = asyncio.Event()
+
+    async def request(choice):
+        assert choice.options == ("Morning", "Afternoon")
+        asked.set()
+        try:
+            await asyncio.Future()
+        finally:
+            withdrawn.set()
+
+    monkeypatch.setattr(daemon.broker, "request_choice", request)
+    question = UserQuestion("Review time", "When?", (QuestionOption("Morning"), QuestionOption("Afternoon")))
+    args = QuestionRequest(SESSION_ID, "vendor-call", (question,))
+    pending = asyncio.create_task(daemon.ask_question(args))
+    await asyncio.wait_for(asked.wait(), 2)
+    assert daemon.take(_message("new", mode=MODE_FOLLOWUP)).disposition == "queued"
+    assert daemon.choice_revoked.is_set()
+    assert await asyncio.wait_for(pending, 2) is None
+    assert withdrawn.is_set() and daemon.choice_task is None
+    assert await daemon.ask_question(args) is None
+
+
+async def test_approval_body_keeps_the_complete_scope_and_working_directory(options, monkeypatch):
+    from zettcode.broker.choices import MAX_APPROVAL_BODY, Choice
+    from zettcode.harness import ApprovalDecision, ApprovalRequest
+
+    daemon = external.ExternalDaemon(replace(options, permission="auto"), SESSION_ID, ClaudeHarness())
+    daemon.active = _message("test")
+    request_choice = AsyncMock(return_value=1)
+    monkeypatch.setattr(daemon.broker, "request_choice", request_choice)
+    details = '{"x":"' + "a" * (4096 - len('{"x":""}')) + '"}'
+    directory = "📁" * 4096
+    request = ApprovalRequest(SESSION_ID, "test", "Review", details, directory)
+    assert await daemon.approve_tool(request) is ApprovalDecision.ALLOW_ONCE
+    (choice,) = request_choice.call_args.args
+    assert Choice.parse(SESSION_ID, choice.line()) == choice
+    prefix, body = choice.body.split("\n\n", 1)
+    assert json.loads(prefix.removeprefix("Working directory: ")) == directory
+    assert body == details and len(body) == 4096
+    assert Choice.parse(SESSION_ID, {**choice.line(), "approval": False}) is None
+
+    request_choice.reset_mock()
+    assert await daemon.approve_tool(replace(request, details="x" * MAX_APPROVAL_BODY)) is ApprovalDecision.DENY
+    request_choice.assert_not_awaited()
+
+
+async def test_auto_approval_round_trip_waits_withdraws_and_reopens(options, monkeypatch):
+    from broker_helpers import Host, RawPeer, eventually, reason
+    from zettcode.broker.files import broker_dir
+    from zettcode.harness_claude import _approval
+
+    options = replace(options, permission="auto")
+    daemon = external.ExternalDaemon(options, SESSION_ID, ClaudeHarness())
+    client = _StreamingClient()
+    client.connect = client.disconnect = AsyncMock()
+    client.get_server_info = AsyncMock(return_value={"current_permission_mode": "auto"})
+    configured = []
+
+    def factory(*, options):
+        configured.append(options)
+        return client
+
+    monkeypatch.setattr(harness_claude, "ClaudeSDKClient", factory)
+    monkeypatch.setattr(harness_claude, "get_session_info", lambda *_, **__: None)
+    monkeypatch.setattr(external, "ExternalDaemon", lambda *_: daemon)
+    monkeypatch.setattr(external, "_stop_on_signals", lambda _: None)
+    monkeypatch.setattr(_approval, "_TIMEOUT", 0)  # Auto must not use the foreground timer.
+    host = Host(broker_dir())
+    broker = await host.start()
+    viewer = await RawPeer.connect(broker.port, token=host.token)
+    serving = asyncio.create_task(external.serve_external(replace(options, session=SESSION_ID), ClaudeHarness()))
+    try:
+        await eventually(lambda: daemon.accepting)
+        assert daemon.take(_message("old")).accepted
+        await _expect_query(client, "old")
+        callback = configured[0].can_use_tool
+        args = {"values": [{"sample": "original"}]}
+
+        async def invoke(id_):
+            return await callback(
+                "mcp__sample__preview", args, ToolPermissionContext(tool_use_id=id_, blocked_path="/example/outside")
+            )
+
+        assert isinstance(await asyncio.wait_for(invoke("nobody"), 2), PermissionResultDeny)
+        assert (await viewer.call("choice_subscribe"))["op"] == "done"
+        for n, option in enumerate((1, 0), 1):
+            pending = asyncio.create_task(invoke(f"call-{n}"))
+            await eventually(lambda n=n: len(viewer.pushes("choice_open")) == n)
+            shown = viewer.pushes("choice_open")[-1]
+            assert shown["approval"] is True and shown["options"] == ["Deny", "Allow once"]
+            assert not shown["allow_text"] and not pending.done()
+            shown_input = json.loads(shown["body"].split("\n\n", 1)[1])
+            assert shown_input == {"input": args, "blocked_path": "/example/outside"}
+            args["values"][0]["sample"] = "changed while waiting"
+            dest = {"session_id": SESSION_ID, "id": shown["id"]}
+            assert reason(await viewer.call("choice_answer", **dest, text="Allow once")) == "invalid"
+            assert (await viewer.call("choice_answer", **dest, selection=option))["op"] == "done"
+            result = await asyncio.wait_for(pending, 2)
+            if option:
+                assert isinstance(result, PermissionResultAllow)
+                assert result.updated_input == shown_input["input"] and result.updated_permissions is None
+            else:
+                assert isinstance(result, PermissionResultDeny)
+
+        pending = asyncio.create_task(invoke("withdrawn"))
+        await eventually(lambda: len(viewer.pushes("choice_open")) == 3)
+        stale = viewer.pushes("choice_open")[-1]["id"]
+        assert daemon.take(_message("next", mode=MODE_FOLLOWUP)).accepted
+        await asyncio.wait_for(client.interrupt_started.wait(), 2)
+        assert isinstance(await asyncio.wait_for(pending, 2), PermissionResultDeny)
+        assert reason(await viewer.call("choice_answer", session_id=SESSION_ID, id=stale, selection=1)) == "gone"
+        client.acknowledge_interrupt.set()
+        await asyncio.sleep(0)
+        assert client.queries.empty()
+        client.finish("old result")
+        await _expect_query(client, "next")
+        pending = asyncio.create_task(invoke("reopened"))
+        await eventually(lambda: len(viewer.pushes("choice_open")) == 4)
+        new_id = viewer.pushes("choice_open")[-1]["id"]
+        assert new_id != stale
+        assert (await viewer.call("choice_answer", session_id=SESSION_ID, id=new_id, selection=1))["op"] == "done"
+        assert isinstance(await asyncio.wait_for(pending, 2), PermissionResultAllow)
+    finally:
+        daemon.stopping.set()
+        try:
+            assert await asyncio.wait_for(serving, 2) == 0
+        finally:
+            await viewer.close()
+            await host.stop()

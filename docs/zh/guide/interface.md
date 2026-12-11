@@ -105,6 +105,30 @@ enter choose · f follow up · s steer · esc keep editing the draft
 发出。`/new`、`/resume` 和 `/fork` 把列表退回输入框变成文本，智能体没读到的引导消息也退回去。要它立刻停下，
 按 `Esc`。
 
+## 个人收件箱 {#operator-inbox}
+
+输入 `/inbox` 查看待处理的便笺和选项。原生和外部会话的头部，以及有足够空间的面板，会显示红点、`/inbox` 和待处理数量。
+这个数量加在一起的是同一个 SQLite 文件里的本地便笺，以及当前连接的会话 broker 上的实时选项。在另一个窗口回答后，实时选项也会在这里消失；
+本地便笺和数量会在几秒内刷新。没有待处理项时不显示提示。
+
+打开一条不会改变它的状态：对于本地便笺，按 `Enter` 阅读，再按 `Enter` 打开选项或选择标记为已处理。按 `Enter` 记录，按 `Esc` 返回。
+已处理的条目和选过的答案会留在列表里。
+
+可以在 shell 或本地脚本里投递纯文本便笺，也可以投递带选项的 Markdown：
+
+```sh
+zettcode inbox post '构建结束' '测试报告已生成。'
+zettcode inbox post '评审时间' '**哪个时段合适？**' --markdown --option 上午 --option 下午
+```
+
+正文用 `-` 表示从标准输入读取。同一个操作系统账号下的所有工作目录共用 `~/.zettcode/inbox.sqlite3`。
+例如在测试里，可以给终端和投递进程都设置 `ZETTCODE_INBOX_DB`，改用另一个 SQLite 文件。
+
+存下来的便笺只用于展示，不会发给智能体。选择一项只会保存选择，不会运行命令、批准工具或改变权限。启用会话消息后，
+[daemon 的实时选项](/zh/guide/daemons#daemon-choices) 会出现在便笺上方，收件箱打开时也会更新。实时选项的答案通过现有会话 broker 发送，
+不写入 SQLite。普通选项不授予工具权限；只有 Claude Code Auto 标为 **Tool approval** 的请求可以批准一次具体的工具调用。
+前台审批仍在各自的面板里处理。
+
 ## 弹窗与审批
 
 需要选择时，命令弹一个面板。`↑` / `↓` 移动，`Enter` 确认，`Esc` 回到输入框，对话区在下面积着不动。
@@ -120,7 +144,7 @@ enter choose · f follow up · s steer · esc keep editing the draft
 
 ### 审批
 
-`bash` 是唯一会问的工具。`/permission` 随时改它多久问一次：
+在原生 ZettCode 会话中，`bash` 是唯一会问的工具。`/permission` 设置它多久问一次：
 
 | 级别 | shell 命令会怎样 |
 | --- | --- |
@@ -143,6 +167,20 @@ enter choose · f follow up · s steer · esc keep editing the draft
 | `s` | 跑，并且以后不问：后续命令都在沙箱里跑。`safe` 下不提供。 |
 | `a` | 跑，并且以后不问：完全访问，没有沙箱。 |
 | `Esc` | 拒绝。智能体被告知命令失败，可以另想办法。 |
+
+### 外部 harness 审批 {#external-harness-approvals}
+
+`/permission` 只控制 ZettCode 自己的 shell 工具，不控制这个面板。交互式 Claude Code 沿用自己的工具集和默认权限模式。
+Claude 已经许可的操作（包括其自身设置允许的操作）可以直接执行，ZettCode 不会再问。ZettCode 只展示受支持的工作区内
+`Read` 和 `Edit` 审批请求。SDK 要求回调当场给出决定，不能转交给 Claude 原生提示，所以其他审批请求或没有审批界面时的请求都会被拒绝。
+
+全屏面板会显示操作及其范围；默认选中 **Deny**（拒绝），按 `Esc` 或 `Ctrl+C` 也会拒绝。**Allow once**（仅批准本次）
+只批准屏幕上显示的这项操作，不改变权限规则。如果终端显示不下完整请求，请放大窗口再确认，或者拒绝。请求到达时若已有其他
+交互面板打开，或 60 秒内没有作出决定，请求会被拒绝。前台 Claude Code 会话不支持 `AskUserQuestion`：ZettCode 会拒绝该请求，
+不会在这里或 `/inbox` 中展示。
+
+**Full access**（完全访问）只在适配器支持时出现，目前 Claude Code 不提供。它需要二次确认，只对当前连接生效，
+恢复会话时不会沿用。
 
 ### `safe` 沙箱允许什么 {#the-safe-sandbox}
 

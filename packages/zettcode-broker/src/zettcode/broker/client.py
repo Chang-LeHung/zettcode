@@ -33,6 +33,7 @@ from typing import Any
 from zettcode.modes import MODE_FOLLOWUP, MODE_STEER, MODES
 from zettcode.wire import HARNESS_ZETTCODE
 
+from .choices import Choice, ChoiceAnswer, answer_fields, choice_id
 from .finder import Finder
 from .models import Delivered, GroupDelivered, GroupInfo, Incoming, Receipt, RosterEntry, SendError, SessionInfo
 from .protocol import (
@@ -165,6 +166,9 @@ class BrokerClient:
         #: message that passed, ``{"kind": "graph"}`` when who is here or which groups exist changed.
         self.on_traffic: Callable[[dict[str, Any]], None] | None = None
         self._observing = False
+        self._choice_listener: Callable[[tuple[Choice, ...]], None] | None = None
+        self._choices: dict[tuple[str, str], Choice] = {}
+        self._choice_result: tuple[Choice, asyncio.Future[ChoiceAnswer | None]] | None = None
         self._conflict: str | None = None
         # The connection that is up, if any.
         self._ws: Any = None
@@ -239,6 +243,74 @@ class BrokerClient:
         if wanted != self._observing:
             self._observing = wanted
             self._say({"op": "observe" if wanted else "unobserve"})
+
+    def subscribe_choices(self, listener: Callable[[tuple[Choice, ...]], None]) -> None:
+        """Follow live choices on this connection, including after reconnect. Never replay answers."""
+        self._choice_listener = listener
+        self._say({"op": "choice_subscribe"})
+        self._notify_choices()
+
+    def _notify_choices(self) -> None:
+        if self._choice_listener is not None:
+            with contextlib.suppress(Exception):  # a view's bug is not a connection failure
+                self._choice_listener(tuple(self._choices.values()))
+
+    async def answer_choice(self, choice: Choice, answer: ChoiceAnswer) -> bool:
+        """Submit an option index, multiple indices, or literal text on the live subscription."""
+        fields = answer_fields(answer)
+        if self._choices.get((choice.session_id, choice.id)) != choice or choice.parse_answer(fields) is None:
+            return False
+        try:
+            await self._tell({"op": "choice_answer", "session_id": choice.session_id, "id": choice.id, **fields})
+        except Refused:
+            return False
+        return True
+
+    async def request_choice(self, choice: Choice) -> ChoiceAnswer | None:
+        """Request one structured choice with no answer deadline. Loss/refusal returns no choice."""
+        ws = self._ws
+        if ws is None or self._choice_result is not None or self._session is None:
+            return None
+        if choice.session_id != self._session.session_id or Choice.parse(choice.session_id, choice.line()) != choice:
+            raise ValueError("invalid choice for this session")
+        result: asyncio.Future[ChoiceAnswer | None] = asyncio.get_running_loop().create_future()
+        self._choice_result = (choice, result)
+        withdraw = True
+        try:
+            await self._tell(choice.line())
+            selection = await result
+            withdraw = False  # The broker already closed it.
+            return selection
+        except Refused:
+            withdraw = False  # The broker did not open it.
+            return None
+        except (OSError, asyncio.TimeoutError):
+            return None
+        finally:
+            try:
+                # Withdrawal stays on this socket and ID; a reconnect never replays it.
+                if withdraw and self._ws is ws:
+                    with contextlib.suppress(OSError, asyncio.TimeoutError):
+                        await self._tell({"op": "choice_cancel", "id": choice.id})
+            finally:
+                self._choice_result = None
+
+    def _heard_choice(self, line: dict[str, Any]) -> None:
+        session_id, id_ = line.get("session_id"), choice_id(line.get("id"))
+        if not isinstance(session_id, str) or id_ is None:
+            return
+        if line["op"] == "choice_open" and self._choice_listener is not None:
+            choice = Choice.parse(session_id, line)
+            if choice is not None:
+                self._choices[(session_id, id_)] = choice
+                self._notify_choices()
+        elif line["op"] == "choice_close":
+            self._choices.pop((session_id, id_), None)
+            self._notify_choices()
+        elif self._choice_result is not None and line["op"] == "choice_result":
+            request, result = self._choice_result
+            if not result.done() and (request.session_id, request.id) == (session_id, id_):
+                result.set_result(request.parse_answer(line))
 
     def others(self) -> tuple[PeerInfo, ...]:
         """Return the sessions that are not this one."""
@@ -638,6 +710,11 @@ class BrokerClient:
         self._asks.clear()
         self._came_up.clear()
         self._ws = self._http = None
+        if self._choice_result is not None and not self._choice_result[1].done():
+            self._choice_result[1].set_result(None)
+        if self._choices:
+            self._choices.clear()
+            self._notify_choices()
         for reply in self._replies.values():
             if not reply.done():
                 reply.set_exception(ConnectionError("the connection ended"))
@@ -667,6 +744,8 @@ class BrokerClient:
                 self._ask("watch", watching)
             if self._observing:
                 self._say({"op": "observe"})
+            if self._choice_listener is not None:
+                self._say({"op": "choice_subscribe"})
             try:
                 async for raw in ws:
                     await self._heard(ws, raw)
@@ -739,6 +818,8 @@ class BrokerClient:
                 if self.on_stream is not None and isinstance(session_id, str) and isinstance(event, dict):
                     with contextlib.suppress(Exception):  # a listener's bug must not end the connection
                         self.on_stream(session_id, event)
+            case "choice_open" | "choice_close" | "choice_result":
+                self._heard_choice(line)
             case "deliver":
                 await ws.send(json.dumps({"op": "ack", "id": line.get("id"), **self._deliver(line)}))
             case "done" | "refused":
@@ -815,6 +896,8 @@ class BrokerClient:
         Raises:
             Refused: The broker refused.
         """
+        from websockets.exceptions import ConnectionClosed
+
         ws = self._ws
         if ws is None:
             raise ConnectionError("not connected")
@@ -824,6 +907,8 @@ class BrokerClient:
         try:
             await ws.send(json.dumps({**line, "n": number}))
             answer = await asyncio.wait_for(reply, self.request_timeout)
+        except ConnectionClosed as error:
+            raise ConnectionError("the connection ended") from error
         finally:
             self._replies.pop(number, None)
         if answer.get("op") == "refused":

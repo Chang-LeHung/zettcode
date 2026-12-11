@@ -8,6 +8,7 @@ from dataclasses import replace
 import pytest
 
 from zettcode.harness import (
+    ApprovalCapability,
     AssistantText,
     Capabilities,
     Conversation,
@@ -80,6 +81,7 @@ async def test_saved_binding_is_used_for_every_turn_and_cannot_be_replaced(setup
     await ForegroundSession.read(workspace, session.id).prompt(Prompt("second"), on_event=visible.append)
     assert visible == [AssistantText("reply to first"), AssistantText("reply to second")]
     first, second = adapter.opened
+    assert first.vendor_managed_tools and second.vendor_managed_tools
     assert (first.session_id, first.model, first.resuming, first.resume_handle) == (session.id, "model-a", False, None)
     assert (second.session_id, second.model, second.resuming, second.resume_handle) == (
         session.id,
@@ -92,6 +94,24 @@ async def test_saved_binding_is_used_for_every_turn_and_cannot_be_replaced(setup
     assert [event.kind for event in journal.events()] == ["open", *expected_turn, *expected_turn]
     with pytest.raises(ValueError, match="reinitialized"):
         journal.initialize(session.id, session.harness, "model-b")
+
+
+@pytest.mark.parametrize("capability, presenter", [(None, True), (ApprovalCapability.FULL, False)])
+async def test_foreground_approval_refuses_unsupported_or_missing_presenter(setup, monkeypatch, capability, presenter):
+    workspace, adapter = setup
+    adapter.capabilities = replace(adapter.capabilities, foreground_approval=capability)
+    descriptor = HarnessDescriptor(adapter.id, adapter.title, adapter.capabilities)
+    monkeypatch.setattr(
+        external_session, "external_backends", lambda: {adapter.id: ExternalBackend(descriptor, lambda: adapter)}
+    )
+    session = ForegroundSession.create(workspace, adapter.id, "model-a")
+
+    async def unexpected(*args):
+        pytest.fail("no approval route was authorized")
+
+    adapter.release.set()
+    await session.prompt(Prompt("first"), on_approval=unexpected if presenter else None)
+    assert adapter.opened[-1].request_approval is None
 
 
 async def test_cancellation_leaves_no_terminal_event_and_releases_the_session_lock(setup):

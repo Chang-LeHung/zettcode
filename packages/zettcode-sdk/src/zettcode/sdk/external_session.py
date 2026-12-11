@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterator
+import asyncio
+from collections.abc import Awaitable, Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from heapq import nlargest
@@ -10,13 +11,83 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 from zettcode.engine.storage.layout import claim_workspace, find_workspace
-from zettcode.harness import AssistantText, HarnessUnavailable, OpenOptions, Prompt, ToolCall, ToolOutcome, TurnEnd
+from zettcode.harness import (
+    ApprovalCapability,
+    ApprovalDecision,
+    ApprovalRequest,
+    AssistantText,
+    HarnessUnavailable,
+    OpenOptions,
+    Prompt,
+    ToolCall,
+    ToolOutcome,
+    TurnEnd,
+)
 
 from .errors import ConfigurationError, SessionLockedError, SessionNotFoundError
 from .external_history import ExternalHistory, HistoryPage
 from .external_turn import read_external_turn
 from .harnesses import external_backends
 from .types import SessionInfo
+
+ForegroundApproval = Callable[[ApprovalRequest, ApprovalCapability], Awaitable[ApprovalDecision]]
+_APPROVAL_TIMEOUT = 60.0
+
+
+class _TurnApprovals:
+    """One opt-in route, active only while the vendor turn is being read."""
+
+    def __init__(self, session_id: str, capability: ApprovalCapability, present: ForegroundApproval) -> None:
+        self.session_id = session_id
+        self.capability = capability
+        self.present = present
+        self.active = False
+        self.pending: asyncio.Future[ApprovalDecision] | None = None
+        self.seen: set[str] = set()
+
+    async def request(self, request: ApprovalRequest) -> ApprovalDecision:
+        if not (
+            self.active
+            and isinstance(request, ApprovalRequest)
+            and request.session_id == self.session_id
+            and _approval_text(request.request_id, 256)
+            and request.request_id not in self.seen
+            and _approval_text(request.action, 256)
+            and _approval_text(request.details, 4096)
+            and (request.work_dir is None or _approval_text(request.work_dir, 4096))
+            and (request.reason is None or _approval_text(request.reason, 4096))
+        ):
+            return ApprovalDecision.DENY
+        self.seen.add(request.request_id)
+        if self.pending is not None:
+            return ApprovalDecision.DENY
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _APPROVAL_TIMEOUT
+        try:
+            self.pending = asyncio.ensure_future(self.present(request, self.capability))
+            done, _ = await asyncio.wait((self.pending,), timeout=_APPROVAL_TIMEOUT)
+            if self.active and loop.time() < deadline and done and not self.pending.cancelled():
+                decision = self.pending.result()
+                if decision is ApprovalDecision.ALLOW_ONCE or (
+                    decision is ApprovalDecision.FULL and self.capability is ApprovalCapability.FULL
+                ):
+                    return decision
+        except Exception:  # noqa: BLE001 - no presenter failure is permission
+            pass
+        finally:
+            if self.pending is not None and not self.pending.done():
+                self.pending.cancel()
+            self.pending = None
+        return ApprovalDecision.DENY
+
+    def close(self) -> None:
+        self.active = False
+        if self.pending is not None:
+            self.pending.cancel()
+
+
+def _approval_text(value: object, limit: int) -> bool:
+    return isinstance(value, str) and len(value) <= limit and bool(value.strip())
 
 
 def _workspace_folder(workspace: Path) -> Path:
@@ -152,8 +223,9 @@ class ForegroundSession:
         prompt: Prompt,
         *,
         on_event: Callable[[AssistantText | ToolCall | ToolOutcome], None] | None = None,
+        on_approval: ForegroundApproval | None = None,
     ) -> TurnEnd:
-        """Run one turn using the saved binding. Cancellation leaves a started turn unconfirmed."""
+        """Run one turn using the saved binding. Approvals need a live presenter; host questions are unsupported."""
         backend = external_backends().get(self.harness)
         if backend is None:
             raise ConfigurationError(f"Unknown external harness: {self.harness}")
@@ -177,13 +249,39 @@ class ForegroundSession:
             has_turns = journal.has_turns()
             if has_turns and handle is None:
                 raise ConfigurationError("External session has history but no vendor resume handle")
+            capability = capabilities.foreground_approval
+            approvals = (
+                _TurnApprovals(self.id, capability, on_approval)
+                if isinstance(capability, ApprovalCapability) and on_approval is not None
+                else None
+            )
             opening = OpenOptions(
-                self.id, self.workspace, self.model, resuming=has_turns, resume_handle=handle, has_turns=has_turns
+                self.id,
+                self.workspace,
+                self.model,
+                resuming=has_turns,
+                resume_handle=handle,
+                has_turns=has_turns,
+                request_approval=approvals.request if approvals is not None else None,
+                vendor_managed_tools=True,
             )
             async with adapter.open(opening) as conversation:
                 journal.set_resume_handle(conversation.resume_handle)
                 number = journal.begin(prompt, sender="User", via="user", group=None)
-                end = await read_external_turn(conversation, prompt, journal, number, on_event=on_event)
+                if approvals is not None:
+                    approvals.active = True
+                try:
+                    end = await read_external_turn(
+                        conversation,
+                        prompt,
+                        journal,
+                        number,
+                        on_event=on_event,
+                        on_terminal=approvals.close if approvals is not None else None,
+                    )
+                finally:
+                    if approvals is not None:
+                        approvals.close()
                 journal.set_resume_handle(conversation.resume_handle)
                 detail = {"error_kind": end.error_kind} if end.error_kind is not None else {}
                 journal.append(number, "end", text=end.text, error=end.error, interrupted=end.interrupted, **detail)

@@ -6,9 +6,10 @@ thing to read on its own, not a message between two turns. Nothing of it joins t
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 
-from zettcode.tui import SEPARATOR, KeyEvent, Markdown, MouseAction, MouseEvent, Style, Widget
+from zettcode.tui import SEPARATOR, KeyEvent, Markdown, MouseAction, MouseEvent, Span, Style, TextLine, Widget
+from zettcode.tui.render import layout_rich_lines
 
 #: Rows a wheel notch moves the document.
 WHEEL_ROWS = 3
@@ -46,12 +47,18 @@ class DocumentPage(Widget):
         *,
         title: str = "",
         on_cancel: Callable[[], None] | None = None,
+        plain: bool = False,
+        action_hint: str = "",
+        scroll_hint: str = SCROLL_HINT,
     ) -> None:
-        """Keep the document and start at its first line."""
+        """Keep the document and start at its first line; optionally show it as literal text."""
         super().__init__()
         self.title = title.strip()
         self.on_cancel = on_cancel
-        self.document = Markdown(markdown)
+        self.action_hint = action_hint
+        self.scroll_hint = scroll_hint
+        self.document = Markdown(markdown) if not plain else None
+        self._plain = tuple(markdown.split("\n")) if plain else ()
         self.offset = 0
         self._body_rows = 0
 
@@ -118,13 +125,22 @@ class DocumentPage(Widget):
 
     def _scroll(self, rows: int) -> None:
         """Move the document, never past its first line or its last."""
-        total = self.document.line_count(self._width())
+        total = (
+            self.document.line_count(self._width()) if self.document is not None else len(self._lines(self._width()))
+        )
         furthest = max(0, total - self._body_rows)
         self.offset = min(max(0, self.offset + rows), furthest)
 
     def _width(self) -> int:
         """Return the columns the document is rendered in."""
         return max(1, self.rect.width - 4)
+
+    def _lines(self, width: int) -> Sequence[TextLine]:
+        if self.document is not None:
+            self.document.theme = self.theme
+            return self.document.lines(width)
+        style = Style(foreground=self.theme.text)
+        return layout_rich_lines([TextLine((Span(line, style),)) for line in self._plain], width)
 
     def render(self, canvas) -> None:
         """Fill the page, then draw the title, the document, and the footer."""
@@ -134,7 +150,6 @@ class DocumentPage(Widget):
         rect = self.rect
         canvas.fill(rect.x, rect.y, rect.width, rect.height, Style(background=theme.surface_alt))
         room = self._width()
-        self.document.theme = theme
         top = rect.y + 1
         if self.title:
             canvas.draw_text(
@@ -142,11 +157,13 @@ class DocumentPage(Widget):
             )
             top = rect.y + 3
         self._body_rows = max(0, rect.bottom - 2 - top)
-        lines = self.document.lines(room)
+        lines = self._lines(room)
         self.offset = min(self.offset, max(0, len(lines) - self._body_rows))
         for row, line in enumerate(lines[self.offset : self.offset + self._body_rows]):
             canvas.draw_spans(rect.x + 2, top + row, line.spans, max_width=room)
-        hint = SCROLL_HINT if len(lines) > self._body_rows else SHORT_HINT
+        hint = self.scroll_hint if len(lines) > self._body_rows else SHORT_HINT
+        if self.action_hint:
+            hint = f"{self.action_hint} {SEPARATOR} {hint}"
         canvas.draw_text(
             rect.x + 2,
             rect.bottom - 1,

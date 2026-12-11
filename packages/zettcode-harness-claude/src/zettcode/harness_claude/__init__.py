@@ -1,4 +1,4 @@
-"""Claude Agent SDK adapter; gives Claude only the tools supplied by its host."""
+"""Claude Agent SDK adapter for interactive conversations and restricted broker daemons."""
 
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ from claude_agent_sdk import (
     get_session_info,
     tool,
 )
-from claude_agent_sdk.types import SystemPromptPreset
+from claude_agent_sdk.types import PermissionResult, PermissionResultDeny, SystemPromptPreset, ToolPermissionContext
 
 from zettcode.harness import (
     AssistantText,
@@ -45,6 +45,16 @@ from zettcode.harness import (
 )
 from zettcode.harness_claude_catalog import CLAUDE_CODE
 
+from ._approval import ClaudeApprovals
+from ._questions import QUESTION_TOOL, ClaudeQuestions
+
+
+async def _deny_escalation(
+    _name: str, _arguments: dict[str, Any], _context: ToolPermissionContext
+) -> PermissionResultDeny:
+    # The SDK has no "defer to Claude" result. Vendor-approved calls do not reach this callback.
+    return PermissionResultDeny(message="No ZettCode approval is available for this Claude Code tool request.")
+
 
 def _sdk_tool(spec: Tool) -> SdkMcpTool[Any]:
     @tool(spec.name, spec.description, spec.schema)
@@ -55,24 +65,66 @@ def _sdk_tool(spec: Tool) -> SdkMcpTool[Any]:
     return invoke
 
 
-def _options(options: OpenOptions, *, session_id: str, resume: bool) -> ClaudeAgentOptions:
+def _options(
+    options: OpenOptions,
+    *,
+    session_id: str,
+    resume: bool,
+    approvals: ClaudeApprovals | None = None,
+    questions: ClaudeQuestions | None = None,
+) -> ClaudeAgentOptions:
     system: SystemPromptPreset = {"type": "preset", "preset": "claude_code"}
     if options.instructions:
         system["append"] = options.instructions
+    if options.operator_approval and (not options.vendor_managed_tools or approvals is None):
+        raise HarnessUnavailable("configuration", "Claude Auto requires vendor-managed tools and an approval handler")
+
+    async def permission(name: str, arguments: dict[str, Any], context: ToolPermissionContext) -> PermissionResult:
+        if name == QUESTION_TOOL:
+            if questions is not None:
+                return await questions.can_use_tool(name, arguments, context)
+            return PermissionResultDeny(message="AskUserQuestion is not supported in this ZettCode session.")
+        if approvals is not None:
+            return await approvals.can_use_tool(name, arguments, context)
+        return await _deny_escalation(name, arguments, context)
+
+    mcp_servers: dict[str, Any] = (
+        {"zettcode": create_sdk_mcp_server("zettcode", tools=[_sdk_tool(spec) for spec in options.tools])}
+        if options.tools
+        else {}
+    )
+    if options.vendor_managed_tools:
+        return ClaudeAgentOptions(
+            cwd=options.workspace,
+            model=options.model,
+            session_id=None if resume else session_id,
+            resume=session_id if resume else None,
+            permission_mode="auto" if options.operator_approval else "default",
+            can_use_tool=permission,
+            mcp_servers=mcp_servers,
+            extra_args={"replay-user-messages": None},
+            # The SDK emits --system-prompt= for None. The bare preset leaves the CLI prompt in place.
+            system_prompt=system,
+        )
+    if approvals is not None:
+        raise HarnessUnavailable("configuration", "Restricted Claude sessions do not support tool approvals")
+    # Keep deny isolated. A permission callback is not a substitute for this tool restriction: tools
+    # that Claude already allows never reach it. Only the native question/answer exchange is exposed.
     return ClaudeAgentOptions(
         cwd=options.workspace,
         model=options.model,
         session_id=None if resume else session_id,
         resume=session_id if resume else None,
         setting_sources=[],
-        tools=[],
-        permission_mode="dontAsk",
+        # dontAsk suppresses the question callback. Do not pre-allow AskUserQuestion or any other built-in.
+        tools=[QUESTION_TOOL] if questions is not None else [],
+        permission_mode="default" if questions is not None else "dontAsk",
+        can_use_tool=questions.can_use_tool if questions is not None else None,
         strict_mcp_config=True,
+        skills=[] if questions is not None else None,
         extra_args={"replay-user-messages": None},
         system_prompt=system,
-        mcp_servers={"zettcode": create_sdk_mcp_server("zettcode", tools=[_sdk_tool(spec) for spec in options.tools])}
-        if options.tools
-        else {},
+        mcp_servers=mcp_servers,
         allowed_tools=[f"mcp__zettcode__{spec.name}" for spec in options.tools],
     )
 
@@ -163,9 +215,21 @@ def _result_text(block: ToolResultBlock) -> str | None:
 
 
 class ClaudeConversation(Conversation):
-    def __init__(self, client: ClaudeSDKClient, session_id: str) -> None:
+    def __init__(
+        self,
+        client: ClaudeSDKClient,
+        session_id: str,
+        approvals: ClaudeApprovals | None = None,
+        questions: ClaudeQuestions | None = None,
+    ) -> None:
         self.client = client
         self._resume_handle = session_id
+        self._approvals = approvals
+        self._questions = questions
+
+    def _end_questions(self) -> None:
+        if self._questions is not None:
+            self._questions.end_turn()
 
     @property
     def resume_handle(self) -> str:
@@ -175,6 +239,10 @@ class ClaudeConversation(Conversation):
         code = None
         calls: set[str] = set()
         pending: set[str] = set()
+        if self._approvals is not None:
+            self._approvals.turn = object()
+        if self._questions is not None:
+            self._questions.turn = object()
         try:
             await self.client.query(_image_prompt(prompt) if prompt.images else prompt.text)
             async for event in self.client.receive_messages():
@@ -195,6 +263,9 @@ class ClaudeConversation(Conversation):
                             pending.remove(block.tool_use_id)
                             yield ToolOutcome(block.tool_use_id, _result_text(block), bool(block.is_error))
                 elif isinstance(event, ResultMessage):
+                    self._end_questions()
+                    if self._approvals is not None:
+                        self._approvals.end_turn()
                     if event.session_id != self._resume_handle:
                         raise HarnessUnavailable("connection", "Claude Code returned another conversation's result")
                     interrupted = event.terminal_reason in ("aborted_streaming", "aborted_tools")
@@ -223,9 +294,17 @@ class ClaudeConversation(Conversation):
             raise HarnessUnavailable(
                 "connection", "Claude Code lost its connection before completing the turn"
             ) from error
+        finally:
+            self._end_questions()
+            if self._approvals is not None:
+                self._approvals.end_turn()
         raise HarnessUnavailable("connection", "Claude Code closed its stream without a result")
 
     async def interrupt(self) -> None:
+        # A daemon interrupt racing a pending review must not send a stale allow to Claude.
+        if self._approvals is not None and self._approvals.operator:
+            self._approvals.end_turn()
+        self._end_questions()
         await self.client.interrupt()
 
 
@@ -244,12 +323,39 @@ class ClaudeHarness(Harness):
         resume = options.resuming and get_session_info(session_id, directory=str(options.workspace)) is not None
         if options.resuming and options.has_turns and not resume:
             raise RuntimeError("Claude Code's transcript is missing; the ZettCode copy of the history is intact")
-        # Claude owns AnyIO task groups: connect and disconnect in this same task, including failed startup.
+        approvals = (
+            ClaudeApprovals(
+                options.session_id, options.workspace, options.request_approval, operator=options.operator_approval
+            )
+            if options.request_approval is not None
+            else None
+        )
+        questions = (
+            ClaudeQuestions(options.session_id, options.request_question)
+            if options.request_question is not None
+            else None
+        )
+        # Keep connect and disconnect in the caller's task, including failed startup.
         async with AsyncExitStack() as stack:
             try:
-                client = ClaudeSDKClient(options=_options(options, session_id=session_id, resume=resume))
+                client = ClaudeSDKClient(
+                    options=_options(
+                        options, session_id=session_id, resume=resume, approvals=approvals, questions=questions
+                    )
+                )
                 stack.push_async_callback(client.disconnect)
+                if approvals is not None:
+                    stack.callback(approvals.end_turn)
+                if questions is not None:
+                    stack.callback(questions.end_turn)
                 await client.connect()
+                if options.operator_approval:
+                    info = await client.get_server_info()
+                    if not isinstance(info, dict) or info.get("current_permission_mode") != "auto":
+                        raise HarnessUnavailable(
+                            "configuration",
+                            "Claude Code did not confirm Auto mode; use --permission deny or check Claude Code's Auto availability",
+                        )
             except (CLINotFoundError, FileNotFoundError) as error:
                 raise HarnessUnavailable(
                     "unavailable", "Claude Code executable not found; reinstall the adapter or install Claude Code"
@@ -262,4 +368,4 @@ class ClaudeHarness(Harness):
                 ) from error
             except (ClaudeSDKError, OSError) as error:
                 raise HarnessUnavailable("connection", f"Could not start Claude Code: {error}") from error
-            yield ClaudeConversation(client, session_id)
+            yield ClaudeConversation(client, session_id, approvals, questions)

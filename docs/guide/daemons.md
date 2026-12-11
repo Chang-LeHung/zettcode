@@ -70,17 +70,22 @@ zettcode daemon spawn --harness claude-code --name claude
 ```
 
 The default harness is `zettcode`. `claude-code` uses the Claude Agent SDK and Claude Code's own authentication and
-conversation store. Pass a Claude model name with `--model`, or omit it for Claude Code's default. This harness only
-supports `--permission deny` (its default): it gets broker messaging tools, not Claude Code's built-in shell or file
-tools. It can list sessions and groups, send messages, read its broker message history, and manage groups it belongs
-to or creates. ZettCode's reasoning and compaction settings don't apply.
+conversation store. Pass a Claude model name with `--model`, or omit it for Claude Code's default. A new daemon uses
+Claude Code's own **Auto** permission mode (`--permission auto`), not ZettCode's `full`. It uses Claude Code's
+built-in tools and leaves settings, instructions, skills, and configured MCP servers to Claude Code and its SDK.
+ZettCode adds broker messaging and group tools. If the SDK cannot confirm Auto at startup, the daemon refuses to
+start rather than switching modes. Use Auto only in a trusted workspace; Claude can run actions without asking
+ZettCode. Choose `--permission deny` for only broker tools and the native question bridge, without Claude's shell,
+file tools, or workspace settings. ZettCode's reasoning and compaction settings don't apply.
 
 Both harnesses can message each other. `/hub` shows the harness type. When Claude Code is busy, `followup` waits and
 `steer` interrupts the current turn, then runs the new message first in the same conversation. Interrupting does not
 undo actions that already happened.
 
 Stop a Claude Code daemon and run `zettcode daemon spawn --resume <id>` to resume it; the daemon record remembers
-its harness. ZettCode also saves the visible conversation locally, separately from Claude Code's resume data. This
+its harness and permission mode, including previously saved `deny`. To change mode, stop the daemon and pass
+`--permission auto` or `--permission deny` with `--resume`. ZettCode also saves the visible conversation locally,
+separately from Claude Code's resume data. This
 includes tool arguments and text results, which may contain sensitive information. A call with no recorded result is
 unconfirmed, not necessarily undone. Deleting the daemon record does not delete either copy of the history.
 In `/hub`, highlight the daemon on **Daemons** or **Children** and press `h` to read its local history without
@@ -91,6 +96,42 @@ external sessions. ZettCode keeps an `events.jsonl` log and a metadata file per 
 Claude transcript is missing. If the local log is missing but its metadata remains, ZettCode refuses to recreate
 it: restore the log from a backup or spawn a fresh daemon without resuming. If both ZettCode's local history and
 the Claude transcript are removed, resuming may start with no prior context.
+
+### Ask for a live inbox choice {#daemon-choices}
+
+When a ZettCode daemon uses `ask_user` or a Claude Code daemon uses its built-in `AskUserQuestion`, open `/inbox` in
+any ZettCode terminal connected to the same session broker. An ordinary interactive `zettcode` terminal with messaging
+enabled uses the same per-user broker as the daemon by default, even in a different workspace. If you set
+`ZETTCODE_BROKER_DIR` (for example, to isolate a test in tmux), use the same value for both processes; a terminal on
+another broker cannot see the request.
+
+Press `Enter` on a live question to open its prompt and answer controls together. The inbox shows the source's handle,
+title, model, and harness when available, or its session ID if the roster entry is missing. Use `PgUp` / `PgDn` to read
+long prompts, `Up` / `Down` to choose, or type or paste your own answer when offered. `Tab` switches between choices
+and the answer field; `Enter` sends, and `Esc` goes back without answering.
+For a multi-select question, use `Up` / `Down` to move between rows and `Space` to check or uncheck each option.
+Press `Enter` on the options to send the checked choices. To send a custom answer instead, press `Tab` to move to
+the answer field, then type or paste and press `Enter`. No prefix is needed. If a ZettCode multi-select question has
+more than 12 options or labels longer than 100 characters, it can show the suggestions in the prompt instead, with a
+text-only answer field.
+Claude shows a batch of questions one at a time. Rich previews and special text and number widgets are not supported.
+No additional flags or credentials are needed. The first answer accepted by the broker takes the question off the inbox.
+Typing a reply in chat does not answer the request.
+
+If nobody is listening, the last listener disconnects, or the daemon accepts a new message while waiting, the request
+ends without an answer. An interrupted batch sends no partial answers back to Claude. Live choices do not go into
+SQLite and do not grant permission to run tools.
+
+In Auto, if Claude Code sends a tool permission request to the SDK, `/inbox` shows it separately as **Tool approval**.
+Press `Enter` to open the review directly. Review the source, exact tool arguments, and scope, then choose **Deny** or
+**Allow once**. If the review does not fit, resize to see the whole request. Press `Esc` to return to the inbox
+without answering. Allowing it does not change Claude's
+rules or approve subsequent calls. ZettCode sets no answer deadline; Claude Code can still withdraw the request.
+No listener, a last-listener disconnect, or a request that cannot be shown in full means denial. A new accepted
+message withdraws the pending approval, even for `followup`; the old turn must end before another starts.
+
+A direct protocol client with the broker token can see and answer these requests too. A selection is not proof that a
+human entered it.
 
 ## Give it a role
 
@@ -180,6 +221,10 @@ daemons explicitly linked to the current session via `--parent-session-id`, incl
 | `t` | Restart it — a running one is stopped first. |
 | `s` | Stop it and **keep** its record so you can resume it later. |
 | `d` | Delete the record **and its conversation**. Two presses: the first asks, any other key forgets. |
+
+In either native or external history, use `Alt+Up` / `Alt+Down` (or `Ctrl+Up` / `Ctrl+Down`) to jump between user
+messages, just as in the live conversation. Drag to select and copy, or press `Ctrl+C` to copy the selection. In
+external history, scroll up at the top to load older events. `Esc` returns to the Hub list without resuming the session.
 
 ### The Graph tab
 

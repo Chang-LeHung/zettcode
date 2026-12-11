@@ -15,6 +15,7 @@ and `providers`, `/theme ` the palettes, `/model ` the configured models. `Enter
 | Command | What it does | Example |
 | --- | --- | --- |
 | `/help` | List the commands and the keys. | `/help` |
+| `/inbox` | Read local notes and respond to live daemon questions and tool approvals in the terminal's [operator inbox](/guide/interface#operator-inbox). | `/inbox` |
 | `/new` | Start a fresh session; the old one stays on disk. | `/new` |
 | `/clear` | Clear the visible conversation, keeping this session. | `/clear` |
 | `/resume` | Open a stored session: a searchable panel of recent ones, or one by id. | `/resume 01a10b75` |

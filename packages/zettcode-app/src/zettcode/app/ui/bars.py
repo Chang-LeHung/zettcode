@@ -71,6 +71,26 @@ class BarsMixin(ShellState):
         return TextLine(tuple(spans), metadata=line.metadata)
 
     def _header_right(self) -> TextLine:
+        """Put the pending inbox hint first so it survives a narrow header."""
+        line = self._model_header_right()
+        badge = self._inbox_badge()
+        if not badge.spans:
+            return line
+        return TextLine((*badge.spans, Span(f" {SEPARATOR} "), *line.spans)) if line.width else badge
+
+    def _inbox_badge(self) -> TextLine:
+        """One badge shared by the conversation header and the frame above panels."""
+        if not self._operator_pending:
+            return TextLine(())
+        theme = self.app.theme
+        return TextLine(
+            (
+                Span("●", Style(foreground=theme.error, bold=True)),
+                Span(f" /inbox · {self._operator_pending} pending", Style(foreground=theme.text, bold=True)),
+            )
+        )
+
+    def _model_header_right(self) -> TextLine:
         """Return the header's right side: the plugins' segments, or the gauge.
 
         A switch between effort levels owns this row for the second it animates:

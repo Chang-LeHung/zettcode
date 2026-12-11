@@ -51,6 +51,95 @@ def state_for(home, *, pid: int | None = None, status: str = "idle", system_prom
     )
 
 
+@pytest.mark.parametrize("multiple", [False, True])
+async def test_native_question_uses_registered_broker_for_answer_and_decline(home, multiple, monkeypatch):
+    from types import SimpleNamespace
+
+    from broker_helpers import Host, client_for, eventually, session
+    from zettcode.daemon.run import Daemon
+    from zettcode.sdk.events import QuestionAsked, _Reply
+
+    host = Host(home / "broker")
+    await host.start()
+    owner = client_for(host.directory)
+    reader = client_for(host.directory)
+    owner.set_session(session("native"))
+    client = SimpleNamespace(session=SimpleNamespace(id="native"), _link=SimpleNamespace(client=owner))
+    daemon = Daemon(client, Options(workspace=home, token="test"))
+    replies = []
+    seen = []
+    await owner.start()
+    try:
+        assert await owner.wait_connected(2) and await owner.wait_registered(2)
+        question = QuestionAsked("native", "lost", "No listener?", _reply=_Reply(replies.append))
+        await daemon._question(question)
+        assert replies == [("answer", None)]
+
+        reader.subscribe_choices(lambda choices: seen.__setitem__(slice(None), choices))
+        await reader.start()
+        await eventually(lambda: any(peer.choosing for peer in host.broker.hub.sessions.values()))
+        question = QuestionAsked("native", "answered", "Which?", ("red", "blue"), _reply=_Reply(replies.append))
+        turn = asyncio.create_task(daemon._question(question))
+        await eventually(lambda: seen)
+        assert await reader.answer_choice(seen[0], 1)
+        await asyncio.wait_for(turn, 2)
+        assert replies[-1] == ("answer", "blue")
+
+        question = QuestionAsked("native", "many", "Which two?", ("red", "blue"), True, _reply=_Reply(replies.append))
+        turn = asyncio.create_task(daemon._question(question))
+        await eventually(lambda: seen and seen[0].multiple)
+        assert seen[0].options == ("red", "blue")
+        assert await reader.answer_choice(seen[0], (0, 1))
+        await asyncio.wait_for(turn, 2)
+        assert replies[-1] == ("answer", "red, blue")
+
+        long_label = "long " * 25 + "label"
+        question = QuestionAsked(
+            "native", "long", "Which long label?", (long_label,), multiple, _reply=_Reply(replies.append)
+        )
+        turn = asyncio.create_task(daemon._question(question))
+        await eventually(lambda: seen and long_label in seen[0].body)
+        assert not seen[0].multiple and not seen[0].options
+        assert await reader.answer_choice(seen[0], long_label)
+        await asyncio.wait_for(turn, 2)
+        assert replies[-1] == ("answer", long_label)
+
+        await eventually(lambda: not seen)
+        oversized = QuestionAsked("native", "large", "x" * 4097, (long_label,), multiple, _reply=_Reply(replies.append))
+        await daemon._question(oversized)
+        assert replies[-1] == ("answer", None) and not seen
+
+        async def refuse(_choice):
+            raise ValueError("invalid choice for this session")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(owner, "request_choice", refuse)
+            question = QuestionAsked("native", "invalid", "Which?", _reply=_Reply(replies.append))
+            await daemon._question(question)
+            assert replies[-1] == ("answer", None) and daemon._choice_task is None
+            assert "native question declined" in daemon.record.log_path.read_text(encoding="utf-8")
+
+        question = QuestionAsked("native", "written", "Which?", _reply=_Reply(replies.append))
+        turn = asyncio.create_task(daemon._question(question))
+        await eventually(lambda: seen and not seen[0].options)
+        assert await reader.answer_choice(seen[0], "  one of my own  ")
+        await asyncio.wait_for(turn, 2)
+        assert replies[-1] == ("answer", "  one of my own  ")
+
+        question = QuestionAsked("native", "withdrawn", "Still there?", _reply=_Reply(replies.append))
+        turn = asyncio.create_task(daemon._question(question))
+        await eventually(lambda: seen and seen[0].body == "Still there?")
+        daemon.inbox._start = lambda _message: None  # Inspect withdrawal without starting another model turn.
+        assert daemon.take(message()).accepted
+        await asyncio.wait_for(turn, 2)
+        assert replies[-1] == ("answer", None)
+        await eventually(lambda: not seen)
+    finally:
+        await reader.close()
+        await owner.close()
+        await host.stop()
+
+
 # -- the record ----------------------------------------------------------------------------------------------------
 def test_a_state_round_trips_and_names_the_folder_it_is_in(tmp_path):
     folder = tmp_path / "daemon" / "ws" / "01a1"
@@ -778,7 +867,7 @@ def test_a_daemon_runs_at_the_shell_level_it_was_started_with(home, monkeypatch)
     assert seen[0]["permission"] == "full", "the default, for a daemon that fetched nothing and approved nothing"
     assert seen[1]["permission"] == "safe", "a sandboxed daemon is a sandboxed daemon"
     assert all(entry["sessions_enabled"] is True for entry in seen), "being messaged is what a daemon is for"
-    assert all(entry["ask_user_enabled"] is False for entry in seen), "nobody can answer a question here"
+    assert all(entry["ask_user_enabled"] is True for entry in seen), "daemon questions can reach the terminal inbox"
     assert [entry.get("system_prompt") for entry in seen] == [None, None, "You are a reviewer."], (
         "the role reaches the request head, and no role stays no role"
     )
@@ -855,7 +944,8 @@ def test_daemon_compact_round_trips_from_spawn_to_run(home, monkeypatch, capsys,
         assert daemon_program(["spawn", "-w", str(home), "--resume", expected_session]) == 0
 
 
-def test_claude_spawn_and_resume_keep_the_harness_and_use_deny(home, monkeypatch, capsys):
+@pytest.mark.parametrize("permission_args, expected", [([], "auto"), (["--permission", "deny"], "deny")])
+def test_claude_spawn_and_resume_keep_the_harness_and_mode(home, monkeypatch, capsys, permission_args, expected):
     from uuid import uuid4
 
     from zettcode.daemon import run
@@ -891,12 +981,15 @@ def test_claude_spawn_and_resume_keep_the_harness_and_use_deny(home, monkeypatch
         lambda **_: (("origin", CliOption(("--target",), "target", default="local")),),
     )
     spawn = ["spawn", "-w", str(home), "--json"]
-    assert daemon_program([*spawn, "--harness", "claude-code", "--name", "Review", "--title", "Parser"]) == 0
+    assert (
+        daemon_program([*spawn, "--harness", "claude-code", *permission_args, "--name", "Review", "--title", "Parser"])
+        == 0
+    )
     assert json.loads(capsys.readouterr().out)["harness"] == "claude-code"
     assert daemon_program([*spawn, "--resume", session]) == 0
     assert [options.session for options in seen] == [None, session]
     for options in seen:
-        assert options.harness == "claude-code" and options.permission == "deny"
+        assert options.harness == "claude-code" and options.permission == expected
         assert options.name == "Review" and options.title == "Parser"
         assert options.effort is None and not options.plugin_arguments
 
@@ -970,7 +1063,7 @@ def test_claude_record_update_and_delete_do_not_touch_zettcode_storage(home):
 
     with pytest.raises(process.UpdateFailed, match="--model or --effort"):
         daemons.update(record, model="other")
-    with pytest.raises(process.UpdateFailed, match="--permission deny"):
+    with pytest.raises(process.UpdateFailed, match="--permission deny or auto"):
         daemons.update(record, permission="full")
     changed = daemons.update(record, name=" reviewer ", title=" Review the parser ")
     assert changed.state.name == "reviewer" and changed.state.title == "Review the parser"

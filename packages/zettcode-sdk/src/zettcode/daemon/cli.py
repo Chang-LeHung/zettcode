@@ -12,8 +12,7 @@ session is, with ``send_message``, using its session id. What is here is the lif
     zettcode daemon kill <session-id> [--force]
     zettcode daemon delete <session-id>
 
-A daemon runs at the shell level it was started with and with nobody to ask, which is why nothing here asks:
-starting one is the decision, and it is taken by whoever runs ``spawn``.
+A daemon runs at the shell level it was started with. A structured inbox choice does not change that level.
 
 The handlers are thin on purpose: they build a :class:`~.state.Registry` or a :class:`~.process.Daemons` and
 print what it answers. What to run, how to wait for it and what to do when it dies is in those classes, not here.
@@ -27,10 +26,10 @@ import sys
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from zettcode.sdk.harnesses import external_backends, harness_ids
+from zettcode.sdk.harnesses import harness_ids
 from zettcode.table import block, table
 
-from . import PERMISSIONS, PLUGIN_ARGS_ENV
+from . import PERMISSIONS, PLUGIN_ARGS_ENV, SPAWN_PERMISSIONS
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from collections.abc import Sequence
@@ -98,7 +97,7 @@ def _build_parser(
         help="start a daemon and print its session id",
         description=(
             "Start a background agent in a workspace and print the session id other sessions message it by. "
-            "It runs without asking anyone; its shell level is the one given."
+            "Its shell level is the one given."
         ),
     )
     spawn.add_argument(
@@ -139,10 +138,10 @@ def _build_parser(
     spawn.add_argument(
         "--permission",
         metavar="LEVEL",
-        choices=PERMISSIONS,
+        choices=SPAWN_PERMISSIONS,
         help=(
-            "shell level it runs at: safe puts every command in a sandbox, deny allows none. "
-            "Defaults to full for ZettCode; Claude Code accepts only deny and defaults to it."
+            "ZettCode shell level (deny, safe or full; default full), or Claude Code permission "
+            "(auto or deny; new sessions default to auto, resumes keep the saved mode)."
         ),
     )
     spawn.add_argument(
@@ -294,7 +293,7 @@ def _build_parser(
     run.add_argument("--name", default=None, help=argparse.SUPPRESS)
     run.add_argument("--title", default=None, help=argparse.SUPPRESS)
     run.add_argument("--harness", default="zettcode", choices=harness_ids(), help=argparse.SUPPRESS)
-    run.add_argument("--permission", choices=PERMISSIONS, help=argparse.SUPPRESS)
+    run.add_argument("--permission", choices=SPAWN_PERMISSIONS, help=argparse.SUPPRESS)
     run.add_argument("--system", default=None, help=argparse.SUPPRESS)
     run.add_argument("--parent-session-id", default=None, help=argparse.SUPPRESS)
     if not with_plugins:
@@ -763,10 +762,13 @@ def _run(args: argparse.Namespace) -> int:
     """Run the daemon process itself; this is what ``spawn`` starts."""
     import asyncio
 
+    from .process import _default_permission
     from .run import Options, serve
+    from .state import Registry
 
-    permission = (
-        args.permission if args.permission is not None else ("deny" if args.harness in external_backends() else "full")
+    record = Registry().find(args.session) if args.permission is None and args.session else None
+    permission = args.permission or _default_permission(
+        args.harness, resuming=args.session is not None, saved=record.state if record is not None else None
     )
     options = Options(
         workspace=args.workspace,

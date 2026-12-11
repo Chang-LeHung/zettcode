@@ -6,6 +6,7 @@ from abc import ABC, abstractmethod
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager
 from dataclasses import dataclass
+from enum import Enum
 from pathlib import Path
 from typing import Literal
 
@@ -36,6 +37,68 @@ class Tool:
     call: Callable[[Mapping[str, object]], Awaitable[ToolResult]]
 
 
+class ApprovalCapability(Enum):
+    """Explicit adapter opt-in to structured foreground approvals."""
+
+    ONCE = "once"
+    FULL = "full"
+
+
+class ApprovalDecision(Enum):
+    DENY = "deny"
+    ALLOW_ONCE = "allow_once"
+    FULL = "full"
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovalRequest:
+    """One vendor escalation, not an ordinary action allowed by the vendor sandbox.
+
+    IDs are opaque and requests must have a unique ID within the open connection. The adapter must await the
+    decision before acting and apply it only to the exact, unchanged action shown in the request. ``details``
+    includes the arguments or other material scope of that action; ``work_dir`` is required when relevant.
+    """
+
+    session_id: str
+    request_id: str
+    action: str
+    details: str
+    work_dir: str | None = None
+    reason: str | None = None
+
+
+ApprovalHandler = Callable[[ApprovalRequest], Awaitable[ApprovalDecision]]
+
+
+@dataclass(frozen=True, slots=True)
+class QuestionOption:
+    label: str
+    description: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class UserQuestion:
+    title: str
+    text: str
+    options: tuple[QuestionOption, ...]
+    multi_select: bool = False
+
+
+@dataclass(frozen=True, slots=True)
+class QuestionRequest:
+    """One interactive tool call, possibly containing several questions. Never an approval."""
+
+    session_id: str
+    request_id: str
+    questions: tuple[UserQuestion, ...]
+
+
+# One answer per question, in order. Strings are literal text; tuples are zero-based option indices.
+# None declines the entire request. Adapters must discard partial, invalid or late answers.
+QuestionAnswer = str | tuple[int, ...]
+QuestionHandler = Callable[[QuestionRequest], Awaitable[tuple[QuestionAnswer, ...] | None]]
+
+
 @dataclass(frozen=True, slots=True)
 class OpenOptions:
     session_id: str
@@ -47,6 +110,20 @@ class OpenOptions:
     tools: tuple[Tool, ...] = ()
     # The host recorded at least one submitted turn. Do not silently replace lost vendor state.
     has_turns: bool = False
+    # None means no interactive escalation; adapters must deny requests that need approval. When supplied, start
+    # in the vendor's normal restricted mode: ordinary actions proceed; only escalations go through this callback
+    # during turn().
+    # Cancellation, callback failure or no valid answer is a denial, never permission to retry more broadly.
+    request_approval: ApprovalHandler | None = None
+    # Explicit daemon opt-in to the adapter's vendor automatic mode with operator review of escalations.
+    # Requires vendor-managed tools and an approval handler. The host owns revocation; the adapter does
+    # not impose its foreground approval deadline. Never substitute Full or another mode.
+    operator_approval: bool = False
+    # Only offered during a turn, independently of any approval policy. Cancel on vendor withdrawal or turn end.
+    request_question: QuestionHandler | None = None
+    # Restricted hosts (including daemons) do not delegate built-in tool permissions to the vendor. A host
+    # can opt in to the vendor's normal permission checks; this is not approval of any unresolved request.
+    vendor_managed_tools: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,6 +203,13 @@ class Capabilities:
     resume: bool = False
     select_model: bool = False  # Pass a model when opening, not switch an open conversation.
     interrupt_timeout: float | None = None  # None means interruption is not supported.
+    # FULL may only be advertised if the adapter can enable full access for the current and all later actions
+    # on this connection. An automatic yes while restrictions remain in place is not FULL. Never save FULL
+    # in vendor resume state or carry it to another connection, including one that resumes this session.
+    foreground_approval: ApprovalCapability | None = None
+    # The adapter supports the operator_approval contract in OpenOptions, without Full or a decision deadline.
+    operator_approval: bool = False
+    user_questions: bool = False  # Supports the independent question callback in OpenOptions.
 
 
 HARNESS_ID_MAX = 40

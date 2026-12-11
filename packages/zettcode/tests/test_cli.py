@@ -29,6 +29,19 @@ def isolate_environment(monkeypatch):
         monkeypatch.delenv(name, raising=False)
 
 
+def test_no_separate_operator_startup_surface():
+    from zettcode.daemon.cli import daemon_program
+
+    for call in (
+        lambda: parse_args(["--operator", "session", "socket", "key"], rc=None),
+        lambda: daemon_program(["operator-init", "key"]),
+        lambda: daemon_program(["spawn", "--operator", "socket", "key"]),
+    ):
+        with pytest.raises(SystemExit) as error:
+            call()
+        assert error.value.code == 2
+
+
 def test_help_never_imports_the_process_naming_helper(monkeypatch):
     def refuse_naming():
         raise AssertionError("--help must exit before importing a native helper")

@@ -429,6 +429,73 @@ async def test_native_history_uses_the_saved_workspace_without_resuming(tab, sta
     assert opened.tab == tab and opened._external_history is None and not started
 
 
+@pytest.mark.parametrize("harness", ["zettcode", "claude-code"])
+async def test_history_reuses_live_transcript_jump_and_copy(harness):
+    from zettcode.sdk.external_history import ASSISTANT, USER, HistoryEvent, HistoryPage
+    from zettcode.sdk.history import NativeHistory
+    from zettcode.sdk.types import Message
+    from zettcode.tui.testing import Harness
+
+    turns = ("first prompt", "second prompt", "third prompt")
+    answer = "wrapped answer " * 36
+
+    async def read(source, before):
+        assert before is None
+        if harness == "zettcode":
+            return NativeHistory(
+                tuple(msg for text in turns for msg in (Message("user", text), Message("assistant", answer)))
+            )
+        return HistoryPage(
+            tuple(
+                event
+                for i, text in enumerate(turns)
+                for event in (HistoryEvent(i, USER, {"text": text}), HistoryEvent(i, ASSISTANT, {"text": answer}))
+            ),
+            older=None,
+        )
+
+    chosen = Daemon("saved", "reader", "offline", workspace="/work", harness=harness)
+    actions: list[str] = []
+    opened = HubPage(
+        data(stored=(chosen,)), on_close=lambda: actions.append("close"), on_start=actions.append, read_history=read
+    )
+    opened._show(HISTORY)
+    copies: list[str] = []
+    app = TuiApp(opened, width=48, height=12, on_copy=copies.append)
+    app.commands.add("live_interrupt", lambda *_: actions.append("interrupt") or True)
+    app.keymap.bind("ctrl_c", "live_interrupt", priority="capture")
+    drive = Harness(app=app)
+    try:
+        assert drive.press("h")
+        history = opened._external_history
+        assert history is not None and history.task is not None
+        await history.task
+        drive.text()
+        assert history.view.follow_tail
+        starts = history.view.transcript_source.user_starts(history.view.line_width)
+        for key, index in (("alt_up", 2), ("ctrl_up", 1), ("ctrl_up", 0), ("alt_down", 1), ("ctrl_down", 2)):
+            assert drive.press(key)
+            assert history.view.top == starts[index]
+            assert turns[index] in drive.text().splitlines()[history.view.rect.y + 2]
+
+        y = history.view.rect.y + 2
+        row = drive.text().splitlines()[y]
+        x = row.index(turns[2])
+        drive.mouse_down(x, y)
+        drive.mouse_move(x + len(turns[2]), y)
+        drive.mouse_up(x + len(turns[2]), y)
+        assert copies == [turns[2]]
+        assert drive.press("ctrl_c")
+        assert copies == [turns[2], turns[2]] and not history.view.has_selection()
+        assert drive.press("ctrl_c") and not actions
+        assert drive.press("alt_down")
+        assert history.view.follow_tail
+        assert drive.press("escape")
+        assert opened._external_history is None and app.focused_widget() is opened.list and not actions
+    finally:
+        app.close()
+
+
 def _centres(opened: HubPage) -> dict[str, tuple[float, float]]:
     return {key: (left + w / 2, top + 1.5) for key, (left, top, w) in opened._picture.boxes.items()}
 
@@ -771,14 +838,14 @@ def test_hub_labels_claude_in_the_roster_and_daemon_records(tmp_path, daemons_on
     daemons_on_disk.append(info)
     reading = _read(_FakeClient(tmp_path, graph))
     sessions = hub._session_table(reading)
-    assert "TYPE" in sessions.titles
+    assert "HARNESS" in sessions.titles
     found = {row.value: row.description for row in sessions.items}
     assert "Claude Code" in found["c-1"] and "external" in found["c-1"]
     assert "ZettCode" in found["p-1"]
     assert "External" in found["e-1"] and "ZettCode" not in found["e-1"]
-    assert "TYPE" not in hub._session_table(_read(_FakeClient(tmp_path))).titles
+    assert "HARNESS" in hub._session_table(_read(_FakeClient(tmp_path))).titles
     daemons = hub._daemon_table(reading)
-    assert "TYPE" in daemons.titles
+    assert "HARNESS" in daemons.titles
     assert "Claude Code" in next(row.description for row in daemons.items if row.value == "c-1")
 
 
@@ -1536,7 +1603,8 @@ def test_the_tables_have_titles_lined_up_with_their_columns():
     opened._show(SESSIONS)
     rows = _rendered(opened, 110, 24)
     head, first = rows[3], rows[4]
-    assert head.split() == ["NAME", "STATE", "UPTIME", "LAST", "TITLE", "WORKSPACE"]
+    assert head.split() == ["NAME", "STATE", "UPTIME", "LAST", "TITLE", "HARNESS", "WORKSPACE"]
+    assert head.index("HARNESS") == first.index("ZettCode")
     assert head.index("STATE") == first.index("\u25cf"), "STATE sits over the dot"
     assert head.index("LAST") == first.index("2m ago"), "LAST sits over the age it says"
     assert head.index("TITLE") == first.index("the parser")
@@ -1545,7 +1613,8 @@ def test_the_tables_have_titles_lined_up_with_their_columns():
 
     opened._show(DAEMONS)
     rows = _rendered(opened, 110, 24)
-    assert rows[3].split() == ["NAME", "STATE", "UPTIME", "LAST", "TITLE", "MODEL", "WORKSPACE"]
+    assert rows[3].split() == ["NAME", "STATE", "UPTIME", "LAST", "TITLE", "MODEL", "HARNESS", "WORKSPACE"]
+    assert rows[3].index("HARNESS") == rows[4].index("ZettCode")
     assert rows[3].index("LAST") == rows[4].index("1m ago")
     assert rows[3].index("TITLE") == rows[4].index("the-daemon-title")
     assert rows[3].index("MODEL") == rows[4].index("the-model")
@@ -1668,8 +1737,8 @@ def test_a_long_title_is_cut_so_the_other_columns_keep_their_room():
         if width == 110:
             assert rows[3].index("WORKSPACE") == rows[4].index("/work")
         else:
-            # At 90 with no LAST age, the value fits although the tail header is ellipsized.
-            assert "/work" in rows[4]
+            # The harness is shown before the workspace when the right edge is clipped.
+            assert "ZettCod" in rows[4]
         assert "\u2026" in rows[4]
 
     assert opened.table.widths[4] <= TABLE_TITLE_WIDTH, "the title column itself is capped"
