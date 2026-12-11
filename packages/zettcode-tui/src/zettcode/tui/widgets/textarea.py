@@ -51,6 +51,7 @@ class TextArea(Widget):
         on_submit: Submit | None = None,
         on_change: Callable[[], None] | None = None,
         surface: bool = False,
+        expand_tabs: bool = True,
     ) -> None:
         """Configure the prompt, history, completion source, and callbacks.
 
@@ -72,6 +73,7 @@ class TextArea(Widget):
                 below the draft, and the prompt flush with the band's left edge,
                 in the column the transcript's own arrows are drawn in. The
                 default leaves the editor's existing compact rendering unchanged.
+            expand_tabs: Expand inserted tabs to spaces unless the owner needs literal input.
         """
         super().__init__()
         self.prompt = prompt
@@ -83,6 +85,7 @@ class TextArea(Widget):
         self.on_submit = on_submit
         self.on_change = on_change
         self.surface = surface
+        self.expand_tabs = expand_tabs
         self.text = ""
         self.position = 0
         self._cursor_screen: Point | None = None
@@ -274,6 +277,9 @@ class TextArea(Widget):
                 )
                 continue
             room = max(0, inner_width - (self.prompt_width if source_row == 0 else 0))
+            # A preserved tab occupies one editor cell; draw its marker at that width.
+            if not self.expand_tabs:
+                line = line.replace("\t", "⇥")
             canvas.draw_spans(
                 x,
                 self.rect.y + top + local_row,
@@ -414,7 +420,8 @@ class TextArea(Widget):
         """Insert text at the cursor, expanding tabs and recording undo."""
         if not value:
             return
-        value = value.expandtabs(4)
+        if self.expand_tabs:
+            value = value.expandtabs(4)
         self._remember_undo()
         self._leave_history()
         self.text = self.text[: self.position] + value + self.text[self.position :]

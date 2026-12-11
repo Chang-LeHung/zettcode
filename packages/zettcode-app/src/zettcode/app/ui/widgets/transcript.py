@@ -38,6 +38,10 @@ BADGE_ARROW = ARROW_DOWN
 BADGE_LABEL = f" back to bottom {SEPARATOR} Esc"
 BACK_TO_BOTTOM = BADGE_ARROW + BADGE_LABEL
 
+#: The same jump keys in the live conversation and the read-only snapshot.
+MESSAGE_JUMP_KEYS = {"alt_up": -1, "ctrl_up": -1, "alt_down": 1, "ctrl_down": 1}
+MESSAGE_JUMP_HINT = "Alt/Ctrl+↑/↓ jump"
+
 
 class TranscriptSource(LineSource):
     """LineSource over the transcript: every entry's block, stacked, rendered at most once.
@@ -310,6 +314,17 @@ class TranscriptView(ScrollView):
     def _press_valid(self, press: _FoldPress) -> bool:
         """Keep the original target, but never fold a replacement with the same id."""
         return press.rect == self.rect and self.transcript.entry(press.entry.id) is press.entry
+
+    def copy_selection(self, host: Host) -> bool:
+        """Copy the transcript selection (or painted screen cells) through the active host."""
+        selected = self.selected_text() or host.screen_selection_text()
+        if not selected:
+            return False
+        host.copy(selected)
+        self.clear_selection()
+        host.clear_screen_selection()
+        host.invalidate()
+        return True
 
     def clear_selection(self) -> None:
         """Clearing a drag also cancels any fold it might have begun."""

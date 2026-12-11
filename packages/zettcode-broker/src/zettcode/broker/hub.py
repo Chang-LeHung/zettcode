@@ -25,6 +25,7 @@ from collections import deque
 from collections.abc import Callable, Mapping
 from typing import Any, NamedTuple
 
+from .choices import Choice, ChoiceAnswer, answer_fields, choice_id
 from .protocol import (
     ACK_TIMEOUT,
     KIND_EXTERNAL,
@@ -130,6 +131,8 @@ class Session:
         self.watching: set[str] = set()
         #: Whether this connection asked to be told of every message that passes (the gateway's graph does).
         self.observing = False
+        self.choosing = False
+        self.choice: Choice | None = None
         self._waiting: dict[int, asyncio.Future[dict[str, Any]]] = {}
         #: The size, as base64, of the pictures in the messages in ``_waiting``.
         self._weight = 0
@@ -259,6 +262,10 @@ class Hub:
         self.sessions.pop(session.number, None)
         self.by_key.pop(session.key, None)
         session.gone()
+        self._end_choice(session)
+        if session.choosing and not self._choice_viewers():
+            for other in self.sessions.values():
+                self._end_choice(other, notify_owner=True)
         if not self.closing:
             for watched in session.watching:
                 self._tell_watched(watched)
@@ -290,14 +297,78 @@ class Hub:
                     self._on_stream(session, line)
                 case "ack":
                     session.acked(line)
+                case "choice_subscribe" | "choice_open" | "choice_cancel" | "choice_answer":
+                    self._on_choice(session, n, line)
         except Refused as refused:
             session.push({"op": "refused", "n": n, "error": refused.to_wire()})
+
+    def _choice_viewers(self) -> list[Session]:
+        return [session for session in self.sessions.values() if session.choosing and not session._dropped]
+
+    def _end_choice(self, owner: Session, *, answer: ChoiceAnswer | None = None, notify_owner: bool = False) -> None:
+        choice, owner.choice = owner.choice, None
+        if choice is None:
+            return
+        ids = {"session_id": choice.session_id, "id": choice.id}
+        if notify_owner:
+            owner.push({"op": "choice_result", **ids, **answer_fields(answer)})
+        for viewer in self._choice_viewers():
+            viewer.push({"op": "choice_close", **ids})
+
+    def _on_choice(self, session: Session, n: int | None, line: dict[str, Any]) -> None:
+        op = line["op"]
+        if op == "choice_subscribe":
+            if not session.choosing:
+                session.choosing = True
+                for other in self.sessions.values():
+                    if other.choice is not None:
+                        session.push(other.choice.line())
+        elif op == "choice_open":
+            entry = self.roster.of(session.number)
+            if entry is None:
+                raise Refused("not_registered", "register the session making the choice request")
+            choice = Choice.parse(entry.session_id, line)
+            if choice is None:
+                raise Refused("invalid", "expected a choice id, title, body and option labels")
+            if session.choice is not None:
+                raise Refused("busy", "a choice is already pending for this session")
+            viewers = self._choice_viewers()
+            if not viewers:
+                raise Refused("gone", "no live inbox is listening")
+            session.choice = choice
+            for viewer in viewers:
+                viewer.push(choice.line())
+        elif op == "choice_cancel":
+            if session.choice is not None and session.choice.id == line.get("id"):
+                self._end_choice(session)
+        elif op == "choice_answer":
+            id_, session_id = choice_id(line.get("id")), line.get("session_id")
+            if id_ is None or not isinstance(session_id, str):
+                raise Refused("invalid", "expected a session id and choice id")
+            number = self.roster.owner_of(session_id)
+            owner = self.sessions.get(number) if number is not None else None
+            if (
+                not session.choosing
+                or session._dropped
+                or owner is None
+                or owner.choice is None
+                or (owner.choice.session_id, owner.choice.id) != (session_id, id_)
+            ):
+                raise Refused("gone", "the choice is not pending on this subscription")
+            answer = owner.choice.parse_answer(line)
+            if answer is None:
+                raise Refused("invalid", "expected one offered selection or valid text if requested")
+            self._end_choice(owner, answer=answer, notify_owner=True)
+        if n is not None:
+            session.push({"op": "done", "n": n})
 
     def _on_session(self, session: Session, n: int | None, line: dict[str, Any]) -> None:
         update = SessionUpdate.parse(line)
         before = self.roster.of(session.number)
         shown = before.public() if before is not None else None
         entry = self.roster.set(session.number, update)
+        if before is not None and before.session_id != update.session_id:
+            self._end_choice(session, notify_owner=True)
         session.push({"op": "done", "n": n, "handle": entry.handle})
         self._tell_watched(update.session_id)
         if entry.public() != shown:
@@ -347,6 +418,7 @@ class Hub:
 
     def _on_leave(self, session: Session, n: int | None) -> None:
         dropped = self.roster.drop(session.number) is not None
+        self._end_choice(session, notify_owner=True)
         session.push({"op": "done", "n": n})
         if dropped:
             self._announce()

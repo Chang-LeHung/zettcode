@@ -550,17 +550,17 @@
 <rect x="1070" y="60" width="10" height="20" fill="#343f44"/>
 <rect x="1080" y="60" width="10" height="20" fill="#343f44"/>
 <rect x="1090" y="60" width="10" height="20" fill="#343f44"/>
-<text x="1090" y="76" fill="#9da9a0" font-weight="700">W</text>
+<text x="1090" y="76" fill="#9da9a0" font-weight="700">H</text>
 <rect x="1100" y="60" width="10" height="20" fill="#343f44"/>
-<text x="1100" y="76" fill="#9da9a0" font-weight="700">O</text>
+<text x="1100" y="76" fill="#9da9a0" font-weight="700">A</text>
 <rect x="1110" y="60" width="10" height="20" fill="#343f44"/>
 <text x="1110" y="76" fill="#9da9a0" font-weight="700">R</text>
 <rect x="1120" y="60" width="10" height="20" fill="#343f44"/>
-<text x="1120" y="76" fill="#9da9a0" font-weight="700">K</text>
+<text x="1120" y="76" fill="#9da9a0" font-weight="700">N</text>
 <rect x="1130" y="60" width="10" height="20" fill="#343f44"/>
-<text x="1130" y="76" fill="#9da9a0" font-weight="700">S</text>
+<text x="1130" y="76" fill="#9da9a0" font-weight="700">E</text>
 <rect x="1140" y="60" width="10" height="20" fill="#343f44"/>
-<text x="1140" y="76" fill="#9da9a0" font-weight="700">P</text>
+<text x="1140" y="76" fill="#9da9a0" font-weight="700">S</text>
 <rect x="1150" y="60" width="10" height="20" fill="#343f44"/>
 <text x="1150" y="76" fill="#9da9a0" font-weight="700">…</text>
 <rect x="1160" y="60" width="10" height="20" fill="#343f44"/>
@@ -737,12 +737,19 @@
 <rect x="1070" y="80" width="10" height="20" fill="#4a5f52"/>
 <rect x="1080" y="80" width="10" height="20" fill="#4a5f52"/>
 <rect x="1090" y="80" width="10" height="20" fill="#4a5f52"/>
+<text x="1090" y="96" fill="#7a8478">Z</text>
 <rect x="1100" y="80" width="10" height="20" fill="#4a5f52"/>
+<text x="1100" y="96" fill="#7a8478">e</text>
 <rect x="1110" y="80" width="10" height="20" fill="#4a5f52"/>
+<text x="1110" y="96" fill="#7a8478">t</text>
 <rect x="1120" y="80" width="10" height="20" fill="#4a5f52"/>
+<text x="1120" y="96" fill="#7a8478">t</text>
 <rect x="1130" y="80" width="10" height="20" fill="#4a5f52"/>
+<text x="1130" y="96" fill="#7a8478">C</text>
 <rect x="1140" y="80" width="10" height="20" fill="#4a5f52"/>
+<text x="1140" y="96" fill="#7a8478">o</text>
 <rect x="1150" y="80" width="10" height="20" fill="#4a5f52"/>
+<text x="1150" y="96" fill="#7a8478">…</text>
 <rect x="1160" y="80" width="10" height="20" fill="#343f44"/>
 <rect x="1170" y="80" width="10" height="20" fill="#343f44"/>
 <rect x="0" y="100" width="10" height="20" fill="#343f44"/>
@@ -923,12 +930,19 @@
 <rect x="1070" y="100" width="10" height="20" fill="#343f44"/>
 <rect x="1080" y="100" width="10" height="20" fill="#343f44"/>
 <rect x="1090" y="100" width="10" height="20" fill="#343f44"/>
+<text x="1090" y="116" fill="#7a8478">Z</text>
 <rect x="1100" y="100" width="10" height="20" fill="#343f44"/>
+<text x="1100" y="116" fill="#7a8478">e</text>
 <rect x="1110" y="100" width="10" height="20" fill="#343f44"/>
+<text x="1110" y="116" fill="#7a8478">t</text>
 <rect x="1120" y="100" width="10" height="20" fill="#343f44"/>
+<text x="1120" y="116" fill="#7a8478">t</text>
 <rect x="1130" y="100" width="10" height="20" fill="#343f44"/>
+<text x="1130" y="116" fill="#7a8478">C</text>
 <rect x="1140" y="100" width="10" height="20" fill="#343f44"/>
+<text x="1140" y="116" fill="#7a8478">o</text>
 <rect x="1150" y="100" width="10" height="20" fill="#343f44"/>
+<text x="1150" y="116" fill="#7a8478">…</text>
 <rect x="1160" y="100" width="10" height="20" fill="#343f44"/>
 <rect x="1170" y="100" width="10" height="20" fill="#343f44"/>
 <rect x="0" y="120" width="10" height="20" fill="#343f44"/>
@@ -1100,12 +1114,19 @@
 <rect x="1070" y="120" width="10" height="20" fill="#343f44"/>
 <rect x="1080" y="120" width="10" height="20" fill="#343f44"/>
 <rect x="1090" y="120" width="10" height="20" fill="#343f44"/>
+<text x="1090" y="136" fill="#7a8478">Z</text>
 <rect x="1100" y="120" width="10" height="20" fill="#343f44"/>
+<text x="1100" y="136" fill="#7a8478">e</text>
 <rect x="1110" y="120" width="10" height="20" fill="#343f44"/>
+<text x="1110" y="136" fill="#7a8478">t</text>
 <rect x="1120" y="120" width="10" height="20" fill="#343f44"/>
+<text x="1120" y="136" fill="#7a8478">t</text>
 <rect x="1130" y="120" width="10" height="20" fill="#343f44"/>
+<text x="1130" y="136" fill="#7a8478">C</text>
 <rect x="1140" y="120" width="10" height="20" fill="#343f44"/>
+<text x="1140" y="136" fill="#7a8478">o</text>
 <rect x="1150" y="120" width="10" height="20" fill="#343f44"/>
+<text x="1150" y="136" fill="#7a8478">…</text>
 <rect x="1160" y="120" width="10" height="20" fill="#343f44"/>
 <rect x="1170" y="120" width="10" height="20" fill="#343f44"/>
 <rect x="0" y="140" width="10" height="20" fill="#343f44"/>

@@ -12,17 +12,22 @@ from dataclasses import replace
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
+from zettcode.broker.choices import APPROVAL_OPTIONS, Choice, ChoiceAnswer
 from zettcode.broker.external import ExternalError, ExternalSession
 from zettcode.broker.models import Incoming, Receipt, SendError
 from zettcode.broker.protocol import KIND_ZETTCODE, MAX_TEXT
 from zettcode.engine.storage.layout import claim_workspace, find_workspace
 from zettcode.harness import (
+    ApprovalDecision,
+    ApprovalRequest,
     Conversation,
     Harness,
     HarnessUnavailable,
     Image,
     OpenOptions,
     Prompt,
+    QuestionAnswer,
+    QuestionRequest,
     Tool,
     ToolResult,
     TurnEnd,
@@ -33,6 +38,7 @@ from zettcode.modes import MODE_STEER, MODES
 from zettcode.sdk.external_history import ExternalHistory
 from zettcode.sdk.external_turn import read_external_turn
 from zettcode.sdk.types import DIRECT_EMPTY, DIRECT_FAILED, DIRECT_UNFINISHED
+from zettcode.wire import HARNESS_CLAUDE_CODE
 
 from .run import BEAT_SECONDS, EXIT_OK, MAX_WAITING, _failed, _stop_on_signals
 from .state import Registry, State
@@ -78,7 +84,7 @@ class ExternalDaemon:
             model=options.model,
             title=title,
             name=options.name,
-            permission="deny",
+            permission=options.permission,
             system_prompt=options.system_prompt,
             parent_session_id=options.parent_session_id,
             harness=harness.id,
@@ -91,6 +97,101 @@ class ExternalDaemon:
         self.priority: deque[Incoming] = deque()
         self.followups: deque[Incoming] = deque()
         self.active: Incoming | None = None
+        self.choice_task: asyncio.Task[ChoiceAnswer | None] | None = None
+        self.choice_revoked = asyncio.Event()
+
+    async def approve_tool(self, request: ApprovalRequest) -> ApprovalDecision:
+        active = self.active
+        if (
+            self.options.permission != "auto"
+            or active is None
+            or request.session_id != self.initial.session_id
+            or self.stopping.is_set()
+            or self.choice_revoked.is_set()
+            or self.choice_task is not None
+        ):
+            return ApprovalDecision.DENY
+        # The broker's separate approval budget covers both the directory prefix and Claude's literal JSON.
+        # Keep both intact or decline; never send an abridged approval.
+        choice = Choice(
+            request.session_id,
+            str(uuid4()),
+            f"Claude Code: {request.action}",
+            f"Working directory: {json.dumps(request.work_dir, ensure_ascii=True)}\n\n{request.details}",
+            APPROVAL_OPTIONS,
+            approval=True,
+        )
+        if Choice.parse(choice.session_id, choice.line()) != choice:
+            return ApprovalDecision.DENY
+        selected = await self._request_choice(choice, active)
+        return ApprovalDecision.ALLOW_ONCE if type(selected) is int and selected == 1 else ApprovalDecision.DENY
+
+    async def ask_question(self, request: QuestionRequest) -> tuple[QuestionAnswer, ...] | None:
+        active = self.active
+        if (
+            active is None
+            or request.session_id != self.initial.session_id
+            or self.stopping.is_set()
+            or self.choice_revoked.is_set()
+            or self.choice_task is not None
+            or not request.questions
+        ):
+            return None
+        choices: list[Choice] = []
+        for number, question in enumerate(request.questions, 1):
+            labels = tuple(option.label for option in question.options)
+            body = question.text
+            if any(option.description for option in question.options):
+                body += "\n\n" + "\n".join(
+                    f"{i}. {option.label}" + (f" — {option.description}" if option.description else "")
+                    for i, option in enumerate(question.options, 1)
+                )
+            title = question.title
+            if len(request.questions) > 1:
+                title = f"{number}/{len(request.questions)} · {title}"
+            choice = Choice(
+                request.session_id, str(uuid4()), title, body, labels, allow_text=True, multiple=question.multi_select
+            )
+            if Choice.parse(choice.session_id, choice.line()) != choice:
+                return None
+            choices.append(choice)
+
+        answers: list[QuestionAnswer] = []
+        for question, choice in zip(request.questions, choices, strict=True):
+            selected = await self._request_choice(choice, active)
+            if selected is None:
+                return None
+            if type(selected) is int and not question.multi_select and 0 <= selected < len(question.options):
+                answers.append((selected,))
+            elif isinstance(selected, str) or (question.multi_select and isinstance(selected, tuple)):
+                answers.append(selected)
+            else:
+                return None
+        return tuple(answers)
+
+    async def _request_choice(self, choice: Choice, active: Incoming) -> ChoiceAnswer | None:
+        task = self.choice_task = asyncio.create_task(self.broker.request_choice(choice))
+        try:
+            # Inbound delivery cancels the child only; vendor cancellation still propagates.
+            await asyncio.wait((task,))
+        finally:
+            if not task.done():
+                task.cancel()
+            try:
+                await asyncio.shield(asyncio.gather(task, return_exceptions=True))
+            finally:
+                if self.choice_task is task and task.done():
+                    self.choice_task = None
+        if task.cancelled() or self.active is not active or self.choice_revoked.is_set() or self.stopping.is_set():
+            return None
+        return task.result()
+
+    def _withdraw_choice(self) -> asyncio.Task[ChoiceAnswer | None] | None:
+        task = self.choice_task
+        if task is not None and not self.choice_revoked.is_set():
+            self.choice_revoked.set()
+            task.cancel()
+        return task
 
     def take(self, message: Incoming) -> Receipt:
         if self.stopping.is_set() or self.stream_failed:
@@ -99,6 +200,9 @@ class ExternalDaemon:
             return Receipt(False, "this daemon is still starting", busy=True)
         if len(self.priority) + len(self.followups) >= MAX_WAITING:
             return Receipt(False, "this daemon's inbox is full", busy=True)
+        if self._withdraw_choice() is not None and self.active is not None:
+            # Even a followup must end a turn whose live request it withdrew.
+            self.steer.set()
         busy = self.active is not None or self.ready.is_set()
         if message.mode == MODE_STEER and busy:
             self.priority.append(message)
@@ -288,6 +392,7 @@ class ExternalDaemon:
             await self.ready.wait()
             self.active = message = (self.priority or self.followups).popleft()
             self.steer.clear()
+            self.choice_revoked.clear()
             if not self.priority and not self.followups:
                 self.ready.clear()
             await self.report("working")
@@ -343,6 +448,13 @@ class ExternalDaemon:
             )
             prompt = Prompt(relayed.framed())
         number = self.history.begin(visible, sender=message.sender.handle, via=message.via, group=message.group)
+        end, interrupted = await self._read_turn(conversation, prompt, number)
+        self.history.set_resume_handle(conversation.resume_handle)
+        detail = {"error_kind": end.error_kind} if end.error_kind is not None else {}
+        self.history.append(number, "end", text=end.text, error=end.error, interrupted=interrupted, **detail)
+        return end, interrupted
+
+    async def _read_turn(self, conversation: Conversation, prompt: Prompt, number: int) -> tuple[TurnEnd, bool]:
         result = asyncio.create_task(read_external_turn(conversation, prompt, self.history, number))
         timeout = self.harness.capabilities.interrupt_timeout
         steer = asyncio.create_task(self.steer.wait()) if timeout is not None else None
@@ -356,12 +468,12 @@ class ExternalDaemon:
                     interrupted = True
                     await asyncio.wait_for(asyncio.shield(result), timeout)
             end = await result
-            interrupted |= end.interrupted
-            self.history.set_resume_handle(conversation.resume_handle)
-            detail = {"error_kind": end.error_kind} if end.error_kind is not None else {}
-            self.history.append(number, "end", text=end.text, error=end.error, interrupted=interrupted, **detail)
-            return end, interrupted
+            return end, interrupted or end.interrupted
         finally:
+            if (choice := self._withdraw_choice()) is not None:
+                await asyncio.shield(asyncio.gather(choice, return_exceptions=True))
+                if self.choice_task is choice:
+                    self.choice_task = None
             for task in tasks:
                 if not task.done():
                     task.cancel()
@@ -375,8 +487,15 @@ async def serve_external(options: Options, harness: Harness) -> int:
             return _failed(f"invalid {harness.title} session or parent id")
     except ValueError:
         return _failed(f"{harness.title} resume needs the daemon's exact UUID")
-    if options.permission != "deny":
-        return _failed(f"{harness.title} daemons only support --permission deny")
+    supports_auto = (
+        harness.id == HARNESS_CLAUDE_CODE
+        and harness.capabilities.operator_approval
+        and harness.capabilities.interrupt_timeout is not None
+    )
+    auto = options.permission == "auto" and supports_auto
+    if options.permission != "deny" and not auto:
+        modes = "deny or auto" if supports_auto else "deny"
+        return _failed(f"{harness.title} daemons only support --permission {modes}")
     daemon = ExternalDaemon(options, session_id, harness)
     _stop_on_signals(daemon.stopping)
     beat = None
@@ -391,6 +510,8 @@ async def serve_external(options: Options, harness: Harness) -> int:
         instructions = (
             "Use the ZettCode broker tools for messages to other sessions. Do not send unsolicited acknowledgments."
         )
+        if harness.capabilities.user_questions:
+            instructions += " Use the built-in question tool for structured user questions, not for tool authorization."
         if options.system_prompt:
             instructions += "\n\n" + options.system_prompt
         opening = OpenOptions(
@@ -402,6 +523,10 @@ async def serve_external(options: Options, harness: Harness) -> int:
             resume_handle=daemon.history.resume_handle(),
             tools=daemon.tools(),
             has_turns=daemon.history.has_turns(),
+            request_question=daemon.ask_question if harness.capabilities.user_questions else None,
+            request_approval=daemon.approve_tool if auto else None,
+            operator_approval=auto,
+            vendor_managed_tools=auto,
         )
         async with daemon.broker, harness.open(opening) as conversation:
             if daemon.stopping.is_set():

@@ -6864,6 +6864,223 @@ async def test_resume_foreground_from_mixed_picker_and_return_to_native(tmp_path
     assert app.agent.runtime.client.models
 
 
+async def _approval_vendor(app, tmp_path, monkeypatch, capability, script):
+    from zettcode.app.ui.foreground import ForegroundChoice
+    from zettcode.harness import Capabilities, Conversation, Harness, HarnessDescriptor, TurnEnd
+    from zettcode.sdk import external_session
+    from zettcode.sdk.external_session import ForegroundSession
+    from zettcode.sdk.harnesses import ExternalBackend
+
+    opened = []
+
+    class VendorTurn(Conversation):
+        resume_handle = "opaque-vendor-state"
+
+        async def turn(self, prompt):
+            opening = opened[-1]
+            await script(opening)
+            yield TurnEnd()
+            if opening.request_approval is not None:
+                from zettcode.harness import ApprovalDecision, ApprovalRequest
+
+                late = ApprovalRequest(opening.session_id, "after-terminal", "Late request", "No longer active")
+                assert await opening.request_approval(late) is ApprovalDecision.DENY
+
+    class Vendor(Harness):
+        id = "approval-test"
+        title = "Synthetic vendor"
+        capabilities = Capabilities(resume=True, select_model=True, foreground_approval=capability)
+
+        @asynccontextmanager
+        async def open(self, options):
+            opened.append(options)
+            yield VendorTurn()
+
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    vendor = Vendor()
+    descriptor = HarnessDescriptor(vendor.id, vendor.title, vendor.capabilities)
+    backend = ExternalBackend(descriptor, lambda: vendor)
+    monkeypatch.setattr(external_session, "external_backends", lambda: {vendor.id: backend})
+    app._foreground_session = ForegroundSession.create(app.client.workspace, vendor.id, "model")
+    app._foreground_choice = ForegroundChoice(vendor.id, vendor.title, "model", "Model")
+    return opened
+
+
+async def _vendor_page(app):
+    async def find():
+        while app.app.screens.top.name != "page":
+            await asyncio.sleep(0)
+        return _presented_page(app)
+
+    return await asyncio.wait_for(find(), 2)
+
+
+async def test_foreground_harness_approval_is_scoped_to_the_visible_request(tmp_path, monkeypatch):
+    from zettcode.harness import ApprovalCapability, ApprovalDecision, ApprovalRequest
+
+    app = build_app()
+    app.app.begin_painting()
+    drive = _harness(app)
+    app.app.resize(100, 24)
+    decisions = []
+    callbacks = []
+
+    async def script(opening):
+        ask = opening.request_approval
+        assert ask is not None
+        sid = opening.session_id
+        # Wraps to more rows than the old bottom strip, but fits on the full screen.
+        details = "scope\nexact\x1b " + "review " * 144 + "end of scope"
+        request = ApprovalRequest(sid, "same-id", "Review item", details, "project", "requested")
+        decisions.append(await ask(ApprovalRequest("some-other-session", "same-id", "Not this session", "invalid")))
+        if opening.resuming:
+            decisions.append(await callbacks[0](request))  # The old connection cannot even ask on a new one.
+        callbacks.append(ask)
+        decisions.append(await ask(request))
+        decisions.append(await ask(request))  # A duplicated ID must not show a new panel.
+
+    original_permission = app.client.permission
+    opened = await _approval_vendor(app, tmp_path, monkeypatch, ApprovalCapability.FULL, script)
+    assert app.submit("request a synthetic action")
+    page = await _vendor_page(app)
+    text = drive.render().text
+    for shown in (
+        "Synthetic vendor · Approve escalation?",
+        "Action: Review item",
+        r"Details: scope\nexact\x1b",
+        "end of scope",
+        "Directory: project",
+        "Reason: requested",
+        "Deny",
+        "Allow once",
+        "Full access",
+    ):
+        assert shown in text
+    assert decisions == [ApprovalDecision.DENY]
+    drive.press("down")
+    drive.press("down")
+    drive.press("enter")
+    drive.press("enter", repeat=True)  # Cannot accept Full with repeated Enter, or before painting confirmation.
+    await asyncio.wait_for(app.task, 2)
+    assert decisions == [ApprovalDecision.DENY] * 3
+
+    assert app.submit("explicitly confirm")
+    confirm = await _vendor_page(app)
+    assert confirm is not page and opened[-1].resuming
+    page.list.on_select(page.list.items[1])  # Old widget's answer cannot answer the new request.
+    drive.render()
+    drive.press("up")
+    drive.press("enter")
+    text = drive.render().text
+    assert "Confirm Full access?" in text and "all future actions on this connection" in text
+    assert "Never carried on resume" in text
+    drive.press("down")
+    drive.press("enter")
+    assert not app.task.done()
+    drive.write("F")
+    await asyncio.wait_for(app.task, 2)
+    assert decisions[-4:] == [
+        ApprovalDecision.DENY,
+        ApprovalDecision.DENY,
+        ApprovalDecision.FULL,
+        ApprovalDecision.DENY,
+    ]
+
+    assert app.submit("resume once more")
+    await _vendor_page(app)
+    assert opened[-1].resuming
+    assert "Approve escalation?" in drive.render().text
+    drive.press("down")
+    drive.press("enter")
+    await asyncio.wait_for(app.task, 2)
+    assert decisions[-4:] == [
+        ApprovalDecision.DENY,
+        ApprovalDecision.DENY,
+        ApprovalDecision.ALLOW_ONCE,
+        ApprovalDecision.DENY,
+    ]
+    assert app.client.permission == original_permission
+    assert not app.agent.runtime.client.agent.emitted
+    assert {item.kind for item in app._foreground_session.history().events} == {"user", "end"}
+
+
+async def test_inbox_opens_during_foreground_turn_and_approval_cannot_displace_it(tmp_path, monkeypatch):
+    from zettcode.harness import ApprovalCapability, ApprovalDecision, ApprovalRequest
+
+    monkeypatch.setenv("ZETTCODE_INBOX_DB", str(tmp_path / "inbox.sqlite3"))
+    app = build_app()
+    drive = _harness(app)
+    app.app.begin_painting()
+    ready = asyncio.Event()
+    decisions = []
+
+    async def script(opening):
+        await ready.wait()
+        decisions.append(
+            await opening.request_approval(ApprovalRequest(opening.session_id, "only", "Review item", "secret scope"))
+        )
+
+    await _approval_vendor(app, tmp_path, monkeypatch, ApprovalCapability.ONCE, script)
+    assert app.submit("request a synthetic action")
+    turn = app.task
+    assert app.submit("/inbox")
+    await asyncio.wait_for(asyncio.gather(*app._now_tasks), 2)
+    assert app.task is turn and not turn.done()
+    inbox = app.app.screens.top.widget
+    assert "Operator inbox" in drive.render().text
+
+    ready.set()
+    await asyncio.wait_for(turn, 2)
+    assert decisions == [ApprovalDecision.DENY]
+    assert app.app.screens.top.widget is inbox
+    drive.press("escape")
+    assert any("approval denied because another panel is open" in entry.text for entry in app.transcript.entries)
+    assert "secret scope" not in drive.render().text
+
+
+@pytest.mark.parametrize("outcome", ["escape", "ctrl-c", "close", "cancel", "timeout", "headless", "resize"])
+async def test_foreground_harness_approval_fails_closed(tmp_path, monkeypatch, outcome):
+    from zettcode.harness import ApprovalCapability, ApprovalDecision, ApprovalRequest
+    from zettcode.sdk import external_session
+
+    app = build_app()
+    drive = _harness(app)
+    decisions = []
+
+    async def script(opening):
+        ask = opening.request_approval
+        if outcome == "headless":
+            assert ask is None
+            return
+        assert ask is not None
+        decisions.append(await ask(ApprovalRequest(opening.session_id, "only", "Review item", "scope")))
+
+    if outcome != "headless":
+        app.app.begin_painting()
+    if outcome == "timeout":
+        monkeypatch.setattr(external_session, "_APPROVAL_TIMEOUT", 0)
+    await _approval_vendor(app, tmp_path, monkeypatch, ApprovalCapability.ONCE, script)
+    assert app.submit("request a synthetic action")
+    if outcome not in {"headless", "timeout"}:
+        page = await _vendor_page(app)
+        assert "Full access" not in drive.render().text
+        if outcome == "cancel":
+            app.task.cancel()
+        elif outcome == "escape":
+            drive.press("escape")
+        elif outcome == "ctrl-c":
+            drive.press("ctrl_c")
+        elif outcome == "close":
+            app.app.close()
+        elif outcome == "resize":
+            page.list.select(1)
+            app.app.resize(15, 8)
+            drive.press("enter")  # The old selected row is no longer visible.
+    await asyncio.wait_for(app.task, 2)
+    assert decisions == ([] if outcome in {"cancel", "headless"} else [ApprovalDecision.DENY])
+    assert app.app.screens.top is app.app.screens.base
+
+
 def _saved_foreground_pages(app, tmp_path, monkeypatch):
     from zettcode.harness import Prompt, ToolCall, ToolOutcome
     from zettcode.sdk import external_session
@@ -10731,6 +10948,7 @@ async def test_every_command_the_shell_runs_beside_a_request_is_one_that_cannot_
         "/harness",
         "/help",
         "/hub",
+        "/inbox",
         "/model",
         "/permission",
         "/pet",

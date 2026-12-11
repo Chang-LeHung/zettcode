@@ -8,12 +8,12 @@ from typing import TYPE_CHECKING
 
 from zettcode.app.agent.conversation.external_replay import replay_external
 from zettcode.app.agent.conversation.transcript import Transcript
-from zettcode.app.ui.widgets.transcript import TranscriptView
+from zettcode.app.ui.widgets.transcript import MESSAGE_JUMP_HINT, MESSAGE_JUMP_KEYS, TranscriptView
 from zettcode.plugin_api.entries import EntryStatus, ToolEntry
 from zettcode.sdk.history import NativeHistory
 from zettcode.sdk.relay import relayed_of
 from zettcode.sdk.types import IncomingMessage
-from zettcode.tui import SEPARATOR, Canvas, Rect, Style, Widget
+from zettcode.tui import SEPARATOR, Canvas, Host, Rect, Style, Widget
 from zettcode.wire import HARNESS_ZETTCODE
 
 if TYPE_CHECKING:
@@ -73,6 +73,17 @@ class HistoryView(Widget):
     @property
     def children(self) -> tuple[Widget, ...]:
         return (self.view,)
+
+    def transcript_key(self, key: str | None, host: Host | None) -> bool:
+        """The snapshot walks and copies like chat without invoking live shell actions."""
+        if key == "ctrl_c":
+            if host is not None:
+                self.view.copy_selection(host)
+            return True
+        if key is not None and (direction := MESSAGE_JUMP_KEYS.get(key)) is not None:
+            self.view.jump_to_message(direction)
+            return True
+        return False
 
     def load(self) -> None:
         if self.task is None and (not self.ready or self.older is not None):
@@ -147,5 +158,9 @@ class HistoryView(Widget):
         canvas.draw_text(x, rect.y + 1, status, muted, max_width=width)
         self.view.render(canvas)
         canvas.draw_text(
-            x, rect.bottom - 1, f"esc back {SEPARATOR} scroll {SEPARATOR} click to fold", muted, max_width=width
+            x,
+            rect.bottom - 1,
+            f"Esc back {SEPARATOR} {MESSAGE_JUMP_HINT} {SEPARATOR} drag/Ctrl+C copy {SEPARATOR} click to fold",
+            muted,
+            max_width=width,
         )

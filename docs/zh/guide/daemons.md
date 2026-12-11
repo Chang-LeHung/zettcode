@@ -63,14 +63,18 @@ zettcode daemon spawn --harness claude-code --name claude
 ```
 
 不传 `--harness` 仍默认使用 `zettcode`。`claude-code` 通过 Claude Agent SDK 运行，沿用 Claude Code 自己的登录和会话存储。
-`--model` 接受 Claude 的模型名，不传则用 Claude Code 的默认模型。这个 harness 只支持 `--permission deny`（也是默认值）：
-它能用 broker 工具查看会话和群组、收发消息、查询自己的消息历史，也能创建群组或管理自己所在的群组，
-但不能调用 Claude Code 内置的 shell 和文件工具。ZettCode 的推理级别和压缩设置不适用。
+`--model` 接受 Claude 的模型名，不传则用 Claude Code 的默认模型。新 daemon 默认使用 Claude Code 自己的 **Auto**
+权限模式（`--permission auto`），不是 ZettCode 的 `full`。内置工具、设置、指令、技能和配置的 MCP 服务器都由
+Claude Code 及其 SDK 管理，ZettCode 只额外提供 broker 消息和群组工具。如果 SDK 启动时不能确认 Auto，daemon 会拒绝
+启动，不会改用其他模式。只在信任的工作区使用 Auto；Claude 可以不经 ZettCode 询问就执行它允许的操作。若只需要
+broker 工具及内置提问桥接，请指定 `--permission deny`；它不启用 Claude 的 shell、文件工具和工作区设置。
+ZettCode 的推理级别和压缩设置不适用。
 
 两种 harness 可以互发消息，`/hub` 会显示类型。Claude Code 忙时，`followup` 排队；`steer` 打断当前轮，等它结束后，
 在同一个会话里优先处理新消息。打断不会撤销已经完成的操作。
 
-停止后用 `zettcode daemon spawn --resume <id>` 可以接着运行，daemon 记录会记住 harness 类型。
+停止后用 `zettcode daemon spawn --resume <id>` 可以接着运行。daemon 记录会记住 harness 类型和权限模式，
+原先保存的 `deny` 也不会改变。如需更改模式，先停止 daemon，再在 `--resume` 时指定 `--permission auto` 或 `--permission deny`。
 ZettCode 也会在本地保存一份可见的对话历史，与 Claude Code 用于恢复的数据分开。其中包括工具参数和文本结果，可能含有敏感信息。
 没有记录到结果的调用只表示结果未确认，不代表操作已撤销。删除 daemon 记录不会删除这两份历史。
 在 `/hub` 的 **Daemons** 或 **Children** 页选中外部 daemon，按 `h` 可查看本地历史，不会启动或恢复会话。
@@ -79,6 +83,31 @@ ZettCode 也会在本地保存一份可见的对话历史，与 Claude Code 用�
 ZettCode 为每个会话保存一份 `events.jsonl` 日志和一个元数据文件，放在 `~/.zettcode/daemon/external-history/` 下；
 如果设置了 `$ZETTCODE_DAEMON_DIR`，就放在其下的 `external-history/`。请保留这两个文件：ZettCode 用它们判断
 Claude 的对话记录是否丢失。如果本地日志丢失但元数据还在，ZettCode 不会重建日志：请从备份恢复日志，或不带恢复参数启动新的 daemon。如果 ZettCode 的本地历史和 Claude 的对话记录都被删除，恢复时可能会从空白上下文开始。
+
+### 在收件箱里询问实时选项 {#daemon-choices}
+
+ZettCode daemon 调用 `ask_user`，或 Claude Code daemon 调用内置的 `AskUserQuestion` 时，可以在连接到同一会话 broker
+的任一 ZettCode 终端打开 `/inbox`。启用了会话消息的普通 `zettcode` 交互终端默认与 daemon 使用同一个账号下的 broker，
+即使工作目录不同也一样。如果设置了 `ZETTCODE_BROKER_DIR`（例如为了隔离 tmux 里的测试），两个进程必须使用同一个值；
+连到另一个 broker 的终端看不到请求。
+
+在实时问题上按 `Enter`，即可同时看到题目和回答控件。收件箱会显示能查到的来源 handle、标题、模型和 harness；名册里找不到来源时，
+则显示会话 ID。题目较长时用 `PgUp` / `PgDn` 翻页，用方向键选择选项；支持自定义答案时，可以输入或粘贴文字。
+`Tab` 在选项和输入框之间切换，`Enter` 提交，`Esc` 返回而不提交。遇到多选题，用 `↑` / `↓` 移动，按 `Space` 勾选或取消勾选，
+在选项列表中按 `Enter` 提交勾选的选项。想改用自定义答案时，按 `Tab` 切到输入框，输入或粘贴后按 `Enter`，不用加前缀。
+如果 ZettCode 多选题有超过 12 个选项，或选项文字超过 100 个字符，建议选项可能会列在题目里，只提供输入框供作答。
+Claude 一次提出多道题时，收件箱会逐题显示；暂不支持预览和专用的文本、数字输入控件。不需要额外的参数或凭据。
+broker 收到第一份合规的提交后会收起该题。在聊天里打字不会回答请求。
+
+如果没有终端订阅、最后一个订阅者断开，或者 daemon 在等待时接收了新消息，请求会结束，不会提交答案。
+中途撤回的一组问题不会向 Claude 提交部分答案。实时选项不写入 SQLite，也不授予工具权限。
+在 Auto 模式下，如果 Claude Code 通过 SDK 发来工具权限请求，`/inbox` 会将它单独标为 **Tool approval**。
+按 `Enter` 直接打开审批，查看来源、完整参数与作用范围，再选 **Deny**（拒绝）或 **Allow once**（仅允许这一次）。
+如果屏幕放不下完整请求，请调整终端大小。按 `Esc` 返回收件箱，不提交决定。允许一次不会改写 Claude 的权限规则，
+也不批准后续调用。ZettCode 不设回答时限，但 Claude Code 仍可以撤回请求。没有订阅者、最后一个订阅者断开，或请求无法完整
+显示时，一律拒绝。daemon 接收新消息时会撤回待审批请求，即使新消息是 `followup`；旧一轮结束后才会开始下一轮。
+
+持有 broker token、直接使用协议的客户端也能查看和回答这些请求。选中的答案并不能证明是人输入的。
 
 ## 给它一个角色
 
@@ -161,6 +190,10 @@ daemon 以其他方式退出（比如重启电脑、Ctrl-C）时，记录也会�
 | `t` | 重启——正在跑的会先停掉。 |
 | `s` | 停掉但**保留**记录，之后可以恢复会话。 |
 | `d` | 删掉记录**连同对话**。要按两次：第一次只是问，中间按别的键就作废。 |
+
+无论是原生还是外部会话的历史，都可以像在对话中一样，用 `Alt+↑` / `Alt+↓`（或 `Ctrl+↑` / `Ctrl+↓`）跳到上一条或下一条用户消息。
+拖选后松开鼠标即可复制，也可以按 `Ctrl+C` 复制选中的文本。外部会话的历史滚到顶部后，继续向上滚动会加载更早的事件。
+按 `Esc` 返回 Hub 列表，不会恢复会话。
 
 ### Graph 页
 

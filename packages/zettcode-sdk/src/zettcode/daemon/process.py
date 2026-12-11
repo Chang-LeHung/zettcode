@@ -23,9 +23,9 @@ from pathlib import Path
 from typing import IO, TYPE_CHECKING, NoReturn
 
 from zettcode.sdk.harnesses import external_backends, external_harness_title, harness_ids
-from zettcode.wire import HARNESS_ZETTCODE
+from zettcode.wire import HARNESS_CLAUDE_CODE, HARNESS_ZETTCODE
 
-from . import CHILD_STATE_ENV, PERMISSIONS, PLUGIN_ARGS_ENV
+from . import CHILD_STATE_ENV, PERMISSIONS, PLUGIN_ARGS_ENV, SPAWN_PERMISSIONS
 from .state import START_SECONDS, Record, Registry, pid_runs
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
@@ -103,7 +103,8 @@ class Daemons:
             harness: The harness to run, defaulting to the saved harness on resume, or ZettCode when fresh.
             name: A label to record beside the session, so ``daemon list`` says what it is for.
             title: What to call the session. ``None`` lets it name itself from its first answer.
-            permission: The shell level it runs at. Defaults to ``full`` for ZettCode and ``deny`` for Claude Code.
+            permission: Defaults to ``full`` for ZettCode and ``auto`` for new Claude Code daemons.
+                An omitted Claude permission on resume retains the saved mode.
             system_prompt: A role for the daemon, appended to the system prompt of every request it makes.
             plugin_arguments: Values the plugin options parsed, handed to the child as JSON.
             parent_session_id: Attach to this live broker session. A saved attachment survives resuming, even if
@@ -117,8 +118,8 @@ class Daemons:
         if compact_percent is not None and not 0 < compact_percent <= 100:
             raise SpawnFailed("--compact must be greater than 0 and at most 100")
         workspace = workspace.expanduser().resolve()
-        if permission is not None and permission not in PERMISSIONS:
-            raise SpawnFailed(f"a daemon's permission is one of {', '.join(PERMISSIONS)}, not {permission!r}")
+        if permission is not None and permission not in SPAWN_PERMISSIONS:
+            raise SpawnFailed(f"a daemon's permission is one of {', '.join(SPAWN_PERMISSIONS)}, not {permission!r}")
         if harness is not None and harness not in harness_ids():
             raise SpawnFailed(f"a daemon's harness is one of {', '.join(harness_ids())}, not {harness!r}")
         if not workspace.is_dir():
@@ -168,7 +169,9 @@ class Daemons:
             if backend is not None and resume is not None and not backend.descriptor.capabilities.resume:
                 raise SpawnFailed(f"{backend.title} does not support resuming daemons")
             if permission is None:
-                permission = "deny" if backend is not None else "full"
+                permission = _default_permission(harness, resuming=resume is not None, saved=saved_state)
+            if backend is None and permission not in PERMISSIONS:
+                raise SpawnFailed("--permission auto is only available for Claude Code daemons")
             if previous is not None:
                 assert saved_state is not None
                 if previous.alive:
@@ -198,7 +201,15 @@ class Daemons:
         except ValueError as error:
             raise SpawnFailed(str(error)) from error
         if backend is not None:
-            _check_external_options(backend.title, permission, effort, compact_percent, arguments, inherited)
+            _check_external_options(
+                backend.title,
+                permission,
+                effort,
+                compact_percent,
+                arguments,
+                inherited,
+                supports_auto=harness == HARNESS_CLAUDE_CODE and backend.descriptor.capabilities.operator_approval,
+            )
         saved_parent = saved_state.parent_session_id if saved_state is not None else None
         if saved_parent is not None:
             if parent_session_id is not None and parent_session_id != saved_parent:
@@ -515,7 +526,11 @@ class Daemons:
             harness_title = external_harness_title(state.harness)
             if model is not None or effort is not None:
                 raise UpdateFailed(f"{harness_title} daemons do not support --model or --effort updates")
-            if permission is not None and permission != "deny":
+            if permission is not None and permission != state.permission:
+                if state.harness == HARNESS_CLAUDE_CODE:
+                    raise UpdateFailed(
+                        "Stop and resume the Claude Code daemon with --permission deny or auto to change mode"
+                    )
                 raise UpdateFailed(f"{harness_title} daemons only support --permission deny")
             if title is not None and not title.strip():
                 raise UpdateFailed("a title needs at least one character")
@@ -881,6 +896,14 @@ def _resume_harness(harness: str | None, resume: str | None, saved: State | None
     return harness if harness is not None else "zettcode"
 
 
+def _default_permission(harness: str, *, resuming: bool, saved: State | None) -> str:
+    if harness == HARNESS_ZETTCODE:
+        return "full"
+    if resuming:
+        return saved.permission if saved is not None and saved.permission is not None else "deny"
+    return "auto" if harness == HARNESS_CLAUDE_CODE else "deny"
+
+
 def _check_external_options(
     title: str,
     permission: str,
@@ -888,10 +911,13 @@ def _check_external_options(
     compact_percent: float | None,
     plugin_arguments: Mapping[str, Mapping[str, object]],
     plugin_state: Mapping[str, Mapping[str, object]],
+    *,
+    supports_auto: bool = False,
 ) -> None:
     """Fail closed on permissions and settings the external daemon host does not apply."""
-    if permission != "deny":
-        raise SpawnFailed(f"{title} daemons only support --permission deny")
+    if permission != "deny" and not (permission == "auto" and supports_auto):
+        modes = "deny or auto" if supports_auto else "deny"
+        raise SpawnFailed(f"{title} daemons only support --permission {modes}")
     if effort is not None:
         raise SpawnFailed(f"{title} daemons do not support --effort")
     if compact_percent is not None:

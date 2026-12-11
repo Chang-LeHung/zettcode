@@ -75,7 +75,14 @@ from zettcode.sdk.relay import incoming_of
 from zettcode.sdk.types import CacheMode, Usage
 
 if TYPE_CHECKING:
-    from zettcode.harness import AssistantText, ToolCall, ToolOutcome
+    from zettcode.harness import (
+        ApprovalCapability,
+        ApprovalDecision,
+        ApprovalRequest,
+        AssistantText,
+        ToolCall,
+        ToolOutcome,
+    )
     from zettcode.sdk.external_session import ForegroundSession
 
 from ..agent.agent import SessionLink, TerminalAgent
@@ -90,11 +97,13 @@ from ..agent.conversation.shimmer import (
 )
 from ..agent.conversation.tips import TipDeck
 from ..agent.conversation.transcript import Transcript
+from ..operator_inbox import InboxStore
 from .bars import BarsMixin
 from .commands import ShellCommands
 from .followups import FollowUp, FollowUpsMixin
 from .foreground import ForegroundChoice, discover_foreground_choices, draw_event, foreground_choices
 from .gc_policy import CollectorPolicy, freeze_long_lived
+from .inbox import OperatorInboxMixin
 from .keys import KeysMixin
 from .messaging import MessagingMixin
 from .notices import NoticesMixin
@@ -113,6 +122,7 @@ from .shell import (
     NO_MODEL_START,
     PAGE_SCREEN,
 )
+from .terminal import TerminalApp
 from .turns import RUN_IN_PROGRESS, TurnTally, failure_line, plan_rows, prompt_pieces, turn_parts
 from .updating import UpdateMixin
 from .widgets import (
@@ -132,7 +142,7 @@ from .widgets.completer import COMMAND_PREFIX
 logger = logging.getLogger("zettcode.terminal")
 
 # Do not run native prompt commands through an external conversation.
-FOREGROUND_COMMANDS = frozenset({"/help", "/hub", "/model", "/new", "/resume"})
+FOREGROUND_COMMANDS = frozenset({"/help", "/hub", "/inbox", "/model", "/new", "/resume"})
 
 
 # The contract is last on purpose: the mixins above implement its methods and must be found first.
@@ -142,6 +152,7 @@ class ZettCodeApp(
     FollowUpsMixin,
     MessagingMixin,
     NoticesMixin,
+    OperatorInboxMixin,
     SessionMixin,
     SettingsMixin,
     ConfigMixin,
@@ -192,7 +203,12 @@ class ZettCodeApp(
         self._commands = commands
 
     def __init__(
-        self, agent: TerminalAgent, *, theme: Theme = DARK, auto_theme: bool = True, fresh_session: bool = False
+        self,
+        agent: TerminalAgent,
+        *,
+        theme: Theme = DARK,
+        auto_theme: bool = True,
+        fresh_session: bool = False,
     ) -> None:
         """Wire the agent into the transcript, composer, panel, and keymap.
 
@@ -206,6 +222,7 @@ class ZettCodeApp(
         """
         self._agent = agent
         self._client = agent.client
+        self._init_operator_inbox(InboxStore())
         self._harness_draft = fresh_session
         # The launcher builds this shell off the input loop. A restored native shell defers static catalog
         # loading until /new. The live probe is a separate task that only starts on demand.
@@ -327,13 +344,14 @@ class ZettCodeApp(
         # again by :meth:`adopt` for one that hands its tree to the boot frame's:
         # the copy is handled by whichever app ends up running. Installing it
         # twice is a no-op, because a handler is not chained onto itself.
-        self.app = TuiApp(
+        self.app = terminal = TerminalApp(
             self.root,
             theme=theme,
             reduced_motion=agent.reduced_motion,
             auto_theme=auto_theme,
             on_copy=self._copied,
         )
+        terminal.inbox_badge = self._inbox_badge
         # The terminal tab says what this session is about, like any editor tab.
         self.app.title = self._terminal_title
         # Focus reports are about the window, not the widget under the pointer: watch them here, before routing.
@@ -479,9 +497,10 @@ class ZettCodeApp(
 
         logging_setup.setup("terminal")
         logging_setup.rotate_text(DEFAULT_LOG)
-        self.start_background()
+        runner = TerminalRunner(self.app, terminal=Terminal(diagnostics=DEFAULT_LOG))
+        runner.after_next_paint(self.start_background)
         try:
-            await TerminalRunner(self.app, terminal=Terminal(diagnostics=DEFAULT_LOG)).run()
+            await runner.run()
         finally:
             await self.stop_background()
 
@@ -628,6 +647,7 @@ class ZettCodeApp(
         """
         self.collector.rest()
         self._background_started = True
+        self._start_operator_inbox_watch()
         self._warm_runtime()
         self.start_update_check()
         self.offer_update()
@@ -653,6 +673,7 @@ class ZettCodeApp(
 
     async def stop_background(self) -> None:
         """Release what :meth:`start_background` began, and end a request still in flight."""
+        await self._stop_operator_inbox()
         history = self._cancel_foreground_history()
         if history is not None:
             await asyncio.gather(history, return_exceptions=True)
@@ -735,6 +756,8 @@ class ZettCodeApp(
         # was copied, the placeholder carries none, and a copy is handled by the
         # app that ends up running rather than by the one that built the tree.
         tui.set_copy_handler(self._copied)
+        if isinstance(tui, TerminalApp):
+            tui.inbox_badge = self._inbox_badge
         tui.title = self._terminal_title
         tui.reduced_motion = placeholder.reduced_motion
         tui.auto_theme = placeholder.auto_theme
@@ -1262,6 +1285,11 @@ class ZettCodeApp(
                 return False
         if (choice := self._foreground_choice) is not None:
             if self._busy:
+                if command and self._turn_running:
+                    chosen, argument = self._lookup(value)
+                    if chosen is not None and chosen.name == "/inbox" and chosen.busy_policy(argument) == "now":
+                        self._run_command_now(chosen, argument)
+                        return True
                 self._refuse_busy()
                 return False
             if command:
@@ -1361,6 +1389,7 @@ class ZettCodeApp(
             return False
         self._harness_draft = False
         self._refresh_completions()
+        self._turn_running = True
         self._set_busy(True)
         self._activity = Activity.RUNNING
         self._task = asyncio.create_task(self._run_foreground(value))
@@ -1376,6 +1405,7 @@ class ZettCodeApp(
             self._finish_foreground()
 
     def _finish_foreground(self) -> None:
+        self._turn_running = False
         self._set_busy(False)
         self._activity = Activity.READY
         self.app.invalidate()
@@ -1385,6 +1415,7 @@ class ZettCodeApp(
         from zettcode.harness import AssistantText, Prompt
         from zettcode.sdk.external_session import ForegroundSession
 
+        task = asyncio.current_task()
         choice = self._foreground_choice
         assert choice is not None
         outcome = f"{choice.title} failed"
@@ -1401,7 +1432,18 @@ class ZettCodeApp(
             self.transcript.wait_for_model(choice.title, tips=False)
             if self._foreground_session is None:
                 self._foreground_session = ForegroundSession.create(self.client.workspace, choice.harness, choice.model)
-            end = await self._foreground_session.prompt(Prompt(value), on_event=on_event)
+            session = self._foreground_session
+
+            def is_current() -> bool:
+                return self._task is task and self._foreground_session is session and self._foreground_choice is choice
+
+            async def approve(request: ApprovalRequest, capability: ApprovalCapability) -> ApprovalDecision:
+                return await self._foreground_approval(choice.title, request, capability, is_current=is_current)
+
+            if self.app.presenting:
+                end = await session.prompt(Prompt(value), on_event=on_event, on_approval=approve)
+            else:
+                end = await session.prompt(Prompt(value), on_event=on_event)
             if end.interrupted:
                 outcome = f"{choice.title} stopped"
             elif end.error:

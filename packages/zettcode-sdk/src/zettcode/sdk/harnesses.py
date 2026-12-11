@@ -16,6 +16,7 @@ from unicodedata import category
 
 from zettcode.harness import (
     HARNESS_ID_MAX,
+    ApprovalCapability,
     Capabilities,
     Harness,
     HarnessDescriptor,
@@ -85,7 +86,13 @@ def _descriptor_matches(descriptor: HarnessDescriptor, name: str) -> bool:
         or not isinstance(capabilities, Capabilities)
         or type(capabilities.resume) is not bool
         or type(capabilities.select_model) is not bool
+        or type(capabilities.operator_approval) is not bool
+        or type(capabilities.user_questions) is not bool
         or (capabilities.interrupt_timeout is not None and not _positive_timeout(capabilities.interrupt_timeout))
+        or (
+            capabilities.foreground_approval is not None
+            and not isinstance(capabilities.foreground_approval, ApprovalCapability)
+        )
         or not _positive_timeout(descriptor.startup_timeout)
         or (descriptor.models and not capabilities.select_model)
     ):

@@ -13,13 +13,16 @@ from __future__ import annotations
 
 from zettcode.engine.plugins.children import CHILD_STATE_ENV, PLUGIN_ARGS_ENV
 
-#: The shell levels a daemon can be given. There is no ``ask``: nobody is there to answer it.
+#: Native daemon shell levels. Native shell approvals (``ask``) are not routed to the inbox.
 PERMISSIONS = ("deny", "safe", "full")
+#: Spawn also accepts the Claude-specific operator approval mode.
+SPAWN_PERMISSIONS = (*PERMISSIONS, "auto")
 
 __all__ = [
     "CHILD_STATE_ENV",
     "PERMISSIONS",
     "PLUGIN_ARGS_ENV",
+    "SPAWN_PERMISSIONS",
     "cli",
     "process",
     "run",

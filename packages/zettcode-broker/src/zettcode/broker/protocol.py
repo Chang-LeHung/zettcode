@@ -36,7 +36,7 @@ turn either way.
 A *session* — ZettCode's, or any program that wants to be listed and reached — registers by opening a WebSocket at
 ``/inbox`` and stays registered for as long as it is open. Over it the broker says::
 
-    {"op": "hello", "protocol": 7, "key": ..., "limits": {...}}      first; ``key`` is this connection's credential
+    {"op": "hello", "protocol": 12, "key": ..., "limits": {...}}      first; ``key`` is this connection's credential
     {"op": "roster", "sessions": [...]}                              on arrival and whenever it changes
     {"op": "groups", "groups": [...]}                                the groups this session is in, likewise
     {"op": "traffic", "kind": "message"|"graph", "message"?}         to an observer: what passed, what changed
@@ -50,6 +50,20 @@ and the session says::
     {"op": "observe"} / {"op": "unobserve"}                          be told of all traffic (the gateway's graph)
     {"op": "leave", "n": 2}                                          I am no one, but stay connected
     {"op": "ack", "id": 9, "accepted": true, "reason": "", "disposition": "started"}  how it took it
+
+A token holder may send ``choice_subscribe`` on that same WebSocket without registering a session. A registered
+session may send ``choice_open`` with a fresh UUID ``id``, ``title``, ``body``, an array of ``options`` and optional
+booleans ``allow_text`` and ``multiple`` (default false). Options may be empty only for a text-only question.
+An explicit boolean ``approval: true`` marks an authorization request, requires exactly ["Deny", "Allow once"],
+and forbids text and multiple selections. Ordinary choices with the same labels remain questions. The session may
+withdraw with ``choice_cancel`` and the same id. Subscribers receive ``choice_open`` and ``choice_close`` with the
+broker-assigned ``session_id`` and request ``id``. A subscriber sends ``choice_answer`` with both ids and exactly
+one of: a zero-based integer ``selection`` (single-select), a nonempty ``selections`` array of distinct zero-based
+option indices (multi-select), or nonblank literal ``text`` (at most 4096 characters, when allowed).
+The first valid answer wins; the requester receives ``choice_result`` with both ids and the matching answer field
+(``selection: null`` if the last subscriber disconnects). No live subscriber means opening is refused.
+These optional messages are not chat, are never saved, and confer no proof of human input: a direct protocol client
+with the existing broker token can subscribe and answer.
 
 A session sends with ``POST /messages`` and ``X-Session-Key: <key>``, which is how the broker knows who the message
 is from: the sender's identity is the registration the key belongs to, never something the body says. A request
@@ -93,14 +107,15 @@ from zettcode.wire import HARNESS_ZETTCODE, VIA_AGENT, VIA_EXTERNAL, VIA_USER, I
 
 from .text import clean_text, clean_title
 
-#: Bumped whenever this protocol changes meaning. 10: a registered external sender can carry forward the hop count.
+#: Bumped whenever this protocol changes meaning. 12: live questions can take multiple indices;
+#: 11: live questions and approvals; 10: a registered external sender can carry forward the hop count.
 #: 9: a one-to-one message may carry pictures (``images`` on a send and
 #: on a ``deliver``, with a longer line for the ``deliver``); 8: group chats (``group`` on a send, the ``groups`` line,
 #: ``/groups``),
 #: the persistent ``/history``, and observers (``observe``, the ``traffic`` line); 7: a message says whether a busy recipient should steer its running
 #: request with it or wait behind that request (``mode``, default steer); 6 was the HTTP server and its WebSocket per
 #: session, 5 lines of JSON on a TCP socket.
-PROTOCOL_VERSION = 10
+PROTOCOL_VERSION = 12
 
 #: The longest message, in characters. Longer than anyone types, shorter than a paste of a file.
 MAX_TEXT = 32_000

@@ -117,6 +117,33 @@ Stopping a request does not send the list or lose it: it reads `held until your 
 after the next reply that completes. `/new`, `/resume` and `/fork` hand the list back as text in the composer, and a
 steering message the agent never read goes back there too. If you need the agent to stop now, press `Esc`.
 
+## Operator inbox {#operator-inbox}
+
+Type `/inbox` to read your local notes and choices. A red dot, `/inbox`, and the pending count appear in native and
+external conversation headers and on panels with room for the hint. The count combines local notes in the same SQLite
+file with live choices on the connected session broker. An answer in another window clears the live choice there too;
+local notes and their count refresh within a few seconds. No badge is shown at zero.
+
+Opening an item does not clear it. For a local note, press `Enter` to read, then `Enter` to open its choices or mark it
+handled. Press `Enter` to record; `Esc` backs out. Handled items and recorded choices stay in the list.
+
+From a shell or a local script, post a regular text note or a Markdown item with choices:
+
+```sh
+zettcode inbox post 'Build finished' 'The test report is ready.'
+zettcode inbox post 'Review time' '**Which slot works?**' --markdown --option Morning --option Afternoon
+```
+
+Use `-` as the body to read it from standard input. The inbox is shared across workspaces for your OS account and is
+stored in `~/.zettcode/inbox.sqlite3`. Set `ZETTCODE_INBOX_DB` in both the terminal and the posting process to use a
+different SQLite file, for example in a test.
+
+Stored inbox contents are display data, not agent chat. Choosing a note option records a label; it does not run a
+command, approve a tool, or change any permissions. With messaging enabled, [live daemon choices](/guide/daemons#daemon-choices)
+appear above the notes and update while the inbox is open. Selecting a live option sends the selection over the existing
+session broker, not SQLite. Ordinary choices do not grant tool permissions. Claude Code Auto requests marked
+**Tool approval** can authorize one exact call. Foreground approvals keep their own panels.
+
 ## Panels and approvals
 
 A command that needs a choice opens a panel. `Up` / `Down` move, `Enter` accepts, `Esc` goes back to the composer,
@@ -134,7 +161,7 @@ When the model asks a question — a format, a file, whether to continue — the
 
 ### Approvals
 
-`bash` is the tool that asks. `/permission` sets how often, between requests:
+In native ZettCode conversations, `bash` is the tool that asks. `/permission` sets how often, between requests:
 
 | Level | What happens to a shell command |
 | --- | --- |
@@ -157,6 +184,23 @@ At `ask` the panel shows the command and its directory.
 | `s` | Run it and stop asking: later commands run in the sandbox. Not offered at `safe`. |
 | `a` | Run it and stop asking: full access, no sandbox. |
 | `Esc` | Refuse. The agent is told the command failed and can react. |
+
+### External harness approvals {#external-harness-approvals}
+
+This panel is separate from `/permission`, which controls ZettCode's own shell tool. Interactive Claude Code uses
+its native tool set and default permission mode. Operations Claude already allows, including through its own
+settings, can run without a ZettCode prompt. ZettCode only presents supported workspace `Read` and `Edit`
+escalations. The SDK requires a decision rather than forwarding unresolved requests to a native prompt, so other
+escalations and requests without a presenter are denied.
+
+The full-screen panel shows the action and its scope. **Deny** is selected by default, `Esc` and `Ctrl+C` deny, and
+**Allow once** approves only the displayed action without changing permission rules. If the whole request does not
+fit, resize the terminal to review it or deny it. A request is denied if another interactive panel is open when it
+arrives or if no decision is made within 60 seconds. Claude Code's `AskUserQuestion` is not supported in foreground
+sessions; ZettCode declines it instead of showing it here or in `/inbox`.
+
+**Full access** is offered only by an adapter that supports it; Claude Code does not offer it today. It requires
+separate confirmation, applies to the current connection, and is never carried over on resume.
 
 ### What the `safe` sandbox allows {#the-safe-sandbox}
 

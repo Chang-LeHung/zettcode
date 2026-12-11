@@ -23,6 +23,7 @@ from typing import Any, TypeAlias
 from zettcode.modes import MODE_FOLLOWUP, MODE_STEER
 from zettcode.wire import HARNESS_ZETTCODE
 
+from .choices import Choice, ChoiceAnswer
 from .client import BrokerClient
 from .files import broker_dir, read_note
 from .models import Delivered, GroupDelivered, GroupInfo, Incoming, Receipt, SendError, SessionInfo
@@ -236,6 +237,10 @@ class ExternalSession:
             if entry.session_id == self.session_id:
                 return entry.handle
         return ""
+
+    async def request_choice(self, choice: Choice) -> ChoiceAnswer | None:
+        """Ask subscribed inboxes a structured question on this session's connection."""
+        return await self._client.request_choice(choice)
 
     async def receive(self) -> Incoming:
         """Wait for the next message; useful when no handler was passed.

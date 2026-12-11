@@ -4,12 +4,26 @@ from __future__ import annotations
 
 from pathlib import Path
 
-from zettcode.harness import Capabilities, Harness, HarnessDescriptor, HarnessModel, HarnessRegistration
+from zettcode.harness import (
+    ApprovalCapability,
+    Capabilities,
+    Harness,
+    HarnessDescriptor,
+    HarnessModel,
+    HarnessRegistration,
+)
 
 CLAUDE_CODE = HarnessDescriptor(
     id="claude-code",
     title="Claude Code",
-    capabilities=Capabilities(resume=True, select_model=True, interrupt_timeout=15.0),
+    capabilities=Capabilities(
+        resume=True,
+        select_model=True,
+        interrupt_timeout=15.0,
+        foreground_approval=ApprovalCapability.ONCE,
+        operator_approval=True,
+        user_questions=True,
+    ),
     models=(
         HarnessModel("sonnet", "Claude Sonnet (fallback alias)"),
         HarnessModel("opus", "Claude Opus (fallback alias)"),

@@ -200,6 +200,9 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_services(commands)
     _add_plugin(commands)
     _add_harness(commands)
+    from zettcode.inbox_cli import add_inbox_arguments
+
+    add_inbox_arguments(commands.add_parser("inbox", help="post ordinary items to your local operator inbox"))
     commands.add_parser("acp", help="serve the Agent Client Protocol over stdio (preview)")
     return parser
 
@@ -856,9 +859,10 @@ async def launch(options: Options) -> None:
         options: What the command line asked for.
     """
     from zettcode.app.ui.boot import boot_tree
+    from zettcode.app.ui.terminal import TerminalApp
     from zettcode.paths import DEFAULT_LOG, check_config_path, config_path
     from zettcode.presenters import labels
-    from zettcode.tui import DARK, Terminal, TerminalRunner, TuiApp
+    from zettcode.tui import DARK, Terminal, TerminalRunner
 
     # `check_config_path` comes from `paths` and not from the settings module: this runs before the first frame,
     # and importing `zettcode.config` here costs it 40-70 ms — two character cells of the numbers measured below.
@@ -876,7 +880,7 @@ async def launch(options: Options) -> None:
     # unset, and the application corrects either on the swap. A palette only a plugin offers cannot be named this
     # early, so that one still arrives with the application.
     picked = boot_theme()
-    tui = TuiApp(
+    tui = TerminalApp(
         boot_tree(
             Path(options.workspace).expanduser().resolve(),
             resuming=options.resume is not None,
@@ -977,6 +981,10 @@ def tune_collector() -> None:
 def main() -> None:
     """Installed console-script entry point."""
     argv = sys.argv[1:]
+    if argv[:1] == ["inbox"]:
+        from zettcode.inbox_cli import inbox_program
+
+        raise SystemExit(inbox_program(argv[1:]))
     if argv[:1] == ["acp"]:
         from zettcode.acp_agent import acp_program
 
@@ -1023,6 +1031,8 @@ def main() -> None:
 
         raise SystemExit(harness_program(argv[1:]))
     options = parse_args()
+    if options.command == "inbox":
+        raise SystemExit("zettcode inbox: put the word first; the inbox is independent of session options")
     if options.command == "update":
         from zettcode.update import update_program
 

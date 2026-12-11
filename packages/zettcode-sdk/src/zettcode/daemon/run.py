@@ -6,8 +6,8 @@ answered with ``send_message`` if the model chooses to reply. :class:`Daemon` is
 
 * one turn at a time, and up to :data:`MAX_WAITING` messages waiting behind it (the sender is told "busy" beyond
   that), because a model call is not something to run several of at once in one session;
-* nobody to ask: the daemon runs at the shell level it was started with (``full`` unless ``spawn`` said otherwise;
-  ``ask`` is refused, since there is no reader to answer it), and the ``ask_user`` tool is not offered at all;
+* the daemon runs at its selected shell level (``full`` by default; shell ``ask`` is not supported).
+  The ``ask_user`` tool sends questions to a listening terminal through the broker;
 * a role, when ``spawn --system`` gave it one: the text is appended to the system prompt of every request, so one
   daemon can review and another can build without either being told its part in every message;
 * a state file and a heartbeat, so ``daemon list`` can say what it is doing and whether it is still doing it.
@@ -24,9 +24,12 @@ from collections import deque
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from uuid import uuid4
 
+from zettcode.broker.choices import MAX_QUESTION_BODY, Choice, ChoiceAnswer
 from zettcode.error_text import may_pass
 from zettcode.messaging.relayed import batch_size
+from zettcode.sdk.events import QuestionAsked
 from zettcode.sdk.types import DIRECT_EMPTY, DIRECT_FAILED, IncomingMessage, Receipt
 
 from .state import Record, Registry, State
@@ -122,7 +125,7 @@ class Options:
         effort: The reasoning level, or ``None`` for the model's own default.
         name: A label the reader gave this daemon, so ``daemon list`` says what it is for.
         title: What to call the session, when the reader named it at the start; ``None`` lets it name itself.
-        permission: The shell level it runs at: ``deny``, ``safe`` or ``full``. There is nobody to answer ``ask``.
+        permission: Native shell level (``deny``, ``safe``, or ``full``) or Claude Code mode (``auto`` or ``deny``).
         system_prompt: A role for this daemon, appended to the system prompt of every request it makes; ``None`` adds
             none. It is the process's, not the session's: `zettcode resume` opens the conversation without it.
         plugin_arguments: Values the plugin options parsed, by entry-point name.
@@ -169,6 +172,7 @@ class Daemon:
         self._naming_attempts = 0
         #: When each running tool call began, by call id, so its end can say how long it took.
         self._calls: dict[str, float] = {}
+        self._choice_task: asyncio.Task[ChoiceAnswer | None] | None = None
 
     # -- the life of the process -------------------------------------------------------------------
     def take(self, message: IncomingMessage) -> Receipt:
@@ -189,7 +193,11 @@ class Daemon:
                 readable, name = False, "this session's model"
             if not readable:
                 return Receipt(False, f"{name} does not accept pictures; send the text alone or choose another model")
-        return self.inbox.offer(message)
+        receipt = self.inbox.offer(message)
+        if receipt.accepted and self._choice_task is not None:
+            task, self._choice_task = self._choice_task, None
+            task.cancel()
+        return receipt
 
     async def serve(self) -> int:
         """Answer messages until the process is asked to stop; return the exit status."""
@@ -361,9 +369,8 @@ class Daemon:
         began = time.monotonic()
         text = " ".join(message.text.split())
         self.record.log(f"turn from {message.sender or message.sender_id[:8]} ({message.via}): {text[:120]}")
-        # No approval handler and no question handler, on purpose. The sandbox (`safe`) is the policy, so a command
-        # that stays inside it runs and one that does not is put to a reader — and there is none here, so it is
-        # refused. Approving on the daemon's behalf would turn a sandboxed run into a full one with nobody deciding.
+        # Native shell approvals are not offered through the inbox: `safe` runs within the sandbox and
+        # must not escalate on the daemon's behalf. The inbox handles model questions separately.
         why = ""
         answer: str | None = None
         succeeded = False
@@ -419,12 +426,16 @@ class Daemon:
         async with self.client.session.relay(message) as run:
             async for event in run:
                 self._see(event)
+                if isinstance(event, QuestionAsked):
+                    await self._question(event)
 
     async def _resume(self) -> str:
         """Pick up the request that failed where it stopped, so nobody's prompt is sent a second time."""
         async with self.client.session.resume_stream() as run:
             async for event in run:
                 self._see(event)
+                if isinstance(event, QuestionAsked):
+                    await self._question(event)
         return run.result.text if run.result is not None else ""
 
     async def _direct(self, message: IncomingMessage) -> None:
@@ -436,8 +447,57 @@ class Daemon:
         async with self.client.session.prompt(message.text, images=message.images) as run:
             async for event in run:
                 self._see(event)
+                if isinstance(event, QuestionAsked):
+                    await self._question(event)
         answer = run.result.text if run.result is not None else ""
         await self._tell(message, answer if answer.strip() else DIRECT_EMPTY, what="how the turn ended")
+
+    async def _question(self, event: QuestionAsked) -> None:
+        """Ask through the existing session connection, without changing tool approval policy."""
+        if event.answered:
+            return
+        link = self.client._link
+        if link is None or self.stopping.is_set() or not 1 <= len(event.question) <= MAX_QUESTION_BODY:
+            event.decline()
+            return
+        choice = Choice(
+            event.session_id,
+            str(uuid4()),
+            "Question from ZettCode",
+            event.question,
+            event.options,
+            allow_text=True,
+            multiple=event.allow_multiple and bool(event.options),
+        )
+        if choice.options and Choice.parse(choice.session_id, choice.line()) is None:
+            # The native tool can offer more or longer labels than the broker picker permits.
+            # Keep all suggestions and the question intact if they fit in a text-only prompt.
+            heading = "Suggested options (separate answers with commas):" if choice.multiple else "Suggested options:"
+            body = "\n\n".join((event.question, heading + "\n" + "\n".join(choice.options)))
+            choice = Choice(choice.session_id, choice.id, choice.title, body, (), allow_text=True)
+        if Choice.parse(choice.session_id, choice.line()) is None:
+            event.decline()
+            return
+        task = self._choice_task = asyncio.create_task(link.client.request_choice(choice))
+        try:
+            # The broker withdraws on task cancellation. Return a decline for inbound withdrawal,
+            # but do not swallow cancellation of the daemon's own turn.
+            await asyncio.wait((task,))
+            answer = None if task.cancelled() else task.result()
+        except ValueError:
+            self.record.log("native question declined: the broker client rejected the choice")
+            answer = None
+        finally:
+            self._choice_task = None
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+        if answer is None:
+            event.decline()
+        elif isinstance(answer, tuple):
+            event.answer(", ".join(choice.options[index] for index in answer))
+        else:
+            event.answer(choice.options[answer] if isinstance(answer, int) else answer)
 
     async def _failed(self, message: IncomingMessage, why: str) -> None:
         """Tell the sender that its turn failed, so it is not left waiting for an answer that will not come.
@@ -717,6 +777,7 @@ async def serve(options: Options) -> int:
     from zettcode.harness import HarnessUnavailable
     from zettcode.sdk.errors import ConfigurationError, SessionLockedError, SessionNotFoundError, WorkspaceConflictError
     from zettcode.sdk.harnesses import external_backends
+    from zettcode.wire import HARNESS_CLAUDE_CODE
 
     if options.parent_session_id is not None and not SESSION_ID.fullmatch(options.parent_session_id):
         return _failed("--parent-session-id needs an exact session id")
@@ -732,6 +793,9 @@ async def serve(options: Options) -> int:
                 options.compact_percent,
                 options.plugin_arguments,
                 options.plugin_state,
+                supports_auto=(
+                    options.harness == HARNESS_CLAUDE_CODE and backend.descriptor.capabilities.operator_approval
+                ),
             )
             if options.session is not None:
                 if not backend.descriptor.capabilities.resume:
@@ -747,6 +811,8 @@ async def serve(options: Options) -> int:
         return await serve_external(options, harness)
     if options.harness != "zettcode":
         return _failed(f"unsupported daemon harness: {options.harness!r}")
+    if options.permission == "auto":
+        return _failed("--permission auto is only available for Claude Code daemons")
     try:
         client = _client(options)
     except (ConfigurationError, SessionLockedError, SessionNotFoundError, WorkspaceConflictError) as error:
@@ -785,9 +851,8 @@ def _client(options: Options) -> Client:
       is no reader here to approve a command, so ``ask`` is refused before a daemon is made: it would only make
       every command fail.
     * ``sessions_enabled=True`` — being messaged is what a daemon is for; without the broker it can do nothing.
-    * ``ask_user_enabled=False`` — the ``ask_user`` tool is not offered at all. Declining the question would work
-      too, but it would cost the model a turn and teach it that its reader is unavailable, which is not the truth:
-      it has no reader.
+    * ``ask_user_enabled=True`` — questions go through the broker to the terminal inbox. Without a listener,
+      the question is declined.
     * ``system_prompt=options.system_prompt`` — the role ``daemon spawn --system`` gave it, or nothing. It belongs to
       the process: a session resumed by hand runs with the usual prompt, which is why `daemon list` records it.
     * ``compact_percent=options.compact_percent`` — an optional process-only threshold; omitted uses the model's own.
@@ -807,7 +872,7 @@ def _client(options: Options) -> Client:
         permission=options.permission,
         system_prompt=options.system_prompt,
         sessions_enabled=True,
-        ask_user_enabled=False,
+        ask_user_enabled=True,
         shared=shared,
     )
 

@@ -119,6 +119,7 @@ class ShellCommands(CommandProvider):
                 self.pet,
                 when_busy="now",
             ),
+            Command("/inbox", "read and handle items in your local inbox", "app", self.inbox, when_busy="now"),
             Command(
                 "/statusline",
                 "choose which parts of the header and status line show: /statusline opens a panel",
@@ -291,6 +292,12 @@ class ShellCommands(CommandProvider):
         if unwritten is not None:
             return unwritten
         return f"{what} will not be remembered: {error}" if applied else f"{what} is not saved: {error}"
+
+    async def inbox(self, context: CommandContext) -> CommandResult:
+        """Open the operator inbox without sending its contents to the conversation."""
+        if context.argument:
+            raise ValueError("Usage: /inbox")
+        return CommandResult(widget=await self.shell.operator_inbox_page())
 
     async def statusline(self, context: CommandContext) -> CommandResult:
         """Hide or show parts from the words it takes, or open the panel with a switch for each part.

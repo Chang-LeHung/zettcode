@@ -16,6 +16,7 @@ async def read_external_turn(
     turn: int,
     *,
     on_event: Callable[[AssistantText | ToolCall | ToolOutcome], None] | None = None,
+    on_terminal: Callable[[], None] | None = None,
 ) -> TurnEnd:
     """Record visible events and return the terminal event only after validating the stream has ended.
 
@@ -28,6 +29,8 @@ async def read_external_turn(
             raise RuntimeError("external harness emitted an event after its terminal result")
         if isinstance(event, TurnEnd):
             end = event
+            if on_terminal is not None:
+                on_terminal()
             continue
         if isinstance(event, AssistantText):
             history.append(turn, "assistant", text=event.text)

@@ -1,0 +1,168 @@
+"""Structured option selection over the real broker socket."""
+
+from __future__ import annotations
+
+import asyncio
+from uuid import uuid4
+
+from broker_helpers import Host, RawPeer, client_for, eventually, reason, session
+from zettcode.broker.choices import Choice
+
+
+async def test_first_valid_selection_is_bound_to_owner_and_request(tmp_path):
+    host = Host(tmp_path / "broker")
+    broker = await host.start()
+    owner = client_for(host.directory)
+    owner.set_session(session("daemon"))
+    first = await RawPeer.connect(broker.port, token=host.token)
+    second = await RawPeer.connect(broker.port, token=host.token)
+    outsider = await RawPeer.connect(broker.port, token=host.token)
+    await owner.start()
+    try:
+        assert await owner.wait_connected(2) and await owner.wait_registered(2)
+        choice = Choice("daemon", str(uuid4()), "Select a color", "Choose one", ("red", "blue"))
+        assert await owner.request_choice(choice) is None
+        assert (await first.call("choice_subscribe"))["op"] == "done"
+        task = asyncio.create_task(owner.request_choice(choice))
+        await eventually(lambda: first.pushes("choice_open"))
+        assert (await second.call("choice_subscribe"))["op"] == "done"  # Late subscriber sees pending choice.
+        assert first.pushes("choice_open") == second.pushes("choice_open") == [choice.line()]
+        assert not outsider.pushes("choice_open") and not task.done()
+        dest = {"session_id": choice.session_id, "id": choice.id}
+        assert reason(await outsider.call("choice_answer", **dest, selection=0)) == "gone"
+        assert reason(await first.call("choice_answer", **dest, selection=True)) == "invalid"
+        assert reason(await first.call("choice_answer", **dest, selection=2)) == "invalid"
+        assert reason(await first.call("choice_answer", **dest, text="red")) == "invalid"
+        assert reason(await first.call("choice_answer", session_id="unknown", id=choice.id, selection=0)) == "gone"
+        assert reason(await first.call("choice_answer", session_id="daemon", id=str(uuid4()), selection=0)) == "gone"
+        assert (await second.call("choice_answer", **dest, selection=1))["op"] == "done"
+        assert reason(await first.call("choice_answer", **dest, selection=0)) == "gone"
+        assert await asyncio.wait_for(task, 2) == 1
+        assert first.pushes("choice_close") == [{"op": "choice_close", **dest}]
+        assert not broker.hub.history(None, {"a": "daemon", "b": "daemon"})["messages"]
+    finally:
+        await first.close()
+        await second.close()
+        await outsider.close()
+        await owner.close()
+        await host.stop()
+
+
+async def test_multiple_indices_are_distinct_bounded_and_first_answer_wins(tmp_path):
+    host = Host(tmp_path / "broker")
+    broker = await host.start()
+    owner = client_for(host.directory)
+    owner.set_session(session("daemon"))
+    viewer = await RawPeer.connect(broker.port, token=host.token)
+    await owner.start()
+    try:
+        assert await owner.wait_connected(2) and await owner.wait_registered(2)
+        assert (await viewer.call("choice_subscribe"))["op"] == "done"
+        choice = Choice("daemon", str(uuid4()), "Question", "Which ones?", ("Red", "Blue"), True, multiple=True)
+        assert Choice.parse("daemon", {**choice.line(), "multiple": 1}) is None
+        assert Choice.parse("daemon", {**choice.line(), "options": []}) is None
+        approval = {**choice.line(), "approval": True, "options": ["Deny", "Allow once"], "allow_text": False}
+        assert Choice.parse("daemon", approval) is None
+        single = Choice.parse("daemon", {**approval, "multiple": False})
+        assert single is not None and single.parse_answer({"selections": [1]}) is None
+        assert single.parse_answer({"selection": 1, "selections": [1]}) is None
+
+        task = asyncio.create_task(owner.request_choice(choice))
+        await eventually(lambda: viewer.pushes("choice_open"))
+        assert viewer.pushes("choice_open") == [choice.line()]
+        dest = {"session_id": choice.session_id, "id": choice.id}
+        for fields in (
+            {"selection": 1},
+            {"selections": 1},
+            {"selections": []},
+            {"selections": [True]},
+            {"selections": [1.0]},
+            {"selections": [[1]]},
+            {"selections": [0, 0]},
+            {"selections": [2]},
+            {"selections": [-1]},
+            {"selections": [1], "selection": 1},
+            {"selections": [1], "text": "both"},
+        ):
+            assert reason(await viewer.call("choice_answer", **dest, **fields)) == "invalid"
+            assert not task.done()
+        assert (await viewer.call("choice_answer", **dest, selections=[1, 0]))["op"] == "done"
+        assert await asyncio.wait_for(task, 2) == (1, 0)
+        assert reason(await viewer.call("choice_answer", **dest, text="too late")) == "gone"
+    finally:
+        await viewer.close()
+        await owner.close()
+        await host.stop()
+
+
+async def test_literal_text_only_resolves_after_a_valid_answer(tmp_path):
+    host = Host(tmp_path / "broker")
+    broker = await host.start()
+    owner = client_for(host.directory)
+    owner.set_session(session("daemon"))
+    viewer = await RawPeer.connect(broker.port, token=host.token)
+    await owner.start()
+    try:
+        assert await owner.wait_connected(2) and await owner.wait_registered(2)
+        assert (await viewer.call("choice_subscribe"))["op"] == "done"
+        choice = Choice("daemon", str(uuid4()), "Question", "What name?", (), allow_text=True)
+        assert Choice.parse("daemon", {**choice.line(), "allow_text": 1}) is None
+        assert Choice.parse("daemon", {**choice.line(), "allow_text": False}) is None
+        task = asyncio.create_task(owner.request_choice(choice))
+        await eventually(lambda: viewer.pushes("choice_open"))
+        dest = {"session_id": choice.session_id, "id": choice.id}
+        for fields in (
+            {},
+            {"selection": 0},
+            {"text": ""},
+            {"text": "\n \t"},
+            {"text": 42},
+            {"text": "x" * 4097},
+            {"text": "\x1b x"},
+            {"text": "yes", "selection": None},
+        ):
+            assert reason(await viewer.call("choice_answer", **dest, **fields)) == "invalid"
+            assert not task.done()
+        answer = "  literal $text\nwith Unicode 猫  "
+        assert (await viewer.call("choice_answer", **dest, text=answer))["op"] == "done"
+        assert await asyncio.wait_for(task, 2) == answer
+        assert reason(await viewer.call("choice_answer", **dest, text="another")) == "gone"
+    finally:
+        await viewer.close()
+        await owner.close()
+        await host.stop()
+
+
+async def test_withdrawal_and_last_subscriber_disconnect_end_live_choice(tmp_path):
+    host = Host(tmp_path / "broker")
+    broker = await host.start()
+    owner = client_for(host.directory)
+    owner.set_session(session("daemon"))
+    first = await RawPeer.connect(broker.port, token=host.token)
+    second = await RawPeer.connect(broker.port, token=host.token)
+    await owner.start()
+    try:
+        assert await owner.wait_connected(2) and await owner.wait_registered(2)
+        for viewer in (first, second):
+            assert (await viewer.call("choice_subscribe"))["op"] == "done"
+        choice = Choice("daemon", str(uuid4()), "Title", "Body", ("A", "B"))
+        task = asyncio.create_task(owner.request_choice(choice))
+        await eventually(lambda: second.pushes("choice_open"))
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        await eventually(lambda: second.pushes("choice_close"))
+        assert reason(await first.call("choice_answer", session_id="daemon", id=choice.id, selection=0)) == "gone"
+
+        choice = Choice("daemon", str(uuid4()), "Title", "Body", ("A", "B"))
+        task = asyncio.create_task(owner.request_choice(choice))
+        await eventually(lambda: len(first.pushes("choice_open")) == 2)
+        await first.close()
+        await eventually(lambda: sum(viewer.choosing for viewer in broker.hub.sessions.values()) == 1)
+        assert not task.done()
+        await second.close()
+        assert await asyncio.wait_for(task, 2) is None
+    finally:
+        await first.close()
+        await second.close()
+        await owner.close()
+        await host.stop()

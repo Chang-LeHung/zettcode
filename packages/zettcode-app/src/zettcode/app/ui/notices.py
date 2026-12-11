@@ -8,9 +8,12 @@ screen, the status line, and the transcript.
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING
 
+from zettcode.harness import ApprovalCapability, ApprovalDecision, ApprovalRequest
 from zettcode.plugin_api.commands import CommandUi
 from zettcode.sdk.types import Usage
 from zettcode.tui import Anchor, Overlay, OverlaySlot, Screen, Toast
@@ -89,6 +92,50 @@ class NoticesMixin(CommandUi, ShellState):
             elif choice is ApprovalChoice.RUN_AUTO:
                 self.change_permission("full")
         self.app.invalidate()
+
+    async def _foreground_approval(
+        self,
+        harness: str,
+        request: ApprovalRequest,
+        capability: ApprovalCapability,
+        *,
+        is_current: Callable[[], bool],
+    ) -> ApprovalDecision:
+        """Suspend one vendor escalation without emitting a native permission answer."""
+        from .widgets.harness_approval_page import HarnessApprovalPage
+
+        tui = self.app
+
+        def live() -> bool:
+            return self.app is tui and tui.presenting and is_current()
+
+        def top_interactive() -> Screen:
+            return next(screen for screen in reversed(tui.screens) if screen.interactive)
+
+        if not live():
+            return ApprovalDecision.DENY
+        if top_interactive() is not tui.screens.base:
+            self.transcript.notice("External approval denied because another panel is open.")
+            return ApprovalDecision.DENY
+        answer: asyncio.Future[ApprovalDecision] = asyncio.get_running_loop().create_future()
+
+        def respond(decision: ApprovalDecision) -> None:
+            if not answer.done():
+                answer.set_result(decision if live() and top_interactive() is screen else ApprovalDecision.DENY)
+
+        page = HarnessApprovalPage(harness, request, capability, on_answer=respond)
+        screen = Screen(page, name=PAGE_SCREEN, modal=True)
+        try:
+            tui.push_screen(screen)
+            decision = await answer
+            return decision if live() and top_interactive() is screen else ApprovalDecision.DENY
+        finally:
+            answer.cancel()
+            if top_interactive() is screen:
+                while tui.screens.top is not screen and tui.screens.top.name == TOAST_SCREEN:
+                    tui.pop_screen()
+                if tui.screens.top is screen:
+                    tui.pop_screen()
 
     # -- questions from the model -------------------------------------------
     def _ask_requested(self, question: QuestionAsked) -> None:

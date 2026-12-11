@@ -349,7 +349,6 @@ def _session_table(data: HubData) -> Table:
     retitled session changes, and the mark follows the value (see :meth:`HubPage._place_of`). A peer the broker has
     not given an id yet falls back to the handle, which is all there is to know it by.
     """
-    show_type = any(external_harness_title(peer.harness) for peer in data.peers)
     rows = [
         (
             peer.session_id or peer.handle,
@@ -365,18 +364,20 @@ def _session_table(data: HubData) -> Table:
                 _duration(peer.started_at, data.now),
                 _ago(peer.activity, data.now),
                 truncate(peer.title or "untitled", TABLE_TITLE_WIDTH),
-                *((_peer_type(peer),) if show_type else ()),
+                _peer_type(peer),
                 peer.workspace,
             ),
-            f"{peer.handle} {peer.title} {peer.session_id} {_peer_type(peer) if show_type else ''}",
+            f"{peer.handle} {peer.title} {peer.session_id} {_peer_type(peer)}",
         )
         for peer in sorted(data.peers, key=lambda peer: peer.activity, reverse=True)
     ]
-    return _table(("NAME", "STATE", "UPTIME", "LAST", "TITLE", *(("TYPE",) if show_type else ()), "WORKSPACE"), rows)
+    return _table(("NAME", "STATE", "UPTIME", "LAST", "TITLE", "HARNESS", "WORKSPACE"), rows)
 
 
 def _peer_type(peer: Peer) -> str:
-    return external_harness_title(peer.harness) or ("External" if peer.kind == "external" else "ZettCode")
+    if peer.harness != HARNESS_ZETTCODE:
+        return external_harness_title(peer.harness) or peer.harness
+    return "External" if peer.kind == "external" else "ZettCode"
 
 
 def _daemon_table(data: HubData) -> Table:
@@ -396,7 +397,6 @@ def _history_table(data: HubData) -> Table:
 
 
 def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Table:
-    show_type = any(external_harness_title(daemon.harness) for daemon in items)
     rows = []
     for daemon in sorted(items, key=lambda daemon: daemon.activity, reverse=True):
         # No process is one word, whether it was a daemon that was stopped or a session that was only stored: the
@@ -404,7 +404,11 @@ def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Tab
         state = OFFLINE if daemon.status in STARTABLE else hub_graph.state_of(daemon.status, "")
         # The state word already says working or idle or offline; the daemon's own word follows only when it says more.
         said = state if daemon.status in (state, "dead") else f"{state} ({daemon.status})"
-        runtime = external_harness_title(daemon.harness) or "ZettCode"
+        runtime = (
+            "ZettCode"
+            if daemon.harness == HARNESS_ZETTCODE
+            else external_harness_title(daemon.harness) or daemon.harness
+        )
         rows.append(
             (
                 daemon.session_id,
@@ -416,10 +420,10 @@ def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Tab
                     _ago(daemon.activity, data.now),
                     truncate(daemon.title or "untitled", TABLE_TITLE_WIDTH),
                     daemon.model or "no model",
-                    *((runtime,) if show_type else ()),
+                    runtime,
                     daemon.workspace,
                 ),
-                f"{daemon.label} {daemon.name} {daemon.title} {daemon.session_id} {runtime if show_type else ''}",
+                f"{daemon.label} {daemon.name} {daemon.title} {daemon.session_id} {runtime}",
             )
         )
     titles = (
@@ -429,7 +433,7 @@ def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Tab
         "LAST",
         "TITLE",
         "MODEL",
-        *(("TYPE",) if show_type else ()),
+        "HARNESS",
         "WORKSPACE",
     )
     table = _table(titles, rows)
@@ -892,6 +896,9 @@ class HubPage(ListPage):
             )
             if (key in ("up", "page_up") or wheel_up) and history.view.top == 0 and history.older is not None:
                 history.load()
+                return True
+            # Capture before the shell's Ctrl-C binding can close the page or copy the live transcript.
+            if history.transcript_key(key, host):
                 return True
             # Let the real transcript receive navigation and pointer events, not the Hub table.
             return key in ("enter", "tab", "backtab", "d", "s", "t", "h")
