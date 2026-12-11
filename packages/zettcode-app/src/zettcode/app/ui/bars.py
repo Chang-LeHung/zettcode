@@ -19,7 +19,7 @@ from zettcode.plugin_api.state import (
     UiSide,
 )
 from zettcode.presenters.labels import shortcut_slot
-from zettcode.presenters.statusline import Row
+from zettcode.presenters.statusline import Row, StatusRow
 from zettcode.tui import HEADER, SEPARATOR, Span, Style, TextLine
 from zettcode.tui.render import blend, display_width
 from zettcode.wording import UNTITLED_SESSION
@@ -214,22 +214,24 @@ class BarsMixin(ShellState):
         return heat_colour(theme, heat)
 
     def _status_left(self) -> TextLine:
-        """Return the status line's left side, whatever the plugins put there.
+        """Preview the status line for the current terminal size."""
+        return self._fit_status_left(self.app.width - self._status_right().width - STATUS_GAP)
 
-        The keys on the right win a narrow row and the left is cut from its end, which is where ``ctx`` stands:
-        the figure that says how near the window is to full would be the first thing a narrow terminal lost. So
-        when the side does not fit, the counters that matter least are left out whole — the speed, then the
-        cache share, then the tokens — and the end of the side is only cut when nothing more can be spared.
-        """
+    def _fit_status_left(self, room: int) -> TextLine:
+        """Give up the context count before dropping speed, cache share, or token counters."""
         line = self._side("status", "left")
-        room = self.app.width - self._status_right().width - STATUS_GAP
-        spared: tuple[str, ...] = ()
-        for name in SPARED_FIRST:
-            if line.width <= room:
-                break
-            spared = (*spared, name)
+        if line.width <= room:
+            return line
+        short = self._side("status", "left", short_context=True)
+        for count, _ in enumerate(SPARED_FIRST, 1):
+            if short.width <= room:
+                return short
+            spared = SPARED_FIRST[:count]
             line = self._side("status", "left", spare=spared)
-        return line
+            if line.width <= room:
+                return line
+            short = self._side("status", "left", spare=spared, short_context=True)
+        return short
 
     def _status_right(self) -> TextLine:
         """Show one shortcut at a time in the status line's existing keys slot."""
@@ -237,7 +239,13 @@ class BarsMixin(ShellState):
         return self._side("status", "right", shortcut=shortcut)
 
     def _side(
-        self, region: UiRegion, side: UiSide, spare: tuple[str, ...] = (), *, shortcut: str | None = None
+        self,
+        region: UiRegion,
+        side: UiSide,
+        spare: tuple[str, ...] = (),
+        *,
+        shortcut: str | None = None,
+        short_context: bool = False,
     ) -> TextLine:
         """Paint one side of one row from the segments the plugins registered.
 
@@ -268,7 +276,9 @@ class BarsMixin(ShellState):
             if isinstance(value, tuple):
                 value, overrides = value
             if isinstance(value, Row):
-                if shortcut is None:
+                if short_context and isinstance(value, StatusRow):
+                    value = value.text_without_context_count(hidden)
+                elif shortcut is None:
                     value = value.text(hidden)
                 else:
                     pieces = value.shown(hidden if shortcut else (*hidden, "keys"))

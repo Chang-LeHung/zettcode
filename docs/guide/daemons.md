@@ -212,7 +212,12 @@ has a conversation, it can be restarted there. Only `kill` and `delete` remove t
 ![The /hub page on the Daemons tab: three daemons with their state and current-turn duration, uptime, last activity, title, model and workspace, and the keys that act on the marked row](/screens/hub.svg)
 
 In `/hub`, press `Tab` to move through Graph, Sessions, Daemons, Children, and History. **Children** shows only
-daemons explicitly linked to the current session via `--parent-session-id`, including stopped daemons.
+daemons explicitly linked to the current session via `--parent-session-id`, including stopped daemons. Their `CTX`
+column shows the latest measured context size in tokens. It also shows a percentage when the recorded model window
+is larger than that count. If the columns do not fit, use `[` / `]` or `Shift` + mouse wheel over the table to reveal
+more columns without moving the selection. `Alt+←` / `Alt+→` also work when the terminal reports them. The name stays
+on the left; unmodified arrow keys keep their usual behavior. On any table tab, press `i` to read the selected row's
+full name, title, workspace path, and other details. Scroll to read longer values, and press `Esc` to return.
 
 | Key | On the Daemons and Children tabs |
 | --- | --- |

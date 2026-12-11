@@ -34,6 +34,7 @@ __all__ = [
     "Row",
     "compact_tokens",
     "context_share",
+    "context_size",
     "context_text",
     "is_part",
     "unknown",
@@ -68,6 +69,17 @@ def usage_text(snapshot: Usage) -> str:
     return "  " + f" {SEPARATOR} ".join(parts.values()) if parts else ""
 
 
+class StatusRow(Row):
+    """Built-in status row with a width-saving alternative for the context part."""
+
+    def text_without_context_count(self, hidden: tuple[str, ...]) -> str:
+        pieces = self.shown(hidden)
+        if not pieces:
+            return ""
+        words = (glue + (part.text.partition(" (")[0] if part.name == "ctx" else part.text) for glue, part in pieces)
+        return "".join(words) + self.trail
+
+
 def context_share(snapshot: Usage, window: int) -> str:
     """Render how much of the model's window the newest request filled, as ``ctx 34.0%``.
 
@@ -75,8 +87,20 @@ def context_share(snapshot: Usage, window: int) -> str:
     """
     if not snapshot.requests or window < 1 or snapshot.context_tokens < 1:
         return ""
-    share = min(100.0, snapshot.context_tokens * 100 / window)
-    return f"ctx {share:.1f}%"
+    tokens = snapshot.context_tokens
+    share = min(100.0, tokens * 100 / window)
+    return f"ctx {share:.1f}% ({compact_tokens(tokens)})"
+
+
+def context_size(tokens: int | None, window: int | None) -> str:
+    """Show a daemon's count and its share only when its recorded window is larger than the count."""
+    if tokens is None or tokens < 1:
+        return ""
+    length = compact_tokens(tokens)
+    # Like `daemon ls`: a stale or provider-inaccurate window does not imply a measured 100% share.
+    if window is None or tokens >= window:
+        return length
+    return f"{tokens * 100 / window:.1f}% ({length})"
 
 
 def context_text(snapshot: Usage, window: int) -> str:

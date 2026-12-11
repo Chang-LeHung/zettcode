@@ -29,7 +29,8 @@ from zettcode.config_edit import ConfigEditError, set_statusline
 from zettcode.engine.extensions.usage import USAGE_EVENT_NAME, UsageSnapshot
 from zettcode.presenters import labels
 from zettcode.presenters.statusline import NAMES, Part, Row, unknown
-from zettcode.tui import OPTION, TuiApp
+from zettcode.tui import OPTION, Canvas, Rect, TuiApp
+from zettcode.tui.render import display_width
 
 MODEL = '[[models]]\nmodel = "m"\ntoken = "t"\n'
 
@@ -240,7 +241,7 @@ async def test_a_narrow_status_line_spares_the_counters_before_it_loses_the_cont
 
     narrow = app._status_left().text
     assert "ctx 50.0%" in narrow and "tok/s" not in narrow, "the speed goes first"
-    assert narrow.rstrip().endswith("ctx 50.0%"), "and the share is not the end that is cut"
+    assert narrow.rstrip().endswith("ctx 50.0% (64.0k)"), "and the share is not the end that is cut"
 
     app.app.resize(36, 14)
     tight = app._status_left().text
@@ -249,6 +250,24 @@ async def test_a_narrow_status_line_spares_the_counters_before_it_loses_the_cont
     app.app.resize(200, 14)
     wide = app._status_left().text
     assert all(part in wide for part in ("\u219122.0k", "77.3% cached", "100 tok/s", "ctx 50.0%"))
+
+
+async def test_the_context_count_is_dropped_before_metrics_on_a_narrow_canvas(config_file):
+    app = build_app()
+    app.app.resize(200, 14)
+    await _measured(app)
+    assert app._status_left().text.endswith("ctx 50.0% (64.0k)")
+    full_left = app._status_left().text
+    left = full_left.removesuffix(" (64.0k)")
+    right = app._status_right().text
+    width = display_width(left + "  " + right) + 3  # enough to start, but not finish, the count
+    app.status.layout(Rect(0, 0, 200, 1))
+    canvas = Canvas(width, 1)
+    app.status.render(canvas)
+    painted = "".join(cell.character for cell in canvas.cells[0])
+    assert painted == left + " " * 5 + right
+    assert "100 tok/s" in painted and "77.3% cached" in painted and "↑22.0k" in painted
+    assert "(" not in painted and "…" not in painted
 
 
 async def test_hiding_the_tokens_leaves_the_cache_share_joined_to_nothing_dangling(config_file):

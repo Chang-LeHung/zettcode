@@ -16,7 +16,7 @@ from pathlib import Path, PurePath
 from zettcode.tui import ARROW_DOWN, ARROW_UP, ELLIPSIS, HEADER, OPTION, STATUS
 from zettcode.tui.render import display_width
 
-from .statusline import TURN_PARTS, Row
+from .statusline import TURN_PARTS, Row, StatusRow
 
 
 def shortcut_choices(*, jump: bool = True, exit_available: bool = True, interrupt: str = "") -> tuple[str, ...]:
@@ -218,7 +218,7 @@ def status_left(
         speed: The generation speed, as it reads.
         ctx: How full the context window is, as it reads.
     """
-    row = Row(lead="  ")
+    row = StatusRow(lead="  ")
     row.add("state", "The activity icon and what is happening: ready, thinking, a tool running", f"{icon} {label}")
     row.add(
         "mode",

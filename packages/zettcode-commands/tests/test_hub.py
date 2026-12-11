@@ -1539,7 +1539,7 @@ def test_the_stamp_uses_only_the_space_after_all_five_tabs():
     assert first_width(f"read 23 ms {named}") == 143, "names, with the unit on every step"
     assert tab_line(80).endswith("read 23 ms"), "at 80 columns: the total alone"
     assert "12:34:56" in tab_line(170) and tab_line(170).index("read") > tab_line(170).index("Daemons")
-    assert "read" not in tab_line(44) and "Daemons" in tab_line(44), "too narrow for any: left out, not cut"
+    assert tab_line(44).split() == ["Hub", "Graph"], "only the active tab fits; the read stamp is left out"
 
 
 def test_a_page_drops_steps_it_has_no_letter_for_to_three_characters_and_a_total_without_steps_is_still_shown():
@@ -1594,6 +1594,8 @@ def test_the_tables_have_titles_lined_up_with_their_columns():
                     workspace="/work",
                     title="the-daemon-title",
                     activity=NOW - 60,
+                    context_tokens=16_000,
+                    context_window=128_000,
                 ),
             ),
         ),
@@ -1613,7 +1615,8 @@ def test_the_tables_have_titles_lined_up_with_their_columns():
 
     opened._show(DAEMONS)
     rows = _rendered(opened, 110, 24)
-    assert rows[3].split() == ["NAME", "STATE", "UPTIME", "LAST", "TITLE", "MODEL", "HARNESS", "WORKSPACE"]
+    assert rows[3].split() == ["NAME", "STATE", "CTX", "UPTIME", "LAST", "TITLE", "MODEL", "HARNESS", "WORKSPACE"]
+    assert rows[3].index("CTX") == rows[4].index("12.5% (16.0k)")
     assert rows[3].index("HARNESS") == rows[4].index("ZettCode")
     assert rows[3].index("LAST") == rows[4].index("1m ago")
     assert rows[3].index("TITLE") == rows[4].index("the-daemon-title")
@@ -1737,15 +1740,152 @@ def test_a_long_title_is_cut_so_the_other_columns_keep_their_room():
         if width == 110:
             assert rows[3].index("WORKSPACE") == rows[4].index("/work")
         else:
-            # The harness is shown before the workspace when the right edge is clipped.
-            assert "ZettCod" in rows[4]
+            assert "[ / ] cols" in rows[-1] and "HARNESS" not in rows[3]
         assert "\u2026" in rows[4]
 
     assert opened.table.widths[4] <= TABLE_TITLE_WIDTH, "the title column itself is capped"
     for width in (40, 60):
         rows = _rendered(opened, width, 24)
         assert "NAME" in rows[3] and "STATE" in rows[3], "the first columns survive a narrow page"
-        assert "\u2026" in rows[4]
+        assert "[ / ] cols" in rows[-1] and "WORKSPACE" not in rows[3]
+
+
+def test_narrow_hub_scrolls_columns_without_moving_the_mark_or_switching_tabs():
+    from zettcode.tui.testing import Harness
+
+    opened = HubPage(
+        data(daemons=(Daemon("id", "很长的名称" * 12, "idle", workspace="/work/末尾", model="test-model"),)),
+        on_close=lambda: None,
+    )
+    opened._show(DAEMONS)
+    drive = Harness(app=TuiApp(opened, width=48, height=12))
+    initial = drive.text().splitlines()
+    assert "Daemons" in initial[1]
+    assert "NAME" in initial[3] and "STATE" in initial[3] and "[ / ] cols" in initial[-1]
+    mark = opened.list.current
+    assert drive.press("f", alt=True)  # ESC f is Option+Right in some macOS terminals.
+    assert "STATE" not in drive.text().splitlines()[3]
+    assert drive.press("b", alt=True)
+    assert "STATE" in drive.text().splitlines()[3]
+    for _ in range(12):
+        drive.write("]")
+    rows = drive.text().splitlines()
+    assert "WORKSPACE" in rows[3] and "/work/末尾" in rows[4]
+    assert "很长" in rows[4] and opened.tab == DAEMONS and opened.list.current is mark
+    drive.press("right")
+    drive.press("left")
+    assert "WORKSPACE" in drive.text().splitlines()[3], "each tab remembers its position"
+    for _ in range(12):
+        drive.press("alt_left")
+    assert "STATE" in drive.text().splitlines()[3]
+
+
+@pytest.mark.parametrize("width", [34, 110])
+def test_short_names_reserve_the_same_columns_as_the_name_heading(width):
+    opened = HubPage(
+        data(peers=(Peer("名", "first", "idle", "/work"), Peer("a", "second", "idle", "/work"))),
+        on_close=lambda: None,
+    )
+    opened._show(SESSIONS)
+
+    rows = _rendered(opened, width, 12)
+    assert rows[3].index("STATE") == rows[4].index("●") == rows[5].index("●") == rows[3].index("NAME") + 6
+
+
+@pytest.mark.parametrize("tab", [SESSIONS, DAEMONS, CHILDREN, HISTORY])
+def test_marked_row_details_wrap_full_fields_and_return_to_the_same_row(tab):
+    from zettcode.tui.testing import Harness
+
+    name, title, workspace = "名称" * 25, "*literal-title*" * 8, "/work/" + "long-directory/" * 10 + "末尾"
+    peer = Peer(name, title, "idle", workspace, session_id="marked")
+    daemon = Daemon("marked", name, "dead", workspace=workspace, title=title, parent_session_id="me")
+    actions = []
+    opened = HubPage(
+        data(peers=(Peer("other", "", "idle", ""), peer), daemons=(daemon,), stored=(daemon,), me_id="me"),
+        on_close=lambda: None,
+        on_start=actions.append,
+    )
+    opened._show(tab)
+    opened.list.select(1 if tab == SESSIONS else 0)
+    mark = opened.list.current
+    drive = Harness(opened, width=35, height=10)
+    assert "Tab tabs · i info" in drive.text()
+    assert drive.write("i")
+    first = drive.text()
+    assert "Row details" in first and "Name: 名称" in first
+    seen = set(first.splitlines())
+    for _ in range(50):
+        drive.press("down")
+        seen.update(drive.text().splitlines())
+    assert any("*literal-title*" in line for line in seen), "show the title literally, not as Markdown"
+    assert any("末尾" in line for line in seen), "the end of the oversized path can be read"
+    assert any("Session ID: marked" in line for line in seen)
+    drive.press("enter")
+    assert not actions
+    assert drive.press("escape")
+    assert drive.focused_widget() is opened.list
+    assert opened.tab == tab and opened.list.current is mark
+
+
+@pytest.mark.parametrize("window", [None, 0, -1, 64_000, 32_000])
+def test_daemon_context_with_no_larger_window_shows_only_the_count(window):
+    opened = HubPage(
+        data(daemons=(Daemon("id", "worker", "idle", context_tokens=64_000, context_window=window),)),
+        on_close=lambda: None,
+    )
+    opened._show(DAEMONS)
+
+    rows = _rendered(opened, 110, 12)
+    assert rows[4].index("64.0k") == rows[3].index("CTX")
+    assert "%" not in rows[4]
+
+
+def test_daemon_context_aligns_percent_and_token_counts_and_uptime_shows_days():
+    opened = HubPage(
+        data(
+            daemons=(
+                Daemon("one", "one", "idle", context_tokens=9_000, context_window=1_000_000, started_at=NOW - 861_600),
+                Daemon("two", "two", "idle", context_tokens=267_600, context_window=1_000_000),
+                Daemon("three", "three", "idle", context_tokens=60_000),
+            ),
+        ),
+        on_close=lambda: None,
+    )
+    opened._show(DAEMONS)
+    _, first, second, count_only = _rendered(opened, 110, 12)[3:7]
+    assert first.index("%") == second.index("%")
+    assert first.index("(") == second.index("(")
+    assert first.index("k") == second.index("k") == count_only.index("k")
+    assert "9d 23h 20m" in first
+
+    from zettcode.tui.testing import Harness
+
+    drive = Harness(opened, width=20, height=12)
+    drive.text()
+    drive.write("]")
+    assert "60.0k" in drive.text().splitlines()[6]
+    drive.press("end")
+    drive.write("i")
+    assert "Ctx: 60.0k" in drive.text()
+
+
+def test_table_projection_is_reused_until_table_width_or_offset_changes():
+    opened = page()
+    opened._show(SESSIONS)
+    _rendered(opened, 34, 12)
+    first = opened._column_view()
+    assert first.items is not opened.table.items
+    _rendered(opened, 34, 9)
+    assert opened._column_view() is first
+    assert opened.capture_event(MouseEvent(x=4, y=4, action=MouseAction.SCROLL_DOWN, shift=True), None)
+    scrolled = opened._column_view()
+    assert scrolled is not first and scrolled.first == 1
+    assert opened.list.selected == 0
+    _rendered(opened, 35, 9)
+    resized = opened._column_view()
+    assert resized is not scrolled
+    opened._show(SESSIONS)
+    assert opened._column_view() is not resized
 
 
 def test_a_note_does_not_overwrite_the_titles_and_the_graph_has_none():

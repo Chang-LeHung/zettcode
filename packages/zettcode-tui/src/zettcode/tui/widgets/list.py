@@ -201,18 +201,24 @@ class ListView(Widget):
 
     def render(self, canvas: Canvas) -> None:
         """Scroll the selection into view, then paint the visible rows."""
-        if not self._items or self.rect.height <= 0:
+        column = max((display_width(item.label) for item in self._items), default=0)
+        self.render_rows(canvas, self._items, column=column)
+
+    def render_rows(self, canvas: Canvas, items: Sequence[ListItem], *, column: int) -> None:
+        """Paint a one-to-one display projection of the rows, with a known label column width.
+
+        The original rows still own selection, scrolling, and callbacks.
+        """
+        if not items or self.rect.height <= 0:
             return
         self._ensure_visible()
         theme = self.theme
-        # One column for every label, so descriptions line up down the list
-        # instead of starting wherever each label happens to end.
-        column = max((display_width(item.label) for item in self._items), default=0)
+        aligned = self.MARKER_WIDTH + column + self.COLUMN_GAP
         for row in range(self.rect.height):
             index = self.top + row
-            if index >= len(self._items):
+            if index >= len(items):
                 break
-            item = self._items[index]
+            item = items[index]
             selected = index == self.selected
             marker = self.MARKERS[0] if selected else self.MARKERS[1]
             if item.disabled:
@@ -235,12 +241,9 @@ class ListView(Widget):
                 style = Style(foreground=theme.text, background=theme.surface_alt if self.band else None)
             if selected and self.band:
                 canvas.fill(self.rect.x, self.rect.y + row, self.rect.width, 1, style)
-            aligned = self.MARKER_WIDTH + column + self.COLUMN_GAP
-            room = self.rect.width - aligned
             # Without room for a second column, the description falls back to
             # one space after the label, as it did before the column existed.
-            inline = display_width(marker + item.label) + 1
-            start = aligned if room > 3 else inline
+            start = aligned if self.rect.width - aligned > 3 else display_width(marker + item.label) + 1
             limit = self.rect.width if not item.description else max(0, start - 1)
             label = truncate(marker + item.label, limit)
             canvas.draw_text(self.rect.x, self.rect.y + row, label, style, max_width=self.rect.width)

@@ -310,7 +310,7 @@ class ZettCodeApp(
         self.steering = SteeringQueue()
         self.follow_ups = FollowUpQueue()
         self.header = StatusBar(self._header_left, self._header_right)
-        self.status = StatusBar(self._status_left, self._status_right)
+        self.status = StatusBar(self._status_left, self._status_right, fit_left=self._fit_status_left)
         self.panel = TaskPanel()
         #: The companion over the conversation and the composer, which the reader can drag, choose with ``/pet`` and
         #: switch off in ``/statusline``.

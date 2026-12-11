@@ -37,7 +37,8 @@ contain every word of it, ignoring case. ``Enter`` stops typing and keeps the fi
 ``Esc`` clears it and only then closes the page. Each tab has its own search.
 
 ``Tab``/``Shift-Tab`` and ``Right``/``Left`` change tabs; with a Graph node selected, arrows navigate the graph.
-``r`` reads everything again, and the top right of the
+On tables, ``Alt+Left``/``Alt+Right`` or Shift+wheel reveal more columns while keeping the name in place.
+``i`` opens the marked row's full details. ``r`` reads everything again, and the top right of the
 page says when the last reading was and how long it took. While open it reads live state every five seconds;
 current-turn clocks advance once a second. A working row without a known start shows no invented duration.
 """
@@ -53,11 +54,14 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
+from zettcode.app.ui.shell import PAGE_SCREEN
+from zettcode.app.ui.widgets.document_page import DocumentPage
 from zettcode.commands import hub_graph
 from zettcode.commands.external_history import HistoryView
 from zettcode.commands.hub_graph import Link, Node, Picture
 from zettcode.plugin_api.commands import CommandContext, CommandHost, CommandResult
 from zettcode.plugin_api.plugin import TuiPlugin
+from zettcode.presenters.statusline import context_size
 from zettcode.sdk.harnesses import external_harness_title
 from zettcode.sdk.history import HistorySource
 from zettcode.tui import (
@@ -69,6 +73,7 @@ from zettcode.tui import (
     MouseEvent,
     PasteEvent,
     Rect,
+    Screen,
     TextEvent,
     Theme,
     Widget,
@@ -167,6 +172,8 @@ class Daemon:
     started_at: float | None = None
     parent_session_id: str | None = None
     harness: str = HARNESS_ZETTCODE
+    context_tokens: int | None = None
+    context_window: int | None = None
 
 
 class _ResumeOptions(TypedDict, total=False):
@@ -229,6 +236,8 @@ class Table:
     titles: tuple[str, ...] = ()
     widths: tuple[int, ...] = ()
     finds: tuple[str, ...] = ()
+    cells: tuple[tuple[str, ...], ...] = ()
+    states: tuple[str, ...] = ()
 
     def filtered(self, query: str) -> Table:
         """Return the rows that contain every word of ``query``, ignoring case; the columns keep their widths.
@@ -240,10 +249,27 @@ class Table:
         words = query.lower().split()
         if not words:
             return self
-        kept = [
-            (item, find) for item, find in zip(self.items, self.finds, strict=True) if all(w in find for w in words)
-        ]
-        return Table([item for item, _ in kept], self.titles, self.widths, tuple(find for _, find in kept))
+        kept = [i for i, find in enumerate(self.finds) if all(w in find for w in words)]
+        return Table(
+            [self.items[i] for i in kept],
+            self.titles,
+            self.widths,
+            tuple(self.finds[i] for i in kept),
+            tuple(self.cells[i] for i in kept),
+            tuple(self.states[i] for i in kept),
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class _TableView:
+    table: Table
+    width: int
+    offset: int
+    first: int
+    last: int
+    name: int
+    room: int
+    items: Sequence[ListItem]
 
 
 #: The space between two columns of a table.
@@ -293,7 +319,7 @@ STEP_LETTERS = dict(zip(STEPS, ("p", "d", "s", "g", "b"), strict=True))
 
 
 def _duration(started: float | None, now: float) -> str:
-    """Format a known elapsed clock as hours, minutes and seconds, never infer it from activity."""
+    """Format a known elapsed clock in days, hours, minutes and seconds, without inferring it from activity."""
     if not isinstance(started, (int, float)) or isinstance(started, bool) or started <= 0:
         return NEVER
     try:
@@ -304,7 +330,8 @@ def _duration(started: float | None, now: float) -> str:
         return NEVER
     minutes, seconds = divmod(int(now - clock), 60)
     hours, minutes = divmod(minutes, 60)
-    parts = [f"{value}{unit}" for value, unit in ((hours, "h"), (minutes, "m"), (seconds, "s")) if value]
+    days, hours = divmod(hours, 24)
+    parts = [f"{value}{unit}" for value, unit in ((days, "d"), (hours, "h"), (minutes, "m"), (seconds, "s")) if value]
     return " ".join(parts) or "0s"
 
 
@@ -339,7 +366,9 @@ def _table(titles: tuple[str, ...], rows: Sequence[tuple[str, str, str, tuple[st
             return [(padded[0], hub_graph.colours(theme)[state]), *((text, theme.muted) for text in padded[1:])]
 
         items.append(ListItem(value, name, "".join(padded), parts=parts))
-    return Table(items, titles, widths, tuple(find.lower() for *_, find in rows))
+    return Table(
+        items, titles, widths, tuple(find.lower() for *_, find in rows), tuple(cells), tuple(r[2] for r in rows)
+    )
 
 
 def _session_table(data: HubData) -> Table:
@@ -396,9 +425,27 @@ def _history_table(data: HubData) -> Table:
     return _daemon_rows(data, data.stored, notice=True)
 
 
+def _unpad_context(text: str) -> str:
+    head, sep, count = text.lstrip().partition("(")
+    return head + sep + count.lstrip()
+
+
 def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Table:
     rows = []
-    for daemon in sorted(items, key=lambda daemon: daemon.activity, reverse=True):
+    # Align numeric subfields across the whole table, even while a search hides some rows.
+    contexts = [context_size(daemon.context_tokens, daemon.context_window).partition(" (") for daemon in items]
+    share_width = max((len(head) for head, sep, _ in contexts if sep), default=0)
+    count_width = max((len(tail) - 1 if sep else len(head) for head, sep, tail in contexts), default=0)
+
+    def context_cell(index: int) -> str:
+        head, sep, tail = contexts[index]
+        if not head:
+            return NEVER
+        if sep:
+            return f"{head:>{share_width}} ({tail[:-1]:>{count_width}})"
+        return " " * (share_width + 2 if share_width else 0) + head.rjust(count_width)
+
+    for index, daemon in sorted(enumerate(items), key=lambda row: row[1].activity, reverse=True):
         # No process is one word, whether it was a daemon that was stopped or a session that was only stored: the
         # reader sees the same thing and `Enter` does the same thing, which is what STARTABLE says.
         state = OFFLINE if daemon.status in STARTABLE else hub_graph.state_of(daemon.status, "")
@@ -416,7 +463,14 @@ def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Tab
                 state,
                 (
                     _working(said, daemon.work_started_at, data.now),
-                    *((_duration(daemon.started_at, data.now) if state != OFFLINE else NEVER,) if not notice else ()),
+                    *(
+                        (
+                            context_cell(index),
+                            _duration(daemon.started_at, data.now) if state != OFFLINE else NEVER,
+                        )
+                        if not notice
+                        else ()
+                    ),
                     _ago(daemon.activity, data.now),
                     truncate(daemon.title or "untitled", TABLE_TITLE_WIDTH),
                     daemon.model or "no model",
@@ -429,7 +483,7 @@ def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Tab
     titles = (
         "NAME",
         "STATE",
-        *(("UPTIME",) if not notice else ()),
+        *(("CTX", "UPTIME") if not notice else ()),
         "LAST",
         "TITLE",
         "MODEL",
@@ -441,7 +495,13 @@ def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Tab
         # A row of words, not a session: it cannot be marked, so no key acts on it, and it has no `find`, so no search
         # keeps it. The two lists stay the same length.
         cut = ListItem(None, "\u2026", f"only the newest {OFFLINE_LIMIT} stored sessions were looked at", disabled=True)
-        table = Table([*table.items, cut], table.titles, table.widths, (*table.finds, ""))
+        table = dataclasses.replace(
+            table,
+            items=[*table.items, cut],
+            finds=(*table.finds, ""),
+            cells=(*table.cells, ()),
+            states=(*table.states, ""),
+        )
     return table
 
 
@@ -488,6 +548,7 @@ class HubPage(ListPage):
         self.marked: list[str | None] = [None] * len(TABS)
         #: What was typed after ``/`` on each tab, and whether the reader is still typing it (on the tab in front).
         self.queries = [""] * len(TABS)
+        self._columns = [0] * len(TABS)
         self.searching = False
         #: The node whose lines are kept bright, by key; ``None`` shows every line as it is.
         self.selected: str | None = None
@@ -508,6 +569,7 @@ class HubPage(ListPage):
         self._picture_key: tuple[object, ...] | None = None
         #: The table of the tab in front: its titles are drawn over the list, its widths line them up with the cells.
         self.table = _TABLES[GRAPH](data)
+        self._table_view: _TableView | None = None
         self._reading_at = (bool(data.read_at), data.read_at or data.now)
         #: How many rows the tab in front has before a search keeps some of them, for "3 of 59".
         self.total = 0
@@ -607,21 +669,27 @@ class HubPage(ListPage):
             canvas.draw_text(x, self.rect.y, who, hint, max_width=room)
         canvas.draw_text(x, y, "Hub", heading, max_width=room)
         x += len("Hub") + gap
-        for index, name in enumerate(TABS):
+        compact_tabs = labels_width + len(TABS) > room
+        tabs = ((self.tab, TABS[self.tab]),) if compact_tabs else enumerate(TABS)
+        for index, name in tabs:
             drawn = f" {name} " if index == self.tab else name
             style = open_tab if index == self.tab else heading
-            canvas.draw_text(x, y, drawn, style, max_width=max(0, room - (x - self.rect.x)))
+            canvas.draw_text(x, y, drawn, style, max_width=max(0, self.rect.right - 2 - x))
             x += display_width(drawn) + gap
         # When the page was read and how long it took, at the right end of the tab line and only where it fits.
-        stamp = self._stamp(room - (x - self.rect.x))
+        stamp = "" if compact_tabs else self._stamp(room - (x - self.rect.x))
         if stamp:
             canvas.draw_text(self.rect.right - 2 - display_width(stamp), y, stamp, hint)
+        footer = self.footer
         if self.tab == GRAPH:
             self._draw_graph(canvas, hint, room)
+            footer = self.footer  # drawing the graph can clear its selection
         else:
+            view = self._column_view()
             self._draw_search_and_note(canvas, theme, room)
-            self._draw_titles(canvas, theme)
-            self.list.render(canvas)
+            if view.items and self.table.titles:
+                self.list.render_rows(canvas, view.items, column=view.name)
+                self._draw_titles(canvas, theme, view)
             if self.queries[self.tab] and not self.list.items:
                 canvas.draw_text(
                     self.rect.x + 4,
@@ -629,7 +697,21 @@ class HubPage(ListPage):
                     truncate(f"nothing matches \u201c{self.queries[self.tab]}\u201d", max(0, room - 2)),
                     hint,
                 )
-        canvas.draw_text(self.rect.x + 2, self.rect.bottom - 1, self.footer, hint, max_width=room)
+            if not self.searching:
+                total = len(self.table.widths)
+                if compact_tabs:
+                    footer = (
+                        f"Tab tabs {SEPARATOR} i info {SEPARATOR} [ / ] cols {view.first + 1}–{view.last}/{total}"
+                        if view.first or view.last < total
+                        else f"Tab tabs {SEPARATOR} i info {SEPARATOR} {footer}"
+                    )
+                elif view.first or view.last < total:
+                    footer = (
+                        f"[ / ] cols {view.first + 1}–{view.last}/{total} {SEPARATOR} i details {SEPARATOR} {footer}"
+                    )
+                else:
+                    footer = f"i details {SEPARATOR} {footer}"
+        canvas.draw_text(self.rect.x + 2, self.rect.bottom - 1, footer, hint, max_width=room)
 
     def _draw_search_and_note(self, canvas: Canvas, theme: Theme, room: int) -> None:
         """Draw the one row under the tabs of a table: the search (what is typed, and how many rows it keeps) and the
@@ -661,31 +743,85 @@ class HubPage(ListPage):
         if self.subtitle is not None and left >= 6:
             canvas.draw_text(x + used, y, truncate(self.subtitle, left), notice, max_width=left)
 
-    def _draw_titles(self, canvas: Canvas, theme: Theme) -> None:
-        """Draw the title of each column over the list, lined up with the cells under it.
+    def _column_view(self) -> _TableView:
+        """Reuse the geometry and paint-only rows until the table, width, or offset changes."""
+        table, width, offset = self.table, self.list.rect.width, self._columns[self.tab]
+        view = self._table_view
+        if view is not None and view.table is table and view.width == width and view.offset == offset:
+            return view
+        widths = table.widths
+        room = max(0, width - self.list.MARKER_WIDTH)
+        natural = max(4, max((display_width(item.label) for item in table.items if not item.disabled), default=0))
+        fits = natural + self.list.COLUMN_GAP + sum(widths) + COLUMN_GAP * max(0, len(widths) - 1) <= room
+        first, last, name = 0, len(widths), natural
+        if widths and not fits:
+            name = min(natural, max(4, room // 3))
+        detail = max(0, room - name - self.list.COLUMN_GAP)
+        items = table.items
+        if widths and not fits:
+            first = min(offset, len(widths) - 1)
+            last = first + 1
+            used = widths[first]
+            while last < len(widths) and used + COLUMN_GAP + widths[last] <= detail:
+                used += COLUMN_GAP + widths[last]
+                last += 1
+            items = self._project_rows(first, last, name, detail)
+        view = _TableView(table, width, offset, first, last, name, detail, items)
+        self._table_view = view
+        return view
 
-        The list puts its marker in two columns and the name after it, then every cell after the widest name; the
-        titles follow that, and are left out where the list itself gives up on columns for want of room.
-        """
-        table, items = self.table, self.list.items
-        if not table.titles or not items:
+    def _move_columns(self, direction: int) -> None:
+        view = self._column_view()
+        if view.room <= 3:
             return
+        if direction < 0 and view.first:
+            self._columns[self.tab] = view.first - 1
+        elif direction > 0 and view.last < len(self.table.widths):
+            self._columns[self.tab] = view.first + 1
+        self._repaint()
+
+    def _project_rows(self, first: int, last: int, name: int, room: int) -> list[ListItem]:
+        projected = []
+        for item, cells, state in zip(self.table.items, self.table.cells, self.table.states, strict=True):
+            label = truncate(item.label, name)
+            if item.disabled:
+                projected.append(dataclasses.replace(item, label=label))
+                continue
+            pieces = self._column_pieces(cells, first, last, room) if room > 3 else ()
+
+            def parts(
+                theme: Theme, pieces: tuple[str, ...] = pieces, state: str = state
+            ) -> list[tuple[str, str | None]]:
+                return [
+                    (piece, hub_graph.colours(theme)[state] if first == index == 0 else theme.muted)
+                    for index, piece in enumerate(pieces)
+                ]
+
+            projected.append(dataclasses.replace(item, label=label, description="".join(pieces), parts=parts))
+        return projected
+
+    def _column_pieces(self, cells: tuple[str, ...], first: int, last: int, room: int) -> tuple[str, ...]:
+        pieces = []
+        for index in range(first, last):
+            cell = cells[index]
+            if index == last - 1:
+                if index == first and self.table.titles[index + 1] == "CTX" and display_width(cell) > room:
+                    cell = _unpad_context(cell)
+                pieces.append(truncate(cell, room))
+            else:
+                pieces.append(cell + " " * (self.table.widths[index] - display_width(cell) + COLUMN_GAP))
+        return tuple(pieces)
+
+    def _draw_titles(self, canvas: Canvas, theme: Theme, view: _TableView) -> None:
+        """Draw each title at the same column as the cells under it."""
         style = Style(foreground=theme.subtle, background=theme.surface_alt, bold=True)
-        x, y = self.list.rect.x, self.rect.y + 3
-        name = max(display_width(item.label) for item in items)
-        marker, gap = self.list.MARKER_WIDTH, self.list.COLUMN_GAP
-        name_room = max(0, min(name + gap - 1, self.list.rect.width - marker))
-        canvas.draw_text(x + marker, y, truncate(table.titles[0], name_room), style, max_width=name_room)
-        start = marker + name + gap
-        room = self.list.rect.width - start
-        if room <= 3:
-            return
-        cells = [
-            title + " " * (width - display_width(title) + COLUMN_GAP)
-            for title, width in zip(table.titles[1:], table.widths, strict=True)
-        ]
-        cells[-1] = cells[-1].rstrip()
-        canvas.draw_text(x + start, y, truncate("".join(cells), room), style, max_width=room)
+        x, y = self.list.rect.x + self.list.MARKER_WIDTH, self.rect.y + 3
+        name_room = max(0, min(view.name, self.list.rect.right - x))
+        titles = view.table.titles
+        canvas.draw_text(x, y, truncate(titles[0], name_room), style, max_width=name_room)
+        if view.room > 3:
+            pieces = self._column_pieces(titles[1:], view.first, view.last, view.room)
+            canvas.draw_text(x + view.name + self.list.COLUMN_GAP, y, "".join(pieces), style, max_width=view.room)
 
     def _stamp(self, room: int) -> str:
         """Return the fullest account of the last reading that fits in ``room`` columns, or nothing.
@@ -917,12 +1053,19 @@ class HubPage(ListPage):
             and self.list.rect.contains(event.x, event.y)
         ):
             step = -1 if event.action is MouseAction.SCROLL_UP else 1
+            if event.shift:
+                self._move_columns(step)
+                return True
             rows = self.list.items
             index = self.list.selected + step
             while 0 <= index < len(rows) and rows[index].disabled:
                 index += step
             if 0 <= index < len(rows):
                 self.list.select(index)
+            return True
+        if self.tab != GRAPH and key in ("[", "]", "alt_left", "alt_right", "alt_b", "alt_f"):
+            # macOS terminals may send ESC b/f for Option+arrow rather than a modified arrow.
+            self._move_columns(-1 if key in ("[", "alt_left", "alt_b") else 1)
             return True
         tab_arrows = self.tab != GRAPH or self.selected is None
         if key in ("tab", "backtab") or (tab_arrows and key in ("left", "right")):
@@ -936,6 +1079,9 @@ class HubPage(ListPage):
             return True
         if key == "escape" and self.tab != GRAPH and self.queries[self.tab]:
             self._set_query("")  # a filter is cleared before the page is closed
+            return True
+        if key == "i" and self.tab != GRAPH:
+            self._show_details()
             return True
         if key == "r" and self.on_refresh is not None:
             self.note("refreshing\u2026")
@@ -991,6 +1137,31 @@ class HubPage(ListPage):
                 self.on_stop(chosen.session_id)
             return True
         return super().capture_event(event, host)
+
+    def _show_details(self) -> None:
+        item = self.list.current
+        if self.app is None or item is None or item.disabled:
+            return
+        if self.tab == SESSIONS:
+            peer = next((peer for peer in self.data.peers if (peer.session_id or peer.handle) == item.value), None)
+            title = peer.title if peer is not None else ""
+            session_id = peer.session_id if peer is not None else ""
+        else:
+            daemon = self._daemon()
+            title = daemon.title if daemon is not None else ""
+            session_id = daemon.session_id if daemon is not None else ""
+        titles = self.table.titles
+        values = (item.label, *self.table.cells[self.list.selected])
+        fields = []
+        for key, value in zip(titles, values, strict=True):
+            if key == "TITLE":
+                value = title or "untitled"
+            elif key == "CTX":
+                value = _unpad_context(value)
+            fields.append(f"{key.title()}: {value or NEVER}")
+        fields.append(f"Session ID: {session_id or NEVER}")
+        page = DocumentPage("\n\n".join(fields), title=f"{TABS[self.tab]} · Row details", plain=True)
+        self.app.push_screen(Screen(page, name=PAGE_SCREEN, modal=True))
 
     def _show_history(self) -> None:
         chosen = self._daemon()
@@ -1429,6 +1600,8 @@ class HubCommand(TuiPlugin):
                 started_at=info.started_at,
                 parent_session_id=info.parent_session_id,
                 harness=getattr(info, "harness", HARNESS_ZETTCODE),
+                context_tokens=getattr(info, "context_tokens", None),
+                context_window=getattr(info, "context_window", None),
             )
             for info in await asyncio.to_thread(list_daemons)
         )
