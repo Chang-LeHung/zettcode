@@ -16,8 +16,11 @@ from zettcode.harness import (
     HarnessDescriptor,
     OpenOptions,
     Prompt,
+    QuestionOption,
+    QuestionRequest,
     TurnEnd,
     TurnEvent,
+    UserQuestion,
 )
 from zettcode.sdk import external_session
 from zettcode.sdk.errors import ConfigurationError, SessionLockedError, SessionNotFoundError
@@ -112,6 +115,86 @@ async def test_foreground_approval_refuses_unsupported_or_missing_presenter(setu
     adapter.release.set()
     await session.prompt(Prompt("first"), on_approval=unexpected if presenter else None)
     assert adapter.opened[-1].request_approval is None
+
+
+@pytest.mark.parametrize(
+    "outcome", ["answer", "timeout", "withdraw", "terminal", "partial", "no-capability", "no-presenter"]
+)
+async def test_foreground_questions_are_bound_to_one_turn(setup, monkeypatch, outcome):
+    workspace, adapter = setup
+    adapter.capabilities = replace(adapter.capabilities, user_questions=outcome != "no-capability")
+    descriptor = HarnessDescriptor(adapter.id, adapter.title, adapter.capabilities)
+    monkeypatch.setattr(
+        external_session, "external_backends", lambda: {adapter.id: ExternalBackend(descriptor, lambda: adapter)}
+    )
+    if outcome == "timeout":
+        monkeypatch.setattr(external_session, "_QUESTION_TIMEOUT", 0.01)
+    session = ForegroundSession.create(workspace, adapter.id, "model-a")
+    question = UserQuestion("Heading", "Pick one", (QuestionOption("First"), QuestionOption("Second")))
+    request = QuestionRequest(session.id, "vendor-id", (question, question))
+    started, dismissed = asyncio.Event(), asyncio.Event()
+    replies = []
+    exact = ((1,), "  literal, not a label  ")
+
+    async def present(current):
+        assert current is request
+        started.set()
+        try:
+            if outcome == "answer":
+                return exact
+            if outcome == "partial":
+                return exact[:1]
+            await asyncio.Future()
+        finally:
+            dismissed.set()
+
+    original_open = adapter.open
+
+    @asynccontextmanager
+    async def open_with_questions(options):
+        ask = options.request_question
+        assert options.vendor_managed_tools and options.request_approval is None and not options.operator_approval
+        if outcome in {"no-capability", "no-presenter"}:
+            assert ask is None
+        else:
+            assert ask is not None and await ask(request) is None  # Not active during open.
+        async with original_open(options) as connection:
+            yield connection
+        if ask is not None:
+            assert await ask(replace(request, request_id="after-close")) is None
+            assert dismissed.is_set()
+
+    async def turn(self, prompt):
+        ask = adapter.opened[-1].request_question
+        pending = None
+        if ask is not None:
+            assert await ask(replace(request, session_id="different-session")) is None
+            pending = asyncio.create_task(ask(request))
+            await asyncio.wait_for(started.wait(), 2)
+            assert await ask(request) is None
+            if outcome in {"withdraw", "terminal", "timeout"}:
+                assert await ask(replace(request, request_id="concurrent")) is None
+            if outcome == "withdraw":
+                pending.cancel()
+                with pytest.raises(asyncio.CancelledError):
+                    await pending
+                assert dismissed.is_set()
+                pending = None
+            elif outcome != "terminal":
+                replies.append(await pending)
+                assert dismissed.is_set()
+                pending = None
+        yield TurnEnd()
+        if pending is not None:
+            assert await pending is None and dismissed.is_set()
+        if ask is not None:
+            assert await ask(replace(request, request_id="after-terminal")) is None
+
+    monkeypatch.setattr(adapter, "open", open_with_questions)
+    monkeypatch.setattr(ScriptedConversation, "turn", turn)
+    await asyncio.wait_for(session.prompt(Prompt("ask"), on_question=None if outcome == "no-presenter" else present), 2)
+    assert replies == ([exact] if outcome == "answer" else [None] if outcome in {"timeout", "partial"} else [])
+    assert [event.kind for event in session.history().events] == ["user", "end"]
 
 
 async def test_cancellation_leaves_no_terminal_event_and_releases_the_session_lock(setup):
