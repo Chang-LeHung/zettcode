@@ -585,12 +585,14 @@ session marker is independent of cursor and folding state. **Done:** `test_sessi
 `test_daemon.py::test_cli_attaches_to_a_live_broker_session_and_keeps_it_after_the_parent_leaves`;
 `test_zettcode_app.py::test_tree_opens_a_read_only_page_at_the_exact_current_session`.
 
-The terminal draws connectors from the visible forest and keeps ID, HARNESS, TITLE and WORKSPACE aligned in
-terminal cells across views and folds. It uses the snapshot's actual harness (unknown is `—`), compresses deep
-ancestry visibly and drops workspace before the core labels. Recursive folding traverses the validated All
-subtree even from Active, without affecting unrelated branches or moving the cursor off its selected root.
-**Done:** app `test_session_tree_page.py` (painted frames at wide and narrow widths, mixed-width text, real Shift-arrow
-input, viewports and a chain beyond Python's recursion limit).
+The terminal draws connectors from the visible forest and keeps ID, HARNESS and TITLE aligned in terminal cells
+across views and folds. It compresses deep ancestry visibly and adds secondary columns only when they fit and have
+values in the tab. Details show literal identities and available telemetry without changing the list's selection.
+Live telemetry must not inherit stale values from offline observations or pair one reported model with another model's
+effort or context. Without a broker roster, a history-only row is unseen, not proven offline. Recursive folding
+traverses the validated All subtree even from Active without affecting unrelated branches. **Done:** SDK
+`test_session_tree.py` (source merges, roster errors and unchanged CLI fields); app `test_session_tree_page.py`
+(painted wide and narrow frames, details, mixed-width text, real Shift-arrow input, viewports and deep ancestry).
 
 ### Codex harness
 

@@ -107,9 +107,17 @@ async def test_indexed_parent_survives_a_fork_and_metadata_repair(tmp_path: Path
             pytest.fail("tree listing must not open a transcript")
 
         patch.setattr(SessionStore, "_header", no_header)
-        rows = list(metadata_module.indexed_sessions(tmp_path))
-        assert (str(store.workspace), "child", "Legacy title", None, None) in rows
-        assert (str(store.workspace), fork, "Fork title", "child", "live-broker-parent") in rows
+        rows = {
+            sid: (workspace, title, index)
+            for workspace, sid, title, index in metadata_module.indexed_sessions(tmp_path)
+        }
+        assert rows["child"] == (str(store.workspace), "Legacy title", None)
+        workspace, title, index = rows[fork]
+        assert (workspace, title) == (str(store.workspace), "Fork title")
+        assert index is not None and (index.parent_session_id, index.daemon_parent_session_id) == (
+            "child",
+            "live-broker-parent",
+        )
         assert not _file(store, "child").exists()
     await store.list_sessions()
     assert read_session_metadata(_file(store, "child"), "child").parent_session_id == "parent"

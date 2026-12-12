@@ -6,6 +6,7 @@ from pathlib import Path
 from uuid import UUID
 
 import httpx
+import pytest
 from zett_agent.messages import UserMessage
 
 from zettcode.broker.files import Note, write_note
@@ -15,7 +16,7 @@ from zettcode.daemon.state import BEAT_FILE, Registry, State
 from zettcode.engine.storage import SessionStore
 from zettcode.engine.storage.layout import claim_workspace, find_workspace
 from zettcode.sdk.external_history import ExternalHistory
-from zettcode.sdk.session_tree import TreeSession, project_tree, read_session_tree
+from zettcode.sdk.session_tree import TreeSession, TreeTelemetry, project_tree, read_session_tree
 
 
 def _id(value: int) -> str:
@@ -118,16 +119,34 @@ async def test_tree_reads_live_and_local_indexes_across_workspaces_without_trans
     store = SessionStore(native_root, workspace)
     await store.append(_id(1), "task", UserMessage(content="not read"))
     await store.set_title(_id(1), "Offline root")
+    assert store.set_model(_id(1), "native-saved", context_tokens=100, context_window=1_000, answered=True)
+    store.set_effort(_id(1), "high", default="medium")
     await store.append(_id(2), "task", UserMessage(content="not read"), parent_session_id=_id(1))
     await store.set_title(_id(2), "Offline worker")
     record = registry.record(external_workspace, _id(3), create=True)
-    record.save(State(_id(3), str(external_workspace), os.getpid(), "idle", "private", 1, parent_session_id=_id(2)))
+    record.save(
+        State(
+            _id(3),
+            str(external_workspace),
+            os.getpid(),
+            "idle",
+            "private",
+            1,
+            parent_session_id=_id(2),
+            model="live-model",
+            effort="high",
+            context_tokens=12,
+            context_window=1_000,
+        )
+    )
     (record.folder / BEAT_FILE).touch()
     history_root = registry.root / "external-history"
     folder = find_workspace(history_root, external_workspace)
     claim_workspace(folder, external_workspace)
     journal = ExternalHistory(folder / _id(4) / "events.jsonl")
-    journal.initialize(_id(4), "codex", None, handle="private vendor handle", parent_session_id=_id(3))
+    journal.initialize(
+        _id(4), "codex", "saved-model", effort="low", handle="private vendor handle", parent_session_id=_id(3)
+    )
     note = tmp_path / "broker"
     monkeypatch.setenv("ZETTCODE_BROKER_DIR", str(note))
     write_note(note, Note(1, 1234, "test", PROTOCOL_VERSION))
@@ -145,6 +164,9 @@ async def test_tree_reads_live_and_local_indexes_across_workspaces_without_trans
                         "handle": "worker",
                         "status": "working",
                         "workspace": str(external_workspace),
+                        "model": "live-model",
+                        "context_tokens": 43,
+                        "context_window": 1_000,
                     },
                     {"session_id": _id(5), "handle": "other", "workspace": str(tmp_path / "third")},
                 ]
@@ -165,6 +187,14 @@ async def test_tree_reads_live_and_local_indexes_across_workspaces_without_trans
     assert tree.active[2].session.kind == "daemon"
     assert [row.session.session_id for row in tree.all] == [_id(i) for i in (1, 2, 3, 4, 5)]
     assert tree.all[3].tree_parent_id == _id(3)
+    assert tree.active[2].session.telemetry == TreeTelemetry(
+        model="live-model", effort="high", context_tokens=43, context_window=1_000
+    )
+    saved = tree.all[0].session.telemetry
+    assert (saved.model, saved.effort) == ("native-saved", "high")
+    assert saved.context_tokens is None and saved.context_window is None
+    assert saved.session_cache is not None and saved.session_cache.from_start
+    assert tree.all[3].session.telemetry == TreeTelemetry(model="saved-model", effort="low")
     assert not any(row.current for row in tree.active)
 
     from zettcode.sdk import session_tree
@@ -184,6 +214,19 @@ async def test_tree_reads_live_and_local_indexes_across_workspaces_without_trans
     assert data["broker_error"] is None
     assert [row["session"]["session_id"] for row in data["rows"] if row["current"]] == [_id(4)]
     assert data["rows"][3]["depth"] == 3
+    assert set(data["rows"][3]["session"]) == {
+        "session_id",
+        "title",
+        "name",
+        "workspace",
+        "harness",
+        "kind",
+        "status",
+        "active",
+        "parent_session_id",
+        "daemon_parent_session_id",
+        "workspace_is_display",
+    }
 
 
 def test_unreachable_broker_is_reported_without_discarding_local_records(tmp_path, monkeypatch, capsys):
@@ -199,3 +242,46 @@ def test_unreachable_broker_is_reported_without_discarding_local_records(tmp_pat
     assert tree.broker_error == "no session broker is running"
     assert [(row.session.session_id, row.issue) for row in tree.active] == [(_id(1), "unknown parent"), (_id(2), None)]
     assert not (tmp_path / "no-broker").exists()
+
+
+@pytest.mark.parametrize("offset, advice", [(-1, "zettcode broker restart"), (1, "update this ZettCode client")])
+def test_tree_reports_both_directions_of_protocol_mismatch_without_connecting(tmp_path, monkeypatch, offset, advice):
+    version = PROTOCOL_VERSION + offset
+    note = tmp_path / "note"
+    monkeypatch.setenv("ZETTCODE_BROKER_DIR", str(note))
+    write_note(note, Note(1, 1234, "test", version))
+    monkeypatch.setattr(httpx, "get", lambda *args, **kwargs: pytest.fail("incompatible broker was contacted"))
+    tree = read_session_tree(store=tmp_path / "empty", registry=Registry(tmp_path / "daemons"))
+    assert f"Broker protocol {version} ≠ client {PROTOCOL_VERSION}" in tree.broker_error
+    assert advice in tree.broker_error
+
+
+def test_current_foreground_binding_can_use_its_confirmed_effort(tmp_path, monkeypatch):
+    registry = Registry(tmp_path / "daemon")
+    workspace = tmp_path / "work"
+    folder = find_workspace(registry.root / "external-history", workspace)
+    claim_workspace(folder, workspace)
+    sid = _id(1)
+    ExternalHistory(folder / sid / "events.jsonl").initialize(sid, "codex", "model", foreground=True, effort="high")
+    monkeypatch.setenv("ZETTCODE_BROKER_DIR", str(tmp_path / "no-broker"))
+    for model, effort in (("model", "high"), ("different-model", None)):
+        local = TreeSession(
+            session_id=sid, workspace=str(workspace), harness="codex", active=True, telemetry=TreeTelemetry(model=model)
+        )
+        tree = read_session_tree(store=tmp_path / "empty", registry=registry, current_id=sid, local=local)
+        assert tree.active[0].session.telemetry == TreeTelemetry(model=model, effort=effort)
+
+
+def test_live_telemetry_does_not_borrow_stale_or_different_model_measurements():
+    roster = TreeTelemetry(model="live", context_tokens=0)
+    other_model = TreeTelemetry(model="old", effort="high", context_tokens=20, context_window=100)
+    saved = TreeTelemetry(model="live", effort="high", context_tokens=20, context_window=100)
+    tree = project_tree(
+        [
+            TreeSession(session_id=_id(1), active=True, telemetry=roster),
+            TreeSession(session_id=_id(1), active=True, telemetry=other_model),
+            TreeSession(session_id=_id(2), telemetry=saved),
+            TreeSession(session_id=_id(2), active=True, telemetry=roster),
+        ]
+    )
+    assert [row.session.telemetry for row in tree.active] == [roster, roster]
