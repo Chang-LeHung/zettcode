@@ -1093,14 +1093,15 @@ class ZettCodeEngine:
                 raise ValueError(f"Unknown model: {name}")
             chosen = models[index]
         previous = self.active_model
-        self.active_model = chosen
-        # A preview runtime has no provider yet; the model it names is what
-        # :meth:`_build` starts from.
+        # A preview runtime has no provider yet; the model it names is what :meth:`_build` starts from.
+        # Resolve the new provider and prompt before publishing its model or changing its compaction policy.
         if self.client is not None:
-            self.model = self._provider(chosen)
+            provider = self._provider(chosen)
             if chosen != previous and (chosen.system_prompt or (previous and previous.system_prompt)):
                 # The agent copies these instructions into each fresh request. An in-flight request keeps its own.
                 self.client.agent.system_prompt = self.prompt_for(chosen)
+            self.model = provider
+        self.active_model = chosen
         # Context size is a property of the model, so switching models moves
         # the point at which a request is compacted with it.
         self.resize_compaction(chosen)

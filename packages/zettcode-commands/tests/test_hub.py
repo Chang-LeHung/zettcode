@@ -1855,6 +1855,8 @@ def test_hub_context_reads_the_roster_and_history_metadata(tmp_path, daemons_on_
     client.sessions = Listed()
     daemons_on_disk[0].parent_session_id = "self-1"
     daemons_on_disk[0].cache_hit_rate = 0.0
+    daemons_on_disk[0].context_window = 100_000
+    daemons_on_disk[0].compaction_max_tokens = 45_500
     reading = _read(client)
     live = hub._session_table(reading)
     history = hub._history_table(reading)
@@ -1866,6 +1868,8 @@ def test_hub_context_reads_the_roster_and_history_metadata(tmp_path, daemons_on_
     assert [row.value for row in history.filtered("100.00%").items] == ["old"]
     assert [row.value for row in live.filtered("50.00%").items] == []
     for table in (hub._daemon_table(reading), hub._children_table(reading)):
+        ctx = table.titles.index("CTX") - 1
+        assert [cells[ctx].split() for cells in table.cells if "→" in cells[ctx]] == [[NEVER, "→", "45.5%"]]
         assert [row.value for row in table.filtered("0.00%").items] == ["run-1"]
         assert [row.value for row in table.filtered("25.00%").items] == []
     assert [cells[live.titles.index("CACHE") - 1] for cells in live.cells] == ["81.25%", NEVER]
@@ -2079,6 +2083,96 @@ def test_daemon_context_aligns_percent_and_token_counts_and_uptime_shows_days():
         context |= "  Context\n  60.0k" in drive.text()
         drive.press("page_down")
     assert context
+
+
+@pytest.mark.parametrize("tab", [DAEMONS, CHILDREN])
+def test_daemon_compaction_point_renders_in_place_and_survives_horizontal_scroll(tab):
+    from zettcode.tui.testing import Harness
+
+    daemon = Daemon(
+        "native",
+        "builder",
+        "idle",
+        model="model",
+        workspace="/work",
+        parent_session_id="me",
+        context_tokens=270_900,
+        context_window=1_000_000,
+        compaction_max_tokens=800_000,
+        cache_hit_rate=0.8125,
+    )
+    override = dataclasses.replace(daemon, session_id="override", label="review", compaction_max_tokens=455_000)
+    legacy = dataclasses.replace(daemon, session_id="legacy", label="legacy", compaction_max_tokens=None)
+    external = dataclasses.replace(daemon, session_id="codex", label="external", harness="codex")
+    reading = data(daemons=(daemon, override, legacy, external), me_id="me")
+    opened = HubPage(reading, on_close=lambda: None)
+    opened._show(tab)
+    drive = Harness(opened, width=120, height=24)
+    frame = drive.render()
+    header, first, second, third, fourth = frame.lines[3:8]
+    assert "CTX" in header and "CACHE" in header and "COMPACT" not in header
+    assert "27.1% (270.9k) → 80%" in first and "27.1% (270.9k) → 45.5%" in second
+    assert first.index("→") == second.index("→")
+    assert "→" not in third and "→" not in fourth
+    assert all(row.index("81.25%") == header.index("CACHE") for row in (first, second, third, fourth))
+    limit = next(span for span in frame.styled[4] if "→ 80%" in span.text)
+    assert limit.style.background == opened.theme.selection
+    assert limit.style.foreground == opened.theme.accent_bright
+
+    for tokens in (None, 9_000, 1_000_000):
+        changed = dataclasses.replace(daemon, context_tokens=tokens)
+        opened.set_data(dataclasses.replace(reading, daemons=(changed, override, legacy, external)))
+        updated = drive.render().lines
+        assert updated[3] == header
+        assert updated[4].index("→") == first.index("→")
+        assert updated[4].index("81.25%") == first.index("81.25%")
+    opened.set_data(reading)
+
+    # The hint uses spare room; it must not displace a column that would otherwise fit.
+    drive.resize(50, 12)
+    medium = drive.render().lines
+    assert medium[3].split() == ["NAME", "STATE", "CTX", "CACHE"]
+    assert "27.1% (270.9k)" in medium[4] and "81.25%" in medium[4]
+    drive.resize(42, 12)
+    medium = drive.render().lines
+    assert medium[3].split() == ["NAME", "STATE", "CTX"] and "27.1% (270.9k)" in medium[4]
+
+    drive.resize(38, 12)
+    name = drive.render().lines[4].index("builder")
+    assert drive.write("]")
+    narrow = drive.render().lines
+    assert narrow[4].index("builder") == name
+    assert "27.1% (270.9k) → 80%" in narrow[4]
+    assert "→" not in narrow[6]
+    drive.resize(34, 12)
+    compact = drive.render().lines
+    assert "27.1% (270.9k)→80%" in compact[4]
+    assert "→" not in compact[5], "do not display a truncated 45.5% as a different number"
+    drive.resize(29, 12)
+    tiny = drive.render().lines
+    assert "27.1% (270.9k)" in tiny[4] and "→" not in tiny[4]
+    assert opened.list.current.value == "native"
+
+    drive.resize(100, 24)
+    assert drive.write("i")
+    detail = drive.text()
+    assert "Auto-compact at  80% (800,000 tokens)" in detail and "→" not in detail
+    assert drive.press("escape") and drive.press("down") and drive.write("i")
+    assert "Auto-compact at  45.5% (455,000 tokens)" in drive.text()
+    assert drive.press("escape") and drive.press("down") and drive.write("i")
+    assert f"Auto-compact at  {NEVER}" in drive.text()
+
+
+def test_reported_threshold_does_not_hide_columns_before_first_usage():
+    daemon = Daemon("id", "builder", "idle", context_window=1_000_000, cache_hit_rate=0.8125)
+    opened = HubPage(data(daemons=(daemon,)), on_close=lambda: None)
+    opened._show(DAEMONS)
+    for width, columns in ((34, ["NAME", "STATE", "CTX"]), (42, ["NAME", "STATE", "CTX", "CACHE"])):
+        for tokens in (None, 800_000):
+            opened.set_data(data(daemons=(dataclasses.replace(daemon, compaction_max_tokens=tokens),)))
+            rows = _rendered(opened, width, 12)
+            assert rows[3].split() == columns
+            assert NEVER in rows[4] and ("81.25%" in rows[4]) == ("CACHE" in columns)
 
 
 def test_table_projection_is_reused_until_table_width_or_offset_changes(monkeypatch):

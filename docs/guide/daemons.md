@@ -242,7 +242,13 @@ has a conversation, it can be restarted there. Only `kill` and `delete` remove t
 In `/hub`, press `Tab` to move through Graph, Sessions, Daemons, Children, and History. **Children** shows only
 daemons explicitly linked to the current session via `--parent-session-id`, including stopped daemons. Their `CTX`
 column shows the latest measured context size in tokens. It also shows a percentage when the recorded model window
-is larger than that count. On **Sessions**, **Daemons**, **Children**, and **History**, `CACHE` shows cache-read
+is larger than that count. On **Daemons** and **Children**, `→ 80%` marks the daemon's reported automatic compaction
+threshold, not the time of its last compaction. The runtime uses its own estimate to decide whether a request exceeds
+that threshold; the measured `CTX` on the left comes from the latest model call. Press `i` for **Auto-compact at**,
+including the exact token limit. A `--compact` override is reflected here; old records and external harnesses do not
+get a guessed threshold.
+
+On **Sessions**, **Daemons**, **Children**, and **History**, `CACHE` shows cache-read
 input tokens divided by all input tokens (including cache reads and writes) on the latest completed model call in the
 main conversation. It is not a session total and does not include side questions. `0.00%` is a reported miss; `—`
 means there is no reading, including when the provider or harness did not report it or the record predates the column.

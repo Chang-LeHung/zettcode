@@ -202,6 +202,8 @@ class State:
     title_update: TitleUpdate | None = None
     #: Identifies the last permission write, even when two writes chose the same level.
     permission_revision: str = ""
+    #: Native runtime's last reported automatic compaction threshold, in tokens. Absent in older records.
+    compaction_max_tokens: int | None = None
 
     def same_owner(self, other: State) -> bool:
         """Check the identity of a daemon launch, not the status or fields it last wrote."""
@@ -280,7 +282,12 @@ class State:
                 value = getattr(state, key)
                 if value is not None:
                     validate_child_state(value)
-            return replace(state, cache_hit_rate=cache_hit_fraction(state.cache_hit_rate))
+            threshold = state.compaction_max_tokens
+            if state.harness != HARNESS_ZETTCODE or type(threshold) is not int or threshold <= 0:
+                threshold = None
+            return replace(
+                state, cache_hit_rate=cache_hit_fraction(state.cache_hit_rate), compaction_max_tokens=threshold
+            )
         except (OSError, ValueError, TypeError, OverflowError):
             return None
 

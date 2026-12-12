@@ -1262,6 +1262,11 @@ class Client:
         entry = self._agent.active_model
         return None if entry is None else model_info(self._agent.runtime.compaction_model(entry), active=True)
 
+    @property
+    def _compaction_max_tokens(self) -> int:
+        """Read the live automatic compaction policy for the native daemon record."""
+        return self._agent.runtime.compaction.max_tokens
+
     def use_model(self, name: str | ModelInfo) -> ModelInfo:
         """Choose the model for later runs, by the name :attr:`models` lists.
 
