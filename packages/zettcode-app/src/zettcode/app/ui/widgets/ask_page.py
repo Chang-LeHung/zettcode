@@ -15,6 +15,9 @@ from zettcode.tui import (
     Canvas,
     Host,
     KeyEvent,
+    MouseAction,
+    MouseEvent,
+    PasteEvent,
     RichText,
     Span,
     Style,
@@ -26,12 +29,58 @@ from zettcode.tui import (
     Widget,
     event_key,
 )
-from zettcode.tui.core.geometry import Constraints, Rect
+from zettcode.tui.core.geometry import Constraints, Rect, Size
 from zettcode.tui.layout import Slot, resolve_tracks
 
 #: Options drawn at once; a longer list scrolls around the highlight, because
 #: the model may offer twenty and the panel cannot grow to fit them all.
 VISIBLE_OPTIONS = 6
+
+#: Rows the choices ask for: the visible options plus the row that announces the
+#: ones above and the one that announces the ones below.
+OPTION_ROWS = VISIBLE_OPTIONS + 2
+
+#: Keys that edit the draft, by the names this framework folds modifiers into.
+#: Only these (and text or a paste) take the marker back to the line: a shell
+#: shortcut, a page key, or a key nothing handles must leave it where the reader
+#: put it. Printable input arrives as text, so a bare letter is not listed.
+EDITING_KEYS = frozenset(
+    {
+        "left",
+        "right",
+        "home",
+        "end",
+        "ctrl_home",
+        "ctrl_end",
+        "ctrl_left",
+        "ctrl_right",
+        "alt_left",
+        "alt_right",
+        "ctrl_a",
+        "ctrl_b",
+        "ctrl_e",
+        "ctrl_f",
+        "ctrl_p",
+        "ctrl_n",
+        "backspace",
+        "delete",
+        "ctrl_d",
+        "ctrl_w",
+        "alt_backspace",
+        "ctrl_u",
+        "ctrl_k",
+        "ctrl_y",
+        "ctrl_z",
+        "ctrl_underscore",
+        "ctrl_r",
+        "alt_enter",
+        "shift_enter",
+    }
+)
+
+#: The Alt keys the editor handles when a terminal reports the modifier as a flag
+#: rather than folding it into the name — its legacy ``ESC <key>`` motions.
+LEGACY_ALT_EDITS = frozenset({"b", "f", "d", "<", ">"})
 
 #: What the row that finishes a multiple-choice answer looks like.
 SEND = "\u27a4 send"
@@ -48,9 +97,10 @@ class AskUserPage(VBox):
     Shape::
 
         Which format should I write the summary in?
-         \u25b8 \u2713 1. Markdown                     <- checked: this is the answer
+         \u25b8 \u2713 1. Markdown                     <- the choices, marked while they have the focus
             2. Plain text
-        \u203a up/down move \u00b7 enter choose \u00b7 esc cancel
+         \u203a my own words                        <- the line, marked while it is being written
+        up/down choose, enter sends \u00b7 type or tab to edit \u00b7 esc
 
     A single-choice question sends the highlighted row on ``Enter``, the way every
     other picker in the shell works. A multiple-choice one checks and unchecks
@@ -60,19 +110,28 @@ class AskUserPage(VBox):
            \u2713 2. Diff
            \u27a4 send
 
-    Under the choices sits the answer line, with no label of its own: it shows the
-    keys until something is typed, and what is typed from then on. So a reader can
-    pick a choice or answer in their own words — and a multiple-choice answer is
-    its ticks *plus* whatever was typed beside them.
+    Under the choices sits the answer line, with no label of its own, so a reader
+    can pick a choice or answer in their own words — and a multiple-choice answer
+    is its ticks *plus* whatever was typed beside them.
 
-    Typing takes the panel over: the choices fold away, and the line wears the
-    marker and the band the highlighted row had, because the cursor is what is
-    being written then. ``Up``/``Down`` give the choices back with the text still
-    in the line, and on a one-answer question no row is marked once that line
-    holds words of its own — the answer is not any of the rows any more.
+    The marker and the band say which block has the focus. Typing (or any other
+    edit) puts them on the answer line; ``Up``/``Down`` give them back to the
+    choices with the text still in the line, ``Tab`` moves to the line and
+    ``Shift-Tab`` back to the choices without changing it. So a reader can pick a
+    row, change their mind, and go on writing the draft — and ``Enter`` acts on
+    whatever is marked: the words while the line is being written, the highlighted
+    row after that. Choosing a row sends that row, not a draft that was left in
+    the line.
 
-    Without choices, the panel always has an empty, labelled editor and keeps
-    the keys below it, where they remain visible while typing::
+    A draft long enough to scroll takes the prompt row with it; the band across
+    the editor's visible rows is what still says the line has the focus.
+
+    The choice rows never leave the panel; when the terminal is too short for the
+    question and its rows, the choices are windowed to the rows they are given,
+    around the highlight, so the row the arrows are on is always on screen.
+
+    Without choices, the panel has one labelled editor and keeps the keys below
+    it, where they remain visible while typing::
 
         What should I call it?
         Answer \u203a
@@ -105,23 +164,27 @@ class AskUserPage(VBox):
         self.note = ""
         self.chosen: list[str] = []
         self._typing = False
+        #: Rows the choices were given by the last layout; ``None`` measures the
+        #: widest window, so a measurement never depends on the frame before it.
+        self._option_view: int | None = None
         self.answer = TextArea(
             prompt=f"{PROMPT} " if question.options else f"Answer {PROMPT} ",
-            placeholder=self._hint_line() if question.options else "",
             max_height=3,
             on_change=self._edited,
         )
         self._heading = RichText(self._question_lines)
         slots = [Slot(self._heading, size=_rows(self._heading))]
         if question.options:
-            choices = RichText(self._option_lines)
-            slots.append(Slot(choices, size=_rows(choices)))
-        if self._needs_send_row:
-            slots.append(Slot(Text(self._send_line, muted=True), size=1))
+            # One row per option, cut rather than wrapped: the window below counts
+            # rows, and a wrapped label would spend rows it did not budget for.
+            self._choices = RichText(self._option_lines, wrap=False)
+            slots.append(Slot(self._choices, size=_rows(self._choices)))
+        self._send: Text | None = Text(self._send_line, muted=True) if self._needs_send_row else None
+        if self._send is not None:
+            slots.append(Slot(self._send, size=1))
         slots.append(Slot(self.answer, size=self.answer.preferred_height))
-        if not question.options:
-            keys = Text(f"Enter to send {SEPARATOR} Esc to cancel", muted=True)
-            slots.append(Slot(keys, size=_rows(keys)))
+        self._keys = Text(self._keys_line, muted=True)
+        slots.append(Slot(self._keys, size=_rows(self._keys)))
         super().__init__(slots)
 
     # -- geometry -----------------------------------------------------------
@@ -138,32 +201,72 @@ class AskUserPage(VBox):
         """Return how many rows this question needs, so the panel fits it."""
         return self.measure(Constraints(max_width=width)).height
 
+    def measure(self, constraints: Constraints) -> Size:
+        """Measure the panel as if the choices had the widest window.
+
+        The rows the choices were given belong to the frame, not to what the
+        panel asks for: measuring with them would let a panel that shrank keep
+        asking for the smaller height and never grow back when the terminal does.
+        """
+        view, self._option_view = self._option_view, None
+        try:
+            return super().measure(constraints)
+        finally:
+            self._option_view = view
+
     def layout(self, rect: Rect) -> None:
-        """Reserve a visible answer row before sharing a short terminal's remaining rows."""
+        """Keep a row for the answer line and one for every block that has content.
+
+        A short terminal cannot show everything the question asks for. The line
+        that is being written keeps a row, and the choices, the keys and the send
+        row keep one even when the tracks have to shrink, because a row that is
+        not drawn cannot be selected. The leftover rows go to the answer line,
+        and the choices are windowed to the rows they are given when painted.
+        """
+        self._option_view = None
         if self.preferred_height(rect.width) <= rect.height:
             super().layout(rect)
-            return
-        # VBox can shrink even a minimum-sized slot to zero. Budget for the editor first.
-        Widget.layout(self, rect)
-        remaining = rect.height - min(rect.height, 1)
-        other_slots = [slot.track() for slot in self.slots if slot.widget is not self.answer]
-        sizes = resolve_tracks(remaining, other_slots, cross=rect.width)
-        # If the other slots fit, give the leftover rows back to the editor.
-        answer_rows = rect.height - sum(sizes)
-        heights = iter(sizes)
-        y = rect.y
-        for slot in self.slots:
-            height = answer_rows if slot.widget is self.answer else next(heights)
-            slot.widget.layout(Rect(rect.x, y, rect.width, height))
-            y += height
+        else:
+            # VBox can shrink even a minimum-sized slot to zero. Budget for the editor first.
+            Widget.layout(self, rect)
+            remaining = rect.height - min(rect.height, 1)
+            other = [slot for slot in self.slots if slot.widget is not self.answer]
+            tracks = [slot.track() for slot in other]
+            sizes = resolve_tracks(remaining, tracks, cross=rect.width)
+            # The track solver shrinks every size proportionally, so a block can
+            # lose its last row. The choices and the send row are selectable and
+            # the heading says what is being asked, so they keep a row; the keys
+            # line yields first, because a hint for a row that is not drawn helps
+            # nobody.
+            keys = next((index for index, slot in enumerate(other) if slot.widget is self._keys), None)
+            for index, slot in enumerate(other):
+                if index == keys or sizes[index] or not slot.track().fixed(remaining, rect.width):
+                    continue
+                donors = [i for i in range(len(sizes)) if i != keys]
+                donor = max(donors, key=sizes.__getitem__) if donors else index
+                if sizes[donor] > 1:
+                    sizes[donor] -= 1
+                    sizes[index] = 1
+                elif keys is not None and sizes[keys]:
+                    sizes[keys] -= 1
+                    sizes[index] = 1
+            # If the other slots fit, give the leftover rows back to the editor.
+            answer_rows = rect.height - sum(sizes)
+            heights = iter(sizes)
+            y = rect.y
+            for slot in self.slots:
+                height = answer_rows if slot.widget is self.answer else next(heights)
+                slot.widget.layout(Rect(rect.x, y, rect.width, height))
+                y += height
+        if self.question.options:
+            self._option_view = self._choices.rect.height
 
     # -- painting -----------------------------------------------------------
     def _question_lines(self) -> tuple[TextLine, ...]:
         """Return the heading: the question, which question this is, and any note.
 
         The note lives here rather than under the answer line because it has to
-        be readable while that line holds what the reader typed — which is
-        exactly when a note like "one answer only" matters.
+        be readable while that line holds what the reader typed.
         """
         theme = self.theme
         heading = self.question.question
@@ -179,24 +282,26 @@ class AskUserPage(VBox):
         return (TextLine(tuple(spans)),)
 
     def _option_lines(self) -> tuple[TextLine, ...]:
-        """Return the choice rows, windowed around the highlight.
+        """Return the choice rows, windowed to the rows the panel gives them.
 
-        While the reader is typing they are folded away, because the cursor
-        belongs to what is being written then; the rows stay (blank, so the panel
-        keeps its shape and the answer line stays where it is) and the first of
-        them says which keys still apply.
+        The choices stay on screen while the reader writes in the answer line;
+        only the marker and the band move to the line. A short terminal gives the
+        choices fewer rows than the window would like, so ``_window`` keeps the
+        highlighted row inside whatever it has and announces the rest.
         """
         theme = self.theme
         rows: list[TextLine] = []
-        start, stop = self._window()
-        if self._typing:
-            folded = (1 if start > 0 else 0) + stop - start + (1 if stop < len(self.question.options) else 0)
-            keys = TextLine((Span(f"  {self._keys_line()}", Style(foreground=theme.muted)),))
-            return (keys, *[TextLine() for _ in range(folded - 1)])
-        if start > 0:
+        view = OPTION_ROWS if self._option_view is None else self._option_view
+        start, stop = self._window(view)
+        # An announcement is a row too: a panel with no room for it shows the
+        # choices instead, and the window that needed one has already been made
+        # smaller, so the marked row is never the one an announcement pushes out.
+        announces = (1 if start > 0 else 0) + (1 if stop < len(self.question.options) else 0)
+        show_announcements = stop - start + announces <= view
+        if start > 0 and show_announcements:
             rows.append(TextLine((Span(f"  {ELLIPSIS} {start} above", Style(foreground=theme.muted)),)))
         for index in range(start, stop):
-            highlighted = index == self.selected
+            highlighted = index == self.selected and not self._typing
             checked = self._checked(index)
             marker = f"{MARKER} " if highlighted else "  "
             # Three states read at a glance: the row the cursor is on is banded
@@ -211,9 +316,9 @@ class AskUserPage(VBox):
             # The box is three cells either way, so the option texts line up
             # whether or not a row is checked.
             box = Span(f"{DONE}  " if checked else "   ", Style(foreground=theme.accent, background=style.background))
-            label = Span(f"{index + 1}. {self.question.options[index]}", style)
+            label = Span(f"{index + 1}. {self._one_line(self.question.options[index])}", style)
             rows.append(TextLine((Span(f" {marker}", style), box, label)))
-        if stop < len(self.question.options):
+        if stop < len(self.question.options) and show_announcements:
             rows.append(
                 TextLine(
                     (Span(f"  {ELLIPSIS} {len(self.question.options) - stop} below", Style(foreground=theme.muted)),)
@@ -221,38 +326,43 @@ class AskUserPage(VBox):
             )
         return tuple(rows)
 
+    @staticmethod
+    def _one_line(label: str) -> str:
+        """Return an option label as one row: an option is a row, not a block of text."""
+        return label.replace("\r", " ").replace("\n", " ")
+
     def _send_line(self) -> str:
-        """Return the row that finishes a multiple-choice answer, empty while typing."""
-        if self._typing:
-            return ""
+        """Return the row that finishes a multiple-choice answer.
+
+        It stays in place while the reader writes, without the marker: the row is
+        still one ``Down`` away, and a panel that grew and shrank as the focus
+        moved would take the line out from under the cursor.
+        """
         picked = len(self._picked())
-        marker = f"{MARKER} " if self._on_send_row else "  "
+        marker = f"{MARKER} " if (not self._typing and self._on_send_row) else "  "
         return f" {marker}{SEND} ({picked} chosen)" if picked else f" {marker}{SEND}"
 
     def _keys_line(self) -> str:
-        """Return the keys this question answers to."""
+        """Return the keys this question answers to, in the state it is in."""
+        if not self.question.options:
+            return f"Enter to send {SEPARATOR} Esc to cancel"
         if self._typing:
-            # The same line whichever kind of question it is: while the reader
-            # writes, the panel looks the same either way.
-            return f"enter sends {SEPARATOR} up/down for the choices {SEPARATOR} esc cancels"
+            sent = "ticks + yours" if self.question.allow_multiple else "yours"
+            return f"enter sends {sent} {SEPARATOR} shift-tab for choices {SEPARATOR} esc"
         if self.question.allow_multiple:
-            return f"up/down move {SEPARATOR} enter ticks {SEPARATOR} send finishes {SEPARATOR} esc"
-        return f"up/down choose, enter sends {SEPARATOR} or type an answer {SEPARATOR} esc cancels"
-
-    def _hint_line(self) -> str:
-        """Return what the answer line shows while it is empty: the keys."""
-        if self._typing:
-            return f"enter sends what you typed {SEPARATOR} up/down for the choices {SEPARATOR} esc cancels"
-        return self._keys_line()
+            if self._on_send_row:
+                return f"enter sends {SEPARATOR} up/down moves {SEPARATOR} esc"
+            return f"up/down move {SEPARATOR} enter ticks {SEPARATOR} down to send {SEPARATOR} esc"
+        return f"up/down choose, enter sends {SEPARATOR} type or tab to edit {SEPARATOR} esc"
 
     def _sync_input(self) -> None:
-        """Point the answer line's prompt and placeholder at the current state.
+        """Point the answer line's prompt at whichever block has the focus.
 
-        While the reader types, the line wears the selection marker: the choices
-        have folded away, so the highlight belongs to the text being written.
+        While the reader writes, the line wears the selection marker and the
+        choices do not; moving back hands the marker to the choices while the
+        words stay in the line.
         """
         if self.question.options:
-            self.answer.placeholder = self._hint_line()
             self.answer.prompt = f"{MARKER} " if self._typing else f"{PROMPT} "
 
     def render(self, canvas: Canvas) -> None:
@@ -280,14 +390,38 @@ class AskUserPage(VBox):
         super().render(canvas)
 
     # -- reading the state --------------------------------------------------
-    def _window(self) -> tuple[int, int]:
-        """Return the slice of options to draw, keeping the highlight inside it."""
+    def _window(self, rows: int) -> tuple[int, int]:
+        """Return the slice of options to draw, keeping the highlight inside it.
+
+        ``rows`` is what the panel actually gave the choices, and the two
+        ellipsis rows are paid for out of it, so the marked row can never be the
+        one that is clipped. A panel with room for only one row shows the marked
+        one rather than an announcement about the others.
+        """
         total = len(self.question.options)
-        if total <= VISIBLE_OPTIONS:
+        if total == 0:
+            return 0, 0
+        rows = max(1, rows)
+        if total <= rows:
             return 0, total
-        row = min(self.selected, total - 1)
-        start = min(max(0, row - VISIBLE_OPTIONS + 1), total - VISIBLE_OPTIONS)
-        return start, start + VISIBLE_OPTIONS
+        row = min(max(self.selected, 0), total - 1)
+        for body in range(min(rows, total), 0, -1):
+            start = self._slide(row, body, total)
+            markers = (1 if start > 0 else 0) + (1 if start + body < total else 0)
+            if body + markers <= rows:
+                return start, start + body
+        start = min(max(0, row - rows // 2), total - rows)
+        return start, start + rows
+
+    @staticmethod
+    def _slide(row: int, body: int, total: int) -> int:
+        """Return a window start that keeps ``row`` inside ``body`` option rows."""
+        start = min(max(0, row - (body - 1) // 2), total - body)
+        if row < start:
+            return row
+        if row >= start + body:
+            return row - body + 1
+        return start
 
     @property
     def _on_send_row(self) -> bool:
@@ -302,15 +436,17 @@ class AskUserPage(VBox):
         """Return whether an option reads as the answer.
 
         A ticked row follows its tick. A one-answer question has no ticks: its
-        box follows the answer line — the choice ``Enter`` would make while that
-        line is empty, and nothing at all once it holds words of the reader's
-        own, because then the answer is not any of the rows.
+        box follows the answer line — the row the marker is on while the choices
+        have it and the line is empty, and nothing at all once the line holds
+        words of the reader's own, because then the answer is not any of the rows.
         """
         option = self.question.options[index]
         if self.question.allow_multiple:
             return option in self.chosen
         written = self.answer.text.strip()
-        return (written == option) if written else (index == self.selected)
+        if written:
+            return written == option
+        return not self._typing and index == self.selected
 
     # -- input --------------------------------------------------------------
     def capture_event(self, event: AnyEvent, host: Host) -> bool:
@@ -320,70 +456,115 @@ class AskUserPage(VBox):
             self.on_cancel()
             return True
         if self.question.options and key in ("up", "down"):
+            if self._row_count() == 0:
+                # No row was drawn to move to; the line keeps the marker it has.
+                return True
+            # The choices take the marker; the draft stays in the line. Down past
+            # the last row lands on the send row. Consumed even at an end, so the
+            # key can never fall through to the editor's history instead.
             self._leave_typing()
-            return self._move(-1 if key == "up" else 1, host)
+            self._move(-1 if key == "up" else 1, host)
+            return True
+        if self.question.options and key in ("tab", "backtab"):
+            # Tab is the explicit way across, for a reader who does not want the
+            # arrows to change the row they are on. Shift-Tab only goes back when
+            # there is a drawn row to put the marker on.
+            if key == "backtab" and self._row_count() == 0:
+                return True
+            self._set_typing(key == "tab")
+            return True
         if key == "enter":
-            # Typing turns the panel into an answer line: Enter then sends the
-            # text, which is what a reader who just typed expects. With nothing
-            # typed, Enter acts on the highlighted row, the way the shell's other
-            # pickers do.
+            # The marker says what Enter acts on: the words while the line is
+            # being written, the highlighted row after the arrows handed it back.
             sent_or_handled = self._submit() if (self._typing or not self.question.options) else self._act(host)
             if not sent_or_handled:
                 host.request_layout()  # The refusal on the heading may wrap.
             return True
-        if self.question.options and self._is_typing(event):
-            if not self._typing:
-                self._typing = True
-                self._sync_input()
-                host.request_layout()
+        if self.question.options and not self._typing and self._edits(event):
+            self._set_typing(True)
         return False
 
-    @staticmethod
-    def _is_typing(event: AnyEvent) -> bool:
-        """Return whether an event is the reader writing in the answer line."""
-        return isinstance(event, TextEvent) or (isinstance(event, KeyEvent) and len(event.key) == 1)
+    def _edits(self, event: AnyEvent) -> bool:
+        """Return whether an event edits the draft rather than navigating the panel.
+
+        Only an editing key, text, a paste, or a click in the line takes the
+        marker there. A shell shortcut or a key nothing handles leaves it where
+        the reader put it, so a stray Ctrl-L cannot silently re-arm Enter.
+        """
+        if isinstance(event, MouseEvent):
+            return (
+                event.action is MouseAction.DOWN
+                and not self.answer.rect.empty
+                and self.answer.rect.contains(event.x, event.y)
+            )
+        if isinstance(event, (TextEvent, PasteEvent)):
+            return True
+        if isinstance(event, KeyEvent):
+            if event.key in EDITING_KEYS:
+                return True
+            return event.alt and event.key.lower() in LEGACY_ALT_EDITS
+        return False
+
+    def _set_typing(self, typing: bool) -> None:
+        """Give the marker to the answer line or back to the choices."""
+        if self._typing == typing:
+            return
+        self._typing = typing
+        self._sync_input()
+        if self.app is not None:
+            self.app.request_layout()
 
     def _leave_typing(self) -> None:
         """Give the marker back to the choices, if the reader was writing."""
-        if self._typing:
-            self._typing = False
-            self._sync_input()
+        self._set_typing(False)
 
-    def _move(self, step: int, host: Host) -> bool:
+    def _move(self, step: int, host: Host) -> None:
         """Move the highlight, stopping at both ends."""
         rows = self._row_count()
         if rows == 0:
-            return False
-        moved = min(max(0, self.selected + step), rows - 1) != self.selected
+            return
         self.selected = min(max(0, self.selected + step), rows - 1)
         self.note = ""
         self._sync_input()
-        # The choice block is one slot whose height follows the window around
-        # the highlight, so moving it is a layout change, not just a repaint.
+        # The marker moved, and the block can need a different number of rows as
+        # announcements come and go, so this is a layout change, not just a repaint.
         host.request_layout()
-        return moved
 
     def _row_count(self) -> int:
-        """Return how many rows the highlight can sit on."""
-        return len(self.question.options) + (1 if self._needs_send_row else 0)
+        """Return how many rows the highlight can sit on.
+
+        A row the panel did not draw is not a row the reader can move to: a
+        terminal too short for the send row must not leave it armed behind
+        ``Enter``. The choices are checked first, so a panel with no room for
+        them at all leaves the arrows to do nothing.
+        """
+        if self.question.options and not self._choices.rect.height:
+            return 0
+        send = 1 if self._send is not None and self._send.rect.height else 0
+        return len(self.question.options) + send
+
+    def _row_is_drawn(self) -> bool:
+        """Return whether the row the marker is on is one the panel actually drew."""
+        if not self.question.options:
+            return False
+        if self._on_send_row:
+            return self._send is not None and bool(self._send.rect.height)
+        return bool(self._choices.rect.height)
 
     def _act(self, host: Host) -> bool:
         """Act on the highlighted row: choose it, tick it, or finish."""
+        if not self._row_is_drawn():
+            # The terminal shrank under the marker: do not submit a row nobody can see.
+            return False
         if self._on_send_row:
             return self._submit()
         if not self.question.options:
             return False
         option = self.question.options[self.selected]
         if not self.question.allow_multiple:
-            written = self.answer.text.strip()
-            if written and written != option and not self.note:
-                # One answer only, and the line already holds something that is
-                # not this choice: say so and let the reader decide, rather than
-                # throwing away what they typed on one keystroke.
-                self.note = "one answer only, enter again to replace what you wrote"
-                self._sync_input()
-                host.request_layout()
-                return True
+            # The row has the marker, so Enter sends the row. The draft stays in
+            # the line until a row is sent (and with it the panel closes); the
+            # reader who wants their own words back types again before that.
             self.answer.set_text(option)
             self.note = ""
             self._sync_input()

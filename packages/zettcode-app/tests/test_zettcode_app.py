@@ -4147,23 +4147,22 @@ async def test_enter_on_a_row_sends_that_choice():
     assert app.app.screens.top.name == "main"
 
 
-async def test_replacing_a_written_answer_asks_first():
-    """One answer only: say so before throwing away what the reader typed."""
+async def test_enter_on_a_row_sends_that_row_not_the_draft_beside_it():
+    """The marker says what Enter acts on: a row sends the row, never the draft left in the line."""
     app = build_app()
     harness = _harness(app)
     await _show_request(app, _ask_event())
 
     harness.write("something of my own")
-    harness.press("down")  # moving back to the choices leaves the text in place
-    harness.press("enter")
-
-    assert "one answer only" in harness.render().text
-    assert app.agent.runtime.client.agent.emitted == []
+    harness.press("down")  # moving to the choices leaves the text in place
+    assert "something of my own" in harness.render().text
+    assert _ask_page(app).selected == 1
 
     harness.press("enter")
 
     event, _ = app.agent.runtime.client.agent.emitted[0]
     assert event.payload == {"tool_call_id": "call-9", "answer": "Plain text"}
+    assert app.app.screens.top.name == "main"
 
 
 async def test_several_choices_are_ticked_and_unticked():
@@ -4192,8 +4191,8 @@ async def test_several_choices_are_ticked_and_unticked():
     assert "✓  2. Plain text" not in harness.render().text
 
 
-async def test_typing_folds_the_choices_away_and_marks_the_line():
-    """Both kinds of question look the same while the reader is writing."""
+async def test_typing_keeps_the_choices_on_screen_and_moves_the_marker_to_the_line():
+    """Both kinds of question keep their rows: only the marker and the band move while writing."""
     for allow_multiple in (False, True):
         app = build_app()
         harness = _harness(app)
@@ -4201,19 +4200,113 @@ async def test_typing_folds_the_choices_away_and_marks_the_line():
         await _show_request(app, _ask_event(options=("Markdown", "Plain text"), allow_multiple=allow_multiple))
 
         harness.write("my own words")
-        text = harness.render().text
+        frame = harness.render()
+        text = frame.text
         page = _ask_page(app)
 
-        assert "1. Markdown" not in text
-        assert "2. Plain text" not in text
+        # The rows stay put, and none of them wears the marker while the line writes.
+        assert "1. Markdown" in text and "2. Plain text" in text
+        rows = frame.lines[page._choices.rect.y : page._choices.rect.bottom]
+        assert all("\u25b8" not in row for row in rows)
         assert "my own words" in text
-        assert page.answer.prompt.startswith("▸")
+        assert page.answer.prompt.startswith("\u25b8")
+        assert frame.cursor is not None and page.answer.rect.contains(frame.cursor.x, frame.cursor.y)
 
-        # Arrows bring the choices back, with the text still in the line.
+        # Arrows give the marker back to the choices, with the text still in the line.
         harness.press("up")
-        text = harness.render().text
-        assert "1. Markdown" in text
-        assert "my own words" in text
+        frame = harness.render()
+        assert "\u25b8    1. Markdown" in frame.text
+        assert "my own words" in frame.text
+        assert page.answer.text == "my own words"
+
+        # Typing again goes back to the draft, which is still there to go on writing.
+        harness.write("!")
+        assert page.answer.text == "my own words!"
+        assert page._typing
+
+
+async def test_tab_moves_between_the_choices_and_the_draft():
+    """Tab and Shift-Tab are the explicit ways across, without changing the row the arrows are on."""
+    app = build_app()
+    harness = _harness(app)
+    app.app.resize(80, 22)
+    await _show_request(app, _ask_event())
+    page = _ask_page(app)
+
+    harness.write("half done")
+    harness.press("backtab")
+    assert not page._typing
+    assert page.answer.text == "half done"
+
+    harness.press("down")  # the row moves; the draft does not
+    assert page.selected == 1
+    assert "half done" in harness.render().text
+
+    harness.press("tab")
+    assert page._typing
+    assert page.answer.text == "half done"
+    harness.write("!")
+    harness.press("enter")
+
+    event, _ = app.agent.runtime.client.agent.emitted[0]
+    assert event.payload == {"tool_call_id": "call-9", "answer": "half done!"}
+
+
+async def test_a_shell_shortcut_does_not_take_the_marker_back_to_the_draft():
+    """Ctrl-L redraws; it does not edit, so Enter still sends the marked row."""
+    app = build_app()
+    harness = _harness(app)
+    app.app.resize(80, 22)
+    await _show_request(app, _ask_event())
+    page = _ask_page(app)
+
+    harness.write("a draft")
+    harness.press("backtab")
+    assert not page._typing
+
+    for key in ("ctrl_l", "page_down", "f5"):
+        harness.press(key)
+        assert not page._typing, key
+
+    # ESC q is Alt+Q, which the editor does not handle; it must not arm the draft.
+    harness.press("q", alt=True)
+    assert not page._typing
+
+    # Alt+B is one of its legacy word motions, so that one does move the marker.
+    harness.press("b", alt=True)
+    assert page._typing
+    harness.press("backtab")
+
+    harness.press("enter")
+
+    event, _ = app.agent.runtime.client.agent.emitted[0]
+    assert event.payload == {"tool_call_id": "call-9", "answer": "Markdown"}
+
+
+async def test_editing_keys_take_the_marker_back_to_the_draft():
+    """Backspace and a paste edit the line, so they put the marker there before the edit lands."""
+    app = build_app()
+    harness = _harness(app)
+    app.app.resize(80, 22)
+    await _show_request(app, _ask_event())
+    page = _ask_page(app)
+
+    harness.write("half done")
+    harness.press("backtab")
+    assert not page._typing
+
+    harness.press("backspace")
+    assert page._typing
+    assert page.answer.text == "half don"
+
+    harness.press("backtab")
+    harness.paste(" paste")
+    assert page._typing
+    assert page.answer.text == "half don paste"
+
+    harness.press("enter")
+    event, _ = app.agent.runtime.client.agent.emitted[0]
+    assert event.payload == {"tool_call_id": "call-9", "answer": "half don paste"}
 
 
 async def test_a_multiple_choice_answer_is_its_ticks_and_the_typed_text():
@@ -4298,6 +4391,109 @@ async def test_a_multiple_choice_question_finishes_on_its_send_row():
     assert app.app.screens.top.name == "main"
 
 
+async def test_a_long_option_label_does_not_hide_the_rows_after_it():
+    """Each option is one row, cut rather than wrapped, so the window's rows are the drawn rows."""
+    app = build_app()
+    harness = _harness(app)
+    app.app.resize(40, 6)
+    await _show_request(app, _ask_event("Pick:", options=("first option " * 14, "second option", "third option")))
+
+    harness.press("down")
+    text = harness.render().text
+
+    assert "▸ ✓  2. second option" in text
+    assert "3. third option" in text
+
+    harness.press("enter")
+
+    event, _ = app.agent.runtime.client.agent.emitted[0]
+    assert event.payload == {"tool_call_id": "call-9", "answer": "second option"}
+
+
+async def test_an_option_label_is_one_row_even_if_it_carries_a_newline():
+    """An option is a row: a newline in a label may not spend a row the window did not budget."""
+    app = build_app()
+    harness = _harness(app)
+    app.app.resize(40, 8)
+    await _show_request(app, _ask_event("Pick:", options=("first\nsecond", "third")))
+
+    text = harness.render().text
+
+    assert "1. first second" in text
+    assert "2. third" in text
+
+
+async def test_the_send_row_is_drawn_even_when_the_keys_line_is_not():
+    """Five blocks in four rows: the hint yields, because an undrawn send row cannot be chosen."""
+    app = build_app()
+    harness = _harness(app)
+    app.app.resize(40, 4)
+    await _show_request(app, _ask_event("Pick:", options=("Markdown", "Plain text"), allow_multiple=True))
+
+    harness.press("enter")  # tick the first row
+    harness.press("down")
+    harness.press("down")  # past the choices, onto send
+    frame = harness.render()
+
+    assert "▸ ➤ send (1 chosen)" in frame.text
+    assert "up/down move" not in frame.text
+
+    harness.press("enter")
+
+    event, _ = app.agent.runtime.client.agent.emitted[0]
+    assert event.payload == {"tool_call_id": "call-9", "answer": "Markdown"}
+
+
+async def test_a_scrolling_draft_keeps_the_band_on_the_visible_rows():
+    """The prompt row scrolls away with a long draft; the band still says the line has the focus."""
+    app = build_app()
+    harness = _harness(app)
+    app.app.resize(40, 8)
+    await _show_request(app, _ask_event())
+
+    harness.write("draft " * 25)
+    frame = harness.render()
+    page = _ask_page(app)
+
+    assert page.answer.rect.height > 1
+    assert "\u25b8" not in frame.lines[page.answer.rect.y]
+    for row in range(page.answer.rect.y, page.answer.rect.bottom):
+        assert any(span.style.background == page.theme.selection for span in frame.styled[row]), row
+
+
+async def test_the_keys_line_names_the_key_that_actually_moves_the_focus():
+    """Tab reaches the line, Shift-Tab the choices, and a single-choice row says Enter sends."""
+    app = build_app()
+    harness = _harness(app)
+    app.app.resize(80, 22)
+    await _show_request(app, _ask_event())
+
+    harness.write("x")
+    assert "shift-tab for choices" in harness.render().text
+    harness.press("backtab")
+    assert "type or tab to edit" in harness.render().text
+
+
+async def test_the_keys_line_follows_a_multiple_choice_from_ticks_to_send():
+    app = build_app()
+    harness = _harness(app)
+    app.app.resize(80, 22)
+    await _show_request(app, _ask_event(options=("Markdown", "Plain text"), allow_multiple=True))
+
+    harness.write("x")
+    typing = harness.render().text
+    assert "shift-tab for choices" in typing
+    assert "ticks + yours" in typing
+
+    harness.press("backtab")
+    assert "enter ticks" in harness.render().text
+
+    harness.press("down")
+    harness.press("down")  # onto send
+    assert "enter sends" in harness.render().text
+    assert "up/down moves" in harness.render().text
+
+
 async def test_a_long_option_list_windows_around_the_highlight():
     """The model may offer twenty options; the panel can only show a few."""
     app = build_app()
@@ -4311,8 +4507,132 @@ async def test_a_long_option_list_windows_around_the_highlight():
 
     assert "▸ ✓  8. choice 8" in text
     assert "… 2 above" in text
-    assert "… 1 below" in text
+    assert "… 1 below" not in text  # the window has room for the last row as well
     assert "1. choice 1" not in text
+
+
+async def test_a_short_panel_windows_the_choices_around_the_marked_row():
+    """A long question in a short terminal used to clip the row Enter would send."""
+    app = build_app()
+    harness = _harness(app)
+    app.app.resize(40, 10)
+    question = "这是一个很长很长的问题，需要说明我们应该采用哪一种输出格式，特别长特别长，长到一行放不下。"
+    options = tuple(f"Option{n}" for n in range(1, 8))
+    await _show_request(app, _ask_event(question, options=options))
+    page = _ask_page(app)
+
+    for _ in range(6):
+        harness.press("down")
+    assert page.selected == 6
+    frame = harness.render()
+    # The panel gave the choices fewer rows than the window would like, and the
+    # row the marker is on is one of the rows it kept.
+    assert page._option_view is not None and page._option_view < 8
+    assert "▸ ✓  7. Option7" in frame.text
+
+    # Typing keeps the rows on screen and the marker on the line.
+    harness.write("自定义草稿")
+    frame = harness.render()
+    assert "▸ 自定义草稿" in frame.text
+    assert "7. Option7" in frame.text
+
+    # Up hands the marker back to the row above, which the window must show.
+    harness.press("up")
+    frame = harness.render()
+    assert page.selected == 5
+    assert "▸    6. Option6" in frame.text
+    assert "自定义草稿" in frame.text
+
+    harness.press("enter")
+
+    event, _ = app.agent.runtime.client.agent.emitted[0]
+    assert event.payload == {"tool_call_id": "call-9", "answer": "Option6"}
+
+
+async def test_a_panel_with_room_for_two_choices_still_shows_the_marked_one():
+    """Even the smallest panel spends its rows on the choices rather than on announcements."""
+    app = build_app()
+    harness = _harness(app)
+    app.app.resize(40, 5)
+    await _show_request(app, _ask_event("Pick:", options=tuple(f"Option{n}" for n in range(1, 8))))
+
+    for _ in range(4):
+        harness.press("down")
+    text = harness.render().text
+
+    assert "▸ ✓  5. Option5" in text
+
+
+async def test_a_panel_grows_back_when_the_terminal_does():
+    """The rows a short panel gave the choices must not become the height it keeps asking for."""
+    app = build_app()
+    harness = _harness(app)
+    question = "这是一个很长很长的问题，需要说明我们应该采用哪一种输出格式，特别长特别长，长到一行放不下。"
+    app.app.resize(40, 10)
+    await _show_request(app, _ask_event(question, options=tuple(f"Option{n}" for n in range(1, 8))))
+    page = _ask_page(app)
+
+    harness.render()
+    short = page.rect.height
+    assert short < page.preferred_height(40)
+
+    harness.resize(40, 24)
+    harness.render()
+    assert page.rect.height > short
+    assert page.rect.height == page.preferred_height(40)
+    assert all(f"{n}. Option{n}" in harness.render().text for n in range(1, 8))
+
+
+async def test_a_row_the_panel_did_not_draw_cannot_be_chosen():
+    """At three rows the send row has no space; the arrows stop at the last drawn row."""
+    app = build_app()
+    harness = _harness(app)
+    app.app.resize(40, 3)
+    await _show_request(app, _ask_event("Pick:", options=("Markdown", "Plain text"), allow_multiple=True))
+    page = _ask_page(app)
+
+    harness.press("enter")  # tick the first row
+    harness.press("down")
+    harness.press("down")  # the send row is not drawn, so this must not reach it
+    assert page.selected == 1
+    assert "➤ send" not in harness.render().text
+
+    harness.press("enter")  # ticks the second row, submits nothing
+    assert app.agent.runtime.client.agent.emitted == []
+    assert page.chosen == ["Markdown", "Plain text"]
+
+    # The line can still finish the answer: the ticks are the answer even with no words beside them.
+    harness.press("tab")
+    harness.press("enter")
+
+    event, _ = app.agent.runtime.client.agent.emitted[0]
+    assert event.payload == {"tool_call_id": "call-9", "answer": "Markdown, Plain text"}
+
+
+async def test_a_panel_with_no_room_for_the_choices_does_not_act_on_them():
+    """With two rows the choices are not drawn; Enter submits nothing the reader cannot see."""
+    app = build_app()
+    harness = _harness(app)
+    app.app.resize(40, 2)
+    await _show_request(app, _ask_event("Pick:", options=("Markdown", "Plain text")))
+    page = _ask_page(app)
+
+    harness.press("down")
+    assert page.selected == 0
+    assert page._choices.rect.height == 0
+
+    harness.press("enter")
+    assert app.agent.runtime.client.agent.emitted == []
+
+    # The line still works: its own words are what Enter sends, and the arrows
+    # that have no drawn row cannot take the marker away from a working draft.
+    harness.write("my own words")
+    for key in ("up", "down", "backtab"):
+        harness.press(key)
+        assert page._typing, key
+    harness.press("enter")
+    event, _ = app.agent.runtime.client.agent.emitted[0]
+    assert event.payload == {"tool_call_id": "call-9", "answer": "my own words"}
 
 
 async def test_a_question_without_options_echoes_the_answer_in_its_panel():
