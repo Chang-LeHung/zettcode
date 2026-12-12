@@ -18,7 +18,7 @@ import sys
 import time
 from pathlib import Path
 
-mode, cwd = sys.argv[1:]
+mode, cwd, mcp_override = sys.argv[1:]
 thread_id = "vendor-thread"
 turn_number = 0
 
@@ -66,13 +66,37 @@ for line in sys.stdin:
     elif method == "initialized":
         pass
     elif method == "config/read":
-        assert params == {"cwd": cwd}, request
-        reply({"config": {"mcp_servers": {"test": {}} if mode == "mcp" else {}, "web_search": "disabled",
+        assert params in ({}, {"cwd": cwd}), request
+        config = {"mcp_servers": {}, "web_search": "disabled", "orchestrator": {"mcp": {"enabled": False}},
             "features": dict.fromkeys(("hooks", "plugins", "apps", "browser_use", "computer_use", "multi_agent",
-                                      "multi_agent_v2", "remote_plugin"), False)}, "origins": {}})
+                                      "multi_agent_v2", "remote_plugin", "skill_mcp_dependency_install",
+                                      "agent_message_board_mcp"), False)}
+        if mode.startswith("mcp-"):
+            fresh = mcp_override == "mcp_servers={}"
+            config["mcp_servers"] = {"mcp.user": {"command": "mock", "enabled": fresh or mode == "mcp-still-enabled"}}
+            if mode == "mcp-missing":
+                del config["mcp_servers"]
+            elif mode == "mcp-malformed":
+                config["mcp_servers"]["mcp.user"]["enabled"] = 0
+            elif mode == "mcp-unexpected" and not fresh:
+                config["mcp_servers"]["unexpected"] = {"command": "mock", "enabled": False}
+            elif mode == "mcp-unsafe-name":
+                config["mcp_servers"]['inject"key'] = {"command": "mock", "enabled": True}
+        reply({"config": config, "origins": {}})
+    elif method == "configRequirements/read":
+        assert not params
+        if mode == "managed-missing":
+            reply({})
+        elif mode == "managed-feature":
+            reply({"requirements": {"featureRequirements": {"connectors": True}}})
+        else:
+            reply({"requirements": None})
     elif method in ("thread/start", "thread/resume"):
-        assert mode != "mcp", request
-        resuming = mode in ("resume", "missing", "wrong-id")
+        assert not mode.startswith("managed-"), request
+        if mode.startswith("mcp-"):
+            assert mode in ("mcp-start", "mcp-resume"), request
+            assert mcp_override == 'mcp_servers={"mcp.user"={enabled=false}}', mcp_override
+        resuming = mode in ("resume", "missing", "wrong-id", "mcp-resume")
         assert method == ("thread/resume" if resuming else "thread/start"), request
         expected = {"cwd": cwd, "sandbox": "read-only", "approvalPolicy": "never", "approvalsReviewer": "user",
                     "model": "opening-model", "developerInstructions": "extra instructions"}
@@ -157,38 +181,78 @@ class _FakeServerHarness(CodexHarness):
     def __init__(self, mode: str) -> None:
         self.mode = mode
 
-    def _client(self, workspace):
+    def _client(self, workspace, mcp_override="mcp_servers={}"):
         # Exercise the real client construction and alter only the fake executable.
-        client = super()._client(workspace)
+        client = super()._client(workspace, mcp_override)
         assert client.config.codex_bin is None
         assert set(client.config.config_overrides) >= {
             'sandbox_mode="read-only"',
             'approval_policy="never"',
             "features.hooks=false",
             "features.plugins=false",
-            "mcp_servers={}",
+            mcp_override,
         }
         client.config = replace(
-            client.config, launch_args_override=(sys.executable, "-u", "-c", _SERVER, self.mode, str(workspace))
+            client.config,
+            launch_args_override=(sys.executable, "-u", "-c", _SERVER, self.mode, str(workspace), mcp_override),
         )
         self.client = client
         return client
 
 
 @pytest.fixture
-def opening(tmp_path):
+def opening(tmp_path, monkeypatch):
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path))
+    for name in (
+        "CODEX_EXEC_SERVER_URL",
+        "CODEX_EXEC_SERVER_URLS",
+        "CODEX_EXEC_SERVER_NOISE_REGISTRY_URL",
+        "CODEX_EXEC_SERVER_NOISE_ENVIRONMENT_ID",
+        "CODEX_EXEC_SERVER_NOISE_AUTH_TOKEN",
+    ):
+        monkeypatch.delenv(name, raising=False)
     return OpenOptions("host-session", tmp_path, "opening-model", "extra instructions", vendor_managed_tools=True)
+
+
+@pytest.mark.parametrize("source", ["environment", "file", "tilde-home", "empty-home", "non-utf8-codex-home"])
+async def test_rejects_external_executor_before_launch(opening, source, monkeypatch):
+    message = "built-in local executor"
+    if source == "environment":
+        monkeypatch.setenv("CODEX_EXEC_SERVER_URL", "http://127.0.0.1:1")
+    elif source == "tilde-home":
+        monkeypatch.setenv("CODEX_HOME", f"~/{opening.workspace.name}")
+        message = "expanded path for CODEX_HOME"
+    elif source == "empty-home":
+        if sys.platform == "win32":
+            pytest.skip("HOME is a POSIX home override")
+        monkeypatch.setenv("HOME", "")
+        monkeypatch.delenv("CODEX_HOME")
+        message = "Set an absolute HOME"
+    elif source == "non-utf8-codex-home":
+        if sys.platform == "win32":
+            pytest.skip("surrogate escapes represent non-UTF-8 POSIX environment bytes")
+        monkeypatch.setenv("CODEX_HOME", f"{opening.workspace}/bad-\udcff")
+        message = "Could not verify the Codex local executor"
+    else:
+        (opening.workspace / "environments.toml").touch()
+    harness = CodexHarness()
+    factory = Mock()
+    monkeypatch.setattr(harness, "_client", factory)
+    with pytest.raises(HarnessUnavailable, match=message):
+        async with harness.open(opening):
+            pytest.fail("unexpectedly opened a conversation")
+    factory.assert_not_called()
 
 
 pytestmark = pytest.mark.usefixtures("reap_fake_server_on_eof")
 
 
-@pytest.mark.parametrize("mode", ["start", "resume", "refusals"])
+@pytest.mark.parametrize("mode", ["start", "resume", "refusals", "mcp-start", "mcp-resume"])
 async def test_lifecycle_uses_exact_policy_and_correlated_turns(opening, mode):
     async def exercise():
         options = (
             replace(opening, resuming=True, resume_handle="vendor-thread", has_turns=True)
-            if mode == "resume"
+            if mode in ("resume", "mcp-resume")
             else opening
         )
         harness = _FakeServerHarness(mode)
@@ -212,7 +276,13 @@ async def test_lifecycle_uses_exact_policy_and_correlated_turns(opening, mode):
         ("wrong-id", "connection"),
         ("network", "permission"),
         ("approval-policy", "permission"),
-        ("mcp", "permission"),
+        ("mcp-missing", "permission"),
+        ("mcp-malformed", "permission"),
+        ("mcp-unsafe-name", "permission"),
+        ("mcp-still-enabled", "permission"),
+        ("mcp-unexpected", "permission"),
+        ("managed-feature", "permission"),
+        ("managed-missing", "permission"),
     ],
 )
 async def test_open_fails_closed_without_fallback(opening, mode, kind):
