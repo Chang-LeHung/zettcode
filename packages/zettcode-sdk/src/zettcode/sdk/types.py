@@ -531,7 +531,8 @@ class DaemonInfo:
         title: The session's own name, once the model has written one.
         model: The model it runs on.
         effort: The reasoning level it runs at, or ``None`` for the model's own.
-        permission: Native shell level (``deny``, ``ask``, ``safe``, or ``full``) or Claude Code mode (``auto`` or ``deny``).
+        permission: Native shell level (``deny``, ``ask``, ``safe``, or ``full``), Claude Code mode
+            (``auto`` or ``deny``), or Codex mode (``read-only``).
         system_prompt: The role it was started with, added to the system prompt of every request, or ``None`` when it
             was given none.
         pid: Its process id, or ``0`` when it never recorded one.

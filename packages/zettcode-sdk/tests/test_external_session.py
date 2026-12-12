@@ -217,6 +217,30 @@ async def test_cancellation_leaves_no_terminal_event_and_releases_the_session_lo
     assert [event.kind for event in history.events()] == ["open", "user", "assistant", "user", "assistant", "end"]
 
 
+async def test_stop_during_foreground_open_cancels_without_journaling_a_prompt(setup, monkeypatch):
+    workspace, adapter = setup
+    opening = asyncio.Event()
+    closed = asyncio.Event()
+
+    @asynccontextmanager
+    async def stalled(_opts):
+        try:
+            opening.set()
+            await asyncio.Future()
+            yield  # pragma: no cover
+        finally:
+            closed.set()
+
+    monkeypatch.setattr(adapter, "open", stalled)
+    stop = asyncio.Event()
+    session = ForegroundSession.create(workspace, adapter.id, "model-a")
+    turn = asyncio.create_task(session.prompt(Prompt("not submitted"), stop=stop))
+    await asyncio.wait_for(opening.wait(), 2)
+    stop.set()
+    assert (await asyncio.wait_for(turn, 2)).interrupted
+    assert closed.is_set() and not session.history().events
+
+
 async def test_unknown_session_prompt_does_not_create_a_directory(setup):
     workspace, adapter = setup
     session = ForegroundSession(workspace.resolve(), "00112233-4455-6677-8899-aabbccddeeff", adapter.id, "model-a")

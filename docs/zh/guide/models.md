@@ -31,6 +31,19 @@ Claude Code 只接收文本。要换模型或 harness，用 `/new` 开一个新�
 在交互式终端里，Claude Code 沿用自己的工具集和权限。ZettCode 可以在各自的面板里展示
 [`AskUserQuestion` 提问](./interface#claude-code-questions)和部分[读取或编辑文件的审批请求](./interface#external-harness-approvals)。
 
+### 在终端中使用 Codex {#use-codex-in-the-terminal}
+
+先运行 `/new`，再用 `/model` 选择 **Codex (read-only)** 下的模型。菜单向随 ZettCode 安装的 Codex App Server
+查询实际可选模型，不发送消息。也可以输入带前缀的模型 ID，例如 `/model codex:gpt-6.2-sol`，前提是菜单列出了该模型。
+请先用 `codex login` 登录，或为 Codex 的模型供应商配置凭据；它不会使用 ZettCode 原生模型的 token。
+如果查不到模型，请检查 Codex 配置，再打开 `/model` 重试。
+
+Codex 只接收文本，沿用自己的只读工具，禁止沙箱内联网及权限升级。只读不等于没有工具，也不等于只能读工作区：
+Codex 可以读取其沙箱允许访问的文件。ZettCode 不向 Codex 提供原生 shell 权限、broker 工具、审批提示或结构化提问。
+轮次运行时，按 Esc 或 Ctrl-C 可以请求中断；这不会撤销已经完成的动作。
+
+### 恢复已保存的会话
+
 `/resume` 列出当前工作区的原生会话和交互式外部会话，外部会话一栏会标出 harness 和模型名称。列表不包含外部守护进程的会话。
 选中一行，或把完整的本地会话 ID 传给 `/resume`。也可以从终端运行 `zettcode --resume SESSION -w DIR`
 （或 `zettcode resume SESSION -w DIR`），打开该工作区里这两种已保存的交互式会话。命令行必须带 ID；想浏览列表，

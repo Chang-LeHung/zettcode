@@ -319,8 +319,8 @@ async def spawn_daemon(
         harness: The harness to run, defaulting to the saved harness on resume or ZettCode for a new daemon.
         name: A label saying what the daemon is for, recorded beside it.
         title: What to call the session. ``None`` lets it name itself from its first answer.
-        permission: ZettCode shell level (``deny``, ``ask``, ``safe``, or ``full``) or Claude Code mode
-            (``auto`` or ``deny``). New daemons default to ``full`` or Claude Code Auto respectively.
+        permission: ZettCode shell level (``deny``, ``ask``, ``safe``, or ``full``), Claude Code mode
+            (``auto`` or ``deny``), or Codex mode (``read-only`` only). New daemons use the harness default.
             Resumes retain the saved level unless explicit.
         system_prompt: A role, added to the system prompt of every request the daemon makes: how one background
             agent is a reviewer and another a builder. It belongs to the process, so ``resume`` by hand opens the
@@ -335,10 +335,10 @@ async def spawn_daemon(
             the role is blank (whitespace only), which would run as no role at all.
         DaemonStartError: The process exited, or never became reachable; the message is what it said.
     """
-    if permission is not None and permission not in (*PERMISSIONS, "auto"):
-        raise ConfigurationError(
-            f"A daemon's permission is one of {', '.join((*PERMISSIONS, 'auto'))}, not {permission!r}"
-        )
+    from zettcode.daemon import SPAWN_PERMISSIONS
+
+    if permission is not None and permission not in SPAWN_PERMISSIONS:
+        raise ConfigurationError(f"A daemon's permission is one of {', '.join(SPAWN_PERMISSIONS)}, not {permission!r}")
     if system_prompt is not None and not system_prompt.strip():
         # The same refusal the process makes, said as a configuration error so a caller is not told a start failed
         # when nothing was started: a blank role runs as none, and the reader would think it had one.

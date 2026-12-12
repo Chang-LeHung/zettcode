@@ -123,13 +123,23 @@ class ExternalHistory:
             finally:
                 temporary.unlink(missing_ok=True)
 
-    def initialize(self, session_id: str, harness: str, model: str | None, *, foreground: bool = False) -> None:
+    def initialize(
+        self,
+        session_id: str,
+        harness: str,
+        model: str | None,
+        *,
+        foreground: bool = False,
+        require_existing: bool = False,
+    ) -> None:
         if foreground and not model:
             raise ValueError("an interactive external conversation needs a model")
         self.path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
         try:
             metadata = self._metadata()
         except FileNotFoundError:
+            if require_existing:
+                raise ValueError("external history metadata is missing; refusing to recreate it") from None
             fd = os.open(self.path, os.O_CREAT | os.O_WRONLY, 0o600)
             try:
                 if os.fstat(fd).st_size:

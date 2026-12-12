@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable, Iterator
+from contextlib import AsyncExitStack
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from heapq import nlargest
@@ -29,7 +30,7 @@ from zettcode.harness import (
 
 from .errors import ConfigurationError, SessionLockedError, SessionNotFoundError
 from .external_history import ExternalHistory, HistoryPage
-from .external_turn import read_external_turn
+from .external_turn import interruptible_external_turn, read_external_turn
 from .harnesses import external_backends
 from .types import SessionInfo
 
@@ -292,6 +293,7 @@ class ForegroundSession:
         on_event: Callable[[AssistantText | ToolCall | ToolOutcome], None] | None = None,
         on_approval: ForegroundApproval | None = None,
         on_question: QuestionHandler | None = None,
+        stop: asyncio.Event | None = None,
     ) -> TurnEnd:
         """Run one turn using the saved binding. Interactive routes need an opted-in adapter and presenter."""
         backend = external_backends().get(self.harness)
@@ -335,18 +337,45 @@ class ForegroundSession:
                 if questions is not None:
                     questions.close()
 
+            if stop is not None and stop.is_set():
+                return TurnEnd(interrupted=True)
             opening = OpenOptions(
                 self.id,
                 self.workspace,
                 self.model,
                 resuming=has_turns,
-                resume_handle=handle,
+                resume_handle=handle if has_turns else None,
                 has_turns=has_turns,
                 request_approval=approvals.request if approvals is not None else None,
                 request_question=questions.request if questions is not None else None,
                 vendor_managed_tools=True,
             )
-            async with adapter.open(opening) as conversation:
+            async with AsyncExitStack() as stack:
+                if stop is None:
+                    conversation = await stack.enter_async_context(adapter.open(opening))
+                else:
+                    owner = asyncio.current_task()
+                    assert owner is not None
+                    stopping_open = False
+
+                    async def cancel_open() -> None:
+                        nonlocal stopping_open
+                        await stop.wait()
+                        stopping_open = True
+                        owner.cancel()
+
+                    watcher = asyncio.create_task(cancel_open())
+                    try:
+                        conversation = await stack.enter_async_context(adapter.open(opening))
+                    except asyncio.CancelledError:
+                        if not stopping_open:
+                            raise
+                        return TurnEnd(interrupted=True)
+                    finally:
+                        watcher.cancel()
+                        await asyncio.gather(watcher, return_exceptions=True)
+                    if stop.is_set():
+                        return TurnEnd(interrupted=True)
                 journal.set_resume_handle(conversation.resume_handle)
                 number = journal.begin(prompt, sender="User", via="user", group=None)
                 if approvals is not None:
@@ -354,14 +383,15 @@ class ForegroundSession:
                 if questions is not None:
                     questions.active = True
                 try:
-                    end = await read_external_turn(
-                        conversation,
-                        prompt,
-                        journal,
-                        number,
-                        on_event=on_event,
-                        on_terminal=close_interactions,
+                    stream = read_external_turn(
+                        conversation, prompt, journal, number, on_event=on_event, on_terminal=close_interactions
                     )
+                    if stop is None or capabilities.interrupt_timeout is None:
+                        end = await stream
+                    else:
+                        end = await interruptible_external_turn(
+                            conversation, stream, stop, capabilities.interrupt_timeout
+                        )
                 finally:
                     close_interactions()
                     if questions is not None:

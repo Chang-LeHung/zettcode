@@ -210,6 +210,9 @@ class Capabilities:
     # The adapter supports the operator_approval contract in OpenOptions, without Full or a decision deadline.
     operator_approval: bool = False
     user_questions: bool = False  # Supports the independent question callback in OpenOptions.
+    # A daemon may explicitly delegate vendor-managed, read-only tools without escalation or host tools.
+    # Such adapters must enforce the restriction themselves; this is not the host's no-tools `deny` mode.
+    daemon_read_only: bool = False
 
 
 HARNESS_ID_MAX = 40

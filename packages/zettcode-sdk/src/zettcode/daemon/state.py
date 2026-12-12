@@ -221,7 +221,7 @@ class State:
             # The adapter might not be installed anymore; a stored ID still identifies local history.
             if not isinstance(state.harness, str) or not state.harness.strip():
                 return None
-            levels = PERMISSIONS if state.harness == HARNESS_ZETTCODE else ("deny", "safe", "full")
+            levels = PERMISSIONS if state.harness == HARNESS_ZETTCODE else ("deny", "safe", "full", "read-only")
             if state.permission not in (None, *levels) and not (
                 state.harness == HARNESS_CLAUDE_CODE and state.permission == "auto"
             ):

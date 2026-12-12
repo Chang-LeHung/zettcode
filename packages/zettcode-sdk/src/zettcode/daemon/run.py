@@ -849,6 +849,7 @@ async def serve(options: Options) -> int:
                 supports_auto=(
                     options.harness == HARNESS_CLAUDE_CODE and backend.descriptor.capabilities.operator_approval
                 ),
+                read_only=backend.descriptor.capabilities.daemon_read_only,
             )
             if options.session is not None:
                 if not backend.descriptor.capabilities.resume:
@@ -866,6 +867,8 @@ async def serve(options: Options) -> int:
         return _failed(f"unsupported daemon harness: {options.harness!r}")
     if options.permission == "auto":
         return _failed("--permission auto is only available for Claude Code daemons")
+    if options.permission == "read-only":
+        return _failed("--permission read-only requires an external harness that supports it")
     try:
         client = _client(options)
     except (ConfigurationError, SessionLockedError, SessionNotFoundError, WorkspaceConflictError) as error:

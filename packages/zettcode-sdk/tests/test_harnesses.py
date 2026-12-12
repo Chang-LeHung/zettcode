@@ -64,7 +64,7 @@ async def test_a_second_installed_harness_routes_only_execution_to_its_factory(t
     monkeypatch.setitem(sys.modules, catalog.__name__, catalog)
     installed.append(point(DESCRIPTOR.id, "test_harness_metadata:registration"))
 
-    assert harnesses.harness_ids() == ("zettcode", "claude-code", DESCRIPTOR.id)
+    assert harnesses.harness_ids() == ("zettcode", "claude-code", "codex", DESCRIPTOR.id)
     assert harnesses.external_backends()[DESCRIPTOR.id].descriptor.models == (HarnessModel("m", "Second M"),)
     parser, _ = _build_parser(with_plugins=False)
     args = parser.parse_args(["spawn", "--harness", DESCRIPTOR.id, "--model", "m"])
@@ -134,6 +134,94 @@ def test_duplicate_reserved_and_unusable_entries_do_not_hide_other_catalogs(monk
         assert tuple(harnesses.discover_harnesses(ordered)) == (DESCRIPTOR.id,)
     for rejected in ("zettcode", "duplicated", "missing", "mismatch", "malformed"):
         assert repr(rejected) in caplog.text
+
+
+async def test_codex_daemon_uses_read_only_and_exact_resume_with_local_history(tmp_path, monkeypatch):
+    from zettcode.broker.models import Incoming
+    from zettcode.broker.protocol import VIA_USER, PeerInfo
+    from zettcode.harness import AssistantText, Conversation, TurnEnd
+
+    if sys.platform == "win32":
+        pytest.skip("Codex daemon process cleanup is not supported on Windows")
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    options = run.Options(tmp_path, "token", harness="codex", model="test-model", permission="read-only")
+    opened = []
+    replies: asyncio.Queue[str] = asyncio.Queue()
+    online: asyncio.Queue[external.ExternalDaemon] = asyncio.Queue()
+    descriptor = harnesses.external_backends()["codex"].descriptor
+
+    class Thread(Conversation):
+        resume_handle = "codex-vendor-thread"
+
+        async def turn(self, prompt):
+            yield AssistantText("reply to " + prompt.text)
+            yield TurnEnd("reply to " + prompt.text)
+
+    class Adapter(Harness):
+        id, title, capabilities = descriptor.id, descriptor.title, descriptor.capabilities
+
+        @asynccontextmanager
+        async def open(self, opts):
+            opened.append(opts)
+            assert opts.vendor_managed_tools and not opts.tools
+            assert opts.request_approval is None and opts.request_question is None and not opts.operator_approval
+            yield Thread()
+
+    class Broker:
+        title = "Codex"
+        connected = True
+
+        def __init__(self, _id, _title, *, on_message, **_kwargs):
+            self.host = on_message.__self__
+
+        async def __aenter__(self):
+            online.put_nowait(self.host)
+            return self
+
+        async def __aexit__(self, *_):
+            pass
+
+        async def set_status(self, _status):
+            pass
+
+        async def reply(self, _message, text):
+            replies.put_nowait(text)
+
+    adapter = Adapter()
+    monkeypatch.setattr(external, "ExternalSession", Broker)
+    monkeypatch.setattr(external, "_stop_on_signals", lambda _: None)
+    backends = {"codex": harnesses.ExternalBackend(descriptor, lambda: adapter)}
+    monkeypatch.setattr(harnesses, "external_backends", lambda: backends)
+
+    async def exercise(options, text):
+        task = asyncio.create_task(run.serve(options))
+        try:
+            daemon = await asyncio.wait_for(online.get(), 2)
+            while not daemon.accepting and not task.done():
+                await asyncio.sleep(0.001)
+            message = Incoming(PeerInfo("synthetic", "User", "User", "", "idle"), text, 1, VIA_USER, direct=True)
+            assert daemon.take(message).accepted
+            assert await asyncio.wait_for(replies.get(), 2) == "reply to " + text
+            daemon.stopping.set()
+            assert await asyncio.wait_for(task, 2) == run.EXIT_OK
+            return daemon.initial.session_id
+        finally:
+            if not task.done():
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    from dataclasses import replace
+
+    session_id = await exercise(options, "first")
+    page = await daemon_history_page(tmp_path, session_id, "codex")
+    assert page.events[-1].payload["text"] == "reply to first"
+    assert session_id != Thread.resume_handle
+    assert await exercise(replace(options, session=session_id), "second") == session_id
+    assert [(o.resuming, o.resume_handle) for o in opened] == [(False, None), (True, Thread.resume_handle)]
+    journal = external.history_for(Registry(), str(tmp_path), session_id)
+    journal.path.unlink()
+    assert await run.serve(replace(options, session=session_id)) == run.EXIT_UNUSABLE
+    assert len(opened) == 2 and not journal.path.exists()
 
 
 async def test_uninstalled_harness_stays_listed_and_readable_but_cannot_resume(tmp_path, monkeypatch, installed):

@@ -199,6 +199,8 @@ class ExternalDaemon:
             return Receipt(False, "this daemon is stopping")
         if not self.accepting:
             return Receipt(False, "this daemon is still starting", busy=True)
+        if message.images and self.harness.capabilities.daemon_read_only:
+            return Receipt(False, f"{self.harness.title} accepts text messages only")
         if len(self.priority) + len(self.followups) >= MAX_WAITING:
             return Receipt(False, "this daemon's inbox is full", busy=True)
         if self._withdraw_choice() is not None and self.active is not None:
@@ -493,13 +495,18 @@ async def serve_external(options: Options, harness: Harness) -> int:
         and harness.capabilities.operator_approval
         and harness.capabilities.interrupt_timeout is not None
     )
-    auto = options.permission == "auto" and supports_auto
-    if options.permission != "deny" and not auto:
-        modes = "deny or auto" if supports_auto else "deny"
-        return _failed(f"{harness.title} daemons only support --permission {modes}")
+    from .process import SpawnFailed, _check_external_permission
+
+    read_only = harness.capabilities.daemon_read_only
+    try:
+        _check_external_permission(harness.title, options.permission, supports_auto=supports_auto, read_only=read_only)
+    except SpawnFailed as error:
+        return _failed(str(error))
+    auto = options.permission == "auto"
     daemon = ExternalDaemon(options, session_id, harness)
     _stop_on_signals(daemon.stopping)
     beat = None
+    startup_watch = None
     journal_lock = daemon.history.writer_lock()
     try:
         claim_workspace(daemon.history.path.parent.parent, options.workspace)
@@ -507,29 +514,48 @@ async def serve_external(options: Options, harness: Harness) -> int:
             return _failed(f"External session {session_id} already has a writer")
         daemon.mark("starting", starting=True)
         beat = asyncio.create_task(daemon.heartbeat())
-        daemon.history.initialize(session_id, harness.id, options.model)
+        daemon.history.initialize(
+            session_id, harness.id, options.model, require_existing=read_only and options.session is not None
+        )
         instructions = (
-            "Use the ZettCode broker tools for messages to other sessions. Do not send unsolicited acknowledgments."
+            "Reply to the incoming message without sending unsolicited acknowledgments."
+            if read_only
+            else "Use the ZettCode broker tools for messages to other sessions. Do not send unsolicited acknowledgments."
         )
         if harness.capabilities.user_questions:
             instructions += " Use the built-in question tool for structured user questions, not for tool authorization."
         if options.system_prompt:
             instructions += "\n\n" + options.system_prompt
+        has_turns = daemon.history.has_turns()
+        handle = daemon.history.resume_handle()
+        # An untouched Codex thread has no saved rollout. Only a daemon with no submitted turn may
+        # replace that empty placeholder; after the first journaled prompt, resume must be exact.
+        resume = options.session is not None and (not read_only or has_turns)
         opening = OpenOptions(
             session_id,
             options.workspace,
             options.model,
             instructions,
-            resuming=options.session is not None,
-            resume_handle=daemon.history.resume_handle(),
-            tools=daemon.tools(),
-            has_turns=daemon.history.has_turns(),
-            request_question=daemon.ask_question if harness.capabilities.user_questions else None,
+            resuming=resume,
+            resume_handle=handle if resume else None,
+            tools=() if read_only else daemon.tools(),
+            has_turns=has_turns,
+            request_question=daemon.ask_question if harness.capabilities.user_questions and not read_only else None,
             request_approval=daemon.approve_tool if auto else None,
             operator_approval=auto,
-            vendor_managed_tools=auto,
+            vendor_managed_tools=auto or read_only,
         )
+        serving = asyncio.current_task()
+        assert serving is not None
+
+        async def stop_while_opening() -> None:
+            await daemon.stopping.wait()
+            serving.cancel()
+
+        startup_watch = asyncio.create_task(stop_while_opening())
         async with daemon.broker, harness.open(opening) as conversation:
+            startup_watch.cancel()
+            await asyncio.gather(startup_watch, return_exceptions=True)
             if daemon.stopping.is_set():
                 return EXIT_OK
             daemon.history.set_resume_handle(conversation.resume_handle)
@@ -552,6 +578,10 @@ async def serve_external(options: Options, harness: Harness) -> int:
                     pending.cancel()
                 await asyncio.gather(worker, beat, stop, return_exceptions=True)
         return EXIT_OK
+    except asyncio.CancelledError:
+        if daemon.stopping.is_set():
+            return EXIT_OK
+        raise
     except HarnessUnavailable as error:
         daemon.record.log(f"{harness.title} unavailable ({error.kind}): {error}")
         return _failed(str(error))
@@ -559,6 +589,9 @@ async def serve_external(options: Options, harness: Harness) -> int:
         daemon.record.log(f"{harness.title} daemon: {type(error).__name__}: {error}")
         return _failed(str(error))
     finally:
+        if startup_watch is not None:
+            startup_watch.cancel()
+            await asyncio.gather(startup_watch, return_exceptions=True)
         if beat is not None:
             beat.cancel()
             await asyncio.gather(beat, return_exceptions=True)

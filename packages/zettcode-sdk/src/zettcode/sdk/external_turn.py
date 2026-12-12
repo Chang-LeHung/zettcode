@@ -2,11 +2,32 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import asyncio
+from collections.abc import Callable, Coroutine
+from typing import Any
 
 from zettcode.harness import AssistantText, Conversation, Prompt, ToolCall, ToolOutcome, TurnEnd
 
 from .external_history import ExternalHistory
+
+
+async def interruptible_external_turn(
+    conversation: Conversation, stream: Coroutine[Any, Any, TurnEnd], stop: asyncio.Event, timeout: float
+) -> TurnEnd:
+    """Do not release the connection until interrupt is acknowledged and the stream terminates."""
+    result = asyncio.create_task(stream)
+    requested = asyncio.create_task(stop.wait())
+    try:
+        await asyncio.wait((result, requested), return_when=asyncio.FIRST_COMPLETED)
+        if not result.done():
+            await asyncio.wait_for(conversation.interrupt(), timeout)
+            return await asyncio.wait_for(asyncio.shield(result), timeout)
+        return await result
+    finally:
+        requested.cancel()
+        if not result.done():
+            result.cancel()
+        await asyncio.gather(requested, result, return_exceptions=True)
 
 
 async def read_external_turn(

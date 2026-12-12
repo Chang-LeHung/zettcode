@@ -179,9 +179,16 @@ class Daemons:
                 ):
                     permission = inherited_permission
                 else:
-                    permission = _default_permission(harness, resuming=resume is not None, saved=saved_state)
+                    permission = _default_permission(
+                        harness,
+                        resuming=resume is not None,
+                        saved=saved_state,
+                        read_only=backend is not None and backend.descriptor.capabilities.daemon_read_only,
+                    )
             if backend is None and permission not in PERMISSIONS:
-                raise SpawnFailed("--permission auto is only available for Claude Code daemons")
+                if permission == "auto":
+                    raise SpawnFailed("--permission auto is only available for Claude Code daemons")
+                raise SpawnFailed("--permission read-only requires an external harness that supports it")
             if previous is not None:
                 assert saved_state is not None
                 if previous.alive:
@@ -219,6 +226,7 @@ class Daemons:
                 arguments,
                 inherited,
                 supports_auto=harness == HARNESS_CLAUDE_CODE and backend.descriptor.capabilities.operator_approval,
+                read_only=backend.descriptor.capabilities.daemon_read_only,
             )
         saved_parent = saved_state.parent_session_id if saved_state is not None else None
         if saved_parent is not None:
@@ -541,6 +549,11 @@ class Daemons:
                     raise UpdateFailed(
                         "Stop and resume the Claude Code daemon with --permission deny or auto to change mode"
                     )
+                backend = external_backends().get(state.harness)
+                if (backend is not None and backend.descriptor.capabilities.daemon_read_only) or (
+                    state.permission == "read-only"
+                ):
+                    raise UpdateFailed(f"{harness_title} daemons only support --permission read-only")
                 raise UpdateFailed(f"{harness_title} daemons only support --permission deny")
             if title is not None and not title.strip():
                 raise UpdateFailed("a title needs at least one character")
@@ -906,12 +919,14 @@ def _resume_harness(harness: str | None, resume: str | None, saved: State | None
     return harness if harness is not None else "zettcode"
 
 
-def _default_permission(harness: str, *, resuming: bool, saved: State | None) -> str:
+def _default_permission(harness: str, *, resuming: bool, saved: State | None, read_only: bool = False) -> str:
     if harness == HARNESS_ZETTCODE:
         # A legacy record with no level dates from the safe default. Resuming it must not widen access.
         return (saved.permission or "safe") if saved is not None else "full"
     if resuming:
         return saved.permission if saved is not None and saved.permission is not None else "deny"
+    if read_only:
+        return "read-only"
     return "auto" if harness == HARNESS_CLAUDE_CODE else "deny"
 
 
@@ -924,17 +939,26 @@ def _check_external_options(
     plugin_state: Mapping[str, Mapping[str, object]],
     *,
     supports_auto: bool = False,
+    read_only: bool = False,
 ) -> None:
     """Fail closed on permissions and settings the external daemon host does not apply."""
-    if permission != "deny" and not (permission == "auto" and supports_auto):
-        modes = "deny or auto" if supports_auto else "deny"
-        raise SpawnFailed(f"{title} daemons only support --permission {modes}")
+    _check_external_permission(title, permission, supports_auto=supports_auto, read_only=read_only)
     if effort is not None:
         raise SpawnFailed(f"{title} daemons do not support --effort")
     if compact_percent is not None:
         raise SpawnFailed(f"{title} daemons do not support --compact")
     if plugin_arguments or plugin_state:
         raise SpawnFailed(f"{title} daemons do not support ZettCode plugin arguments or inherited plugin state")
+
+
+def _check_external_permission(title: str, permission: str, *, supports_auto: bool, read_only: bool) -> None:
+    modes = ("read-only",) if read_only else ("deny", "auto") if supports_auto else ("deny",)
+    if permission not in modes:
+        raise SpawnFailed(f"{title} daemons only support --permission {' or '.join(modes)}")
+    if read_only and os.name == "nt":
+        raise SpawnFailed(
+            f"{title} daemons are not supported on Windows: the daemon cannot guarantee App Server cleanup"
+        )
 
 
 def _check_live_parent(session_id: str) -> None:
