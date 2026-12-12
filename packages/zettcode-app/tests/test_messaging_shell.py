@@ -27,6 +27,7 @@ from zettcode.messaging.relayed import Relayed
 from zettcode.plugin_api.entries import RelayEntry, TextEntry
 from zettcode.relay import RELAY
 from zettcode.sdk.events import Steered
+from zettcode.wire import SessionCache
 
 ME = "session-0001"
 BOB = "02b20c86-bbbb-7000-8000-000000000002"
@@ -133,6 +134,26 @@ async def make(host: Host):
 async def see_each_other(shell: Shell, other: BrokerClient) -> None:
     await eventually(lambda: any(e.session_id == BOB for e in shell.messenger.peers()), 3)
     await eventually(lambda: any(e.session_id == ME for e in other.others()), 3)
+
+
+async def test_the_shell_publishes_session_cache_updates_to_other_peers(make, monkeypatch):
+    shell = await make()
+    bob, _ = await make.other()
+    await see_each_other(shell, bob)
+    cache = None
+    runtime = shell.app.client._agent.runtime
+    monkeypatch.setattr(runtime.persistence, "session_cache", lambda _: cache)
+
+    def current_cache():
+        return next(peer.session_cache for peer in bob.others() if peer.session_id == ME)
+
+    assert current_cache() is None
+    cache = SessionCache(100, 200, 1, 1, True)
+    shell.app._usage_updated(shell.app.client.usage, ME)
+    await eventually(lambda: current_cache() == cache, 3)
+    cache = SessionCache(100, 200, 1, 2, True)
+    shell.app._usage_updated(shell.app.client.usage, ME)
+    await eventually(lambda: current_cache() == cache, 3)
 
 
 # -- receiving ----------------------------------------------------------------------------------------

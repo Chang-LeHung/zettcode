@@ -281,12 +281,19 @@ a default from the configuration, so a record that never reported one is shown b
 rows have no record at all and show only the model. A narrow window drops the level whole rather than cutting it into
 another level's name, and keeps the model and the columns beside it. Press `i` for **Effort** on a line of its own.
 
-On **Sessions**, **Daemons**, **Children**, and **History**, `CACHE` shows cache-read
-input tokens divided by all input tokens (including cache reads and writes) on the latest completed model call in the
-main conversation. It is not a session total and does not include side questions. `0.00%` is a reported miss; `—`
-means there is no reading, including when the provider or harness did not report it or the record predates the column.
-A rewind clears the session’s reading until its next main-conversation model call completes. A stopped daemon
-still shows what its own record last reported, even if you continue the session separately.
+On **Sessions**, **Daemons**, **Children**, and **History**, `CACHE` is the session’s cumulative cache-hit rate:
+total cache-read tokens divided by total input tokens (including cache reads and writes) for completed
+main-conversation model calls whose provider adapter reported both counters. Each call in a tool loop counts
+separately, including across model switches. Side questions and compaction summaries do not count. A call with
+missing counters is not a miss and does not enter the denominator. `0.00%` is a measured miss; `—` means no
+measured input is available. Press `i` to see the token counts and how many tracked calls were measured. The details
+flag known gaps in tracking. If the store cannot save even the gap marker, a stopped process cannot report that
+loss later. Old history is not reconstructed from transcripts or from the old single-call percentage.
+An older broker that does not carry the new field or an external harness that does not report it shows `—`.
+
+Resuming a session keeps its tally. Rewinding changes the conversation the model sees, not the calls already made.
+A new session or fork starts a new tally. A stopped daemon keeps the snapshot it last reported, even if you continue
+the session separately.
 
 If the columns do not fit, use `[` / `]` or `Shift` + mouse wheel over the table to reveal
 more columns without moving the selection. `Alt+←` / `Alt+→` also work when the terminal reports them. The name stays

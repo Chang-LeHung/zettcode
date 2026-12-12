@@ -10,7 +10,8 @@ from __future__ import annotations
 
 import base64
 from abc import ABC, abstractmethod
-from dataclasses import dataclass
+from collections.abc import Mapping
+from dataclasses import asdict, dataclass
 
 #: How a message reached its recipient: a reader typed it into another session, an agent used its tool, or it came
 #: from something that is not a ZettCode session at all. The broker speaks the same words when it carries one, so a
@@ -29,6 +30,51 @@ def cache_hit_fraction(value: object) -> float | None:
     if (type(value) is int or type(value) is float) and 0 <= value <= 1:
         return float(value)
     return None
+
+
+@dataclass(frozen=True, slots=True)
+class SessionCache:
+    """Main-conversation cache accounting, independent of the selected transcript branch.
+
+    Only calls with both counters enter the token sums. ``observed_calls`` also counts completed calls
+    without a usable measurement; ``from_start`` is false when earlier coverage is unknown.
+    """
+
+    read_tokens: int = 0
+    input_tokens: int = 0
+    measured_calls: int = 0
+    observed_calls: int = 0
+    from_start: bool = False
+
+    @property
+    def rate(self) -> float | None:
+        """The weighted cache-hit rate, or None when there was no measured input."""
+        return self.read_tokens / self.input_tokens if self.input_tokens else None
+
+    def to_wire(self) -> dict[str, int | bool]:
+        """Return the bounded summary, not the old single-call ratio."""
+        return asdict(self)
+
+    @classmethod
+    def from_wire(cls, raw: object) -> SessionCache | None:
+        """Ignore broken or absent optional accounting without dropping the enclosing record."""
+        if not isinstance(raw, Mapping):
+            return None
+        read, sent, measured, observed = (
+            raw.get(key) for key in ("read_tokens", "input_tokens", "measured_calls", "observed_calls")
+        )
+        if not (type(read) is type(sent) is type(measured) is type(observed) is int):
+            return None
+        from_start = raw.get("from_start")
+        if (
+            type(from_start) is not bool
+            or not 0 <= read <= sent <= 2**53 - 1
+            or not 0 <= measured <= min(observed, sent)
+            or observed > 2**53 - 1
+            or bool(measured) != bool(sent)
+        ):
+            return None
+        return cls(read, sent, measured, observed, from_start)
 
 
 class RosterPeer(ABC):

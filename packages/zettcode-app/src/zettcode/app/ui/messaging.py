@@ -118,6 +118,7 @@ class MessagingMixin(ShellState):
             context_tokens=self.client.measured_context_tokens,
             context_window=model.context_window if model is not None else None,
             cache_hit_rate=self.client.last_cache_hit_rate,
+            session_cache=self.client.session_cache,
         )
 
     def _peers_changed(self) -> None:

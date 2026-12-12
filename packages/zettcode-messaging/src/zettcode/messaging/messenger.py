@@ -29,6 +29,8 @@ from .relayed import Relayed
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from pathlib import Path
 
+    from zettcode.wire import SessionCache
+
 
 #: The service name the line to the other sessions is provided under. A front end that wants its own hands it over
 #: through ``ZettCodeEngine.preview(shared=...)``; when it does not, the plugin builds one from the configuration and
@@ -112,6 +114,7 @@ class Messenger:
         context_tokens: int | None = None,
         context_window: int | None = None,
         cache_hit_rate: float | None = None,
+        session_cache: SessionCache | None = None,
     ) -> None:
         """Say what this session is now. Cheap when nothing changed, so callers need not check.
 
@@ -131,6 +134,7 @@ class Messenger:
             context_tokens=context_tokens,
             context_window=context_window,
             cache_hit_rate=cache_hit_rate,
+            session_cache=session_cache,
         )
         current = self.client.session
         if (
@@ -146,6 +150,7 @@ class Messenger:
             and (current.model, current.context_tokens, current.context_window)
             == (model, context_tokens, context_window)
             and current.cache_hit_rate == cache_hit_rate
+            and current.session_cache == session_cache
         ):
             return
         self.client.set_session(info)

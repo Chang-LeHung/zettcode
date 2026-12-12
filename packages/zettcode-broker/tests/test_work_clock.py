@@ -5,9 +5,11 @@ from dataclasses import replace
 import pytest
 
 from zettcode.broker.client import BrokerClient, _describe
+from zettcode.broker.hub import Hub
 from zettcode.broker.models import SessionInfo
 from zettcode.broker.protocol import PeerInfo, SessionUpdate
 from zettcode.broker.roster import Roster
+from zettcode.wire import SessionCache
 
 
 def test_work_clock_starts_once_resets_on_idle_and_new_session(monkeypatch):
@@ -77,6 +79,26 @@ def test_bad_cache_hit_rates_do_not_drop_the_peer(rate):
     raw = dict(session_id="one", handle="one", cache_hit_rate=rate)
     assert SessionUpdate.parse(raw).cache_hit_rate is None
     assert PeerInfo.from_wire(raw).cache_hit_rate is None
+
+
+@pytest.mark.parametrize("cache", [None, SessionCache(from_start=True), SessionCache(200, 800, 2, 3)])
+def test_session_cache_round_trips_in_the_roster_and_graph_without_replacing_the_latest_rate(cache):
+    hub = Hub()
+    wire = _describe(SessionInfo("one", cache_hit_rate=0.0, session_cache=cache))
+    assert ("session_cache" in wire) == (cache is not None)
+    hub.roster.set(1, SessionUpdate.parse(wire))
+    for result in (hub.listing(), hub.graph(), hub.graph(window=1)):
+        [row] = result["sessions"]
+        peer = PeerInfo.from_wire(row)
+        assert peer.session_cache == cache and peer.cache_hit_rate == 0.0
+        assert ("session_cache" in row) == (cache is not None)
+
+
+@pytest.mark.parametrize("cache", [{"read_tokens": -1}, {"from_start": True}, 0.5, True])
+def test_bad_session_cache_does_not_drop_the_peer_or_latest_rate(cache):
+    raw = dict(session_id="one", handle="one", cache_hit_rate=0.5, session_cache=cache)
+    for row in (SessionUpdate.parse(raw), PeerInfo.from_wire(raw)):
+        assert row.session_cache is None and row.cache_hit_rate == 0.5
 
 
 @pytest.mark.parametrize("clock", [None, True, "100", -1, 0, float("inf"), float("nan"), 10**400])

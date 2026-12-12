@@ -82,7 +82,7 @@ from zettcode.tui import (
     event_key,
 )
 from zettcode.tui.render import Span, Style, TextLine, display_width, truncate, wrap_columns, wrap_words
-from zettcode.wire import HARNESS_ZETTCODE, cache_hit_fraction
+from zettcode.wire import HARNESS_ZETTCODE, SessionCache
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.plugin_api import PluginContext
@@ -148,7 +148,7 @@ class Peer:
     model: str | None = None
     context_tokens: int | None = None
     context_window: int | None = None
-    cache_hit_rate: float | None = None
+    session_cache: SessionCache | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -182,7 +182,7 @@ class Daemon:
     harness: str = HARNESS_ZETTCODE
     context_tokens: int | None = None
     context_window: int | None = None
-    cache_hit_rate: float | None = None
+    session_cache: SessionCache | None = None
     compaction_max_tokens: int | None = None
 
 
@@ -526,9 +526,22 @@ def _table(
     )
 
 
-def _cache_cell(rate: float | None) -> str:
-    rate = cache_hit_fraction(rate)
+def _cache_cell(cache: SessionCache | None) -> str:
+    rate = cache.rate if cache is not None else None
     return NEVER if rate is None else f"{rate:.2%}"
+
+
+def _cache_coverage(cache: SessionCache | None) -> str:
+    if cache is None:
+        return "Not tracked or not reported"
+    tokens = (
+        f"{cache.read_tokens:,} of {cache.input_tokens:,} input tokens read from cache"
+        if cache.input_tokens
+        else "No measured input"
+    )
+    calls = f"{cache.measured_calls:,} of {cache.observed_calls:,} tracked calls measured"
+    scope = "" if cache.from_start else "\nIncomplete history (older or unrecorded calls)"
+    return f"{tokens}\n{calls}{scope}"
 
 
 def _session_table(data: HubData) -> Table:
@@ -563,7 +576,7 @@ def _session_table(data: HubData) -> Table:
         )
         for peer in sorted(data.peers, key=lambda peer: peer.activity, reverse=True)
         for runtime, context, cache in [
-            (_peer_type(peer), context_size(peer.context_tokens, peer.context_window), _cache_cell(peer.cache_hit_rate))
+            (_peer_type(peer), context_size(peer.context_tokens, peer.context_window), _cache_cell(peer.session_cache))
         ]
     ]
     return _table(("NAME", "STATE", "UPTIME", "LAST", "CTX", "CACHE", "MODEL", "TITLE", "HARNESS", "WORKSPACE"), rows)
@@ -721,7 +734,7 @@ def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Tab
         # so no level, and no model at all leaves the hint off rather than writing a level next to "no model".
         effort = "" if notice or not daemon.model else daemon.effort
         context = context_cell(index)
-        cache = _cache_cell(daemon.cache_hit_rate)
+        cache = _cache_cell(daemon.session_cache)
         rows.append(
             (
                 daemon.session_id,
@@ -817,6 +830,7 @@ _DETAIL_GROUPS = (
             ("CTX", "Context"),
             ("AUTO_COMPACT", "Auto-compact at"),
             ("CACHE", "Cache"),
+            ("CACHE_COVERAGE", "Cache coverage"),
         ),
     ),
 )
@@ -854,7 +868,8 @@ class _RowDetails(DocumentPage):
                     prefix = () if stacked else (Span(label_text, label_style),)
                     lines.append(TextLine((*prefix, Span(row, value_style))))
         definition = (
-            "Cache-read tokens ÷ total input tokens on the latest main-conversation model call. — means no reading."
+            "Cache-read tokens ÷ total input tokens across measured main-conversation model calls. "
+            "— means no measured input."
         )
         lines.append(TextLine(()))
         lines.extend(TextLine((Span(row, label_style),)) for row in wrap_words(definition, width))
@@ -1527,13 +1542,20 @@ class HubPage(ListPage):
             peer = next((peer for peer in self.data.peers if (peer.session_id or peer.handle) == item.value), None)
             title = peer.title if peer is not None else ""
             session_id = peer.session_id if peer is not None else ""
+            cache = peer.session_cache if peer is not None else None
         else:
             daemon = self._daemon()
             title = daemon.title if daemon is not None else ""
             session_id = daemon.session_id if daemon is not None else ""
+            cache = daemon.session_cache if daemon is not None else None
         cells = (item.label, *self.table.cells[self.list.selected])
         fields = dict(zip(self.table.titles, cells, strict=True))
-        fields.update(TITLE=title or "untitled", ID=session_id, CTX=_unpad_context(_context_parts(fields["CTX"])[0]))
+        fields.update(
+            TITLE=title or "untitled",
+            ID=session_id,
+            CTX=_unpad_context(_context_parts(fields["CTX"])[0]),
+            CACHE_COVERAGE=_cache_coverage(cache),
+        )
         if self.tab in DAEMON_TABS and daemon is not None:
             fields["AUTO_COMPACT"] = _auto_compact(daemon)[1]
             # The table packs the level beside the model to save a column; the details give each its own line, and
@@ -1958,7 +1980,7 @@ class HubCommand(TuiPlugin):
                 model=getattr(peer, "model", None),
                 context_tokens=getattr(peer, "context_tokens", None),
                 context_window=getattr(peer, "context_window", None),
-                cache_hit_rate=getattr(peer, "cache_hit_rate", None),
+                session_cache=getattr(peer, "session_cache", None),
             )
             for peer in client.peers()  # type: ignore[attr-defined]
         )
@@ -1984,8 +2006,8 @@ class HubCommand(TuiPlugin):
                 harness=getattr(info, "harness", HARNESS_ZETTCODE),
                 context_tokens=getattr(info, "context_tokens", None),
                 context_window=getattr(info, "context_window", None),
-                # Keep the record's own last observation even if a stopped daemon's session is reopened elsewhere.
-                cache_hit_rate=getattr(info, "cache_hit_rate", None),
+                # Keep the daemon's own snapshot even if its session is later reopened elsewhere.
+                session_cache=getattr(info, "session_cache", None),
                 compaction_max_tokens=getattr(info, "compaction_max_tokens", None),
             )
             for info in await asyncio.to_thread(list_daemons)
@@ -2077,7 +2099,7 @@ class HubCommand(TuiPlugin):
                     model=entry.get("model"),
                     context_tokens=entry.get("context_tokens"),
                     context_window=entry.get("context_window"),
-                    cache_hit_rate=cache_hit_fraction(entry.get("cache_hit_rate")),
+                    session_cache=SessionCache.from_wire(entry.get("session_cache")),
                 )
                 for entry in graph.get("sessions", ())
                 if str(entry.get("session_id", "")) != me
@@ -2102,7 +2124,7 @@ class HubCommand(TuiPlugin):
                 model=getattr(info, "model", None) or "",
                 context_tokens=getattr(info, "context_tokens", None),
                 context_window=getattr(info, "context_window", None),
-                cache_hit_rate=getattr(info, "cache_hit_rate", None),
+                session_cache=getattr(info, "session_cache", None),
                 workspace=str(here),
                 title=info.title or "",
                 activity=moments.get(info.id, 0.0),

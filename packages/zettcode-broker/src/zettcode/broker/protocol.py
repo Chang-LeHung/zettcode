@@ -106,7 +106,16 @@ from dataclasses import dataclass
 from typing import Any
 
 from zettcode.modes import MODE_STEER, MODES
-from zettcode.wire import HARNESS_ZETTCODE, VIA_AGENT, VIA_EXTERNAL, VIA_USER, ImageData, RosterPeer, cache_hit_fraction
+from zettcode.wire import (
+    HARNESS_ZETTCODE,
+    VIA_AGENT,
+    VIA_EXTERNAL,
+    VIA_USER,
+    ImageData,
+    RosterPeer,
+    SessionCache,
+    cache_hit_fraction,
+)
 
 from .text import clean_text, clean_title
 
@@ -325,8 +334,9 @@ class PeerInfo(RosterPeer):
     context_tokens: int | None = None
     context_window: int | None = None
     cache_hit_rate: float | None = None
+    session_cache: SessionCache | None = None
 
-    def to_wire(self) -> dict[str, str | bool | int | float | None]:
+    def to_wire(self) -> dict[str, str | bool | int | float | dict[str, int | bool] | None]:
         """Return the entry as it goes over the wire."""
         return {
             "session_id": self.session_id,
@@ -343,6 +353,7 @@ class PeerInfo(RosterPeer):
             **({"context_tokens": self.context_tokens} if self.context_tokens is not None else {}),
             **({"context_window": self.context_window} if self.context_window is not None else {}),
             **({"cache_hit_rate": self.cache_hit_rate} if self.cache_hit_rate is not None else {}),
+            **({"session_cache": self.session_cache.to_wire()} if self.session_cache is not None else {}),
         }
 
     @classmethod
@@ -370,6 +381,7 @@ class PeerInfo(RosterPeer):
             _context_count(raw.get("context_tokens")),
             _context_count(raw.get("context_window")),
             cache_hit_fraction(raw.get("cache_hit_rate")),
+            SessionCache.from_wire(raw.get("session_cache")),
         )
 
 
@@ -503,6 +515,7 @@ class SessionUpdate:
     context_tokens: int | None = None
     context_window: int | None = None
     cache_hit_rate: float | None = None
+    session_cache: SessionCache | None = None
 
     @classmethod
     def parse(cls, raw: Mapping[str, Any]) -> SessionUpdate:
@@ -522,6 +535,7 @@ class SessionUpdate:
             _context_count(raw.get("context_tokens")),
             _context_count(raw.get("context_window")),
             cache_hit_fraction(raw.get("cache_hit_rate")),
+            SessionCache.from_wire(raw.get("session_cache")),
         )
 
 
