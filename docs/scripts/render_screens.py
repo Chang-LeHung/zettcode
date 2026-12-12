@@ -660,9 +660,9 @@ HUB_NOW = 1_792_000_000.0
 def hub_canvas() -> Canvas:
     """Paint ``/hub`` on its Daemons tab: what each daemon is doing, and the keys that act on the row under the mark.
 
-    The table shows the current turn's elapsed time, uptime and last activity alongside the model, title and
-    workspace. The page's own footer tells the reader that Enter starts an offline daemon and deleting takes two
-    presses.
+    The table shows the current turn's elapsed time, uptime and last activity alongside the model with the reasoning
+    level its record reports, the title and the workspace. The page's own footer tells the reader that Enter starts an
+    offline daemon and deleting takes two presses.
     """
     data = HubData(
         daemons=(
@@ -717,8 +717,8 @@ def hub_canvas() -> Canvas:
     )
     page = HubPage(data, on_close=lambda: None, on_stop=lambda sid: None, on_restart=lambda sid: None)
     page._show(DAEMONS)
-    # Leave room for every column, plus the margins and the row marker.
-    return full_screen(lambda: page, 170, 14)
+    # Leave room for every column with the level beside its model, plus the margins and the row marker.
+    return full_screen(lambda: page, 175, 14)
 
 
 # -- the add-a-model form ---------------------------------------------------------------------------------------
@@ -912,7 +912,8 @@ SCREENS: tuple[tuple[str, Callable[[], Canvas], str], ...] = (
         "hub",
         hub_canvas,
         "ZettCode's /hub page on the Daemons tab: three daemons with their state, current turn duration, uptime, "
-        "last activity, context size, cache hit rate, model, title and workspace, and the keys for the marked row",
+        "last activity, context size, cache hit rate, model with the reasoning level beside it, title and workspace, "
+        "and the keys for the marked row",
     ),
     (
         "config-form",
