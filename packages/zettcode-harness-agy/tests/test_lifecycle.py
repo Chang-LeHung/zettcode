@@ -302,9 +302,18 @@ async def test_same_read_auto_ack_then_drift_cannot_open(fake, resume):
 
 
 @run_async
-async def test_once_only_and_cross_requests(fake):
+async def test_once_only_and_cross_requests(fake, monkeypatch):
     shown = asyncio.Queue()
     release = asyncio.Event()
+    first_retired = asyncio.Event()
+    retire = Rpc._retire
+
+    def record_retirement(rpc, key, task):
+        retire(rpc, key, task)
+        if key == "first":
+            first_retired.set()
+
+    monkeypatch.setattr(Rpc, "_retire", record_retirement)
 
     async def approve(request):
         assert request.session_id == "host"
@@ -331,9 +340,12 @@ async def test_once_only_and_cross_requests(fake):
         assert (await agent.next())["result"] == CANCELLED
         release.set()
         assert (await agent.next())["result"] == ALLOW
-        agent.feed(permission("again", tool()), permission("first", tool("w")))
-        assert (await agent.next())["result"] == CANCELLED
-        assert (await agent.next())["result"] == CANCELLED
+        # The fake sees write() before drain() and the retirement callback. Test replay of a
+        # retired ID here, not the protocol error for two simultaneously outstanding requests.
+        await asyncio.wait_for(first_retired.wait(), 1)
+        agent.feed(update(**tool("w")), permission("again", tool()), permission("first", tool("w")))
+        for rid in ("again", "first"):
+            assert await agent.next() == {"jsonrpc": "2.0", **reply({"id": rid}, CANCELLED)}
         agent.feed(reply(prompt, {"stopReason": "end_turn"}))
         assert (await running)[-1] == TurnEnd()
         assert shown.empty()
