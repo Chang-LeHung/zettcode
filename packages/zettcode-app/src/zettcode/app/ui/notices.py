@@ -195,7 +195,7 @@ class NoticesMixin(CommandUi, ShellState):
                 "\n".join(prompt),
                 labels,
                 on_option=lambda option: respond((option,)),
-                on_answer=submit_text,
+                on_answer=submit_text if question.allow_text else None,
                 on_cancel=lambda: respond(None),
                 on_multiple=respond if question.multi_select else None,
                 foreground=True,

@@ -53,6 +53,7 @@ from zettcode.tui.widgets import Rule
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.sdk.client import Client
 from zettcode.app.errors import COMMAND_ERRORS
+from zettcode.daemon import HARNESS_AGY as AGY
 from zettcode.error_text import describe_error
 from zettcode.mentions import MentionRegistry, SessionMentions
 from zettcode.messaging.relay import Relay
@@ -104,6 +105,7 @@ from .bars import BarsMixin
 from .commands import ShellCommands
 from .followups import FollowUp, FollowUpsMixin
 from .foreground import ForegroundChoice, discover_foreground_choices, draw_event, foreground_choices
+from .foreground_tools import messaging_tools
 from .gc_policy import CollectorPolicy, freeze_long_lived
 from .inbox import OperatorInboxMixin
 from .keys import KeysMixin
@@ -1319,7 +1321,10 @@ class ZettCodeApp(
         — the runtime counts a request as ended before the shell does — so it is asked again here, where nothing runs
         and :meth:`~zettcode.messaging.inbox.Inbox.start_with` drains what waited.
         """
-        if self._busy or self._foreground_choice is not None:
+        if self._busy:
+            return
+        if self._foreground_choice is not None:
+            self._start_next_relayed()
             return
         if self._pending:
             self._task = asyncio.create_task(self._run_command(self._pending.pop(0)))
@@ -1477,21 +1482,30 @@ class ZettCodeApp(
             return False
         self._harness_draft = False
         self._refresh_completions()
+        self._start_foreground(value)
+        return True
+
+    def _start_foreground_relay(self, relayed: Relayed) -> None:
+        self._start_foreground(relayed.text, relayed=relayed)
+
+    def _start_foreground(self, value: str, *, relayed: Relayed | None = None) -> None:
+        choice = self._foreground_choice
+        assert choice is not None
         backend = external_backends().get(choice.harness)
         self._foreground_stop = (
             asyncio.Event()
             if backend is not None
-            and backend.descriptor.capabilities.daemon_read_only
+            and (choice.harness == AGY or backend.descriptor.capabilities.daemon_read_only)
             and backend.descriptor.capabilities.interrupt_timeout is not None
             else None
         )
         self._turn_running = True
         self._set_busy(True)
         self._activity = Activity.RUNNING
-        self._task = asyncio.create_task(self._run_foreground(value))
+        turn = self._run_foreground(value) if relayed is None else self._run_foreground(value, relayed=relayed)
+        self._task = asyncio.create_task(turn)
         self._task.add_done_callback(self._foreground_done)
         self.app.invalidate()
-        return True
 
     def _foreground_done(self, task: asyncio.Task[None]) -> None:
         # A cancellation before the coroutine first runs cannot execute its finally block.
@@ -1506,8 +1520,10 @@ class ZettCodeApp(
         self._set_busy(False)
         self._activity = Activity.READY
         self.app.invalidate()
+        if self._foreground_choice is not None and self._foreground_choice.harness == AGY:
+            self._start_next_relayed()
 
-    async def _run_foreground(self, value: str) -> None:
+    async def _run_foreground(self, value: str, *, relayed: Relayed | None = None) -> None:
         """Open the bound harness and stream into the transcript without calling the native client."""
         from zettcode.harness import AssistantText, Prompt
         from zettcode.sdk.external_session import ForegroundSession
@@ -1524,11 +1540,16 @@ class ZettCodeApp(
             draw_event(self.transcript, event)
             self.app.invalidate()
 
+        messenger = self.messenger if choice.harness == AGY and self._messaging_live else None
         try:
-            self.transcript.user_message(value)
+            if relayed is None:
+                self.transcript.user_message(value)
+            else:
+                self.transcript.relayed_message(relayed)
             self.transcript.wait_for_model(choice.title, tips=False)
             if self._foreground_session is None:
                 self._foreground_session = ForegroundSession.create(self.client.workspace, choice.harness, choice.model)
+                self._sync_messaging()
             session = self._foreground_session
 
             def is_current() -> bool:
@@ -1546,7 +1567,24 @@ class ZettCodeApp(
                     return None
                 return await self._foreground_question(choice.title, request, is_current=is_current)
 
-            if self._foreground_stop is not None:
+            if choice.harness == AGY:
+
+                def messaging_current() -> bool:
+                    return self._messaging_live and self.messenger is messenger and is_current()
+
+                if messenger is not None:
+                    messenger.answering = relayed
+                end = await session.prompt(
+                    Prompt(value),
+                    on_event=on_event,
+                    stop=self._foreground_stop,
+                    on_approval=approve if self.app.presenting else None,
+                    on_question=ask if self.app.presenting else None,
+                    is_current=is_current,
+                    tools=messaging_tools(messenger, session.id, messaging_current) if messenger is not None else (),
+                    relayed=relayed,
+                )
+            elif self._foreground_stop is not None:
                 end = await session.prompt(
                     Prompt(value),
                     on_event=on_event,
@@ -1574,6 +1612,8 @@ class ZettCodeApp(
             logger.exception("foreground_turn.failed")
             self.transcript.error(f"{choice.title}: {describe_error(error)}")
         finally:
+            if messenger is not None:
+                messenger.answering = None
             self._close_run()
             self._settle_wait(outcome)
             self._finish_foreground()

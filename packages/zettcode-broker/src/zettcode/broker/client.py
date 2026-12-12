@@ -829,6 +829,8 @@ class BrokerClient:
 
     def _deliver(self, line: dict[str, Any]) -> dict[str, Any]:
         """Hand a message to the session and return what the session said, as the fields of an ack."""
+        if self._session is None or line.get("recipient_session_id") != self._session.session_id:
+            return _ack(Receipt(False, "the addressed session is no longer active"))
         sender, text, hops, via = (
             PeerInfo.from_wire(line.get("from")),
             line.get("text"),

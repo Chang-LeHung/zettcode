@@ -64,7 +64,7 @@ async def test_a_second_installed_harness_routes_only_execution_to_its_factory(t
     monkeypatch.setitem(sys.modules, catalog.__name__, catalog)
     installed.append(point(DESCRIPTOR.id, "test_harness_metadata:registration"))
 
-    assert harnesses.harness_ids() == ("zettcode", "claude-code", "codex", DESCRIPTOR.id)
+    assert harnesses.harness_ids() == ("zettcode", "agy", "claude-code", "codex", DESCRIPTOR.id)
     assert harnesses.external_backends()[DESCRIPTOR.id].descriptor.models == (HarnessModel("m", "Second M"),)
     parser, _ = _build_parser(with_plugins=False)
     args = parser.parse_args(["spawn", "--harness", DESCRIPTOR.id, "--model", "m"])

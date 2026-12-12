@@ -415,10 +415,10 @@ async def test_a_member_that_fails_unexpectedly_is_reported_and_the_send_is_stil
     group(hub, a, "create", "team", "bravo", "charlie")
     real = hub._hand_over
 
-    async def broken(recipient, message, handle):
+    async def broken(recipient, session_id, message, handle):
         if handle == "bravo":
             raise RuntimeError("boom")
-        return await real(recipient, message, handle)
+        return await real(recipient, session_id, message, handle)
 
     hub._hand_over = broken  # type: ignore[method-assign]
 

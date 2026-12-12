@@ -59,6 +59,25 @@ ZettCode disables configured MCP servers for these sessions without editing Code
 verify the disables, it refuses to open the session. Do not change Codex configuration while a session is opening.
 Use Esc or Ctrl-C during a turn to request interruption. This does not undo work already done.
 
+### Use Antigravity CLI in the terminal
+
+On macOS or Linux, install Antigravity CLI 1.5.30, sign in with `agy` itself, and make `agy` available on `PATH`
+(or install it at `~/.local/bin/agy`). Start a new conversation with `/new` and select an **Antigravity CLI (Auto)**
+model in `/model`. The picker asks AGY for its model list without sending a prompt. This opens and closes a vendor
+session and may leave an empty conversation in AGY's history. ZettCode does not sign you in or pass your ZettCode
+model token to AGY.
+
+**Auto is AGY's permission mode, not ZettCode's shell sandbox.** AGY can run tools without asking ZettCode and
+uses its own configuration and login. If AGY does ask, the terminal presents an approval panel with **Deny** and
+**Allow once**. The panel shows what AGY reported; for example, AGY may not report a command's effective working
+directory or sandbox status. Native structured questions also open a local panel. Neither panel sends a request to
+`/inbox`; that is where [AGY daemons](./daemons#run-an-antigravity-cli-daemon) ask. Do not choose Allow once if the
+reported information is not enough to assess the action.
+
+AGY accepts text. With the broker connected, it can exchange ordinary text messages with other sessions using its
+ZettCode messaging tools. These tools do not give AGY the broker credentials. Esc or Ctrl-C can request interruption
+while a turn is running; already completed actions are not undone.
+
 ### Resume a saved conversation
 
 `/resume` lists native and interactive external sessions in the current workspace, with the harness and model on

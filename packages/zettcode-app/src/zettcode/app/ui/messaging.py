@@ -28,13 +28,18 @@ import asyncio
 from typing import TYPE_CHECKING
 
 from zettcode.broker.client import Receipt
+from zettcode.daemon import HARNESS_AGY as AGY
+from zettcode.messaging.inbox import Inbox as RelayInbox
 from zettcode.messaging.relay import PREVIEW, Relay
 from zettcode.messaging.relayed import Relayed
 from zettcode.plugin_api import Inbox, Waiting
 
+from ..agent.agent.foreground_delivery import ForegroundDelivery
 from .shell import ShellState
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
+    from zettcode.sdk.external_session import ForegroundSession
+
     from ..agent.agent import SessionLink
 
 #: Characters of a waiting message that the notice repeats, so the reader can tell which one it is.
@@ -59,6 +64,49 @@ class MessagingMixin(ShellState):
     _messaging_start: asyncio.Future[None] | None
     #: Whether the reader has been told the broker is out of reach, so that being back is worth saying.
     _messaging_trouble: bool
+    _foreground_relay: Relay | None = None
+    _foreground_relay_binding: ForegroundSession | None = None
+
+    def _agy_binding(self) -> ForegroundSession | None:
+        session = self._foreground_session
+        choice = self._foreground_choice
+        if choice is not None and choice.harness == AGY and session is not None and session.harness == AGY:
+            return session
+        return None
+
+    def _sync_foreground_relay(self, session: ForegroundSession | None) -> None:
+        if session is self._foreground_relay_binding:
+            return
+        # Never reuse an accepted AGY queue in a different conversation (including the parked native one).
+        if self._foreground_relay is not None and (count := len(self._foreground_relay.waiting)):
+            noun = "message" if count == 1 else "messages"
+            self.transcript.notice(f"Discarded {count} waiting {noun} when leaving the AGY session.")
+        self._foreground_relay = None
+        self._foreground_relay_binding = session
+        if session is None:
+            return
+        inbox = RelayInbox(ForegroundDelivery())
+
+        def start(item: Waiting) -> bool:
+            if (
+                not self._messaging_live
+                or self._updating
+                or self._busy
+                or self._agy_binding() is not session
+                or not isinstance(item.payload, Relayed)
+                or (self._task is not None and not self._task.done() and self._task is not asyncio.current_task())
+            ):
+                return False
+            self._start_foreground_relay(item.payload)
+            return True
+
+        inbox.start_with(start)
+        self._foreground_relay = Relay(
+            busy=lambda: self._busy,
+            steer=lambda _: None,
+            inbox=lambda: inbox,
+            on_waiting=self._relayed_waits,
+        )
 
     # -- the life of the connection ---------------------------------------------------------------
     def _start_messaging(self) -> None:
@@ -96,9 +144,20 @@ class MessagingMixin(ShellState):
         messenger = self.messenger
         if messenger is None or not self._messaging_live:
             return
+        foreground = self._agy_binding()
+        self._sync_foreground_relay(foreground)
+        messenger.direct = self._foreground_choice is None
+        if foreground is not None:
+            self._messaging_session = foreground.id
+            messenger.describe(
+                foreground.id,
+                self._foreground_choice.title if self._foreground_choice else None,
+                busy=self._busy,
+                model=foreground.model,
+            )
+            return
         session = self.client.session.id
         if self._foreground_choice is not None or self.client.session.locked:
-            # Foreground Claude conversations are not broker-addressable in this shell.
             messenger.retire()
             self._messaging_session = session
             return
@@ -150,10 +209,25 @@ class MessagingMixin(ShellState):
         """
         if not self._messaging_live:
             return Receipt(False, "this session is closing")
-        if self._foreground_choice is not None:
-            return Receipt(False, f"{self._foreground_choice.title} foreground sessions do not accept relayed messages")
         if self._updating:
             return Receipt(False, "this window is installing an update; try again when it is done")
+        if self._foreground_choice is not None:
+            session = self._agy_binding()
+            messenger = self.messenger
+            relay = self._foreground_relay
+            if (
+                session is None
+                or relay is None
+                or self._foreground_relay_binding is not session
+                or messenger is None
+                or not messenger.connected
+                or messenger.conflict is not None
+                or not any(peer.session_id == session.id for peer in messenger.client.roster)
+            ):
+                return Receipt(False, f"{self._foreground_choice.title} foreground session is not accepting messages")
+            if relayed.direct or relayed.images or not relayed.text.strip():
+                return Receipt(False, "AGY accepts ordinary text messages only")
+            return relay.receive(relayed)
         if self.client.session.locked:
             return Receipt(False, "this session is open in another ZettCode process, so it is read-only here")
         return self._relay.receive(relayed)
@@ -267,6 +341,19 @@ class MessagingMixin(ShellState):
         answers them together instead of one turn each, and a chat window's message is always a turn of its own. The
         queue is the relay's; this only refuses while the window is installing an update.
         """
-        if self._updating or self._foreground_choice is not None:
+        if self._updating:
             return False
+        if self._foreground_choice is not None:
+            session = self._agy_binding()
+            relay = self._foreground_relay
+            return (
+                session is not None
+                and relay is not None
+                and self._foreground_relay_binding is session
+                and relay.start_next()
+            )
         return self._relay.start_next()
+
+    def _start_foreground_relay(self, relayed: Relayed) -> None:
+        """Start an AGY turn from its own queue, never the native prompt path."""
+        raise NotImplementedError

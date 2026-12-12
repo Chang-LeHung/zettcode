@@ -1,16 +1,17 @@
-"""Foreground external sessions, independent of the daemon inbox and broker."""
+"""Foreground external sessions and their local conversation journals."""
 
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Awaitable, Callable, Iterator
+from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import AsyncExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from heapq import nlargest
 from pathlib import Path
 from uuid import UUID, uuid4
 
+from zettcode.daemon import HARNESS_AGY as AGY
 from zettcode.engine.storage.layout import claim_workspace, find_workspace
 from zettcode.harness import (
     ApprovalCapability,
@@ -24,10 +25,13 @@ from zettcode.harness import (
     QuestionAnswer,
     QuestionHandler,
     QuestionRequest,
+    Tool,
     ToolCall,
     ToolOutcome,
+    ToolResult,
     TurnEnd,
 )
+from zettcode.messaging.relayed import Relayed
 
 from .errors import ConfigurationError, SessionLockedError, SessionNotFoundError
 from .external_effort import confirm_open_effort, discover_effort, require_effort
@@ -371,8 +375,13 @@ class ForegroundSession:
         on_approval: ForegroundApproval | None = None,
         on_question: QuestionHandler | None = None,
         stop: asyncio.Event | None = None,
+        tools: tuple[Tool, ...] = (),
+        is_current: Callable[[], bool] | None = None,
+        relayed: Relayed | None = None,
     ) -> TurnEnd:
-        """Run one turn using the saved binding. Interactive routes need an opted-in adapter and presenter."""
+        """Run a bound turn with optional local presenters and turn-scoped host tools."""
+        if relayed is not None and (self.harness != AGY or relayed.direct or relayed.images):
+            raise ValueError("Foreground relay requires an ordinary text message to AGY")
         backend = external_backends().get(self.harness)
         if backend is None:
             raise ConfigurationError(f"Unknown external harness: {self.harness}")
@@ -398,6 +407,32 @@ class ForegroundSession:
                 raise ConfigurationError("External session has history but no vendor resume handle")
             effort = journal.effort()
             require_effort(adapter, effort)
+            active = False
+            tool_tasks: set[asyncio.Task[ToolResult]] = set()
+
+            def current() -> bool:
+                return active and (stop is None or not stop.is_set()) and (is_current is None or is_current())
+
+            def scoped(tool: Tool) -> Tool:
+                async def call(arguments: Mapping[str, object]) -> ToolResult:
+                    if not current():
+                        return ToolResult("No active foreground turn.", True)
+
+                    async def invoke() -> ToolResult:
+                        if not current():
+                            return ToolResult("No active foreground turn.", True)
+                        return await tool.call(arguments)
+
+                    task = asyncio.create_task(invoke())
+                    tool_tasks.add(task)
+                    try:
+                        result = await task
+                        return result if current() else ToolResult("No active foreground turn.", True)
+                    finally:
+                        tool_tasks.discard(task)
+
+                return replace(tool, call=call)
+
             capability = capabilities.foreground_approval
             approvals = (
                 _TurnApprovals(self.id, capability, on_approval)
@@ -411,10 +446,29 @@ class ForegroundSession:
             )
 
             def close_interactions() -> None:
+                nonlocal active
+                if not active:
+                    return
+                active = False
+                for task in tool_tasks:
+                    if not task.done():
+                        task.cancel()
                 if approvals is not None:
                     approvals.close()
                 if questions is not None:
                     questions.close()
+
+            async def approve_current(request: ApprovalRequest) -> ApprovalDecision:
+                if approvals is None or not current():
+                    return ApprovalDecision.DENY
+                answer = await approvals.request(request)
+                return answer if current() else ApprovalDecision.DENY
+
+            async def question_current(request: QuestionRequest) -> tuple[QuestionAnswer, ...] | None:
+                if questions is None or not current():
+                    return None
+                answer = await questions.request(request)
+                return answer if current() else None
 
             if stop is not None and stop.is_set():
                 return TurnEnd(interrupted=True)
@@ -425,8 +479,9 @@ class ForegroundSession:
                 resuming=has_turns,
                 resume_handle=handle if has_turns else None,
                 has_turns=has_turns,
-                request_approval=approvals.request if approvals is not None else None,
-                request_question=questions.request if questions is not None else None,
+                tools=tuple(scoped(tool) for tool in tools),
+                request_approval=approve_current if approvals is not None else None,
+                request_question=question_current if questions is not None else None,
                 vendor_managed_tools=True,
                 effort=effort,
             )
@@ -460,14 +515,30 @@ class ForegroundSession:
                 if has_turns and conversation.resume_handle != handle:
                     raise ConfigurationError("External harness did not reopen the saved vendor conversation")
                 journal.set_resume_handle(conversation.resume_handle)
-                number = journal.begin(prompt, sender="User", via="user", group=None)
+                if relayed is None:
+                    number = journal.begin(prompt, sender="User", via="user", group=None)
+                    vendor_prompt = prompt
+                else:
+                    number = journal.begin(
+                        Prompt(relayed.text), sender=relayed.sender, via=relayed.via, group=relayed.group
+                    )
+                    vendor_prompt = Prompt(relayed.framed())
+                active = True
                 if approvals is not None:
                     approvals.active = True
                 if questions is not None:
                     questions.active = True
+
+                async def revoke_on_stop(signal: asyncio.Event) -> None:
+                    await signal.wait()
+                    close_interactions()
+
+                revoker = (
+                    asyncio.create_task(revoke_on_stop(stop)) if self.harness == AGY and stop is not None else None
+                )
                 try:
                     stream = read_external_turn(
-                        conversation, prompt, journal, number, on_event=on_event, on_terminal=close_interactions
+                        conversation, vendor_prompt, journal, number, on_event=on_event, on_terminal=close_interactions
                     )
                     if stop is None or capabilities.interrupt_timeout is None:
                         end = await stream
@@ -476,6 +547,8 @@ class ForegroundSession:
                             conversation, stream, stop, capabilities.interrupt_timeout
                         )
                 finally:
+                    if revoker is not None:
+                        revoker.cancel()
                     close_interactions()
                     if questions is not None:
                         await questions.dismiss()

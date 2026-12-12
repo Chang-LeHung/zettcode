@@ -13,6 +13,8 @@ from __future__ import annotations
 
 from zettcode.engine.plugins.children import CHILD_STATE_ENV, PLUGIN_ARGS_ENV
 
+HARNESS_AGY = "agy"
+
 #: Native daemon shell levels. ``ask`` uses live approvals in the terminal inbox.
 PERMISSIONS = ("deny", "ask", "safe", "full")
 #: External modes are validated against the selected adapter before starting it.

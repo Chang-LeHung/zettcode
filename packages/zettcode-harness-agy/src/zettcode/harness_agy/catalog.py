@@ -1,0 +1,42 @@
+"""Antigravity CLI capability catalog; importing it does not launch the CLI."""
+
+from pathlib import Path
+
+from zettcode.harness import (
+    ApprovalCapability,
+    Capabilities,
+    Harness,
+    HarnessDescriptor,
+    HarnessModel,
+    HarnessRegistration,
+)
+
+AGY = HarnessDescriptor(
+    "agy",
+    "Antigravity CLI (Auto)",
+    Capabilities(
+        resume=True,
+        select_model=True,
+        open_effort=True,
+        interrupt_timeout=8.0,
+        foreground_approval=ApprovalCapability.ONCE,
+        operator_approval=True,
+        user_questions=True,
+    ),
+    startup_timeout=45.0,
+)
+
+
+def _create() -> Harness:
+    from .lifecycle import AgyHarness
+
+    return AgyHarness()
+
+
+async def _discover(workspace: Path) -> tuple[HarnessModel, ...]:
+    from .lifecycle import discover_models
+
+    return await discover_models(workspace)
+
+
+registration = HarnessRegistration(AGY, _create, _discover)

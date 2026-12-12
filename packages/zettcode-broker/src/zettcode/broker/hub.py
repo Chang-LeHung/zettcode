@@ -903,10 +903,12 @@ class Hub:
             raise Refused("rate", f"at most {self.limits.rate_limit} messages a minute; try again later")
         sends.append(now)
 
-    async def _hand_over(self, recipient: Session, message: dict[str, Any], handle: str) -> dict[str, Any]:
-        """Give the recipient the message and turn its ack into what the sender is told."""
+    async def _hand_over(
+        self, recipient: Session, session_id: str, message: dict[str, Any], handle: str
+    ) -> dict[str, Any]:
+        """Bind the queued delivery to the addressed session, not whatever the socket describes later."""
         try:
-            ack = await recipient.deliver(message, self.ack_timeout)
+            ack = await recipient.deliver({**message, "recipient_session_id": session_id}, self.ack_timeout)
         except _Gone:
             raise Refused("gone", f"@{handle} is no longer connected") from None
         except asyncio.TimeoutError:
@@ -947,12 +949,12 @@ class Hub:
         """
         if message.get("images"):
             try:
-                return await self._hand_over(recipient, message, handle)
+                return await self._hand_over(recipient, session_id, message, handle)
             except _Busy as busy:
                 raise Refused("busy", busy.reason) from None
         if self.store.held_count(session_id) == 0:
             try:
-                return await self._hand_over(recipient, message, handle)
+                return await self._hand_over(recipient, session_id, message, handle)
             except _Busy:
                 pass
         return self._hold(session_id, message, handle)
@@ -1001,7 +1003,7 @@ class Hub:
                     self._settle(row, "failed", "unreadable")
                     continue
                 try:
-                    ack = await self._hand_over(holder, message, entry.handle)
+                    ack = await self._hand_over(holder, session_id, message, entry.handle)
                 except _Busy:
                     await asyncio.sleep(pause)
                     pause = min(pause * 2, self.retry_max)

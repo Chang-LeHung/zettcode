@@ -40,8 +40,8 @@ from zettcode.sdk.external_effort import confirm_open_effort, require_effort
 from zettcode.sdk.external_history import ExternalHistory
 from zettcode.sdk.external_turn import read_external_turn
 from zettcode.sdk.types import DIRECT_EMPTY, DIRECT_FAILED, DIRECT_UNFINISHED
-from zettcode.wire import HARNESS_CLAUDE_CODE
 
+from . import HARNESS_AGY
 from .run import BEAT_SECONDS, EXIT_OK, MAX_WAITING, _failed, _stop_on_signals
 from .state import Registry, State
 
@@ -102,11 +102,18 @@ class ExternalDaemon:
         self.priority: deque[Incoming] = deque()
         self.followups: deque[Incoming] = deque()
         self.active: Incoming | None = None
+        # The inbox remains busy while publishing status and sending replies. Only the vendor stream can call tools.
+        self._tool_turn: Incoming | None = None
         self.choice_task: asyncio.Task[ChoiceAnswer | None] | None = None
         self.choice_revoked = asyncio.Event()
 
+    def _interaction_turn(self) -> Incoming | None:
+        if self.harness.id == HARNESS_AGY:
+            return None if self.steer.is_set() else self._tool_turn
+        return self.active
+
     async def approve_tool(self, request: ApprovalRequest) -> ApprovalDecision:
-        active = self.active
+        active = self._interaction_turn()
         if (
             self.options.permission != "auto"
             or active is None
@@ -116,13 +123,16 @@ class ExternalDaemon:
             or self.choice_task is not None
         ):
             return ApprovalDecision.DENY
-        # The broker's separate approval budget covers both the directory prefix and Claude's literal JSON.
-        # Keep both intact or decline; never send an abridged approval.
+        # AGY supplies its own literal scope, including what the vendor could not attest to.
+        # For Claude, keep the separate working directory and literal details intact as before.
+        body = request.details
+        if self.harness.id != HARNESS_AGY:
+            body = f"Working directory: {json.dumps(request.work_dir, ensure_ascii=True)}\n\n{body}"
         choice = Choice(
             request.session_id,
             str(uuid4()),
-            f"Claude Code: {request.action}",
-            f"Working directory: {json.dumps(request.work_dir, ensure_ascii=True)}\n\n{request.details}",
+            f"{self.harness.title}: {request.action}",
+            body,
             APPROVAL_OPTIONS,
             approval=True,
         )
@@ -132,7 +142,7 @@ class ExternalDaemon:
         return ApprovalDecision.ALLOW_ONCE if type(selected) is int and selected == 1 else ApprovalDecision.DENY
 
     async def ask_question(self, request: QuestionRequest) -> tuple[QuestionAnswer, ...] | None:
-        active = self.active
+        active = self._interaction_turn()
         if (
             active is None
             or request.session_id != self.initial.session_id
@@ -155,7 +165,13 @@ class ExternalDaemon:
             if len(request.questions) > 1:
                 title = f"{number}/{len(request.questions)} · {title}"
             choice = Choice(
-                request.session_id, str(uuid4()), title, body, labels, allow_text=True, multiple=question.multi_select
+                request.session_id,
+                str(uuid4()),
+                title,
+                body,
+                labels,
+                allow_text=question.allow_text,
+                multiple=question.multi_select,
             )
             if Choice.parse(choice.session_id, choice.line()) != choice:
                 return None
@@ -187,7 +203,12 @@ class ExternalDaemon:
             finally:
                 if self.choice_task is task and task.done():
                     self.choice_task = None
-        if task.cancelled() or self.active is not active or self.choice_revoked.is_set() or self.stopping.is_set():
+        if (
+            task.cancelled()
+            or self._interaction_turn() is not active
+            or self.choice_revoked.is_set()
+            or self.stopping.is_set()
+        ):
             return None
         return task.result()
 
@@ -221,13 +242,25 @@ class ExternalDaemon:
         return Receipt(True, disposition="queued" if busy else "started")
 
     def tools(self, *, messaging_only: bool = False) -> tuple[Tool, ...]:
+        def active_turn() -> Incoming | None:
+            if self.stopping.is_set() or self.choice_revoked.is_set() or self.steer.is_set():
+                return None
+            return self._tool_turn
+
         async def list_sessions(_args: Mapping[str, object]) -> ToolResult:
+            if active_turn() is None:
+                return ToolResult("No active turn.", True)
             return ToolResult(json.dumps([peer.to_wire() for peer in self.broker.roster]))
 
         async def list_groups(_args: Mapping[str, object]) -> ToolResult:
+            if active_turn() is None:
+                return ToolResult("No active turn.", True)
             return ToolResult(json.dumps([group.name for group in self.broker.groups]))
 
         async def send_message(args: Mapping[str, object]) -> ToolResult:
+            active = active_turn()
+            if active is None:
+                return ToolResult("No active turn.", True)
             target, group = args.get("to", ""), args.get("group", "")
             text, mode = args.get("message", ""), args.get("mode", MODE_STEER)
             if (
@@ -240,12 +273,10 @@ class ExternalDaemon:
                 or mode not in MODES
             ):
                 return ToolResult("Provide exactly one of to/group, a nonblank message, and steer or followup.", True)
-            if self.stopping.is_set() or self.active is None:
-                return ToolResult("No active turn.", True)
             try:
                 if group.strip():
                     sent = await self.broker.send_group(
-                        group.strip().removeprefix("#"), text, mode=mode, hops=self.active.hops
+                        group.strip().removeprefix("#"), text, mode=mode, hops=active.hops
                     )
                     return ToolResult(
                         json.dumps(
@@ -255,12 +286,14 @@ class ExternalDaemon:
                             }
                         )
                     )
-                delivery = await self.broker.send(target.strip(), text, mode=mode, hops=self.active.hops)
+                delivery = await self.broker.send(target.strip(), text, mode=mode, hops=active.hops)
                 return ToolResult(f"{delivery.to.handle}: {delivery.disposition}")
             except (ExternalError, SendError) as error:
                 return ToolResult(str(error), True)
 
         async def message_history(args: Mapping[str, object]) -> ToolResult:
+            if active_turn() is None:
+                return ToolResult("No active turn.", True)
             session, group, limit = args.get("session", ""), args.get("group", ""), args.get("limit", 20)
             if not isinstance(session, str) or not isinstance(group, str) or type(limit) is not int:
                 return ToolResult("Provide session/group names as strings and limit as an integer.", True)
@@ -275,6 +308,8 @@ class ExternalDaemon:
         actions = ("create", "add", "remove", "leave", "delete")
 
         async def manage_group(args: Mapping[str, object]) -> ToolResult:
+            if active_turn() is None:
+                return ToolResult("No active turn.", True)
             action, group, members = args.get("action"), args.get("group"), args.get("members", "")
             if not isinstance(action, str) or action not in actions or not isinstance(group, str) or not group.strip():
                 return ToolResult("Provide a valid action and a group name.", True)
@@ -361,6 +396,12 @@ class ExternalDaemon:
                     raise RuntimeError("a kill is removing this daemon record; finish the kill before resuming")
                 if current is not None and current.harness != self.harness.id:
                     raise RuntimeError("the daemon record belongs to another harness")
+                if (
+                    self.harness.id == HARNESS_AGY
+                    and self.options.session is not None
+                    and (current is None or self.options.system_prompt != current.system_prompt)
+                ):
+                    raise RuntimeError("Antigravity CLI cannot resume without its saved --system setting")
                 self.displaced = current
                 if current is not None:
                     current.save(self.record.startup_backup(self.options.token))
@@ -474,14 +515,26 @@ class ExternalDaemon:
             )
             prompt = Prompt(relayed.framed())
         number = self.history.begin(visible, sender=message.sender.handle, via=message.via, group=message.group)
-        end, interrupted = await self._read_turn(conversation, prompt, number)
+        end, interrupted = await self._read_turn(conversation, prompt, number, message)
         self.history.set_resume_handle(conversation.resume_handle)
         detail = {"error_kind": end.error_kind} if end.error_kind is not None else {}
         self.history.append(number, "end", text=end.text, error=end.error, interrupted=interrupted, **detail)
         return end, interrupted
 
-    async def _read_turn(self, conversation: Conversation, prompt: Prompt, number: int) -> tuple[TurnEnd, bool]:
-        result = asyncio.create_task(read_external_turn(conversation, prompt, self.history, number))
+    async def _read_turn(
+        self, conversation: Conversation, prompt: Prompt, number: int, message: Incoming
+    ) -> tuple[TurnEnd, bool]:
+        def close_tools() -> None:
+            self._tool_turn = None
+
+        async def stream() -> TurnEnd:
+            self._tool_turn = message
+            try:
+                return await read_external_turn(conversation, prompt, self.history, number, on_terminal=close_tools)
+            finally:
+                close_tools()
+
+        result = asyncio.create_task(stream())
         timeout = self.harness.capabilities.interrupt_timeout
         steer = asyncio.create_task(self.steer.wait()) if timeout is not None else None
         tasks = (steer, result) if steer is not None else (result,)
@@ -513,18 +566,22 @@ async def serve_external(options: Options, harness: Harness) -> int:
             return _failed(f"invalid {harness.title} session or parent id")
     except ValueError:
         return _failed(f"{harness.title} resume needs the daemon's exact UUID")
-    supports_auto = (
-        harness.id == HARNESS_CLAUDE_CODE
-        and harness.capabilities.operator_approval
-        and harness.capabilities.interrupt_timeout is not None
-    )
-    from .process import SpawnFailed, _check_external_permission
+    from .process import SpawnFailed, _check_external_options
 
-    read_only = harness.capabilities.daemon_read_only
     try:
-        _check_external_permission(harness.title, options.permission, supports_auto=supports_auto, read_only=read_only)
+        _check_external_options(
+            harness.id,
+            harness.title,
+            harness.capabilities,
+            options.permission,
+            options.effort,
+            options.compact_percent,
+            options.plugin_arguments,
+            options.plugin_state,
+        )
     except SpawnFailed as error:
         return _failed(str(error))
+    read_only = harness.capabilities.daemon_read_only
     auto = options.permission == "auto"
     daemon = ExternalDaemon(options, session_id, harness)
     _stop_on_signals(daemon.stopping)

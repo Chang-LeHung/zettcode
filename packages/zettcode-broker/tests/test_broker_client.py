@@ -204,7 +204,8 @@ def test_a_delivery_with_a_mode_this_version_does_not_know_is_held_as_a_follow_u
         "status": "idle",
         "kind": "zettcode",
     }
-    line = {"from": wire, "text": "hi", "hops": 1, "via": "agent", "mode": "teleport"}
+    client.set_session(session(B))
+    line = {"recipient_session_id": B, "from": wire, "text": "hi", "hops": 1, "via": "agent", "mode": "teleport"}
 
     client._deliver(line)
 
@@ -724,9 +725,10 @@ async def test_a_malformed_delivery_is_refused_and_never_reaches_the_session(fak
     inbox = Inbox()
 
     async def script(ws):
-        await FakeBroker.say(ws, {"op": "deliver", "id": 77, **params})
+        await FakeBroker.say(ws, {"op": "deliver", "id": 77, "recipient_session_id": B, **params})
 
     broker, client = await fake(script, on_message=inbox)
+    client.set_session(session(B))
     await client.start()
 
     answer = await eventually(lambda: next((x for x in broker.answers() if x["id"] == 77), None))
@@ -739,13 +741,13 @@ async def test_a_delivery_is_cleaned_again_on_arrival_whatever_the_broker_did(fa
 
     async def script(ws):
         sender = {"session_id": "s", "handle": "h", "title": "t\x1b[31m", "kind": "external"}
-        await FakeBroker.say(ws, {"op": "deliver", "id": 5, "from": sender, "text": "a\x1b[2Jb\x00", "hops": 1})
-        await FakeBroker.say(ws, {"op": "deliver", "id": 6, "from": sender, "text": "x", "hops": 1, "via": "external"})
-        await FakeBroker.say(
-            ws, {"op": "deliver", "id": 7, "from": sender, "text": "y", "hops": 1, "via": "carrier pigeon"}
-        )
+        base = {"op": "deliver", "recipient_session_id": B, "from": sender, "hops": 1}
+        await FakeBroker.say(ws, {**base, "id": 5, "text": "a\x1b[2Jb\x00"})
+        await FakeBroker.say(ws, {**base, "id": 6, "text": "x", "via": "external"})
+        await FakeBroker.say(ws, {**base, "id": 7, "text": "y", "via": "carrier pigeon"})
 
     broker, client = await fake(script, on_message=inbox)
+    client.set_session(session(B))
     await client.start()
 
     await eventually(lambda: len(inbox.messages) == 3)
@@ -761,9 +763,12 @@ async def test_a_session_whose_handler_raises_is_refused_without_its_detail_and_
 
     async def script(ws):
         sender = {"session_id": "s", "handle": "h"}
-        await FakeBroker.say(ws, {"op": "deliver", "id": 5, "from": sender, "text": "x", "hops": 1})
+        await FakeBroker.say(
+            ws, {"op": "deliver", "id": 5, "recipient_session_id": B, "from": sender, "text": "x", "hops": 1}
+        )
 
     broker, client = await fake(script, on_message=explode)
+    client.set_session(session(B))
     await client.start()
 
     answer = await eventually(lambda: next((x for x in broker.answers() if x["id"] == 5), None))
@@ -1089,6 +1094,19 @@ async def test_a_watch_and_an_unwatch_made_one_after_the_other_reach_the_broker_
     assert asked == [("watch", A), ("unwatch", A)] and A not in watcher._watching
 
 
+def test_a_delivery_queued_for_the_previous_session_never_reaches_the_new_session():
+    inbox = Inbox()
+    client = BrokerClient(on_message=inbox)
+    client.set_session(session(A, "Previous"))
+    delivery = {"from": {"session_id": "s", "handle": "sender"}, "text": "queued", "hops": 1}
+    client.set_session(session(B, "Active"))
+    assert not client._deliver(delivery)["accepted"]
+    assert not client._deliver({**delivery, "recipient_session_id": A})["accepted"]
+    assert not inbox.messages
+    assert client._deliver({**delivery, "recipient_session_id": B})["accepted"]
+    assert [message.text for message in inbox.messages] == ["queued"]
+
+
 def test_pictures_arrive_only_with_a_chat_message_and_only_if_they_are_what_they_say():
     import base64
 
@@ -1104,7 +1122,16 @@ def test_pictures_arrive_only_with_a_chat_message_and_only_if_they_are_what_they
     sender = {"session_id": A, "handle": "alpha", "title": "", "workspace": "/w", "status": "idle", "kind": "zettcode"}
     png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 16
     picture = {"media_type": "image/png", "data": base64.b64encode(png).decode()}
-    chat = {"from": sender, "text": "see", "hops": 1, "via": "user", "direct": True, "images": [picture]}
+    client.set_session(session(B))
+    chat = {
+        "recipient_session_id": B,
+        "from": sender,
+        "text": "see",
+        "hops": 1,
+        "via": "user",
+        "direct": True,
+        "images": [picture],
+    }
 
     assert client._deliver(chat)["accepted"] is True
     assert seen[-1].images == (ImageData("image/png", png),)

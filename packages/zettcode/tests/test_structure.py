@@ -472,12 +472,12 @@ def test_each_extra_names_a_plugin_this_workspace_builds_in_a_range_that_admits_
             )
 
 
-def test_the_sdk_installs_the_harness_and_claude_adapter_by_default():
+def test_the_sdk_installs_the_harness_and_vendor_adapters_by_default():
     packages = ROOT / "packages"
     sdk = tomllib.loads((packages / "zettcode-sdk/pyproject.toml").read_text(encoding="utf-8"))["project"]
     assert sdk["optional-dependencies"]["claude-code"] == []
     dependencies = {req.name: req for req in map(Requirement, sdk["dependencies"])}
-    for name in ("zettcode-harness", "zettcode-harness-claude", "zettcode-harness-codex"):
+    for name in ("zettcode-harness", "zettcode-harness-agy", "zettcode-harness-claude", "zettcode-harness-codex"):
         assert dependencies[name].marker is None
         assert not dependencies[name].extras
     assert "claude-agent-sdk" not in dependencies, "the vendor SDK belongs to the adapter"

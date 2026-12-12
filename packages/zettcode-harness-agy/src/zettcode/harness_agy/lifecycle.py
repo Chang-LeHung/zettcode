@@ -1,0 +1,690 @@
+"""AGY's native ACP sessions, with vendor Auto and turn-scoped operator requests."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import os
+import shutil
+from collections.abc import AsyncIterator, Awaitable, Callable
+from contextlib import AsyncExitStack, asynccontextmanager
+from copy import deepcopy
+from pathlib import Path
+from typing import Any, TypeGuard
+from unicodedata import category
+
+from zettcode.harness import (
+    ApprovalDecision,
+    AssistantText,
+    Conversation,
+    Harness,
+    HarnessModel,
+    HarnessUnavailable,
+    OpenOptions,
+    Prompt,
+    ToolCall,
+    ToolOutcome,
+    TurnEnd,
+    TurnEvent,
+)
+
+from ._interactions import approval, question
+from ._mcp import McpBridge
+from ._rpc import Answer, Json, Rpc, RpcError, Settlement, connect
+from .catalog import AGY
+
+_SUPPORTED = {"1.5.30"}
+_CANCELLED: Json = {"outcome": {"outcome": "cancelled"}}
+_DECLINE: Json = {"action": "decline"}
+_CLOSE_TIMEOUT = 2
+_CANCEL_TIMEOUT = 3
+_BRIDGE_TIMEOUT = 2
+_SCOPE_EXCLUDED = {"toolCallId", "sessionUpdate", "status", "content"}
+
+
+def _scope(call: Json) -> str:
+    # Compare JSON types, not Python equality (e.g. true vs 1). Include even unknown scope fields.
+    return json.dumps(
+        {key: value for key, value in call.items() if key not in _SCOPE_EXCLUDED},
+        ensure_ascii=True,
+        sort_keys=True,
+        allow_nan=False,
+        separators=(",", ":"),
+    )
+
+
+def _object(value: object) -> Json:
+    return value if isinstance(value, dict) else {}
+
+
+def _approval_scope_matches(observed: Json, call: Json, params: Json) -> bool:
+    """AGY 1.5.30 places the same Auto review metadata on the update and on the request envelope."""
+    if "_meta" not in params:
+        return _scope(observed) == _scope(call)
+    if "_meta" in call or "_meta" not in observed:
+        return False
+    meta = _object(params["_meta"])
+    agy = _object(meta.get("antigravity"))
+    review = _object(agy.get("autoReview"))
+    trigger = _object(review.get("trigger"))
+    if (
+        meta.keys() != {"antigravity"}
+        or agy.keys() != {"autoReview"}
+        or review.keys() != {"mode", "decision", "trigger"}
+        or review["mode"] != "auto"
+        or trigger.keys() != {"type"}
+        or not _text(review["decision"])
+        or not _text(trigger["type"])
+    ):
+        return False
+    # This moves the complete envelope for equality; it does not drop metadata or rewrite what the human sees.
+    return _scope(observed) == _scope({**call, "_meta": meta})
+
+
+def _text(value: object, bound: int = 256) -> TypeGuard[str]:
+    return (
+        isinstance(value, str)
+        and bool(value.strip())
+        and len(value) <= bound
+        and not any(category(char).startswith("C") for char in value)
+    )
+
+
+def _controls(result: Json, field: str) -> tuple[str | None, tuple[HarnessModel, ...]]:
+    rows = result.get("configOptions")
+    candidates = (
+        [row for row in rows if isinstance(row, dict) and row.get("id") == field] if isinstance(rows, list) else []
+    )
+    if len(candidates) != 1 or candidates[0].get("type") != "select":
+        return None, ()
+    row = candidates[0]
+    options = row.get("options")
+    if not isinstance(options, list):
+        return None, ()
+    models: dict[str, HarnessModel] = {}
+    for item in options:
+        if not isinstance(item, dict):
+            return None, ()
+        children = item.get("options", [item])
+        if not isinstance(children, list):
+            return None, ()
+        for child in children:
+            if not isinstance(child, dict):
+                return None, ()
+            key, name = child.get("value"), child.get("name")
+            if not _text(key) or not _text(name) or key in models or ":" in key or any(c.isspace() for c in key):
+                return None, ()
+            models[key] = HarnessModel(key, name)
+    current = row.get("currentValue")
+    return (current if isinstance(current, str) and current in models else None), tuple(models.values())
+
+
+def _launch() -> tuple[str, dict[str, str]]:
+    home = Path.home()
+    binary = shutil.which("agy")
+    if binary is None:
+        candidate = home / ".local" / "bin" / "agy"
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            binary = str(candidate)
+    if binary is None:
+        raise HarnessUnavailable("unavailable", "Install Antigravity CLI 1.5.30 and make agy available")
+    env = {"HOME": str(home), "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
+    # Keep normal vendor auth/config in place. Never pass the parent process's API keys, broker or Python env.
+    env.update({key: os.environ[key] for key in ("PATH", "TMPDIR", "LANG", "LC_ALL") if key in os.environ})
+    return str(Path(binary).absolute()), env
+
+
+async def _setup_request(rpc: Rpc, method: str, params: Json, *, settled: Settlement | None = None) -> Json:
+    try:
+        return await asyncio.wait_for(rpc.request(method, params, settled=settled), timeout=15)
+    except RpcError as exc:
+        if exc.code == -32000:
+            raise HarnessUnavailable("authentication", "Antigravity CLI needs its existing local login") from exc
+        if exc.code == -32002:
+            raise HarnessUnavailable("configuration", "AGY could not find the exact saved conversation") from exc
+        raise HarnessUnavailable("configuration", f"AGY rejected {method}") from exc
+    except asyncio.TimeoutError as exc:
+        raise HarnessUnavailable("connection", f"AGY did not respond to {method}") from exc
+
+
+async def _revoke_bridge(bridge: McpBridge) -> None:
+    task = asyncio.create_task(bridge.revoke())
+    # revoke() disarms before joining the closure, which may be slow or ignore cancellation.
+    # If it does not quiesce, keep the session poisoned and still retire the vendor process.
+    task.add_done_callback(lambda done: None if done.cancelled() else done.exception())
+    _, pending = await asyncio.wait((task,), timeout=_BRIDGE_TIMEOUT)
+    if pending:
+        raise HarnessUnavailable("connection", "AGY MCP bridge did not quiesce")
+    task.result()
+
+
+async def _initialize(rpc: Rpc, *, questions: bool) -> Json:
+    reply = await _setup_request(
+        rpc,
+        "initialize",
+        {
+            "protocolVersion": 1,
+            "clientCapabilities": {"elicitation": {"form": {}}} if questions else {},
+            "clientInfo": {"name": "zettcode", "version": "1"},
+        },
+    )
+    agent = reply.get("agentInfo")
+    if reply.get("protocolVersion") != 1 or not isinstance(agent, dict) or agent.get("version") not in _SUPPORTED:
+        raise HarnessUnavailable("unavailable", "This adapter requires Antigravity CLI 1.5.30 with ACP v1")
+    caps = reply.get("agentCapabilities")
+    if not isinstance(caps, dict):
+        raise HarnessUnavailable("configuration", "AGY did not report ACP capabilities")
+    return caps
+
+
+async def _set(
+    rpc: Rpc, vendor_id: str, current: Json, config: str, value: str, *, settled: Settlement | None = None
+) -> Json:
+    _, options = _controls(current, config)
+    if value not in {option.id for option in options}:
+        raise HarnessUnavailable("configuration", f"AGY did not offer the requested {config} option")
+    reply = await _setup_request(
+        rpc, "session/set_config_option", {"sessionId": vendor_id, "configId": config, "value": value}, settled=settled
+    )
+    if _controls(reply, config)[0] != value:
+        raise HarnessUnavailable("configuration", f"AGY did not confirm the requested {config} option")
+    return reply
+
+
+class _Interaction:
+    def __init__(self, tool_id: str, version: int) -> None:
+        self.tool_id = tool_id
+        self.version = version
+        self.revoked = False
+        self.waiter: asyncio.Task[Any] | None = None
+
+    def revoke(self) -> None:
+        self.revoked = True
+        if self.waiter is not None:
+            self.waiter.cancel()
+
+
+class _Turn:
+    def __init__(self) -> None:
+        self.events: asyncio.Queue[AssistantText | ToolCall | ToolOutcome] = asyncio.Queue(maxsize=1024)
+        self.active = False
+        self.interrupted = False
+        self.sent = False
+        self.settled = False
+        self.cancel_sent = False
+        self.cancel_task: asyncio.Task[None] | None = None
+        self.cancel_deadline: asyncio.TimerHandle | None = None
+        self.calls: dict[str, Json] = {}
+        self.versions: dict[str, int] = {}
+        self.completed: set[str] = set()
+        self.interactions: set[str] = set()
+        self.pending: _Interaction | None = None
+        self.fragments: list[str] = []
+        self.text_size = 0
+
+    def revoke(self) -> None:
+        self.active = False
+        if self.pending is not None:
+            self.pending.revoke()
+
+    def settle(self) -> None:
+        self.settled = True
+        self.revoke()
+        if self.cancel_deadline is not None:
+            self.cancel_deadline.cancel()
+
+    def update(self, update: Json) -> None:
+        kind = update.get("sessionUpdate")
+        if kind == "agent_message_chunk":
+            content = update.get("content")
+            if (
+                isinstance(content, dict)
+                and content.get("type") == "text"
+                and isinstance(text := content.get("text"), str)
+            ):
+                self.text_size += len(text)
+                if self.text_size > 4 * 1024 * 1024:
+                    raise ValueError("AGY text exceeds turn limit")
+                self.fragments.append(text)
+                self.events.put_nowait(AssistantText(text))
+            return
+        if kind not in ("tool_call", "tool_call_update") or not _text(ident := update.get("toolCallId")):
+            return
+        if ident in self.completed:
+            return
+        previous = self.calls.get(ident)
+        status = update.get("status")
+        if previous is None:
+            if kind != "tool_call":
+                # Update-only records cannot establish an approval scope. They can still contradict
+                # a previously unseen elicitation identity or establish that the call is already over.
+                if ident not in self.versions and len(self.versions) >= 1024:
+                    raise ValueError("AGY tool call limit exceeded")
+                self.versions[ident] = self.versions.get(ident, -1) + 1
+                if status in ("completed", "failed", "cancelled"):
+                    self.completed.add(ident)
+                if self.pending is not None and self.pending.tool_id == ident:
+                    self.pending.revoke()
+                return
+            if ident not in self.versions and len(self.versions) >= 1024:
+                raise ValueError("AGY tool call limit exceeded")
+            self.calls[ident] = dict(update)
+            self.versions[ident] = self.versions.get(ident, -1) + 1
+            if self.pending is not None and self.pending.tool_id == ident:
+                self.pending.revoke()
+            name = update.get("name", update.get("title"))
+            args = update.get("rawInput")
+            self.events.put_nowait(
+                ToolCall(ident, name if _text(name) else "AGY tool", deepcopy(args) if isinstance(args, dict) else {})
+            )
+        else:
+            merged = {**previous, **update}
+            if (
+                _scope(previous) != _scope(merged)
+                or kind == "tool_call"
+                or ("status" in update and status not in ("pending", "in_progress"))
+            ):
+                self.versions[ident] += 1
+                if self.pending is not None and self.pending.tool_id == ident:
+                    self.pending.revoke()
+            self.calls[ident] = merged
+        if status in ("completed", "failed", "cancelled"):
+            if self.pending is not None and self.pending.tool_id == ident:
+                self.pending.revoke()
+            self.completed.add(ident)
+            content = update.get("content")
+            parts: list[str] = []
+            if isinstance(content, list):
+                for item in content:
+                    if isinstance(item, dict) and item.get("type") == "content":
+                        block = item.get("content")
+                        if (
+                            isinstance(block, dict)
+                            and block.get("type") == "text"
+                            and isinstance(text := block.get("text"), str)
+                        ):
+                            parts.append(text)
+            self.events.put_nowait(ToolOutcome(ident, "\n".join(parts)[:32768] if parts else None, status == "failed"))
+
+
+class AgyConversation(Conversation):
+    def __init__(self, options: OpenOptions, binary: str, env: dict[str, str]) -> None:
+        self.options = options
+        self.binary = binary
+        self.env = env
+        self.vendor_id = options.resume_handle if options.resuming else None
+        self.rpc: Rpc | None = None
+        self.bridge: McpBridge | None = None
+        self.connection: AsyncExitStack | None = None
+        self.current: _Turn | None = None
+        self._poisoned = False
+        self._configured = False
+        self._confirmed_effort: str | None = None
+        self._connection_seen: set[int | str] = set()
+        self._interaction_serial = 0
+
+    @property
+    def resume_handle(self) -> str | None:
+        return self.vendor_id
+
+    @property
+    def confirmed_effort(self) -> str | None:
+        return self._confirmed_effort
+
+    def _handle(self, method: str, params: Json, rid: int | str | None) -> Json | Answer | None:
+        turn = self.current
+        same_session = self.vendor_id is not None and params.get("sessionId") == self.vendor_id
+        if rid is None:
+            if method == "session/update" and same_session and isinstance(update := params.get("update"), dict):
+                if self._configured and (turn is None or not turn.settled):
+                    match update.get("sessionUpdate"):
+                        case "current_mode_update" if update.get("currentModeId") != "auto":
+                            self._poisoned = True
+                            raise ValueError("AGY left Auto")
+                        case "config_option_update" if not self._settings_match(update):
+                            self._poisoned = True
+                            raise ValueError("AGY changed the configured settings")
+                if turn is not None and turn.active:
+                    turn.update(update)
+            return None
+        if method == "session/request_permission":
+            call = _object(params.get("toolCall"))
+            tool_id = call.get("toolCallId")
+            deny = _CANCELLED
+        elif method == "elicitation/create":
+            tool_id = params.get("toolCallId")
+            deny = _DECLINE
+        else:
+            return None
+        if rid in self._connection_seen or len(self._connection_seen) >= 1024:
+            return deny
+        self._connection_seen.add(rid)
+        if (
+            turn is None
+            or not turn.active
+            or not same_session
+            or not _text(tool_id)
+            or tool_id in turn.completed
+            or tool_id in turn.interactions
+        ):
+            return deny
+        # Consume each tool identity even when it is refused. Retries must not reopen an Inbox request.
+        turn.interactions.add(tool_id)
+        if turn.pending is not None:
+            return deny
+        self._interaction_serial += 1
+        request_id = f"agy:{self._interaction_serial}"
+        observed = turn.calls.get(tool_id)
+        if method == "session/request_permission":
+            parsed = approval(request_id, self.options.session_id, params)
+            if parsed is None:
+                return deny
+            request, allow, reject = parsed
+            rejected = {"outcome": {"outcome": "selected", "optionId": reject}}
+            handler = self.options.request_approval
+            if (
+                handler is None
+                or observed is None
+                or observed.get("status") not in ("pending", "in_progress")
+                or not _approval_scope_matches(observed, call, params)
+            ):
+                return rejected
+            return self._bind(
+                turn,
+                tool_id,
+                lambda: handler(request),
+                lambda answer: (
+                    {"outcome": {"outcome": "selected", "optionId": allow}}
+                    if answer is ApprovalDecision.ALLOW_ONCE
+                    else rejected
+                ),
+                rejected,
+            )
+        form = question(request_id, self.options.session_id, params)
+        question_handler = self.options.request_question
+        # Native form RPC carries its own tool identity and schema and can precede the tool stream.
+        # If there is contradictory stream evidence, or no explicit RPC identity, don't show it.
+        if form is None or question_handler is None:
+            return deny
+        if observed is None and tool_id in turn.versions:
+            return deny  # An update-only record does not identify a native question tool.
+        if observed is not None and (
+            observed.get("name") != "ask_question" or observed.get("status") not in ("pending", "in_progress")
+        ):
+            return deny
+        return self._bind(turn, tool_id, lambda: question_handler(form.request), form.answer, deny)
+
+    def _bind(
+        self,
+        turn: _Turn,
+        tool_id: str,
+        invoke: Callable[[], Awaitable[Any]],
+        encode: Callable[[Any], Json],
+        deny: Json,
+    ) -> Answer:
+        binding = turn.pending = _Interaction(tool_id, turn.versions.get(tool_id, -1))
+
+        def live() -> bool:
+            return (
+                self.current is turn
+                and turn.active
+                and turn.pending is binding
+                and not binding.revoked
+                and tool_id not in turn.completed
+                and turn.versions.get(tool_id, -1) == binding.version
+            )
+
+        async def wait() -> Json:
+            if not live():
+                return deny
+            binding.waiter = asyncio.current_task()
+            try:
+                answer = await invoke()
+                return encode(answer) if live() else deny
+            except (Exception, asyncio.CancelledError):
+                return deny
+            finally:
+                binding.waiter = None
+
+        def release() -> None:
+            if turn.pending is binding:
+                turn.pending = None
+
+        return Answer(wait, release)
+
+    def _settings_match(self, value: Json) -> bool:
+        return all(
+            requested is None or _controls(value, field)[0] == requested
+            for field, requested in self._settings().items()
+        )
+
+    def _settings(self) -> dict[str, str | None]:
+        return {"model": self.options.model, "thought_level": self.options.effort, "mode": "auto"}
+
+    async def start(self) -> None:
+        stack = AsyncExitStack()
+        self._connection_seen.clear()
+        self._configured = False
+        try:
+            bridge = None
+            if self.options.tools:
+                try:
+                    bridge = await McpBridge(self.options.tools).__aenter__()
+                    stack.push_async_callback(_revoke_bridge, bridge)
+                except OSError as exc:
+                    raise HarnessUnavailable("permission", "Cannot open the private AGY MCP bridge") from exc
+            rpc = await stack.enter_async_context(connect(self.binary, self.options.workspace, self.env, self._handle))
+            caps = await _initialize(rpc, questions=self.options.request_question is not None)
+            servers = [] if bridge is None else [bridge.server]
+            params: Json = {"cwd": str(self.options.workspace), "mcpServers": servers}
+            antigravity: Json = {}
+            if bridge is not None:
+                antigravity["eagerMcpServers"] = [servers[0]["name"]]
+            if self.vendor_id is None and self.options.instructions:
+                antigravity["systemPrompt"] = {"append": self.options.instructions}
+            if antigravity:
+                params["_meta"] = {"antigravity": antigravity}
+            if self.vendor_id is None:
+                opening = await _setup_request(rpc, "session/new", params)
+                vendor_id = opening.get("sessionId")
+                if not _text(vendor_id):
+                    raise HarnessUnavailable("connection", "AGY did not give the new conversation an ID")
+                self.vendor_id = vendor_id
+            else:
+                if not isinstance(_object(caps.get("sessionCapabilities")).get("resume"), dict):
+                    raise HarnessUnavailable("configuration", "AGY did not advertise exact session resume")
+                opening = await _setup_request(rpc, "session/resume", {**params, "sessionId": self.vendor_id})
+                if opening.get("sessionId", self.vendor_id) != self.vendor_id:
+                    raise HarnessUnavailable("connection", "AGY changed the saved conversation ID")
+            # Re-apply every selected setting in order; AGY resets mode on fresh-process resume.
+            settings = self._settings()
+            for field in ("model", "thought_level"):
+                if (requested := settings[field]) is not None:
+                    opening = await _set(rpc, self.vendor_id, opening, field, requested)
+
+            def watch_settings() -> None:
+                # Arm the drift guard before the reader can consume the next frame, not in the waiting task.
+                self._configured = True
+
+            opening = await _set(rpc, self.vendor_id, opening, "mode", "auto", settled=watch_settings)
+            if not self._settings_match(opening) or self._poisoned:
+                raise HarnessUnavailable("configuration", "AGY did not preserve the requested settings")
+            self._confirmed_effort = _controls(opening, "thought_level")[0]
+        except BaseException:
+            await stack.aclose()
+            raise
+        self.rpc, self.bridge, self.connection = rpc, bridge, stack
+
+    async def stop(self) -> None:
+        stack, self.connection = self.connection, None
+        rpc, self.rpc = self.rpc, None
+        bridge, self.bridge = self.bridge, None
+        try:
+            if bridge is not None:
+                await _revoke_bridge(bridge)
+            if rpc is not None and self.vendor_id is not None and not self._poisoned:
+                try:
+                    await asyncio.wait_for(rpc.request("session/close", {"sessionId": self.vendor_id}), _CLOSE_TIMEOUT)
+                except (RpcError, asyncio.TimeoutError) as exc:
+                    raise HarnessUnavailable("connection", "AGY did not close its conversation") from exc
+        finally:
+            if stack is not None:
+                await stack.aclose()
+
+    async def _cancel(self, turn: _Turn, rpc: Rpc, vendor_id: str) -> None:
+        if not turn.settled:
+
+            def sent() -> None:
+                turn.cancel_sent = True
+                turn.cancel_deadline = asyncio.get_running_loop().call_later(_CANCEL_TIMEOUT, rpc.abort)
+
+            await rpc.notify("session/cancel", {"sessionId": vendor_id}, sent=sent)
+        if self.bridge is not None:
+            await _revoke_bridge(self.bridge)
+
+    async def interrupt(self) -> None:
+        turn, rpc = self.current, self.rpc
+        if turn is None or turn.settled:
+            return
+        turn.interrupted = True
+        turn.revoke()
+        if self.bridge is not None:
+            self.bridge.disarm()
+        if turn.sent and rpc is not None and self.vendor_id is not None:
+            if turn.cancel_task is None:
+                turn.cancel_task = asyncio.create_task(self._cancel(turn, rpc, self.vendor_id))
+            await asyncio.shield(turn.cancel_task)
+
+    async def turn(self, prompt: Prompt) -> AsyncIterator[TurnEvent]:
+        if self.current is not None or self._poisoned:
+            raise HarnessUnavailable("connection", "The AGY connection is busy or cannot continue")
+        turn = self.current = _Turn()
+        pending: asyncio.Task[Json] | None = None
+        event: asyncio.Task[AssistantText | ToolCall | ToolOutcome] | None = None
+        end: TurnEnd
+        try:
+            if self.rpc is None:
+                await self.start()
+            assert self.rpc is not None and self.vendor_id is not None
+            rpc, sid = self.rpc, self.vendor_id
+
+            def sent() -> None:
+                turn.sent = turn.active = True
+                if self.bridge is not None:
+                    self.bridge.arm()
+
+            def settled() -> None:
+                turn.settle()
+                if self.bridge is not None:
+                    self.bridge.disarm()
+
+            async def submit() -> Json:
+                # A stop arriving before this task is scheduled must not send a prompt or cancel another RPC.
+                if turn.interrupted:
+                    settled()
+                    return {}
+                parts = [{"type": "text", "text": prompt.text}]
+                parts.extend({"type": "image", "mimeType": i.media_type, "data": i.data} for i in prompt.images)
+                return await rpc.request(
+                    "session/prompt", {"sessionId": sid, "prompt": parts}, sent=sent, settled=settled
+                )
+
+            pending = asyncio.create_task(submit())
+            while not pending.done():
+                event = asyncio.create_task(turn.events.get())
+                await asyncio.wait((event, pending), return_when=asyncio.FIRST_COMPLETED)
+                if event.done():
+                    yield event.result()
+                else:
+                    event.cancel()
+                    await asyncio.gather(event, return_exceptions=True)
+                event = None
+            reply = pending.result()
+            if turn.cancel_task is not None:
+                await asyncio.shield(turn.cancel_task)
+            if not turn.sent and turn.interrupted:
+                end = TurnEnd(interrupted=True)
+            else:
+                reason = reply.get("stopReason")
+                if turn.cancel_sent and reason != "cancelled":
+                    raise HarnessUnavailable("connection", "AGY did not acknowledge cancellation")
+                if reason not in ("end_turn", "cancelled", "max_tokens", "max_turn_requests", "refusal"):
+                    raise HarnessUnavailable("connection", "AGY returned an unknown turn termination")
+                while not turn.events.empty():
+                    yield turn.events.get_nowait()
+                end = TurnEnd(text="".join(turn.fragments) or None, interrupted=reason == "cancelled")
+        except RpcError as exc:
+            self._poisoned = True
+            raise HarnessUnavailable("connection", "AGY rejected the prompt") from exc
+        except BaseException:
+            self._poisoned = True
+            raise
+        finally:
+            turn.settle()
+            if self.bridge is not None:
+                self.bridge.disarm()
+            tasks = [task for task in (pending, event, turn.cancel_task) if task is not None]
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            try:
+                # Retire the whole vendor connection and bridge before allowing another prompt.
+                async def cleanup() -> None:
+                    await asyncio.gather(*tasks, return_exceptions=True)
+                    await self.stop()
+
+                closing = asyncio.create_task(cleanup())
+                cancelled = False
+                while not closing.done():
+                    try:
+                        await asyncio.shield(closing)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                closing.result()
+                if cancelled:
+                    raise asyncio.CancelledError
+            except BaseException:
+                self._poisoned = True
+                raise
+            finally:
+                self.current = None
+        yield end
+
+
+async def discover_models(workspace: Path) -> tuple[HarnessModel, ...]:
+    binary, env = _launch()
+
+    def ignore(method: str, params: Json, rid: str | int | None) -> Json | None:
+        if method == "session/request_permission":
+            return _CANCELLED
+        return _DECLINE if method == "elicitation/create" else None
+
+    async with connect(binary, workspace, env, ignore) as rpc:
+        await _initialize(rpc, questions=False)
+        result = await _setup_request(rpc, "session/new", {"cwd": str(workspace), "mcpServers": []})
+        sid = result.get("sessionId")
+        if not _text(sid):
+            return ()
+        try:
+            return _controls(result, "model")[1] if "auto" in {item.id for item in _controls(result, "mode")[1]} else ()
+        finally:
+            await _setup_request(rpc, "session/close", {"sessionId": sid})
+
+
+class AgyHarness(Harness):
+    id = AGY.id
+    title = AGY.title
+    capabilities = AGY.capabilities
+
+    @asynccontextmanager
+    async def open(self, options: OpenOptions) -> AsyncIterator[AgyConversation]:
+        if not options.vendor_managed_tools:
+            raise HarnessUnavailable("permission", "AGY requires its vendor-managed Auto mode")
+        if (options.resuming and not _text(options.resume_handle)) or (options.has_turns and not options.resuming):
+            raise HarnessUnavailable("configuration", "Cannot resume AGY without its exact vendor conversation ID")
+        conversation = AgyConversation(options, *_launch())
+        await conversation.start()
+        try:
+            yield conversation
+        finally:
+            await conversation.stop()

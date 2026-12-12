@@ -23,6 +23,7 @@ members = [
     "zettcode-gateway",
     "zettcode-guidance",
     "zettcode-harness",
+    "zettcode-harness-agy",
     "zettcode-harness-claude",
     "zettcode-harness-codex",
     "zettcode-im",
@@ -3336,6 +3337,16 @@ name = "zettcode-harness"
 source = { editable = "packages/zettcode-harness" }
 
 [[package]]
+name = "zettcode-harness-agy"
+source = { editable = "packages/zettcode-harness-agy" }
+dependencies = [
+    { name = "zettcode-harness" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "zettcode-harness", editable = "packages/zettcode-harness" }]
+
+[[package]]
 name = "zettcode-harness-claude"
 source = { editable = "packages/zettcode-harness-claude" }
 dependencies = [
@@ -3611,6 +3622,7 @@ dependencies = [
     { name = "zettcode-files" },
     { name = "zettcode-guidance" },
     { name = "zettcode-harness" },
+    { name = "zettcode-harness-agy" },
     { name = "zettcode-harness-claude" },
     { name = "zettcode-harness-codex" },
     { name = "zettcode-instructions" },
@@ -3635,6 +3647,7 @@ requires-dist = [
     { name = "zettcode-files", editable = "packages/zettcode-files" },
     { name = "zettcode-guidance", editable = "packages/zettcode-guidance" },
     { name = "zettcode-harness", editable = "packages/zettcode-harness" },
+    { name = "zettcode-harness-agy", editable = "packages/zettcode-harness-agy" },
     { name = "zettcode-harness-claude", editable = "packages/zettcode-harness-claude" },
     { name = "zettcode-harness-codex", editable = "packages/zettcode-harness-codex" },
     { name = "zettcode-instructions", editable = "packages/zettcode-instructions" },

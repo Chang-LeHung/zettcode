@@ -25,11 +25,13 @@ from typing import IO, TYPE_CHECKING, NoReturn
 from zettcode.sdk.harnesses import external_backends, external_harness_title, harness_ids
 from zettcode.wire import HARNESS_CLAUDE_CODE, HARNESS_ZETTCODE
 
-from . import CHILD_STATE_ENV, PERMISSIONS, PLUGIN_ARGS_ENV, SPAWN_PERMISSIONS
+from . import CHILD_STATE_ENV, HARNESS_AGY, PERMISSIONS, PLUGIN_ARGS_ENV, SPAWN_PERMISSIONS
 from .state import START_SECONDS, Record, Registry, State, TitleUpdate, pid_runs
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from collections.abc import Callable, Mapping
+
+    from zettcode.harness import Capabilities
 
     from .run import Options
 
@@ -201,7 +203,7 @@ class Daemons:
                     )
             if backend is None and permission not in PERMISSIONS:
                 if permission == "auto":
-                    raise SpawnFailed("--permission auto is only available for Claude Code daemons")
+                    raise SpawnFailed("--permission auto is only available for external harnesses that support it")
                 raise SpawnFailed("--permission read-only requires an external harness that supports it")
             if previous is not None:
                 assert saved_state is not None
@@ -211,6 +213,12 @@ class Daemons:
                     raise SpawnFailed("the saved daemon belongs to another workspace")
                 if backend is not None:
                     name = saved_state.name if name is None else name
+                    if (
+                        harness == HARNESS_AGY
+                        and system_prompt is not None
+                        and system_prompt != saved_state.system_prompt
+                    ):
+                        raise SpawnFailed("Antigravity CLI does not support changing --system on resume")
                     system_prompt = saved_state.system_prompt if system_prompt is None else system_prompt
                 if plugin_arguments is None:
                     plugin_arguments = saved_state.plugin_arguments
@@ -231,15 +239,14 @@ class Daemons:
             raise SpawnFailed(str(error)) from error
         if backend is not None:
             _check_external_options(
+                harness,
                 backend.title,
+                backend.descriptor.capabilities,
                 permission,
                 effort,
                 compact_percent,
                 arguments,
                 inherited,
-                supports_auto=harness == HARNESS_CLAUDE_CODE and backend.descriptor.capabilities.operator_approval,
-                read_only=backend.descriptor.capabilities.daemon_read_only,
-                select_effort=backend.descriptor.capabilities.select_effort,
             )
         saved_parent = saved_state.parent_session_id if saved_state is not None else None
         if saved_parent is not None:
@@ -631,6 +638,8 @@ class Daemons:
             if model is not None or effort is not None:
                 raise UpdateFailed(f"{harness_title} daemons do not support --model or --effort updates")
             if permission is not None and permission != state.permission:
+                if state.harness == HARNESS_AGY:
+                    raise UpdateFailed(f"{harness_title} daemons only support --permission auto")
                 if state.harness == HARNESS_CLAUDE_CODE:
                     raise UpdateFailed(
                         "Stop and resume the Claude Code daemon with --permission deny or auto to change mode"
@@ -1147,35 +1156,39 @@ def _default_permission(harness: str, *, resuming: bool, saved: State | None, re
 
 
 def _check_external_options(
+    harness: str,
     title: str,
+    capabilities: Capabilities,
     permission: str,
     effort: str | None,
     compact_percent: float | None,
     plugin_arguments: Mapping[str, Mapping[str, object]],
     plugin_state: Mapping[str, Mapping[str, object]],
-    *,
-    supports_auto: bool = False,
-    read_only: bool = False,
-    select_effort: bool = False,
 ) -> None:
     """Fail closed on permissions and settings the external daemon host does not apply."""
-    _check_external_permission(title, permission, supports_auto=supports_auto, read_only=read_only)
-    if effort is not None and not select_effort:
+    read_only = capabilities.daemon_read_only
+    supports_auto = capabilities.operator_approval and capabilities.interrupt_timeout is not None
+    if harness == HARNESS_AGY:
+        if not supports_auto or read_only:
+            raise SpawnFailed(f"{title} adapter does not support daemon Auto with operator approval")
+        if permission != "auto":
+            raise SpawnFailed(f"{title} daemons require explicit --permission auto; deny is not supported")
+    else:
+        modes = ("deny", "auto") if harness == HARNESS_CLAUDE_CODE and supports_auto else ("deny",)
+        if read_only:
+            modes = ("read-only",)
+        if permission not in modes:
+            raise SpawnFailed(f"{title} daemons only support --permission {' or '.join(modes)}")
+    if read_only and os.name == "nt":
+        raise SpawnFailed(
+            f"{title} daemons are not supported on Windows: the daemon cannot guarantee App Server cleanup"
+        )
+    if effort is not None and not (capabilities.select_effort or capabilities.open_effort):
         raise SpawnFailed(f"{title} daemons do not support --effort")
     if compact_percent is not None:
         raise SpawnFailed(f"{title} daemons do not support --compact")
     if plugin_arguments or plugin_state:
         raise SpawnFailed(f"{title} daemons do not support ZettCode plugin arguments or inherited plugin state")
-
-
-def _check_external_permission(title: str, permission: str, *, supports_auto: bool, read_only: bool) -> None:
-    modes = ("read-only",) if read_only else ("deny", "auto") if supports_auto else ("deny",)
-    if permission not in modes:
-        raise SpawnFailed(f"{title} daemons only support --permission {' or '.join(modes)}")
-    if read_only and os.name == "nt":
-        raise SpawnFailed(
-            f"{title} daemons are not supported on Windows: the daemon cannot guarantee App Server cleanup"
-        )
 
 
 def _check_live_parent(session_id: str) -> None:

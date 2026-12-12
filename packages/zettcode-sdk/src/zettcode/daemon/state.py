@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING
 from zettcode.filelock import SingletonLock
 from zettcode.wire import HARNESS_CLAUDE_CODE, HARNESS_ZETTCODE, SessionCache, cache_hit_fraction
 
-from . import PERMISSIONS
+from . import HARNESS_AGY, PERMISSIONS
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from collections.abc import Callable, Iterator
@@ -273,7 +273,7 @@ class State:
                 return None
             levels = PERMISSIONS if state.harness == HARNESS_ZETTCODE else ("deny", "safe", "full", "read-only")
             if state.permission not in (None, *levels) and not (
-                state.harness == HARNESS_CLAUDE_CODE and state.permission == "auto"
+                state.harness in (HARNESS_CLAUDE_CODE, HARNESS_AGY) and state.permission == "auto"
             ):
                 return None
             if type(state.keep) is not bool or type(state.remove) is not bool:

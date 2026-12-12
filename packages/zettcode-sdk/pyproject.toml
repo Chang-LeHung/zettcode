@@ -20,6 +20,7 @@ dependencies = [
   "zettcode-engine>=0.5.5,<0.6",
   "zettcode-broker>=0.5.5,<0.6",
   "zettcode-harness>=0.5.5,<0.6",
+  "zettcode-harness-agy>=0.5.5,<0.6",
   "zettcode-harness-claude>=0.5.5,<0.6",
   "zettcode-harness-codex>=0.5.5,<0.6",
   # Parts of the agent that live in distributions of their own, found through the same `zettcode.plugin` group as
