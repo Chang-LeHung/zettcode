@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, Mock
 from uuid import UUID
 
 import pytest
@@ -39,6 +40,7 @@ from zettcode.sdk.external_history import ExternalHistory, HistoryEvent
 
 SESSION_ID = "00112233-4455-6677-8899-aabbccddeeff"
 HANDLE = "vendor:conversation/session?opaque=1"
+requires_read_only_daemon = pytest.mark.skipif(os.name == "nt", reason="read-only daemons cannot launch on Windows")
 
 
 class _Conversation(Conversation):
@@ -95,6 +97,7 @@ def _message(text: str, *, mode: str = MODE_FOLLOWUP) -> Incoming:
     return Incoming(PeerInfo("peer-id", "peer", "Peer", "", "idle"), text, 4, VIA_USER, direct=True, mode=mode)
 
 
+@requires_read_only_daemon
 @pytest.mark.parametrize("permission", ["read-only", "workspace-write"])
 @pytest.mark.parametrize("mode", ["default", "plan"])
 @pytest.mark.parametrize("saved_messaging", [None, False, True])
@@ -237,6 +240,21 @@ async def test_withdrawn_codex_choice_does_not_interrupt_followups_during_broker
     assert await daemon.approve_tool(request) is ApprovalDecision.DENY  # Host dispatch lost the withdrawal race.
 
 
+@pytest.mark.skipif(os.name != "nt", reason="checks the daemon cleanup gate on Windows")
+@pytest.mark.parametrize("permission", ["read-only", "workspace-write"])
+async def test_windows_refuses_interactive_daemon_before_construction(tmp_path, monkeypatch, capsys, permission):
+    harness = _InteractiveHarness()
+    options = Options(tmp_path, "t", harness=harness.id, permission=permission, collaboration_mode="plan")
+    daemon = Mock()
+    monkeypatch.setattr(external, "ExternalDaemon", daemon)
+
+    assert await external.serve_external(options, harness) == EXIT_UNUSABLE
+    assert "the daemon cannot guarantee App Server cleanup" in capsys.readouterr().err
+    daemon.assert_not_called()
+    assert harness.opened.empty()
+
+
+@requires_read_only_daemon
 async def test_exact_resume_does_not_replace_a_thread_with_a_missing_handle(tmp_path, monkeypatch, capsys):
     monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
     monkeypatch.setattr(external, "_stop_on_signals", lambda _: None)
