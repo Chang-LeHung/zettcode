@@ -111,6 +111,7 @@ class Messenger:
         model: str | None = None,
         context_tokens: int | None = None,
         context_window: int | None = None,
+        cache_hit_rate: float | None = None,
     ) -> None:
         """Say what this session is now. Cheap when nothing changed, so callers need not check.
 
@@ -129,6 +130,7 @@ class Messenger:
             model=model,
             context_tokens=context_tokens,
             context_window=context_window,
+            cache_hit_rate=cache_hit_rate,
         )
         current = self.client.session
         if (
@@ -143,6 +145,7 @@ class Messenger:
             and (work_started_at is None or current.work_started_at == work_started_at)
             and (current.model, current.context_tokens, current.context_window)
             == (model, context_tokens, context_window)
+            and current.cache_hit_rate == cache_hit_rate
         ):
             return
         self.client.set_session(info)

@@ -2106,12 +2106,14 @@ def test_counters_are_refreshed_while_a_turn_runs(home):
     daemon.inbox = Inbox(lambda waiting: None)
     daemon.inbox.offer(message())
     client.usage = type("Usage", (), {"input_tokens": 12_000, "output_tokens": 400, "context_tokens": 34_000})()
+    client.last_cache_hit_rate = 0.0
 
     daemon._refresh_counters()
 
     assert daemon.record.state is not None
     assert (daemon.record.state.input_tokens, daemon.record.state.output_tokens) == (12_000, 400)
     assert daemon.record.state.context_tokens == 34_000
+    assert daemon.record.state.cache_hit_rate == 0.0
     assert daemon.record.state.status == "working", "the status is the turn's to end, not the counter's"
     assert daemon.record.state.name == "reviewer" and daemon.record.state.requested_model == "v2"
 
@@ -2122,7 +2124,7 @@ def test_counters_that_cannot_be_read_do_not_erase_the_record(home, monkeypatch)
     daemon.record.save(replace(state_for(home), **stored))
     daemon.inbox = Inbox(lambda waiting: None)
     daemon.inbox.offer(message())
-    monkeypatch.setattr(daemon, "_spend", lambda: (None, None, None))
+    monkeypatch.setattr(daemon, "_spend", lambda: (None, None, None, None))
 
     def must_not_write(*args: object, **options: object) -> None:
         raise AssertionError("counters that could not be read rewrote the record")

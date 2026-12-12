@@ -10,6 +10,7 @@ from pathlib import Path
 
 import pytest
 from zett_agent.messages import ToolMessage
+from zett_agent.model import ModelUsage
 
 from broker_helpers import eventually
 from sdk_helpers import ScriptedModel, asks_for, call, config_for, models, wire
@@ -76,8 +77,8 @@ async def test_native_client_reports_model_and_context_through_the_broker(world,
     client = daemon.client
     session_id = client.session.id
     providers = {
-        "scripted": ScriptedModel("done", tokens=(1600, 40)),
-        "other": ScriptedModel("done again", tokens=(2300, 50)),
+        "scripted": ScriptedModel("done", usage=ModelUsage(input_tokens=1600, cache_read_tokens=1200)),
+        "other": ScriptedModel("done again", usage=ModelUsage(input_tokens=2300, cache_reported=False)),
     }
     monkeypatch.setattr(runtime_module, "_build_provider", lambda selected: providers[selected.model])
     # This wire bypasses Messenger.start(), so mark it started for use_model's immediate update.
@@ -101,6 +102,7 @@ async def test_native_client_reports_model_and_context_through_the_broker(world,
     )
 
     await daemon.mark("idle")
+    assert after.cache_hit_rate == row["cache_hit_rate"] == daemon.record.state.cache_hit_rate == 0.75
     assert daemon.record.state.context_tokens == 1600
     daemon.record.change(lambda state: replace(state, requested_model="other"))
     await daemon._apply_requests()
@@ -111,12 +113,14 @@ async def test_native_client_reports_model_and_context_through_the_broker(world,
     await daemon.mark("working")
     assert daemon.record.state.context_tokens is None
     assert daemon.record.state.input_tokens == 1600
+    assert switched.cache_hit_rate == daemon.record.state.cache_hit_rate == 0.75
 
     await client.prompt("ask the other model")
     measured = await eventually(lambda: (peer := observed()) and peer.context_tokens == 2300 and peer)
     assert (measured.model, measured.context_window) == ("other", 64_000)
     await daemon.mark("idle")
     assert daemon.record.state.context_tokens == 2300
+    assert measured.cache_hit_rate is daemon.record.state.cache_hit_rate is None
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX shell syntax")

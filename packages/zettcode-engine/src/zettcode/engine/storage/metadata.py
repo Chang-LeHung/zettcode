@@ -5,7 +5,7 @@
     {"version": 1, "session_id": "01a1...", "created_at": "...", "updated_at": "...",
      "title": "Fix the parser", "model": "gpt-5-mini"}
 
-It is written when a session begins, when it is renamed, when the last model or measured context changes
+It is written when a session begins, when it is renamed, when its model, context, or cache observation changes
 at the end of a turn, or when the session changes a setting it keeps for itself. The file stays small
 whatever the conversation does.
 A file written before one of those was recorded simply has none, and a reader that does not know the
@@ -40,6 +40,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import sys
 import tempfile
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
@@ -49,6 +50,7 @@ from typing import Annotated, Any, Literal, TypeAlias, cast
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError, field_validator
 
 from zettcode._compat import StrEnum
+from zettcode.wire import cache_hit_fraction
 
 #: The old per-workspace log, inside the workspace folder. Read, never written.
 METADATA_FILE = "metadata.jsonl"
@@ -91,6 +93,8 @@ class SessionMetadata(BaseModel):
     #: Context reported by the last measured main turn; older metadata has neither field.
     context_tokens: int | None = Field(default=None, strict=True, gt=0)
     context_window: int | None = Field(default=None, strict=True, gt=0)
+    #: Cache-read share of input on the last answered main-conversation model call.
+    cache_hit_rate: float | None = None
     #: This session's own choice about letting the model request compaction: ``True`` or ``False``, or
     #: ``None`` when it never chose and follows the configuration's default. Older files hold no choice.
     self_compact: bool | None = Field(default=None, strict=True)
@@ -109,6 +113,11 @@ class SessionMetadata(BaseModel):
     def _optional_context(cls, value: object) -> int | None:
         """Ignore a bad index entry without losing the session's durable settings."""
         return value if type(value) is int and 0 < value <= 2**53 - 1 else None
+
+    @field_validator("cache_hit_rate", mode="before")
+    @classmethod
+    def _optional_cache_hit_rate(cls, value: object) -> float | None:
+        return cache_hit_fraction(value)
 
 
 @dataclass(frozen=True, slots=True)
@@ -131,6 +140,7 @@ class SessionInfo:
     model: str | None = None
     context_tokens: int | None = None
     context_window: int | None = None
+    cache_hit_rate: float | None = None
 
 
 def info_of(metadata: SessionMetadata, conversation: Path | None = None) -> SessionInfo:
@@ -149,6 +159,7 @@ def info_of(metadata: SessionMetadata, conversation: Path | None = None) -> Sess
         metadata.model,
         metadata.context_tokens,
         metadata.context_window,
+        metadata.cache_hit_rate,
     )
 
 
@@ -168,7 +179,7 @@ def effective_updated_at(metadata: SessionMetadata, conversation: Path | None) -
     return max(metadata.updated_at, modified)
 
 
-def read_session_metadata(path: Path, session_id: str) -> SessionMetadata | None:
+def read_session_metadata(path: Path, session_id: str, *, require_readable: bool = False) -> SessionMetadata | None:
     """Return a session's own metadata, or ``None`` when it has to be rebuilt.
 
     ``None`` is the answer for a missing file, one that does not parse, one in a layout this
@@ -178,10 +189,15 @@ def read_session_metadata(path: Path, session_id: str) -> SessionMetadata | None
     Args:
         path: The session's ``metadata.json``.
         session_id: The session the folder belongs to.
+        require_readable: Propagate read errors other than an absent file before changing the selected branch.
     """
     try:
         text = path.read_bytes()
+    except FileNotFoundError:
+        return None
     except OSError:
+        if require_readable:
+            raise
         return None
     try:
         found = SessionMetadata.model_validate_json(text)
@@ -192,14 +208,35 @@ def read_session_metadata(path: Path, session_id: str) -> SessionMetadata | None
     return found
 
 
-def write_session_metadata(path: Path, metadata: SessionMetadata) -> bool:
+def _replace_and_sync(source: str, target: Path) -> None:
+    if sys.platform == "win32":
+        # os.replace uses MoveFileExW without WRITE_THROUGH. The new head is not allowed to reach
+        # disk before this replacement, so explicitly wait for the Windows filesystem as well.
+        import ctypes
+        from ctypes import wintypes
+
+        move = ctypes.WinDLL("kernel32", use_last_error=True).MoveFileExW
+        move.argtypes = (wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD)
+        move.restype = wintypes.BOOL
+        replace_existing, write_through = 0x1, 0x8
+        if not move(source, os.fspath(target), replace_existing | write_through):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return
+    os.replace(source, target)
+    directory = os.open(target.parent, os.O_RDONLY)
+    try:
+        os.fsync(directory)
+    finally:
+        os.close(directory)
+
+
+def write_session_metadata(path: Path, metadata: SessionMetadata, *, durable: bool = False) -> bool:
     """Replace a session's metadata file whole, and report whether it was written.
 
     The new text goes to a temporary file in the same folder and is renamed over the old one,
     so a reader never sees half of a write and two writers cannot interleave their bytes. A
-    failure — a read-only store, a full disk — leaves the old file as it was and returns
-    ``False``: metadata is never worth failing a conversation for, and the next look at the
-    session rebuilds what was not saved.
+    failure — a read-only store, a full disk — returns ``False``. When ``durable`` is set,
+    success also means the replacement reached the filesystem before a branch change can commit.
     """
     text = json.dumps(metadata.model_dump(mode="json"), ensure_ascii=False, allow_nan=False, sort_keys=True)
     temporary: str | None = None
@@ -211,7 +248,13 @@ def write_session_metadata(path: Path, metadata: SessionMetadata) -> bool:
         temporary = handle.name
         with handle:
             handle.write(text + "\n")
-        os.replace(temporary, path)
+            if durable:
+                handle.flush()
+                os.fsync(handle.fileno())
+        if durable:
+            _replace_and_sync(temporary, path)
+        else:
+            os.replace(temporary, path)
     except OSError:
         if temporary is not None:
             with contextlib.suppress(OSError):

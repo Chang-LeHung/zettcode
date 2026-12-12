@@ -555,6 +555,8 @@ class SessionPersistenceMixin:
             parent = session.head_id
         elif session.message(parent) is None:
             raise ValueError(f"Unknown parent message: {parent!r}")
+        elif parent != session.head_id:
+            self._clear_branch_cache(session_id)
         node_id = new_uuid7()
         stamp = now()
         self._append_line(
@@ -581,6 +583,7 @@ class SessionPersistenceMixin:
 
         None selects the empty root. Tool batches must be complete at the selected
         boundary; unlike interrupted-request recovery, rewind never invents results.
+        If a cache observation cannot be cleared, the head is left unchanged.
         """
         session = self.read(session_id)
         if session.header is None:
@@ -611,9 +614,20 @@ class SessionPersistenceMixin:
             raise ValueError(
                 "Cannot rewind into an incomplete tool batch; choose before the user prompt or after results"
             )
+        self._clear_branch_cache(session_id)
         # Selection is a completed user operation, even without a following prompt.
         self._append_line(session_id, line, durable=True)
         return True
+
+    def _clear_branch_cache(self, session_id: str) -> None:
+        # If changing the head fails, losing the old reading is safer than reporting another branch's reading.
+        path = self._metadata_file(session_id)
+        metadata = read_session_metadata(path, session_id, require_readable=True)
+        if metadata is not None:
+            # Even an already-cleared index needs the barrier: an earlier attempt may have renamed it but failed
+            # before syncing that rename. An absent/invalid metadata file holds no usable observation.
+            if not write_session_metadata(path, metadata.model_copy(update={"cache_hit_rate": None}), durable=True):
+                raise OSError("Cannot clear the indexed cache observation before changing branches")
 
     async def checkpoint(
         self,
@@ -789,32 +803,55 @@ class SessionPersistenceMixin:
             return None, None, None
         return metadata.model, metadata.context_tokens, metadata.context_window
 
-    def set_model(
-        self, session_id: str, model: str, *, context_tokens: int | None = None, context_window: int | None = None
-    ) -> bool:
-        """Record the model and any measured context, writing only if the indexed values changed.
+    def session_cache_hit_rate(self, session_id: str) -> float | None:
+        """Return the last main-conversation model call's indexed cache share, if known."""
+        metadata = self._metadata(session_id)
+        return metadata.cache_hit_rate if metadata is not None else None
 
-        A session is asked about once per turn and its model changes once in a long while, so
-        asking is one small read and the write is the exception. Nothing is written for a session
-        with no conversation yet — there is no folder to put the file in, and the first turn
-        records it when it ends — and a name that is empty or absurdly long is not a model.
+    def set_model(
+        self,
+        session_id: str,
+        model: str,
+        *,
+        context_tokens: int | None = None,
+        context_window: int | None = None,
+        cache_hit_rate: float | None = None,
+        answered: bool = False,
+    ) -> bool:
+        """Record the model and observations, writing only if the indexed values changed.
+
+        With ``answered=True``, replace the cache observation even if the response did not report one.
+        Without a response, keep the last observation independently of the configured model.
+
+        The lookup is one small read per turn. Nothing is written for a session with no conversation
+        yet: there is no folder to put the file in, and the first turn records it when it ends.
+        If the name is empty or too long, only the independent cache observation can change.
 
         Returns:
             Whether the file was written.
         """
         cleaned = model.strip()
-        if not cleaned or len(cleaned) > MAX_MODEL:
-            return False
         metadata = self._metadata(session_id)
         if metadata is None:
             return False
-        changes: dict[str, object] = {"model": cleaned}
-        if context_tokens is not None or metadata.model != cleaned:
-            changes["context_tokens"] = context_tokens if context_tokens and context_tokens > 0 else None
-            changes["context_window"] = (
-                context_window if changes["context_tokens"] and context_window and context_window > 0 else None
-            )
-        if all(getattr(metadata, key) == value for key, value in changes.items()):
+        changes: dict[str, object] = {}
+        if cleaned and len(cleaned) <= MAX_MODEL:
+            changes["model"] = cleaned
+            if context_tokens is not None or metadata.model != cleaned:
+                changes["context_tokens"] = context_tokens if context_tokens and context_tokens > 0 else None
+                changes["context_window"] = (
+                    context_window if changes["context_tokens"] and context_window and context_window > 0 else None
+                )
+        if answered:
+            changes["cache_hit_rate"] = cache_hit_rate
+        return self._update_turn_metadata(session_id, changes, metadata=metadata)
+
+    def _update_turn_metadata(
+        self, session_id: str, changes: dict[str, object], *, metadata: SessionMetadata | None = None
+    ) -> bool:
+        if metadata is None:
+            metadata = self._metadata(session_id)
+        if metadata is None or all(getattr(metadata, key) == value for key, value in changes.items()):
             return False
         return write_session_metadata(self._metadata_file(session_id), metadata.model_copy(update=changes))
 

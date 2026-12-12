@@ -47,6 +47,7 @@ class StoredSession:
     effort: str | None = None
     context_tokens: int | None = None
     context_window: int | None = None
+    cache_hit_rate: float | None = None
 
 
 class SessionsMixin(ContextMixin):
@@ -126,6 +127,7 @@ class SessionsMixin(ContextMixin):
             effort=persistence.session_effort(session_id),
             context_tokens=tokens,
             context_window=window,
+            cache_hit_rate=persistence.session_cache_hit_rate(session_id),
         )
 
     def install_session(self, stored: StoredSession) -> None:
@@ -135,6 +137,7 @@ class SessionsMixin(ContextMixin):
         """
         session_id, session = stored.session_id, stored.session
         self.runtime.usage.seed(session_id, stored.usage)
+        self.runtime.usage.seed_cache_hit_rate(session_id, stored.cache_hit_rate)
         self.use_session(session_id)
         # Pick up where the session left off: the model it last used, when this configuration
         # still has it. A session that never recorded one, or whose model is gone, keeps whatever

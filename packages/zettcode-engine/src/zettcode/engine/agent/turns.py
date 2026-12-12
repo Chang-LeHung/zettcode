@@ -238,7 +238,7 @@ class TurnsMixin(AgentBase):
     def _remember_model(
         self, session_id: str, model: ModelConfig, requests: int | None, *, resumed: bool = False
     ) -> None:
-        """Index the turn's model and context without reading the transcript on a later listing.
+        """Index the turn's model, context and cache observation for later listings.
 
         A new turn records its model even if it stops or fails. A resume only replaces the index
         once a model response reached the usage hook; an interrupted or refused resume may not
@@ -247,16 +247,17 @@ class TurnsMixin(AgentBase):
         passed over; the next turn tries again.
         """
         try:
-            tokens = None
-            answered = False
-            if requests is not None:
-                usage = self.runtime.usage
-                answered = usage.snapshot(session_id).requests > requests
-                if answered:
-                    tokens = usage.measured_context_tokens(session_id, model)
+            usage = self.runtime.usage
+            answered = requests is not None and usage.snapshot(session_id).requests > requests
+            tokens = usage.measured_context_tokens(session_id, model) if answered else None
             if not resumed or answered:
                 self.runtime.persistence.set_model(
-                    session_id, model.shown_name, context_tokens=tokens, context_window=model.context_window
+                    session_id,
+                    model.shown_name,
+                    context_tokens=tokens,
+                    context_window=model.context_window,
+                    cache_hit_rate=usage.last_cache_hit_rate(session_id) if answered else None,
+                    answered=answered,
                 )
         except Exception:  # noqa: BLE001 - optional indexing must not mask a turn's original exception
             getLogger(__name__).debug("Could not index the turn for %s", session_id, exc_info=True)

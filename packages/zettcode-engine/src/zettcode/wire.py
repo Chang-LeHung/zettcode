@@ -24,6 +24,13 @@ HARNESS_ZETTCODE = "zettcode"
 HARNESS_CLAUDE_CODE = "claude-code"
 
 
+def cache_hit_fraction(value: object) -> float | None:
+    """Accept a measured cache share, including zero; ignore invalid or missing optional metadata."""
+    if (type(value) is int or type(value) is float) and 0 <= value <= 1:
+        return float(value)
+    return None
+
+
 class RosterPeer(ABC):
     """Another session as completion and addressing read it.
 

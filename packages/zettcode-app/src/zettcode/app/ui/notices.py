@@ -52,6 +52,7 @@ class NoticesMixin(CommandUi, ShellState):
             snapshot = replace(snapshot, context_tokens=self._usage.context_tokens)
             self._remeasure_context_later()
         self._usage = snapshot
+        self._sync_messaging()  # update the roster after each model call, not only at the end of the turn
         self.app.invalidate()
 
     def _approval_requested(self, event: ApprovalRequested) -> None:

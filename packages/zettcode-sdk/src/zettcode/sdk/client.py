@@ -896,6 +896,7 @@ class Client:
                 entry.model,
                 entry.context_tokens,
                 entry.context_window,
+                entry.cache_hit_rate,
             )
             for entry in messenger.peers()
         )
@@ -1185,6 +1186,7 @@ class Client:
             model=model.name if model is not None else None,
             context_tokens=self.measured_context_tokens,
             context_window=model.context_window if model is not None else None,
+            cache_hit_rate=self.last_cache_hit_rate,
         )
 
     def _handle(self, session_id: str) -> Session:
@@ -1612,6 +1614,11 @@ class Client:
         from .translation import usage_from
 
         return usage_from(self._agent.usage)
+
+    @property
+    def last_cache_hit_rate(self) -> float | None:
+        """Return the latest main-conversation model call's cache-read share, or ``None`` if unknown."""
+        return self._agent.runtime.usage.last_cache_hit_rate(self._agent.session_id)
 
     @property
     def measured_context_tokens(self) -> int | None:
@@ -2042,6 +2049,7 @@ class Sessions:
                 item.model,
                 item.context_tokens,
                 item.context_window,
+                item.cache_hit_rate,
             )
             for item in stored
         ]

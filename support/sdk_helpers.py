@@ -54,10 +54,13 @@ class ScriptedModel:
 
     retry = RetryOptions(max_retries=0)
 
-    def __init__(self, *steps: Step, tokens: tuple[int, int] = (100, 20), chunk: int = 0) -> None:
+    def __init__(
+        self, *steps: Step, tokens: tuple[int, int] = (100, 20), chunk: int = 0, usage: ModelUsage | None = None
+    ) -> None:
         self.steps = list(steps)
         self.requests: list[ModelRequest] = []
         self.tokens = tokens
+        self.usage = usage
         self.chunk = chunk
         self.closed = False
 
@@ -80,7 +83,7 @@ class ScriptedModel:
             size = self.chunk or len(text)
             for start in range(0, len(text), size):
                 yield ModelEvent.text(text[start : start + size])
-        usage = ModelUsage(input_tokens=self.tokens[0], output_tokens=self.tokens[1])
+        usage = self.usage or ModelUsage(input_tokens=self.tokens[0], output_tokens=self.tokens[1])
         yield ModelEvent.completed(ModelResponse(message, usage=usage, stop=stop))
 
     async def aclose(self) -> None:

@@ -118,6 +118,7 @@ def _info(record: Record) -> DaemonInfo:
         broker=state.broker,
         parent_session_id=state.parent_session_id,
         harness=state.harness,
+        cache_hit_rate=state.cache_hit_rate,
     )
 
 

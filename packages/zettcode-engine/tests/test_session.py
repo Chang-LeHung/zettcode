@@ -167,7 +167,10 @@ async def test_rewind_syncs_flushed_writable_handle_before_cache_update(tmp_path
         return handle
 
     def sync(fd):
-        handle = next(handle for handle in opened if not handle.closed and handle.fileno() == fd)
+        # Track the conversation writer, not the independent metadata replacement's barriers.
+        handle = next((handle for handle in opened if not handle.closed and handle.fileno() == fd), None)
+        if handle is None:
+            return
         assert handle.writable()
         assert _lines(store, "s1")[-1]["head_id"] == first
         synced.append(fd)
@@ -693,8 +696,11 @@ async def test_a_fork_leaves_the_abandoned_branch_out_of_context(tmp_path: Path)
     store = SessionStore(tmp_path)
     root = await store.append("s1", "req", UserMessage(content="question"))
     abandoned = await store.append("s1", "req", AssistantMessage(content="first answer"))
+    assert store.set_model("s1", "m", answered=True, cache_hit_rate=0.75)
     follow_up = await store.append("s1", "req", UserMessage(content="follow-up"))
+    assert store.session_cache_hit_rate("s1") == 0.75
     forked = await store.append("s1", "req", AssistantMessage(content="other answer"), parent=root)
+    assert store.session_cache_hit_rate("s1") is None
 
     session = store.read("s1")
 

@@ -23,12 +23,12 @@ import math
 import os
 import shutil
 import time
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from zettcode.filelock import SingletonLock
-from zettcode.wire import HARNESS_CLAUDE_CODE, HARNESS_ZETTCODE
+from zettcode.wire import HARNESS_CLAUDE_CODE, HARNESS_ZETTCODE, cache_hit_fraction
 
 from . import PERMISSIONS
 
@@ -171,6 +171,7 @@ class State:
     parent_session_id: str | None = None
     #: The harness that owns the conversation. Older records are ZettCode sessions.
     harness: str = "zettcode"
+    cache_hit_rate: float | None = None
 
     @classmethod
     def load(cls, folder: Path) -> State | None:
@@ -238,7 +239,7 @@ class State:
                 value = getattr(state, key)
                 if value is not None:
                     validate_child_state(value)
-            return state
+            return replace(state, cache_hit_rate=cache_hit_fraction(state.cache_hit_rate))
         except (OSError, ValueError, TypeError, OverflowError):
             return None
 

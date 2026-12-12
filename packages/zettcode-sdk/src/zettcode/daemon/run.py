@@ -610,7 +610,7 @@ class Daemon:
             self.record.end_beat()
             raise
         self.record.beat()
-        sent, made, context = self._spend()
+        sent, made, context, cache_rate = self._spend()
         state = State(
             session_id=self.client.session.id,
             workspace=str(self.options.workspace),
@@ -630,6 +630,7 @@ class Daemon:
             output_tokens=made,
             context_tokens=context,
             context_window=self._window(),
+            cache_hit_rate=cache_rate,
             broker=self._connected(),
             plugin_arguments={key: dict(value) for key, value in self.options.plugin_arguments.items()} or None,
             plugin_state=plugin_state,
@@ -660,14 +661,15 @@ class Daemon:
                     return
                 await asyncio.sleep(0.02)
 
-    def _spend(self) -> tuple[int | None, int | None, int | None]:
-        """Return what the session has sent and generated, and how full the context was, when that is known."""
+    def _spend(self) -> tuple[int | None, int | None, int | None, float | None]:
+        """Return token totals, the context level, and the latest cache observation."""
         try:
             usage = self.client.usage
             context = self.client.measured_context_tokens
+            cache_rate = getattr(self.client, "last_cache_hit_rate", None)
         except Exception:  # noqa: BLE001 - counters are a nicety beside the status a reader needs
-            return None, None, None
-        return usage.input_tokens, usage.output_tokens, context
+            return None, None, None, None
+        return usage.input_tokens, usage.output_tokens, context, cache_rate
 
     def _window(self) -> int | None:
         """Return the window of the model in use, or ``None`` when it cannot be read.
@@ -712,7 +714,7 @@ class Daemon:
         this every five seconds, and it writes only when a number actually moved — the counters are as of the last
         completed model call, so they do not move between calls.
 
-        Only the four counters are written: the rest of the record belongs to ``mark`` and to a reader, and this
+        Only the usage fields are written: the rest of the record belongs to ``mark`` and to a reader, and this
         runs beside a turn whose end will write its own status.
         """
         if not self.inbox.busy:
@@ -720,18 +722,19 @@ class Daemon:
         current = State.load(self.record.folder)
         if current is None:
             return
-        sent, made, context = self._spend()
-        if sent is None and made is None and context is None:
+        sent, made, context, cache_rate = self._spend()
+        if sent is None and made is None and context is None and cache_rate is None:
             # The client could not say what it spent; writing Nones over real numbers would make `list` lose them.
             return
         window = self._window()
         latest_window = window if window is not None else current.context_window
-        if (current.input_tokens, current.output_tokens, current.context_tokens, current.context_window) == (
-            sent,
-            made,
-            context,
-            latest_window,
-        ):
+        if (
+            current.input_tokens,
+            current.output_tokens,
+            current.context_tokens,
+            current.context_window,
+            current.cache_hit_rate,
+        ) == (sent, made, context, latest_window, cache_rate):
             return
         try:
             self.record.change(
@@ -741,6 +744,7 @@ class Daemon:
                     output_tokens=made,
                     context_tokens=context,
                     context_window=latest_window,
+                    cache_hit_rate=cache_rate,
                 ),
                 wait=0,
             )

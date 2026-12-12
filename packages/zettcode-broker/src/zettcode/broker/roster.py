@@ -54,6 +54,7 @@ class Entry:
     model: str | None = None
     context_tokens: int | None = None
     context_window: int | None = None
+    cache_hit_rate: float | None = None
 
     def public(self) -> PeerInfo:
         """Return the entry as the others see it."""
@@ -71,6 +72,7 @@ class Entry:
             self.model,
             self.context_tokens,
             self.context_window,
+            self.cache_hit_rate,
         )
 
 
@@ -130,6 +132,7 @@ class Roster:
             model=update.model,
             context_tokens=update.context_tokens,
             context_window=update.context_window,
+            cache_hit_rate=update.cache_hit_rate,
             order=previous.order
             if previous is not None and previous.session_id == update.session_id
             else next(self._sequence),

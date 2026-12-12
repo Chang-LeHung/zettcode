@@ -673,6 +673,9 @@ def hub_canvas() -> Canvas:
                 started_at=HUB_NOW - 3723,
                 work_started_at=HUB_NOW - 192,
                 model="deepseek-v4-pro",
+                context_tokens=32_000,
+                context_window=128_000,
+                cache_hit_rate=0.9375,
                 name="builder",
                 title="tool builder",
                 workspace="/work/zettcode",
@@ -686,6 +689,9 @@ def hub_canvas() -> Canvas:
                 status="idle",
                 started_at=HUB_NOW - 7200,
                 model="claude-sonnet-4-5",
+                context_tokens=9_000,
+                context_window=200_000,
+                cache_hit_rate=0.0,
                 name="review-diff-emphasis",
                 title="Review word-level diff emphasis",
                 workspace="/work/zettcode",
@@ -711,8 +717,8 @@ def hub_canvas() -> Canvas:
     )
     page = HubPage(data, on_close=lambda: None, on_stop=lambda sid: None, on_restart=lambda sid: None)
     page._show(DAEMONS)
-    # The table needs 141 columns including gaps, plus four for the margins and two for the row marker.
-    return full_screen(lambda: page, 147, 14)
+    # Leave room for every column, plus the margins and the row marker.
+    return full_screen(lambda: page, 170, 14)
 
 
 # -- the add-a-model form ---------------------------------------------------------------------------------------
@@ -906,7 +912,7 @@ SCREENS: tuple[tuple[str, Callable[[], Canvas], str], ...] = (
         "hub",
         hub_canvas,
         "ZettCode's /hub page on the Daemons tab: three daemons with their state, current turn duration, uptime, "
-        "last activity, model, title and workspace, and the keys that act on the marked row",
+        "last activity, context size, cache hit rate, model, title and workspace, and the keys for the marked row",
     ),
     (
         "config-form",
