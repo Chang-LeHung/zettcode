@@ -295,6 +295,15 @@ Resuming a session keeps its tally. Rewinding changes the conversation the model
 A new session or fork starts a new tally. A stopped daemon keeps the snapshot it last reported, even if you continue
 the session separately.
 
+On **Daemons** and **Children**, a `*` beside `CTX` means the value came from saved native session metadata, not from
+the daemon. Hub uses it only when the daemon has not reported its context and the workspace and full session ID match.
+It needs both the count and window for the same model, and is not the daemon's current context. `CACHE` is never filled
+this way: it stays the daemon's own cumulative tally. An older saved reading whose conversation cannot be checked
+against it is still shown unless that conversation is known to have moved since; the details say its freshness cannot
+be verified. One whose conversation is known to have moved, or whose model or window disagrees, is left empty. Press
+`i` to see the source or why a value is missing. Hub does not scan transcripts or backfill missing measurements.
+Press `i` to see the source or why a value is missing. Hub does not scan transcripts or backfill missing measurements.
+
 If the columns do not fit, use `[` / `]` or `Shift` + mouse wheel over the table to reveal
 more columns without moving the selection. `Alt+←` / `Alt+→` also work when the terminal reports them. The name stays
 on the left; unmodified arrow keys keep their usual behavior. On any table tab, follow the **i row details** hint to
@@ -308,6 +317,10 @@ ID wrap instead of being cut off. Scroll to read them, then press `Esc` to retur
 | `t` | Restart it — a running one is stopped first. |
 | `s` | Stop it and **keep** its record so you can resume it later. |
 | `d` | Delete the record **and its conversation**. Two presses: the first asks, any other key forgets. |
+
+`Enter`, `t`, `s` and `d` are refused while another daemon record on this machine uses the same session ID: those
+actions are keyed by the ID, so the page will not guess which record is meant. Press `i` or `h` to read the row — both
+use its own workspace and still work.
 
 In either native or external history, use `Alt+Up` / `Alt+Down` (or `Ctrl+Up` / `Ctrl+Down`) to jump between user
 messages, just as in the live conversation. Drag to select and copy, or press `Ctrl+C` to copy the selection. In

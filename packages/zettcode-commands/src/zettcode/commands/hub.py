@@ -20,7 +20,11 @@ message graph through the SDK, the sessions stored for this workspace, and the d
   gateway's. A daemon that was stopped, or whose machine was restarted, keeps its record and stays listed (offline)
   until it is deleted. ``s`` stops the one under the mark and keeps its record; ``Enter`` starts an offline one,
   resuming its session; ``t`` restarts it (a running one is stopped first); ``d`` deletes it with its conversation,
-  after a second ``d`` on the same row, and refuses a running one.
+  after a second ``d`` on the same row, and refuses a running one. Where a record reports no CTX, the session's own
+  saved metadata fills that one value in, marked ``*``: a request that is exact down to the workspace and the full
+  session id, reads one small index file, and never repairs it, opens a transcript, or writes. It only fills a value
+  the daemon did not report, and takes CTX as the count and window of one known model — a saved snapshot, not what
+  the process is working with now. CACHE is never filled this way: it stays the daemon's own cumulative tally.
 * **Children**: the Daemons table and keys, limited to records whose explicit parent is the reader's session.
   Stopped children stay listed; sharing a workspace or exchanging messages does not make a daemon a child.
 * **History**: the sessions of this workspace that are only stored, with no process and no daemon record. ``Enter``
@@ -66,6 +70,7 @@ from zettcode.presenters.statusline import context_size
 from zettcode.presenters.text import terminal_safe
 from zettcode.sdk.harnesses import external_harness_title
 from zettcode.sdk.history import HistorySource
+from zettcode.sdk.saved_usage import full_session_id
 from zettcode.tui import (
     SEPARATOR,
     Canvas,
@@ -87,6 +92,7 @@ from zettcode.wire import HARNESS_ZETTCODE, SessionCache
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.plugin_api import PluginContext
     from zettcode.sdk.history import HistoryRead
+    from zettcode.sdk.types import SavedSessionUsage
 
     HistoryReader = Callable[[HistorySource, int | None], Awaitable[HistoryRead]]
 
@@ -111,6 +117,9 @@ STARTABLE = (*GONE, OFFLINE)
 #: How many of the newest stored sessions are looked at. The store reads every session's file to answer however many
 #: are asked for, so the cost is the same at any limit; the limit only bounds how long the table is.
 OFFLINE_LIMIT = 200
+
+#: Cap the number of additional metadata reads per refresh, even when the machine has many old daemon records.
+SAVED_USAGE_LIMIT = 200
 
 #: The smallest area the picture is drawn in: room for two rows of boxes and a number between them, and for a box and
 #: its neighbour side by side. Below it the page says so rather than draw a chain of two boxes.
@@ -184,6 +193,10 @@ class Daemon:
     context_window: int | None = None
     session_cache: SessionCache | None = None
     compaction_max_tokens: int | None = None
+    #: A context reading from this session's saved metadata, shown only where the record reports none.
+    saved_context: tuple[int, int] | None = None
+    #: Where that reading came from, or why there is none. The CACHE column is never filled this way.
+    context_source: str = ""
 
 
 class _ResumeOptions(TypedDict, total=False):
@@ -253,6 +266,8 @@ class Table:
     ctx_usage_width: int = 0
     #: Minimum MODEL width without the optional effort beside the model name; zero for tables without one.
     model_width: int = 0
+    #: Daemon or History rows, kept in display order even when two workspaces use the same UUID.
+    daemon_rows: tuple[Daemon | None, ...] = ()
 
     @property
     def minimum_widths(self) -> tuple[int, ...]:
@@ -297,6 +312,7 @@ class Table:
             finds=tuple(self.finds[i] for i in kept),
             cells=tuple(self.cells[i] for i in kept),
             states=tuple(self.states[i] for i in kept),
+            daemon_rows=tuple(self.daemon_rows[i] for i in kept) if self.daemon_rows else (),
         )
 
 
@@ -607,6 +623,9 @@ def _history_table(data: HubData) -> Table:
 _COMPACTION_MARK = " → "
 #: What separates a threshold from nothing measured yet: an arrow out of ``—`` would read as a conversion.
 _COMPACTION_HINT = " · compact at "
+#: What says a CTX value came from saved session metadata rather than from the daemon's own record. CACHE has no such
+#: mark: that column is the daemon's own tally or nothing, and the saved index never fills it.
+SAVED_MARK = "*"
 #: What joins a daemon's model to the reasoning level its record reports, in the MODEL cell and what it is found by.
 _EFFORT_MARK = " · "
 # Reserve all three numeric slots when a threshold is present, even before the first measured request.
@@ -630,6 +649,12 @@ def _unpad_context(text: str) -> str:
     usage, mark, share = _context_parts(text)
     head, sep, count = usage.strip().partition("(")
     return f"{head}{sep}{count.lstrip()}{mark}{share}"
+
+
+def _unmarked(cell: str) -> str:
+    """Return a value cell without its padding and the star that says it came from saved metadata."""
+    text = cell.rstrip()
+    return text[:-1] if text.endswith(SAVED_MARK) else text
 
 
 def _fitted_context(cell: str, budget: int) -> str:
@@ -692,10 +717,13 @@ def _auto_compact(daemon: Daemon) -> tuple[str, str]:
 
 def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Table:
     rows = []
-    shares = ["" if notice else _auto_compact(daemon)[0] for daemon in items]
+    shares = ["" if notice or daemon.saved_context else _auto_compact(daemon)[0] for daemon in items]
     has_thresholds = any(shares)
     # Align numeric subfields across the whole table, even while a search hides some rows.
-    contexts = [context_size(daemon.context_tokens, daemon.context_window).partition(" (") for daemon in items]
+    contexts = [
+        context_size(*(daemon.saved_context or (daemon.context_tokens, daemon.context_window))).partition(" (")
+        for daemon in items
+    ]
     share_width = max([len("100.0%") if has_thresholds else 0, *(len(head) for head, sep, _ in contexts if sep)])
     count_width = max(
         [len("999.9k") if has_thresholds else 0, *(len(tail) - 1 if sep else len(head) for head, sep, tail in contexts)]
@@ -710,6 +738,8 @@ def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Tab
             usage = " " * (share_width + 2 if share_width else 0) + head.rjust(count_width)
         else:
             usage = NEVER
+        if items[index].saved_context:
+            return f"{usage}{SAVED_MARK}"
         share = shares[index]
         if not share:
             return usage
@@ -718,7 +748,8 @@ def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Tab
             return f"{NEVER}{_COMPACTION_HINT}{share}"
         return f"{usage:<{usage_width}}{_COMPACTION_MARK}{share}"
 
-    for index, daemon in sorted(enumerate(items), key=lambda row: row[1].activity, reverse=True):
+    ordered = sorted(enumerate(items), key=lambda row: row[1].activity, reverse=True)
+    for index, daemon in ordered:
         # No process is one word, whether it was a daemon that was stopped or a session that was only stored: the
         # reader sees the same thing and `Enter` does the same thing, which is what STARTABLE says.
         state = OFFLINE if daemon.status in STARTABLE else hub_graph.state_of(daemon.status, "")
@@ -772,9 +803,11 @@ def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Tab
         rows,
         fallback_ids=tuple(daemon.session_id for daemon in items if not daemon.label),
     )
+    table = dataclasses.replace(table, daemon_rows=tuple(daemon for _, daemon in ordered))
     if has_thresholds:
         # The full width reserves room for a future reading, but an all-unknown usage column can fit as just CTX/—.
-        minimum = usage_width if any(head for head, _, _ in contexts) else len("CTX")
+        marked_width = usage_width + int(any(daemon.saved_context for daemon in items))
+        minimum = marked_width if any(head for head, _, _ in contexts) else len("CTX")
         table = dataclasses.replace(table, ctx_usage_width=minimum)
     model_index = titles.index("MODEL") - 1
     if any(_model_parts(cells[model_index])[1] for cells in table.cells if cells):
@@ -799,6 +832,7 @@ def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Tab
             finds=(*table.finds, ""),
             cells=(*table.cells, ()),
             states=(*table.states, ""),
+            daemon_rows=(*table.daemon_rows, None),
         )
     return table
 
@@ -828,6 +862,7 @@ _DETAIL_GROUPS = (
             ("EFFORT", "Effort"),
             ("HARNESS", "Harness"),
             ("CTX", "Context"),
+            ("CTX_SOURCE", "Context source"),
             ("AUTO_COMPACT", "Auto-compact at"),
             ("CACHE", "Cache"),
             ("CACHE_COVERAGE", "Cache coverage"),
@@ -914,9 +949,10 @@ class HubPage(ListPage):
         self.on_start = on_start
         self.on_restart = on_restart
         self.on_delete = on_delete
-        #: The daemon a first ``d`` asked about: deleting takes its conversation too, so a second ``d`` on the same row,
-        #: with no other key between, is what deletes. Any other key forgets it.
-        self._delete_asked: str | None = None
+        #: The daemon row a first ``d`` asked about — its workspace and session ID, because two workspaces may use the
+        #: same ID: deleting takes its conversation too, so a second ``d`` on the same row, with no other key between,
+        #: is what deletes. Any other key forgets it.
+        self._delete_asked: tuple[str, str] | None = None
         self.on_refresh = on_refresh
         self._history_workspace = history_workspace
         self._read_history = read_history
@@ -1517,6 +1553,8 @@ class HubPage(ListPage):
             chosen = self._daemon()
             if chosen is None:
                 self.note("no daemon under the mark")
+            elif self._shared(chosen, "restarted"):
+                pass
             else:
                 self.note("restarting\u2026")
                 self.on_restart(chosen.session_id)
@@ -1528,6 +1566,8 @@ class HubPage(ListPage):
             chosen = self._daemon()
             if chosen is None:
                 self.note("no daemon under the mark")
+            elif self._shared(chosen, "stopped"):
+                pass
             else:
                 self.note("stopping\u2026")
                 self.on_stop(chosen.session_id)
@@ -1538,6 +1578,7 @@ class HubPage(ListPage):
         item = self.list.current
         if self.app is None or item is None or item.disabled:
             return
+        daemon = None
         if self.tab == SESSIONS:
             peer = next((peer for peer in self.data.peers if (peer.session_id or peer.handle) == item.value), None)
             title = peer.title if peer is not None else ""
@@ -1553,10 +1594,13 @@ class HubPage(ListPage):
         fields.update(
             TITLE=title or "untitled",
             ID=session_id,
-            CTX=_unpad_context(_context_parts(fields["CTX"])[0]),
+            CTX=_unpad_context(_context_parts(_unmarked(fields["CTX"]))[0]),
             CACHE_COVERAGE=_cache_coverage(cache),
         )
         if self.tab in DAEMON_TABS and daemon is not None:
+            fields["CTX_SOURCE"] = daemon.context_source or (
+                "Daemon report" if (daemon.context_tokens or 0) > 0 else "Not reported by the daemon"
+            )
             fields["AUTO_COMPACT"] = _auto_compact(daemon)[1]
             # The table packs the level beside the model to save a column; the details give each its own line, and
             # MODEL keeps the name the table shows (or its "no model") without one.
@@ -1584,23 +1628,27 @@ class HubPage(ListPage):
         """``d`` on Daemons or Children: ask, and delete on the second press of the same row.
 
         Deleting removes the record and the conversation, which cannot be brought back, so one key press only asks. A
-        daemon whose process is running is not asked about: it is stopped first.
+        daemon whose process is running is not asked about: it is stopped first. The confirmation is kept by the row,
+        not by its session ID: two workspaces may hold the same ID, and a second ``d`` must mean the same record.
         """
         chosen = self._daemon()
         if chosen is None or self.on_delete is None:
             self.note("no daemon under the mark")
             return
+        if self._shared(chosen, "deleted"):
+            return
         label = chosen.label or chosen.session_id[:8]
+        row = (chosen.workspace, chosen.session_id)
         if chosen.status == "stopping":
             self.note(f"{label} is stopping; delete it once it has")
         elif chosen.status not in STARTABLE:
             self.note(f"{label} is running; stop it with s before deleting it")
-        elif self._delete_asked == chosen.session_id:
+        elif self._delete_asked == row:
             self._delete_asked = None
             self.note("deleting\u2026")
             self.on_delete(chosen.session_id)
         else:
-            self._delete_asked = chosen.session_id
+            self._delete_asked = row
             if chosen.harness == HARNESS_ZETTCODE:
                 self.note(f"delete {label} and its conversation for good? press d again")
             else:
@@ -1654,12 +1702,26 @@ class HubPage(ListPage):
             self._repaint()
 
     def _daemon(self) -> Daemon | None:
-        """Return the daemon under the mark, by the id the row carries: a refresh may have reordered the list."""
-        items = self.list.items
-        if not (0 <= self.list.selected < len(items)):
-            return None
-        chosen = items[self.list.selected].value
-        return next((daemon for daemon in (*self.data.daemons, *self.data.stored) if daemon.session_id == chosen), None)
+        """Return the daemon in the selected table row, after sorting and filtering."""
+        rows = self.table.daemon_rows
+        return rows[self.list.selected] if 0 <= self.list.selected < len(rows) else None
+
+    def _shared(self, chosen: Daemon, action: str) -> bool:
+        """Say, and refuse, when another record on this machine carries the same session ID.
+
+        The row is exact, but every action below is keyed by the session ID alone, and the daemons' registry finds
+        the first record with that ID whichever workspace it belongs to. Acting on that guess could stop, restart,
+        or delete another project's conversation, so the page says so instead. Reading (`h`, `i`) uses the row's own
+        workspace and is not affected.
+        """
+        owners = [daemon for daemon in self.data.daemons if daemon.session_id == chosen.session_id]
+        if len(owners) < 2:
+            return False
+        self.note(
+            f"another daemon record uses this session ID, so nothing was {action}; "
+            "the daemons registry would not know which one is meant"
+        )
+        return True
 
     def _chosen(self) -> None:
         """Enter on Daemons, Children or History starts what is under the mark when nothing is running it: a daemon
@@ -1672,6 +1734,8 @@ class HubPage(ListPage):
         chosen = self._daemon()
         if chosen is None:
             self.note("no daemon under the mark")
+        elif self._shared(chosen, "started"):
+            pass
         elif chosen.status in STARTABLE:
             self.note("starting\u2026")
             self.on_start(chosen.session_id)
@@ -2020,7 +2084,7 @@ class HubCommand(TuiPlugin):
             me = ""
         try:
             # One more than is shown, so the table can say when older sessions were left out.
-            listed = await client.sessions.list(limit=OFFLINE_LIMIT + 1)  # type: ignore[attr-defined]
+            listed = await client.sessions.list(limit=OFFLINE_LIMIT + 1, repair=False)  # type: ignore[attr-defined]
         except Exception:  # noqa: BLE001 - a store that cannot be read costs only the names of sessions that are gone
             listed = ()
         cut = len(listed) > OFFLINE_LIMIT
@@ -2030,6 +2094,7 @@ class HubCommand(TuiPlugin):
         # still has a conversation, and would otherwise look as stale as its broker traffic alone.
         moments = {info.id: info.updated_at.timestamp() for info in listed}
         listed = listed[:OFFLINE_LIMIT]
+        daemons = await _with_saved_usage(client, daemons)
         lap("sessions")
         graph_ok = True
         only: set[str] | None = None
@@ -2152,6 +2217,75 @@ class HubCommand(TuiPlugin):
             took=round((time.perf_counter() - began) * 1000),
             steps=tuple(steps),
         )
+
+
+def _usage_target(daemon: Daemon) -> tuple[str, str] | None:
+    """Return the saved index to look a daemon's context up in, when the record reports no context at all."""
+    if daemon.harness != HARNESS_ZETTCODE or (daemon.context_tokens or 0) > 0:
+        return None
+    if not Path(daemon.workspace).is_absolute() or not full_session_id(daemon.session_id):
+        return None
+    return daemon.workspace, daemon.session_id
+
+
+def _saved_context(daemon: Daemon, saved: SavedSessionUsage) -> tuple[tuple[int, int] | None, str]:
+    count, window = saved.context_tokens, saved.context_window
+    if count is None or window is None:
+        return None, "No complete context reading in saved session metadata"
+    if not daemon.model or not saved.model:
+        return None, "Cannot match saved context: model not known"
+    if daemon.model != saved.model or ((daemon.context_window or 0) > 0 and daemon.context_window != window):
+        return None, "Saved context was for a different model or context window"
+    if saved.context_outdated:
+        return None, "Conversation changed after the saved context snapshot"
+    source = "Last saved context snapshot (not a live reading)"
+    if not saved.context_verified:
+        source += "\nFreshness cannot be verified for this older snapshot"
+    return (count, window), source
+
+
+async def _with_saved_usage(client: object, daemons: tuple[Daemon, ...]) -> tuple[Daemon, ...]:
+    """Project a saved context reading onto rows whose record reports none, and nothing else.
+
+    The CACHE column is deliberately not filled here: it is the session's cumulative tally as the daemon (or the
+    History listing) reports it, and a fallback that synthesized it from saved metadata would make a lifetime figure
+    look like whatever the column means next.
+    """
+    keys = tuple(_usage_target(daemon) for daemon in daemons)
+    # Most recently active rows first, so the cap keeps what the reader is looking at. The SDK lists newest records
+    # first only by start time, and the rows the page shows are ordered by activity.
+    by_activity = sorted(zip(daemons, keys, strict=True), key=lambda pair: pair[0].activity, reverse=True)
+    distinct = dict.fromkeys(key for _, key in by_activity if key is not None)
+    # One direct probe per distinct target, never a workspace scan.
+    targets = tuple(distinct)[:SAVED_USAGE_LIMIT]
+    attempted = set(targets)
+    saved: dict[tuple[str, str], SavedSessionUsage] = {}
+    read_failed = False
+    if targets:
+        try:
+            saved = await client.sessions.saved_usage(targets)  # type: ignore[attr-defined]
+        except Exception:  # noqa: BLE001 - keep the daemon records when the optional index cannot be read
+            read_failed = True
+    rows = []
+    for daemon, key in zip(daemons, keys, strict=True):
+        if (daemon.context_tokens or 0) > 0:
+            rows.append(daemon)
+            continue
+        if daemon.harness != HARNESS_ZETTCODE:
+            reason = "Not reported by this external harness"
+        elif key is None:
+            reason = "No absolute workspace or full session ID in the daemon record"
+        elif key not in attempted:
+            reason = "Saved usage lookup limit reached on this refresh"
+        elif read_failed:
+            reason = "Could not read saved session usage"
+        else:
+            reason = "No trusted saved session metadata for this workspace and session ID"
+        context, context_source = None, reason
+        if key is not None and (snapshot := saved.get(key)) is not None:
+            context, context_source = _saved_context(daemon, snapshot)
+        rows.append(dataclasses.replace(daemon, saved_context=context, context_source=context_source))
+    return tuple(rows)
 
 
 async def _recent_graph(client: object, me: str) -> tuple[dict[str, Any], set[str] | None, int | None]:

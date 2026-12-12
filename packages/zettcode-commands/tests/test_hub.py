@@ -160,6 +160,43 @@ def test_stop_and_start_act_on_the_daemon_under_the_mark():
     assert started == ["d-2"], "enter starts an offline daemon"
 
 
+def test_actions_are_refused_while_two_records_share_a_session_id():
+    """The action callbacks take an ID, so a shared ID cannot say which record they mean: nothing is asked for."""
+    session_id = "0195a2be-9ea0-7001-8000-abcdef000001"
+    actions: list[str] = []
+    opened = HubPage(
+        data(
+            daemons=(
+                Daemon(session_id, "one", "dead", workspace="/work/one"),
+                Daemon(session_id, "two", "dead", workspace="/work/two"),
+            )
+        ),
+        on_close=lambda: None,
+        on_stop=actions.append,
+        on_restart=actions.append,
+        on_start=actions.append,
+        on_delete=actions.append,
+    )
+    opened._show(DAEMONS)
+    opened.list.selected = 1
+    assert opened._daemon().workspace == "/work/two"
+
+    for key in ("s", "t", "d", "d", "enter"):
+        opened.capture_event(_key(key), None)
+        assert actions == [], f"{key} must not guess which of two records it means"
+        assert "another daemon record uses this session ID" in opened.data.note
+
+    unique = HubPage(
+        data(daemons=(Daemon(session_id, "one", "dead", workspace="/work/one"),)),
+        on_close=lambda: None,
+        on_delete=actions.append,
+    )
+    unique._show(DAEMONS)
+    unique.capture_event(_key("d"), None)
+    unique.capture_event(_key("d"), None)
+    assert actions == [session_id], "a unique ID still deletes on the second d"
+
+
 def test_a_session_row_has_no_action_only_a_daemon_can_be_started():
     started: list[str] = []
     opened = HubPage(data(), on_close=lambda: None, on_start=started.append, on_stop=started.append)
@@ -738,7 +775,7 @@ class _FakeSessions:
         self._ids = ids
         self._moments = moments or {}
 
-    async def list(self, *, limit: int | None = None) -> list[object]:
+    async def list(self, *, limit: int | None = None, repair: bool = True) -> list[object]:
         return [_Info(name, self._moments.get(name, at(365 * 86_400))) for name in self._ids][:limit]
 
 
@@ -1288,7 +1325,7 @@ def test_only_this_workspaces_dead_daemons_are_in_the_picture_and_a_title_beats_
     assert [daemon.session_id for daemon in reading.daemons] == ["run-1", "dead-1", "dead-9"], "the list shows all"
 
 
-async def _titled(*, limit: int | None = None) -> list[object]:
+async def _titled(*, limit: int | None = None, repair: bool = True) -> list[object]:
     info = _Info("dead-1", at(60))
     info.title = "the stored title"
     return [info]
@@ -2068,7 +2105,8 @@ def test_hub_context_reads_the_roster_and_history_metadata(tmp_path, daemons_on_
     )
 
     class Listed:
-        async def list(self, *, limit):
+        async def list(self, *, limit, repair):
+            assert not repair
             return [
                 SessionInfo("online", None, at(1), at(1), cache_hit_rate=0.5),
                 SessionInfo("run-1", None, at(20), at(20), session_cache=SessionCache(25, 100, 1, 1)),
@@ -2114,6 +2152,234 @@ def test_hub_context_reads_the_roster_and_history_metadata(tmp_path, daemons_on_
         model_col, ctx_col = (table.titles.index(title) - 1 for title in ("MODEL", "CTX"))
         assert (table.cells[0][model_col], table.cells[0][ctx_col]) == (model, ctx)
         assert (table.cells[1][model_col], table.cells[1][ctx_col]) == (NEVER, NEVER)
+
+
+@pytest.mark.parametrize("tab", [DAEMONS, CHILDREN])
+def test_daemon_usage_marks_a_saved_context_and_explains_the_source(tmp_path, monkeypatch, tab):
+    from zettcode.sdk import daemons
+    from zettcode.sdk.types import SavedSessionUsage
+    from zettcode.tui.testing import Harness
+
+    session_id = "0195a2be-9ea0-7001-8000-abcdef000001"
+    record = _daemon_info(session_id, "idle", str(tmp_path), "builder", parent_session_id="self-1")
+    record.context_window, record.compaction_max_tokens = 100_000, 80_000
+    monkeypatch.setattr(daemons, "list_daemons", lambda: [record])
+    client = _FakeClient(tmp_path)
+
+    async def saved_usage(targets):
+        assert targets == ((str(tmp_path), session_id),)
+        return {targets[0]: SavedSessionUsage("m", 25000, 100000, False, True)}
+
+    client.sessions.saved_usage = saved_usage
+    reading = _read(client)
+    opened = HubPage(reading, on_close=lambda: None)
+    opened._show(tab)
+    drive = Harness(opened, width=120, height=32)
+    assert "25.0% (25.0k)*" in drive.text()
+    assert "0.00%*" not in drive.text()
+    cells = opened.table.cells[0]
+    assert cells[opened.table.titles.index("CACHE") - 1] == NEVER, "CACHE is never filled by the saved index"
+    assert "→" not in cells[opened.table.titles.index("CTX") - 1]
+    assert drive.write("i")
+    text = drive.text()
+    assert "Last saved context snapshot (not a live reading)" in text
+    assert "Freshness cannot be verified" not in text
+    assert "Not tracked or not reported" in text
+    assert "Saved session cache tally" not in text
+    assert "80% (80,000 tokens)" in text
+
+
+def test_row_details_read_the_rows_own_workspace_when_two_share_a_session_id(tmp_path, monkeypatch):
+    from zettcode.sdk import daemons
+    from zettcode.sdk.types import SavedSessionUsage
+    from zettcode.tui.testing import Harness
+
+    session_id = "0195a2be-9ea0-7001-8000-abcdef000001"
+    first, second = tmp_path / "first", tmp_path / "second"
+    first.mkdir()
+    second.mkdir()
+    records = [
+        _daemon_info(session_id, "dead", str(first), "one", wrote=NOW - 10),
+        _daemon_info(session_id, "dead", str(second), "two", wrote=NOW - 20),
+    ]
+    monkeypatch.setattr(daemons, "list_daemons", lambda: records)
+    client = _FakeClient(tmp_path)
+
+    async def saved_usage(targets):
+        return {
+            (str(first), session_id): SavedSessionUsage("m", 25000, 100000, False, True),
+            (str(second), session_id): SavedSessionUsage("m", 9000, 100000, False, True),
+        }
+
+    client.sessions.saved_usage = saved_usage
+    reading = _read(client)
+    opened = HubPage(reading, on_close=lambda: None)
+    opened._show(DAEMONS)
+    second_row = next(index for index, row in enumerate(opened.table.daemon_rows) if row.workspace == str(second))
+    opened.list.selected = second_row
+    assert opened._daemon().workspace == str(second)
+    drive = Harness(opened, width=40, height=30)
+    assert drive.write("i")
+    seen = set(drive.text().splitlines())
+    for _ in range(40):
+        drive.press("down")
+        seen.update(drive.text().splitlines())
+    assert any("(9.0k)" in line for line in seen), "this row's own reading is shown"
+    assert not any("(25.0k)" in line for line in seen), "the other workspace's reading is not shown"
+
+
+def test_a_real_saved_index_reaches_a_daemon_row_and_its_details(tmp_path, monkeypatch):
+    """The whole read path with no stand-in between the store and the page: layout, index, projection, render."""
+    import os
+
+    from zettcode.engine.storage.layout import OWNER_FILE, workspace_key
+    from zettcode.engine.storage.metadata import SESSION_METADATA_FILE, SessionMetadata
+    from zettcode.engine.storage.records import STORE_FILE
+    from zettcode.sdk import daemons
+    from zettcode.sdk.saved_usage import read_saved_usage
+    from zettcode.tui.testing import Harness
+
+    session_id = "0195a2be-9ea0-7001-8000-abcdef000001"
+    root, project = tmp_path / "store", tmp_path / "project"
+    project.mkdir()
+    folder = root / workspace_key(project)
+    (folder / session_id).mkdir(parents=True)
+    (folder / OWNER_FILE).write_text(f"{project}\n", encoding="utf-8")
+    conversation = folder / session_id / STORE_FILE
+    # The conversation is never parsed by this path, so it only has to be a stamp the metadata can name.
+    conversation.write_text("{}", encoding="utf-8")
+    stamp = conversation.stat()
+    (folder / session_id / SESSION_METADATA_FILE).write_text(
+        SessionMetadata(
+            session_id=session_id,
+            created_at=at(0),
+            updated_at=at(0),
+            model="m",
+            context_tokens=25_000,
+            context_window=100_000,
+            cache_hit_rate=0.99,
+            session_cache=SessionCache(40, 200, 1, 2, True),
+            context_revision=(stamp.st_mtime_ns, stamp.st_size),
+        ).model_dump_json(),
+        encoding="utf-8",
+    )
+    os.utime(conversation, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+    record = _daemon_info(session_id, "dead", str(project), "builder")
+    monkeypatch.setattr(daemons, "list_daemons", lambda: [record])
+    client = _FakeClient(project)
+
+    async def saved_usage(targets):
+        return await asyncio.to_thread(read_saved_usage, root, targets)
+
+    client.sessions.saved_usage = saved_usage
+    reading = _read(client)
+    assert reading.daemons[0].saved_context == (25_000, 100_000)
+    assert reading.daemons[0].session_cache is None, "the saved integer tally is not the CACHE column"
+    opened = HubPage(reading, on_close=lambda: None)
+    opened._show(DAEMONS)
+    drive = Harness(opened, width=120, height=32)
+    assert "25.0% (25.0k)*" in drive.text()
+    cells = opened.table.cells[0]
+    assert cells[opened.table.titles.index("CACHE") - 1] == NEVER, "a lifetime tally in the index is not shown as CACHE"
+    assert drive.write("i")
+    text = drive.text()
+    assert "Last saved context snapshot (not a live reading)" in text
+    assert "Not tracked or not reported" in text
+    assert "40 of 200" not in text
+
+
+@pytest.mark.parametrize(
+    ("model", "window", "count", "stale", "reason"),
+    [
+        ("other", 100_000, 25000, False, "different model"),
+        ("m", 200_000, 25000, False, "different model or context window"),
+        (None, 100_000, 25000, False, "model not known"),
+        ("m", None, 25000, False, "No complete context reading"),
+        ("m", 100_000, None, False, "No complete context reading"),
+        ("m", 100_000, 25000, True, "Conversation changed"),
+    ],
+)
+def test_saved_context_requires_a_compatible_fresh_pair_and_never_fills_cache(
+    tmp_path, model, window, count, stale, reason
+):
+    from zettcode.commands.hub import _with_saved_usage
+    from zettcode.sdk.types import SavedSessionUsage
+
+    client = _FakeClient(tmp_path)
+    daemon = Daemon(
+        "0195a2be-9ea0-7001-8000-abcdef000001", "builder", "idle", "m", str(tmp_path), context_window=100_000
+    )
+
+    async def saved_usage(targets):
+        return {targets[0]: SavedSessionUsage(model, count, window, stale)}
+
+    client.sessions.saved_usage = saved_usage
+    (row,) = asyncio.run(_with_saved_usage(client, (daemon,)))
+    assert row.saved_context is None and reason in row.context_source
+    assert row.session_cache is None, "nothing about CACHE is taken from the saved index"
+
+
+def test_an_older_saved_context_is_shown_with_its_freshness_called_unproven(tmp_path):
+    from zettcode.commands.hub import _with_saved_usage
+    from zettcode.sdk.types import SavedSessionUsage
+
+    client = _FakeClient(tmp_path)
+    daemon = Daemon(
+        "0195a2be-9ea0-7001-8000-abcdef000001", "builder", "idle", "m", str(tmp_path), context_window=100_000
+    )
+
+    async def saved_usage(targets):
+        # Written before a conversation revision was recorded, and not known to be stale.
+        return {targets[0]: SavedSessionUsage("m", 25000, 100000, False, False)}
+
+    client.sessions.saved_usage = saved_usage
+    (row,) = asyncio.run(_with_saved_usage(client, (daemon,)))
+    assert row.saved_context == (25000, 100000)
+    assert "Last saved context snapshot (not a live reading)" in row.context_source
+    assert "Freshness cannot be verified" in row.context_source
+
+
+def test_daemon_usage_prefers_reports_and_skips_external_short_and_excess_lookups(tmp_path, monkeypatch):
+    from zettcode.commands import hub
+    from zettcode.sdk.types import SavedSessionUsage
+
+    client = _FakeClient(tmp_path)
+    baseline = Daemon("0195a2be-9ea0-7001-8000-abcdef000001", "builder", "idle", "m", str(tmp_path))
+    complete = dataclasses.replace(
+        baseline,
+        session_id=baseline.session_id[:-1] + "2",
+        context_tokens=7000,
+        session_cache=SessionCache(0, 100, 1, 1),
+    )
+    external = dataclasses.replace(baseline, session_id=baseline.session_id[:-1] + "3", harness="codex")
+    short = dataclasses.replace(baseline, session_id=baseline.session_id[:8])
+    excess = dataclasses.replace(baseline, session_id=baseline.session_id[:-1] + "4")
+    legacy = dataclasses.replace(baseline, session_id=baseline.session_id[:-1] + "5")
+    # A reported count is the record's own reading: the saved pair is not consulted for it.
+    reported_count = dataclasses.replace(baseline, context_tokens=7000)
+    tally_only = dataclasses.replace(baseline, session_cache=SessionCache(0, 100, 1, 1))
+    monkeypatch.setattr(hub, "SAVED_USAGE_LIMIT", 2)
+
+    async def saved_usage(targets):
+        assert targets == ((str(tmp_path), baseline.session_id), (str(tmp_path), legacy.session_id))
+        return {
+            targets[0]: SavedSessionUsage("m", 25000, 100000, False),
+            targets[1]: SavedSessionUsage(None, None, None, False),
+        }
+
+    client.sessions.saved_usage = saved_usage
+    rows = asyncio.run(
+        hub._with_saved_usage(client, (reported_count, complete, external, short, tally_only, legacy, excess))
+    )
+    count_row, complete_row, external_row, short_row, tally_row, legacy_row, excess_row = rows
+    assert count_row.context_tokens == 7000 and count_row.context_window is count_row.saved_context is None
+    assert complete_row is complete
+    assert "external harness" in external_row.context_source
+    assert "full session ID" in short_row.context_source
+    assert tally_row.session_cache == SessionCache(0, 100, 1, 1), "a reported tally is untouched"
+    assert tally_row.saved_context == (25000, 100000)
+    assert "No complete context reading" in legacy_row.context_source
+    assert "lookup limit" in excess_row.context_source
 
 
 def test_history_fallback_ids_use_shortest_visible_unique_prefix_or_tail():

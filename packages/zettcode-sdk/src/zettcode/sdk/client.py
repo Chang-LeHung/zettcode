@@ -55,6 +55,7 @@ from .types import (
     PluginEntry,
     Receipt,
     RunResult,
+    SavedSessionUsage,
     SendLimits,
     SessionInfo,
     SessionStatsInfo,
@@ -1971,6 +1972,18 @@ class Sessions:
             store = self._stores[target] = SessionStore(own.root, target)
         return store
 
+    async def saved_usage(self, targets: Sequence[tuple[str, str]]) -> dict[tuple[str, str], SavedSessionUsage]:
+        """Read existing native usage by (absolute workspace, full session UUID) in this client's store.
+
+        Missing or untrusted entries are omitted. Only exact paths are probed, on a worker thread; this never
+        opens a session store for another workspace, reads the conversation body, or repairs the index.
+        """
+        from .saved_usage import read_saved_usage
+
+        self._client._check_open()
+        root = self._client._agent.runtime.persistence.root
+        return await asyncio.to_thread(read_saved_usage, root, tuple(targets))
+
     async def history_of(
         self, session_id: str, *, workspace: str | Path | None = None, full: bool = True
     ) -> list[Message]:
@@ -2045,8 +2058,10 @@ class Sessions:
             return False
         return path.exists() and is_held(path)
 
-    async def list(self, *, limit: int = 20) -> list[SessionInfo]:
+    async def list(self, *, limit: int = 20, repair: bool = True) -> list[SessionInfo]:
         """Return the stored sessions, most recently active first.
+
+        With ``repair=False``, list only existing session metadata without opening conversations or migrating metadata.
 
         Raises:
             ValueError: ``limit`` is not a positive number.
@@ -2054,7 +2069,7 @@ class Sessions:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             raise ValueError("limit must be a positive integer")
         self._client._check_open()
-        stored = await self._client._agent.list_sessions(limit=limit)
+        stored = await self._client._agent.list_sessions(limit=limit, repair=repair)
         return [
             SessionInfo(
                 item.session_id,

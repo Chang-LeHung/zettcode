@@ -40,6 +40,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import stat
 import sys
 import tempfile
 from collections.abc import Callable, Iterator
@@ -54,6 +55,7 @@ from zettcode._compat import StrEnum
 from zettcode.filelock import SingletonLock
 from zettcode.wire import SessionCache, cache_hit_fraction
 
+from .index_io import read_small_file
 from .layout import read_workspace_owner, workspace_folders
 from .records import SAFE_SESSION_ID, STORE_FILE
 
@@ -98,6 +100,8 @@ class SessionMetadata(BaseModel):
     #: Context reported by the last measured main turn; older metadata has neither field.
     context_tokens: int | None = Field(default=None, strict=True, gt=0)
     context_window: int | None = Field(default=None, strict=True, gt=0)
+    #: Conversation revision at the turn that saved context, untouched by unrelated metadata writes.
+    context_revision: tuple[int, int] | None = None
     #: Cache-read share of input on the last answered main-conversation model call.
     cache_hit_rate: float | None = None
     #: Session-scoped counter, independent of the last call and selected branch.
@@ -222,6 +226,47 @@ def read_session_metadata(path: Path, session_id: str, *, require_readable: bool
         if require_readable:
             raise
         return None
+    return _parse_session_metadata(text, session_id)
+
+
+def read_indexed_metadata(folder: Path, session_id: str) -> tuple[SessionMetadata, int] | None:
+    """Read a bounded existing index without following links or attempting repair."""
+    if folder.is_symlink():
+        return None
+    try:
+        text, stamp = read_small_file(folder / SESSION_METADATA_FILE, 64 * 1024)
+    except OSError:
+        return None
+    found = _parse_session_metadata(text, session_id)
+    return None if found is None else (found, stamp.st_mtime_ns)
+
+
+def read_saved_metadata(folder: Path, session_id: str) -> tuple[SessionMetadata, bool] | None:
+    """Read a saved observation; stat the conversation for freshness, never open it.
+
+    A metadata file written with a measured context records the conversation revision it was measured at
+    (:attr:`SessionMetadata.context_revision`), so an unrelated rewrite of the index — a rename, a permission
+    change, the cache tally — cannot make an observation of another branch look current. A context saved
+    before that revision existed can only be checked for being older than its conversation: it is reported as
+    ``outdated`` when it is, and otherwise trusted as a historical observation whose freshness cannot be proven
+    (see :class:`~zettcode.sdk.types.SavedSessionUsage`).
+    """
+    indexed = read_indexed_metadata(folder, session_id)
+    if indexed is None:
+        return None
+    metadata, written = indexed
+    try:
+        stamp = (folder / STORE_FILE).lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(stamp.st_mode):
+        return None
+    revision = metadata.context_revision
+    outdated = stamp.st_mtime_ns > written if revision is None else revision != (stamp.st_mtime_ns, stamp.st_size)
+    return metadata, outdated
+
+
+def _parse_session_metadata(text: bytes, session_id: str) -> SessionMetadata | None:
     try:
         found = SessionMetadata.model_validate_json(text)
     except ValidationError:

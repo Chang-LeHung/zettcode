@@ -70,6 +70,7 @@ from .metadata import (
     SessionInfo,
     SessionMetadata,
     info_of,
+    read_indexed_metadata,
     read_metadata,
     read_session_metadata,
     write_session_metadata,
@@ -930,6 +931,12 @@ class SessionPersistenceMixin:
                 changes["context_window"] = (
                     context_window if changes["context_tokens"] and context_window and context_window > 0 else None
                 )
+                changes["context_revision"] = None
+                if changes["context_window"] is not None:
+                    try:
+                        changes["context_revision"] = self._stamp(self.session_path(session_id))
+                    except OSError:
+                        pass
         if answered:
             changes["cache_hit_rate"] = cache_hit_rate
         return self._update_turn_metadata(session_id, changes, metadata=metadata)
@@ -1072,23 +1079,19 @@ class SessionPersistenceMixin:
         if not write_session_metadata(self._metadata_file(session_id), updated):
             raise OSError(f"Could not save the permission level for session {session_id!r}")
 
-    async def list_sessions(self, *, limit: int = 100, offset: int = 0) -> list[SessionInfo]:
+    async def list_sessions(self, *, limit: int = 100, offset: int = 0, repair: bool = True) -> list[SessionInfo]:
         """Return session metadata by latest activity, newest first.
 
-        Each row is read from the session's own metadata file, so no conversation is parsed
-        and the cost is one small file per session. A session with no file of its own is one
-        an older version made: its row is carried over from the old log, written into its
-        folder, and read from there from then on. A folder deleted by hand has no row.
+        Each row is read from the session's own metadata file. By default, an older session
+        with no usable metadata is carried over from its conversation header and the old log.
+        With ``repair=False``, skip such sessions without opening their conversations or writing.
         """
         if limit < 1:
             raise ValueError("limit must be positive")
         if offset < 0:
             raise ValueError("offset cannot be negative")
-        # On a thread: the cost is a file per session, which is a few milliseconds for the
-        # hundred a person has and a fifth of a second for five thousand, and this is awaited
-        # from the interface. The first listing after an upgrade also writes a file per old
-        # session, once.
-        return await asyncio.to_thread(self._listing, limit, offset)
+        # A file per session, off the event loop even in the read-only case.
+        return await asyncio.to_thread(self._listing, limit, offset, repair=repair)
 
     async def session_stats(self, session_ids: Sequence[str]) -> dict[str, SessionStats]:
         """Return the entry count and the token totals of the given sessions.
@@ -1102,11 +1105,15 @@ class SessionPersistenceMixin:
             self._ledger = LedgerReader(self.root, self.workspace)
         return await asyncio.to_thread(self._ledger.stats, tuple(session_ids))
 
-    def _listing(self, limit: int, offset: int) -> list[SessionInfo]:
+    def _listing(self, limit: int, offset: int, *, repair: bool) -> list[SessionInfo]:
         """Read every session's row and return one page of them, newest activity first."""
         rows: list[SessionInfo] = []
         for session_id in self.session_ids():
-            metadata = self._metadata(session_id)
+            if repair:
+                metadata = self._metadata(session_id)
+            else:
+                indexed = read_indexed_metadata(self.session_dir(session_id), session_id)
+                metadata = indexed[0] if indexed is not None else None
             if metadata is not None:
                 row = info_of(metadata, self.session_path(session_id))
                 if row.session_cache is not None and session_id in self._session_cache_gaps:

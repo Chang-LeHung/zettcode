@@ -169,9 +169,9 @@ class SessionsMixin(ContextMixin):
         """Load the stored branch and make it the active one."""
         self.install_session(self.load_session(session_id))
 
-    async def list_sessions(self, *, limit: int = 20) -> list[SessionInfo]:
+    async def list_sessions(self, *, limit: int = 20, repair: bool = True) -> list[SessionInfo]:
         """List persisted session metadata by recent activity."""
-        return await self.runtime.persistence.list_sessions(limit=limit)
+        return await self.runtime.persistence.list_sessions(limit=limit, repair=repair)
 
     async def session_stats(self, sessions: Sequence[SessionInfo]) -> dict[str, SessionStats]:
         """Return the entry count and token totals of listed sessions, keyed by session id.

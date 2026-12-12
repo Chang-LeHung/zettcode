@@ -268,6 +268,23 @@ class SessionInfo:
 
 
 @dataclass(frozen=True, slots=True)
+class SavedSessionUsage:
+    """A context reading from an existing native session index, not a measurement of the active process.
+
+    ``context_outdated`` means that the conversation file is newer than the recorded observation.
+    For an older observation with no context revision (``context_verified=False``), only known stale snapshots
+    can be ruled out. Nothing here describes the session's cache: that column belongs to the daemon's own
+    cumulative tally, and the saved index is never a source for it.
+    """
+
+    model: str | None
+    context_tokens: int | None
+    context_window: int | None
+    context_outdated: bool
+    context_verified: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class StoredSession:
     """A conversation read from the store and not yet current: what :meth:`Sessions.read` returns.
 

@@ -105,6 +105,8 @@ PYTHON_ONLY: dict[str, dict[str, str]] = {
         "read_blocking": "the same, for a thread of the caller's own",
         "install": "switching a conversation in place is `open(id)` over HTTP; the two halves exist so a terminal can "
         "prepare rows between them",
+        "saved_usage": "the native Hub fills a daemon row from saved session metadata in process; the server serves one "
+        "workspace and reads no other project's index",
     },
     "HarnessLibrary": {},
 }
