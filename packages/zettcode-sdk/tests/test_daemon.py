@@ -388,6 +388,25 @@ def test_state_without_a_harness_is_legacy_zettcode(tmp_path):
         assert State.load(tmp_path) is None
 
 
+@pytest.mark.parametrize(
+    "recorded",
+    [
+        {},
+        {"compaction_max_tokens": 0},
+        {"compaction_max_tokens": True},
+        {"compaction_max_tokens": "80000"},
+        {"harness": "codex", "compaction_max_tokens": 80000},
+    ],
+)
+def test_optional_compaction_threshold_does_not_invalidate_the_daemon_record(tmp_path, recorded):
+    data = asdict(state_for(tmp_path))
+    del data["compaction_max_tokens"]
+    (tmp_path / "state.json").write_text(json.dumps({**data, **recorded}), encoding="utf-8")
+    state = State.load(tmp_path)
+    assert state is not None
+    assert state.compaction_max_tokens is None
+
+
 def test_a_state_from_another_protocol_or_nonsense_is_not_believed(tmp_path):
     folder = tmp_path / "f"
     folder.mkdir()
@@ -1406,7 +1425,9 @@ def test_daemon_rejects_an_invalid_compact_percentage(value):
 
 @pytest.mark.parametrize("override", [None, 45.5])
 async def test_daemon_compaction_override_is_process_local_and_follows_model_switches(home, override):
+    from zettcode.daemon.run import Daemon
     from zettcode.engine.service_contracts import CONTEXT_PAGE, ContextPageService
+    from zettcode.sdk.daemons import list_daemons
     from zettcode.sdk.errors import ConfigurationError
 
     config = home.parent / "config.toml"
@@ -1417,10 +1438,19 @@ async def test_daemon_compaction_override_is_process_local_and_follows_model_swi
     config.write_text(text, encoding="utf-8")
 
     async with _client(Options(workspace=home, token="t", compact_percent=override)) as client:
+        daemon = Daemon(client, Options(workspace=home, token="t"))
         policy = client._agent.runtime.compaction
         assert policy.max_tokens == (6000 if override is None else 4550)
-        client.use_model("other")
+        await daemon.mark("starting")
+        [info] = list_daemons()
+        assert (info.context_window, info.compaction_max_tokens) == (10_000, policy.max_tokens)
+        assert info.context_tokens is None, "the policy is known before a request reports usage"
+
+        daemon.record.change(lambda state: replace(state, requested_model="other"))
+        await daemon._apply_requests()
         assert policy.max_tokens == (14000 if override is None else 9100)
+        [info] = list_daemons()
+        assert (info.model, info.context_window, info.compaction_max_tokens) == ("other", 20_000, policy.max_tokens)
         assert policy.keep_recent_tokens == (3500 if override is None else 2275)
         assert client.model.compact_percent == (70 if override is None else override)
         assert next(model for model in client.models if model.active) == client.model
@@ -1430,6 +1460,36 @@ async def test_daemon_compaction_override_is_process_local_and_follows_model_swi
             with pytest.raises(ConfigurationError, match="compaction override"):
                 client.use_compact_percent(50)
     assert config.read_text(encoding="utf-8") == text
+
+
+async def test_failed_provider_switch_keeps_the_daemons_window_and_threshold_together(home, monkeypatch):
+    from zettcode.daemon.run import Daemon
+    from zettcode.engine import core
+    from zettcode.sdk.daemons import list_daemons
+
+    config = home.parent / "config.toml"
+    config.write_text(
+        MODEL + "context_window = 200000\ncompact_percent = 80\n"
+        '\n[[models]]\nmodel = "other"\ntoken = "t"\ncontext_window = 20000\n',
+        encoding="utf-8",
+    )
+    async with _client(Options(workspace=home, token="t")) as client:
+        runtime = client._agent.runtime
+        await runtime.start()
+        daemon = Daemon(client, Options(workspace=home, token="t"))
+        await daemon.mark("starting")
+        [before] = list_daemons()
+
+        def refuse(selected):
+            raise ValueError("provider construction failed")
+
+        monkeypatch.setattr(core, "_build_provider", refuse)
+        daemon.record.change(lambda state: replace(state, requested_model="other"))
+        await daemon._apply_requests()
+        [after] = list_daemons()
+        assert after.requested_error == "ConfigurationError: provider construction failed. Configured: fake, other"
+        assert (after.model, after.context_window, after.compaction_max_tokens) == (before.model, 200_000, 160_000)
+        assert client.model.name == before.model and runtime.compaction.max_tokens == 160_000
 
 
 def test_a_title_given_at_the_start_is_put_on_the_command_line(home):

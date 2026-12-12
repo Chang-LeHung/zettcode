@@ -181,6 +181,7 @@ class Daemon:
     context_tokens: int | None = None
     context_window: int | None = None
     cache_hit_rate: float | None = None
+    compaction_max_tokens: int | None = None
 
 
 class _ResumeOptions(TypedDict, total=False):
@@ -246,11 +247,20 @@ class Table:
     states: tuple[str, ...] = ()
     fallback_ids: tuple[str, ...] = ()
     name_width: int = 4
+    #: Minimum CTX width without the optional compaction hint; zero for tables without a hint.
+    ctx_usage_width: int = 0
+
+    @property
+    def minimum_widths(self) -> tuple[int, ...]:
+        if not self.ctx_usage_width:
+            return self.widths
+        ctx = self.titles.index("CTX") - 1
+        return (*self.widths[:ctx], self.ctx_usage_width, *self.widths[ctx + 1 :])
 
     def name_layout(self, room: int) -> tuple[int, bool]:
         """Keep the full table's NAME width even when a filter hides its widest row."""
         gaps = COLUMN_GAP * max(0, len(self.widths) - 1)
-        fits = self.name_width + COLUMN_GAP + sum(self.widths) + gaps <= room
+        fits = self.name_width + COLUMN_GAP + sum(self.minimum_widths) + gaps <= room
         return (self.name_width if fits else min(self.name_width, max(4, room // 3))), fits
 
     def filtered(self, query: str, *, name_width: int | None = None) -> Table:
@@ -287,6 +297,7 @@ class _TableView:
     last: int
     name: int
     room: int
+    widths: tuple[int, ...]
     items: Sequence[ListItem]
 
 
@@ -423,7 +434,8 @@ def _cell_width(title: str, cell: str) -> int:
         return len("100.00%")
     if title == "CTX" and cell != NEVER:
         # Rounding can show 100.0%; the compact count keeps one decimal and a suffix.
-        return max(width, len("100.0% (999.9k)"))
+        limit_width = _CTX_LIMIT_WIDTH if _COMPACTION_MARK in cell else 0
+        return max(width, _CTX_USAGE_WIDTH + limit_width)
     return width
 
 
@@ -537,25 +549,53 @@ def _history_table(data: HubData) -> Table:
     return _daemon_rows(data, data.stored, notice=True)
 
 
+_COMPACTION_MARK = " → "
+# Reserve all three numeric slots when a threshold is present, even before the first measured request.
+_CTX_USAGE_WIDTH = len("100.0% (999.9k)")
+_CTX_LIMIT_WIDTH = len(" → 100.0%")
+
+
 def _unpad_context(text: str) -> str:
-    head, sep, count = text.lstrip().partition("(")
-    return head + sep + count.lstrip()
+    usage, arrow, limit = text.partition(_COMPACTION_MARK)
+    head, sep, count = usage.strip().partition("(")
+    return head + sep + count.lstrip() + arrow + limit
+
+
+def _auto_compact(daemon: Daemon) -> tuple[str, str]:
+    """Return the short share and the full threshold, based on the native policy's actual token limit."""
+    tokens, window = daemon.compaction_max_tokens, daemon.context_window
+    if daemon.harness != HARNESS_ZETTCODE or tokens is None or tokens <= 0:
+        return "", NEVER
+    count = f"{tokens:,} tokens"
+    if window is None or window <= 0:
+        return "", count
+    percent, tenth = divmod((1000 * tokens + window // 2) // window, 10)
+    share = f"{percent}.{tenth}%" if tenth else f"{percent}%" if percent else "<0.1%"
+    return share, f"{share} ({count})"
 
 
 def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Table:
     rows = []
+    shares = ["" if notice else _auto_compact(daemon)[0] for daemon in items]
+    has_thresholds = any(shares)
     # Align numeric subfields across the whole table, even while a search hides some rows.
     contexts = [context_size(daemon.context_tokens, daemon.context_window).partition(" (") for daemon in items]
-    share_width = max((len(head) for head, sep, _ in contexts if sep), default=0)
-    count_width = max((len(tail) - 1 if sep else len(head) for head, sep, tail in contexts), default=0)
+    share_width = max([len("100.0%") if has_thresholds else 0, *(len(head) for head, sep, _ in contexts if sep)])
+    count_width = max(
+        [len("999.9k") if has_thresholds else 0, *(len(tail) - 1 if sep else len(head) for head, sep, tail in contexts)]
+    )
+    usage_width = share_width + count_width + 3
 
     def context_cell(index: int) -> str:
         head, sep, tail = contexts[index]
-        if not head:
-            return NEVER
         if sep:
-            return f"{head:>{share_width}} ({tail[:-1]:>{count_width}})"
-        return " " * (share_width + 2 if share_width else 0) + head.rjust(count_width)
+            usage = f"{head:>{share_width}} ({tail[:-1]:>{count_width}})"
+        elif head:
+            usage = " " * (share_width + 2 if share_width else 0) + head.rjust(count_width)
+        else:
+            usage = NEVER
+        share = shares[index]
+        return f"{usage:<{usage_width}}{_COMPACTION_MARK}{share}" if share else usage
 
     for index, daemon in sorted(enumerate(items), key=lambda row: row[1].activity, reverse=True):
         # No process is one word, whether it was a daemon that was stopped or a session that was only stored: the
@@ -608,6 +648,10 @@ def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Tab
         rows,
         fallback_ids=tuple(daemon.session_id for daemon in items if not daemon.label),
     )
+    if has_thresholds:
+        # The full width reserves room for a future reading, but an all-unknown usage column can fit as just CTX/—.
+        minimum = usage_width if any(head for head, _, _ in contexts) else len("CTX")
+        table = dataclasses.replace(table, ctx_usage_width=minimum)
     if notice and data.offline_cut:
         # A row of words, not a session: it cannot be marked, so no key acts on it, and it has no `find`, so no search
         # keeps it. The two lists stay the same length.
@@ -640,7 +684,16 @@ _TABLES: tuple[Callable[[HubData], Table], ...] = (
 _DETAIL_GROUPS = (
     ("Identity", (("NAME", "Name"), ("TITLE", "Title"), ("WORKSPACE", "Workspace"), ("ID", "Session ID"))),
     ("Activity", (("STATE", "State"), ("UPTIME", "Uptime"), ("LAST", "Last active"))),
-    ("Model & usage", (("MODEL", "Model"), ("HARNESS", "Harness"), ("CTX", "Context"), ("CACHE", "Cache"))),
+    (
+        "Model & usage",
+        (
+            ("MODEL", "Model"),
+            ("HARNESS", "Harness"),
+            ("CTX", "Context"),
+            ("AUTO_COMPACT", "Auto-compact at"),
+            ("CACHE", "Cache"),
+        ),
+    ),
 )
 
 
@@ -656,7 +709,7 @@ class _RowDetails(DocumentPage):
         heading = Style(foreground=theme.text, bold=True)
         label_style = Style(foreground=theme.muted)
         value_style = Style(foreground=theme.text)
-        label_width = max(len(label) for _, group in _DETAIL_GROUPS for _, label in group) + 2
+        label_width = max(len(label) for _, group in _DETAIL_GROUPS for key, label in group if key in self.fields) + 2
         stacked = width < label_width + 16
         lines: list[TextLine] = []
         for title, group in _DETAIL_GROUPS:
@@ -919,7 +972,7 @@ class HubPage(ListPage):
         view = self._table_view
         if view is not None and view.table is table and view.width == width and view.offset == offset:
             return view
-        widths = table.widths
+        widths = table.minimum_widths
         room = max(0, width - self.list.MARKER_WIDTH)
         name, fits = table.name_layout(room)
         first, last = 0, len(widths)
@@ -932,9 +985,16 @@ class HubPage(ListPage):
             while last < len(widths) and used + COLUMN_GAP + widths[last] <= detail:
                 used += COLUMN_GAP + widths[last]
                 last += 1
+        if table.ctx_usage_width:
+            ctx = table.titles.index("CTX") - 1
+            if first <= ctx < last:
+                spare = detail - sum(widths[first:last]) - COLUMN_GAP * (last - first - 1)
+                # The hint can use spare space, but does not decide which columns fit.
+                width_for_ctx = min(table.widths[ctx], widths[ctx] + max(0, spare))
+                widths = (*widths[:ctx], width_for_ctx, *widths[ctx + 1 :])
         if widths:
-            items = self._project_rows(first, last, name, detail, _short_ids(table.fallback_ids, name))
-        view = _TableView(table, width, offset, first, last, name, detail, items)
+            items = self._project_rows(first, last, name, detail, _short_ids(table.fallback_ids, name), widths)
+        view = _TableView(table, width, offset, first, last, name, detail, widths, items)
         self._table_view = view
         return view
 
@@ -948,36 +1008,58 @@ class HubPage(ListPage):
             self._columns[self.tab] = view.first + 1
         self._repaint()
 
-    def _project_rows(self, first: int, last: int, name: int, room: int, short: dict[str, str]) -> list[ListItem]:
+    def _project_rows(
+        self, first: int, last: int, name: int, room: int, short: dict[str, str], widths: tuple[int, ...]
+    ) -> list[ListItem]:
         projected = []
+        ctx_index = self.table.titles.index("CTX") - 1 - first
         for item, cells, state in zip(self.table.items, self.table.cells, self.table.states, strict=True):
             label = truncate(short.get(str(item.value), item.label), name)
             if item.disabled:
                 projected.append(dataclasses.replace(item, label=label))
                 continue
-            pieces = self._column_pieces(cells, first, last, room) if room > 3 else ()
+            pieces = self._column_pieces(cells, first, last, room, widths) if room > 3 else ()
 
             def parts(
                 theme: Theme, pieces: tuple[str, ...] = pieces, state: str = state
             ) -> list[tuple[str, str | None]]:
-                return [
-                    (piece, hub_graph.colours(theme)[state] if first == index == 0 else theme.muted)
-                    for index, piece in enumerate(pieces)
-                ]
+                painted: list[tuple[str, str | None]] = []
+                for index, piece in enumerate(pieces):
+                    if first == index == 0:
+                        painted.append((piece, hub_graph.colours(theme)[state]))
+                    elif index == ctx_index and "→" in piece:
+                        usage, arrow, limit = piece.partition("→")
+                        painted.extend(((usage, theme.text), (arrow + limit, theme.accent_bright)))
+                    else:
+                        painted.append((piece, theme.muted))
+                return painted
 
             projected.append(dataclasses.replace(item, label=label, description="".join(pieces), parts=parts))
         return projected
 
-    def _column_pieces(self, cells: tuple[str, ...], first: int, last: int, room: int) -> tuple[str, ...]:
+    def _column_pieces(
+        self, cells: tuple[str, ...], first: int, last: int, room: int, widths: tuple[int, ...]
+    ) -> tuple[str, ...]:
         pieces = []
         for index in range(first, last):
             cell = cells[index]
+            budget = min(widths[index], room) if first == last - 1 else widths[index]
+            if self.table.titles[index + 1] == "CTX" and display_width(cell) > budget:
+                aligned_usage, arrow, limit = cell.partition(_COMPACTION_MARK)
+                usage = _unpad_context(aligned_usage)
+                full = usage + arrow + limit
+                compact = f"{usage}→{limit}" if arrow else usage
+                # Keep a complete hint or drop it whole. When there is room, retain the aligned numeric slots.
+                if display_width(full) <= budget:
+                    cell = full
+                elif display_width(compact) <= budget:
+                    cell = compact
+                else:
+                    cell = aligned_usage.rstrip() if display_width(aligned_usage.rstrip()) <= budget else usage
             if index == last - 1:
-                if index == first and self.table.titles[index + 1] == "CTX" and display_width(cell) > room:
-                    cell = _unpad_context(cell)
-                pieces.append(truncate(cell, room))
+                pieces.append(truncate(cell, budget))
             else:
-                pieces.append(cell + " " * (self.table.widths[index] - display_width(cell) + COLUMN_GAP))
+                pieces.append(cell + " " * (budget - display_width(cell) + COLUMN_GAP))
         return tuple(pieces)
 
     def _draw_titles(self, canvas: Canvas, theme: Theme, view: _TableView) -> None:
@@ -988,7 +1070,7 @@ class HubPage(ListPage):
         titles = view.table.titles
         canvas.draw_text(x, y, truncate(titles[0], name_room), style, max_width=name_room)
         if view.room > 3:
-            pieces = self._column_pieces(titles[1:], view.first, view.last, view.room)
+            pieces = self._column_pieces(titles[1:], view.first, view.last, view.room, view.widths)
             canvas.draw_text(x + view.name + self.list.COLUMN_GAP, y, "".join(pieces), style, max_width=view.room)
 
     def _stamp(self, room: int) -> str:
@@ -1321,7 +1403,10 @@ class HubPage(ListPage):
             session_id = daemon.session_id if daemon is not None else ""
         cells = (item.label, *self.table.cells[self.list.selected])
         fields = dict(zip(self.table.titles, cells, strict=True))
-        fields.update(TITLE=title or "untitled", ID=session_id, CTX=_unpad_context(fields["CTX"]))
+        usage = fields["CTX"].partition(_COMPACTION_MARK)[0]
+        fields.update(TITLE=title or "untitled", ID=session_id, CTX=_unpad_context(usage))
+        if self.tab in DAEMON_TABS and daemon is not None:
+            fields["AUTO_COMPACT"] = _auto_compact(daemon)[1]
         self.app.push_screen(Screen(_RowDetails(TABS[self.tab], fields), name=PAGE_SCREEN, modal=True))
 
     def _show_history(self) -> None:
@@ -1768,6 +1853,7 @@ class HubCommand(TuiPlugin):
                 context_window=getattr(info, "context_window", None),
                 # Keep the record's own last observation even if a stopped daemon's session is reopened elsewhere.
                 cache_hit_rate=getattr(info, "cache_hit_rate", None),
+                compaction_max_tokens=getattr(info, "compaction_max_tokens", None),
             )
             for info in await asyncio.to_thread(list_daemons)
         )

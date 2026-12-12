@@ -119,6 +119,7 @@ def _info(record: Record) -> DaemonInfo:
         parent_session_id=state.parent_session_id,
         harness=state.harness,
         cache_hit_rate=state.cache_hit_rate,
+        compaction_max_tokens=state.compaction_max_tokens,
     )
 
 

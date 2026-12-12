@@ -578,6 +578,8 @@ class DaemonInfo:
     parent_session_id: str | None = None
     harness: str | None = None
     cache_hit_rate: float | None = None
+    #: Native daemon's last reported automatic compaction threshold, in tokens, or ``None`` when unreported.
+    compaction_max_tokens: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

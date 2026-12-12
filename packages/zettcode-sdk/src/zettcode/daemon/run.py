@@ -370,7 +370,8 @@ class Daemon:
             base = self._owned(current)
             clears_model = base.requested_model == wanted_model
             clears_effort = base.requested_effort == wanted_effort
-            model, window = self.client.model.name, self._window()
+            model = self.client.model.name
+            window, threshold = self._context_limits()
             return replace(
                 base,
                 requested_model=None if clears_model else base.requested_model,
@@ -382,6 +383,7 @@ class Daemon:
                 effort=self.client.effort,
                 context_tokens=base.context_tokens if (base.model, base.context_window) == (model, window) else None,
                 context_window=window,
+                compaction_max_tokens=threshold,
             )
 
         try:
@@ -631,6 +633,7 @@ class Daemon:
             self.record.end_beat()
             raise
         sent, made, context, cache_rate = self._spend()
+        window, threshold = self._context_limits()
         state = State(
             session_id=self.client.session.id,
             workspace=str(self.options.workspace),
@@ -648,7 +651,8 @@ class Daemon:
             input_tokens=sent,
             output_tokens=made,
             context_tokens=context,
-            context_window=self._window(),
+            context_window=window,
+            compaction_max_tokens=threshold,
             cache_hit_rate=cache_rate,
             broker=self._connected(),
             plugin_arguments={key: dict(value) for key, value in self.options.plugin_arguments.items()} or None,
@@ -725,16 +729,13 @@ class Daemon:
             return None, None, None, None
         return usage.input_tokens, usage.output_tokens, context, cache_rate
 
-    def _window(self) -> int | None:
-        """Return the window of the model in use, or ``None`` when it cannot be read.
-
-        The counters are a nicety; a client that cannot answer must not take the state write, and with it the turn
-        loop, down. ``_spend`` does the same for what it reads.
-        """
+    def _context_limits(self) -> tuple[int | None, int | None]:
+        """Read the active window and live policy, not the model's configured threshold."""
         try:
-            return self.client.model.context_window
-        except Exception:  # noqa: BLE001 - see above
-            return None
+            window = self.client.model.context_window
+        except Exception:  # noqa: BLE001 - an unreadable counter must not stop a state write
+            window = None
+        return window, getattr(self.client, "_compaction_max_tokens", None)
 
     def _connected(self) -> bool | None:
         """Return whether the session broker is reachable now, or ``None`` when the client cannot say."""
@@ -780,15 +781,17 @@ class Daemon:
         if sent is None and made is None and context is None and cache_rate is None:
             # The client could not say what it spent; writing Nones over real numbers would make `list` lose them.
             return
-        window = self._window()
-        latest_window = window if window is not None else current.context_window
+        window, threshold = self._context_limits()
+        if window is None:
+            window, threshold = current.context_window, current.compaction_max_tokens
         if (
             current.input_tokens,
             current.output_tokens,
             current.context_tokens,
             current.context_window,
+            current.compaction_max_tokens,
             current.cache_hit_rate,
-        ) == (sent, made, context, latest_window, cache_rate):
+        ) == (sent, made, context, window, threshold, cache_rate):
             return
         try:
             self.record.change(
@@ -797,7 +800,8 @@ class Daemon:
                     input_tokens=sent,
                     output_tokens=made,
                     context_tokens=context,
-                    context_window=latest_window,
+                    context_window=window,
+                    compaction_max_tokens=threshold,
                     cache_hit_rate=cache_rate,
                 ),
                 wait=0,
