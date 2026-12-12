@@ -55,6 +55,7 @@ class _Metadata:
     model: str | None
     foreground: bool
     handle: str | None = None
+    effort: str | None = None
 
 
 _CHUNK_SIZE = 64 * 1024
@@ -123,6 +124,20 @@ class ExternalHistory:
             finally:
                 temporary.unlink(missing_ok=True)
 
+    def daemon_resume(self, session_id: str, harness: str, *, require_existing: bool) -> _Metadata | None:
+        """Validate the previous journal before opening the vendor, without writing anything."""
+        try:
+            metadata = self._metadata()
+        except FileNotFoundError:
+            if require_existing or self.path.exists():
+                raise ValueError("external history metadata is missing; refusing to recreate it") from None
+            return None
+        if not self.path.is_file():
+            raise ValueError("external history journal is missing; refusing to recreate it")
+        if (metadata.session_id, metadata.harness, metadata.foreground) != (session_id, harness, False):
+            raise ValueError("external history belongs to another session or harness")
+        return metadata
+
     def initialize(
         self,
         session_id: str,
@@ -131,6 +146,8 @@ class ExternalHistory:
         *,
         foreground: bool = False,
         require_existing: bool = False,
+        effort: str | None = None,
+        handle: str | None = None,
     ) -> None:
         if foreground and not model:
             raise ValueError("an interactive external conversation needs a model")
@@ -146,7 +163,7 @@ class ExternalHistory:
                     raise ValueError("external history has no session metadata") from None
             finally:
                 os.close(fd)
-            metadata = _Metadata(session_id, harness, model, foreground)
+            metadata = _Metadata(session_id, harness, model, foreground, handle=handle, effort=effort)
         else:
             if not self.path.is_file():
                 raise ValueError("external history journal is missing; refusing to recreate it")
@@ -154,7 +171,9 @@ class ExternalHistory:
                 raise ValueError("external history belongs to another session or harness")
             if foreground or metadata.foreground:
                 raise ValueError("an interactive external conversation cannot be reinitialized")
-            metadata = replace(metadata, model=model)
+            metadata = replace(
+                metadata, model=model, handle=handle or metadata.handle, effort=effort or metadata.effort
+            )
         self._save_metadata(metadata)
         self._append(0, "open", {"model": model})
 
@@ -171,6 +190,15 @@ class ExternalHistory:
 
     def has_turns(self) -> bool:
         return self._latest_turn() > 0
+
+    def effort(self) -> str | None:
+        effort = self._metadata().effort
+        if effort is not None and (not isinstance(effort, str) or not effort):
+            raise ValueError("invalid saved external effort")
+        return effort
+
+    def set_effort(self, effort: str) -> None:
+        self._save_metadata(replace(self._metadata(), effort=effort))
 
     def resume_handle(self) -> str | None:
         return self._metadata().handle

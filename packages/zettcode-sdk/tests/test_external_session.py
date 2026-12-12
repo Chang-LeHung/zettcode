@@ -12,8 +12,11 @@ from zettcode.harness import (
     AssistantText,
     Capabilities,
     Conversation,
+    EffortOption,
+    EffortOptions,
     Harness,
     HarnessDescriptor,
+    HarnessUnavailable,
     OpenOptions,
     Prompt,
     QuestionOption,
@@ -97,6 +100,100 @@ async def test_saved_binding_is_used_for_every_turn_and_cannot_be_replaced(setup
     assert [event.kind for event in journal.events()] == ["open", *expected_turn, *expected_turn]
     with pytest.raises(ValueError, match="reinitialized"):
         journal.initialize(session.id, session.harness, "model-b")
+
+
+async def test_effort_is_confirmed_before_and_between_turns_on_the_exact_handle(setup, monkeypatch):
+    workspace, adapter = setup
+    adapter.capabilities = replace(adapter.capabilities, select_effort=True)
+    changes = []
+    offered = {"model-a": ("low", "max"), "model-b": ("regular",)}
+    confirm = True
+
+    async def effort_options(options):
+        changes.append(options)
+        levels = offered[options.model]
+        if options.effort is not None and options.effort not in levels:
+            raise HarnessUnavailable("configuration", "model does not offer this level")
+        return EffortOptions(tuple(EffortOption(level) for level in levels), options.effort if confirm else None)
+
+    original = adapter.open
+
+    @asynccontextmanager
+    async def open_with_effort(options):
+        async with original(options) as conversation:
+            if options.effort in offered[options.model]:
+                conversation.effective = options.effort
+            yield conversation
+
+    monkeypatch.setattr(adapter, "effort_options", effort_options)
+    monkeypatch.setattr(adapter, "open", open_with_effort)
+    monkeypatch.setattr(
+        ScriptedConversation, "confirmed_effort", property(lambda self: getattr(self, "effective", None))
+    )
+    descriptor = HarnessDescriptor(adapter.id, adapter.title, adapter.capabilities)
+    monkeypatch.setattr(
+        external_session, "external_backends", lambda: {adapter.id: ExternalBackend(descriptor, lambda: adapter)}
+    )
+    assert await ForegroundSession.draft_efforts(workspace, adapter.id, "model-b") == EffortOptions(
+        (EffortOption("regular"),)
+    )
+    confirm = False
+    with pytest.raises(ConfigurationError, match="did not confirm"):
+        await ForegroundSession.create_with_effort(workspace, adapter.id, "model-a", "low")
+    assert not list_foreground_sessions(workspace)
+    confirm = True
+    session = await ForegroundSession.create_with_effort(workspace, adapter.id, "model-a", "low")
+    assert changes[-1].resume_handle is None and session.saved_effort() == "low"
+    assert not adapter.opened and not session.history().events
+
+    running = asyncio.create_task(session.prompt(Prompt("first")))
+    await asyncio.wait_for(adapter.started.wait(), 2)
+    with pytest.raises(SessionLockedError, match="busy"):
+        await session.use_effort("max")
+    adapter.release.set()
+    await running
+    original_history = session.history()
+    restored = ForegroundSession.read(workspace, session.id)
+    assert restored.saved_effort() == "low"
+    confirm = False
+    with pytest.raises(ConfigurationError, match="did not confirm"):
+        await restored.use_effort("max")
+    with pytest.raises(ConfigurationError, match="does not offer"):
+        await restored.use_effort("regular")
+    assert restored.saved_effort() == "low" and restored.history() == original_history
+    confirm = True
+    await restored.use_effort("max")
+    assert changes[-1].resume_handle == ScriptedConversation.resume_handle
+    assert changes[-1].session_id == session.id and changes[-1].has_turns
+    assert restored.saved_effort() == "max" and restored.history() == original_history
+
+    offered["model-a"] = ("low",)
+    with pytest.raises(ConfigurationError, match="did not confirm"):
+        await restored.prompt(Prompt("do not send"))
+    assert restored.history() == original_history and restored.saved_effort() == "max"
+    offered["model-a"] = ("low", "max")
+    await restored.prompt(Prompt("second"))
+    assert adapter.opened[-1].resume_handle == ScriptedConversation.resume_handle
+    assert adapter.opened[-1].effort == "max"
+    assert [event.payload["text"] for event in restored.history().events if event.kind == "user"] == ["first", "second"]
+
+
+async def test_old_external_metadata_and_an_adapter_without_effort_keep_default(setup):
+    import json
+
+    workspace, adapter = setup
+    session = ForegroundSession.create(workspace, adapter.id, "model-a")
+    path = external_session._journal(workspace, session.id)._metadata_path
+    old = json.loads(path.read_text())
+    old.pop("effort")
+    path.write_text(json.dumps(old))
+    restored = ForegroundSession.read(workspace, session.id)
+    assert restored.saved_effort() is None
+    with pytest.raises(ConfigurationError, match="does not support selecting"):
+        await restored.use_effort("high")
+    adapter.release.set()
+    await restored.prompt(Prompt("old session"))
+    assert adapter.opened[-1].effort is None
 
 
 @pytest.mark.parametrize("capability, presenter", [(None, True), (ApprovalCapability.FULL, False)])

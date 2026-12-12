@@ -128,7 +128,19 @@ In this client, Chat Completions with `/effort off` omits `reasoning_effort`;
 it does not send DeepSeek's separate `thinking` toggle, so it is not a guarantee
 that a provider with thinking enabled by default will disable it.
 
-## What a session restores {#what-a-session-restores}
+### External harnesses
+
+After selecting a Codex model, open `/effort`. The choices come from the model and provider in Codex's App Server
+catalog, not the native list above. An external adapter that cannot confirm an exact level does not get a picker.
+This includes Claude Code: its model catalog lists levels, but ZettCode cannot confirm and apply them without
+adding a command to the model's conversation context.
+
+Choose an effort before the first message or between turns. A confirmed choice before the first message saves the
+local model and harness selection without sending a message. Later changes apply to the same conversation and do
+not regenerate earlier answers. `/resume` keeps the saved choice. If the vendor no longer accepts it, the next
+message is not sent; reopen `/effort` and choose a supported level. Wait for a running turn to end before changing it.
+
+## What a native session restores {#what-a-session-restores}
 
 A session records the model and reasoning level it last used. Resuming it — `/resume`, `/fork` or `zettcode -r` —
 switches back to both, and the conversation says so.

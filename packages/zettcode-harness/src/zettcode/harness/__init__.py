@@ -124,6 +124,23 @@ class OpenOptions:
     # Restricted hosts (including daemons) do not delegate built-in tool permissions to the vendor. A host
     # can opt in to the vendor's normal permission checks; this is not approval of any unresolved request.
     vendor_managed_tools: bool = False
+    # An exact provider effort ID. A supporting adapter must validate it against fresh model/profile metadata
+    # and confirm it before yielding the open conversation. None leaves the provider's default in charge.
+    effort: str | None = None
+
+
+@dataclass(frozen=True, slots=True)
+class EffortOption:
+    id: str
+    description: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class EffortOptions:
+    """Provider-ordered options for this model/profile, with an effective level if confirmed by the provider."""
+
+    options: tuple[EffortOption, ...] = ()
+    current: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -187,6 +204,11 @@ class Conversation(ABC):
     def resume_handle(self) -> str | None:
         """Opaque vendor state reference, independent of the host session id."""
 
+    @property
+    def confirmed_effort(self) -> str | None:
+        """Exact effective effort after opening, or None if the provider did not confirm one."""
+        return None
+
     @abstractmethod
     def turn(self, prompt: Prompt) -> AsyncIterator[TurnEvent]:
         """Send a prompt and read visible events until the terminal event."""
@@ -213,6 +235,8 @@ class Capabilities:
     # A daemon may explicitly delegate vendor-managed, read-only tools without escalation or host tools.
     # Such adapters must enforce the restriction themselves; this is not the host's no-tools `deny` mode.
     daemon_read_only: bool = False
+    # Discover and confirm exact effort choices without a prompt, for the chosen model and vendor binding.
+    select_effort: bool = False
 
 
 HARNESS_ID_MAX = 40
@@ -265,3 +289,14 @@ class Harness(ABC):
     @abstractmethod
     def open(self, options: OpenOptions) -> AbstractAsyncContextManager[Conversation]:
         """Open and close the vendor connection in the caller's task."""
+
+    async def effort_options(self, options: OpenOptions) -> EffortOptions:
+        """Discover or confirm effort without running a prompt or changing persistent vendor defaults.
+
+        With no requested effort, report the selectable levels for the exact model/profile. With an effort,
+        revalidate it and return it as ``current`` only after exact vendor acknowledgement on a connection
+        the next open can reproduce. For a bound conversation this must use its exact handle, never a new one.
+        For an unbound draft a probe must not create a durable conversation. Close the probe before returning;
+        on error or cancellation the next open must still be able to apply the previous selection.
+        """
+        raise HarnessUnavailable("configuration", f"{self.title} does not support selecting reasoning effort")

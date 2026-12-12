@@ -171,8 +171,9 @@ async def test_codex_daemon_uses_read_only_and_exact_resume_with_local_history(t
         title = "Codex"
         connected = True
 
-        def __init__(self, _id, _title, *, on_message, **_kwargs):
+        def __init__(self, _id, _title, *, on_message, model, **_kwargs):
             self.host = on_message.__self__
+            self.model = model
 
         async def __aenter__(self):
             online.put_nowait(self.host)

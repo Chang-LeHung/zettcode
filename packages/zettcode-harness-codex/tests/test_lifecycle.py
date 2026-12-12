@@ -91,27 +91,46 @@ for line in sys.stdin:
             reply({"requirements": {"featureRequirements": {"connectors": True}}})
         else:
             reply({"requirements": None})
+    elif method == "model/list":
+        assert mode.startswith("effort-") and params in (
+            {"includeHidden": False}, {"includeHidden": False, "modelProvider": "openai"},
+            {"includeHidden": False, "modelProvider": "alternate"},
+        )
+        tiers_for_model = ("low",) if params.get("modelProvider") == "alternate" else ("low", "high")
+        reply({"data": [
+            {"id": model, "model": model, "displayName": model, "description": "", "hidden": False,
+             "isDefault": False, "defaultReasoningEffort": "low",
+             "supportedReasoningEfforts": [{"reasoningEffort": tier, "description": tier} for tier in tiers]}
+            for model, tiers in [("opening-model", tiers_for_model), ("other-model", ("max",))]
+        ]})
     elif method in ("thread/start", "thread/resume"):
         assert not mode.startswith("managed-"), request
         if mode.startswith("mcp-"):
             assert mode in ("mcp-start", "mcp-resume"), request
             assert mcp_override == 'mcp_servers={"mcp.user"={enabled=false}}', mcp_override
-        resuming = mode in ("resume", "missing", "wrong-id", "mcp-resume")
+        resuming = mode in ("resume", "missing", "wrong-id", "mcp-resume", "effort-resume", "effort-coerced",
+                            "effort-alternate")
+        provider = "alternate" if mode == "effort-alternate" else "openai"
         assert method == ("thread/resume" if resuming else "thread/start"), request
         expected = {"cwd": cwd, "sandbox": "read-only", "approvalPolicy": "never", "approvalsReviewer": "user",
                     "model": "opening-model", "developerInstructions": "extra instructions"}
         if resuming:
             expected["threadId"] = thread_id
+        if mode.startswith("effort-"):
+            expected["config"] = {"model_reasoning_effort": "high" if resuming else "low"}
+            if mode == "effort-probe":
+                expected["ephemeral"] = True
         assert params == expected, request
         if mode == "missing":
             emit({"id": request["id"], "error": {"code": -32600, "message": "no rollout found"}})
             continue
         reply({"approvalPolicy": "on-request" if mode == "approval-policy" else "never",
-               "approvalsReviewer": "user", "cwd": cwd, "model": "opening-model", "modelProvider": "openai",
+               "approvalsReviewer": "user", "cwd": cwd, "model": "opening-model", "modelProvider": provider,
                "sandbox": {"type": "readOnly", "networkAccess": mode == "network"},
+               "reasoningEffort": "low" if mode == "effort-coerced" else expected.get("config", {}).get("model_reasoning_effort"),
                "thread": {"id": "other" if mode == "wrong-id" else thread_id, "sessionId": "vendor-session",
                           "createdAt": 0, "updatedAt": 0, "cliVersion": "0.174.0", "cwd": cwd,
-                          "ephemeral": False, "modelProvider": "openai", "preview": "", "source": "appServer",
+                          "ephemeral": mode == "effort-probe", "modelProvider": provider, "preview": "", "source": "appServer",
                           "status": {"type": "idle"}, "turns": []}})
         if mode == "idle-unsupported":
             for _ in range(500):
@@ -123,9 +142,13 @@ for line in sys.stdin:
             emit({"id": "server-request", "method": "future/requestApproval", "params": {}})
             assert not sys.stdin.readline(), "the client must disconnect without sending a result"
     elif method == "turn/start":
-        assert params == {"cwd": cwd, "approvalPolicy": "never", "approvalsReviewer": "user",
-                          "sandboxPolicy": {"type": "readOnly", "networkAccess": False}, "threadId": thread_id,
-                          "input": [{"type": "text", "text": "mock prompt"}]}, request
+        assert mode not in ("effort-probe", "effort-coerced")
+        expected = {"cwd": cwd, "approvalPolicy": "never", "approvalsReviewer": "user",
+                    "sandboxPolicy": {"type": "readOnly", "networkAccess": False}, "threadId": thread_id,
+                    "input": [{"type": "text", "text": "mock prompt"}]}
+        if mode in ("effort-initial", "effort-resume"):
+            expected["effort"] = "high" if mode == "effort-resume" else "low"
+        assert params == expected, request
         turn_number += 1
         turn_id = "vendor-turn-" + str(turn_number)
         if mode == "refusals":
@@ -212,6 +235,32 @@ def opening(tmp_path, monkeypatch):
     ):
         monkeypatch.delenv(name, raising=False)
     return OpenOptions("host-session", tmp_path, "opening-model", "extra instructions", vendor_managed_tools=True)
+
+
+async def test_effort_uses_selected_model_catalog_and_exact_same_thread_ack(opening):
+    adapter = _FakeServerHarness("effort-probe")
+    assert [option.id for option in (await adapter.effort_options(opening)).options] == ["low", "high"]
+    other = replace(opening, model="other-model")
+    assert [option.id for option in (await adapter.effort_options(other)).options] == ["max"]
+    with pytest.raises(HarnessUnavailable, match="does not offer"):
+        await adapter.effort_options(replace(opening, effort="max"))
+    first = replace(opening, effort="low")
+    assert (await adapter.effort_options(first)).current == "low"
+    async with _FakeServerHarness("effort-initial").open(first) as conversation:
+        assert conversation.confirmed_effort == "low"
+        handle = conversation.resume_handle
+        assert [event async for event in conversation.turn(Prompt("mock prompt"))][-1] == TurnEnd("mock answer")
+    resumed = replace(opening, resuming=True, has_turns=True, resume_handle=handle, effort="high")
+    with pytest.raises(HarnessUnavailable, match="did not confirm"):
+        await _FakeServerHarness("effort-coerced").effort_options(resumed)
+    alternate = _FakeServerHarness("effort-alternate")
+    with pytest.raises(HarnessUnavailable, match="does not offer reasoning effort 'high'"):
+        await alternate.effort_options(resumed)
+    adapter = _FakeServerHarness("effort-resume")
+    assert (await adapter.effort_options(resumed)).current == "high"
+    async with adapter.open(resumed) as conversation:
+        assert conversation.resume_handle == handle and conversation.confirmed_effort == "high"
+        assert [event async for event in conversation.turn(Prompt("mock prompt"))][-1] == TurnEnd("mock answer")
 
 
 @pytest.mark.parametrize("source", ["environment", "file", "tilde-home", "empty-home", "non-utf8-codex-home"])
