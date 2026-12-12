@@ -405,11 +405,11 @@ async def test_external_daemon_restores_effort_before_accepting_messages(options
             return "high" if accepted else "low"
 
     harness = EffortHarness()
-    session = replace(options, session=SESSION_ID, model=None, effort=None)
+    session = replace(options, session=SESSION_ID, model=None, effort=None, parent_session_id="new-parent")
     daemon = external.ExternalDaemon(session, SESSION_ID, harness)
-    daemon.history.initialize(SESSION_ID, harness.id, "sonnet")
-    daemon.history.set_resume_handle(SESSION_ID)
-    daemon.history.set_effort("high")
+    daemon.history.initialize(
+        SESSION_ID, harness.id, "sonnet", handle=SESSION_ID, effort="high", parent_session_id="previous-parent"
+    )
     number = daemon.history.begin(Prompt("prior prompt"), sender="peer", via=VIA_USER, group=None)
     daemon.history.append(number, "end", text="previous reply")
     # A previous owner could finish writing its journal but fail to update this descriptor.
@@ -441,6 +441,7 @@ async def test_external_daemon_restores_effort_before_accepting_messages(options
     assert await external.serve_external(session, harness) == (0 if accepted else EXIT_UNUSABLE)
     assert daemon.accepting == accepted
     assert daemon.history.resume_handle() == SESSION_ID and daemon.history.effort() == "high"
+    assert daemon.history.summary(SESSION_ID).parent_session_id == ("new-parent" if accepted else "previous-parent")
     assert [event.payload["text"] for event in daemon.history.events() if event.kind == "user"] == ["prior prompt"]
     assert State.load(daemon.record.folder).effort == ("high" if accepted else "low")
     if not accepted:
@@ -470,10 +471,11 @@ async def test_sdk_connect_failure_does_not_accept_messages(options, monkeypatch
 
 async def test_resume_refuses_missing_vendor_transcript_but_keeps_local_history(options, monkeypatch, capsys):
     harness = ClaudeHarness()
-    resume = replace(options, session=SESSION_ID)
+    resume = replace(options, session=SESSION_ID, parent_session_id="new-parent")
     daemon = external.ExternalDaemon(resume, SESSION_ID, harness)
-    daemon.history.initialize(SESSION_ID, harness.id, options.model)
-    daemon.history.set_resume_handle(SESSION_ID)
+    daemon.history.initialize(
+        SESSION_ID, harness.id, options.model, handle=SESSION_ID, parent_session_id="previous-parent"
+    )
     daemon.history.begin(Prompt("saved prompt"), sender="peer", via=VIA_USER, group=None)
     monkeypatch.setattr(external, "ExternalDaemon", lambda *_: daemon)
     monkeypatch.setattr(external, "_stop_on_signals", lambda _: None)
@@ -484,6 +486,7 @@ async def test_resume_refuses_missing_vendor_transcript_but_keeps_local_history(
 
     assert await external.serve_external(resume, harness) == EXIT_UNUSABLE
     assert "transcript is missing" in capsys.readouterr().err
+    assert daemon.history.summary(SESSION_ID).parent_session_id == "previous-parent"
     assert any(event.payload.get("text") == "saved prompt" for event in daemon.history.events())
 
 

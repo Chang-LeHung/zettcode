@@ -76,7 +76,15 @@ def workspace_key(workspace: str | Path) -> str:
     return f"{text[: MAX_KEY_CHARS - 13]}-{digest}"
 
 
-def _owner(folder: Path) -> str | None:
+def workspace_folders(root: Path) -> tuple[Path, ...]:
+    """List the readable directories under a store root without opening or migrating them."""
+    try:
+        return tuple(sorted(item for item in root.iterdir() if item.is_dir()))
+    except OSError:
+        return ()
+
+
+def read_workspace_owner(folder: Path) -> str | None:
     """Return the path a folder says it belongs to, or ``None`` when it does not say."""
     try:
         return (folder / OWNER_FILE).read_text(encoding="utf-8").strip() or None
@@ -90,13 +98,13 @@ def _is_ours(folder: Path, path: Path) -> bool:
     A folder that records no owner is taken as ours: it was made by a run that stopped before it wrote
     the note, and only a path joined to the same name could be the other claimant.
     """
-    owner = _owner(folder)
+    owner = read_workspace_owner(folder)
     return owner is None or owner == str(path)
 
 
 def _claim(folder: Path, path: Path) -> None:
     """Write the note that says the folder is this path's, if it has none. Never fails."""
-    if _owner(folder) is not None:
+    if read_workspace_owner(folder) is not None:
         return
     try:
         (folder / OWNER_FILE).write_text(f"{path}\n", encoding="utf-8")

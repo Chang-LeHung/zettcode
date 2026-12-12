@@ -57,6 +57,7 @@ class _Metadata:
     handle: str | None = None
     daemon_messaging: bool = False
     effort: str | None = None
+    parent_session_id: str | None = None
 
 
 _CHUNK_SIZE = 64 * 1024
@@ -150,6 +151,7 @@ class ExternalHistory:
         effort: str | None = None,
         handle: str | None = None,
         daemon_messaging: bool | None = None,
+        parent_session_id: str | None = None,
     ) -> None:
         if foreground and not model:
             raise ValueError("an interactive external conversation needs a model")
@@ -173,6 +175,7 @@ class ExternalHistory:
                 handle=handle,
                 daemon_messaging=bool(daemon_messaging),
                 effort=effort,
+                parent_session_id=parent_session_id,
             )
         else:
             if not self.path.is_file():
@@ -187,9 +190,26 @@ class ExternalHistory:
                 handle=handle or metadata.handle,
                 effort=effort or metadata.effort,
                 daemon_messaging=metadata.daemon_messaging if daemon_messaging is None else daemon_messaging,
+                parent_session_id=parent_session_id or metadata.parent_session_id,
             )
         self._save_metadata(metadata)
         self._append(0, "open", {"model": model})
+
+    def summary(self, session_id: str) -> _Metadata | None:
+        """Read the journal's index, without opening the conversation or exposing its resume handle."""
+        try:
+            metadata = self._metadata()
+            if (
+                not self.path.is_file()
+                or metadata.session_id != session_id
+                or not isinstance(metadata.harness, str)
+                or type(metadata.foreground) is not bool
+                or (metadata.parent_session_id is not None and not isinstance(metadata.parent_session_id, str))
+            ):
+                return None
+        except (OSError, TypeError, ValueError, RecursionError):
+            return None
+        return replace(metadata, handle=None)
 
     def foreground_binding(self) -> tuple[str, str, str] | None:
         """Return the session, harness and model of a foreground journal, or None for a daemon journal."""
