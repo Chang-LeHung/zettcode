@@ -8,8 +8,9 @@ import json
 import os
 import time
 from collections import deque
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import replace
+from threading import Lock
 from typing import TYPE_CHECKING
 from uuid import UUID, uuid4
 
@@ -56,6 +57,16 @@ def history_for(registry: Registry, workspace: str, session_id: str) -> External
     return ExternalHistory((folder / session_id / "events.jsonl").absolute())
 
 
+class _StopEvent(asyncio.Event):
+    def __init__(self, guard: Lock) -> None:
+        super().__init__()
+        self._guard = guard
+
+    def set(self) -> None:
+        with self._guard:
+            super().set()
+
+
 class ExternalDaemon:
     """One broker identity, a bounded priority inbox and one external conversation."""
 
@@ -87,12 +98,14 @@ class ExternalDaemon:
             title=title,
             name=options.name,
             permission=options.permission,
+            collaboration_mode=options.collaboration_mode,
             system_prompt=options.system_prompt,
             parent_session_id=options.parent_session_id,
             harness=harness.id,
         )
         self.displaced: State | None = None
-        self.stopping = asyncio.Event()
+        self._interaction_guard = Lock()
+        self.stopping = _StopEvent(self._interaction_guard)
         self.stream_failed = False
         self.accepting = False
         self.ready = asyncio.Event()
@@ -102,11 +115,30 @@ class ExternalDaemon:
         self.active: Incoming | None = None
         self.choice_task: asyncio.Task[ChoiceAnswer | None] | None = None
         self.choice_revoked = asyncio.Event()
+        # An answer may have left the broker but still be waiting to commit on the vendor transport.
+        self._choice_in_flight = False
+
+    @property
+    def _deferred_interactions(self) -> bool:
+        return self.options.permission == "workspace-write" or self.options.collaboration_mode == "plan"
+
+    def begin_interaction(self) -> None:
+        with self._interaction_guard:
+            self._choice_in_flight = True
+
+    def commit_interaction(self, send: Callable[[], None] | None) -> bool:
+        """Run a nonblocking send, serialized with accepting a steer, withdrawal or stop."""
+        with self._interaction_guard:
+            self._choice_in_flight = False
+            if send is None or self.stopping.is_set() or self.steer.is_set() or self.choice_revoked.is_set():
+                return False
+            send()
+            return True
 
     async def approve_tool(self, request: ApprovalRequest) -> ApprovalDecision:
         active = self.active
         if (
-            self.options.permission != "auto"
+            self.options.permission not in ("auto", "workspace-write")
             or active is None
             or request.session_id != self.initial.session_id
             or self.stopping.is_set()
@@ -114,12 +146,12 @@ class ExternalDaemon:
             or self.choice_task is not None
         ):
             return ApprovalDecision.DENY
-        # The broker's separate approval budget covers both the directory prefix and Claude's literal JSON.
-        # Keep both intact or decline; never send an abridged approval.
+        # Keep the directory and literal adapter details intact or decline; never send an abridged approval.
+        title = f"Claude Code: {request.action}" if self.harness.id == HARNESS_CLAUDE_CODE else request.action
         choice = Choice(
             request.session_id,
             str(uuid4()),
-            f"Claude Code: {request.action}",
+            title,
             f"Working directory: {json.dumps(request.work_dir, ensure_ascii=True)}\n\n{request.details}",
             APPROVAL_OPTIONS,
             approval=True,
@@ -153,7 +185,13 @@ class ExternalDaemon:
             if len(request.questions) > 1:
                 title = f"{number}/{len(request.questions)} · {title}"
             choice = Choice(
-                request.session_id, str(uuid4()), title, body, labels, allow_text=True, multiple=question.multi_select
+                request.session_id,
+                str(uuid4()),
+                title,
+                body,
+                labels,
+                allow_text=question.allow_text,
+                multiple=question.multi_select,
             )
             if Choice.parse(choice.session_id, choice.line()) != choice:
                 return None
@@ -166,13 +204,19 @@ class ExternalDaemon:
                 return None
             if type(selected) is int and not question.multi_select and 0 <= selected < len(question.options):
                 answers.append((selected,))
-            elif isinstance(selected, str) or (question.multi_select and isinstance(selected, tuple)):
+            elif (question.allow_text and isinstance(selected, str)) or (
+                question.multi_select and isinstance(selected, tuple)
+            ):
                 answers.append(selected)
             else:
                 return None
         return tuple(answers)
 
     async def _request_choice(self, choice: Choice, active: Incoming) -> ChoiceAnswer | None:
+        if self._deferred_interactions:
+            with self._interaction_guard:
+                if not self._choice_in_flight or self.stopping.is_set() or self.steer.is_set():
+                    return None
         task = self.choice_task = asyncio.create_task(self.broker.request_choice(choice))
         try:
             # Inbound delivery cancels the child only; vendor cancellation still propagates.
@@ -201,20 +245,22 @@ class ExternalDaemon:
             return Receipt(False, "this daemon is stopping")
         if not self.accepting:
             return Receipt(False, "this daemon is still starting", busy=True)
-        if message.images and self.harness.capabilities.daemon_read_only:
+        capabilities = self.harness.capabilities
+        if message.images and (capabilities.text_only or capabilities.daemon_read_only):
             return Receipt(False, f"{self.harness.title} accepts text messages only")
         if len(self.priority) + len(self.followups) >= MAX_WAITING:
             return Receipt(False, "this daemon's inbox is full", busy=True)
-        if self._withdraw_choice() is not None and self.active is not None:
-            # Even a followup must end a turn whose live request it withdrew.
-            self.steer.set()
-        busy = self.active is not None or self.ready.is_set()
-        if message.mode == MODE_STEER and busy:
-            self.priority.append(message)
-            if self.active is not None:
+        with self._interaction_guard:
+            pending = self._choice_in_flight if self._deferred_interactions else self.choice_task is not None
+            if self.active is not None and (pending or message.mode == MODE_STEER):
+                # A followup stops a turn with an uncommitted reply, not one with only broker cleanup left.
+                self._withdraw_choice()
                 self.steer.set()
-        else:
-            self.followups.append(message)
+            busy = self.active is not None or self.ready.is_set()
+            if message.mode == MODE_STEER and busy:
+                self.priority.append(message)
+            else:
+                self.followups.append(message)
         self.ready.set()
         return Receipt(True, disposition="queued" if busy else "started")
 
@@ -413,8 +459,10 @@ class ExternalDaemon:
         while not self.stopping.is_set():
             await self.ready.wait()
             self.active = message = (self.priority or self.followups).popleft()
-            self.steer.clear()
-            self.choice_revoked.clear()
+            with self._interaction_guard:
+                self.steer.clear()
+                self.choice_revoked.clear()
+                self._choice_in_flight = False
             if not self.priority and not self.followups:
                 self.ready.clear()
             await self.report("working")
@@ -509,19 +557,18 @@ async def serve_external(options: Options, harness: Harness) -> int:
             return _failed(f"invalid {harness.title} session or parent id")
     except ValueError:
         return _failed(f"{harness.title} resume needs the daemon's exact UUID")
-    supports_auto = (
-        harness.id == HARNESS_CLAUDE_CODE
-        and harness.capabilities.operator_approval
-        and harness.capabilities.interrupt_timeout is not None
-    )
-    from .process import SpawnFailed, _check_external_permission
+    from .process import SpawnFailed, _check_external_modes
 
-    read_only = harness.capabilities.daemon_read_only
+    capabilities = harness.capabilities
     try:
-        _check_external_permission(harness.title, options.permission, supports_auto=supports_auto, read_only=read_only)
+        _check_external_modes(capabilities, harness.id, harness.title, options.permission, options.collaboration_mode)
     except SpawnFailed as error:
         return _failed(str(error))
     auto = options.permission == "auto"
+    workspace_write = options.permission == "workspace-write"
+    questions = capabilities.user_questions and (
+        options.collaboration_mode == "plan" or not (capabilities.daemon_read_only or capabilities.daemon_plan)
+    )
     daemon = ExternalDaemon(options, session_id, harness)
     _stop_on_signals(daemon.stopping)
     beat = None
@@ -533,25 +580,33 @@ async def serve_external(options: Options, harness: Harness) -> int:
             return _failed(f"External session {session_id} already has a writer")
         daemon.mark("starting", starting=True)
         beat = asyncio.create_task(daemon.heartbeat())
+        exact = capabilities.resume_after_first_turn or capabilities.daemon_read_only
         daemon.history.initialize(
-            session_id, harness.id, options.model, require_existing=read_only and options.session is not None
+            session_id, harness.id, options.model, require_existing=exact and options.session is not None
         )
         has_turns = daemon.history.has_turns()
         handle = daemon.history.resume_handle()
         # An untouched thread has no saved rollout. A journaled turn must resume the exact thread,
         # including older threads that were created without dynamic tool definitions.
-        resume = options.session is not None and (not read_only or has_turns)
-        messaging = (
-            read_only
-            and harness.capabilities.daemon_messaging
-            and (not resume or daemon.history.has_daemon_messaging())
-        )
+        resume = options.session is not None and (not exact or has_turns)
+        if exact and resume and (not handle or not handle.strip()):
+            return _failed(f"No {harness.title} resume handle; refusing to create a replacement")
+        preserve_messaging = exact and resume
+        messaging = daemon.history.has_daemon_messaging() if preserve_messaging else capabilities.daemon_messaging
+        if messaging and not capabilities.daemon_messaging:
+            return _failed(f"{harness.title} no longer supports the saved daemon messaging tools")
+        # Dynamic messaging adapters get only their advertised trio. Preserve full host tools for
+        # the older non-read-only adapter contract unless it explicitly opts into the trio.
+        if capabilities.daemon_messaging or capabilities.daemon_read_only:
+            tools = daemon.tools(messaging_only=True) if messaging else ()
+        else:
+            tools = daemon.tools()
         instructions = (
             "Use the ZettCode broker tools for messages to other sessions. Do not send unsolicited acknowledgments."
-            if messaging or not read_only
+            if tools
             else "Reply to the incoming message without sending unsolicited acknowledgments."
         )
-        if harness.capabilities.user_questions:
+        if questions:
             instructions += " Use the built-in question tool for structured user questions, not for tool authorization."
         if options.system_prompt:
             instructions += "\n\n" + options.system_prompt
@@ -562,12 +617,16 @@ async def serve_external(options: Options, harness: Harness) -> int:
             instructions,
             resuming=resume,
             resume_handle=handle if resume else None,
-            tools=daemon.tools(messaging_only=read_only) if messaging or not read_only else (),
+            tools=tools,
             has_turns=has_turns,
-            request_question=daemon.ask_question if harness.capabilities.user_questions and not read_only else None,
-            request_approval=daemon.approve_tool if auto else None,
+            request_question=daemon.ask_question if questions else None,
+            request_approval=daemon.approve_tool if auto or workspace_write else None,
             operator_approval=auto,
-            vendor_managed_tools=auto or read_only,
+            vendor_managed_tools=auto or workspace_write or options.permission == "read-only",
+            workspace_write=workspace_write,
+            collaboration_mode=options.collaboration_mode,
+            begin_interaction=daemon.begin_interaction if daemon._deferred_interactions else None,
+            commit_interaction=daemon.commit_interaction if daemon._deferred_interactions else None,
         )
         serving = asyncio.current_task()
         assert serving is not None

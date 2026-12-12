@@ -327,7 +327,7 @@ class ForegroundSession:
             )
             questions = (
                 _TurnQuestions(self.id, on_question)
-                if capabilities.user_questions and on_question is not None
+                if capabilities.user_questions and not capabilities.daemon_plan and on_question is not None
                 else None
             )
 

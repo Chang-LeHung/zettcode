@@ -24,7 +24,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from json import JSONDecodeError
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from .errors import ConfigurationError, DaemonStartError, SessionNotFoundError
 from .external_history import HistoryPage
@@ -103,6 +103,7 @@ def _info(record: Record) -> DaemonInfo:
         model=state.model,
         effort=state.effort,
         permission=state.permission,
+        collaboration_mode=state.collaboration_mode,
         system_prompt=state.system_prompt,
         pid=state.pid,
         started_at=state.started_at,
@@ -308,6 +309,7 @@ async def spawn_daemon(
     system_prompt: str | None = None,
     plugin_state: dict[str, dict[str, object]] | None = None,
     harness: str | None = None,
+    collaboration_mode: Literal["default", "plan"] | None = None,
     _inherited_permission: str | None = None,
 ) -> DaemonInfo:
     """Start a background agent and return it once it can be messaged.
@@ -322,8 +324,10 @@ async def spawn_daemon(
         name: A label saying what the daemon is for, recorded beside it.
         title: What to call the session. ``None`` lets it name itself from its first answer.
         permission: ZettCode shell level (``deny``, ``ask``, ``safe``, or ``full``), Claude Code mode
-            (``auto`` or ``deny``), or Codex mode (``read-only`` only). New daemons use the harness default.
-            Resumes retain the saved level unless explicit.
+            (``auto`` or ``deny``), or Codex mode (``read-only`` or ``workspace-write``). New daemons use the
+            harness default. Resumes retain the saved level unless explicit.
+        collaboration_mode: ``default`` or ``plan`` for harnesses that support collaboration modes. Independent of
+            permission; when omitted, resumes keep the saved mode and new daemons use ``default``.
         system_prompt: A role, added to the system prompt of every request the daemon makes: how one background
             agent is a reviewer and another a builder. It belongs to the process, so ``resume`` by hand opens the
             conversation without it; every restart that stays on the session keeps it — :func:`update_daemon`, the
@@ -337,10 +341,12 @@ async def spawn_daemon(
             the role is blank (whitespace only), which would run as no role at all.
         DaemonStartError: The process exited, or never became reachable; the message is what it said.
     """
-    from zettcode.daemon import SPAWN_PERMISSIONS
+    from zettcode.daemon import COLLABORATION_MODES, SPAWN_PERMISSIONS
 
     if permission is not None and permission not in SPAWN_PERMISSIONS:
         raise ConfigurationError(f"A daemon's permission is one of {', '.join(SPAWN_PERMISSIONS)}, not {permission!r}")
+    if collaboration_mode is not None and collaboration_mode not in COLLABORATION_MODES:
+        raise ConfigurationError(f"A daemon's collaboration mode is default or plan, not {collaboration_mode!r}")
     if system_prompt is not None and not system_prompt.strip():
         # The same refusal the process makes, said as a configuration error so a caller is not told a start failed
         # when nothing was started: a blank role runs as none, and the reader would think it had one.
@@ -362,6 +368,7 @@ async def spawn_daemon(
             name=name or None,
             title=title or None,
             permission=permission,
+            collaboration_mode=collaboration_mode,
             system_prompt=role,
             plugin_state=plugin_state,
             inherited_permission=_inherited_permission,

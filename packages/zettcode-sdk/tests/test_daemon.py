@@ -1252,16 +1252,23 @@ def test_daemon_compact_round_trips_from_spawn_to_run(home, monkeypatch, capsys,
 
 
 @pytest.mark.parametrize(
-    "harness, permission_args, expected",
+    "harness, flags, permission, collaboration_mode",
     [
-        ("claude-code", [], "auto"),
-        ("claude-code", ["--permission", "deny"], "deny"),
-        ("codex", [], "read-only"),
-        ("codex", ["--permission", "read-only"], "read-only"),
+        ("claude-code", [], "auto", "default"),
+        ("claude-code", ["--permission", "deny"], "deny", "default"),
+        ("codex", [], "read-only", "default"),
+        ("codex", ["--collaboration-mode", "plan"], "read-only", "plan"),
+        ("codex", ["--permission", "workspace-write"], "workspace-write", "default"),
+        (
+            "codex",
+            ["--permission", "workspace-write", "--collaboration-mode", "plan"],
+            "workspace-write",
+            "plan",
+        ),
     ],
 )
 def test_external_spawn_and_resume_keep_the_harness_and_mode(
-    home, monkeypatch, capsys, harness, permission_args, expected
+    home, monkeypatch, capsys, harness, flags, permission, collaboration_mode
 ):
     from uuid import uuid4
 
@@ -1288,6 +1295,7 @@ def test_external_spawn_and_resume_keep_the_harness_and_mode(
                 session_id=session,
                 harness=options.harness,
                 permission=options.permission,
+                collaboration_mode=options.collaboration_mode,
                 name=options.name,
                 title=title,
             )
@@ -1302,16 +1310,23 @@ def test_external_spawn_and_resume_keep_the_harness_and_mode(
         lambda **_: (("origin", CliOption(("--target",), "target", default="local")),),
     )
     spawn = ["spawn", "-w", str(home), "--json"]
-    assert (
-        daemon_program([*spawn, "--harness", harness, *permission_args, "--name", "Review", "--title", "Parser"]) == 0
-    )
-    assert json.loads(capsys.readouterr().out)["harness"] == harness
+    assert daemon_program([*spawn, "--harness", harness, *flags, "--name", "Review", "--title", "Parser"]) == 0
+    started = json.loads(capsys.readouterr().out)
+    assert started["harness"] == harness
+    assert started["collaboration_mode"] == collaboration_mode
+    assert started["permission"] == permission
+    if harness == "codex" and not flags:
+        old_path = Registry().find(session).folder / "state.json"
+        old = json.loads(old_path.read_text())
+        del old["collaboration_mode"], old["permission"]
+        old_path.write_text(json.dumps(old))
     assert daemon_program([*spawn, "--resume", session]) == 0
     assert [options.session for options in seen] == [None, session]
     assert [options.title for options in seen] == ["Parser", None], "the owner inherits the title at claim"
     assert json.loads(capsys.readouterr().out)["title"] == "Parser"
     for options in seen:
-        assert options.harness == harness and options.permission == expected
+        assert options.harness == harness and options.permission == permission
+        assert options.collaboration_mode == collaboration_mode
         assert options.name == "Review"
         assert options.effort is None and not options.plugin_arguments
 
@@ -1325,7 +1340,16 @@ def test_external_spawn_and_resume_keep_the_harness_and_mode(
             assert "only support --permission read-only" in capsys.readouterr().err
         assert len(seen) == 2
     assert daemon_program(["list", "--json"]) == 0
-    assert json.loads(capsys.readouterr().out)[0]["harness"] == harness
+    listed = json.loads(capsys.readouterr().out)[0]
+    assert listed["harness"] == harness
+    assert listed["collaboration_mode"] == collaboration_mode
+    assert listed["permission"] == permission
+    if harness == "codex":
+        assert daemon_program(["update", session, "--permission", "full"]) == 1
+        assert "cannot change permission through update" in capsys.readouterr().err
+        assert daemon_program([*spawn, "--resume", session, "--collaboration-mode", "default"]) == 0
+        reset = json.loads(capsys.readouterr().out)
+        assert reset["collaboration_mode"] == "default" and reset["permission"] == permission
 
 
 @pytest.mark.parametrize(
@@ -1334,6 +1358,9 @@ def test_external_spawn_and_resume_keep_the_harness_and_mode(
         ({"permission": "full"}, "--permission deny"),
         ({"permission": "safe"}, "--permission deny"),
         ({"permission": "ask"}, "--permission deny"),
+        ({"permission": "workspace-write"}, "--permission deny"),
+        ({"collaboration_mode": "plan"}, "--collaboration-mode"),
+        ({"collaboration_mode": "default"}, "--collaboration-mode"),
         ({"effort": "high"}, "--effort"),
         ({"compact_percent": 80}, "--compact"),
         ({"plugin_state": {"example": {"value": 1}}}, "plugin"),

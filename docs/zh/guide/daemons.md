@@ -97,10 +97,22 @@ zettcode daemon spawn --resume <id>
 Codex daemon 支持 macOS 和 Linux。Windows 还不能保证停止 daemon 时一并关闭其 Codex 进程，暂不支持此用法。
 
 沿用[终端 Codex](./models#use-codex-in-the-terminal)的凭据。不传 `--model` 时用 Codex 的默认模型；
-要指定模型，请传不带 `codex:` 前缀的模型 ID。`read-only` 是默认且唯一的模式：允许沙箱内普通读取，
-不允许写入、沙箱内联网或权限升级。它不是 Claude Code 的 Auto，也不是 ZettCode 的 `deny`。
-Codex daemon 通过 broker 接收文本，在一对一聊天里照常回复。`followup` 会排队；`steer` 会先中断当前轮，
-待其结束后再处理新消息。
+要指定模型，请传不带 `codex:` 前缀的模型 ID。默认的 `read-only` 允许沙箱内普通读取，不允许写入、沙箱内联网或权限升级。
+它不是 Claude Code 的 Auto，也不是 ZettCode 的 `deny`。Codex daemon 通过 broker 接收文本，在一对一聊天里回复。
+`followup` 会排队；`steer` 会先中断当前轮，待其结束后再处理新消息。
+
+要允许普通的工作区编辑，并人工审核 Codex 原生的命令权限请求，需显式指定 `--permission workspace-write`。符合条件的命令会出现在
+[收件箱](#daemon-choices)里。选 **Allow once** 只允许所显示的完整命令在所显示的工作目录中脱离正常沙箱运行一次；沙箱内的普通操作
+不需要审批。沙箱内联网仍关闭；额外权限、持久规则、网络授权和文件变更审批不会当作一次性请求提交给你。
+生效的 Codex 配置层里有 `.rules` 文件时，daemon 会拒绝以 `workspace-write` 启动，以免已有规则绕过人工审批。请使用不带规则的
+Codex 配置；ZettCode 不会改动已有规则。
+
+`--collaboration-mode plan` 与沙箱级别独立。即使使用 `read-only`，Plan 中原生的非秘密、阻塞式问题也会进入[收件箱](#daemon-choices)。
+Default 不开启实验性的问答功能。停止后恢复可修改这两项设置；不传参数则保留记录中的值。
+
+```sh
+zettcode daemon spawn --harness codex --permission workspace-write --collaboration-mode plan
+```
 
 你也可以让新建的 Codex daemon 主动向 `@session` 或 `#group` 发消息。它以自己的会话身份调用 `list_sessions`、
 `list_groups` 和 `send_message`。群发前，先通过网关或已有成员把它加入群；它只能向自己所在的群发消息。
@@ -112,8 +124,7 @@ Codex daemon 通过 broker 接收文本，在一对一聊天里照常回复。`f
 
 ### 在收件箱里询问实时选项 {#daemon-choices}
 
-ZettCode daemon 调用 `ask_user`，或 Claude Code daemon 调用内置的 `AskUserQuestion` 时，可以在连接到同一会话 broker
-的任一 ZettCode 终端打开 `/inbox`。启用了会话消息的普通 `zettcode` 交互终端默认与 daemon 使用同一个账号下的 broker，
+ZettCode、Claude Code 或 Plan 模式下的 Codex daemon 提出实时问题时，可以在连接到同一会话 broker 的任一 ZettCode 终端打开 `/inbox`。启用了会话消息的普通 `zettcode` 交互终端默认与 daemon 使用同一个账号下的 broker，
 即使工作目录不同也一样。如果设置了 `ZETTCODE_BROKER_DIR`（例如为了隔离 tmux 里的测试），两个进程必须使用同一个值；
 连到另一个 broker 的终端看不到请求。
 

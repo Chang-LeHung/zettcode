@@ -558,10 +558,10 @@ The MODEL/CTX/CACHE columns are scoped to the terminal Hub; the SDK HTTP API and
 
 The default Codex harness registration loads only metadata. Its catalog uses the pinned bundled App Server and
 only requests `model/list`; an unsolicited server request aborts the probe. The terminal selects a discovered
-`codex:<model>` and saves its vendor handle separately. The daemon's only mode is `read-only`, including by default.
-Both routes opt in to vendor-managed read-only tools with sandbox network access off and no escalation. That is
-**not** no-tools, workspace-only reads, or a sandbox for the App Server process itself. Neither route offers
-interactive approvals/questions or image prompts. Foreground Codex has no host tools.
+`codex:<model>` and saves its vendor handle separately. Foreground Codex remains text-only and read-only with no
+host tools or interactions. The daemon defaults to `read-only` and Default mode; `workspace-write` and Plan are
+independent opt-ins preserved on resume. Both sandboxes use vendor-managed tools and disable sandbox network access.
+That is **not** no-tools, workspace-only reads, or a sandbox for the App Server process itself.
 
 Only a new daemon thread registers `list_sessions`, `list_groups`, and `send_message` through App Server stdio.
 0.174.0 restores the definitions from its rollout; the local daemon journal binds the callback opt-in to the same
@@ -573,8 +573,11 @@ protocol/tool payloads. This is not filesystem read isolation: the existing Code
 files such as the broker's discovery file. See `test_lifecycle.py::test_daemon_tools_are_exactly_scoped_and_not_replayed`
 and `test_codex_e2e.py::test_cli_detached_codex_daemon_interrupt_stop_and_resume`.
 
-The adapter checks integration config before opening, checks the returned thread policy and workspace, and sends
-read-only/no-escalation policy on every turn. The pinned 0.174.0 App Server merges MCP tables; an empty override
+The adapter checks integration config before opening, verifies the returned thread policy and workspace, and repeats
+that policy on every turn. `read-only` uses `never`; `workspace-write` uses `on-request` and reviewer `user`, with
+no extra roots or implicit temp grants. For workspace-write, both configuration views must report their active layers;
+existing `.rules` in the active user, system or project layers are refused rather than inherited. The pinned 0.174.0
+App Server merges MCP tables; an empty override
 cannot remove inherited servers. A threadless `config/read` inspects global and workspace config, then the adapter
 relaunches with explicit per-server disables if needed. Both views must confirm the disables before start or
 resume; missing/malformed evidence and unexpected or still-enabled servers fail closed. Managed feature pins
@@ -592,6 +595,11 @@ custom handler. Each known escalation request has a protocol-shaped negative res
 result (credential refresh, attestation, unknown/malformed methods) are not answered with a fabricated success:
 the SDK callback cannot emit a JSON-RPC error, so the adapter poisons and closes the connection instead. Recheck
 these pinned SDK transport assumptions on upgrade. The fake tests prove wire behavior, not vendor sandbox enforcement.
+
+| Invariant | Status | Test |
+| --- | --- | --- |
+| Workspace-write and Plan are independent of each other and never inferred on legacy resume. The workspace-write sandbox is checked before use. A once-only approval requires the native local command callback and a matching live `item/started` with identical command and cwd; only the vendor's literal `accept` is sent. File, network and permission grants, persistent decisions, unknown scope and mismatched items are never surfaced as once-only. | done | SDK `test_daemon.py::test_external_spawn_and_resume_keep_the_harness_and_mode`, `test_external_history.py::test_interactive_daemon_modes_and_exact_resume`; Codex `test_lifecycle.py::test_workspace_write_reviews_only_one_literal_command`, `test_workspace_write_refuses_extra_roots`, `test_workspace_write_refuses_rules_and_missing_layer_evidence`, `test_bundled_runtime.py::test_pinned_runtime_refuses_inherited_execpolicy_allow` |
+| Only blocking non-secret Plan questions reach the Inbox; no partial answer is returned. Human review never blocks the stdio reader. The pending reply is bound to the active item, turn, thread and wire request ID; vendor withdrawal, item/turn completion, interrupt and stream loss retire it. A late answer cannot reply to the next turn. | done | `test_lifecycle.py::test_plan_routes_only_nonsecret_blocking_questions`, `test_plan_withdrawal_cancels_pending_review_without_stale_reply`, `test_interrupt_declines_the_pending_command_before_next_turn`; SDK `test_external_history.py::test_codex_host_revokes_an_answer_after_broker_return_before_commit` |
 
 **Done:** `test_catalog.py::test_codex_registration_loads_the_lazy_catalog_without_loading_the_vendor_sdk`,
 `test_catalog.py::test_discovery_pages_and_filters_catalog_without_opening_a_thread`,

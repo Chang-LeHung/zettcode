@@ -111,10 +111,26 @@ Codex daemons are supported on macOS and Linux. Windows terminal Codex is separa
 cannot yet guarantee that its Codex process is cleaned up.
 
 Use the same Codex credentials as for [terminal Codex](./models#use-codex-in-the-terminal). Omit `--model`
-for Codex's default or pass a Codex model ID with no `codex:` prefix. `read-only` is the default and only
-Codex mode. It allows ordinary sandboxed reads, not writes, sandbox network access, or escalation. It is
-not Claude Code Auto or ZettCode's `deny`. The daemon accepts text over the broker and replies normally in its
-one-to-one chat. `followup` queues; `steer` interrupts the active turn and waits for it to end before running the next one.
+for Codex's default or pass a Codex model ID with no `codex:` prefix. `read-only` is the default: it allows ordinary
+sandboxed reads, not writes, sandbox network access, or escalation. It is not Claude Code Auto or ZettCode's `deny`.
+The daemon accepts text over the broker and replies in its one-to-one chat. `followup` queues; `steer` interrupts
+an active turn and waits for it to end before starting the next one.
+
+To allow ordinary workspace edits and review Codex's native command escalations, explicitly opt in to
+`--permission workspace-write`. Codex sends eligible commands to [the Inbox](#daemon-choices) for review. **Allow once**
+runs the exact displayed command in its displayed directory outside the normal sandbox; ordinary sandboxed actions
+need no approval. Sandbox network access stays off. Requests for extra permissions, persistent rules, network
+access, or file-change approval are not offered as one-time approvals. The daemon refuses to open in `workspace-write`
+if an active Codex configuration layer has `.rules` files, which could otherwise bypass review. Use a rules-free
+Codex configuration for this mode; ZettCode does not modify your existing rules.
+
+`--collaboration-mode plan` is independent of the sandbox. It sends Codex's native non-secret, blocking questions to
+[the Inbox](#daemon-choices), even with `read-only`. Default mode does not enable the experimental Default-mode
+question tool. Stop and resume to change either setting; omitted settings keep their saved values.
+
+```sh
+zettcode daemon spawn --harness codex --permission workspace-write --collaboration-mode plan
+```
 
 In a new Codex daemon, you can also ask Codex to send a message to `@session` or `#group`. It can call
 `list_sessions`, `list_groups`, and `send_message` as the daemon's own session. It can write only to a group it
@@ -128,8 +144,8 @@ used before messaging was introduced resumes without these tools; start a new da
 
 ### Ask for a live inbox choice {#daemon-choices}
 
-When a ZettCode daemon uses `ask_user` or a Claude Code daemon uses its built-in `AskUserQuestion`, open `/inbox` in
-any ZettCode terminal connected to the same session broker. An ordinary interactive `zettcode` terminal with messaging
+For a live question from ZettCode, Claude Code, or Codex in Plan mode, open `/inbox` in any ZettCode terminal
+connected to the same session broker. An ordinary interactive `zettcode` terminal with messaging
 enabled uses the same per-user broker as the daemon by default, even in a different workspace. If you set
 `ZETTCODE_BROKER_DIR` (for example, to isolate a test in tmux), use the same value for both processes; a terminal on
 another broker cannot see the request.

@@ -88,7 +88,19 @@ def _descriptor_matches(descriptor: HarnessDescriptor, name: str) -> bool:
         or type(capabilities.select_model) is not bool
         or type(capabilities.operator_approval) is not bool
         or type(capabilities.user_questions) is not bool
-        or type(capabilities.daemon_read_only) is not bool
+        or any(
+            type(flag) is not bool
+            for flag in (
+                capabilities.daemon_read_only,
+                capabilities.daemon_workspace_write,
+                capabilities.daemon_plan,
+                capabilities.daemon_messaging,
+                capabilities.text_only,
+                capabilities.daemon_posix_only,
+                capabilities.resume_after_first_turn,
+                capabilities.foreground_interrupt,
+            )
+        )
         or (capabilities.interrupt_timeout is not None and not _positive_timeout(capabilities.interrupt_timeout))
         or (
             capabilities.foreground_approval is not None

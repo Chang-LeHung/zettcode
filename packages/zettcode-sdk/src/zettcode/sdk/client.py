@@ -25,7 +25,7 @@ from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import TracebackType
-from typing import TYPE_CHECKING, Any, TypeVar, cast
+from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 from zettcode.modes import MODE_FOLLOWUP, MODE_STEER
 from zettcode.wire import HARNESS_ZETTCODE
@@ -761,13 +761,16 @@ class Client:
         title: str | None = None,
         permission: str | None = None,
         system_prompt: str | None = None,
+        harness: str | None = None,
+        collaboration_mode: Literal["default", "plan"] | None = None,
     ) -> DaemonInfo:
         """Spawn from this active client, inheriting its plugins and current shell policy.
 
         An omitted permission keeps a recorded daemon's saved level. Without a record, it uses the current policy,
         with ``ask`` mapped to ``deny`` so a live inbox is not required. Trusted callers may explicitly choose
         another level, including ``ask`` for live inbox approvals. Model and effort keep the module helper's
-        defaults; the workspace defaults to this one.
+        defaults; the workspace defaults to this one. ``harness`` and ``collaboration_mode`` are forwarded to
+        the module helper; omitting them preserves the saved values on resume.
         """
         from .daemons import spawn_daemon
 
@@ -781,6 +784,8 @@ class Client:
             name=name,
             title=title,
             permission=permission,
+            collaboration_mode=collaboration_mode,
+            harness=harness,
             system_prompt=system_prompt,
             plugin_state=self._export_daemon_state(),
             _inherited_permission=inherited,
