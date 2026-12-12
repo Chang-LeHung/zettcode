@@ -486,6 +486,10 @@ def test_real_failed_resume_restores_sole_descriptor(tmp_path, monkeypatch, fail
     )
     with pytest.raises(SpawnFailed):
         Daemons(registry).start(tmp_path, resume="saved")
+    if failure == "removed":
+        # No ownership remains after removal; failed-start cleanup must not undo an explicit kill.
+        assert not record.folder.exists()
+        record.save(state)
     assert State.load(record.folder) == state
     assert not record.beating()
     assert registry.find("saved").state.plugin_state == state.plugin_state

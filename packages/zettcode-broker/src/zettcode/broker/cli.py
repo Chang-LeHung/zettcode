@@ -36,6 +36,10 @@ START_WAIT = 8.0
 POLL = 0.05
 
 
+class CompanionStopFailed(RuntimeError):
+    """A companion could not be stopped; leave the broker up and restore those already stopped."""
+
+
 class Companions(ABC):
     """Processes that live on the broker and cannot survive its being replaced, which a restart has to deal with.
 
@@ -215,8 +219,12 @@ def restart(
     if companions is not None and running_now and not _agreed(running_now, assume_yes, ask, interactive):
         return EXIT_FAILED
     if companions is not None and running_now:
-        for line in companions.stop():
-            print(line)
+        try:
+            for line in companions.stop():
+                print(line)
+        except CompanionStopFailed as error:
+            print(f"not restarting the broker: {error}", file=sys.stderr)
+            return _bring_back(companions, running_now, EXIT_FAILED)
     if running(directory) and stop(directory) != EXIT_OK:
         # The broker is still the old one, so what was stopped for it is brought back rather than left off.
         return _bring_back(companions, running_now, EXIT_FAILED)

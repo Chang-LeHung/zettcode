@@ -346,6 +346,54 @@ async def test_second_start_cannot_replace_the_starting_owner(options):
         first.mark("starting", starting=True)
 
 
+def test_external_resume_inherits_the_latest_stopped_title_at_claim(options):
+    from zettcode.daemon.process import Daemons, UpdateFailed
+    from zettcode.daemon.state import Record
+
+    first = external.ExternalDaemon(options, SESSION_ID, ClaudeHarness())
+    first.mark("starting", starting=True)
+    first.record.end_beat()
+    resumed = external.ExternalDaemon(
+        replace(options, session=SESSION_ID, token="new", title=None), SESSION_ID, ClaudeHarness()
+    )
+    daemons = Daemons()
+    stopped = Record(first.record.folder)
+    daemons.update(stopped, title="New stopped title")
+    resumed.mark("starting", starting=True)
+    assert resumed.record.state.title == resumed.broker.title == "New stopped title"
+    with pytest.raises(UpdateFailed, match="changed owners"):
+        daemons.update(stopped, title="Too late")
+
+
+@pytest.mark.parametrize("remove", [False, True])
+def test_external_claim_refuses_a_removed_or_superseded_companion(options, remove):
+    first = external.ExternalDaemon(options, SESSION_ID, ClaudeHarness())
+    first.mark("starting", starting=True)
+    first.record.end_beat()
+    before = first.record.state
+    resumed = external.ExternalDaemon(
+        replace(
+            options,
+            session=SESSION_ID,
+            token="replacement",
+            expected_stopped_token=before.token,
+            expected_permission_revision=before.permission_revision,
+        ),
+        SESSION_ID,
+        ClaudeHarness(),
+    )
+    if remove:
+        with first.record.editing():
+            first.record.remove()
+    else:
+        first.record.change(lambda current: replace(current, permission="deny", permission_revision="newer"))
+    with pytest.raises(RuntimeError, match="removed or replaced|another permission update"):
+        resumed.mark("starting", starting=True)
+    assert not resumed.record.beating()
+    current = State.load(resumed.record.folder)
+    assert current is None if remove else current.permission_revision == "newer"
+
+
 async def test_sdk_connect_failure_does_not_accept_messages(options, monkeypatch):
     harness = ClaudeHarness()
     daemon = external.ExternalDaemon(options, SESSION_ID, harness)

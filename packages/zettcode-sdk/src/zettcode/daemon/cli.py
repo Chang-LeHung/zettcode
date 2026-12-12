@@ -212,8 +212,8 @@ def _build_parser(
         "update",
         help="change what is recorded about a daemon: its label, or its session's name",
         description=(
-            "Change a daemon's label, and name its session. A running daemon's session is its own, so `--title` is "
-            "refused while it runs — stop it first; `--name` may be changed at any time."
+            "Change a daemon's label or title. A running ZettCode daemon applies `--title` without interrupting "
+            "its turn; for an external harness, stop the daemon first. `--name` may be changed at any time."
         ),
     )
     update.add_argument("session", metavar="SESSION", help="the session id `daemon list` shows")
@@ -286,6 +286,8 @@ def _build_parser(
         description="Run one daemon in this process. `spawn` starts it detached, with the arguments below.",
     )
     run.add_argument("--token", required=True, help=argparse.SUPPRESS)
+    run.add_argument("--expected-stopped-token", default=None, help=argparse.SUPPRESS)
+    run.add_argument("--expected-permission-revision", default=None, help=argparse.SUPPRESS)
     run.add_argument("--workspace", required=True, type=Path, help=argparse.SUPPRESS)
     run.add_argument("--session", default=None, help=argparse.SUPPRESS)
     run.add_argument("--model", default=None, help=argparse.SUPPRESS)
@@ -574,7 +576,7 @@ def _models(workspace: Path, as_json: bool) -> int:
 
 def _kill(sessions: Sequence[str], as_json: bool, *, force: bool = False, keep: bool = False) -> int:
     """Stop each daemon named (and remove its record unless ``keep``); report one line per session."""
-    from .process import Daemons, StillWorking
+    from .process import Daemons, StillWorking, UpdateFailed
     from .state import Registry
 
     registry = Registry()
@@ -589,7 +591,7 @@ def _kill(sessions: Sequence[str], as_json: bool, *, force: bool = False, keep: 
             continue
         try:
             outcomes.append({"session": session, "result": daemons.stop(record, force=force, keep=keep)})
-        except StillWorking as error:
+        except (StillWorking, UpdateFailed) as error:
             failed = True
             outcomes.append({"session": session, "result": f"not stopped: {error}"})
     return _report(outcomes, as_json, failed)
@@ -780,6 +782,8 @@ def _run(args: argparse.Namespace) -> int:
         plugin_state=_plugin_state(),
         parent_session_id=args.parent_session_id,
         compact_percent=args.compact,
+        expected_stopped_token=args.expected_stopped_token,
+        expected_permission_revision=args.expected_permission_revision,
     )
     try:
         return asyncio.run(serve(options))

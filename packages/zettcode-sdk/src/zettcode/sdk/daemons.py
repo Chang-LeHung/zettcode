@@ -390,7 +390,7 @@ async def stop_daemon(session_id: str, *, force: bool = False, keep: bool = Fals
         SessionNotFoundError: No daemon has that session.
         ConfigurationError: It is working on a turn and ``force`` was not given.
     """
-    from zettcode.daemon.process import Daemons, StillWorking
+    from zettcode.daemon.process import Daemons, StillWorking, UpdateFailed
     from zettcode.daemon.state import Registry
 
     registry = Registry()
@@ -399,7 +399,7 @@ async def stop_daemon(session_id: str, *, force: bool = False, keep: bool = Fals
         raise SessionNotFoundError(f"No daemon runs session {session_id!r}")
     try:
         return await asyncio.to_thread(lambda: Daemons(registry).stop(record, force=force, keep=keep))
-    except StillWorking as error:
+    except (StillWorking, UpdateFailed) as error:
         raise ConfigurationError(str(error)) from error
 
 
@@ -434,12 +434,12 @@ async def update_daemon(
 ) -> DaemonInfo:
     """Change what is recorded about a daemon: its session's name, its own label, or what it runs on.
 
-    The label may be changed while the daemon runs; it keeps what a reader put there. The title is the session's,
-    and a session is written to only by the process holding its lock, so naming one waits until the daemon is
-    stopped (a running daemon names its own session from the first answer, and ``name_it`` costs nothing once it
-    has one). A model or an effort is a request the running daemon puts in force before its next turn; a daemon
-    that is not running cannot be moved to another model. A permission is a restart, not a request: the level is
-    handed to the process when it starts, so a running daemon is stopped and started again on the same session —
+    The label may be changed while the daemon runs. A live ZettCode daemon saves its own session title without
+    interrupting a turn, and this call waits briefly for confirmation from that process. For a stopped external
+    daemon, only the local display title changes; live title edits are not supported. A model or an effort is a
+    request the running daemon puts in force before its next turn; a daemon that is not running cannot be moved
+    to another model. A permission is a restart, not a request: the level is handed to the process when it starts,
+    so a running daemon is stopped and started again on the same session —
     the conversation survives, a turn in flight does not, and a daemon in the middle of one is refused.
 
     Args:
@@ -452,9 +452,8 @@ async def update_daemon(
 
     Raises:
         SessionNotFoundError: No daemon has that session.
-        ConfigurationError: The daemon still runs, its session is open in another process, the title is blank or
-            too long, the model or effort is not one this machine has configured, or the permission is not one of
-            :data:`PERMISSIONS`.
+        ConfigurationError: The title update is unsupported, invalid or not confirmed, the session is open in
+            another process, the model or effort is not configured, or the permission cannot be changed.
     """
     from zettcode.daemon.process import Daemons, UpdateFailed
     from zettcode.daemon.state import Registry

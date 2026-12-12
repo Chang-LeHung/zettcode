@@ -5,9 +5,9 @@ own transcript. This module owns the process record, not the conversation:
 
     ~/.zettcode/daemon/<workspace path, levels joined with ->/
     ├── workspace.txt                 <- the path the folder belongs to, as the session store writes it
+    ├── .locks/<session-id>/state.lock <- protects the descriptor even across removal
     └── <session-id>/
         ├── state.json                <- pid, status, model, effort, when it started (see :class:`State`)
-        ├── state.lock                <- held while state.json is read and written, so two writers do not clobber
         ├── heartbeat                 <- touched every few seconds: a pid that lives but has stopped working
         └── log                       <- what the daemon had to say: a failed turn, a refused message
 
@@ -23,6 +23,7 @@ import math
 import os
 import shutil
 import time
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -33,7 +34,7 @@ from zettcode.wire import HARNESS_CLAUDE_CODE, HARNESS_ZETTCODE, cache_hit_fract
 from . import PERMISSIONS
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
-    from collections.abc import Callable
+    from collections.abc import Callable, Iterator
 
 #: Bumped when the meaning of a field changes, so a file written by another version is not trusted blindly.
 PROTOCOL = 1
@@ -105,6 +106,30 @@ def _windows_pid_runs(pid: int) -> bool:  # pragma: no cover - exercised on Wind
 
 
 @dataclass(frozen=True, slots=True)
+class TitleUpdate:
+    """A single local request, held until the caller reads its acknowledgement or its deadline passes."""
+
+    id: str
+    title: str
+    # Shared monotonic clock of the local machine, in seconds. A restart never inherits this request.
+    deadline: float
+    done: bool = False
+    error: str | None = None
+
+    def __post_init__(self) -> None:
+        if (
+            not isinstance(self.id, str)
+            or not self.id
+            or not isinstance(self.title, str)
+            or type(self.deadline) not in (int, float)
+            or not math.isfinite(self.deadline)
+            or type(self.done) is not bool
+            or (self.error is not None and not isinstance(self.error, str))
+        ):
+            raise ValueError("invalid daemon title request")
+
+
+@dataclass(frozen=True, slots=True)
 class State:
     """What one daemon says about itself, as its ``state.json`` holds it.
 
@@ -172,6 +197,15 @@ class State:
     #: The harness that owns the conversation. Older records are ZettCode sessions.
     harness: str = "zettcode"
     cache_hit_rate: float | None = None
+    #: Only a daemon that runs the title request handler advertises it.
+    live_title: bool = False
+    title_update: TitleUpdate | None = None
+    #: Identifies the last permission write, even when two writes chose the same level.
+    permission_revision: str = ""
+
+    def same_owner(self, other: State) -> bool:
+        """Check the identity of a daemon launch, not the status or fields it last wrote."""
+        return (self.session_id, self.token, self.pid) == (other.session_id, other.token, other.pid)
 
     @classmethod
     def load(cls, folder: Path) -> State | None:
@@ -187,7 +221,14 @@ class State:
             if not isinstance(data, dict) or type(data.get("protocol")) is not int or data["protocol"] != PROTOCOL:
                 return None
             known = {item.name for item in fields(cls)}
+            if data.get("title_update") is not None:
+                request = data["title_update"]
+                if not isinstance(request, dict):
+                    return None
+                data["title_update"] = TitleUpdate(**request)
             state = cls(**{key: value for key, value in data.items() if key in known})
+            if type(state.live_title) is not bool or not isinstance(state.permission_revision, str):
+                return None
             strings = ("session_id", "workspace", "status", "token")
             if any(not isinstance(getattr(state, key), str) or not getattr(state, key) for key in strings):
                 return None
@@ -273,6 +314,7 @@ class Record:
         self.folder = folder
         self.state: State | None = State.load(folder)
         self.alive = self._alive()
+        self._legacy_lock: SingletonLock | None = None
 
     def __repr__(self) -> str:  # pragma: no cover - debugging only
         return f"Record({str(self.folder)!r}, {self.status})"
@@ -353,24 +395,47 @@ class Record:
             wait: Seconds to wait for the lock. A caller on an event loop passes ``0`` and takes a failure for an
                 answer, rather than blocking the loop on a lock another process holds for a moment.
         """
-        lock = SingletonLock(self.folder / STATE_LOCK)
+        with self.editing(wait=wait) as current:
+            state = produce(current)
+            self.save(state)
+            return state
+
+    @contextmanager
+    def editing(self, *, wait: float = STATE_LOCK_WAIT, allow_malformed: bool = False) -> Iterator[State | None]:
+        """Hold the state lock across an owner-only edit of both the session and its daemon record."""
+        lock = self._state_lock()
         if not lock.acquire(wait=wait):
             raise OSError("another process is writing the daemon's state")
+        legacy = SingletonLock(self.folder / STATE_LOCK)
         try:
+            # Older processes take only the in-record lock. Always take it second, including on new records.
+            if self.folder.exists() and not legacy.acquire(wait=wait):
+                raise OSError("another process is writing the daemon's state")
             current = State.load(self.folder)
-            if current is None:
+            if current is None and not allow_malformed:
                 try:
                     (self.folder / STATE_FILE).stat()
                 except FileNotFoundError:
                     pass
                 else:
                     raise OSError("the daemon state is malformed; refusing to overwrite its saved descriptor")
-            state = produce(current)
-            state.save(self.folder)
-            self.state = state
-            return state
+            self._legacy_lock = legacy
+            yield current
         finally:
+            self._legacy_lock = None
+            legacy.release()
             lock.release()
+
+    def _state_lock(self) -> SingletonLock:
+        # Unlike the record itself, this pathname is not removed at shutdown. Otherwise a concurrent claim
+        # could open a new inode while a remover still holds the old inode (or fail to unlink it on Windows).
+        return SingletonLock(self.folder.parent / ".locks" / self.folder.name / STATE_LOCK)
+
+    def startup_backup(self, token: str) -> Path:
+        """Locate this launch's rollback descriptor outside the record it may displace."""
+        from hashlib import sha256
+
+        return self.folder.parent / ".spawn" / sha256(token.encode()).hexdigest()
 
     def beat(self) -> None:
         """Write the heartbeat: proof that this process is still doing its rounds."""
@@ -393,15 +458,12 @@ class Record:
 
     def end_owned_beat(self, token: str) -> None:
         """Clear this process's heartbeat without racing a new owner of the record."""
-        lock = SingletonLock(self.folder / STATE_LOCK)
-        if not lock.acquire(wait=STATE_LOCK_WAIT):
-            return
         try:
-            current = State.load(self.folder)
-            if current is not None and current.token == token:
-                self.end_beat()
-        finally:
-            lock.release()
+            with self.editing() as current:
+                if current is not None and current.token == token:
+                    self.end_beat()
+        except OSError:
+            return
 
     def beating(self) -> bool:
         """Return whether a heartbeat file is there to be read, whatever its age."""
@@ -417,7 +479,11 @@ class Record:
             pass
 
     def remove(self) -> None:
-        """Remove this record and the folder it lives in, leaving its session where it is."""
+        """Remove this record and its folder; callers in production hold the stable lock."""
+        if self._legacy_lock is not None:
+            # Windows cannot remove an open lock file. The stable lock still excludes new writers;
+            # only remove records whose owning legacy process has already stopped (or is itself removing).
+            self._legacy_lock.release()
         shutil.rmtree(self.folder, ignore_errors=True)
         parent = self.folder.parent
         try:

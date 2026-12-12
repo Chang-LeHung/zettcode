@@ -16,7 +16,7 @@ from zettcode.daemon import process
 from zettcode.daemon.cli import daemon_program
 from zettcode.daemon.run import Inbox, Options, _client
 from zettcode.daemon.state import Record, Registry, State
-from zettcode.sdk.types import IncomingMessage, Receipt
+from zettcode.sdk.types import IncomingMessage
 
 MODEL = '[[models]]\nmodel = "fake"\ntoken = "t"\n'
 
@@ -66,6 +66,7 @@ async def test_native_question_uses_registered_broker_for_answer_and_decline(hom
     owner.set_session(session("native"))
     client = SimpleNamespace(session=SimpleNamespace(id="native"), _link=SimpleNamespace(client=owner))
     daemon = Daemon(client, Options(workspace=home, token="test"))
+    daemon.record.save(replace(state_for(home), session_id="native", token="test"))
     replies = []
     seen = []
     await owner.start()
@@ -138,6 +139,228 @@ async def test_native_question_uses_registered_broker_for_answer_and_decline(hom
         await reader.close()
         await owner.close()
         await host.stop()
+
+
+async def test_live_title_keeps_the_active_turn_and_updates_record_storage_and_roster(home, monkeypatch, capsys):
+    from broker_helpers import eventually
+    from sdk_helpers import ScriptedModel, wire
+    from zettcode.broker.protocol import SessionUpdate
+    from zettcode.broker.roster import Roster
+    from zettcode.daemon import run
+    from zettcode.engine.storage import SessionLocks, SessionStore
+    from zettcode.sdk.daemons import list_daemons, update_daemon
+
+    roster = Roster()
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def reply(_request):
+        entered.set()
+        await release.wait()
+        return "first answer"
+
+    model = wire(monkeypatch, ScriptedModel(reply, "queued answer"))
+    monkeypatch.setattr(run, "BEAT_SECONDS", 0.02)
+    monkeypatch.setattr(run, "_stop_on_signals", lambda event: None)
+    options = Options(workspace=home, token="test-owner", permission="deny")
+    async with _client(options) as client:
+        daemon = run.Daemon(client, options)
+        session_id = client.session.id
+        link = client._link.client
+
+        async def tell(line):
+            if line["op"] == "session":
+                roster.set(1, SessionUpdate.parse(line))
+            return {}
+
+        async def start():
+            link._connected = True
+            link._schedule_push()
+
+        monkeypatch.setattr(link, "start", start)
+        monkeypatch.setattr(link, "_tell", tell)
+        worker = asyncio.create_task(daemon.serve())
+        try:
+            await eventually(lambda: roster.owner_of(session_id) is not None)
+            assert daemon.take(replace(message("first prompt"), direct=True)).accepted
+            await asyncio.wait_for(entered.wait(), 2)
+            before = Record(daemon.record.folder).state
+            assert before.status == "working"
+            assert daemon.take(replace(message("queued prompt"), direct=True)).disposition == "queued"
+
+            assert (
+                await asyncio.to_thread(
+                    daemon_program, ["update", session_id, "--title", "  Parser review  ", "--json"]
+                )
+                == 0
+            )
+            shown = json.loads(capsys.readouterr().out)
+            assert shown["title"] == "Parser review" and shown["status"] == "working"
+            after = Record(daemon.record.folder).state
+            assert after.same_owner(before) and after.started_at == before.started_at
+            assert after.work_started_at == before.work_started_at and after.permission == "deny"
+            assert any(entry.title == "Parser review" for entry in list_daemons())
+            store = SessionStore(workspace=home)
+            assert store.session_title(session_id) == "Parser review"
+            assert not SessionLocks(store.session_dir).claim(session_id), "the original owner still holds the lock"
+            peer = await eventually(lambda: next((p for p in roster.snapshot() if p.title == "Parser review"), None))
+            assert (peer.session_id, peer.handle, peer.status) == (session_id, "parser-review", "working")
+
+            link._drop()
+            updated = await update_daemon(session_id, title="Offline edit")
+            assert updated.title == "Offline edit" and updated.status == "working"
+            assert link.session.title == "Offline edit" and roster.of(1).title == "Parser review"
+            await start()  # Reconnect sends the description queued while offline.
+            await eventually(lambda: roster.of(1).title == "Offline edit")
+            assert client.busy and daemon.inbox.waiting == 1 and len(model.requests) == 1
+        finally:
+            release.set()
+            try:
+                await eventually(lambda: not daemon.inbox.busy)
+            finally:
+                daemon.stopping.set()
+                await asyncio.wait_for(worker, 2)
+        assert [item.text for item in await client.session.history() if item.role == "assistant"] == [
+            "first answer",
+            "queued answer",
+        ]
+        assert client.session.title == "Offline edit"
+        assert Record(daemon.record.folder).state.title == "Offline edit"
+
+
+async def test_live_title_reports_a_storage_failure_and_does_not_replace_the_title(home, monkeypatch):
+    from broker_helpers import eventually
+    from zettcode.daemon.run import Daemon
+    from zettcode.engine.storage import store
+    from zettcode.sdk.daemons import update_daemon
+    from zettcode.sdk.errors import ConfigurationError
+
+    options = Options(workspace=home, token="test-owner", permission="deny")
+    async with _client(options) as client:
+        await client.session.rename("Original")
+        daemon = Daemon(client, options)
+        await daemon.mark("starting")
+        await daemon.mark("idle")
+        monkeypatch.setattr(store, "write_session_metadata", lambda path, metadata: False)
+
+        caller = asyncio.create_task(update_daemon(client.session.id, title="Cannot save", name="Reader"))
+        await eventually(lambda: State.load(daemon.record.folder).title_update is not None)
+        await daemon._apply_title()
+        with pytest.raises(ConfigurationError, match="could not write the session title.*other changes were written"):
+            await caller
+        saved = State.load(daemon.record.folder)
+        assert saved.title == client.session.title == "Original"
+        assert saved.name == "Reader" and saved.title_update is None
+
+
+async def test_live_title_retries_a_failed_acknowledgement_without_renaming_twice(home, monkeypatch):
+    from broker_helpers import eventually
+    from zettcode.daemon.run import Daemon
+    from zettcode.sdk.daemons import update_daemon
+
+    options = Options(workspace=home, token="test-owner", permission="deny")
+    async with _client(options) as client:
+        daemon = Daemon(client, options)
+        await daemon.mark("starting")
+        await daemon.mark("idle")
+        caller = asyncio.create_task(update_daemon(client.session.id, title="New title"))
+        await eventually(lambda: State.load(daemon.record.folder).title_update is not None)
+        with monkeypatch.context() as patch:
+
+            def unwritable(state):
+                raise OSError("record is unwritable")
+
+            patch.setattr(daemon.record, "save", unwritable)
+            await daemon._apply_title()
+        assert client.session.title == "New title" and not caller.done()
+
+        async def unexpected_rename(title):
+            pytest.fail("the acknowledgement retry repeated the rename")
+
+        monkeypatch.setattr(client.session, "rename", unexpected_rename)
+        await daemon._apply_title()
+        assert (await caller).title == "New title"
+
+
+async def test_live_title_rejects_a_concurrent_edit_and_never_applies_an_expired_request(home, monkeypatch):
+    from broker_helpers import eventually
+    from zettcode.daemon.run import Daemon
+    from zettcode.sdk.daemons import update_daemon
+    from zettcode.sdk.errors import ConfigurationError
+
+    options = Options(workspace=home, token="test-owner", permission="deny")
+    async with _client(options) as client:
+        await client.session.rename("Original")
+        daemon = Daemon(client, options)
+        await daemon.mark("starting")
+        await daemon.mark("idle")
+        session_id = client.session.id
+        monkeypatch.setattr(process, "TITLE_SECONDS", 0.5)
+        caller = asyncio.create_task(update_daemon(session_id, title="Expires"))
+        await eventually(lambda: State.load(daemon.record.folder).title_update is not None)
+        with pytest.raises(ConfigurationError, match="another title update is in progress"):
+            await update_daemon(session_id, title="Competing")
+        with pytest.raises(ConfigurationError, match="did not confirm the title update in time"):
+            await caller
+        await daemon._apply_title()
+        assert client.session.title == "Original"
+
+        monkeypatch.setattr(process, "TITLE_SECONDS", 5)
+        caller = asyncio.create_task(update_daemon(session_id, title="Fresh edit"))
+        await eventually(lambda: State.load(daemon.record.folder).title_update.title == "Fresh edit")
+        await daemon.mark("working")  # A status write retains the pending request.
+        await daemon._apply_title()
+        await daemon.mark("idle")  # And another retains its acknowledgement.
+        assert (await caller).title == client.session.title == "Fresh edit"
+
+
+async def test_stop_withdraws_a_live_title_even_if_a_turn_is_marking_its_status(home, monkeypatch):
+    from broker_helpers import eventually
+    from zettcode.daemon.run import Daemon
+    from zettcode.sdk.daemons import update_daemon
+    from zettcode.sdk.errors import ConfigurationError
+
+    options = Options(workspace=home, token="test-owner", permission="deny")
+    async with _client(options) as client:
+        await client.session.rename("Original")
+        daemon = Daemon(client, options)
+        await daemon.mark("starting")
+        await daemon.mark("idle")
+        caller = asyncio.create_task(update_daemon(client.session.id, title="Too late"))
+        await eventually(lambda: State.load(daemon.record.folder).title_update is not None)
+        # Stage the stop and let the owner reach a status mark before it sees the signal.
+        monkeypatch.setattr(process, "_signal", lambda pid, sig: True)
+        running = Record(daemon.record.folder)
+        with pytest.raises(process.UpdateFailed, match="did not stop in time"):
+            process.Daemons().stop(running, grace=0, keep=True, for_update=True)
+        await daemon.mark("working")
+        await daemon._apply_title()
+        with pytest.raises(ConfigurationError, match="stopped or withdrew"):
+            await caller
+        saved = State.load(daemon.record.folder)
+        assert saved.status == "stopping" and saved.title_update is None
+        assert client.session.title == "Original"
+
+
+async def test_live_title_is_bound_to_the_original_daemon_launch(home):
+    from broker_helpers import eventually
+    from zettcode.daemon.run import Daemon
+    from zettcode.sdk.daemons import update_daemon
+    from zettcode.sdk.errors import ConfigurationError
+
+    options = Options(workspace=home, token="test-owner", permission="deny")
+    async with _client(options) as client:
+        await client.session.rename("Original")
+        daemon = Daemon(client, options)
+        await daemon.mark("starting")
+        await daemon.mark("idle")
+        caller = asyncio.create_task(update_daemon(client.session.id, title="Old owner's update"))
+        await eventually(lambda: State.load(daemon.record.folder).title_update is not None)
+        daemon.record.change(lambda current: replace(current, token="replacement"))
+        await daemon._apply_title()
+        with pytest.raises(ConfigurationError, match="changed owners"):
+            await caller
+        assert client.session.title == "Original"
+        assert State.load(daemon.record.folder).title == "Original"
 
 
 # -- the record ----------------------------------------------------------------------------------------------------
@@ -218,6 +441,7 @@ def test_a_working_daemon_is_not_stopped_without_force_and_nothing_is_signalled(
     record.beat()
     sent: list[int] = []
     monkeypatch.setattr(process, "_signal", lambda pid, number: sent.append(pid) or False)
+    monkeypatch.setattr(process, "pid_runs", lambda pid: False)
 
     with pytest.raises(process.StillWorking, match="--force"):
         process.Daemons().stop(Registry().record(home, "01a1"))
@@ -234,6 +458,7 @@ def test_the_kill_command_refuses_a_working_daemon_and_says_force(home, capsys, 
     record.save(state_for(home, status="working"))
     record.beat()
     monkeypatch.setattr(process, "_signal", lambda pid, number: False)
+    monkeypatch.setattr(process, "pid_runs", lambda pid: False)
 
     assert daemon_program(["stop", "01a1"]) == 1
     assert "--force" in capsys.readouterr().out
@@ -501,7 +726,8 @@ def test_a_started_daemon_is_listed_alive_and_stopping_it_removes_the_record(hom
         assert process.Daemons().stop(found) == "stopped"
 
     assert Registry().all() == (), "the record goes"
-    assert not any(folder.name == record.session_id for folder in (home.parent / "daemon").rglob("*"))
+    # The stable lock is deliberately kept outside the record to serialize removal with a new claim.
+    assert not record.folder.exists()
 
 
 def test_stopping_a_running_daemon_with_keep_leaves_its_record_listed_as_dead(home):
@@ -598,6 +824,7 @@ def test_a_kept_stop_of_a_process_that_was_already_gone_also_takes_the_heartbeat
     record.save(state_for(home))  # this process's pid: alive
     record.beat()
     monkeypatch.setattr(process, "_signal", lambda pid, number: False)
+    monkeypatch.setattr(process, "pid_runs", lambda pid: False)
 
     assert process.Daemons().stop(record, keep=True) == "was already gone; its record was kept"
     assert not record.beating()
@@ -632,6 +859,52 @@ async def test_a_daemon_that_is_stopping_takes_no_message_runs_no_turn_and_write
     assert daemon.record.state is not None and daemon.record.state.status == "idle"
 
 
+@pytest.mark.parametrize("shutdown", [False, True])
+async def test_an_idle_mark_retry_preserves_new_work_or_shutdown(home, shutdown):
+    from zettcode.daemon.run import Daemon
+
+    daemon = Daemon(_Client(), Options(workspace=home, token="t"))
+    await daemon.mark("starting")
+    await daemon.mark("idle")
+    with daemon.record.editing():
+        old_mark = asyncio.create_task(daemon.mark("idle"))
+        await asyncio.sleep(0)  # The mark could not take the lock and will retry.
+        assert not old_mark.done()
+    if shutdown:
+        daemon.stopping.set()
+        await daemon.mark("stopping")
+        daemon.record.end_beat()
+    else:
+        daemon.inbox._start = lambda incoming: None
+        assert daemon.take(message()).accepted
+        await daemon.mark("working")
+    expected = State.load(daemon.record.folder)
+    await old_mark
+    assert State.load(daemon.record.folder) == expected
+    assert daemon.record.beating() is not shutdown
+    if not shutdown:
+        assert expected.work_started_at is not None
+
+
+async def test_heartbeat_recovers_an_idle_mark_that_exhausted_its_retries(home):
+    from broker_helpers import eventually
+    from zettcode.daemon.run import Daemon
+
+    daemon = Daemon(_Client(), Options(workspace=home, token="t"))
+    await daemon.mark("starting")
+    await daemon.mark("working")
+    with daemon.record.editing():
+        await daemon.mark("idle")
+    assert State.load(daemon.record.folder).status == "working"
+    beat = asyncio.create_task(daemon._beat())
+    try:
+        await eventually(lambda: State.load(daemon.record.folder).status == "idle")
+    finally:
+        beat.cancel()
+        with contextlib.suppress(asyncio.CancelledError):
+            await beat
+
+
 @pytest.mark.parametrize("broken", [False, True])
 async def test_failed_start_rolls_back_without_masking_failure_or_overwriting_corruption(home, monkeypatch, broken):
     from zettcode.daemon import run
@@ -643,26 +916,23 @@ async def test_failed_start_rolls_back_without_masking_failure_or_overwriting_co
     descriptor = daemon.record.folder / "state.json"
     failure = RuntimeError("original broker failure")
 
-    async def mark(status):
-        daemon.record.change(lambda state: replace(state, token="new", status=status))
-        daemon.record.beat()
-
     async def join(*args, **kwargs):
         if broken:
             descriptor.write_text("corrupted descriptor", encoding="utf-8")
         raise failure
 
     monkeypatch.setattr(run, "_stop_on_signals", lambda stopping: None)
-    monkeypatch.setattr(daemon, "mark", mark)
     monkeypatch.setattr(client, "join_sessions", join, raising=False)
+    updated = replace(previous, name="Updated after the reader's snapshot", title="New title")
+    updated.save(daemon.record.folder)
     with pytest.raises(RuntimeError) as stopped:
         await daemon.serve()
     assert stopped.value is failure
-    assert not daemon.record.beating()
     if broken:
         assert descriptor.read_text(encoding="utf-8") == "corrupted descriptor"
     else:
-        assert State.load(daemon.record.folder) == previous
+        assert not daemon.record.beating()
+        assert State.load(daemon.record.folder) == updated
 
 
 async def test_only_the_stop_that_this_process_was_sent_decides_that_its_record_stays(home):
@@ -682,7 +952,7 @@ async def test_only_the_stop_that_this_process_was_sent_decides_that_its_record_
     daemon.record.save(replace(state_for(home, status="stopping"), keep=True, token="an earlier start"))
     daemon.stopping.set()
     await daemon.mark("stopping")
-    assert daemon.record.state is not None and daemon.record.state.keep is False, "a reused pid is no proof"
+    assert daemon.record.state.token == "an earlier start", "a reused pid cannot authorize a write"
 
     # the stop this process was sent writes the field under its own pid and token, and the last write carries it
     daemon.record.save(replace(state_for(home, status="stopping"), keep=True))
@@ -992,6 +1262,7 @@ def test_external_spawn_and_resume_keep_the_harness_and_mode(
     async def serve(options):
         seen.append(options)
         record = Registry().record(home, session, create=True)
+        title = options.title if options.session is None else record.state.title
         record.save(
             replace(
                 state_for(home, pid=0),
@@ -999,7 +1270,7 @@ def test_external_spawn_and_resume_keep_the_harness_and_mode(
                 harness=options.harness,
                 permission=options.permission,
                 name=options.name,
-                title=options.title,
+                title=title,
             )
         )
         return 0
@@ -1018,9 +1289,11 @@ def test_external_spawn_and_resume_keep_the_harness_and_mode(
     assert json.loads(capsys.readouterr().out)["harness"] == harness
     assert daemon_program([*spawn, "--resume", session]) == 0
     assert [options.session for options in seen] == [None, session]
+    assert [options.title for options in seen] == ["Parser", None], "the owner inherits the title at claim"
+    assert json.loads(capsys.readouterr().out)["title"] == "Parser"
     for options in seen:
         assert options.harness == harness and options.permission == expected
-        assert options.name == "Review" and options.title == "Parser"
+        assert options.name == "Review"
         assert options.effort is None and not options.plugin_arguments
 
     assert daemon_program([*spawn, "--resume", session, "--harness", "zettcode"]) == 1
@@ -1107,6 +1380,17 @@ def test_claude_record_update_and_delete_do_not_touch_zettcode_storage(home):
     assert folder.exists() and Registry().find("01a1") is None
 
 
+@pytest.mark.parametrize("harness", ["claude-code", "another-external-harness"])
+def test_live_title_refuses_external_harnesses_without_changing_the_record(home, harness):
+    record = Registry().record(home, "01a1", create=True)
+    record.save(replace(state_for(home), harness=harness, title="Original", permission="deny"))
+    record.beat()
+    running = Record(record.folder)
+    with pytest.raises(process.UpdateFailed, match="do not support live title updates"):
+        process.Daemons().update(running, title="Pretend rename")
+    assert State.load(record.folder) == running.state
+
+
 def test_daemon_start_rejects_an_invalid_compact_percentage(home):
     with pytest.raises(process.SpawnFailed, match="--compact"):
         process.Daemons().start(home, compact_percent=0)
@@ -1170,8 +1454,8 @@ def test_the_label_of_a_daemon_can_be_changed_while_it_runs(home):
     assert updated.state.status == "idle", "nothing else the daemon said is touched"
 
 
-def test_naming_a_running_daemons_session_is_refused(home):
-    """A running daemon holds its session's lock: naming it from here would be a write another process owns."""
+def test_live_title_is_refused_when_a_daemon_does_not_support_it(home):
+    """Older daemons do not advertise the title handler; never try writing their session directly."""
     record = Registry().record(home, "01a1", create=True)
     record.save(state_for(home))
     record.beat()
@@ -1181,7 +1465,7 @@ def test_naming_a_running_daemons_session_is_refused(home):
     with pytest.raises(process.UpdateFailed) as raised:
         process.Daemons().update(running, title="Taken over")
 
-    assert "stop it before naming it" in str(raised.value)
+    assert "does not support live title updates; stop it first" in str(raised.value)
     assert running.state is not None and running.state.title is None
 
 
@@ -1283,6 +1567,7 @@ def test_a_daemon_names_its_own_session_and_keeps_a_label_a_reader_put_there(hom
         session=Session(), model=model, effort="medium", usage=usage, _export_daemon_state=lambda: {}
     )
     daemon = Daemon(client, Options(workspace=home, token="t", name="spawned"))
+    asyncio.run(daemon.mark("starting"))
     asyncio.run(daemon.mark("idle"))
     assert daemon.record.state is not None and daemon.record.state.name == "spawned"
 
@@ -2394,13 +2679,15 @@ async def test_a_daemon_refuses_pictures_for_a_model_that_cannot_read_them_and_p
     client.model = SimpleNamespace(name="fast", multimodal=False)
     daemon = Daemon(client, Options(workspace=home, token="t"))
     taken: list[IncomingMessage] = []
-    daemon.inbox = SimpleNamespace(offer=lambda message: taken.append(message) or Receipt(True, "", "started"))  # type: ignore[assignment]
+    daemon.record.save(state_for(home))
+    daemon.inbox = Inbox(taken.append)
     picture = Image(b"\x89PNG\r\n\x1a\n" + b"\x00" * 8, "image/png")
     with_picture = IncomingMessage("web", "web-gateway", "look", via="user", direct=True, images=(picture,))
 
     refused = daemon.take(with_picture)
     assert refused.accepted is False and "fast does not accept pictures" in refused.reason and taken == []
     assert daemon.take(IncomingMessage("web", "web-gateway", "just words", via="user", direct=True)).accepted is True
+    daemon.inbox.done()
 
     client.model = SimpleNamespace(name="deep", multimodal=True)
     assert daemon.take(with_picture).accepted is True and taken[-1] is with_picture
@@ -2528,7 +2815,270 @@ def test_a_shell_level_is_refused_while_the_daemon_is_working_and_nothing_is_wri
     assert Registry().find("01a1").state.permission == "safe", "the record still says what the process runs at"
 
 
-def test_a_level_and_a_name_together_are_applied_together(home, monkeypatch):
+@pytest.mark.parametrize("changed", [{"token": "replacement"}, {"status": "working"}], ids=["new owner", "busy"])
+def test_title_and_level_never_signal_after_the_launch_or_turn_changes(home, monkeypatch, changed):
+    record = Registry().record(home, "01a1", create=True)
+    record.save(replace(state_for(home), permission="safe"))
+    record.beat()
+    before = Record(record.folder)
+    newer = replace(before.state, **changed)
+    record.save(newer)
+    monkeypatch.setattr(process, "_signal", lambda *_: pytest.fail("must not signal"))
+
+    with pytest.raises(process.UpdateFailed, match="changed owners|working on a turn"):
+        process.Daemons().update(before, title="New title", permission="full")
+    assert State.load(record.folder) == newer
+
+
+async def test_turn_admission_and_idle_stop_use_the_same_state_lock(home, monkeypatch):
+    from zettcode.daemon.run import Daemon
+
+    daemon = Daemon(_Client(), Options(workspace=home, token="t"))
+    await daemon.mark("starting")
+    await daemon.mark("idle")
+    daemon.inbox._start = lambda incoming: None  # Hold the turn before its asynchronous working mark.
+    assert daemon.take(message()).accepted
+    monkeypatch.setattr(process, "_signal", lambda *_: pytest.fail("must not signal an accepted turn"))
+    with pytest.raises(process.StillWorking):
+        process.Daemons().stop(Record(daemon.record.folder), keep=True, for_update=True)
+
+    daemon.inbox.done()
+    await daemon.mark("idle")
+    late = []
+
+    def signal(_pid, _sig):
+        late.append(daemon.take(message("during stop")))
+        daemon.record.end_beat()
+        return True
+
+    monkeypatch.setattr(process, "_signal", signal)
+    process.Daemons().stop(Record(daemon.record.folder), keep=True, for_update=True)
+    assert late and not late[0].accepted
+    assert not daemon.take(message("after handoff")).accepted
+
+
+def test_state_changes_wait_for_a_legacy_lock_holder(home):
+    from zettcode.filelock import SingletonLock
+
+    record = Registry().record(home, "01a1", create=True)
+    record.save(state_for(home))
+    lock = SingletonLock(record.folder / "state.lock")  # The pathname used by older workers.
+    assert lock.acquire()
+    try:
+        with pytest.raises(OSError, match="another process is writing"):
+            record.change(lambda current: replace(current, name="new"), wait=0)
+    finally:
+        lock.release()
+    record.change(lambda current: replace(current, name="new"), wait=0)
+    assert record.state.name == "new"
+
+
+def test_stale_delete_does_not_remove_a_resumed_external_daemon(home):
+    record = Registry().record(home, "01a1", create=True)
+    record.save(replace(state_for(home, pid=0), harness="claude-code", permission="deny"))
+    old = Record(record.folder)
+    record.save(replace(record.state, token="replacement", pid=os.getpid()))
+    record.beat()
+    with pytest.raises(process.StillRunning):
+        process.Daemons().delete(old)
+    assert State.load(record.folder).token == "replacement"
+
+
+def test_permission_restart_waits_for_the_stopped_owners_conversation_lock(home, monkeypatch):
+    from zettcode.engine.storage import SessionLocks, SessionStore
+
+    record = Registry().record(home, "01a1", create=True)
+    record.save(replace(state_for(home), permission="safe", live_title=True))
+    record.beat()
+    store = SessionStore(workspace=home)
+    held = SessionLocks(store.session_dir)
+    assert held.claim("01a1")
+
+    def signal(_pid, _sig):
+        record.end_beat()
+        return True
+
+    def finish_closing(_seconds):
+        held.release()
+
+    monkeypatch.setattr(process, "_signal", signal)
+    monkeypatch.setattr(process.time, "sleep", finish_closing)
+    monkeypatch.setattr(process.Daemons, "_start_again", lambda self, target, permission: target)
+    try:
+        changed = process.Daemons().update(Record(record.folder), permission="full", title="Saved after close")
+    finally:
+        held.release()
+    assert changed.state.title == store.session_title("01a1") == "Saved after close"
+
+
+def test_stale_stop_does_not_remove_or_signal_a_replacement_owner(home, monkeypatch):
+    record = Registry().record(home, "01a1", create=True)
+    record.save(state_for(home))
+    record.beat()
+    old = Record(record.folder)
+    record.save(replace(old.state, token="new launch", title="New owner's title"))
+    monkeypatch.setattr(process, "_signal", lambda *_: pytest.fail("must not signal a stale target"))
+
+    with pytest.raises(process.UpdateFailed, match="changed owners"):
+        process.Daemons().stop(old)
+    assert State.load(record.folder) == record.state and record.beating()
+
+
+@pytest.mark.parametrize("title", [None, "New title"])
+def test_a_live_legacy_daemon_cannot_be_restarted_for_settings(home, monkeypatch, title):
+    record = Registry().record(home, "01a1", create=True)
+    record.save(replace(state_for(home), permission="safe"))
+    record.beat()
+    monkeypatch.setattr(process, "_signal", lambda *_: pytest.fail("a legacy inbox is not synchronized"))
+    with pytest.raises(process.UpdateFailed, match="cannot safely restart.*stop it first"):
+        process.Daemons().update(Record(record.folder), permission="full", title=title)
+    assert State.load(record.folder).permission == "safe"
+
+
+def test_permission_only_update_refuses_if_the_same_launch_has_become_live(home, monkeypatch):
+    record = Registry().record(home, "01a1", create=True)
+    record.save(replace(state_for(home), permission="safe", live_title=True))
+    dead = Record(record.folder)
+    record.beat()
+    monkeypatch.setattr(process, "_signal", lambda *_: pytest.fail("must not signal from the dead path"))
+    with pytest.raises(process.UpdateFailed, match="became live"):
+        process.Daemons().update(dead, permission="full")
+    assert State.load(record.folder).permission == "safe"
+
+
+@pytest.mark.parametrize("replacement", [False, True])
+async def test_displaced_owner_cannot_take_work_or_write_a_mark_or_heartbeat(home, replacement):
+    from zettcode.daemon.run import Daemon
+
+    daemon = Daemon(_Client(), Options(workspace=home, token="old"))
+    await daemon.mark("starting")
+    await daemon.mark("idle")
+    daemon.record.end_beat()
+    if replacement:
+        daemon.record.save(replace(state_for(home), token="replacement"))
+    else:
+        with daemon.record.editing():
+            daemon.record.remove()
+    before = State.load(daemon.record.folder)
+    assert not daemon.take(message()).accepted
+    await daemon._beat()
+    await daemon.mark("working")
+    assert State.load(daemon.record.folder) == before and not daemon.record.beating()
+
+
+def test_permission_restart_does_not_recreate_a_record_removed_after_settings_commit(home, monkeypatch):
+    daemons = process.Daemons()
+    record = Registry().record(home, "01a1", create=True)
+    record.save(replace(state_for(home), permission="safe", live_title=True))
+    record.beat()
+    stop = daemons.stop
+    start_again = daemons._start_again
+
+    def stop_for_update(record, **kwargs):
+        record.end_beat()
+        return "stopped"
+
+    def remove_before_restart(record, permission):
+        assert stop(Record(record.folder)) == "was already gone; its record was removed"
+        return start_again(record, permission)
+
+    monkeypatch.setattr(daemons, "stop", stop_for_update)
+    monkeypatch.setattr(daemons, "_start_again", remove_before_restart)
+    monkeypatch.setattr(process, "_Child", lambda *_a, **_k: pytest.fail("must not launch a removed daemon"))
+    with pytest.raises(process.UpdateFailed, match="changed owners"):
+        daemons.update(Record(record.folder), permission="full")
+    assert not record.folder.exists()
+
+
+async def test_permission_restart_child_refuses_a_record_removed_after_launch_snapshot(home):
+    from zettcode.daemon.run import Daemon
+
+    record = Registry().record(home, "01a1", create=True)
+    record.save(replace(state_for(home, pid=0), permission="full"))
+    options = Options(workspace=home, token="child", session="01a1", expected_stopped_token="t")
+    argv = process.Daemons()._command(options)
+    assert argv[argv.index("--expected-stopped-token") + 1] == "t"
+    child = Daemon(_Client(), options)
+    process.Daemons().stop(record)
+    with pytest.raises(RuntimeError, match="removed or replaced"):
+        await child.mark("starting")
+    assert Registry().find("01a1") is None and not child.record.beating()
+
+
+def test_newer_permission_write_survives_a_superseded_restart_and_rollback(home, monkeypatch):
+    daemons = process.Daemons()
+    record = Registry().record(home, "01a1", create=True)
+    record.save(replace(state_for(home), permission="safe", live_title=True))
+    record.beat()
+    start_again = daemons._start_again
+
+    def restart_after_competing_write(staged, permission):
+        newer = daemons.update(Record(staged.folder), permission="deny")
+        assert newer.state.permission == "deny"
+        assert newer.state.permission_revision != staged.state.permission_revision
+        return start_again(staged, permission)
+
+    monkeypatch.setattr(daemons, "stop", lambda target, **_: target.end_beat())
+    monkeypatch.setattr(daemons, "_start_again", restart_after_competing_write)
+    monkeypatch.setattr(process, "_Child", lambda *_a, **_k: pytest.fail("must not launch superseded settings"))
+    with pytest.raises(process.UpdateFailed, match="another permission update.*settings were kept"):
+        daemons.update(Record(record.folder), permission="full")
+    assert State.load(record.folder).permission == "deny"
+
+
+def test_permission_supersession_before_combined_commit_leaves_both_titles_unchanged(home, monkeypatch):
+    from zettcode.engine.storage import SessionStore
+
+    daemons = process.Daemons()
+    record = Registry().record(home, "01a1", create=True)
+    record.save(replace(state_for(home), permission="safe", live_title=True, title="Original title"))
+    daemons._rename("01a1", str(home), "Original title")
+    record.beat()
+
+    def stop_then_write_new_permission(target, **kwargs):
+        target.end_beat()
+        assert daemons.update(Record(target.folder), permission="deny").state.permission == "deny"
+        return "stopped"
+
+    monkeypatch.setattr(daemons, "stop", stop_then_write_new_permission)
+    monkeypatch.setattr(process, "_Child", lambda *_a, **_k: pytest.fail("must not launch superseded settings"))
+    with pytest.raises(process.UpdateFailed, match="another permission update"):
+        daemons.update(Record(record.folder), title="Superseded title", permission="full")
+    saved = State.load(record.folder)
+    assert saved.permission == "deny" and saved.title == "Original title"
+    assert SessionStore(workspace=home).session_title("01a1") == "Original title"
+
+
+async def test_permission_restart_child_refuses_a_newer_permission_revision(home):
+    from zettcode.daemon.run import Daemon
+
+    record = Registry().record(home, "01a1", create=True)
+    record.save(replace(state_for(home, pid=0), permission="full", permission_revision="first"))
+    options = Options(
+        workspace=home, token="child", session="01a1", expected_stopped_token="t", expected_permission_revision="first"
+    )
+    argv = process.Daemons()._command(options)
+    assert argv[argv.index("--expected-permission-revision") + 1] == "first"
+    child = Daemon(_Client(), options)
+    process.Daemons().update(record, permission="deny")
+    with pytest.raises(RuntimeError, match="another permission update"):
+        await child.mark("starting")
+    assert State.load(record.folder).permission == "deny" and not child.record.beating()
+
+
+def test_invalid_title_with_a_permission_change_never_stops_the_daemon(home, monkeypatch):
+    record = Registry().record(home, "01a1", create=True)
+    record.save(replace(state_for(home), permission="safe"))
+    record.beat()
+    monkeypatch.setattr(process.Daemons, "stop", lambda *_a, **_kw: pytest.fail("must not stop for invalid input"))
+
+    with pytest.raises(process.UpdateFailed, match="Session title must contain.*other changes were written"):
+        process.Daemons().update(Record(record.folder), title="T" * 500, permission="full", name="New label")
+    saved = State.load(record.folder)
+    assert saved.permission == "safe" and saved.name == "New label" and saved.title is None
+
+
+def test_a_level_and_a_title_together_are_applied_together(home, monkeypatch):
     """Stopping for the level frees the session, so the name can be written in the same command."""
     record = Registry().record(home, "01a1", create=True)
     record.save(replace(state_for(home), permission="safe"))
@@ -2536,14 +3086,13 @@ def test_a_level_and_a_name_together_are_applied_together(home, monkeypatch):
     running = Registry().find("01a1")
     order: list[str] = []
 
-    monkeypatch.setattr(process.Daemons, "stop", lambda self, target, **k: order.append("stop") or "stopped")
+    def stop(self, target, **_kwargs):
+        order.append("stop")
+        target.end_beat()
+        return "stopped"
+
+    monkeypatch.setattr(process.Daemons, "stop", stop)
     monkeypatch.setattr(process.Daemons, "_rename", lambda self, *a: order.append("rename"))
-
-    def write(self, target, change):
-        order.append("write")
-        return target
-
-    monkeypatch.setattr(process.Daemons, "_write", write)
     monkeypatch.setattr(
         process.Daemons,
         "start",
@@ -2552,7 +3101,8 @@ def test_a_level_and_a_name_together_are_applied_together(home, monkeypatch):
 
     process.Daemons().update(running, title="Taken over", permission="full")
 
-    assert order == ["stop", "rename", "write", "start"], "stopped first so the session can be named"
+    assert order == ["stop", "rename", "start"], "stopped first so the session can be named"
+    assert running.state.title == "Taken over" and running.state.permission == "full"
 
 
 def test_a_turn_that_starts_after_the_check_leaves_the_record_as_it_was(home, monkeypatch):
@@ -2607,7 +3157,7 @@ def test_a_restart_that_fails_puts_the_daemon_back_and_the_record_with_it(home, 
     starts: list[str | None] = []
     roles: list[str | None] = []
 
-    monkeypatch.setattr(process.Daemons, "stop", lambda self, target, **k: "stopped; its record was kept")
+    monkeypatch.setattr(process.Daemons, "stop", lambda self, target, **k: target.end_beat() or "stopped")
 
     def start(self, workspace, **kwargs):
         starts.append(kwargs.get("permission"))
@@ -2634,7 +3184,7 @@ def test_a_failed_restart_of_a_daemon_with_no_recorded_level_does_not_raise_its_
     running = Registry().find("01a1")
     starts: list[str | None] = []
 
-    monkeypatch.setattr(process.Daemons, "stop", lambda self, target, **k: "stopped")
+    monkeypatch.setattr(process.Daemons, "stop", lambda self, target, **k: target.end_beat() or "stopped")
 
     def start(self, workspace, **kwargs):
         starts.append(kwargs.get("permission"))
@@ -2660,6 +3210,7 @@ async def test_work_clock_is_persisted_reported_and_reset_per_turn(home, monkeyp
     reported = []
     client.report_work = reported.append
     daemon = Daemon(client, Options(workspace=home, token="t"))
+    daemon.record.save(state_for(home))
     await daemon.mark("working")
     assert daemon.record.state.work_started_at == 100
     assert _info(Record(daemon.record.folder)).work_started_at == 100

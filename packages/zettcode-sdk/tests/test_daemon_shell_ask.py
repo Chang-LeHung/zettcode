@@ -54,7 +54,8 @@ class ChoiceWire:
 
 
 @pytest.fixture
-async def world(tmp_path):
+async def world(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemons"))
     first, second = models("scripted", "other")
     config = config_for(tmp_path, models=(first, replace(second, context_window=64_000)))
     async with Client(config=config, permission="ask") as client:
@@ -66,6 +67,9 @@ async def world(tmp_path):
         viewer = ChoiceWire(hub, reader)
         daemon = Daemon(client, Options(config.workspace, "test", permission="ask"))
         try:
+            # The wire replaces broker startup, not the daemon's claim of its own descriptor.
+            await daemon.mark("starting")
+            await daemon.mark("idle")
             yield daemon, reader, owner, viewer
         finally:
             await viewer.close()

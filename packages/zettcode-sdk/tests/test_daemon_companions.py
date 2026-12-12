@@ -2,8 +2,13 @@
 
 from __future__ import annotations
 
+import os
+from dataclasses import replace
 from pathlib import Path
 
+import pytest
+
+from zettcode.daemon import process
 from zettcode.daemon.companions import DaemonCompanions
 from zettcode.daemon.process import SpawnFailed
 from zettcode.daemon.state import State
@@ -95,6 +100,101 @@ def test_a_claude_companion_restarts_on_the_same_harness_with_deny():
     assert fake.started[0]["harness"] == "claude-code"
     assert fake.started[0]["permission"] == "deny"
     assert fake.started[0]["resume"] == "c"
+
+
+def test_broker_restart_aborts_and_brings_back_only_companions_already_stopped(tmp_path, monkeypatch, capsys):
+    from zettcode.broker import cli
+    from zettcode.daemon.process import UpdateFailed
+
+    made, fake = companions([FakeRecord(state("a")), FakeRecord(state("b"))])
+    stop_one = fake.stop
+
+    def stop(record, *, keep):
+        if record.session_id == "b":
+            raise UpdateFailed("record changed owners")
+        return stop_one(record, keep=keep)
+
+    monkeypatch.setattr(fake, "stop", stop)
+    monkeypatch.setattr(cli, "running", lambda *_: (_ for _ in ()).throw(AssertionError("broker was touched")))
+    assert cli.restart(tmp_path, made, assume_yes=True) == cli.EXIT_FAILED
+    assert [s["resume"] for s in fake.started] == ["a"]
+    captured = capsys.readouterr()
+    assert "b was not stopped: record changed owners" in captured.err
+    assert "a  started again" in captured.out
+
+
+@pytest.mark.parametrize("remove", [False, True])
+def test_companion_abort_does_not_restart_changed_or_removed_records(tmp_path, monkeypatch, capsys, remove):
+    from zettcode.broker import cli
+    from zettcode.daemon.state import Record, Registry
+
+    registry = Registry(tmp_path / "daemons")
+    made = DaemonCompanions(registry)
+    for session in ("a", "b"):
+        record = registry.record(tmp_path, session, create=True)
+        record.save(replace(state(session), workspace=str(tmp_path), pid=os.getpid()))
+        record.beat()
+    original_stop = made.daemons.stop
+
+    def stop(record, *, keep):
+        if record.session_id == "a":
+            record.end_beat()
+            return "stopped"
+        first = registry.find("a")
+        if remove:
+            original_stop(Record(first.folder))
+        else:
+            made.daemons.update(Record(first.folder), permission="deny")
+        raise process.UpdateFailed("second daemon could not be stopped")
+
+    monkeypatch.setattr(made.daemons, "stop", stop)
+    monkeypatch.setattr(process, "_Child", lambda *_a, **_k: pytest.fail("must not launch stale settings"))
+    assert cli.restart(tmp_path, made, assume_yes=True) == cli.EXIT_FAILED
+    assert "could not be started again" in capsys.readouterr().err
+    first = registry.find("a")
+    if remove:
+        assert first is None
+    else:
+        assert first.state.permission == "deny" and first.dead
+
+
+def test_companion_abort_waits_for_the_stopped_daemons_session_lock(tmp_path, monkeypatch, capsys):
+    from zettcode.broker import cli
+    from zettcode.daemon.state import Registry
+    from zettcode.engine.storage import SessionLocks, SessionStore
+
+    registry = Registry(tmp_path / "daemons")
+    made = DaemonCompanions(registry)
+    for session in ("a", "b"):
+        record = registry.record(tmp_path, session, create=True)
+        record.save(replace(state(session), workspace=str(tmp_path), pid=os.getpid()))
+        record.beat()
+    store = SessionStore(workspace=tmp_path)
+    held = SessionLocks(store.session_dir)
+    assert held.claim("a")
+    started = []
+
+    def stop(record, *, keep):
+        if record.session_id == "b":
+            assert held.holds("a")
+            raise process.UpdateFailed("second daemon could not be stopped")
+        record.end_beat()
+        return "stopped"
+
+    def launch(*args, **kwargs):
+        assert not held.holds("a"), "the old client must release its lock before launch"
+        started.append("a")
+
+    monkeypatch.setattr(made.daemons, "stop", stop)
+    monkeypatch.setattr(process.time, "sleep", lambda seconds: held.release())
+    monkeypatch.setattr(process, "_Child", launch)
+    monkeypatch.setattr(made.daemons, "_await", lambda *args: registry.find("a"))
+    try:
+        assert cli.restart(tmp_path, made, assume_yes=True) == cli.EXIT_FAILED
+    finally:
+        held.release()
+    assert started == ["a"]
+    assert "a  started again" in capsys.readouterr().out
 
 
 def test_one_that_cannot_start_is_reported_and_the_others_still_start():

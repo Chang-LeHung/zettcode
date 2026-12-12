@@ -50,6 +50,7 @@ from typing import Annotated, Any, Literal, TypeAlias, cast
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError, field_validator
 
 from zettcode._compat import StrEnum
+from zettcode.filelock import SingletonLock
 from zettcode.wire import cache_hit_fraction
 
 #: The old per-workspace log, inside the workspace folder. Read, never written.
@@ -230,17 +231,26 @@ def _replace_and_sync(source: str, target: Path) -> None:
         os.close(directory)
 
 
-def write_session_metadata(path: Path, metadata: SessionMetadata, *, durable: bool = False) -> bool:
+def write_session_metadata(
+    path: Path, metadata: SessionMetadata, *, durable: bool = False, repair: bool = False
+) -> bool:
     """Replace a session's metadata file whole, and report whether it was written.
 
     The new text goes to a temporary file in the same folder and is renamed over the old one,
     so a reader never sees half of a write and two writers cannot interleave their bytes. A
     failure — a read-only store, a full disk — returns ``False``. When ``durable`` is set,
     success also means the replacement reached the filesystem before a branch change can commit.
+    A repair checks for a valid row again under the same lock used by writers, so it cannot
+    overwrite a newly saved title.
     """
     text = json.dumps(metadata.model_dump(mode="json"), ensure_ascii=False, allow_nan=False, sort_keys=True)
     temporary: str | None = None
+    lock = SingletonLock(path.with_suffix(".lock"))
     try:
+        if not lock.acquire(wait=2.0):
+            return False
+        if repair and read_session_metadata(path, metadata.session_id) is not None:
+            return False
         path.parent.mkdir(parents=True, exist_ok=True)
         handle = tempfile.NamedTemporaryFile(
             "w", encoding="utf-8", dir=path.parent, prefix=f"{path.name}.", suffix=".tmp", delete=False
@@ -260,6 +270,8 @@ def write_session_metadata(path: Path, metadata: SessionMetadata, *, durable: bo
             with contextlib.suppress(OSError):
                 os.unlink(temporary)
         return False
+    finally:
+        lock.release()
     return True
 
 

@@ -231,7 +231,8 @@ class SessionsMixin(ContextMixin):
         # A level the model takes, so naming the session cannot be what fails on an endpoint that lacks `low`.
         effort = self.runtime.required_model.accepted_effort(ReasoningEffort.LOW)
         title = await summarize_title(self.runtime.provider, question=question, answer=answer, effort=effort)
-        if title is None:
+        # A reader can name the session while the summarizer is waiting on the model.
+        if title is None or self.runtime.persistence.session_title(session_id) is not None:
             return None
         await self.runtime.persistence.set_title(session_id, title)
         return title

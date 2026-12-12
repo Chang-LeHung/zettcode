@@ -283,7 +283,16 @@ dim the rest, `Esc` lets go of it, and `r` reads the machine again.
 `/` searches the tab, `r` reads the machine again, and `Esc` clears the search before it closes the page.
 
 `stop` and `kill` refuse a daemon in the middle of a turn; add `--force` to stop it anyway. A model or effort change
-takes effect from the next turn. Changing permission restarts a running daemon, so the command refuses while a turn is active. Wait for the turn to finish before changing permission. To change a title, stop the daemon first or include the title in a permission update that restarts it.
+takes effect from the next turn. Changing permission restarts a running daemon, so the command refuses while a turn
+is active. Wait for the turn to finish before changing permission.
+
+`zettcode daemon update SESSION --title "New title"` renames a ZettCode daemon's session without restarting it or
+interrupting its current turn. The command waits a few seconds for the daemon to confirm the saved title. `/hub`
+shows it on refresh, and the broker updates the session's display title and may change its `@handle`. If the broker
+is offline, it gets the new title when the daemon reconnects. If the command cannot confirm the change, check
+`daemon list` before retrying. Stop the daemon first if it runs an older ZettCode version or uses an external harness
+such as Claude Code. For a stopped external daemon this changes only its local display title, not the vendor's
+conversation.
 
 ## Next steps
 

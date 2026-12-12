@@ -849,6 +849,20 @@ def test_hub_labels_claude_in_the_roster_and_daemon_records(tmp_path, daemons_on
     assert "Claude Code" in next(row.description for row in daemons.items if row.value == "c-1")
 
 
+def test_hub_refresh_reads_the_daemon_title_and_the_roster_title_again(tmp_path, daemons_on_disk):
+    peer = {"session_id": "run-1", "handle": "old", "title": "Old title", "status": "working"}
+    client = _FakeClient(tmp_path, {"sessions": [peer], "edges": []})
+    daemons_on_disk[0].title = "Old title"
+    before = _read(client)
+    assert before.daemons[0].title == before.peers[0].title == "Old title"
+
+    daemons_on_disk[0].title = "New title"
+    peer.update(title="New title", handle="new-title")
+    after = _read(client)
+    assert after.daemons[0].title == after.peers[0].title == "New title"
+    assert after.peers[0].handle == "new-title"
+
+
 def test_the_sessions_tab_is_the_roster_and_no_stored_session_is_added_to_it(tmp_path, daemons_on_disk):
     """The store has a session the roster does not (`old-9`); it is not listed, the reader has /resume for those."""
     reading = _read(_FakeClient(tmp_path))

@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import time
@@ -90,6 +91,7 @@ class ExternalDaemon:
             parent_session_id=options.parent_session_id,
             harness=harness.id,
         )
+        self.displaced: State | None = None
         self.stopping = asyncio.Event()
         self.stream_failed = False
         self.accepting = False
@@ -340,13 +342,25 @@ class ExternalDaemon:
     def mark(self, status: str, *, starting: bool = False) -> None:
         def update(current: State | None) -> State:
             if starting:
+                expected = self.options.expected_stopped_token
+                if expected is not None and (current is None or current.token != expected or current.remove):
+                    raise RuntimeError("the stopped daemon record was removed or replaced; refusing to restart it")
+                revision = self.options.expected_permission_revision
+                if revision is not None and (current is None or current.permission_revision != revision):
+                    raise RuntimeError("another permission update replaced this one; refusing to restart")
                 if self.record.is_live(current):
                     raise RuntimeError(f"the {self.harness.title} daemon is already running or starting")
                 if current is not None and current.remove:
                     raise RuntimeError("a kill is removing this daemon record; finish the kill before resuming")
                 if current is not None and current.harness != self.harness.id:
                     raise RuntimeError("the daemon record belongs to another harness")
+                self.displaced = current
+                if current is not None:
+                    current.save(self.record.startup_backup(self.options.token))
                 state = self.initial
+                if current is not None and self.options.title is None and current.title is not None:
+                    # Inherit the title at the claim, not the controller's earlier snapshot.
+                    state = replace(state, title=current.title)
             else:
                 if current is None or current.token != self.options.token:
                     raise RuntimeError(f"the {self.harness.title} daemon record was replaced")
@@ -595,5 +609,12 @@ async def serve_external(options: Options, harness: Harness) -> int:
         if beat is not None:
             beat.cancel()
             await asyncio.gather(beat, return_exceptions=True)
-        journal_lock.release()
-        daemon.record.end_owned_beat(options.token)
+        try:
+            if not daemon.accepting and daemon.displaced is not None:
+                with contextlib.suppress(OSError), daemon.record.editing() as current:
+                    if current is not None and current.token == options.token and not current.remove:
+                        daemon.record.end_beat()
+                        daemon.record.save(daemon.displaced)
+        finally:
+            journal_lock.release()
+            daemon.record.end_owned_beat(options.token)
