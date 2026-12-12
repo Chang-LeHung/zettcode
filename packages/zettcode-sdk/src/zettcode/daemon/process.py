@@ -26,19 +26,21 @@ from zettcode.sdk.harnesses import external_backends, external_harness_title, ha
 from zettcode.wire import HARNESS_CLAUDE_CODE, HARNESS_ZETTCODE
 
 from . import CHILD_STATE_ENV, PERMISSIONS, PLUGIN_ARGS_ENV, SPAWN_PERMISSIONS
-from .state import START_SECONDS, Record, Registry, pid_runs
+from .state import START_SECONDS, Record, Registry, State, TitleUpdate, pid_runs
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from collections.abc import Callable, Mapping
 
     from .run import Options
-    from .state import State
 
 #: How long a stop may take before the process is killed outright.
 KILL_GRACE = 5.0
 
-#: How often a start looks for the state file its child writes.
+#: How often a caller looks for the state file its child or daemon writes.
 POLL_SECONDS = 0.05
+
+#: A live title request normally lands within one heartbeat (five seconds).
+TITLE_SECONDS = 8.0
 
 __all__ = ["Daemons", "KILL_GRACE", "SpawnFailed", "StillRunning", "StillWorking", "UpdateFailed"]
 
@@ -93,6 +95,8 @@ class Daemons:
         compact_percent: float | None = None,
         harness: str | None = None,
         inherited_permission: str | None = None,
+        expected_stopped_token: str | None = None,
+        expected_permission_revision: str | None = None,
     ) -> Record:
         """Start one daemon in ``workspace`` and return the record it wrote once it was reachable.
 
@@ -107,6 +111,8 @@ class Daemons:
             permission: Defaults to ``full`` for ZettCode and ``auto`` for new Claude Code daemons.
                 An omitted permission on resume retains the level in the daemon's record.
             inherited_permission: An active client's default for a native session with no daemon record.
+            expected_stopped_token: For a settings restart, require this stopped launch at the child's claim.
+            expected_permission_revision: Require the same permission write at the child's claim.
             system_prompt: A role for the daemon, appended to the system prompt of every request it makes.
             plugin_arguments: Values the plugin options parsed, handed to the child as JSON.
             parent_session_id: Attach to this live broker session. A saved attachment survives resuming, even if
@@ -164,6 +170,14 @@ class Daemons:
                         "to remove the bad daemon record before resuming"
                     )
             saved_state = previous.state if previous is not None else None
+            if expected_stopped_token is not None and (
+                saved_state is None or saved_state.token != expected_stopped_token or saved_state.remove
+            ):
+                raise SpawnFailed("the stopped daemon record was removed or replaced; refusing to restart it")
+            if expected_permission_revision is not None and (
+                saved_state is None or saved_state.permission_revision != expected_permission_revision
+            ):
+                raise SpawnFailed("another permission update replaced this one; refusing to restart")
             harness = _resume_harness(harness, resume, saved_state)
             backend = external_backends().get(harness)
             if harness != HARNESS_ZETTCODE and backend is None:
@@ -197,7 +211,6 @@ class Daemons:
                     raise SpawnFailed("the saved daemon belongs to another workspace")
                 if backend is not None:
                     name = saved_state.name if name is None else name
-                    title = saved_state.title if title is None else title
                     model = saved_state.model if model is None else model
                     system_prompt = saved_state.system_prompt if system_prompt is None else system_prompt
                 if plugin_arguments is None:
@@ -238,6 +251,17 @@ class Daemons:
                 raise SpawnFailed("a daemon cannot be its own parent session")
             if saved_parent is None:
                 _check_live_parent(parent_session_id)
+        if expected_stopped_token is not None and saved_state is not None and harness == HARNESS_ZETTCODE:
+            # A kept stop can report completion before the old client finishes closing. This also applies
+            # when a broker restart aborts and immediately brings its already-stopped companions back.
+            deadline = time.monotonic() + KILL_GRACE
+            try:
+                while self._session_is_locked(saved_state):
+                    if time.monotonic() >= deadline:
+                        raise SpawnFailed("the stopped daemon's session is still open; try resuming it later")
+                    time.sleep(POLL_SECONDS)
+            except UpdateFailed as error:
+                raise SpawnFailed(str(error)) from error
         token = secrets.token_hex(8)
         try:
             early = self.registry.workspace(workspace, create=True) / ".spawn"
@@ -272,6 +296,8 @@ class Daemons:
                             parent_session_id=parent_session_id,
                             compact_percent=compact_percent,
                             harness=harness,
+                            expected_stopped_token=expected_stopped_token,
+                            expected_permission_revision=expected_permission_revision,
                         )
                     ),
                     workspace,
@@ -298,6 +324,7 @@ class Daemons:
             if isinstance(error, OSError):
                 raise SpawnFailed(f"the daemon could not be launched: {error}", log_path) from error
             raise
+        shutil.rmtree(record.startup_backup(token), ignore_errors=True)
         _clear(early, log_path)
         return record
 
@@ -332,6 +359,10 @@ class Daemons:
             argv += ["--system", options.system_prompt]
         if options.parent_session_id is not None:
             argv += ["--parent-session-id", options.parent_session_id]
+        if options.expected_stopped_token is not None:
+            argv += ["--expected-stopped-token", options.expected_stopped_token]
+        if options.expected_permission_revision is not None:
+            argv += ["--expected-permission-revision", options.expected_permission_revision]
         return argv
 
     def _await(self, child: _Child, token: str, timeout: float) -> Record | None:
@@ -359,26 +390,33 @@ class Daemons:
     def _forget(self, token: str, previous: Record | None = None) -> None:
         """Undo a failed start, restoring a resumed daemon's descriptor instead of deleting it."""
         if previous is not None and previous.state is not None:
-            saved = previous.state
-            if saved.harness == HARNESS_ZETTCODE:
-                previous.folder.mkdir(parents=True, exist_ok=True)
-
-            def restore(current: State | None) -> State:
-                if saved.harness != HARNESS_ZETTCODE and (current is None or current.token != token or current.remove):
-                    raise SpawnFailed("the failed launch no longer owns the record or a kill is removing it")
-                if current is not None and current.token not in (token, saved.token):
-                    raise SpawnFailed("another start replaced this daemon's record; refusing to overwrite it")
-                previous.end_beat()
-                return saved
-
-            previous.change(restore)
+            backup = previous.startup_backup(token)
+            saved = State.load(backup)
+            if saved is not None:
+                # The backup is written by the child under the state lock immediately before claiming it.
+                # No backup means the child never displaced a record, so the caller's snapshot is not used.
+                with previous.editing() as current:
+                    if current is not None and current.token == token and not current.remove:
+                        previous.end_beat()
+                        previous.save(saved)
+                shutil.rmtree(backup, ignore_errors=True)
             return
         record = self._ours(token)
         if record is not None:
-            record.remove()
+            with record.editing() as current:
+                if current is not None and current.token == token:
+                    record.remove()
 
     # -- stopping ----------------------------------------------------------------------------------
-    def stop(self, record: Record, *, grace: float = KILL_GRACE, force: bool = False, keep: bool = False) -> str:
+    def stop(
+        self,
+        record: Record,
+        *,
+        grace: float = KILL_GRACE,
+        force: bool = False,
+        keep: bool = False,
+        for_update: bool = False,
+    ) -> str:
         """Stop the daemon ``record`` describes, and say what happened in one sentence.
 
         By default the record is removed too (``kill``); with ``keep`` it stays, as a dead one, so the daemon is
@@ -393,65 +431,102 @@ class Daemons:
         Raises:
             StillWorking: The daemon is in the middle of a turn and ``force`` was not given; stopping it would throw
                 that turn away.
+            UpdateFailed: A stop for a settings update could not confirm the original owner, its idle state, or
+                its exit. Unlike an explicit stop, it does not fall back to a forced kill.
         """
         state = record.state
-        if state is None:
-            record.remove()
-            return "removed: it never recorded what it was"
-        if not record.alive:
-            if keep:
-                record.end_owned_beat(state.token)
-                return "was already gone; its record was kept"
-            record.remove()
-            return "was already gone; its record was removed"
-        if state.status == "working" and not force:
-            raise StillWorking("it is working on a turn; stop it anyway with --force, or wait until it is idle")
-        pid = state.pid
-        try:
-            record.change(
-                lambda current: dataclasses.replace(current or state, status="stopping", keep=keep, remove=not keep)
+
+        def stopping(current: State) -> State:
+            request = current.title_update
+            return dataclasses.replace(
+                current,
+                status="stopping",
+                keep=keep,
+                remove=not keep,
+                title_update=request if request is not None and request.done else None,
             )
+
+        try:
+            with record.editing(allow_malformed=state is None) as current:
+                if state is None:
+                    if current is not None:
+                        raise UpdateFailed("the daemon's record changed owners during the stop; try again")
+                    record.remove()
+                    return "removed: it never recorded what it was"
+                current = self._update_target(current, state)
+                pid = current.pid
+                if not record.is_live(current):
+                    if for_update:
+                        raise UpdateFailed("the daemon stopped before the settings update; try again")
+                    return self._gone(record, keep, "was already gone")
+                if current.status == "working" and not force:
+                    raise StillWorking("it is working on a turn; stop it anyway with --force, or wait until it is idle")
+                if for_update:
+                    if not current.live_title:
+                        raise UpdateFailed(
+                            "this daemon version cannot safely restart for a settings update; stop it first"
+                        )
+                    if current.status != "idle":
+                        raise UpdateFailed(f"the daemon is {current.status}; try again once it is idle")
+                record.save(stopping(current))
+                if not _signal(pid, signal.SIGTERM):
+                    if pid_runs(pid):
+                        record.save(current)
+                        raise UpdateFailed("could not signal the daemon; no settings were changed")
+                    return self._gone(record, keep, "was already gone")
         except OSError as error:
-            # The status is a courtesy to a reader looking while the signal lands; a state another writer holds
-            # must not keep `kill` from sending it.
-            record.log(f"the state file could not be written: {error}")
-        if not _signal(pid, signal.SIGTERM):
-            return self._gone(record, keep, "was already gone")
+            raise UpdateFailed(f"the daemon's record could not be written: {error}") from error
         deadline = time.monotonic() + grace
         while time.monotonic() < deadline:
             # The daemon removes its own record on the way out when this stop asked it to (``keep`` unset), so the
             # folder going is the proof it stopped — a pid can outlive the process it named, as a zombie its parent has not reaped. A
             # record that was asked to stay has no folder to go, and its proof is the heartbeat the daemon takes away.
-            gone = not record.folder.exists()
-            if gone or not pid_runs(pid) or ((keep or state.harness != HARNESS_ZETTCODE) and not record.beating()):
-                if not keep:
-                    record.remove()
-                    return "stopped"
-                if gone:
-                    return "stopped; its record was removed"
-                # The process may have left without reaching its own last act (killed from elsewhere, an error while
-                # the client closed), and then the heartbeat is still fresh: take it away, so the record reads dead by
-                # the rule and not by a pid the system can hand to another process within the beat's thirty seconds.
-                record.end_owned_beat(state.token)
-                return "stopped; its record was kept"
+            if not record.folder.exists():
+                return "stopped; its record was removed" if keep else "stopped"
+            if not pid_runs(pid) or ((keep or state.harness != HARNESS_ZETTCODE) and not record.beating()):
+                if not for_update or not self._session_is_locked(state):
+                    return self._finish_stop(record, state, keep=keep)
             time.sleep(POLL_SECONDS)
-        _signal(pid, getattr(signal, "SIGKILL", signal.SIGTERM))
-        if keep:
-            record.end_owned_beat(state.token)  # killed, it cannot take its own heartbeat away
-        else:
-            record.remove()
-        return "did not stop in time, so it was killed"
+        if for_update:
+            raise UpdateFailed("the daemon did not stop in time; the new settings were not written")
+        return self._finish_stop(record, state, keep=keep, force=True)
+
+    @staticmethod
+    def _session_is_locked(state: State) -> bool:
+        """The daemon can drop its heartbeat before closing the client that holds the session."""
+        from zettcode.engine.storage import LOCK_FILE, SessionStore
+        from zettcode.filelock import is_held
+
+        try:
+            store = SessionStore(workspace=state.workspace)
+            return is_held(store.session_dir(state.session_id) / LOCK_FILE)
+        except (OSError, ValueError) as error:
+            raise UpdateFailed(f"could not check whether the daemon released its session: {error}") from error
+
+    def _finish_stop(self, record: Record, expected: State, *, keep: bool, force: bool = False) -> str:
+        try:
+            with record.editing() as current:
+                if current is None:
+                    return "stopped; its record was removed" if keep else "stopped"
+                self._update_target(current, expected)
+                if force and record.beating() and pid_runs(current.pid):
+                    if not _signal(current.pid, getattr(signal, "SIGKILL", signal.SIGTERM)):
+                        raise UpdateFailed("could not signal the daemon; its record was kept")
+                    self._gone(record, keep, "stopped")
+                    return "did not stop in time, so it was killed"
+                if keep:
+                    record.end_beat()
+                    return "stopped; its record was kept"
+                record.remove()
+                return "stopped"
+        except OSError as error:
+            raise UpdateFailed(f"the daemon's stop could not be finalized: {error}") from error
 
     @staticmethod
     def _gone(record: Record, keep: bool, said: str) -> str:
-        """Finish a stop whose process was already gone: keep the record or remove it.
-
-        A kept record loses its heartbeat like on the other two ways out, so it reads as dead by the same rule and not
-        by the pid alone, which a busy machine can reuse before the beat has gone stale.
-        """
+        """Finish a verified stop while holding the descriptor lock."""
         if keep:
-            if record.state is not None:
-                record.end_owned_beat(record.state.token)
+            record.end_beat()
             return f"{said}; its record was kept"
         record.remove()
         return f"{said}; its record was removed"
@@ -463,14 +538,26 @@ class Daemons:
             StillRunning: The daemon's process is alive; stop it first.
             UpdateFailed: Another process has the session open, so it is not ours to remove.
         """
-        if record.alive:
-            raise StillRunning("it is running; stop it before deleting it")
-        state = record.state
-        removed = "its record was removed"
-        if state is not None and state.harness == "zettcode" and self._erase(state.session_id, state.workspace):
-            removed = "its record and its conversation were removed"
-        record.remove()
-        return removed
+        expected = record.state
+        try:
+            with record.editing(allow_malformed=expected is None) as state:
+                if record.is_live(state):
+                    raise StillRunning("it is running; stop it before deleting it")
+                if expected is not None:
+                    self._update_target(state, expected)
+                elif state is not None:
+                    raise UpdateFailed("the daemon's record changed owners during delete; try again")
+                removed = "its record was removed"
+                if (
+                    state is not None
+                    and state.harness == HARNESS_ZETTCODE
+                    and self._erase(state.session_id, state.workspace)
+                ):
+                    removed = "its record and its conversation were removed"
+                record.remove()
+                return removed
+        except OSError as error:
+            raise UpdateFailed(f"the daemon's record could not be removed: {error}") from error
 
     @staticmethod
     def _erase(session_id: str, workspace: str) -> bool:
@@ -510,11 +597,10 @@ class Daemons:
     ) -> Record:
         """Change what is recorded about one daemon: its label, its session's title, or what it runs on.
 
-        The label is the daemon's, so it may be changed while it runs; the daemon keeps a name a reader put there
-        (see ``Daemon._label``). The title is the *session's*, and a session is written to only by the process that
-        holds its lock: while the daemon runs it holds it, and when it is gone the session is free. A blank title is
-        refused here rather than written as one. Given together, a label is written even when the title cannot be,
-        and the error says so.
+        The label is the daemon's and can change at any time. A live ZettCode daemon applies its own title as
+        metadata while it holds the session lock, and this caller waits for its acknowledgement. For a stopped
+        daemon, this caller takes the session lock itself. External harnesses only support a stopped daemon's local
+        display title. A label given with a refused native title is still written.
 
         A model or an effort is a request for a daemon that is running: it is written into the record and the daemon
         puts it in force before its next turn (or within a beat), keeping the conversation. A daemon that is gone
@@ -528,8 +614,8 @@ class Daemons:
         calls it directly and the SDK from a worker thread.
 
         Raises:
-            UpdateFailed: There is no state to change, the daemon still runs, its session is open in another
-                process, its record cannot be written, the title is not one a session can carry, the model or
+            UpdateFailed: There is no state to change, the session is open in another process, the live title
+                change is unsupported or not acknowledged, the record or title cannot be written, the model or
                 the effort is not one this machine has configured, or the permission is not one of
                 :data:`~zettcode.daemon.PERMISSIONS` (or could not be put in force by restarting).
         """
@@ -557,14 +643,29 @@ class Daemons:
                 raise UpdateFailed(f"{harness_title} daemons only support --permission deny")
             if title is not None and not title.strip():
                 raise UpdateFailed("a title needs at least one character")
-            return self._write(
-                record,
-                lambda current: dataclasses.replace(
-                    current or state,
-                    name=(name.strip() or None) if name is not None else (current or state).name,
-                    title=title.strip() if title is not None else (current or state).title,
-                ),
-            )
+            if title is None:
+                return self._write(
+                    record,
+                    lambda current: dataclasses.replace(
+                        current or state, name=(name.strip() or None) if name is not None else (current or state).name
+                    ),
+                )
+            try:
+                with record.editing() as current:
+                    current = self._update_target(current, state)
+                    # The external harness has no native session lock to protect a stale heartbeat case.
+                    if record.beating() and pid_runs(current.pid):
+                        raise UpdateFailed(f"{harness_title} daemons do not support live title updates; stop it first")
+                    record.save(
+                        dataclasses.replace(
+                            current,
+                            title=title.strip(),
+                            name=(name.strip() or None) if name is not None else current.name,
+                        )
+                    )
+            except OSError as error:
+                raise UpdateFailed(f"the daemon's record could not be written: {error}") from error
+            return record
         cleaned = None if title is None else title.strip()
         label = None if name is None else (name.strip() or None)
         wanted_model = None if model is None else model.strip()
@@ -601,16 +702,23 @@ class Daemons:
                 except UpdateFailed as secondary:
                     raise UpdateFailed(f"{said}; and {secondary}") from error
                 raise UpdateFailed(f"{said}; the other changes were written") from error
-        other = name is not None or wanted_model is not None or wanted_effort is not None or permission is not None
+        other = name is not None or wanted_model is not None or wanted_effort is not None
+
+        stopped = False
+        revision = secrets.token_hex(16) if permission is not None else state.permission_revision
 
         def applied(current: State | None, *, title: str | None, level: bool = True) -> State:
-            base = current or state
+            base = self._update_target(current, state) if permission is not None else (current or state)
             if name is not None:
                 base = dataclasses.replace(base, name=label)
             if permission is not None and level:
                 # Only where the command can finish what it started: a path that raises still has a daemon running
                 # with the old level, and a record that says otherwise is a lie `daemon list` repeats.
-                base = dataclasses.replace(base, permission=permission)
+                if record.is_live(base) and not stopped:
+                    raise UpdateFailed("the daemon became live during the settings update; try again")
+                if stopped and base.permission_revision != state.permission_revision:
+                    raise UpdateFailed("another permission update replaced this one; refusing to restart")
+                base = dataclasses.replace(base, permission=permission, permission_revision=revision)
             if wanted_model is not None:
                 base = dataclasses.replace(base, requested_model=wanted_model)
             if wanted_effort is not None:
@@ -622,21 +730,26 @@ class Daemons:
                 base = dataclasses.replace(base, title=title)
             return base
 
-        if title is not None and not cleaned:
-            # Before the stop: a title that cannot be written must not leave a daemon stopped and a level that was
-            # never put in force.
-            if other:
-                self._write(record, lambda current: applied(current, title=None, level=False))
-                raise UpdateFailed("a title needs at least one character; the other changes were written")
-            raise UpdateFailed("a title needs at least one character")
+        if title is not None:
+            from zettcode.engine.storage import MAX_TITLE
+
+            invalid_title = None
+            if not cleaned:
+                invalid_title = "a title needs at least one character"
+            elif len(cleaned) > MAX_TITLE:
+                invalid_title = f"Session title must contain between 1 and {MAX_TITLE} characters"
+            if invalid_title is not None:
+                if other:
+                    self._write(record, lambda current: applied(current, title=None, level=False))
+                    invalid_title += "; the other changes were written"
+                raise UpdateFailed(invalid_title)
         # A shell level is a restart, and the stop happens before anything is written: a daemon that started a turn
         # between reading the state and this line is caught by `stop` itself, and the record never names a level the
         # running process was not started with. Stopping first also frees the session, so a title given with a level
         # can be applied in the same command.
-        stopped = False
         if permission is not None and record.alive:
             try:
-                self.stop(record, keep=True)
+                self.stop(record, keep=True, for_update=True)
             except StillWorking as error:
                 raise UpdateFailed(
                     "the daemon is working on a turn; a new shell level starts it again, so wait for the turn to end "
@@ -644,10 +757,19 @@ class Daemons:
                 ) from error
             stopped = True
 
-        def refuse(said: str) -> NoReturn:
-            """Raise, putting the daemon back first when this command already stopped it."""
+        def refuse(said: str, *, expected_revision: str | None = None) -> NoReturn:
+            """Raise, putting the daemon back only if this command still owns its settings."""
             if stopped:
-                said = self._put_back(record, state, said)
+                fresh = Record(record.folder)
+                current = fresh.state
+                if (
+                    current is not None
+                    and current.same_owner(state)
+                    and current.permission_revision
+                    == (state.permission_revision if expected_revision is None else expected_revision)
+                    and not fresh.alive
+                ):
+                    said = self._put_back(fresh, state, said)
             raise UpdateFailed(said)
 
         def finish(updated: Record) -> Record:
@@ -663,10 +785,13 @@ class Daemons:
             except UpdateFailed as error:
 
                 def restore(current: State | None) -> State:
-                    return dataclasses.replace(current or state, permission=state.permission)
+                    base = self._update_target(current, state)
+                    if base.permission_revision != revision:
+                        raise UpdateFailed("another permission update replaced this one; its settings were kept")
+                    return dataclasses.replace(base, permission=state.permission)
 
                 self._write(updated, restore)
-                refuse(f"{error}")
+                refuse(f"{error}", expected_revision=revision)
 
         if cleaned is None:
             try:
@@ -674,28 +799,111 @@ class Daemons:
             except UpdateFailed as error:
                 refuse(f"{error}")
             return finish(updated)
-        if record.alive and not stopped:
-            message = "the daemon is running, and its session is its own; stop it before naming it"
-            if other:
-                self._write(record, lambda current: applied(current, title=None, level=False))
-                message += "; the other changes were written"
-                if permission is not None:
-                    # Not written either: this path never restarts, and a record naming a level the running
-                    # process was not started with is what `daemon list` would report wrongly.
-                    message += ", and the shell level was not changed"
-            raise UpdateFailed(message)
         try:
-            self._rename(record.session_id, state.workspace, cleaned)
+            updated = self._update_title(
+                record,
+                state,
+                cleaned,
+                stopped=stopped,
+                allow_live=permission is None,
+                applied=lambda current, title: applied(current, title=title, level=title is not None),
+                other=other,
+            )
         except UpdateFailed as error:
-            if other:
-                self._write(record, lambda current: applied(current, title=None, level=False))
-                refuse(f"{error}; the other changes were written")
-            refuse(f"{error}")
-        try:
-            updated = self._write(record, lambda current: applied(current, title=cleaned))
-        except UpdateFailed as error:
-            refuse(f"{error}; the session was renamed, so its record still says the old title")
+            refuse(str(error))
         return finish(updated)
+
+    @staticmethod
+    def _update_target(current: State | None, expected: State) -> State:
+        if current is None or not current.same_owner(expected) or current.harness != expected.harness:
+            raise UpdateFailed("the daemon's record changed owners during the update; try again")
+        return current
+
+    def _update_title(
+        self,
+        record: Record,
+        expected: State,
+        title: str,
+        *,
+        stopped: bool,
+        allow_live: bool,
+        applied: Callable[[State, str | None], State],
+        other: bool,
+    ) -> Record:
+        request: TitleUpdate | None = None
+        renamed = False
+        try:
+            with record.editing() as current:
+                current = self._update_target(current, expected)
+                try:
+                    if record.is_live(current):
+                        if stopped or not allow_live:
+                            raise UpdateFailed("the daemon is running; the shell level and title were not changed")
+                        if current.status not in ("idle", "working"):
+                            raise UpdateFailed(f"the daemon is {current.status}; try again once it is ready")
+                        if not current.live_title:
+                            raise UpdateFailed("this daemon version does not support live title updates; stop it first")
+                        pending = current.title_update
+                        now = time.monotonic()
+                        if pending is not None and pending.deadline > now:
+                            raise UpdateFailed("another title update is in progress; try again")
+                        request = TitleUpdate(secrets.token_hex(16), title, now + TITLE_SECONDS)
+                    else:
+                        if record.alive and not stopped:
+                            raise UpdateFailed("the daemon stopped before it could apply the title; try again")
+                except UpdateFailed as error:
+                    if other:
+                        record.save(applied(current, None))
+                        raise UpdateFailed(f"{error}; the other changes were written") from error
+                    raise
+                updated = dataclasses.replace(
+                    applied(current, None if request is not None else title), title_update=request
+                )
+                if request is None:
+                    # Check the entire descriptor update before touching the session. A newer permission
+                    # write can supersede this operation while the daemon is shutting down.
+                    try:
+                        self._rename(current.session_id, current.workspace, title)
+                    except UpdateFailed as error:
+                        if other:
+                            record.save(applied(current, None))
+                            raise UpdateFailed(f"{error}; the other changes were written") from error
+                        raise
+                    renamed = True
+                record.save(updated)
+        except OSError as error:
+            detail = "; the session was renamed but its record could not be updated" if renamed else ""
+            raise UpdateFailed(f"the daemon's record could not be written: {error}{detail}") from error
+        if request is None:
+            return record
+        try:
+            return self._await_title(record, expected, request)
+        except UpdateFailed as error:
+            if other:
+                raise UpdateFailed(f"{error}; the other changes were written") from error
+            raise
+
+    @staticmethod
+    def _await_title(record: Record, expected: State, request: TitleUpdate) -> Record:
+        while time.monotonic() < request.deadline:
+            fresh = Record(record.folder)
+            state = Daemons._update_target(fresh.state, expected)
+            reply = state.title_update
+            if reply is not None and reply.id == request.id and reply.done:
+                # Read the result before releasing the slot, so concurrent callers cannot consume each other's ack.
+                remaining = min(POLL_SECONDS, max(0.0, request.deadline - time.monotonic()))
+                with contextlib.suppress(OSError), record.editing(wait=remaining) as current:
+                    if current is not None and current.same_owner(expected) and current.title_update == reply:
+                        record.save(dataclasses.replace(current, title_update=None))
+                if reply.error is not None:
+                    raise UpdateFailed(f"the daemon could not rename its session: {reply.error}")
+                return fresh
+            if not fresh.alive or state.status == "stopping" or reply is None or reply.id != request.id:
+                raise UpdateFailed(
+                    "the daemon stopped or withdrew the request before confirming the title; check daemon list"
+                )
+            time.sleep(POLL_SECONDS)
+        raise UpdateFailed("the daemon did not confirm the title update in time; check daemon list before retrying")
 
     def _put_back(self, record: Record, state: State, said: str) -> str:
         """Start a daemon this command stopped back at the level it had, and return the sentence to raise.
@@ -719,6 +927,8 @@ class Daemons:
                 system_prompt=state.system_prompt,
                 plugin_arguments=state.plugin_arguments,
                 plugin_state=state.plugin_state,
+                expected_stopped_token=state.token,
+                expected_permission_revision=record.state.permission_revision if record.state is not None else "",
             )
         except SpawnFailed as error:
             return f"{said}; and it could not be started again: {error}"
@@ -752,6 +962,8 @@ class Daemons:
                 system_prompt=state.system_prompt,
                 plugin_arguments=state.plugin_arguments,
                 plugin_state=state.plugin_state,
+                expected_stopped_token=state.token,
+                expected_permission_revision=state.permission_revision,
             )
         except SpawnFailed as error:
             raise UpdateFailed(
@@ -887,6 +1099,8 @@ def _options(
     parent_session_id: str | None = None,
     compact_percent: float | None = None,
     harness: str = "zettcode",
+    expected_stopped_token: str | None = None,
+    expected_permission_revision: str | None = None,
 ) -> Options:
     """Build what ``daemon run`` should be told, without importing its module until it is needed."""
     from .run import Options
@@ -905,6 +1119,8 @@ def _options(
         parent_session_id=parent_session_id,
         compact_percent=compact_percent,
         harness=harness,
+        expected_stopped_token=expected_stopped_token,
+        expected_permission_revision=expected_permission_revision,
     )
 
 

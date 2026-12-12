@@ -33,7 +33,7 @@ from zettcode.messaging.relayed import batch_size
 from zettcode.sdk.events import ApprovalRequested, QuestionAsked
 from zettcode.sdk.types import DIRECT_EMPTY, DIRECT_FAILED, IncomingMessage, Receipt
 
-from .state import Record, Registry, State
+from .state import Record, Registry, State, TitleUpdate
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from collections.abc import Callable, Mapping
@@ -148,6 +148,9 @@ class Options:
     #: Process-only override of the selected model's automatic compaction percentage.
     compact_percent: float | None = None
     harness: str = "zettcode"
+    #: Settings restarts may only claim the stopped launch they intended to replace.
+    expected_stopped_token: str | None = None
+    expected_permission_revision: str | None = None
 
 
 class Daemon:
@@ -171,6 +174,9 @@ class Daemon:
         #: How often this process has asked the model for a title. A session the model cannot name is left unnamed
         #: rather than costing a call at the end of every turn.
         self._naming_attempts = 0
+        # If state.json could not record the result, retry the acknowledgement, not the metadata write.
+        self._title_result: TitleUpdate | None = None
+        self._displaced: State | None = None
         #: When each running tool call began, by call id, so its end can say how long it took.
         self._calls: dict[str, float] = {}
         self._choice_task: asyncio.Task[ChoiceAnswer | None] | None = None
@@ -195,13 +201,36 @@ class Daemon:
                 readable, name = False, "this session's model"
             if not readable:
                 return Receipt(False, f"{name} does not accept pictures; send the text alone or choose another model")
-        receipt = self.inbox.offer(message)
+        # Publish work under the same lock used to stop an idle daemon, before accepting the message.
+        try:
+            with self.record.editing(wait=0) as current:
+                if current is None or not self._owns(current) or current.status == "stopping":
+                    return Receipt(False, "this daemon is stopping or no longer owns its record")
+                if current.status == "starting":
+                    return Receipt(False, "this daemon is still starting", busy=True)
+                if not self.inbox.busy:
+                    self.record.save(replace(current, status="working", work_started_at=time.time()))
+                receipt = self.inbox.offer(message)
+        except OSError:
+            return Receipt(False, "this daemon is updating its state; try again", busy=True)
         if receipt.accepted and self._choice_task is not None:
             # The SDK may already have more approval events queued for this turn. Do not reopen review
             # after an inbound message withdraws the first choice.
             self._approval_revoked = True
             self._withdraw_choice()
         return receipt
+
+    def _owns(self, state: State) -> bool:
+        return (
+            state.token == self.options.token
+            and state.pid == os.getpid()
+            and state.session_id == self.client.session.id
+        )
+
+    def _owned(self, state: State | None) -> State:
+        if state is None or not self._owns(state) or state.status == "stopping":
+            raise OSError("this daemon no longer owns an active record")
+        return state
 
     def _withdraw_choice(self) -> None:
         if self._choice_task is not None:
@@ -214,7 +243,6 @@ class Daemon:
         _stop_on_signals(self.stopping)
         # Written before the connection is attempted: a start that fails after this point leaves a record the start
         # that made it can recognise as its own and remove, rather than a folder nobody can account for.
-        previous = self.record.state
         ready = False
         try:
             await self.mark("starting")
@@ -225,24 +253,14 @@ class Daemon:
             ready = True
         finally:
             if not ready:
-                if previous is not None:
-
-                    def restore(current: State | None) -> State:
-                        if current is not None and current.token not in (self.options.token, previous.token):
-                            raise OSError("another start replaced this daemon's record; refusing rollback")
-                        return previous
-
-                    # Rollback is best effort: a damaged or replaced descriptor must stay intact,
-                    # and a refusal to restore it must not hide the startup failure.
-                    with contextlib.suppress(OSError):
-                        self.record.change(restore)
-                    self.record.end_beat()
-                else:
-                    current = State.load(self.record.folder)
-                    if (current is not None and current.token == self.options.token) or not (
-                        self.record.folder / "state.json"
-                    ).exists():
-                        self.record.remove()
+                # Never restore a snapshot from before this launch took ownership.
+                with contextlib.suppress(OSError), self.record.editing() as current:
+                    if current is not None and current.token == self.options.token and not current.remove:
+                        self.record.end_beat()
+                        if self._displaced is not None:
+                            self.record.save(self._displaced)
+                        else:
+                            self.record.remove()
         beating = asyncio.ensure_future(self._beat())
         try:
             await self.stopping.wait()
@@ -258,12 +276,11 @@ class Daemon:
             # answers. Only a stop that asked for the record to go (``kill``) removes it. Any other end — a ``stop``, a
             # Ctrl-C, the machine shutting down — leaves it, as a dead one the reader can start again or delete: a
             # daemon someone set up on purpose has to still be there after a reboot.
-            if self._asked_to_remove(State.load(self.record.folder)):
-                self.record.remove()
-            else:
-                # Nothing removes the folder now, so the daemon says it is gone the one way that does not depend on
-                # its pid: it takes its heartbeat away, and the record reads as dead from here on.
-                self.record.end_beat()
+            with self.record.editing() as current:
+                if self._asked_to_remove(current):
+                    self.record.remove()
+                elif current is not None and current.token == self.options.token and current.pid == os.getpid():
+                    self.record.end_beat()
         return EXIT_OK
 
     def _asked_to_remove(self, current: State | None) -> bool:
@@ -311,6 +328,8 @@ class Daemon:
             await self._apply_requests()
             self.work_started_at = time.time()
             await self.mark("working")
+            if self.stopping.is_set():
+                return
             await self._turn(message)
             await self._name_it()
         finally:
@@ -330,7 +349,9 @@ class Daemon:
         reader replaced while this one was being applied is kept for the next try.
         """
         state = State.load(self.record.folder)
-        if state is None or (state.requested_model is None and state.requested_effort is None):
+        if state is None or not self._owns(state) or state.status == "stopping":
+            return
+        if state.requested_model is None and state.requested_effort is None:
             return
         wanted_model, wanted_effort = state.requested_model, state.requested_effort
         failure: str | None = None
@@ -346,7 +367,7 @@ class Daemon:
             self.record.log(f"now running {self.client.model.name} · effort {self.client.effort}")
 
         def applied(current: State | None) -> State:
-            base = current or state
+            base = self._owned(current)
             clears_model = base.requested_model == wanted_model
             clears_effort = base.requested_effort == wanted_effort
             model, window = self.client.model.name, self._window()
@@ -609,7 +630,6 @@ class Daemon:
             self.stopping.set()
             self.record.end_beat()
             raise
-        self.record.beat()
         sent, made, context, cache_rate = self._spend()
         state = State(
             session_id=self.client.session.id,
@@ -621,7 +641,6 @@ class Daemon:
             work_started_at=self.work_started_at,
             model=self.client.model.name,
             effort=self.client.effort,
-            title=self._title(),
             name=self.options.name,  # replaced inside the lock by the label the record already holds
             permission=self.options.permission,
             system_prompt=self.options.system_prompt,
@@ -634,32 +653,67 @@ class Daemon:
             broker=self._connected(),
             plugin_arguments={key: dict(value) for key, value in self.options.plugin_arguments.items()} or None,
             plugin_state=plugin_state,
+            live_title=True,
         )
         # The lock is tried, not waited for: this runs on the event loop, and a reader changing a label holds it for
         # a moment. A write that missed is made by the next mark — the turn did not fail for it.
         for attempt in range(3):
+            if self.stopping.is_set() and status != "stopping":
+                return
+            if status == "idle" and self.inbox.busy:
+                return  # A new turn was admitted during the retry; do not overwrite its state or clock.
             try:
-                self.record.change(
-                    lambda current: replace(
-                        state,
-                        name=self._label(current),
-                        requested_model=current.requested_model if current is not None else None,
-                        requested_effort=current.requested_effort if current is not None else None,
-                        requested_error=current.requested_error if current is not None else None,
-                        # A stop that wants the record kept writes the field before it signals, and this write is the
-                        # daemon's last: built afresh, the state would say "do not keep" and the daemon would remove
-                        # the record it was asked to leave. What counts as this process's ask is `_asked_to_keep`.
-                        keep=self._asked_to_keep(current),
-                        remove=self._asked_to_remove(current),
-                    ),
-                    wait=0,
-                )
+                with self.record.editing(wait=0) as current:
+                    if status == "starting":
+                        expected = self.options.expected_stopped_token
+                        if expected is not None and (current is None or current.token != expected or current.remove):
+                            raise RuntimeError(
+                                "the stopped daemon record was removed or replaced; refusing to restart it"
+                            )
+                        revision = self.options.expected_permission_revision
+                        if revision is not None and (current is None or current.permission_revision != revision):
+                            raise RuntimeError("another permission update replaced this one; refusing to restart")
+                        if current is not None and (current.remove or self.record.is_live(current)):
+                            raise RuntimeError("another launch or a kill owns the daemon record")
+                        self._displaced = current
+                        if current is not None:
+                            current.save(self.record.startup_backup(self.options.token))
+                    elif status != "stopping" and self.stopping.is_set():
+                        return
+                    elif current is None or not self._owns(current):
+                        self.stopping.set()
+                        return
+                    self.record.save(
+                        replace(
+                            state,
+                            status=self._marked_status(status, state, current),
+                            # Read under the lock, not before the retry sleep: a title request can land in between.
+                            title=self._title(),
+                            title_update=current.title_update
+                            if current is not None and state.same_owner(current)
+                            else None,
+                            name=self._label(current),
+                            requested_model=current.requested_model if current is not None else None,
+                            requested_effort=current.requested_effort if current is not None else None,
+                            requested_error=current.requested_error if current is not None else None,
+                            keep=self._asked_to_keep(current),
+                            remove=self._asked_to_remove(current),
+                        )
+                    )
+                    self.record.beat()
                 return
             except OSError as error:
                 if attempt == 2:
+                    if status == "starting":
+                        raise
                     self.record.log(f"the state file could not be written: {error}")
                     return
                 await asyncio.sleep(0.02)
+
+    def _marked_status(self, status: str, state: State, current: State | None) -> str:
+        if current is not None and state.same_owner(current) and current.status == "stopping":
+            return "stopping"
+        return status
 
     def _spend(self) -> tuple[int | None, int | None, int | None, float | None]:
         """Return token totals, the context level, and the latest cache observation."""
@@ -699,10 +753,10 @@ class Daemon:
         if connected is None:
             return
         current = State.load(self.record.folder)
-        if current is None or current.broker is connected:
+        if current is None or not self._owns(current) or current.broker is connected:
             return
         try:
-            self.record.change(lambda state: replace(state or current, broker=connected), wait=0)
+            self.record.change(lambda state: replace(self._owned(state), broker=connected), wait=0)
         except OSError as error:
             self.record.log(f"the connection could not be recorded: {error}")
 
@@ -720,7 +774,7 @@ class Daemon:
         if not self.inbox.busy:
             return
         current = State.load(self.record.folder)
-        if current is None:
+        if current is None or not self._owns(current):
             return
         sent, made, context, cache_rate = self._spend()
         if sent is None and made is None and context is None and cache_rate is None:
@@ -739,7 +793,7 @@ class Daemon:
         try:
             self.record.change(
                 lambda fresh: replace(
-                    fresh or current,
+                    self._owned(fresh),
                     input_tokens=sent,
                     output_tokens=made,
                     context_tokens=context,
@@ -751,15 +805,68 @@ class Daemon:
         except OSError as error:
             self.record.log(f"the counters could not be written: {error}")
 
-    async def _beat(self) -> None:
-        """Keep the heartbeat fresh while this process lives, and take up a setting a reader asked for.
+    async def _apply_title(self) -> None:
+        """Apply a local metadata edit even during a turn, without going through the inbox or broker."""
+        from zettcode.sdk.errors import SessionLockedError
 
-        A request is applied between turns: a run in progress already holds the model and the level it started with,
-        and swapping them under it would change the compression it is halfway through.
-        """
-        while True:
-            self.record.beat()
+        state = State.load(self.record.folder)
+        if self.stopping.is_set() or state is None or state.title_update is None or state.title_update.done:
+            return
+        renamed = False
+        try:
+            with self.record.editing(wait=0) as current:
+                if (
+                    current is None
+                    or current.token != self.options.token
+                    or current.pid != os.getpid()
+                    or current.session_id != self.client.session.id
+                    or current.status not in ("idle", "working")
+                ):
+                    return
+                request = current.title_update
+                if request is None or request.done:
+                    return
+                result = self._title_result
+                if result is None or result.id != request.id:
+                    if time.monotonic() >= request.deadline:
+                        return
+                    try:
+                        title = await self.client.session.rename(request.title)
+                    except (OSError, ValueError, SessionLockedError) as error:
+                        result = replace(request, done=True, error=str(error))
+                    else:
+                        renamed = True
+                        result = replace(request, done=True, title=title)
+                    self._title_result = result
+                saved_title = result.title if result.error is None else current.title
+                self.record.save(replace(current, title=saved_title, title_update=result))
+                self._title_result = None
+        except OSError as error:
+            self.record.log(f"the title update could not be acknowledged: {error}")
+        if renamed:
+            # Re-describe the same broker session and work clock. Reconnect sends the latest description too.
+            try:
+                self.client.report_work(self.work_started_at)
+            except Exception as error:  # noqa: BLE001 - publishing presence must not end the heartbeat
+                self.record.log(f"the title could not be advertised to the broker: {error}")
+
+    async def _beat(self) -> None:
+        """Keep the heartbeat fresh and apply title edits, or model settings when between turns."""
+        while not self.stopping.is_set():
+            try:
+                with self.record.editing(wait=0) as current:
+                    if current is None or not self._owns(current):
+                        self.stopping.set()
+                        return
+                    if current.status != "stopping":
+                        self.record.beat()
+            except OSError:
+                pass  # Another writer holds the record briefly; try again on the next beat.
+            await self._apply_title()
             if not self.inbox.busy:
+                current = State.load(self.record.folder)
+                if current is not None and current.token == self.options.token and current.status == "working":
+                    await self.mark("idle")
                 await self._apply_requests()
             else:
                 self._refresh_counters()

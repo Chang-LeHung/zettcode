@@ -669,6 +669,27 @@ async def test_the_model_can_be_asked_to_name_a_session_and_will_not_rename_one_
         assert await client.session.name_it() == "Fix the parser", "already named: the title stands"
 
 
+async def test_a_manual_title_wins_while_the_model_is_naming_the_session(tmp_path, monkeypatch):
+    entered, release = asyncio.Event(), asyncio.Event()
+
+    async def suggested_title(_request):
+        entered.set()
+        await release.wait()
+        return "Suggested title"
+
+    wire(monkeypatch, ScriptedModel("First answer", suggested_title))
+    async with make(tmp_path) as client:
+        await client.prompt("First question")
+        naming = asyncio.create_task(client.session.name_it())
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            await client.session.rename("Manual title")
+        finally:
+            release.set()
+            assert await asyncio.wait_for(naming, 2) == "Manual title"
+        assert client.session.title == "Manual title"
+
+
 async def test_a_fork_is_a_new_session_with_the_same_context_and_the_original_is_untouched(tmp_path, monkeypatch):
     model = wire(monkeypatch, ScriptedModel("first answer", "fork answer"))
     async with make(tmp_path) as client:

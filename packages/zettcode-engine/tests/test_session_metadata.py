@@ -345,7 +345,7 @@ def test_a_write_that_fails_leaves_the_old_file_and_no_temporary_one_behind(tmp_
 
     assert written is False
     assert read_session_metadata(path, "s1") == first, "a reader still sees the old file whole"
-    assert [p.name for p in path.parent.iterdir()] == [SESSION_METADATA_FILE], "and no temporary file is left"
+    assert not list(path.parent.glob("*.tmp")), "and no temporary file is left"
 
 
 def test_a_read_only_store_does_not_stop_a_conversation(tmp_path: Path):
@@ -357,6 +357,24 @@ def test_a_read_only_store_does_not_stop_a_conversation(tmp_path: Path):
     assert (
         write_session_metadata(path, SessionMetadata(session_id="s", created_at=RECENTLY, updated_at=RECENTLY)) is False
     )
+
+
+async def test_a_racing_metadata_repair_cannot_clobber_a_new_title(tmp_path: Path, monkeypatch):
+    store = _store(tmp_path)
+    await store.append("s1", "req", UserMessage(content="hello"))
+    path = _file(store, "s1")
+    original = read_session_metadata(path, "s1")
+    path.unlink()
+    real = store_module.write_session_metadata
+
+    def race(path, metadata, *, repair=False):
+        if repair:
+            assert real(path, original.model_copy(update={"title": "Owner's edit"}))
+        return real(path, metadata, repair=repair)
+
+    monkeypatch.setattr(store_module, "write_session_metadata", race)
+    assert (await store.list_sessions())[0].title == "Owner's edit"
+    assert read_session_metadata(path, "s1").title == "Owner's edit"
 
 
 # -- a file that is missing, damaged, or wrong is rebuilt, not trusted -----------------------------

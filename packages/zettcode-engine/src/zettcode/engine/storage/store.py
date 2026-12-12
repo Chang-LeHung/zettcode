@@ -666,7 +666,8 @@ class SessionPersistenceMixin:
         The title is metadata, not conversation, so renaming rewrites the session's small
         metadata file and never shows up in the message history. Naming a session that has
         not been used yet creates it: the header that marks a session is written first, so a
-        name the user typed is never dropped for want of a conversation.
+        name the user typed is never dropped for want of a conversation. An unwritable metadata
+        file raises ``OSError`` rather than reporting success for a title that was not saved.
         """
         cleaned = title.strip()
         if not cleaned or len(cleaned) > MAX_TITLE:
@@ -677,8 +678,10 @@ class SessionPersistenceMixin:
             metadata = (
                 self._begin_metadata(session_id, created_at) if created_at is not None else self._metadata(session_id)
             )
-        if metadata is not None:
-            write_session_metadata(self._metadata_file(session_id), metadata.model_copy(update={"title": cleaned}))
+        if metadata is None or not write_session_metadata(
+            self._metadata_file(session_id), metadata.model_copy(update={"title": cleaned})
+        ):
+            raise OSError("could not write the session title to its metadata")
 
     def fork(self, session_id: str) -> str:
         """Copy the context one session carries into a new session, and return its id.
@@ -1084,8 +1087,10 @@ class SessionPersistenceMixin:
             updated_at=old.updated_at if old is not None else header.created_at,
             title=old.title if old is not None else None,
         )
-        write_session_metadata(self._metadata_file(session_id), metadata)
-        return metadata
+        path = self._metadata_file(session_id)
+        if write_session_metadata(path, metadata, repair=True):
+            return metadata
+        return read_session_metadata(path, session_id) or metadata
 
     def _legacy_rows(self) -> dict[str, SessionInfo]:
         """Return what the old workspace log says about each session, folded once per change.
