@@ -1489,11 +1489,17 @@ async def test_tree_opens_a_read_only_page_at_the_exact_current_session(monkeypa
 
     def read_tree(*, store, current_id, local):
         assert store == app.client.config.store
-        assert current_id == current == local.session_id and local.active
+        assert current_id == current == local.session_id and local.active and local.harness == "zettcode"
         return project_tree(
             [
                 TreeSession(session_id=parent, title="Offline parent"),
-                TreeSession(session_id=current, parent_session_id=parent, title="In this window", active=True),
+                TreeSession(
+                    session_id=current,
+                    parent_session_id=parent,
+                    title="In this window",
+                    harness=local.harness,
+                    active=True,
+                ),
                 TreeSession(session_id=other, parent_session_id=parent, title="Only in All"),
             ],
             current_id=current_id,
@@ -1521,7 +1527,7 @@ async def test_tree_opens_a_read_only_page_at_the_exact_current_session(monkeypa
     harness.resize(17, 9)
     narrow = harness.render().text
     assert "○" in narrow and "*●" in narrow
-    assert "1·" in narrow  # Depth survives even when a full-width label would not fit.
+    assert "├─" in narrow and "└─" in narrow  # Branches survive even when a full-width label would not fit.
     assert page.list.current.value == all_cursor
     harness.press("escape")
     assert app.app.screens.top.name == "main"

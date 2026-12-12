@@ -575,6 +575,13 @@ session marker is independent of cursor and folding state. **Done:** `test_sessi
 `test_daemon.py::test_cli_attaches_to_a_live_broker_session_and_keeps_it_after_the_parent_leaves`;
 `test_zettcode_app.py::test_tree_opens_a_read_only_page_at_the_exact_current_session`.
 
+The terminal draws connectors from the visible forest and keeps ID, HARNESS, TITLE and WORKSPACE aligned in
+terminal cells across views and folds. It uses the snapshot's actual harness (unknown is `—`), compresses deep
+ancestry visibly and drops workspace before the core labels. Recursive folding traverses the validated All
+subtree even from Active, without affecting unrelated branches or moving the cursor off its selected root.
+**Done:** app `test_session_tree_page.py` (painted frames at wide and narrow widths, mixed-width text, real Shift-arrow
+input, viewports and a chain beyond Python's recursion limit).
+
 ### Codex harness
 
 The default Codex harness registration loads only metadata. Its catalog uses the pinned bundled App Server and

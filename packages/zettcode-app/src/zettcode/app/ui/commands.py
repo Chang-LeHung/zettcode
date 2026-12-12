@@ -28,6 +28,7 @@ from zettcode.plugin_api.commands import (
     subcommand_words,
 )
 from zettcode.presenters.statusline import NAMES, Part
+from zettcode.wire import HARNESS_ZETTCODE
 
 from .widgets import (
     PetPage,
@@ -316,7 +317,12 @@ class ShellCommands(CommandProvider):
         if shell.native_session_visible:
             session = shell.client.session
             current_id = session.id
-            local = TreeSession(session_id=current_id, workspace=str(config.workspace), active=not session.locked)
+            local = TreeSession(
+                session_id=current_id,
+                workspace=str(config.workspace),
+                harness=HARNESS_ZETTCODE,
+                active=not session.locked,
+            )
         elif (foreground := shell.foreground_session) is not None:
             current_id = foreground.id
             local = TreeSession(
