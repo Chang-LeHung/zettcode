@@ -25,6 +25,22 @@ The command creates a prompt, not a process: the current agent performs the hand
 it reports why rather than claiming the work is running. This is not a separate worktree automatically; say so in
 the task if the daemon's edits need an isolated worktree.
 
+## Browse the session tree
+
+Open `/tree` in the terminal, or run `zettcode daemon tree` from the shell. **Active** shows the broker's
+connected sessions and this machine's running daemons across workspaces, with any offline ancestors needed to
+show how they are connected. A parent the tree cannot find is marked unknown, not inferred from a title or name.
+
+Press Tab for **All**, which adds locally indexed history, and Tab again to return to **Active**. Use ↑/↓ to move,
+←/→ or Enter to fold and unfold, and Esc to close. `*` marks the current session independently of the cursor.
+Reopen `/tree` for a new snapshot. From the shell, pass `--all` for history, `--json` for flat rows with depths and
+parent IDs, or `--current SESSION` to mark an exact ID. The shell does not guess which session is yours.
+
+An online daemon can attach a child using the same `spawn --parent-session-id` option as any other live session.
+The tree is read-only: it does not start daemons, change permissions, or show message traffic like `/hub`'s Graph.
+Older conversations may be listed without their parent if it was not indexed and no daemon record supplies it.
+The tree does not scan transcripts to recover these links.
+
 ## Start one
 
 ```bash

@@ -1179,36 +1179,16 @@ def _check_external_permission(title: str, permission: str, *, supports_auto: bo
 
 def _check_live_parent(session_id: str) -> None:
     """Require an exact session id on the already running broker's authenticated roster."""
-    import httpx
-
-    from zettcode.broker.files import broker_dir, read_note
-    from zettcode.broker.protocol import PROTOCOL_VERSION, SESSION_ID, roster_from_wire
+    from zettcode.broker.protocol import SESSION_ID
+    from zettcode.sdk.live_roster import RosterUnavailable, live_roster
 
     if not SESSION_ID.fullmatch(session_id):
         raise SpawnFailed(f"--parent-session-id needs an exact session id, not {session_id!r}")
-    note = read_note(broker_dir())
-    if note is None:
-        raise SpawnFailed("no session broker is running, so the parent session cannot be checked")
-    if note.version != PROTOCOL_VERSION:
-        raise SpawnFailed(f"the session broker speaks protocol {note.version}, not {PROTOCOL_VERSION}; restart it")
     try:
-        response = httpx.get(
-            f"http://127.0.0.1:{note.port}/sessions",
-            headers={"Authorization": f"Bearer {note.token}"},
-            timeout=2.0,
-            trust_env=False,
-        )
-    except (httpx.HTTPError, ValueError) as error:
-        raise SpawnFailed(f"the session broker could not be reached to check parent session {session_id!r}") from error
-    if response.status_code != 200:
-        raise SpawnFailed(f"the session broker could not list live sessions (HTTP {response.status_code})")
-    try:
-        body = response.json()
-    except ValueError as error:
-        raise SpawnFailed("the session broker returned an invalid roster") from error
-    if not isinstance(body, dict) or not isinstance(body.get("sessions"), list):
-        raise SpawnFailed("the session broker returned an invalid roster")
-    if not any(peer.session_id == session_id for peer in roster_from_wire(body["sessions"])):
+        roster = live_roster()
+    except RosterUnavailable as error:
+        raise SpawnFailed(f"cannot check parent session {session_id!r}: {error}") from error
+    if not any(peer.session_id == session_id for peer in roster):
         raise SpawnFailed(f"parent session {session_id!r} is not live on the broker; give its exact session id")
 
 

@@ -249,6 +249,13 @@ class Daemon:
             if not await self.client.join_sessions(self.take, direct=True):
                 self.record.log("the session broker is switched off, so no session can reach this daemon")
                 return EXIT_UNUSABLE
+            if self.options.parent_session_id is not None:
+                from zettcode.sdk.errors import SessionLockedError
+
+                try:
+                    await self.client.session._index_daemon_parent(self.options.parent_session_id)
+                except (OSError, ValueError, SessionLockedError) as error:
+                    return _failed(str(error))
             await self.mark("idle")
             ready = True
         finally:

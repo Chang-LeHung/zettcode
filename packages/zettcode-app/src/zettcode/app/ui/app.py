@@ -144,7 +144,7 @@ from .widgets.completer import COMMAND_PREFIX
 logger = logging.getLogger("zettcode.terminal")
 
 # Do not run native prompt commands through an external conversation.
-FOREGROUND_COMMANDS = frozenset({"/help", "/hub", "/inbox", "/model", "/new", "/resume"})
+FOREGROUND_COMMANDS = frozenset({"/help", "/hub", "/inbox", "/model", "/new", "/resume", "/tree"})
 
 
 # The contract is last on purpose: the mixins above implement its methods and must be found first.
@@ -1310,7 +1310,11 @@ class ZettCodeApp(
             if self._busy:
                 if command and self._turn_running:
                     chosen, argument = self._lookup(value)
-                    if chosen is not None and chosen.name == "/inbox" and chosen.busy_policy(argument) == "now":
+                    if (
+                        chosen is not None
+                        and chosen.name in ("/inbox", "/tree")
+                        and chosen.busy_policy(argument) == "now"
+                    ):
                         from .widgets.live_question_page import LiveQuestionPage
 
                         widget = next(screen.widget for screen in reversed(self.app.screens) if screen.interactive)

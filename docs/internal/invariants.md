@@ -551,6 +551,19 @@ The server is a thin layer on `zettcode.sdk`, so the rules below are about what 
 
 The MODEL/CTX/CACHE columns are scoped to the terminal Hub; the SDK HTTP API and TypeScript client do not expose the added listing metadata. The Hub neither backfills a daemon record from history nor reads its transcript to infer a value.
 
+### Session tree
+
+`daemon tree` and the terminal's `/tree` project the same exact-ID ancestry forest, independent of `/hub`'s
+message Graph and Children actions. Active includes live broker peers and daemons across workspaces and retains
+only their necessary offline ancestors; missing parents are explicit, names never form links, and duplicate,
+conflicting or cyclic records cannot duplicate a node or cause unbounded traversal. All adds locally indexed
+history without opening transcripts, repairing files, or requiring a broker connection. The terminal's current
+session marker is independent of cursor and folding state. **Done:** `test_session_tree.py::test_active_keeps_offline_ancestors_and_never_guesses_unknown_parents`,
+`test_session_tree.py::test_cycles_conflicting_copies_and_deep_chains_are_bounded`, `test_attachment_uses_exact_broker_id_and_workspace_copies_do_not_supply_parents`, `test_tree_reads_live_and_local_indexes_across_workspaces_without_transcripts`, `test_unreachable_broker_is_reported_without_discarding_local_records`;
+`test_session_metadata.py::test_indexed_parent_survives_a_fork_and_metadata_repair`;
+`test_daemon.py::test_cli_attaches_to_a_live_broker_session_and_keeps_it_after_the_parent_leaves`;
+`test_zettcode_app.py::test_tree_opens_a_read_only_page_at_the_exact_current_session`.
+
 ### Codex harness
 
 The default Codex harness registration loads only metadata. Its catalog uses the pinned bundled App Server and
