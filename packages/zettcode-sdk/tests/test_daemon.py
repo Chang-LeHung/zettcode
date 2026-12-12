@@ -1915,6 +1915,10 @@ def _daemon_with(
             self.reachable = True
             self.sent: list[tuple[str, str]] = []
 
+        @property
+        def measured_context_tokens(self) -> int:
+            return self.usage.context_tokens
+
         async def send_back(self, message, text: str):
             self.sent.append((message.sender_id, text))
             return True if delivers else None

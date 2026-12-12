@@ -71,6 +71,7 @@ class ExternalDaemon:
             workspace=str(options.workspace),
             kind=KIND_ZETTCODE,
             harness=harness.id,
+            model=options.model,
             direct=True,
             on_message=self.take,
         )

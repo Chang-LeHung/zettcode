@@ -50,9 +50,9 @@ class SettingsMixin(ShellState):
         selected = self.client.use_model(name)
         if self._foreground_choice is not None:
             self._foreground_choice = None
-            self._sync_messaging()
             self.composer._hits = None
             self._refresh_completions()
+        self._sync_messaging()
         if previous is None or selected.name != previous.name or selected.model != previous.model:
             self.transcript.model_changed(previous.name if previous is not None else "", selected.name)
         # A machine whose first model is one a plugin offered had nothing to warm at launch; the choice is the

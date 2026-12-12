@@ -49,6 +49,7 @@ import asyncio
 import dataclasses
 import math
 import time
+from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -143,6 +144,9 @@ class Peer:
     work_started_at: float | None = None
     started_at: float | None = None
     harness: str = HARNESS_ZETTCODE
+    model: str | None = None
+    context_tokens: int | None = None
+    context_window: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -227,8 +231,8 @@ class HubData:
 class Table:
     """What a list tab shows: its rows, the title of each column, and how wide each column after the name is.
 
-    ``finds`` is what each row can be found by, in the order of the rows (the name, the title and the id, lower-cased);
-    a row without one, like the line that says older sessions were left out, is not a match for any search.
+    ``finds`` is what each row can be found by, in the order of the rows, lower-cased. A row without one,
+    like the line that says older sessions were left out, is not a match for any search.
     """
 
     items: list[ListItem]
@@ -237,8 +241,16 @@ class Table:
     finds: tuple[str, ...] = ()
     cells: tuple[tuple[str, ...], ...] = ()
     states: tuple[str, ...] = ()
+    fallback_ids: tuple[str, ...] = ()
+    name_width: int = 4
 
-    def filtered(self, query: str) -> Table:
+    def name_layout(self, room: int) -> tuple[int, bool]:
+        """Keep the full table's NAME width even when a filter hides its widest row."""
+        gaps = COLUMN_GAP * max(0, len(self.widths) - 1)
+        fits = self.name_width + COLUMN_GAP + sum(self.widths) + gaps <= room
+        return (self.name_width if fits else min(self.name_width, max(4, room // 3))), fits
+
+    def filtered(self, query: str, *, name_width: int | None = None) -> Table:
         """Return the rows that contain every word of ``query``, ignoring case; the columns keep their widths.
 
         A blank query is every row. The widths stay those of the whole table, so the columns do not move as the
@@ -248,14 +260,18 @@ class Table:
         words = query.lower().split()
         if not words:
             return self
-        kept = [i for i, find in enumerate(self.finds) if all(w in find for w in words)]
-        return Table(
-            [self.items[i] for i in kept],
-            self.titles,
-            self.widths,
-            tuple(self.finds[i] for i in kept),
-            tuple(self.cells[i] for i in kept),
-            tuple(self.states[i] for i in kept),
+        short = _short_ids(self.fallback_ids, self.name_width if name_width is None else name_width)
+        kept = [
+            i
+            for i, find in enumerate(self.finds)
+            if all(w in f"{find} {short.get(str(self.items[i].value), '').lower()}" for w in words)
+        ]
+        return dataclasses.replace(
+            self,
+            items=[self.items[i] for i in kept],
+            finds=tuple(self.finds[i] for i in kept),
+            cells=tuple(self.cells[i] for i in kept),
+            states=tuple(self.states[i] for i in kept),
         )
 
 
@@ -273,6 +289,9 @@ class _TableView:
 
 #: The space between two columns of a table.
 COLUMN_GAP = 2
+
+#: The most cells reserved for NAME, even when all columns fit.
+TABLE_NAME_WIDTH = 20
 
 #: The most columns a table's TITLE cell takes, so a long title takes at most its own share of the row.
 TABLE_TITLE_WIDTH = 32
@@ -317,6 +336,40 @@ STEPS = ("peers", "daemons", "sessions", "graph", "build")
 STEP_LETTERS = dict(zip(STEPS, ("p", "d", "s", "g", "b"), strict=True))
 
 
+def _short_ids(ids: tuple[str, ...], width: int) -> dict[str, str]:
+    """Use the shortest distinguishing prefix of at least eight cells, or distinguish by the tail."""
+    if not ids or width < 1:
+        return {}
+    result: dict[str, str] = {}
+    start = min(width, 8)
+    for size in range(start, width + 1):
+        prefixes = Counter(session_id[:size].rstrip("-").lower() for session_id in ids)
+        for session_id in ids:
+            prefix = session_id[:size].rstrip("-")
+            if prefix and prefixes[prefix.lower()] == 1:
+                result.setdefault(session_id, prefix)
+    remaining = [session_id for session_id in sorted(ids) if session_id not in result]
+    tails = Counter(session_id[-(width - 1) :].lower() for session_id in remaining) if width > 1 else Counter()
+    used = {label.lower() for label in result.values()}
+    for session_id in remaining:
+        tail = session_id[-(width - 1) :] if width > 1 else ""
+        if tail and tails[tail.lower()] == 1:
+            label = f"…{tail}"
+            result[session_id] = label
+            used.add(label.lower())
+    number = 0
+    for session_id in remaining:
+        if session_id not in result:
+            while True:
+                number += 1
+                label = f"…{number:x}" if width > 1 else f"{number:x}"
+                if label.lower() not in used:
+                    result[session_id] = label
+                    used.add(label.lower())
+                    break
+    return result
+
+
 def _duration(started: float | None, now: float) -> str:
     """Format a known elapsed clock in days, hours, minutes and seconds, without inferring it from activity."""
     if not isinstance(started, (int, float)) or isinstance(started, bool) or started <= 0:
@@ -340,19 +393,53 @@ def _working(state: str, started: float | None, now: float, *, working: bool | N
     return state if elapsed == NEVER else f"{state}({elapsed})"
 
 
-def _table(titles: tuple[str, ...], rows: Sequence[tuple[str, str, str, tuple[str, ...], str]]) -> Table:
+def _clock_width(clock: str) -> int:
+    """Reserve by the largest unit shown, rather than making every short clock as wide as a days-long one."""
+    largest = clock.split(" ", 1)[0]
+    if largest.endswith("d"):
+        return max(2, len(largest) - 1) + len("d 23h 59m 59s")
+    if largest.endswith("h"):
+        return len("23h 59m 59s")
+    return len("59m 59s")
+
+
+def _cell_width(title: str, cell: str) -> int:
+    """Size live columns for their formats, not just the current number of digits."""
+    width = display_width(cell)
+    if title == "STATE":
+        # A duration follows working/external immediately; a daemon's status note has a space before its parens.
+        state, sep, clock = cell.partition("(")
+        if sep and state.endswith((" working", " external")):
+            return max(width, display_width(state) + _clock_width(clock[:-1]) + len("()"))
+    if title == "UPTIME" and cell != NEVER:
+        return max(width, _clock_width(cell))
+    if title == "LAST" and cell != NEVER:
+        return max(width, len("9999d ago"))
+    if title == "CTX" and cell != NEVER:
+        # Rounding can show 100.0%; the compact count keeps one decimal and a suffix.
+        return max(width, len("100.0% (999.9k)"))
+    return width
+
+
+def _table(
+    titles: tuple[str, ...],
+    rows: Sequence[tuple[str, str, str, tuple[str, ...], str]],
+    *,
+    fallback_ids: tuple[str, ...] = (),
+) -> Table:
     """Build a table whose first column is each row's name and whose second is its state.
 
     Args:
         titles: The title of every column, the name's first.
         rows: ``(value, name, state, cells, find)`` for each row: the cells are the columns after the state, and the
             state column is written as the state's dot and word, in the state's colour; ``find`` is what the row can be
-            searched by (its name, title and id), and is kept lower-cased.
+            searched by, and is kept lower-cased.
+        fallback_ids: Rows with no name that show an abbreviated ID instead.
     """
     cells = [(f"{hub_graph.glyph(state)} {text}", *rest) for _, _, state, (text, *rest), _ in rows]
     widths = tuple(
-        max([display_width(titles[index + 1])] + [display_width(row[index]) for row in cells])
-        for index in range(len(titles) - 1)
+        max(display_width(title), max((_cell_width(title, row[index]) for row in cells), default=0))
+        for index, title in enumerate(titles[1:])
     )
     items = []
     for (value, name, state, _, _), row in zip(rows, cells, strict=True):
@@ -365,8 +452,17 @@ def _table(titles: tuple[str, ...], rows: Sequence[tuple[str, str, str, tuple[st
             return [(padded[0], hub_graph.colours(theme)[state]), *((text, theme.muted) for text in padded[1:])]
 
         items.append(ListItem(value, name, "".join(padded), parts=parts))
+    short = _short_ids(fallback_ids, TABLE_NAME_WIDTH)
+    name_width = min(TABLE_NAME_WIDTH, max((4, *(display_width(short.get(value, name)) for value, name, *_ in rows))))
     return Table(
-        items, titles, widths, tuple(find.lower() for *_, find in rows), tuple(cells), tuple(r[2] for r in rows)
+        items,
+        titles,
+        widths,
+        tuple(find.lower() for *_, find in rows),
+        tuple(cells),
+        tuple(r[2] for r in rows),
+        fallback_ids,
+        name_width,
     )
 
 
@@ -391,15 +487,18 @@ def _session_table(data: HubData) -> Table:
                 ),
                 _duration(peer.started_at, data.now),
                 _ago(peer.activity, data.now),
+                context or NEVER,
+                peer.model or NEVER,
                 truncate(peer.title or "untitled", TABLE_TITLE_WIDTH),
-                _peer_type(peer),
+                runtime,
                 peer.workspace,
             ),
-            f"{peer.handle} {peer.title} {peer.session_id} {_peer_type(peer)}",
+            f"{peer.handle} {peer.title} {peer.session_id} {runtime} {peer.model or NEVER} {context or NEVER}",
         )
         for peer in sorted(data.peers, key=lambda peer: peer.activity, reverse=True)
+        for runtime, context in [(_peer_type(peer), context_size(peer.context_tokens, peer.context_window))]
     ]
-    return _table(("NAME", "STATE", "UPTIME", "LAST", "TITLE", "HARNESS", "WORKSPACE"), rows)
+    return _table(("NAME", "STATE", "UPTIME", "LAST", "CTX", "MODEL", "TITLE", "HARNESS", "WORKSPACE"), rows)
 
 
 def _peer_type(peer: Peer) -> str:
@@ -455,6 +554,8 @@ def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Tab
             if daemon.harness == HARNESS_ZETTCODE
             else external_harness_title(daemon.harness) or daemon.harness
         )
+        model = daemon.model or (NEVER if notice else "no model")
+        context = context_cell(index)
         rows.append(
             (
                 daemon.session_id,
@@ -462,34 +563,33 @@ def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Tab
                 state,
                 (
                     _working(said, daemon.work_started_at, data.now),
-                    *(
-                        (
-                            context_cell(index),
-                            _duration(daemon.started_at, data.now) if state != OFFLINE else NEVER,
-                        )
-                        if not notice
-                        else ()
-                    ),
+                    context,
+                    *((_duration(daemon.started_at, data.now) if state != OFFLINE else NEVER,) if not notice else ()),
                     _ago(daemon.activity, data.now),
+                    model,
                     truncate(daemon.title or "untitled", TABLE_TITLE_WIDTH),
-                    daemon.model or "no model",
                     runtime,
                     daemon.workspace,
                 ),
-                f"{daemon.label} {daemon.name} {daemon.title} {daemon.session_id} {runtime}",
+                f"{daemon.label} {daemon.name} {daemon.title} {daemon.session_id} {runtime} {model} {_unpad_context(context)}",
             )
         )
     titles = (
         "NAME",
         "STATE",
-        *(("CTX", "UPTIME") if not notice else ()),
+        "CTX",
+        *(("UPTIME",) if not notice else ()),
         "LAST",
-        "TITLE",
         "MODEL",
+        "TITLE",
         "HARNESS",
         "WORKSPACE",
     )
-    table = _table(titles, rows)
+    table = _table(
+        titles,
+        rows,
+        fallback_ids=tuple(daemon.session_id for daemon in items if not daemon.label),
+    )
     if notice and data.offline_cut:
         # A row of words, not a session: it cannot be marked, so no key acts on it, and it has no `find`, so no search
         # keeps it. The two lists stay the same length.
@@ -750,11 +850,8 @@ class HubPage(ListPage):
             return view
         widths = table.widths
         room = max(0, width - self.list.MARKER_WIDTH)
-        natural = max(4, max((display_width(item.label) for item in table.items if not item.disabled), default=0))
-        fits = natural + self.list.COLUMN_GAP + sum(widths) + COLUMN_GAP * max(0, len(widths) - 1) <= room
-        first, last, name = 0, len(widths), natural
-        if widths and not fits:
-            name = min(natural, max(4, room // 3))
+        name, fits = table.name_layout(room)
+        first, last = 0, len(widths)
         detail = max(0, room - name - self.list.COLUMN_GAP)
         items = table.items
         if widths and not fits:
@@ -764,7 +861,8 @@ class HubPage(ListPage):
             while last < len(widths) and used + COLUMN_GAP + widths[last] <= detail:
                 used += COLUMN_GAP + widths[last]
                 last += 1
-            items = self._project_rows(first, last, name, detail)
+        if widths:
+            items = self._project_rows(first, last, name, detail, _short_ids(table.fallback_ids, name))
         view = _TableView(table, width, offset, first, last, name, detail, items)
         self._table_view = view
         return view
@@ -779,10 +877,10 @@ class HubPage(ListPage):
             self._columns[self.tab] = view.first + 1
         self._repaint()
 
-    def _project_rows(self, first: int, last: int, name: int, room: int) -> list[ListItem]:
+    def _project_rows(self, first: int, last: int, name: int, room: int, short: dict[str, str]) -> list[ListItem]:
         projected = []
         for item, cells, state in zip(self.table.items, self.table.cells, self.table.states, strict=True):
-            label = truncate(item.label, name)
+            label = truncate(short.get(str(item.value), item.label), name)
             if item.disabled:
                 projected.append(dataclasses.replace(item, label=label))
                 continue
@@ -982,7 +1080,8 @@ class HubPage(ListPage):
         self.tab = tab
         whole = _TABLES[tab](self.data)
         self.total = sum(1 for item in whole.items if not item.disabled)
-        self.table = whole.filtered(self.queries[tab])
+        room = max(0, self.list.rect.width - self.list.MARKER_WIDTH)
+        self.table = whole.filtered(self.queries[tab], name_width=whole.name_layout(room)[0] if room else None)
         rows = self.table.items
         self.list.set_items(rows)
         # The mark the tab had, kept on the row the reader chose. The rows are ordered by when each last changed, so
@@ -1415,7 +1514,7 @@ class HubCommand(TuiPlugin):
         except ConfigurationError:
             self._forced.add(session_id)
             chosen = next((daemon for daemon in page.data.daemons if daemon.session_id == session_id), None)
-            label = chosen.label if chosen is not None else session_id[:8]
+            label = (chosen.label if chosen is not None else "") or session_id[:8]
             page.note(f"{label} is working on a turn: press s or t again to stop it anyway and throw that turn away")
             return
         self._forced.discard(session_id)
@@ -1520,7 +1619,8 @@ class HubCommand(TuiPlugin):
                     kept["name"] = chosen.name
                 if chosen.system_prompt:
                     kept["system_prompt"] = chosen.system_prompt
-                started = await spawn_daemon(workspace, model=chosen.model or None, resume=session_id, **kept)
+                model = None if page.tab == HISTORY else chosen.model or None
+                started = await spawn_daemon(workspace, model=model, resume=session_id, **kept)
             except Exception as error:  # noqa: BLE001 - the page says what happened, whatever it was
                 text = str(error)
                 # The store has no such session: a daemon that never held a conversation leaves none (an empty one is
@@ -1574,6 +1674,9 @@ class HubCommand(TuiPlugin):
                 work_started_at=getattr(peer, "work_started_at", None),
                 started_at=getattr(peer, "started_at", None),
                 harness=getattr(peer, "harness", HARNESS_ZETTCODE),
+                model=getattr(peer, "model", None),
+                context_tokens=getattr(peer, "context_tokens", None),
+                context_window=getattr(peer, "context_window", None),
             )
             for peer in client.peers()  # type: ignore[attr-defined]
         )
@@ -1581,7 +1684,7 @@ class HubCommand(TuiPlugin):
         daemons = tuple(
             Daemon(
                 session_id=info.session_id,
-                label=info.name or info.title or info.session_id[:8],
+                label=info.name or info.title or "",
                 status=info.status,
                 model=info.model or "",
                 workspace=str(info.workspace or ""),
@@ -1651,7 +1754,7 @@ class HubCommand(TuiPlugin):
         ours = [daemon for daemon in daemons if _is_in(daemon.workspace, here)]
         titles = {info.id: info.title or info.id[:8] for info in listed}
         for daemon in ours:
-            titles.setdefault(daemon.session_id, daemon.label)
+            titles.setdefault(daemon.session_id, daemon.label or daemon.session_id[:8])
         nodes, links = hub_graph.build(
             graph,
             me=me,
@@ -1686,6 +1789,9 @@ class HubCommand(TuiPlugin):
                     work_started_at=entry.get("work_started_at"),
                     started_at=entry.get("started_at"),
                     harness=str(entry.get("harness") or HARNESS_ZETTCODE),
+                    model=entry.get("model"),
+                    context_tokens=entry.get("context_tokens"),
+                    context_window=entry.get("context_window"),
                 )
                 for entry in graph.get("sessions", ())
                 if str(entry.get("session_id", "")) != me
@@ -1705,8 +1811,11 @@ class HubCommand(TuiPlugin):
         offline = tuple(
             Daemon(
                 session_id=info.id,
-                label=info.title or info.id[:8],
+                label=info.title or "",
                 status=OFFLINE,
+                model=getattr(info, "model", None) or "",
+                context_tokens=getattr(info, "context_tokens", None),
+                context_window=getattr(info, "context_window", None),
                 workspace=str(here),
                 title=info.title or "",
                 activity=moments.get(info.id, 0.0),

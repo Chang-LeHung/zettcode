@@ -109,6 +109,7 @@ class ExternalSession:
         connect_timeout: float = 5.0,
         request_timeout: float = 5.0,
         harness: str = HARNESS_ZETTCODE,
+        model: str | None = None,
     ) -> None:
         if inbox_size < 0:
             raise ValueError("inbox_size is 0 (unbounded) or a positive count")
@@ -122,6 +123,7 @@ class ExternalSession:
         self.kind = kind
         self.direct = direct
         self.harness = harness
+        self.model = model
         self.inbox: asyncio.Queue[Incoming] = asyncio.Queue(maxsize=inbox_size)
         self._handler = on_message
         self._on_roster = on_roster
@@ -147,6 +149,7 @@ class ExternalSession:
                 kind=kind,
                 direct=direct,
                 harness=harness,
+                model=model,
             )
         )
 
@@ -321,6 +324,7 @@ class ExternalSession:
                 kind=self.kind,
                 direct=self.direct,
                 harness=self.harness,
+                model=self.model,
             )
         )
 

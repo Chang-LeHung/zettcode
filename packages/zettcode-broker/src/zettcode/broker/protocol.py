@@ -82,7 +82,8 @@ from growing is the hop limit and the rule, in the tool's prompt, to answer only
 
 Compatibility. :data:`PROTOCOL_VERSION` changes whenever anything here changes meaning; a broker speaks one version,
 and a session that finds another one ends an older broker or waits for a newer one (see :mod:`.client`). Within a
-version a peer ignores fields it does not know. Delivery is *at most once*: a request lost with its connection may
+version a peer ignores fields it does not know. Optional roster model and context fields do not change the meaning of
+existing fields; if absent, they are unknown. Delivery is *at most once*: a request lost with its connection may
 or may not have been carried out, and nothing retries it. The one exception is a message the broker *held* for a full
 inbox: it is offered until the recipient acks it, so a broker that stops between handing it over and hearing the ack
 offers it again after a restart (at least once, for that message only).
@@ -317,8 +318,11 @@ class PeerInfo(RosterPeer):
     work_started_at: float | None = None
     started_at: float | None = None
     harness: str = HARNESS_ZETTCODE
+    model: str | None = None
+    context_tokens: int | None = None
+    context_window: int | None = None
 
-    def to_wire(self) -> dict[str, str | bool | float | None]:
+    def to_wire(self) -> dict[str, str | bool | int | float | None]:
         """Return the entry as it goes over the wire."""
         return {
             "session_id": self.session_id,
@@ -331,6 +335,9 @@ class PeerInfo(RosterPeer):
             **({"work_started_at": self.work_started_at} if self.work_started_at is not None else {}),
             **({"started_at": self.started_at} if self.started_at is not None else {}),
             **({"harness": self.harness} if self.harness != HARNESS_ZETTCODE else {}),
+            **({"model": self.model} if self.model else {}),
+            **({"context_tokens": self.context_tokens} if self.context_tokens is not None else {}),
+            **({"context_window": self.context_window} if self.context_window is not None else {}),
         }
 
     @classmethod
@@ -354,7 +361,15 @@ class PeerInfo(RosterPeer):
             work_start(raw),
             timestamp(raw, "started_at"),
             _harness(raw),
+            clean_title(raw.get("model"), MAX_TITLE) or None,
+            _context_count(raw.get("context_tokens")),
+            _context_count(raw.get("context_window")),
         )
+
+
+def _context_count(value: object) -> int | None:
+    """Report a positive bounded count; legacy and invalid values stay unknown."""
+    return value if type(value) is int and 0 < value <= 2**53 - 1 else None
 
 
 def work_start(raw: Mapping[str, Any]) -> float | None:
@@ -478,6 +493,9 @@ class SessionUpdate:
     work_started_at: float | None = None
     started_at: float | None = None
     harness: str = HARNESS_ZETTCODE
+    model: str | None = None
+    context_tokens: int | None = None
+    context_window: int | None = None
 
     @classmethod
     def parse(cls, raw: Mapping[str, Any]) -> SessionUpdate:
@@ -493,6 +511,9 @@ class SessionUpdate:
             work_start(raw),
             timestamp(raw, "started_at"),
             _harness(raw),
+            clean_title(raw.get("model"), MAX_TITLE) or None,
+            _context_count(raw.get("context_tokens")),
+            _context_count(raw.get("context_window")),
         )
 
 

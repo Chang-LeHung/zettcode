@@ -260,6 +260,9 @@ class SessionInfo:
     title: str | None
     created_at: datetime
     updated_at: datetime
+    model: str | None = None
+    context_tokens: int | None = None
+    context_window: int | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -416,6 +419,9 @@ class Peer(RosterPeer):
     work_started_at: float | None = None
     started_at: float | None = None
     harness: str = HARNESS_ZETTCODE
+    model: str | None = None
+    context_tokens: int | None = None
+    context_window: int | None = None
 
 
 #: What a session sends back for a turn that did not end in an answer, so the sender is not left waiting.

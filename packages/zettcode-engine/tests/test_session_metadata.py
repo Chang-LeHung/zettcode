@@ -85,6 +85,27 @@ async def test_a_new_session_gets_a_metadata_file_in_its_own_folder(tmp_path: Pa
     assert _file(store, "s1").parent == store.session_dir("s1")
 
 
+@pytest.mark.parametrize("field", ["context_tokens", "context_window"])
+@pytest.mark.parametrize("bad", [True, "16000", 16000.0, 0, -1, 10**400, {"tokens": 16000}])
+def test_malformed_context_leaves_the_rest_of_session_metadata_intact(tmp_path, field, bad):
+    original = SessionMetadata(
+        session_id="s1",
+        created_at=LONG_AGO,
+        updated_at=RECENTLY,
+        title="Review parser",
+        model="model-a",
+        permission="safe",
+        effort="high",
+        self_compact=True,
+        context_tokens=16_000,
+        context_window=128_000,
+    )
+    path = tmp_path / SESSION_METADATA_FILE
+    path.write_text(json.dumps({**original.model_dump(mode="json"), field: bad}), encoding="utf-8")
+
+    assert read_session_metadata(path, "s1") == original.model_copy(update={field: None})
+
+
 async def test_a_message_writes_nothing_to_the_metadata_file(tmp_path: Path):
     """The old log took a line per message; this file is the same bytes after two hundred."""
     store = _store(tmp_path)

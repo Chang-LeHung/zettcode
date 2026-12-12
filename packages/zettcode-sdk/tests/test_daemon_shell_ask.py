@@ -5,17 +5,19 @@ from __future__ import annotations
 import asyncio
 import json
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
 from zett_agent.messages import ToolMessage
 
 from broker_helpers import eventually
-from sdk_helpers import ScriptedModel, asks_for, call, config_for, wire
+from sdk_helpers import ScriptedModel, asks_for, call, config_for, models, wire
 from zettcode.broker.choices import MAX_APPROVAL_BODY, Choice
 from zettcode.broker.client import BrokerClient
 from zettcode.broker.hub import Hub
 from zettcode.daemon.run import Daemon, Options
+from zettcode.engine import core as runtime_module
 from zettcode.messaging.messenger import Messenger
 from zettcode.sdk import Client, IncomingMessage
 from zettcode.sdk.errors import RunTimeoutError
@@ -52,7 +54,8 @@ class ChoiceWire:
 
 @pytest.fixture
 async def world(tmp_path):
-    config = config_for(tmp_path)
+    first, second = models("scripted", "other")
+    config = config_for(tmp_path, models=(first, replace(second, context_window=64_000)))
     async with Client(config=config, permission="ask") as client:
         hub = Hub()
         messenger = client._messenger = Messenger(workspace=config.workspace)
@@ -66,6 +69,54 @@ async def world(tmp_path):
         finally:
             await viewer.close()
             await owner.close()
+
+
+async def test_native_client_reports_model_and_context_through_the_broker(world, monkeypatch):
+    daemon, observer, owner, _ = world
+    client = daemon.client
+    session_id = client.session.id
+    providers = {
+        "scripted": ScriptedModel("done", tokens=(1600, 40)),
+        "other": ScriptedModel("done again", tokens=(2300, 50)),
+    }
+    monkeypatch.setattr(runtime_module, "_build_provider", lambda selected: providers[selected.model])
+    # This wire bypasses Messenger.start(), so mark it started for use_model's immediate update.
+    monkeypatch.setattr(client._messenger, "_started", True)
+
+    def observed():
+        return next((peer for peer in observer.roster if peer.session_id == session_id), None)
+
+    client.report_work(None)
+    before = await eventually(lambda: (peer := observed()) and peer.model and peer)
+    assert (before.model, before.context_tokens) == (client.model.name, None)
+
+    await client.prompt("say hello")
+    after = await eventually(lambda: (peer := observed()) and peer.context_tokens == 1600 and peer)
+    assert (after.model, after.context_window) == (client.model.name, client.model.context_window)
+    [row] = owner.hub.graph()["sessions"]
+    assert (row["model"], row["context_tokens"], row["context_window"]) == (
+        client.model.name,
+        1600,
+        client.model.context_window,
+    )
+
+    await daemon.mark("idle")
+    assert daemon.record.state.context_tokens == 1600
+    daemon.record.change(lambda state: replace(state, requested_model="other"))
+    await daemon._apply_requests()
+    switched = await eventually(lambda: (peer := observed()) and peer.model == "other" and peer)
+    assert (switched.context_tokens, switched.context_window) == (None, 64_000)
+    assert daemon.record.state.context_tokens is None
+    # The next status write must not restore the stale level from cumulative usage.
+    await daemon.mark("working")
+    assert daemon.record.state.context_tokens is None
+    assert daemon.record.state.input_tokens == 1600
+
+    await client.prompt("ask the other model")
+    measured = await eventually(lambda: (peer := observed()) and peer.context_tokens == 2300 and peer)
+    assert (measured.model, measured.context_window) == ("other", 64_000)
+    await daemon.mark("idle")
+    assert daemon.record.state.context_tokens == 2300
 
 
 @pytest.mark.skipif(sys.platform == "win32", reason="uses POSIX shell syntax")

@@ -22,7 +22,7 @@ from weakref import WeakKeyDictionary
 from zett_agent.agent import AgentRunContext
 from zett_agent.events import AgentEvent, AgentEventType
 from zett_agent.extensions.base import AgentExtension
-from zett_agent.model import ModelEvent, ModelEventType, ModelRequest, ModelResponse, ModelUsage
+from zett_agent.model import AgentModel, ModelEvent, ModelEventType, ModelRequest, ModelResponse, ModelUsage
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from collections.abc import AsyncGenerator, AsyncIterator
@@ -30,6 +30,8 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zett_agent.extensions.base import ModelRequestNext
     from zett_agent.extensions.events import MessageTiming
     from zett_agent.messages import AnyMessage
+
+    from zettcode.config import ModelConfig
 
     from ..storage import MessageLine
 
@@ -211,6 +213,7 @@ class UsageExtension(AgentExtension):
         *,
         clock: Callable[[], float] = monotonic,
         count_context: Callable[[Sequence[AnyMessage]], int] | None = None,
+        model_config: Callable[[AgentModel | None], ModelConfig | None] | None = None,
     ) -> None:
         """Start with no totals and a monotonic clock the tests can replace.
 
@@ -221,9 +224,13 @@ class UsageExtension(AgentExtension):
                 provider omits its usage counters. Without one the previous
                 reading stands, which is what a provider that never answered
                 leaves behind.
+            model_config: Resolve the model that served an actual request (not the next model selection).
         """
         self.clock = clock
         self.count_context = count_context
+        self.model_config = model_config
+        #: The model and count from the most recent measurement, separate from cumulative usage.
+        self._measurements: dict[str, tuple[ModelConfig, int]] = {}
         #: Whole-call time by request context, from the call's start to its
         #: terminal response, filled by the model middleware and consumed by
         #: after_model, which takes the first token's wait out of it.
@@ -244,6 +251,18 @@ class UsageExtension(AgentExtension):
     def seed(self, session_id: str, snapshot: UsageSnapshot) -> None:
         """Replace one session's totals, as when a stored branch is replayed."""
         self._totals[session_id] = snapshot
+
+    def seed_context(self, session_id: str, model: ModelConfig | None, tokens: int | None) -> None:
+        """Associate a measurement with its model, or forget it when none was recorded."""
+        if model is not None and tokens:
+            self._measurements[session_id] = model, tokens
+        else:
+            self._measurements.pop(session_id, None)
+
+    def measured_context_tokens(self, session_id: str, model: ModelConfig | None) -> int | None:
+        """Return a measurement only when made on the given model and window."""
+        measurement = self._measurements.get(session_id)
+        return measurement[1] if measurement is not None and measurement[0] == model else None
 
     async def on_model_request(
         self, context: AgentRunContext, request: ModelRequest, call_next: ModelRequestNext
@@ -305,11 +324,17 @@ class UsageExtension(AgentExtension):
         waited = response.usage.ttft_any_ns
         span = self._spans.pop(context, 0.0)
         seconds = 0.0 if waited is None else span - waited / 1e9
-        totals = self.snapshot(session_id).with_usage(
-            response.usage,
-            seconds,
-            context_tokens=self._context_tokens(session_id, context, response.usage),
-        )
+        model = self.model_config(context.model) if self.model_config is not None else None
+        previous = self._measurements.get(session_id)
+        # An unrecognized provider does not prove a model switch, and its count cannot be indexed
+        # against any configured model. Keep using the normal cumulative usage baseline.
+        changed = model is not None and previous is not None and previous[0] != model
+        if changed:
+            self._baselines.pop(session_id, None)
+        tokens = self._context_tokens(session_id, context, response.usage)
+        if model is not None and (tokens or changed):
+            self.seed_context(session_id, model, tokens or None)
+        totals = self.snapshot(session_id).with_usage(response.usage, seconds, context_tokens=tokens)
         self.seed(session_id, totals)
         await context.emit(
             AgentEvent(

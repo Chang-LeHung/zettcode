@@ -51,6 +51,9 @@ class Entry:
     work_started_at: float | None = None
     started_at: float | None = None
     harness: str = HARNESS_ZETTCODE
+    model: str | None = None
+    context_tokens: int | None = None
+    context_window: int | None = None
 
     def public(self) -> PeerInfo:
         """Return the entry as the others see it."""
@@ -65,6 +68,9 @@ class Entry:
             self.work_started_at,
             self.started_at,
             self.harness,
+            self.model,
+            self.context_tokens,
+            self.context_window,
         )
 
 
@@ -121,6 +127,9 @@ class Roster:
             work_started_at=update.work_started_at if update.status == "working" else None,
             started_at=update.started_at,
             harness=update.harness,
+            model=update.model,
+            context_tokens=update.context_tokens,
+            context_window=update.context_window,
             order=previous.order
             if previous is not None and previous.session_id == update.session_id
             else next(self._sequence),

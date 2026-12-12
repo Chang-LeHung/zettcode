@@ -177,12 +177,11 @@ def _is_uuid(value: str) -> bool:
         return False
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, kw_only=True)
 class ForegroundSessionInfo(SessionInfo):
     """A local interactive session in a picker; ``harness`` is its saved harness ID."""
 
     harness: str
-    model: str
 
 
 def list_foreground_sessions(workspace: Path, *, limit: int = 20) -> list[ForegroundSessionInfo]:
@@ -206,8 +205,8 @@ def list_foreground_sessions(workspace: Path, *, limit: int = 20) -> list[Foregr
                     # On platforms without birth time, creation is only a best-effort estimate.
                     datetime.fromtimestamp(getattr(stat, "st_birthtime", stat.st_ctime), timezone.utc),
                     datetime.fromtimestamp(stat.st_mtime, timezone.utc),
-                    session.harness,
-                    session.model,
+                    harness=session.harness,
+                    model=session.model,
                 )
             except (OSError, ValueError, TypeError, ConfigurationError, SessionNotFoundError):
                 continue  # missing or invalid metadata must not hide the other sessions

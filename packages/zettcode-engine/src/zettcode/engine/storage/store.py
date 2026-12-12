@@ -780,11 +780,19 @@ class SessionPersistenceMixin:
 
     def session_model(self, session_id: str) -> str | None:
         """Return the model one session last used, or ``None`` when none was recorded."""
-        metadata = self._metadata(session_id)
-        return metadata.model if metadata is not None else None
+        return self.session_model_context(session_id)[0]
 
-    def set_model(self, session_id: str, model: str) -> bool:
-        """Record the model a session used, writing only when it is not the one already recorded.
+    def session_model_context(self, session_id: str) -> tuple[str | None, int | None, int | None]:
+        """Return the last recorded model with the context count and window measured on it."""
+        metadata = self._metadata(session_id)
+        if metadata is None:
+            return None, None, None
+        return metadata.model, metadata.context_tokens, metadata.context_window
+
+    def set_model(
+        self, session_id: str, model: str, *, context_tokens: int | None = None, context_window: int | None = None
+    ) -> bool:
+        """Record the model and any measured context, writing only if the indexed values changed.
 
         A session is asked about once per turn and its model changes once in a long while, so
         asking is one small read and the write is the exception. Nothing is written for a session
@@ -798,9 +806,17 @@ class SessionPersistenceMixin:
         if not cleaned or len(cleaned) > MAX_MODEL:
             return False
         metadata = self._metadata(session_id)
-        if metadata is None or metadata.model == cleaned:
+        if metadata is None:
             return False
-        return write_session_metadata(self._metadata_file(session_id), metadata.model_copy(update={"model": cleaned}))
+        changes: dict[str, object] = {"model": cleaned}
+        if context_tokens is not None or metadata.model != cleaned:
+            changes["context_tokens"] = context_tokens if context_tokens and context_tokens > 0 else None
+            changes["context_window"] = (
+                context_window if changes["context_tokens"] and context_window and context_window > 0 else None
+            )
+        if all(getattr(metadata, key) == value for key, value in changes.items()):
+            return False
+        return write_session_metadata(self._metadata_file(session_id), metadata.model_copy(update=changes))
 
     def session_self_compact(self, session_id: str) -> bool | None:
         """Return the choice one session made about letting the model request compaction.

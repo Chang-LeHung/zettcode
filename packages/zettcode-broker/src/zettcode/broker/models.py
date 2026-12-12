@@ -26,6 +26,9 @@ class SessionInfo:
     work_started_at: float | None = None
     started_at: float | None = None
     harness: str = HARNESS_ZETTCODE
+    model: str | None = None
+    context_tokens: int | None = None
+    context_window: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

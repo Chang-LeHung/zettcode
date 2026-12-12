@@ -74,6 +74,21 @@ class RosterPeer(ABC):
         """The harness running the peer, independently of its broker permissions."""
         return HARNESS_ZETTCODE
 
+    @property
+    def model(self) -> str | None:
+        """The model the peer reports, if known."""
+        return None
+
+    @property
+    def context_tokens(self) -> int | None:
+        """The peer's last measured context count, if known."""
+        return None
+
+    @property
+    def context_window(self) -> int | None:
+        """The context window the peer reports, if known."""
+        return None
+
 
 @dataclass(frozen=True, slots=True)
 class ImageData:

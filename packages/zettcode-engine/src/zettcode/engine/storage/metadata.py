@@ -5,9 +5,9 @@
     {"version": 1, "session_id": "01a1...", "created_at": "...", "updated_at": "...",
      "title": "Fix the parser", "model": "gpt-5-mini"}
 
-It is written when a session begins, when it is renamed, when the model it uses changes, and when a
-setting the session keeps for itself changes — its permission level, its reasoning level, its choice
-about self-compaction — and at no other time — about two hundred bytes, whatever the conversation does.
+It is written when a session begins, when it is renamed, when the last model or measured context changes
+at the end of a turn, or when the session changes a setting it keeps for itself. The file stays small
+whatever the conversation does.
 A file written before one of those was recorded simply has none, and a reader that does not know the
 field ignores it, so the layout version is unchanged. What a list needs besides that is when the
 conversation last changed, and the conversation file already says so: its modification time moves
@@ -46,7 +46,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any, Literal, TypeAlias, cast
 
-from pydantic import BaseModel, Field, TypeAdapter, ValidationError
+from pydantic import BaseModel, Field, TypeAdapter, ValidationError, field_validator
 
 from zettcode._compat import StrEnum
 
@@ -88,6 +88,9 @@ class SessionMetadata(BaseModel):
     updated_at: datetime
     title: str | None = None
     model: str | None = None
+    #: Context reported by the last measured main turn; older metadata has neither field.
+    context_tokens: int | None = Field(default=None, strict=True, gt=0)
+    context_window: int | None = Field(default=None, strict=True, gt=0)
     #: This session's own choice about letting the model request compaction: ``True`` or ``False``, or
     #: ``None`` when it never chose and follows the configuration's default. Older files hold no choice.
     self_compact: bool | None = Field(default=None, strict=True)
@@ -100,6 +103,12 @@ class SessionMetadata(BaseModel):
     #: recorded at all: a conversation that reasoned at ``high`` and is resumed at the level a *new* session starts
     #: at would answer the same question with less care, and nothing on screen would say why.
     effort: str | None = None
+
+    @field_validator("context_tokens", "context_window", mode="before")
+    @classmethod
+    def _optional_context(cls, value: object) -> int | None:
+        """Ignore a bad index entry without losing the session's durable settings."""
+        return value if type(value) is int and 0 < value <= 2**53 - 1 else None
 
 
 @dataclass(frozen=True, slots=True)
@@ -119,6 +128,9 @@ class SessionInfo:
     title: str | None
     created_at: datetime
     updated_at: datetime
+    model: str | None = None
+    context_tokens: int | None = None
+    context_window: int | None = None
 
 
 def info_of(metadata: SessionMetadata, conversation: Path | None = None) -> SessionInfo:
@@ -134,6 +146,9 @@ def info_of(metadata: SessionMetadata, conversation: Path | None = None) -> Sess
         metadata.title,
         metadata.created_at,
         effective_updated_at(metadata, conversation),
+        metadata.model,
+        metadata.context_tokens,
+        metadata.context_window,
     )
 
 

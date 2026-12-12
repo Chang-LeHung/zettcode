@@ -893,6 +893,9 @@ class Client:
                 entry.work_started_at,
                 entry.started_at,
                 entry.harness,
+                entry.model,
+                entry.context_tokens,
+                entry.context_window,
             )
             for entry in messenger.peers()
         )
@@ -1173,7 +1176,16 @@ class Client:
             return
         session = self.session
         started = getattr(self, "_work_started_at", None)
-        messenger.describe(session.id, session.title, busy=busy or started is not None, work_started_at=started)
+        model = self.active_model
+        messenger.describe(
+            session.id,
+            session.title,
+            busy=busy or started is not None,
+            work_started_at=started,
+            model=model.name if model is not None else None,
+            context_tokens=self.measured_context_tokens,
+            context_window=model.context_window if model is not None else None,
+        )
 
     def _handle(self, session_id: str) -> Session:
         handle = self._handles.get(session_id)
@@ -1260,6 +1272,8 @@ class Client:
             self._agent.use_model(wanted)
         except ValueError as error:
             raise ConfigurationError(f"{error}. Configured: {', '.join(info.name for info in self.models)}") from error
+        if self._messenger is not None and self._messenger.started:
+            self._describe(busy=self.busy)
         return self.model
 
     # -- the models the configuration file lists, edited while the client runs --
@@ -1598,6 +1612,12 @@ class Client:
         from .translation import usage_from
 
         return usage_from(self._agent.usage)
+
+    @property
+    def measured_context_tokens(self) -> int | None:
+        """Return the last context count only if it describes the currently selected model and window."""
+        runtime = self._agent.runtime
+        return runtime.usage.measured_context_tokens(self._agent.session_id, runtime.active_model)
 
     @property
     def plugins(self) -> PluginReport:
@@ -2013,7 +2033,18 @@ class Sessions:
             raise ValueError("limit must be a positive integer")
         self._client._check_open()
         stored = await self._client._agent.list_sessions(limit=limit)
-        return [SessionInfo(item.session_id, item.title, item.created_at, item.updated_at) for item in stored]
+        return [
+            SessionInfo(
+                item.session_id,
+                item.title,
+                item.created_at,
+                item.updated_at,
+                item.model,
+                item.context_tokens,
+                item.context_window,
+            )
+            for item in stored
+        ]
 
     def new(self) -> Session:
         """Start an empty conversation and make it current.

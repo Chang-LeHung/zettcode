@@ -349,6 +349,7 @@ class Daemon:
             base = current or state
             clears_model = base.requested_model == wanted_model
             clears_effort = base.requested_effort == wanted_effort
+            model, window = self.client.model.name, self._window()
             return replace(
                 base,
                 requested_model=None if clears_model else base.requested_model,
@@ -356,9 +357,10 @@ class Daemon:
                 # A request the reader replaced while this one was being applied has not failed: the error is about
                 # the request that was tried, so it is written only when that one is the one left in the record.
                 requested_error=failure if clears_model and clears_effort else base.requested_error,
-                model=self.client.model.name,
+                model=model,
                 effort=self.client.effort,
-                context_window=self._window(),
+                context_tokens=base.context_tokens if (base.model, base.context_window) == (model, window) else None,
+                context_window=window,
             )
 
         try:
@@ -662,9 +664,10 @@ class Daemon:
         """Return what the session has sent and generated, and how full the context was, when that is known."""
         try:
             usage = self.client.usage
+            context = self.client.measured_context_tokens
         except Exception:  # noqa: BLE001 - counters are a nicety beside the status a reader needs
             return None, None, None
-        return usage.input_tokens, usage.output_tokens, usage.context_tokens
+        return usage.input_tokens, usage.output_tokens, context
 
     def _window(self) -> int | None:
         """Return the window of the model in use, or ``None`` when it cannot be read.
