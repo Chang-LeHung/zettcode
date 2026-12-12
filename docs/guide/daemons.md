@@ -189,6 +189,26 @@ For a ZettCode bot created in the [Gateway](/guide/gateway), the bot's **Restart
 A direct protocol client with the broker token can see and answer these requests too. A selection is not proof that a
 human entered it.
 
+## Run an Antigravity CLI daemon
+
+```bash
+zettcode daemon spawn --harness agy --permission auto --name reviewer
+```
+
+Use the same AGY 1.5.30 installation and local login as [terminal AGY](./models#use-antigravity-cli-in-the-terminal).
+`--permission auto` is required for a new AGY daemon. This is AGY's own Auto mode, not a ZettCode shell level:
+AGY can run tools without asking ZettCode. You can pass `--model` and optionally `--effort` as vendor IDs. The
+daemon refuses to start if AGY doesn't offer or confirm the selected settings.
+
+When AGY sends a structured question or a tool permission request, open `/inbox` in a connected ZettCode terminal.
+Review the vendor-reported scope before choosing **Deny** or **Allow once**. An unanswered request is withdrawn on
+interruption or disconnect; when nobody is listening it is refused. Allowing once does not change Auto or grant
+permission for later requests. If the vendor leaves out information essential to your decision, deny the request.
+
+Use `zettcode daemon spawn --resume <id>` after stopping it. This keeps the original local conversation and
+reopens the exact saved AGY conversation; it does not silently start another. The `--system` role is fixed when
+AGY creates its conversation. To change that role, start a new AGY daemon.
+
 ## Give it a role
 
 ```bash

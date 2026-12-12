@@ -128,6 +128,7 @@ async def test_a_message_is_handed_over_and_the_sender_is_told_only_after_the_ac
     await asyncio.sleep(0.05)
     assert not pending.done()
     delivery = recipient.pushed("deliver")[0]
+    assert delivery["recipient_session_id"] == B
     assert delivery["text"] == "hi" and delivery["hops"] == 3 and delivery["from"]["session_id"] == A
     recipient.ack(disposition="queued")
 

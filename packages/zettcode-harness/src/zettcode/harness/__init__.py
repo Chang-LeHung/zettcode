@@ -56,7 +56,8 @@ class ApprovalRequest:
 
     IDs are opaque and requests must have a unique ID within the open connection. The adapter must await the
     decision before acting and apply it only to the exact, unchanged action shown in the request. ``details``
-    includes the arguments or other material scope of that action; ``work_dir`` is required when relevant.
+    includes the complete material scope reported by the vendor for that action. If the vendor does not
+    report relevant execution context such as ``work_dir``, identify the omission rather than infer it.
     """
 
     session_id: str
@@ -82,6 +83,7 @@ class UserQuestion:
     text: str
     options: tuple[QuestionOption, ...]
     multi_select: bool = False
+    allow_text: bool = True
 
 
 @dataclass(frozen=True, slots=True)
@@ -239,6 +241,8 @@ class Capabilities:
     daemon_messaging: bool = False
     # Discover and confirm exact effort choices without a prompt, for the chosen model and vendor binding.
     select_effort: bool = False
+    # Accept and confirm an explicit effort on open, without offering non-mutating option discovery.
+    open_effort: bool = False
 
 
 HARNESS_ID_MAX = 40

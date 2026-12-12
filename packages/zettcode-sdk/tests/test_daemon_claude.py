@@ -245,7 +245,7 @@ async def test_message_tool_sends_as_agent_and_preserves_active_hops(daemon, mon
     direct = {"to": " peer ", "message": "hello"}
 
     assert (await handler(direct)).error
-    daemon.active = _message("active")
+    daemon.active = daemon._tool_turn = _message("active")
     for bad_args in ({**direct, "group": "team"}, {**direct, "mode": "invalid"}, {**direct, "message": " "}):
         assert (await handler(bad_args)).error
     send.assert_not_awaited()
@@ -273,6 +273,7 @@ async def test_group_and_history_tools_use_session_scoped_broker_calls(daemon, m
     history = AsyncMock(return_value=([{"text": "remember this"}], "peer-id"))
     monkeypatch.setattr(transport, "manage_group", manage)
     monkeypatch.setattr(transport, "history", history)
+    daemon.active = daemon._tool_turn = _message("active")
     tools = {tool.name: tool.call for tool in daemon.tools()}
     group_tool, history_tool = tools["manage_group"], tools["message_history"]
 

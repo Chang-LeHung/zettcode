@@ -45,6 +45,21 @@ Codex 可以读取其沙箱允许访问的文件。ZettCode 不向 Codex 提供�
 ZettCode 会为这些会话停用已有的 MCP 服务，但不修改 Codex 的配置文件。如果无法确认服务已停用，ZettCode 会拒绝开启会话。
 请勿在会话开启时修改 Codex 配置。轮次运行时，按 Esc 或 Ctrl-C 可以请求中断；这不会撤销已经完成的动作。
 
+### 在终端中使用 Antigravity CLI {#use-antigravity-cli-in-the-terminal}
+
+在 macOS 或 Linux 上安装 Antigravity CLI 1.5.30，用 `agy` 自己的方式登录，并让 `PATH` 找得到 `agy`，
+或把它安装到 `~/.local/bin/agy`。先运行 `/new`，再从 `/model` 里选择 **Antigravity CLI (Auto)** 下的模型。
+菜单向 AGY 查询模型列表，不发送消息。查询会新建再关闭一个供应商会话，可能在 AGY 历史中留下一条空会话。
+ZettCode 不会替你登录，也不会把 ZettCode 的模型 token 交给 AGY。
+
+**Auto 是 AGY 的权限模式，不是 ZettCode 的 shell 沙箱。** AGY 使用自己的配置和登录状态，可以不经 ZettCode 询问就运行工具。
+若 AGY 请求审批，终端会打开一个面板，提供 **Deny** 和 **Allow once**。面板显示 AGY 实际报告的内容；命令的实际工作目录、
+是否在沙箱内等信息可能没有报告。报告不足以判断时，不要选 Allow once。原生结构化提问也在当前终端打开面板。
+前台面板不会同时出现在 `/inbox`；只有 [AGY 守护进程](./daemons#run-an-antigravity-cli-daemon) 才在那里提问或请求审批。
+
+AGY 只接收文本。broker 已连接时，AGY 可以通过 ZettCode 消息工具与别的会话收发普通文本，但不会拿到 broker 的凭据。
+轮次运行时可按 Esc 或 Ctrl-C 请求中断，这不会撤销已经发生的动作。
+
 ### 恢复已保存的会话
 
 `/resume` 列出当前工作区的原生会话和交互式外部会话，外部会话一栏会标出 harness 和模型名称。列表不包含外部守护进程的会话。

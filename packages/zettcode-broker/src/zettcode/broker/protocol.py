@@ -42,7 +42,8 @@ A *session* â€” ZettCode's, or any program that wants to be listed and reached â
     {"op": "traffic", "kind": "message"|"graph", "message"?}         to an observer: what passed, what changed
     {"op": "done", "n": 1, "handle": ...}                            the answer to a session or leave
     {"op": "refused", "n": 1, "error": {"reason", "message"}}        ... or its refusal
-    {"op": "deliver", "id": 9, "from": {...}, "text", "hops", "via", "mode", "images"?} a message; answer with an ack
+    {"op": "deliver", "id": 9, "recipient_session_id", "from": {...}, "text", "hops", "via", "mode", "images"?}
+                                                                  a message for a specific session; answer with an ack
 
 and the session says::
 
@@ -128,7 +129,7 @@ from .text import clean_text, clean_title
 #: the persistent ``/history``, and observers (``observe``, the ``traffic`` line); 7: a message says whether a busy recipient should steer its running
 #: request with it or wait behind that request (``mode``, default steer); 6 was the HTTP server and its WebSocket per
 #: session, 5 lines of JSON on a TCP socket.
-PROTOCOL_VERSION = 13
+PROTOCOL_VERSION = 14
 
 #: The longest message, in characters. Longer than anyone types, shorter than a paste of a file.
 MAX_TEXT = 32_000

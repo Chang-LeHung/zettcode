@@ -127,7 +127,8 @@ class Options:
         effort: The reasoning level, or ``None`` for the model's own default.
         name: A label the reader gave this daemon, so ``daemon list`` says what it is for.
         title: What to call the session, when the reader named it at the start; ``None`` lets it name itself.
-        permission: Native shell level (``deny``, ``ask``, ``safe``, or ``full``) or Claude Code mode (``auto`` or ``deny``).
+        permission: Native shell level (``deny``, ``ask``, ``safe``, or ``full``), Claude Code mode (``auto`` or
+            ``deny``), Codex mode (``read-only``), or Antigravity CLI mode (explicit ``auto``).
         system_prompt: A role for this daemon, appended to the system prompt of every request it makes; ``None`` adds
             none. It is the process's, not the session's: `zettcode resume` opens the conversation without it.
         plugin_arguments: Values the plugin options parsed, by entry-point name.
@@ -957,7 +958,6 @@ async def serve(options: Options) -> int:
     from zettcode.harness import HarnessUnavailable
     from zettcode.sdk.errors import ConfigurationError, SessionLockedError, SessionNotFoundError, WorkspaceConflictError
     from zettcode.sdk.harnesses import external_backends
-    from zettcode.wire import HARNESS_CLAUDE_CODE
 
     if options.parent_session_id is not None and not SESSION_ID.fullmatch(options.parent_session_id):
         return _failed("--parent-session-id needs an exact session id")
@@ -967,17 +967,14 @@ async def serve(options: Options) -> int:
 
         try:
             _check_external_options(
+                options.harness,
                 backend.title,
+                backend.descriptor.capabilities,
                 options.permission,
                 options.effort,
                 options.compact_percent,
                 options.plugin_arguments,
                 options.plugin_state,
-                supports_auto=(
-                    options.harness == HARNESS_CLAUDE_CODE and backend.descriptor.capabilities.operator_approval
-                ),
-                read_only=backend.descriptor.capabilities.daemon_read_only,
-                select_effort=backend.descriptor.capabilities.select_effort,
             )
             if options.session is not None:
                 if not backend.descriptor.capabilities.resume:
@@ -994,7 +991,7 @@ async def serve(options: Options) -> int:
     if options.harness != "zettcode":
         return _failed(f"unsupported daemon harness: {options.harness!r}")
     if options.permission == "auto":
-        return _failed("--permission auto is only available for Claude Code daemons")
+        return _failed("--permission auto is only available for external harnesses that support it")
     if options.permission == "read-only":
         return _failed("--permission read-only requires an external harness that supports it")
     try:

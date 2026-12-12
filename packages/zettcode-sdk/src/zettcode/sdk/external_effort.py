@@ -51,7 +51,7 @@ async def discover_effort(adapter: Harness, options: OpenOptions, timeout: float
 
 def require_effort(adapter: Harness, effort: str | None) -> None:
     if effort is not None:
-        if not adapter.capabilities.select_effort:
+        if not (adapter.capabilities.select_effort or adapter.capabilities.open_effort):
             raise ConfigurationError(f"{adapter.title} does not support selecting reasoning effort")
         if not valid_effort_id(effort):
             raise ConfigurationError("Invalid reasoning effort ID")

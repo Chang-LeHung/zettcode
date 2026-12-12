@@ -161,6 +161,24 @@ Claude Code 在 Auto 模式下通过 SDK 发来的工具权限请求也用同一
 
 持有 broker token、直接使用协议的客户端也能查看和回答这些请求。选中的答案并不能证明是人输入的。
 
+## 启动 Antigravity CLI daemon {#run-an-antigravity-cli-daemon}
+
+```bash
+zettcode daemon spawn --harness agy --permission auto --name reviewer
+```
+
+使用和[前台 AGY](./models#use-antigravity-cli-in-the-terminal) 相同的 AGY 1.5.30 安装及本机登录状态。
+新建 AGY daemon 必须明确指定 `--permission auto`。这是 AGY 自己的 Auto 模式，不是 ZettCode 的 shell 级别：
+AGY 可以不经 ZettCode 询问就调用工具。可用 `--model` 指定供应商的模型 ID，也可用 `--effort` 指定其推理级别。
+如果 AGY 未提供或未确认所选设置，daemon 会拒绝启动。
+
+AGY 发来原生结构化提问或工具审批时，在已连接的 ZettCode 终端打开 `/inbox`。审批前先读完供应商报告的范围，
+再选 **Deny**（拒绝）或 **Allow once**（仅允许这一次）。中断或断开连接会撤回尚未回答的请求；无人监听时直接拒绝。
+允许一次不会更改 Auto 模式，也不会批准后续调用。报告不足以作出判断时，请拒绝。
+
+停止后可用 `zettcode daemon spawn --resume <id>` 恢复。ZettCode 会保留本地记录并续接原 AGY 会话，不会悄悄另开。
+`--system` 角色在 AGY 创建会话时确定；要更换角色，请启动一个新的 AGY daemon。
+
 ## 给它一个角色
 
 ```bash

@@ -147,8 +147,8 @@ def _build_parser(
         choices=SPAWN_PERMISSIONS,
         help=(
             "ZettCode shell level (deny, ask, safe or full; ask uses the live inbox, new sessions default to full), "
-            "Claude Code mode (auto or deny; new sessions default to auto), or Codex read-only "
-            "(the default and only mode for Codex). Resumes keep the saved level."
+            "Claude Code mode (auto or deny; new sessions default to auto), Codex read-only (its only mode), "
+            "or Antigravity CLI auto (explicit --permission auto required). Resumes keep the saved level."
         ),
     )
     spawn.add_argument(

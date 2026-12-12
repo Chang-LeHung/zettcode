@@ -323,8 +323,8 @@ async def spawn_daemon(
         name: A label saying what the daemon is for, recorded beside it.
         title: What to call the session. ``None`` lets it name itself from its first answer.
         permission: ZettCode shell level (``deny``, ``ask``, ``safe``, or ``full``), Claude Code mode
-            (``auto`` or ``deny``), or Codex mode (``read-only`` only). New daemons use the harness default.
-            Resumes retain the saved level unless explicit.
+            (``auto`` or ``deny``), Codex mode (``read-only`` only), or Antigravity CLI mode (explicit ``auto``
+            required for a new daemon). Resumes retain the saved level unless explicit.
         system_prompt: A role, added to the system prompt of every request the daemon makes: how one background
             agent is a reviewer and another a builder. It belongs to the process, so ``resume`` by hand opens the
             conversation without it; every restart that stays on the session keeps it — :func:`update_daemon`, the
