@@ -244,9 +244,12 @@ daemons explicitly linked to the current session via `--parent-session-id`, incl
 column shows the latest measured context size in tokens. It also shows a percentage when the recorded model window
 is larger than that count. On **Daemons** and **Children**, `→ 80%` marks the daemon's reported automatic compaction
 threshold, not the time of its last compaction. The runtime uses its own estimate to decide whether a request exceeds
-that threshold; the measured `CTX` on the left comes from the latest model call. Press `i` for **Auto-compact at**,
-including the exact token limit. A `--compact` override is reflected here; old records and external harnesses do not
-get a guessed threshold.
+that threshold; the measured `CTX` on the left comes from the latest model call. Until that call has been measured the
+threshold is written as a hint instead, `— · compact at 80%`, because an arrow out of `—` would read as a conversion.
+A narrow window keeps `CTX` and `CACHE` and leaves the hint out rather than shortening it to another number. Press `i`
+for **Auto-compact at**, including the exact token limit. A `--compact` override is reflected here. A native record
+from before the threshold was recorded says `Not reported`, which is not a guess at one, and an external harness,
+whose compaction policy this program does not read, says `—`.
 
 On **Sessions**, **Daemons**, **Children**, and **History**, `CACHE` shows cache-read
 input tokens divided by all input tokens (including cache reads and writes) on the latest completed model call in the
