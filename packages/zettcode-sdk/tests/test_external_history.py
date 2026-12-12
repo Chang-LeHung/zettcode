@@ -126,11 +126,17 @@ async def test_external_daemon_queues_without_interrupt_and_reopens_history(tmp_
         conversation.answers.put_nowait(answer)
         assert await asyncio.wait_for(replies.get(), 2) == (message, answer)
 
+    async def wait_until_accepting(daemon):
+        # The adapter yields before the host finishes startup and admits broker messages.
+        while not daemon.accepting:
+            await asyncio.sleep(0.001)
+
     worker = asyncio.create_task(external.serve_external(options, harness))
     try:
         opening, conversation = await asyncio.wait_for(harness.opened.get(), 2)
         assert opening.session_id == SESSION_ID and opening.resume_handle is None and not opening.resuming
         assert opening.instructions.endswith("\n\nReview only.")
+        await asyncio.wait_for(wait_until_accepting(first), 2)
         contender = first.history.writer_lock()
         assert not contender.acquire(), "the daemon holds the writer lock for its entire lifetime"
         active, followup, steer = _message("active"), _message("followup"), _message("steer", mode=MODE_STEER)
@@ -173,6 +179,7 @@ async def test_external_daemon_queues_without_interrupt_and_reopens_history(tmp_
     try:
         opening, conversation = await asyncio.wait_for(harness.opened.get(), 2)
         assert opening.resuming and opening.session_id == SESSION_ID and opening.resume_handle == HANDLE
+        await asyncio.wait_for(wait_until_accepting(second), 2)
         resumed = _message("resumed")
         assert second.take(resumed).disposition == "started"
         assert await asyncio.wait_for(conversation.prompts.get(), 2) == Prompt(resumed.text)
