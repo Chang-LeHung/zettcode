@@ -18,6 +18,7 @@ from zettcode.sdk.errors import (
     SessionNotFoundError,
 )
 from zettcode.sdk.types import Compaction, ContextReport, IncomingMessage, Message, ResumeInfo, SessionInfo
+from zettcode.wire import SessionCache
 
 
 def make(tmp_path: Path, **changes) -> zc.Client:
@@ -1131,11 +1132,30 @@ async def test_resume_without_a_model_response_keeps_the_indexed_model_and_conte
         [row] = await client.sessions.list()
         assert (row.model, row.context_tokens, row.context_window) == ("first", 1600, window)
         assert row.cache_hit_rate == 0.25
+        assert row.session_cache == SessionCache(400, 1600, 1, 1, True)
 
         await client.session.resume()
         [row] = await client.sessions.list()
         assert (row.model, row.context_tokens, row.context_window) == ("second", 2300, window)
         assert row.cache_hit_rate == 0.0
+        assert row.session_cache == SessionCache(400, 3900, 2, 2, True)
+
+
+async def test_session_cache_is_projected_from_the_index_without_rereading_the_list(tmp_path, monkeypatch):
+    wire(monkeypatch, ScriptedModel("done"))
+    async with make(tmp_path) as client:
+        await client.prompt("hello")
+        [row] = await client.sessions.list()
+        assert isinstance(row.session_cache, SessionCache)
+        assert client.session_cache == row.session_cache
+
+        def unreadable(session_id):
+            assert session_id == client.session.id
+            raise OSError("index unavailable")
+
+        monkeypatch.setattr(client._agent.runtime.persistence, "session_cache", unreadable)
+        assert client.session_cache is None
+        assert (await client.sessions.list())[0].session_cache == row.session_cache
 
 
 async def test_optional_index_failure_does_not_mask_a_failed_turn(tmp_path, monkeypatch):

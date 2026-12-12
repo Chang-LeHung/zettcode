@@ -19,6 +19,7 @@ from zettcode.sdk.errors import ConfigurationError, DaemonStartError, SessionNot
 from zettcode.sdk.external_history import HistoryPage
 from zettcode.sdk.history import HistorySource, NativeHistory
 from zettcode.sdk.types import DaemonInfo, IncomingMessage, SendLimits
+from zettcode.wire import SessionCache
 
 
 @pytest.fixture
@@ -173,8 +174,11 @@ async def test_peers_are_the_roster_in_the_sdks_words_and_a_change_reaches_the_w
         client.watch_peers(lambda: calls.append(1))
         messenger = client._link
         assert messenger is not None
+        cache = SessionCache(25, 100, 1, 2, True)
         messenger.client._roster = (
-            PeerInfo("01a", "api", "Fix the API", "/w/api", "working", "zettcode"),
+            PeerInfo(
+                "01a", "api", "Fix the API", "/w/api", "working", "zettcode", cache_hit_rate=0.0, session_cache=cache
+            ),
             PeerInfo("01b", "nightly", "", "", "idle", "external"),
         )
         messenger.client._notify_roster()
@@ -188,6 +192,8 @@ async def test_peers_are_the_roster_in_the_sdks_words_and_a_change_reaches_the_w
             ("01b", "nightly", "idle", "external"),
         ]
         assert peers[0].title == "Fix the API" and peers[0].workspace == "/w/api"
+        assert peers[0].session_cache == cache and peers[0].cache_hit_rate == 0.0
+        assert peers[1].session_cache is None
         assert len(calls) == 2, "a roster change and a broker problem both wake the watcher"
 
         client.watch_peers(None)
@@ -219,7 +225,8 @@ def test_the_daemons_are_listed_newest_first_with_what_each_recorded_and_a_gone_
     project = folders / "project"
     project.mkdir()
     record(project, "01old", started_at=1.0, pid=2**22 + 17, title="Old one")
-    record(project, "01new", started_at=2_000_000_000.0, effort="high")
+    cache = SessionCache(50, 100, 1, 1, True)
+    record(project, "01new", started_at=2_000_000_000.0, effort="high", cache_hit_rate=0.0, session_cache=cache)
 
     found = daemons.list_daemons()
 
@@ -237,6 +244,8 @@ def test_the_daemons_are_listed_newest_first_with_what_each_recorded_and_a_gone_
         pid=os.getpid(),
         started_at=2_000_000_000.0,
         harness="zettcode",
+        cache_hit_rate=0.0,
+        session_cache=cache,
     )
     assert found[1].status == "dead" and found[1].title == "Old one"
 

@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
 from zettcode.engine.inbox import WaitingLike
 from zettcode.modes import MODE_STEER
-from zettcode.wire import HARNESS_ZETTCODE, RosterPeer
+from zettcode.wire import HARNESS_ZETTCODE, RosterPeer, SessionCache
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from .events import Event
@@ -264,6 +264,7 @@ class SessionInfo:
     context_tokens: int | None = None
     context_window: int | None = None
     cache_hit_rate: float | None = None
+    session_cache: SessionCache | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -424,6 +425,7 @@ class Peer(RosterPeer):
     context_tokens: int | None = None
     context_window: int | None = None
     cache_hit_rate: float | None = None
+    session_cache: SessionCache | None = None
 
 
 #: What a session sends back for a turn that did not end in an answer, so the sender is not left waiting.
@@ -580,6 +582,7 @@ class DaemonInfo:
     cache_hit_rate: float | None = None
     #: Native daemon's last reported automatic compaction threshold, in tokens, or ``None`` when unreported.
     compaction_max_tokens: int | None = None
+    session_cache: SessionCache | None = None
 
 
 @dataclass(frozen=True, slots=True)

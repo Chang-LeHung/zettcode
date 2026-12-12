@@ -15,7 +15,7 @@ from __future__ import annotations
 import itertools
 from dataclasses import dataclass
 
-from zettcode.wire import HARNESS_ZETTCODE
+from zettcode.wire import HARNESS_ZETTCODE, SessionCache
 
 from .protocol import KIND_ZETTCODE, PeerInfo, Refused, SessionUpdate
 from .text import folder_name, short_id, slug, tail_id
@@ -55,6 +55,7 @@ class Entry:
     context_tokens: int | None = None
     context_window: int | None = None
     cache_hit_rate: float | None = None
+    session_cache: SessionCache | None = None
 
     def public(self) -> PeerInfo:
         """Return the entry as the others see it."""
@@ -73,6 +74,7 @@ class Entry:
             self.context_tokens,
             self.context_window,
             self.cache_hit_rate,
+            self.session_cache,
         )
 
 
@@ -133,6 +135,7 @@ class Roster:
             context_tokens=update.context_tokens,
             context_window=update.context_window,
             cache_hit_rate=update.cache_hit_rate,
+            session_cache=update.session_cache,
             order=previous.order
             if previous is not None and previous.session_id == update.session_id
             else next(self._sequence),

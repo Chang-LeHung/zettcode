@@ -24,6 +24,7 @@ from zettcode.messaging.extension import (
 from zettcode.messaging.messenger import SESSION_LINK, Messenger
 from zettcode.messaging.relayed import Relayed
 from zettcode.sdk.builtins import load_agent_plugins
+from zettcode.wire import SessionCache
 
 ME = "01a10b75-aaaa-7000-8000-000000000001"
 BOB = "02b20c86-bbbb-7000-8000-000000000002"
@@ -381,6 +382,19 @@ async def test_describing_the_same_session_twice_tells_the_broker_once(host):
     messenger.describe(ME, "", busy=True)
 
     assert [(p.title, p.status) for p in pushes] == [("title", "idle"), ("title", "working"), ("", "working")]
+
+
+def test_description_is_sent_when_only_the_session_cache_changes(monkeypatch):
+    messenger = Messenger()
+    pushes = []
+    monkeypatch.setattr(messenger.client, "_schedule_push", lambda: pushes.append(messenger.client.session))
+
+    started = SessionCache(from_start=True)
+    missed = SessionCache(0, 100, 1, 1, True)
+    for cache in (started, started, missed, missed, None):
+        messenger.describe(ME, "title", busy=False, session_cache=cache)
+
+    assert [info.session_cache for info in pushes] == [started, missed, None]
 
 
 async def test_a_message_when_nothing_has_taken_the_receiver_is_refused_not_lost_silently(world):

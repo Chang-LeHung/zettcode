@@ -495,7 +495,17 @@ def create_app(settings: Settings, backend: Backend | None = None, *, static: Pa
         return {"threads": role_threads(gateway.threads()), "status": gateway.status()}
 
     async def graph(_: Request) -> Any:
-        return await gateway.graph()
+        result = await gateway.graph()
+        # The native Hub's broker metadata is not part of the public gateway response.
+        if "sessions" in result:
+            return {
+                **result,
+                "sessions": [
+                    {key: value for key, value in entry.items() if key != "session_cache"}
+                    for entry in result["sessions"]
+                ],
+            }
+        return result
 
     async def usage(_: Request) -> Any:
         return await gateway.usage()

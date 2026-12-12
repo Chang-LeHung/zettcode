@@ -35,6 +35,7 @@ from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
+from logging import getLogger
 from pathlib import Path
 from typing import BinaryIO, cast
 from weakref import WeakKeyDictionary
@@ -55,6 +56,7 @@ from zett_agent.messages import AnyMessage, AssistantMessage, SystemMessage, Too
 from zett_agent.model import ModelUsage
 
 from zettcode.engine.service_contracts import SessionStoreService, UsageLedgerService
+from zettcode.wire import SessionCache
 
 from ..dialogue.side import ORIGIN, READER, SIDE, WATCHED, is_side, is_watched_side
 from .layout import claim_workspace, open_workspace
@@ -204,6 +206,8 @@ class SessionPersistenceMixin:
         #: orders only the cache lookups and the publish; the parse itself runs
         #: outside it. It does not make the file write atomic.
         self._cache_lock = threading.RLock()
+        # A failed cache write must not make the next successful summary claim complete coverage.
+        self._session_cache_gaps: set[str] = set()
         #: The old log folded into rows, with the stamp of the file it came from, so a
         #: workspace with several old sessions folds it once instead of once per session.
         self._legacy: tuple[tuple[int, int] | None, dict[str, SessionInfo]] | None = None
@@ -679,7 +683,9 @@ class SessionPersistenceMixin:
                 self._begin_metadata(session_id, created_at) if created_at is not None else self._metadata(session_id)
             )
         if metadata is None or not write_session_metadata(
-            self._metadata_file(session_id), metadata.model_copy(update={"title": cleaned})
+            self._metadata_file(session_id),
+            metadata,
+            update=lambda current: current.model_copy(update={"title": cleaned}),
         ):
             raise OSError("could not write the session title to its metadata")
 
@@ -693,7 +699,7 @@ class SessionPersistenceMixin:
         if metadata is None:
             created_at = self._write_header(self.read(session_id), session_id, None, None)
             if created_at is not None:
-                metadata = SessionMetadata(session_id=session_id, created_at=created_at, updated_at=created_at)
+                metadata = self._begin_metadata(session_id, created_at)
         if metadata is None or (
             metadata.daemon_parent_session_id != parent_session_id
             and not write_session_metadata(
@@ -832,6 +838,64 @@ class SessionPersistenceMixin:
         metadata = self._metadata(session_id)
         return metadata.cache_hit_rate if metadata is not None else None
 
+    def session_cache(self, session_id: str) -> SessionCache | None:
+        """Read the accumulated main-call cache counters from metadata, never from the branch."""
+        metadata = self._metadata(session_id)
+        cache = metadata.session_cache if metadata is not None else None
+        if cache is not None and session_id in self._session_cache_gaps:
+            return replace(cache, from_start=False)
+        return cache
+
+    def record_session_cache(self, session_id: str, usage: ModelUsage) -> None:
+        """Index one completed main call using the provider adapter's normalized counters."""
+        measured = (
+            usage.cache_reported
+            and usage.input_tokens > 0
+            and usage.cache_read_tokens + usage.cache_write_tokens <= usage.input_tokens
+        )
+
+        def add(current: SessionMetadata) -> SessionMetadata:
+            prior = current.session_cache or SessionCache()
+            latest = SessionCache(
+                read_tokens=prior.read_tokens + (usage.cache_read_tokens if measured else 0),
+                input_tokens=prior.input_tokens + (usage.input_tokens if measured else 0),
+                measured_calls=prior.measured_calls + int(measured),
+                observed_calls=prior.observed_calls + 1,
+                from_start=prior.from_start and session_id not in self._session_cache_gaps,
+            )
+            return current.model_copy(update={"session_cache": latest})
+
+        try:
+            metadata = self._metadata(session_id)
+            if metadata is not None and write_session_metadata(
+                self._metadata_file(session_id), metadata, durable=True, update=add
+            ):
+                self._session_cache_gaps.discard(session_id)
+                return
+        except Exception:  # noqa: BLE001 - the optional cache index must not break the conversation
+            getLogger(__name__).debug("Could not index session cache for %s", session_id, exc_info=True)
+        else:
+            getLogger(__name__).debug("Could not write session cache for %s", session_id)
+        self._session_cache_gaps.add(session_id)
+
+    def _flush_session_cache_gap(self, session_id: str) -> None:
+        """Persist an incomplete tally as soon as the store accepts writes again."""
+        if session_id not in self._session_cache_gaps:
+            return
+
+        def incomplete(current: SessionMetadata) -> SessionMetadata:
+            cache = replace(current.session_cache or SessionCache(), from_start=False)
+            return current.model_copy(update={"session_cache": cache})
+
+        try:
+            metadata = self._metadata(session_id)
+            if metadata is not None and write_session_metadata(
+                self._metadata_file(session_id), metadata, durable=True, update=incomplete
+            ):
+                self._session_cache_gaps.discard(session_id)
+        except Exception:  # noqa: BLE001 - the optional cache index must not break the conversation
+            getLogger(__name__).debug("Could not mark incomplete session cache for %s", session_id, exc_info=True)
+
     def set_model(
         self,
         session_id: str,
@@ -916,9 +980,7 @@ class SessionPersistenceMixin:
                 return
             created_at = self._write_header(self.read(session_id), session_id, None, None)
             metadata = (
-                SessionMetadata(session_id=session_id, created_at=created_at, updated_at=created_at)
-                if created_at is not None
-                else self._metadata(session_id)
+                self._begin_metadata(session_id, created_at) if created_at is not None else self._metadata(session_id)
             )
         if metadata is None or metadata.self_compact == choice:
             return
@@ -969,9 +1031,7 @@ class SessionPersistenceMixin:
                 return
             created_at = self._write_header(self.read(session_id), session_id, None, None)
             metadata = (
-                SessionMetadata(session_id=session_id, created_at=created_at, updated_at=created_at)
-                if created_at is not None
-                else self._metadata(session_id)
+                self._begin_metadata(session_id, created_at) if created_at is not None else self._metadata(session_id)
             )
         if metadata is None or metadata.effort == stored:
             return
@@ -1004,9 +1064,7 @@ class SessionPersistenceMixin:
                 return
             created_at = self._write_header(self.read(session_id), session_id, None, None)
             metadata = (
-                SessionMetadata(session_id=session_id, created_at=created_at, updated_at=created_at)
-                if created_at is not None
-                else self._metadata(session_id)
+                self._begin_metadata(session_id, created_at) if created_at is not None else self._metadata(session_id)
             )
         if metadata is None or metadata.permission == stored:
             return
@@ -1050,7 +1108,10 @@ class SessionPersistenceMixin:
         for session_id in self.session_ids():
             metadata = self._metadata(session_id)
             if metadata is not None:
-                rows.append(info_of(metadata, self.session_path(session_id)))
+                row = info_of(metadata, self.session_path(session_id))
+                if row.session_cache is not None and session_id in self._session_cache_gaps:
+                    row = replace(row, session_cache=replace(row.session_cache, from_start=False))
+                rows.append(row)
         rows.sort(key=lambda info: (info.updated_at, info.session_id), reverse=True)
         return rows[offset : offset + limit]
 
@@ -1082,6 +1143,7 @@ class SessionPersistenceMixin:
             permission=permission,
             effort=effort,
             parent_session_id=parent_session_id,
+            session_cache=SessionCache(from_start=True),
         )
         write_session_metadata(self._metadata_file(session_id), metadata)
         return metadata
@@ -1136,7 +1198,9 @@ class SessionPersistenceMixin:
         return self._legacy[1]
 
     async def close(self) -> None:
-        """Release nothing; every write opens and closes its own handle."""
+        """Make a last attempt to record known coverage gaps before the runtime releases ownership."""
+        for session_id in tuple(self._session_cache_gaps):
+            self._flush_session_cache_gap(session_id)
 
     def prune_empty(self) -> int:
         """Remove this workspace's session folders that never held a conversation and that nobody has open.
@@ -1228,7 +1292,7 @@ class SessionStore(SessionPersistenceMixin, AgentExtension, SessionStoreService,
     async def on_event(self, context: AgentRunContext, event: ExtensionEvent) -> None:
         """Append freshly produced messages and checkpoint completed compactions."""
         if isinstance(event, RunCancelledEvent):
-            self._requests.pop(context, None)
+            self._finish_request(context)
             return
         request = self._requests.get(context)
         if request is None:
@@ -1270,18 +1334,25 @@ class SessionStore(SessionPersistenceMixin, AgentExtension, SessionStoreService,
                         else context.tags,
                         usage=usage,
                     )
+                if usage is not None and isinstance(message, AssistantMessage) and not request.side:
+                    # The runtime publishes the completed response here even if a later after_model hook fails.
+                    self.record_session_cache(cast(str, context.config.session_id), usage)
                 if message.include_in_messages and not isinstance(message, SystemMessage):
                     request.context_ids.append(node_id)
             case CompactionEvent():
                 await self._write_checkpoint(context, request, event)
 
+    def _finish_request(self, context: AgentRunContext) -> None:
+        self._requests.pop(context, None)
+        self._flush_session_cache_gap(cast(str, context.config.session_id))
+
     async def on_success(self, context: AgentRunContext, result: AssistantMessage) -> None:
         """Release the bookkeeping; messages were appended as they arrived."""
-        self._requests.pop(context, None)
+        self._finish_request(context)
 
     async def on_error(self, context: AgentRunContext, error: Exception) -> None:
         """Release the bookkeeping; the append-only history remains available."""
-        self._requests.pop(context, None)
+        self._finish_request(context)
 
     async def _restore(
         self, context: AgentRunContext

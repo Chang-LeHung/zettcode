@@ -17,6 +17,7 @@ from zettcode.daemon.cli import daemon_program
 from zettcode.daemon.run import Inbox, Options, _client
 from zettcode.daemon.state import Record, Registry, State
 from zettcode.sdk.types import IncomingMessage
+from zettcode.wire import SessionCache
 
 MODEL = '[[models]]\nmodel = "fake"\ntoken = "t"\n'
 
@@ -240,7 +241,7 @@ async def test_live_title_reports_a_storage_failure_and_does_not_replace_the_tit
         daemon = Daemon(client, options)
         await daemon.mark("starting")
         await daemon.mark("idle")
-        monkeypatch.setattr(store, "write_session_metadata", lambda path, metadata: False)
+        monkeypatch.setattr(store, "write_session_metadata", lambda *args, **kwargs: False)
 
         caller = asyncio.create_task(update_daemon(client.session.id, title="Cannot save", name="Reader"))
         await eventually(lambda: State.load(daemon.record.folder).title_update is not None)
@@ -405,6 +406,21 @@ def test_optional_compaction_threshold_does_not_invalidate_the_daemon_record(tmp
     state = State.load(tmp_path)
     assert state is not None
     assert state.compaction_max_tokens is None
+
+
+def test_session_cache_round_trips_in_state_and_is_lenient_when_missing_or_invalid(tmp_path):
+    cache = SessionCache(25, 100, 1, 2, True)
+    state = replace(state_for(tmp_path), cache_hit_rate=0.0, session_cache=cache)
+    state.save(tmp_path)
+    assert State.load(tmp_path) == state
+
+    path = tmp_path / "state.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data.pop("session_cache") == cache.to_wire()
+    for extra in ({}, {"session_cache": True}, {"harness": "claude-code", "session_cache": cache.to_wire()}):
+        path.write_text(json.dumps({**data, **extra}), encoding="utf-8")
+        loaded = State.load(tmp_path)
+        assert loaded is not None and loaded.session_cache is None and loaded.cache_hit_rate == 0.0
 
 
 def test_a_state_from_another_protocol_or_nonsense_is_not_believed(tmp_path):
@@ -2486,6 +2502,7 @@ def test_counters_are_refreshed_while_a_turn_runs(home):
     daemon.inbox.offer(message())
     client.usage = type("Usage", (), {"input_tokens": 12_000, "output_tokens": 400, "context_tokens": 34_000})()
     client.last_cache_hit_rate = 0.0
+    client.session_cache = SessionCache(50, 100, 1, 1, True)
 
     daemon._refresh_counters()
 
@@ -2493,8 +2510,14 @@ def test_counters_are_refreshed_while_a_turn_runs(home):
     assert (daemon.record.state.input_tokens, daemon.record.state.output_tokens) == (12_000, 400)
     assert daemon.record.state.context_tokens == 34_000
     assert daemon.record.state.cache_hit_rate == 0.0
+    assert daemon.record.state.session_cache == client.session_cache
     assert daemon.record.state.status == "working", "the status is the turn's to end, not the counter's"
     assert daemon.record.state.name == "reviewer" and daemon.record.state.requested_model == "v2"
+
+    # An unmeasured call can change coverage without moving any token totals or latest rate.
+    client.session_cache = replace(client.session_cache, observed_calls=2)
+    daemon._refresh_counters()
+    assert daemon.record.state.session_cache == client.session_cache
 
 
 def test_counters_that_cannot_be_read_do_not_erase_the_record(home, monkeypatch):
@@ -2503,7 +2526,7 @@ def test_counters_that_cannot_be_read_do_not_erase_the_record(home, monkeypatch)
     daemon.record.save(replace(state_for(home), **stored))
     daemon.inbox = Inbox(lambda waiting: None)
     daemon.inbox.offer(message())
-    monkeypatch.setattr(daemon, "_spend", lambda: (None, None, None, None))
+    monkeypatch.setattr(daemon, "_spend", lambda: (None, None, None, None, None))
 
     def must_not_write(*args: object, **options: object) -> None:
         raise AssertionError("counters that could not be read rewrote the record")

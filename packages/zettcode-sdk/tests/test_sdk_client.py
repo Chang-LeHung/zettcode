@@ -10,16 +10,18 @@ import pytest
 from zett_agent.model import ModelUsage
 
 import zettcode.sdk as zc
-from sdk_helpers import ScriptedModel, config_for, models, wire
+from sdk_helpers import ScriptedModel, asks_for, call, config_for, models, wire
 from zettcode.engine.plugins import LLM, ModelAccess
 from zettcode.sdk.errors import (
     ClientClosedError,
     ConfigurationError,
+    RunError,
     SessionBusyError,
     SessionLockedError,
     WorkspaceConflictError,
 )
 from zettcode.sdk.types import ModelInfo, Usage
+from zettcode.wire import SessionCache
 
 
 def client_for(tmp_path: Path, **changes) -> zc.Client:
@@ -492,32 +494,92 @@ async def test_session_listing_exposes_measured_context_without_reopening_transc
         assert row.cache_hit_rate == 0.75
 
 
-async def test_hub_cache_observation_is_latest_main_call_and_survives_reopen(tmp_path, monkeypatch):
-    provider = wire(monkeypatch, ScriptedModel("main", "aside", "missing", "miss"))
-    async with client_for(tmp_path) as client:
+async def test_hub_cache_is_weighted_and_survives_model_switch_reopen_and_rewind(tmp_path, monkeypatch):
+    provider = wire(monkeypatch, ScriptedModel())
+    configured = models("scripted", "second")
+    async with client_for(tmp_path, models=configured) as client:
         session_id = client.session.id
-        assert client.last_cache_hit_rate is None
+        assert client.session_cache is None
         provider.usage = ModelUsage(input_tokens=200, cache_read_tokens=100, cache_write_tokens=60)
         await client.prompt("main")
-        assert client.last_cache_hit_rate == 0.5
+        assert client.session_cache == SessionCache(100, 200, 1, 1, True)
         provider.usage = ModelUsage(input_tokens=100, cache_read_tokens=75)
         await client.session.ask("side question")
-        assert client.last_cache_hit_rate == (await client.sessions.list())[0].cache_hit_rate == 0.5
-        provider.usage = ModelUsage(input_tokens=100, cache_reported=False)
-        await client.prompt("unreported")
-        assert client.last_cache_hit_rate is (await client.sessions.list())[0].cache_hit_rate is None
-        provider.usage = ModelUsage(input_tokens=150)
-        await client.prompt("reported miss")
-        assert client.last_cache_hit_rate == (await client.sessions.list())[0].cache_hit_rate == 0.0
-        assert client.usage.cache_hit_rate is None, "this is not the cumulative rate"
+        assert client.session_cache == SessionCache(100, 200, 1, 1, True)
 
-    async with client_for(tmp_path) as client:
-        await client.sessions.open(session_id)
-        assert client.last_cache_hit_rate == 0.0
-        assert await client.session.rewind(None)
-        assert client.last_cache_hit_rate is (await client.sessions.list())[0].cache_hit_rate is None
-        client.sessions.new()
+        provider.usage = ModelUsage(input_tokens=100, cache_read_tokens=50, cache_reported=False)
+        await client.prompt("unreported")
         assert client.last_cache_hit_rate is None
+        assert client.session_cache == SessionCache(100, 200, 1, 2, True)
+        provider.usage = ModelUsage(cache_reported=True)
+        await client.prompt("no input counter")
+        assert client.session_cache == SessionCache(100, 200, 1, 3, True)
+
+        client.use_model("second")
+        provider.usage = ModelUsage(input_tokens=800)
+        await client.prompt("reported miss")
+        row = (await client.sessions.list())[0]
+        assert client.last_cache_hit_rate == row.cache_hit_rate == 0.0  # the old metric is unchanged
+        assert client.session_cache == row.session_cache == SessionCache(100, 1000, 2, 4, True)
+        assert row.session_cache.rate == 0.1
+        fork = await client.session.fork()
+        assert next(row for row in await client.sessions.list() if row.id == fork.id).session_cache == SessionCache(
+            from_start=True
+        )
+        await fork.prompt("first fork call")
+        assert client.session_cache == SessionCache(0, 800, 1, 1, True)
+        assert client.session_cache.rate == 0.0
+
+    async with client_for(tmp_path, models=configured) as client:
+        await client.sessions.open(session_id)
+        assert client.session_cache == SessionCache(100, 1000, 2, 4, True)
+        assert await client.session.rewind(None)
+        assert client.last_cache_hit_rate is None
+        assert client.session_cache == SessionCache(100, 1000, 2, 4, True)
+        provider.usage = ModelUsage(input_tokens=500, cache_read_tokens=400)
+        await client.prompt("new branch")
+        assert client.session_cache == SessionCache(500, 1500, 3, 5, True)
+        client.sessions.new()
+        assert client.last_cache_hit_rate is client.session_cache is None
+
+
+async def test_hub_cache_counts_each_model_call_in_a_tool_loop_but_not_compaction(tmp_path, monkeypatch):
+    (tmp_path / "project").mkdir()
+    (tmp_path / "project" / "n.txt").write_text("contents")
+
+    def read_file(_):
+        provider.usage = ModelUsage(input_tokens=200, cache_read_tokens=100)
+        return asks_for(call("read_file", {"file_path": "n.txt"}, call_id="r1"))
+
+    def answer(_):
+        provider.usage = ModelUsage(input_tokens=800, cache_read_tokens=50)
+        return "done reading"
+
+    provider = wire(monkeypatch, ScriptedModel(read_file, answer))
+    async with client_for(tmp_path) as client:
+        await client.prompt("read n.txt")
+        assert client.session_cache == SessionCache(150, 1000, 2, 2, True)
+        for number in range(6):
+            await client.prompt(f"question {number} " + "padding " * 30)
+        before = client.session_cache
+        provider.usage = ModelUsage(input_tokens=1000, cache_read_tokens=1000)
+        assert await client.session.compact() is not None
+        assert client.session_cache == before
+
+
+async def test_hub_cache_records_a_response_before_later_model_hooks_run(tmp_path, monkeypatch):
+    from zettcode.engine.extensions.usage import UsageExtension
+
+    async def fail_after_model(self, context, response):
+        raise RuntimeError("after-model hook failed")
+
+    monkeypatch.setattr(UsageExtension, "after_model", fail_after_model)
+    wire(monkeypatch, ScriptedModel("done", usage=ModelUsage(input_tokens=200, cache_read_tokens=100)))
+    async with client_for(tmp_path) as client:
+        with pytest.raises(RunError, match="after-model hook failed"):
+            await client.prompt("hello")
+        assert client.session_cache == SessionCache(100, 200, 1, 1, True)
+        assert (await client.sessions.list())[0].session_cache == client.session_cache
 
 
 async def test_a_real_run_says_begin_its_text_and_end_to_whoever_watches_it(tmp_path, monkeypatch):

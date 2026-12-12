@@ -709,12 +709,21 @@ def test_a_session_that_never_reported_its_cache_has_no_share_and_does_not_dilut
 
 def test_the_graph_needs_a_sign_in_and_is_what_the_broker_reported(parts):
     client, backend, _ = parts
-    backend.graph_data = {"sessions": [], "groups": [], "edges": [], "recent": [a_message(1, 10.0)]}
+    from zettcode.wire import SessionCache
+
+    backend.graph_data = {
+        "sessions": [{"session_id": "native", "cache_hit_rate": 0.0, "session_cache": SessionCache().to_wire()}],
+        "groups": [],
+        "edges": [],
+        "recent": [a_message(1, 10.0)],
+    }
     assert client.get("/api/graph").status_code == 401
 
     body = signed_in(client).get("/api/graph").json()
 
     assert body["recent"][0]["text"] == "m1"
+    assert body["sessions"] == [{"session_id": "native", "cache_hit_rate": 0.0}]
+    assert "session_cache" in backend.graph_data["sessions"][0]
 
 
 def test_the_timeline_passes_a_window_to_the_broker_and_never_sends_anything(parts):

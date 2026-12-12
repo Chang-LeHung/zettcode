@@ -23,6 +23,7 @@ from zettcode.messaging.messenger import Messenger
 from zettcode.sdk import Client, IncomingMessage
 from zettcode.sdk.errors import RunTimeoutError
 from zettcode.sdk.events import ApprovalRequested
+from zettcode.wire import SessionCache
 
 
 class ChoiceWire:
@@ -107,6 +108,9 @@ async def test_native_client_reports_model_and_context_through_the_broker(world,
 
     await daemon.mark("idle")
     assert after.cache_hit_rate == row["cache_hit_rate"] == daemon.record.state.cache_hit_rate == 0.75
+    cache = SessionCache(1200, 1600, 1, 1, True)
+    assert after.session_cache == daemon.record.state.session_cache == cache
+    assert row["session_cache"] == cache.to_wire()
     assert daemon.record.state.context_tokens == 1600
     daemon.record.change(lambda state: replace(state, requested_model="other"))
     await daemon._apply_requests()

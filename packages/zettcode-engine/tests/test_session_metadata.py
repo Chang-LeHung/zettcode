@@ -8,7 +8,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
-from zett_agent.messages import UserMessage
+from zett_agent.messages import AssistantMessage, UserMessage
+from zett_agent.model import ModelUsage
 
 from zettcode.engine.storage import SessionStore
 from zettcode.engine.storage import metadata as metadata_module
@@ -22,6 +23,7 @@ from zettcode.engine.storage.metadata import (
     read_session_metadata,
     write_session_metadata,
 )
+from zettcode.wire import SessionCache
 
 LONG_AGO = datetime(2020, 1, 1, tzinfo=timezone.utc)
 RECENTLY = datetime(2026, 10, 1, 12, 0, tzinfo=timezone.utc)
@@ -134,6 +136,34 @@ def test_malformed_context_leaves_the_rest_of_session_metadata_intact(tmp_path, 
     assert read_session_metadata(path, "s1") == original.model_copy(update={field: None})
 
 
+async def test_session_cache_does_not_backfill_old_usage_or_replace_old_observations(tmp_path: Path):
+    store = _store(tmp_path)
+    await store.append("s1", "req", UserMessage(content="old question"))
+    await store.append(
+        "s1",
+        "req",
+        AssistantMessage(content="old answer"),
+        usage=ModelUsage(input_tokens=1000, cache_read_tokens=750),
+    )
+    assert store.set_model("s1", "m", answered=True, cache_hit_rate=0.75)
+    path = _file(store, "s1")
+    metadata = json.loads(path.read_text(encoding="utf-8"))
+    del metadata["session_cache"]
+    path.write_text(json.dumps(metadata), encoding="utf-8")
+
+    assert store.session_cache("s1") is None
+    store.record_session_cache("s1", ModelUsage(input_tokens=900, cache_reported=False))
+    assert store.session_cache("s1") == SessionCache(observed_calls=1)
+    assert store.session_cache("s1").rate is None
+    store.record_session_cache("s1", ModelUsage(input_tokens=300, cache_read_tokens=100, cache_write_tokens=150))
+    store.record_session_cache("s1", ModelUsage(input_tokens=500, cache_read_tokens=400, cache_write_tokens=400))
+    [row] = await store.list_sessions()
+    assert row.session_cache == SessionCache(100, 300, 1, 3, False)
+    assert row.cache_hit_rate == 0.75
+    assert store.rewind("s1", None)
+    assert store.session_cache("s1") == row.session_cache
+
+
 async def test_an_unindexable_model_still_replaces_the_cache_observation(tmp_path: Path):
     store = _store(tmp_path)
     await store.append("s1", "req", UserMessage(content="hello"))
@@ -218,12 +248,13 @@ async def test_the_metadata_stays_small_whatever_the_conversation_does(tmp_path:
     store = _store(tmp_path)
     await store.append("s1", "req", UserMessage(content="first"))
     await store.set_title("s1", "A reasonably long title for a session about the parser")
+    store.record_session_cache("s1", ModelUsage(input_tokens=1000, cache_read_tokens=750))
     small = _file(store, "s1").stat().st_size
 
     for index in range(500):
         await store.append("s1", f"r{index}", UserMessage(content=f"message {index}"))
 
-    assert _file(store, "s1").stat().st_size == small and small < 400
+    assert _file(store, "s1").stat().st_size == small and small < 600
     assert not store.legacy_metadata_path.exists()
 
 
@@ -385,6 +416,56 @@ def test_a_read_only_store_does_not_stop_a_conversation(tmp_path: Path):
     assert (
         write_session_metadata(path, SessionMetadata(session_id="s", created_at=RECENTLY, updated_at=RECENTLY)) is False
     )
+
+
+async def test_title_and_cache_updates_do_not_clobber_each_other(tmp_path: Path, monkeypatch):
+    store = _store(tmp_path)
+    await store.append("s1", "req", UserMessage(content="hello"))
+    path = _file(store, "s1")
+    write = store_module.write_session_metadata
+    usage = ModelUsage(input_tokens=1000, cache_read_tokens=750)
+
+    def race_title(target, stale, **options):
+        # The title writer already read its snapshot; a different writer takes the lock first.
+        assert write(target, stale.model_copy(update={"session_cache": SessionCache(100, 200, 1, 1, True)}))
+        return write(target, stale, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store_module, "write_session_metadata", race_title)
+        await store.set_title("s1", "Delayed title")
+    assert store.session_cache("s1") == SessionCache(100, 200, 1, 1, True)
+
+    def race_cache(target, stale, **options):
+        assert write(target, stale.model_copy(update={"title": "Concurrent title"}))
+        return write(target, stale, **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store_module, "write_session_metadata", race_cache)
+        store.record_session_cache("s1", usage)
+    found = read_session_metadata(path, "s1")
+    assert found.title == "Concurrent title"
+    assert found.session_cache == SessionCache(850, 1200, 2, 2, True)
+
+
+async def test_a_failed_cache_write_surfaces_a_gap_and_the_next_write_preserves_it(tmp_path: Path, monkeypatch):
+    store = _store(tmp_path)
+    await store.append("s1", "req", UserMessage(content="hello"))
+    usage = ModelUsage(input_tokens=400, cache_read_tokens=100)
+    store.record_session_cache("s1", usage)
+
+    def fail_sync(*_):
+        raise OSError("cannot replace the file")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(metadata_module, "_replace_and_sync", fail_sync)
+        store.record_session_cache("s1", usage)
+    partial = SessionCache(100, 400, 1, 1, False)
+    assert store.session_cache("s1") == (await store.list_sessions())[0].session_cache == partial
+    await store.close()
+    reopened = _store(tmp_path)
+    assert reopened.session_cache("s1") == partial
+    reopened.record_session_cache("s1", usage)
+    assert _store(tmp_path).session_cache("s1") == SessionCache(200, 800, 2, 2, False)
 
 
 async def test_a_racing_metadata_repair_cannot_clobber_a_new_title(tmp_path: Path, monkeypatch):

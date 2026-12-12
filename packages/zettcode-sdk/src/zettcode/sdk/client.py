@@ -28,7 +28,7 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from zettcode.modes import MODE_FOLLOWUP, MODE_STEER
-from zettcode.wire import HARNESS_ZETTCODE
+from zettcode.wire import HARNESS_ZETTCODE, SessionCache
 
 from .errors import (
     ClientClosedError,
@@ -897,6 +897,7 @@ class Client:
                 entry.context_tokens,
                 entry.context_window,
                 entry.cache_hit_rate,
+                entry.session_cache,
             )
             for entry in messenger.peers()
         )
@@ -1187,6 +1188,7 @@ class Client:
             context_tokens=self.measured_context_tokens,
             context_window=model.context_window if model is not None else None,
             cache_hit_rate=self.last_cache_hit_rate,
+            session_cache=self.session_cache,
         )
 
     def _handle(self, session_id: str) -> Session:
@@ -1626,6 +1628,14 @@ class Client:
         return self._agent.runtime.usage.last_cache_hit_rate(self._agent.session_id)
 
     @property
+    def session_cache(self) -> SessionCache | None:
+        """Return the current session's indexed main-conversation cache accounting, when available."""
+        try:
+            return self._agent.runtime.persistence.session_cache(self._agent.session_id)
+        except (OSError, ValueError):
+            return None
+
+    @property
     def measured_context_tokens(self) -> int | None:
         """Return the last context count only if it describes the currently selected model and window."""
         runtime = self._agent.runtime
@@ -2055,6 +2065,7 @@ class Sessions:
                 item.context_tokens,
                 item.context_window,
                 item.cache_hit_rate,
+                item.session_cache,
             )
             for item in stored
         ]

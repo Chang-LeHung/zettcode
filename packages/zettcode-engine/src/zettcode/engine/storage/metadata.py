@@ -5,9 +5,9 @@
     {"version": 1, "session_id": "01a1...", "created_at": "...", "updated_at": "...",
      "title": "Fix the parser", "model": "gpt-5-mini"}
 
-It is written when a session begins, when it is renamed, when its model, context, or cache observation changes
-at the end of a turn, or when the session changes a setting it keeps for itself. The file stays small
-whatever the conversation does.
+It is written when a session begins, when it is renamed, after each completed main-conversation model call
+for its cache tally, when the turn's model or last-call observations change, or when the session changes a
+setting it keeps for itself. The file stays small whatever the conversation does.
 A file written before one of those was recorded simply has none, and a reader that does not know the
 field ignores it, so the layout version is unchanged. What a list needs besides that is when the
 conversation last changed, and the conversation file already says so: its modification time moves
@@ -42,7 +42,7 @@ import json
 import os
 import sys
 import tempfile
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -52,7 +52,7 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError, field_valid
 
 from zettcode._compat import StrEnum
 from zettcode.filelock import SingletonLock
-from zettcode.wire import cache_hit_fraction
+from zettcode.wire import SessionCache, cache_hit_fraction
 
 from .layout import read_workspace_owner, workspace_folders
 from .records import SAFE_SESSION_ID, STORE_FILE
@@ -100,6 +100,8 @@ class SessionMetadata(BaseModel):
     context_window: int | None = Field(default=None, strict=True, gt=0)
     #: Cache-read share of input on the last answered main-conversation model call.
     cache_hit_rate: float | None = None
+    #: Session-scoped counter, independent of the last call and selected branch.
+    session_cache: SessionCache | None = None
     #: This session's own choice about letting the model request compaction: ``True`` or ``False``, or
     #: ``None`` when it never chose and follows the configuration's default. Older files hold no choice.
     self_compact: bool | None = Field(default=None, strict=True)
@@ -133,6 +135,11 @@ class SessionMetadata(BaseModel):
     def _optional_cache_hit_rate(cls, value: object) -> float | None:
         return cache_hit_fraction(value)
 
+    @field_validator("session_cache", mode="before")
+    @classmethod
+    def _optional_session_cache(cls, value: object) -> SessionCache | None:
+        return value if isinstance(value, SessionCache) else SessionCache.from_wire(value)
+
 
 @dataclass(frozen=True, slots=True)
 class SessionInfo:
@@ -155,6 +162,7 @@ class SessionInfo:
     context_tokens: int | None = None
     context_window: int | None = None
     cache_hit_rate: float | None = None
+    session_cache: SessionCache | None = None
 
 
 def info_of(metadata: SessionMetadata, conversation: Path | None = None) -> SessionInfo:
@@ -174,6 +182,7 @@ def info_of(metadata: SessionMetadata, conversation: Path | None = None) -> Sess
         metadata.context_tokens,
         metadata.context_window,
         metadata.cache_hit_rate,
+        metadata.session_cache,
     )
 
 
@@ -245,25 +254,34 @@ def _replace_and_sync(source: str, target: Path) -> None:
 
 
 def write_session_metadata(
-    path: Path, metadata: SessionMetadata, *, durable: bool = False, repair: bool = False
+    path: Path,
+    metadata: SessionMetadata,
+    *,
+    durable: bool = False,
+    repair: bool = False,
+    update: Callable[[SessionMetadata], SessionMetadata] | None = None,
 ) -> bool:
     """Replace a session's metadata file whole, and report whether it was written.
 
     The new text goes to a temporary file in the same folder and is renamed over the old one,
     so a reader never sees half of a write and two writers cannot interleave their bytes. A
     failure — a read-only store, a full disk — returns ``False``. When ``durable`` is set,
-    success also means the replacement reached the filesystem before a branch change can commit.
-    A repair checks for a valid row again under the same lock used by writers, so it cannot
-    overwrite a newly saved title.
+    success also means the replacement reached the filesystem. An update reads the current row
+    under the lock before changing fields, with ``metadata`` as the fallback if the row is missing.
+    A repair checks for a valid row under that same lock so it cannot overwrite a newer row.
     """
-    text = json.dumps(metadata.model_dump(mode="json"), ensure_ascii=False, allow_nan=False, sort_keys=True)
     temporary: str | None = None
     lock = SingletonLock(path.with_suffix(".lock"))
     try:
         if not lock.acquire(wait=2.0):
             return False
-        if repair and read_session_metadata(path, metadata.session_id) is not None:
-            return False
+        if repair or update is not None:
+            current = read_session_metadata(path, metadata.session_id, require_readable=True)
+            if repair and current is not None:
+                return False
+            if update is not None:
+                metadata = update(current or metadata)
+        text = json.dumps(metadata.model_dump(mode="json"), ensure_ascii=False, allow_nan=False, sort_keys=True)
         path.parent.mkdir(parents=True, exist_ok=True)
         handle = tempfile.NamedTemporaryFile(
             "w", encoding="utf-8", dir=path.parent, prefix=f"{path.name}.", suffix=".tmp", delete=False

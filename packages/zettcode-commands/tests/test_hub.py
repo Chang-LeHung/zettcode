@@ -27,6 +27,7 @@ from zettcode.commands.hub import (
 )
 from zettcode.commands.hub_graph import Link, Node
 from zettcode.tui import EXPANDED, KeyEvent, MouseAction, MouseEvent, Rect, Theme, TuiApp
+from zettcode.wire import SessionCache
 
 #: The clock a page is read at in a test, so an age is a number and not whatever today is.
 NOW = 1_800_000_000.0
@@ -1876,13 +1877,13 @@ def test_live_values_keep_hub_column_positions_as_digits_change(tab, width):
     opened = page()
     opened._show(tab)
 
-    def refresh(seconds, age, tokens, cache_hit_rate=None):
+    def refresh(seconds, age, tokens, rate=None):
         clock = dict(
             work_started_at=NOW,
             started_at=NOW,
             activity=NOW - age,
             context_tokens=tokens,
-            cache_hit_rate=cache_hit_rate,
+            session_cache=SessionCache(round(rate * 100), 100, 1, 1) if rate is not None else None,
         )
         peer = Peer("worker", "test title", "working", "/work", model="test-model", context_window=1_000_000, **clock)
         daemon = Daemon(
@@ -2056,9 +2057,11 @@ def test_hub_context_reads_the_roster_and_history_metadata(tmp_path, daemons_on_
                     "handle": "review",
                     "model": "online-model",
                     "context_tokens": 16000,
-                    "cache_hit_rate": 0.8125,
+                    "cache_hit_rate": 0.50,
+                    "session_cache": SessionCache(13, 16, 2, 3).to_wire(),
                 },
-                {"session_id": "unknown", "handle": "legacy"},
+                {"session_id": "unknown", "handle": "legacy", "cache_hit_rate": 0.75},
+                {"session_id": "external", "handle": "external", "harness": "claude-code"},
             ],
             "edges": [],
         },
@@ -2068,14 +2071,24 @@ def test_hub_context_reads_the_roster_and_history_metadata(tmp_path, daemons_on_
         async def list(self, *, limit):
             return [
                 SessionInfo("online", None, at(1), at(1), cache_hit_rate=0.5),
-                SessionInfo("run-1", None, at(20), at(20), cache_hit_rate=0.25),
-                SessionInfo("old", None, at(60), at(60), "stored-model", 32000, 128000, cache_hit_rate=1.0),
-                SessionInfo("older", None, at(120), at(120)),
+                SessionInfo("run-1", None, at(20), at(20), session_cache=SessionCache(25, 100, 1, 1)),
+                SessionInfo(
+                    "old",
+                    None,
+                    at(60),
+                    at(60),
+                    "stored-model",
+                    32000,
+                    128000,
+                    session_cache=SessionCache(100, 100, 1, 1),
+                ),
+                SessionInfo("older", None, at(120), at(120), cache_hit_rate=1.0),
             ]
 
     client.sessions = Listed()
     daemons_on_disk[0].parent_session_id = "self-1"
-    daemons_on_disk[0].cache_hit_rate = 0.0
+    daemons_on_disk[0].cache_hit_rate = 0.99
+    daemons_on_disk[0].session_cache = SessionCache(0, 500, 1, 1, True)
     daemons_on_disk[0].context_window = 100_000
     daemons_on_disk[0].compaction_max_tokens = 45_500
     reading = _read(client)
@@ -2083,7 +2096,7 @@ def test_hub_context_reads_the_roster_and_history_metadata(tmp_path, daemons_on_
     history = hub._history_table(reading)
     assert [row.value for row in live.filtered("ONLINE-MODEL 16.0k").items] == ["online"]
     assert [row.value for row in history.filtered("STORED-MODEL 25.0% 32.0k").items] == ["old"]
-    assert [row.value for row in live.items] == ["online", "unknown"]
+    assert [row.value for row in live.items] == ["online", "unknown", "external"]
     assert [row.value for row in history.items] == ["old", "older"]
     assert [row.value for row in live.filtered("81.25%").items] == ["online"]
     assert [row.value for row in history.filtered("100.00%").items] == ["old"]
@@ -2095,7 +2108,7 @@ def test_hub_context_reads_the_roster_and_history_metadata(tmp_path, daemons_on_
         assert [cells[ctx] for cells in table.cells if "→" in cells[ctx]] == []
         assert [row.value for row in table.filtered("0.00%").items] == ["run-1"]
         assert [row.value for row in table.filtered("25.00%").items] == []
-    assert [cells[live.titles.index("CACHE") - 1] for cells in live.cells] == ["81.25%", NEVER]
+    assert [cells[live.titles.index("CACHE") - 1] for cells in live.cells] == ["81.25%", NEVER, NEVER]
     assert [cells[history.titles.index("CACHE") - 1] for cells in history.cells] == ["100.00%", NEVER]
     for table, model, ctx in ((live, "online-model", "16.0k"), (history, "stored-model", "25.0% (32.0k)")):
         model_col, ctx_col = (table.titles.index(title) - 1 for title in ("MODEL", "CTX"))
@@ -2170,7 +2183,14 @@ def test_narrow_hub_scrolls_columns_without_moving_the_mark_or_switching_tabs():
     opened = HubPage(
         data(
             daemons=(
-                Daemon("id", "很长的名称" * 12, "idle", workspace="/work/末尾", model="test-model", cache_hit_rate=1.0),
+                Daemon(
+                    "id",
+                    "很长的名称" * 12,
+                    "idle",
+                    workspace="/work/末尾",
+                    model="test-model",
+                    session_cache=SessionCache(100, 100, 1, 1),
+                ),
             )
         ),
         on_close=lambda: None,
@@ -2218,9 +2238,10 @@ def test_marked_row_details_wrap_full_fields_and_return_to_the_same_row(tab):
     from zettcode.tui.testing import Harness
 
     name, title, workspace = "名称" * 25, "*literal-title*" * 8, "/work/" + "long-directory/" * 10 + "末尾"
-    peer = Peer(name, title, "idle", workspace, session_id="marked", cache_hit_rate=0.0)
+    cache = SessionCache(0, 500, 1, 2)
+    peer = Peer(name, title, "idle", workspace, session_id="marked", session_cache=cache)
     daemon = Daemon(
-        "marked", name, "dead", workspace=workspace, title=title, parent_session_id="me", cache_hit_rate=0.0
+        "marked", name, "dead", workspace=workspace, title=title, parent_session_id="me", session_cache=cache
     )
     actions = []
     opened = HubPage(
@@ -2254,6 +2275,9 @@ def test_marked_row_details_wrap_full_fields_and_return_to_the_same_row(tab):
     assert any("*literal-title*" in line for line in seen), "show the title literally, not as Markdown"
     assert any("末尾" in line for line in seen), "the end of the oversized path can be read"
     assert any("Cache-read tokens" in line for line in seen)
+    assert "  Cache coverage" in seen
+    assert any("0 of 500 input" in line for line in seen)
+    assert any("Incomplete history" in line for line in seen)
     drive.press("enter")
     assert not actions
     assert drive.press("escape")
@@ -2381,7 +2405,7 @@ def test_daemon_compaction_point_renders_in_place_and_survives_horizontal_scroll
         context_tokens=270_900,
         context_window=1_000_000,
         compaction_max_tokens=800_000,
-        cache_hit_rate=0.8125,
+        session_cache=SessionCache(13, 16, 1, 1),
     )
     override = dataclasses.replace(daemon, session_id="override", label="review", compaction_max_tokens=455_000)
     legacy = dataclasses.replace(daemon, session_id="legacy", label="legacy", compaction_max_tokens=None)
@@ -2453,7 +2477,7 @@ def test_daemon_compaction_point_renders_in_place_and_survives_horizontal_scroll
 
 
 def test_reported_threshold_does_not_hide_columns_before_first_usage():
-    daemon = Daemon("id", "builder", "idle", context_window=1_000_000, cache_hit_rate=0.8125)
+    daemon = Daemon("id", "builder", "idle", context_window=1_000_000, session_cache=SessionCache(13, 16, 1, 1))
     opened = HubPage(data(daemons=(daemon,)), on_close=lambda: None)
     opened._show(DAEMONS)
     for width, columns in ((34, ["NAME", "STATE", "CTX"]), (42, ["NAME", "STATE", "CTX", "CACHE"])):
@@ -2478,7 +2502,7 @@ def test_a_threshold_without_a_measurement_is_a_hint_and_not_an_arrow(tab):
         parent_session_id="me",
         context_window=1_000_000,
         compaction_max_tokens=400_000,
-        cache_hit_rate=0.5,
+        session_cache=SessionCache(50, 100, 1, 1),
     )
     legacy = dataclasses.replace(daemon, session_id="legacy", label="legacy", compaction_max_tokens=None)
     external = dataclasses.replace(daemon, session_id="codex", label="external", harness="codex")
@@ -2527,7 +2551,7 @@ def test_titles_stay_centered_over_their_columns_when_narrow_or_scrolled(tab):
         context_tokens=270_900,
         context_window=1_000_000,
         compaction_max_tokens=800_000,
-        cache_hit_rate=0.8125,
+        session_cache=SessionCache(13, 16, 1, 1),
     )
     opened = HubPage(data(daemons=(daemon,), me_id="me"), on_close=lambda: None)
     opened._show(tab)
