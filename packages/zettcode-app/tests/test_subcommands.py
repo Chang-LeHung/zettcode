@@ -441,6 +441,81 @@ async def test_failed_model_discovery_only_retries_on_explicit_picker_open(monke
     assert live[0] in [item.value for item in _presented_page(app).list.items]
 
 
+async def test_codex_model_picker_stop_and_local_resume(tmp_path, monkeypatch, no_live_model_discovery):
+    from contextlib import asynccontextmanager
+    from dataclasses import replace
+
+    from zettcode.harness import AssistantText, Conversation, Harness
+
+    monkeypatch.setattr(app_module.ZettCodeApp, "_start_model_discovery", no_live_model_discovery)
+    app = build_app(fresh_session=True)
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setattr(app.client, "workspace", workspace)
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    actual = harnesses.external_backends()["codex"]
+    opened = []
+    started = asyncio.Event()
+    interrupted = asyncio.Event()
+
+    class Turn(Conversation):
+        resume_handle = "codex-vendor-thread"
+
+        async def turn(self, prompt):
+            yield AssistantText("mock answer")
+            if prompt.text == "stop this":
+                started.set()
+                await interrupted.wait()
+                yield TurnEnd(interrupted=True)
+            else:
+                yield TurnEnd("mock answer")
+
+        async def interrupt(self):
+            interrupted.set()
+
+    class MockHarness(Harness):
+        id, title, capabilities = actual.descriptor.id, actual.title, actual.descriptor.capabilities
+
+        @asynccontextmanager
+        async def open(self, opts):
+            opened.append(opts)
+            yield Turn()
+
+    async def discover(cwd):
+        assert cwd == workspace
+        return (HarnessModel("fake-model", "Codex Test Model"),)
+
+    backends = {"codex": replace(actual, factory=MockHarness, model_discovery=discover)}
+    for module in ("app.ui.app", "app.ui.foreground", "sdk.external_session"):
+        monkeypatch.setattr(f"zettcode.{module}.external_backends", lambda: backends)
+    terminal = _harness(app)
+
+    async def command(line):
+        assert app.submit(line)
+        await asyncio.wait_for(app.task, 2)
+
+    await command("/model")
+    await asyncio.wait_for(app._foreground_catalog_task, 2)
+    expected = ForegroundChoice("codex", "Codex (read-only)", "fake-model", "Codex Test Model")
+    assert expected in [item.value for item in _presented_page(app).list.items]
+    assert not opened
+    terminal.press("escape")
+    await command("/model codex:fake-model")
+    assert app.submit("stop this")
+    await asyncio.wait_for(started.wait(), 2)
+    terminal.press("ctrl_c")
+    await asyncio.wait_for(app.task, 2)
+    saved = app._foreground_session
+    assert saved.id != Turn.resume_handle
+    assert saved.history().events[-1].payload["interrupted"] is True
+    await command("/new")
+    await command(f"/resume {saved.id}")
+    assert len(opened) == 1 and app._foreground_session == saved
+    await command("next")
+    assert opened[-1].resume_handle == Turn.resume_handle
+    assert opened[-1].model == "fake-model" and opened[-1].request_approval is None
+
+
 async def test_second_harness_model_picker_uses_entry_point_metadata_only(monkeypatch):
     descriptor = HarnessDescriptor(
         "second-harness",

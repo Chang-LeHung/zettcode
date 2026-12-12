@@ -24,6 +24,7 @@ members = [
     "zettcode-guidance",
     "zettcode-harness",
     "zettcode-harness-claude",
+    "zettcode-harness-codex",
     "zettcode-im",
     "zettcode-instructions",
     "zettcode-jit-harness",
@@ -3349,6 +3350,22 @@ requires-dist = [
 ]
 
 [[package]]
+name = "zettcode-harness-codex"
+source = { editable = "packages/zettcode-harness-codex" }
+dependencies = [
+    { name = "openai-codex" },
+    { name = "pydantic" },
+    { name = "zettcode-harness" },
+]
+
+[package.metadata]
+requires-dist = [
+    { name = "openai-codex", specifier = "==0.174.0" },
+    { name = "pydantic", specifier = ">=2.12" },
+    { name = "zettcode-harness", editable = "packages/zettcode-harness" },
+]
+
+[[package]]
 name = "zettcode-im"
 source = { editable = "packages/zettcode-im" }
 dependencies = [
@@ -3595,6 +3612,7 @@ dependencies = [
     { name = "zettcode-guidance" },
     { name = "zettcode-harness" },
     { name = "zettcode-harness-claude" },
+    { name = "zettcode-harness-codex" },
     { name = "zettcode-instructions" },
     { name = "zettcode-jit-harness" },
     { name = "zettcode-mcp" },
@@ -3618,6 +3636,7 @@ requires-dist = [
     { name = "zettcode-guidance", editable = "packages/zettcode-guidance" },
     { name = "zettcode-harness", editable = "packages/zettcode-harness" },
     { name = "zettcode-harness-claude", editable = "packages/zettcode-harness-claude" },
+    { name = "zettcode-harness-codex", editable = "packages/zettcode-harness-codex" },
     { name = "zettcode-instructions", editable = "packages/zettcode-instructions" },
     { name = "zettcode-jit-harness", editable = "packages/zettcode-jit-harness" },
     { name = "zettcode-mcp", editable = "packages/zettcode-mcp" },

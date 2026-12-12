@@ -477,7 +477,7 @@ def test_the_sdk_installs_the_harness_and_claude_adapter_by_default():
     sdk = tomllib.loads((packages / "zettcode-sdk/pyproject.toml").read_text(encoding="utf-8"))["project"]
     assert sdk["optional-dependencies"]["claude-code"] == []
     dependencies = {req.name: req for req in map(Requirement, sdk["dependencies"])}
-    for name in ("zettcode-harness", "zettcode-harness-claude"):
+    for name in ("zettcode-harness", "zettcode-harness-claude", "zettcode-harness-codex"):
         assert dependencies[name].marker is None
         assert not dependencies[name].extras
     assert "claude-agent-sdk" not in dependencies, "the vendor SDK belongs to the adapter"

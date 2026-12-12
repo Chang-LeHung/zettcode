@@ -962,9 +962,22 @@ def test_daemon_compact_round_trips_from_spawn_to_run(home, monkeypatch, capsys,
         assert daemon_program(["spawn", "-w", str(home), "--resume", expected_session]) == 0
 
 
-@pytest.mark.parametrize("permission_args, expected", [([], "auto"), (["--permission", "deny"], "deny")])
-def test_claude_spawn_and_resume_keep_the_harness_and_mode(home, monkeypatch, capsys, permission_args, expected):
+@pytest.mark.parametrize(
+    "harness, permission_args, expected",
+    [
+        ("claude-code", [], "auto"),
+        ("claude-code", ["--permission", "deny"], "deny"),
+        ("codex", [], "read-only"),
+        ("codex", ["--permission", "read-only"], "read-only"),
+    ],
+)
+def test_external_spawn_and_resume_keep_the_harness_and_mode(
+    home, monkeypatch, capsys, harness, permission_args, expected
+):
     from uuid import uuid4
+
+    if harness == "codex" and os.name == "nt":
+        pytest.skip("Codex daemon process cleanup is not supported on Windows")
 
     from zettcode.daemon import run
     from zettcode.engine.plugins.cli import CliOption
@@ -1000,23 +1013,27 @@ def test_claude_spawn_and_resume_keep_the_harness_and_mode(home, monkeypatch, ca
     )
     spawn = ["spawn", "-w", str(home), "--json"]
     assert (
-        daemon_program([*spawn, "--harness", "claude-code", *permission_args, "--name", "Review", "--title", "Parser"])
-        == 0
+        daemon_program([*spawn, "--harness", harness, *permission_args, "--name", "Review", "--title", "Parser"]) == 0
     )
-    assert json.loads(capsys.readouterr().out)["harness"] == "claude-code"
+    assert json.loads(capsys.readouterr().out)["harness"] == harness
     assert daemon_program([*spawn, "--resume", session]) == 0
     assert [options.session for options in seen] == [None, session]
     for options in seen:
-        assert options.harness == "claude-code" and options.permission == expected
+        assert options.harness == harness and options.permission == expected
         assert options.name == "Review" and options.title == "Parser"
         assert options.effort is None and not options.plugin_arguments
 
     assert daemon_program([*spawn, "--resume", session, "--harness", "zettcode"]) == 1
     assert "cannot resume" in capsys.readouterr().err
-    assert daemon_program([*spawn, "--harness", "claude-code", "--target", "local"]) == 1
+    assert daemon_program([*spawn, "--harness", harness, "--target", "local"]) == 1
     assert "plugin arguments" in capsys.readouterr().err
+    if harness == "codex":
+        for mode in ("deny", "safe", "full", "ask", "auto"):
+            assert daemon_program([*spawn, "--harness", harness, "--permission", mode]) == 1
+            assert "only support --permission read-only" in capsys.readouterr().err
+        assert len(seen) == 2
     assert daemon_program(["list", "--json"]) == 0
-    assert json.loads(capsys.readouterr().out)[0]["harness"] == "claude-code"
+    assert json.loads(capsys.readouterr().out)[0]["harness"] == harness
 
 
 @pytest.mark.parametrize(

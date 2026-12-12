@@ -233,6 +233,7 @@ class ZettCodeApp(
         self._foreground_catalog_fallback = False
         self._foreground_choice = None
         self._foreground_session: ForegroundSession | None = None
+        self._foreground_stop = None
         self._plugin_rows: tuple[UiRow, ...] = agent.plugin_rows
         # The plugins' commands are listed first, then the shell's, then the agent's. A name the shell or the agent
         # already has is theirs: a plugin can add a command and can never shadow one of those.
@@ -1415,6 +1416,14 @@ class ZettCodeApp(
             return False
         self._harness_draft = False
         self._refresh_completions()
+        backend = external_backends().get(choice.harness)
+        self._foreground_stop = (
+            asyncio.Event()
+            if backend is not None
+            and backend.descriptor.capabilities.daemon_read_only
+            and backend.descriptor.capabilities.interrupt_timeout is not None
+            else None
+        )
         self._turn_running = True
         self._set_busy(True)
         self._activity = Activity.RUNNING
@@ -1431,6 +1440,7 @@ class ZettCodeApp(
             self._finish_foreground()
 
     def _finish_foreground(self) -> None:
+        self._foreground_stop = None
         self._turn_running = False
         self._set_busy(False)
         self._activity = Activity.READY
@@ -1475,7 +1485,15 @@ class ZettCodeApp(
                     return None
                 return await self._foreground_question(choice.title, request, is_current=is_current)
 
-            if self.app.presenting:
+            if self._foreground_stop is not None:
+                end = await session.prompt(
+                    Prompt(value),
+                    on_event=on_event,
+                    on_approval=approve if self.app.presenting else None,
+                    on_question=ask if self.app.presenting else None,
+                    stop=self._foreground_stop,
+                )
+            elif self.app.presenting:
                 end = await session.prompt(Prompt(value), on_event=on_event, on_approval=approve, on_question=ask)
             else:
                 end = await session.prompt(Prompt(value), on_event=on_event)

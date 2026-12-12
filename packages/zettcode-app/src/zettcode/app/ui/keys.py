@@ -245,7 +245,10 @@ class KeysMixin(ShellState):
         """
         if not self._busy or self._task is None or self._task.done():
             return False
-        self._task.cancel()
+        if self._foreground_stop is not None:
+            self._foreground_stop.set()
+        else:
+            self._task.cancel()
         host.invalidate()
         return True
 
@@ -469,7 +472,10 @@ class KeysMixin(ShellState):
             host.invalidate()
             return True
         if self._busy and self._task is not None and not self._task.done():
-            self._task.cancel()
+            if self._foreground_stop is not None:
+                self._foreground_stop.set()
+            else:
+                self._task.cancel()
         elif self.composer.text:
             self.composer.clear()
         host.invalidate()

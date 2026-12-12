@@ -86,6 +86,25 @@ ZettCode 为每个会话保存一份 `events.jsonl` 日志和一个元数据文�
 如果设置了 `$ZETTCODE_DAEMON_DIR`，就放在其下的 `external-history/`。请保留这两个文件：ZettCode 用它们判断
 Claude 的对话记录是否丢失。如果本地日志丢失但元数据还在，ZettCode 不会重建日志：请从备份恢复日志，或不带恢复参数启动新的 daemon。如果 ZettCode 的本地历史和 Claude 的对话记录都被删除，恢复时可能会从空白上下文开始。
 
+## 启动 Codex daemon
+
+```sh
+zettcode daemon spawn --harness codex --permission read-only --name codex
+zettcode daemon stop <id>
+zettcode daemon spawn --resume <id>
+```
+
+Codex daemon 支持 macOS 和 Linux。Windows 还不能保证停止 daemon 时一并关闭其 Codex 进程，暂不支持此用法。
+
+沿用[终端 Codex](./models#use-codex-in-the-terminal)的凭据。不传 `--model` 时用 Codex 的默认模型；
+要指定模型，请传不带 `codex:` 前缀的模型 ID。`read-only` 是默认且唯一的模式：允许沙箱内普通读取，
+不允许写入、沙箱内联网或权限升级。它不是 Claude Code 的 Auto，也不是 ZettCode 的 `deny`。
+Codex daemon 通过 broker 接收并回复文本，但不会获得主动发送 broker 消息的工具或收件箱审批能力。
+`followup` 会排队；`steer` 会先中断当前轮，待其结束后再处理新消息。
+
+在 `/hub` 的 **Daemons** 页选中 Codex daemon，按 `h` 可查看本地历史，不会启动 Codex。停止后恢复会保留
+本地 ID；已有消息时会恢复原 Codex 线程，找不到线程会报错，不会新开对话。从未收到消息则没有厂商历史需要恢复。
+
 ### 在收件箱里询问实时选项 {#daemon-choices}
 
 ZettCode daemon 调用 `ask_user`，或 Claude Code daemon 调用内置的 `AskUserQuestion` 时，可以在连接到同一会话 broker

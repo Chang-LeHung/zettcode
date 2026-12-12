@@ -99,6 +99,28 @@ Claude transcript is missing. If the local log is missing but its metadata remai
 it: restore the log from a backup or spawn a fresh daemon without resuming. If both ZettCode's local history and
 the Claude transcript are removed, resuming may start with no prior context.
 
+## Run a Codex daemon
+
+```sh
+zettcode daemon spawn --harness codex --permission read-only --name codex
+zettcode daemon stop <id>
+zettcode daemon spawn --resume <id>
+```
+
+Codex daemons are supported on macOS and Linux. Windows terminal Codex is separate; daemon stop on Windows
+cannot yet guarantee that its Codex process is cleaned up.
+
+Use the same Codex credentials as for [terminal Codex](./models#use-codex-in-the-terminal). Omit `--model`
+for Codex's default or pass a Codex model ID with no `codex:` prefix. `read-only` is the default and only
+Codex mode. It allows ordinary sandboxed reads, not writes, sandbox network access, or escalation. It is
+not Claude Code Auto or ZettCode's `deny`. The daemon accepts text over the broker and replies there,
+but Codex does not receive outgoing broker tools or inbox approvals. `followup` queues; `steer` interrupts the
+active turn and waits for it to end before running the next one.
+
+`/hub` → **Daemons** → `h` shows the local transcript without opening Codex. Stop and resume keep the local ID
+and use the saved Codex thread after the first submitted message. Missing Codex history fails rather than
+starting over. If the daemon never received a message, there is no Codex transcript to restore.
+
 ### Ask for a live inbox choice {#daemon-choices}
 
 When a ZettCode daemon uses `ask_user` or a Claude Code daemon uses its built-in `AskUserQuestion`, open `/inbox` in

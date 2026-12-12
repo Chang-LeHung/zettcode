@@ -1,0 +1,35 @@
+[project]
+name = "zettcode-harness-codex"
+description = "Codex model discovery and read-only lifecycle for ZettCode"
+requires-python = ">=3.10"
+dynamic = ["version"]
+license = "MIT"
+authors = [{name = "Chang-LeHung"}]
+dependencies = [
+  "zettcode-harness>=0.5.5,<0.6",
+  "openai-codex==0.174.0",
+  "pydantic>=2.12",
+]
+
+[project.entry-points."zettcode.harnesses"]
+codex = "zettcode.harness_codex.catalog:registration"
+
+[project.urls]
+Repository = "https://github.com/Chang-LeHung/zettcode"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+path = "../zettcode-engine/src/zettcode/version.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/zettcode"]
+
+[tool.hatch.build.targets.sdist]
+include = ["/src", "/pyproject.toml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"

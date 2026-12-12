@@ -95,7 +95,7 @@ invariant breaks, not merely that the code is exercised.
 | OI4 | Claude daemons in `deny` expose only broker tools plus `AskUserQuestion`. The question callback is independent of Auto approvals, denies internal confirmations, sends no permission updates, and encodes answers only to the exact outstanding vendor call. The daemon validates a batch before showing it, uses a fresh broker ID per question, and discards the whole batch on accepted inbound delivery (including a followup), withdrawal or invalid answers. | done | adapter `test_questions.py`; SDK `test_daemon_claude.py::test_serve_wires_native_questions_and_keeps_only_broker_tools`, `test_live_choice_is_revoked_by_an_accepted_followup`; CLI `test_cli.py::test_no_separate_operator_startup_surface` |
 | OI5 | A painting terminal on the broker shows live choices separately from SQLite notes, opens the literal prompt and answer controls together, and removes actions when the choice is no longer pending. Multi-select rows toggle independently of focus and prompt scroll; Enter sends checked rows from the picker or literal text from the editor, without mixing them. Live approval opens directly on a deny-first review and cannot allow a call if any of its scope is clipped. A matching local note stays inert. | done | app `test_operator_live_inbox.py` |
 | OI6 | Native daemon questions use the registered broker connection and settle the SDK event with the original option label (comma-joined labels for multiple indices), literal text or a decline. Invalid picker options can fall back to text only if the entire prompt fits; an oversized prompt or broker validation failure declines. Accepted inbound delivery withdraws a pending question without altering permission handling. | done | SDK `test_daemon.py::test_native_question_uses_registered_broker_for_answer_and_decline` |
-| OI7 | Claude daemon Auto requires vendor confirmation of the actual mode and never falls back. Only a typed live approval for an exact pending callback can grant one unchanged, fully rendered input without permission updates. There is no host decision deadline. An accepted inbound message withdraws a pending approval and the old turn ends before the next query. Saved `deny` stays isolated on resume. | done (SDK/broker integration; no live vendor escalation verified) | adapter `test_approval.py::test_daemon_auto_uses_vendor_defaults_and_requires_vendor_confirmation`, `test_auto_denies_internal_confirmations_and_unrenderable_inputs`; SDK `test_daemon_claude.py::test_auto_approval_round_trip_waits_withdraws_and_reopens`, `test_daemon.py::test_claude_spawn_and_resume_keep_the_harness_and_mode` |
+| OI7 | Claude daemon Auto requires vendor confirmation of the actual mode and never falls back. Only a typed live approval for an exact pending callback can grant one unchanged, fully rendered input without permission updates. There is no host decision deadline. An accepted inbound message withdraws a pending approval and the old turn ends before the next query. Saved `deny` stays isolated on resume. | done (SDK/broker integration; no live vendor escalation verified) | adapter `test_approval.py::test_daemon_auto_uses_vendor_defaults_and_requires_vendor_confirmation`, `test_auto_denies_internal_confirmations_and_unrenderable_inputs`; SDK `test_daemon_claude.py::test_auto_approval_round_trip_waits_withdraws_and_reopens`, `test_daemon.py::test_external_spawn_and_resume_keep_the_harness_and_mode` |
 | OI8 | Only the terminal that receives the broker's acceptance of its typed inbox tool approval answer writes a receipt: UTC confirmation time, exact requesting session ID, request UUID, and outcome. SQLite keeps one immutable receipt per pair across connections, off the UI and dispatch paths. Closures, questions and unconfirmed answers do not produce receipts. History (including handled notes) is read-only and excluded from the pending badge; it is not a broker-wide audit log and cannot replay an approval. | done | app `test_operator_inbox.py::test_receipts_are_minimal_durable_and_deduplicated_across_connections`, `test_operator_live_inbox.py` |
 | OI9 | A native daemon at `ask` routes the SDK's exact shell approval (unchanged command and directory, anchored to its workspace) through the registered connection. Each shown call has its own live ID; approval never changes policy or remembers the command. Queued SDK approval events (including parallel model calls) are reviewed separately in order, never sharing a decision. An overlapping broker choice is denied, and inbound withdrawal denies later shell approvals until the next turn. Missing listeners, disconnects, oversized scope, cancellation and accepted inbound delivery cannot approve a pending call. A recorded `ask` survives a daemon resume without an explicit override. | done | SDK `test_daemon_shell_ask.py`; `test_daemon.py::test_native_ask_survives_spawn_and_resume_without_an_explicit_level` |
 | OI10 | Cancellation while the broker acknowledges a choice opening attempts to withdraw that exact ID if the original connection is still current; the caller must not enter an indefinite wait for an operator answer. | done | broker `test_broker_choices.py::test_withdrawal_wins_when_the_open_acknowledgement_arrives_with_cancellation` |
@@ -548,6 +548,37 @@ The server is a thin layer on `zettcode.sdk`, so the rules below are about what 
 | H57 | On a Hub table, the `i` hint leads to the selected row’s details. Full values remain literal and wrap; labels stack on narrow terminals. Esc restores focus to the same selected row, tab, filter and horizontal position. | done | `test_hub.py::test_marked_row_details_wrap_full_fields_and_return_to_the_same_row` |
 
 The MODEL/CTX/CACHE columns are scoped to the terminal Hub; the SDK HTTP API and TypeScript client do not expose the added listing metadata. The Hub neither backfills a daemon record from history nor reads its transcript to infer a value.
+
+### Codex harness
+
+The default Codex harness registration loads only metadata. Its catalog uses the pinned bundled App Server and
+only requests `model/list`; an unsolicited server request aborts the probe. The terminal selects a discovered
+`codex:<model>` and saves its vendor handle separately. The daemon's only mode is `read-only`, including by default.
+Both routes opt in to vendor-managed read-only tools with sandbox network access off and no escalation. That is
+**not** no-tools, workspace-only reads, or a sandbox for the App Server process itself. There are no host tools,
+interactive approvals/questions, or image prompts.
+
+The adapter checks effective integration config before opening, checks the returned thread policy and workspace,
+and sends the same restrictions on every turn. After a journaled prompt, resume must return the exact saved thread;
+missing state does not start a replacement. An intact daemon journal with no prompts can start a new placeholder
+because the vendor does not save a rollout until the first turn. Windows daemon starts are refused before launch
+because Windows daemon stop cannot reliably clean up the App Server. The high-level async SDK's
+default handler accepts command and file approvals, so the adapter uses the pinned synchronous client with a
+custom handler. Each known escalation request has a protocol-shaped negative response. Requests without a negative
+result (credential refresh, attestation, unknown/malformed methods) are not answered with a fabricated success:
+the SDK callback cannot emit a JSON-RPC error, so the adapter poisons and closes the connection instead. Recheck
+these pinned SDK transport assumptions on upgrade. The fake tests prove wire behavior, not vendor sandbox enforcement.
+
+**Done:** `test_catalog.py::test_codex_registration_loads_the_lazy_catalog_without_loading_the_vendor_sdk`,
+`test_catalog.py::test_discovery_pages_and_filters_catalog_without_opening_a_thread`,
+`test_catalog.py::test_discovery_cancellation_waits_for_launch_then_closes`,
+`test_lifecycle_proof.py::test_sdk_lifecycle_only_against_fake_app_server`,
+`test_lifecycle.py::test_lifecycle_uses_exact_policy_and_correlated_turns`,
+`test_lifecycle.py::test_open_fails_closed_without_fallback`,
+`test_lifecycle.py::test_invalid_requests_or_stream_poison_connection_without_success`,
+`test_lifecycle.py::test_unsupported_options_fail_before_start`,
+`test_subcommands.py::test_codex_model_picker_stop_and_local_resume`,
+`test_harnesses.py::test_codex_daemon_uses_read_only_and_exact_resume_with_local_history`.
 
 ### Current-turn clocks
 

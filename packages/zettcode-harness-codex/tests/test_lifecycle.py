@@ -1,0 +1,327 @@
+"""Exercise the actual adapter against a fake subprocess speaking the pinned SDK protocol."""
+
+from __future__ import annotations
+
+import asyncio
+import sys
+from dataclasses import replace
+from unittest.mock import Mock
+
+import pytest
+
+from zettcode.harness import AssistantText, HarnessUnavailable, Image, OpenOptions, Prompt, Tool, TurnEnd
+from zettcode.harness_codex.lifecycle import CodexHarness
+
+_SERVER = """
+import json
+import sys
+import time
+from pathlib import Path
+
+mode, cwd = sys.argv[1:]
+thread_id = "vendor-thread"
+turn_number = 0
+
+
+def emit(message):
+    print(json.dumps(message), flush=True)
+
+
+def reply(result):
+    emit({"id": request["id"], "result": result})
+
+
+def completed(status, *, wrong_thread=False):
+    turn = {"id": turn_id, "items": [], "status": status}
+    if status == "interrupted":
+        turn["error"] = {"message": "synthetic interrupted-turn diagnostic"}
+    emit({"method": "turn/completed", "params": {"threadId": "other" if wrong_thread else thread_id, "turn": turn}})
+
+
+def check_refusals():
+    # Response shapes from `codex app-server generate-json-schema --experimental` (0.174.0).
+    cases = {
+        "item/commandExecution/requestApproval": {"decision": "decline"},
+        "item/fileChange/requestApproval": {"decision": "decline"},
+        "item/permissions/requestApproval": {"permissions": {}, "scope": "turn"},
+        "execCommandApproval": {"decision": "abort"},
+        "applyPatchApproval": {"decision": "abort"},
+        "item/tool/requestUserInput": {"answers": {}},
+        "mcpServer/elicitation/request": {"action": "decline"},
+        "item/tool/call": {"errorMessage": "This Codex connection does not support client-side requests of this type."},
+    }
+    for ident, (method, expected) in enumerate(cases.items()):
+        emit({"id": ident, "method": method, "params": {"untrusted": "accept"}})
+        response = json.loads(sys.stdin.readline())
+        assert response == {"id": ident, "result": expected}, response
+
+
+for line in sys.stdin:
+    request = json.loads(line)
+    params = request.get("params", {})
+    method = request["method"]
+    if method == "initialize":
+        assert params["capabilities"] == {"experimentalApi": False}
+        reply({"userAgent": "codex/0.174.0"})
+    elif method == "initialized":
+        pass
+    elif method == "config/read":
+        assert params == {"cwd": cwd}, request
+        reply({"config": {"mcp_servers": {"test": {}} if mode == "mcp" else {}, "web_search": "disabled",
+            "features": dict.fromkeys(("hooks", "plugins", "apps", "browser_use", "computer_use", "multi_agent",
+                                      "multi_agent_v2", "remote_plugin"), False)}, "origins": {}})
+    elif method in ("thread/start", "thread/resume"):
+        assert mode != "mcp", request
+        resuming = mode in ("resume", "missing", "wrong-id")
+        assert method == ("thread/resume" if resuming else "thread/start"), request
+        expected = {"cwd": cwd, "sandbox": "read-only", "approvalPolicy": "never", "approvalsReviewer": "user",
+                    "model": "opening-model", "developerInstructions": "extra instructions"}
+        if resuming:
+            expected["threadId"] = thread_id
+        assert params == expected, request
+        if mode == "missing":
+            emit({"id": request["id"], "error": {"code": -32600, "message": "no rollout found"}})
+            continue
+        reply({"approvalPolicy": "on-request" if mode == "approval-policy" else "never",
+               "approvalsReviewer": "user", "cwd": cwd, "model": "opening-model", "modelProvider": "openai",
+               "sandbox": {"type": "readOnly", "networkAccess": mode == "network"},
+               "thread": {"id": "other" if mode == "wrong-id" else thread_id, "sessionId": "vendor-session",
+                          "createdAt": 0, "updatedAt": 0, "cliVersion": "0.174.0", "cwd": cwd,
+                          "ephemeral": False, "modelProvider": "openai", "preview": "", "source": "appServer",
+                          "status": {"type": "idle"}, "turns": []}})
+        if mode == "idle-unsupported":
+            for _ in range(500):
+                if Path(cwd, "send-request").exists():
+                    break
+                time.sleep(0.01)
+            else:
+                raise AssertionError("test did not release the fake server")
+            emit({"id": "server-request", "method": "future/requestApproval", "params": {}})
+            assert not sys.stdin.readline(), "the client must disconnect without sending a result"
+    elif method == "turn/start":
+        assert params == {"cwd": cwd, "approvalPolicy": "never", "approvalsReviewer": "user",
+                          "sandboxPolicy": {"type": "readOnly", "networkAccess": False}, "threadId": thread_id,
+                          "input": [{"type": "text", "text": "mock prompt"}]}, request
+        turn_number += 1
+        turn_id = "vendor-turn-" + str(turn_number)
+        if mode == "refusals":
+            check_refusals()
+        if mode == "malformed-error":
+            emit({"id": request["id"], "error": {"code": "not-a-number"}})
+            assert not sys.stdin.readline(), "the client must disconnect, not make a second request"
+            continue
+        # Buffer a delta before the reply.
+        emit({"method": "item/agentMessage/delta", "params": {"threadId": thread_id, "turnId": turn_id,
+              "itemId": "message", "delta": "mock answer"}})
+        reply({"turn": {"id": turn_id, "items": [], "status": "inProgress"}})
+        if mode in ("account/chatgptAuthTokens/refresh", "attestation/generate", "future/requestApproval"):
+            emit({"id": "server-request", "method": mode, "params": {}})
+            assert not sys.stdin.readline(), "the client must disconnect, not send success"
+        elif mode == "malformed-request":
+            emit({"id": "server-request", "method": 42})
+            assert not sys.stdin.readline(), "the client must disconnect, not send success"
+        elif mode == "wrong-thread":
+            completed("completed", wrong_thread=True)
+        elif mode == "wrong-turn":
+            turn_id = "wrong-id"
+            completed("completed")
+        elif mode == "utf8":
+            sys.stdout.buffer.write(b"\\xff\\n")
+            sys.stdout.buffer.flush()
+            assert not sys.stdin.readline()
+        elif mode == "failed":
+            completed("failed")
+        elif mode == "turn-error":
+            emit({"method": "error", "params": {"threadId": thread_id, "turnId": turn_id, "willRetry": False,
+                 "error": {"message": "synthetic failure"}}})
+            completed("completed")
+        elif mode == "item-text":
+            for item_id, text in (("message", "mock answer"), ("extra", "second message")):
+                emit({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id,
+                     "completedAtMs": 0, "item": {"id": item_id, "type": "agentMessage", "text": text}}})
+            completed("completed")
+        elif mode == "eof":
+            break
+        elif mode != "resume":
+            completed("completed")
+    elif method == "turn/interrupt":
+        assert mode == "resume" and params == {"threadId": thread_id, "turnId": turn_id}, request
+        completed("interrupted")
+        reply({})
+    else:
+        raise AssertionError(request)
+"""
+
+
+class _FakeServerHarness(CodexHarness):
+    def __init__(self, mode: str) -> None:
+        self.mode = mode
+
+    def _client(self, workspace):
+        # Exercise the real client construction and alter only the fake executable.
+        client = super()._client(workspace)
+        assert client.config.codex_bin is None
+        assert set(client.config.config_overrides) >= {
+            'sandbox_mode="read-only"',
+            'approval_policy="never"',
+            "features.hooks=false",
+            "features.plugins=false",
+            "mcp_servers={}",
+        }
+        client.config = replace(
+            client.config, launch_args_override=(sys.executable, "-u", "-c", _SERVER, self.mode, str(workspace))
+        )
+        self.client = client
+        return client
+
+
+@pytest.fixture
+def opening(tmp_path):
+    return OpenOptions("host-session", tmp_path, "opening-model", "extra instructions", vendor_managed_tools=True)
+
+
+pytestmark = pytest.mark.usefixtures("reap_fake_server_on_eof")
+
+
+@pytest.mark.parametrize("mode", ["start", "resume", "refusals"])
+async def test_lifecycle_uses_exact_policy_and_correlated_turns(opening, mode):
+    async def exercise():
+        options = (
+            replace(opening, resuming=True, resume_handle="vendor-thread", has_turns=True)
+            if mode == "resume"
+            else opening
+        )
+        harness = _FakeServerHarness(mode)
+        async with harness.open(options) as conversation:
+            assert conversation.resume_handle == "vendor-thread"
+            for _ in range(2):
+                events = []
+                async for event in conversation.turn(Prompt("mock prompt")):
+                    events.append(event)
+                    if isinstance(event, AssistantText) and mode == "resume":
+                        await asyncio.gather(conversation.interrupt(), conversation.interrupt())
+                assert events == [AssistantText("mock answer"), TurnEnd("mock answer", interrupted=mode == "resume")]
+
+    await asyncio.wait_for(exercise(), 10)
+
+
+@pytest.mark.parametrize(
+    "mode, kind",
+    [
+        ("missing", "configuration"),
+        ("wrong-id", "connection"),
+        ("network", "permission"),
+        ("approval-policy", "permission"),
+        ("mcp", "permission"),
+    ],
+)
+async def test_open_fails_closed_without_fallback(opening, mode, kind):
+    async def exercise():
+        options = (
+            replace(opening, resuming=True, resume_handle="vendor-thread")
+            if mode in ("missing", "wrong-id")
+            else opening
+        )
+        with pytest.raises(HarnessUnavailable) as error:
+            async with _FakeServerHarness(mode).open(options):
+                pytest.fail("unexpectedly opened a conversation")
+        assert error.value.kind == kind
+
+    await asyncio.wait_for(exercise(), 10)
+
+
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "account/chatgptAuthTokens/refresh",
+        "attestation/generate",
+        "future/requestApproval",
+        "malformed-request",
+        "malformed-error",
+        "idle-unsupported",
+        "wrong-thread",
+        "wrong-turn",
+        "utf8",
+        "eof",
+    ],
+)
+async def test_invalid_requests_or_stream_poison_connection_without_success(opening, mode):
+    async def exercise():
+        harness = _FakeServerHarness(mode)
+        async with harness.open(opening) as conversation:
+            if mode == "idle-unsupported":
+                proc = harness.client._proc
+                (opening.workspace / "send-request").touch()
+                assert await asyncio.to_thread(proc.wait, 5) == 0  # No turn or open() exit needed to reap.
+            with pytest.raises(HarnessUnavailable) as error:
+                async for event in conversation.turn(Prompt("mock prompt")):
+                    assert not isinstance(event, TurnEnd)
+            assert error.value.kind == "connection"
+            with pytest.raises(HarnessUnavailable, match="closed"):
+                await anext(conversation.turn(Prompt("mock prompt")))
+
+    await asyncio.wait_for(exercise(), 10)
+
+
+@pytest.mark.parametrize("mode", ["failed", "turn-error"])
+async def test_failed_turn_is_terminal_and_does_not_reuse_connection(opening, mode):
+    async def exercise():
+        async with _FakeServerHarness(mode).open(opening) as conversation:
+            events = [event async for event in conversation.turn(Prompt("mock prompt"))]
+            assert events == [
+                AssistantText("mock answer"),
+                TurnEnd(error="Codex reported a failed turn", error_kind="unknown", conversation_closed=True),
+            ]
+            with pytest.raises(HarnessUnavailable, match="closed"):
+                await anext(conversation.turn(Prompt("mock prompt")))
+
+    await asyncio.wait_for(exercise(), 10)
+
+
+async def test_completed_items_supply_missing_text_without_repeating_deltas(opening):
+    async def exercise():
+        async with _FakeServerHarness("item-text").open(opening) as conversation:
+            assert [event async for event in conversation.turn(Prompt("mock prompt"))] == [
+                AssistantText("mock answer"),
+                AssistantText("second message"),
+                TurnEnd("mock answersecond message"),
+            ]
+
+    await asyncio.wait_for(exercise(), 10)
+
+
+@pytest.mark.parametrize(
+    "changes",
+    [
+        {"vendor_managed_tools": False},
+        {"operator_approval": True},
+        {"request_approval": Mock()},
+        {"request_question": Mock()},
+        {"tools": (Tool("test", "", {}, Mock()),)},
+        {"resuming": True},
+        {"has_turns": True},
+        {"resume_handle": ""},
+    ],
+)
+async def test_unsupported_options_fail_before_start(opening, changes, monkeypatch):
+    harness = CodexHarness()
+    factory = Mock()
+    monkeypatch.setattr(harness, "_client", factory)
+    with pytest.raises(HarnessUnavailable) as error:
+        async with harness.open(replace(opening, **changes)):
+            pytest.fail("unexpectedly opened a conversation")
+    assert error.value.kind == "configuration"
+    factory.assert_not_called()
+
+
+async def test_refuses_images_before_submitting_a_turn(opening):
+    async def exercise():
+        async with _FakeServerHarness("start").open(opening) as conversation:
+            with pytest.raises(HarnessUnavailable, match="text prompts only"):
+                await anext(conversation.turn(Prompt("mock prompt", (Image("image/png", ""),))))
+            assert [event async for event in conversation.turn(Prompt("mock prompt"))] == [
+                AssistantText("mock answer"),
+                TurnEnd("mock answer"),
+            ]
+
+    await asyncio.wait_for(exercise(), 10)
