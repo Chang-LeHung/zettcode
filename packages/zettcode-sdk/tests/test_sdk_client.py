@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 
 import pytest
+from zett_agent.model import ModelUsage
 
 import zettcode.sdk as zc
 from sdk_helpers import ScriptedModel, config_for, models, wire
@@ -471,7 +472,10 @@ async def _drain(run):
 
 
 async def test_session_listing_exposes_measured_context_without_reopening_transcript(tmp_path, monkeypatch):
-    wire(monkeypatch, ScriptedModel("done", tokens=(1600, 40)))
+    wire(
+        monkeypatch,
+        ScriptedModel("done", usage=ModelUsage(input_tokens=1600, output_tokens=40, cache_read_tokens=1200)),
+    )
     async with client_for(tmp_path) as client:
         session_id = client.session.id
         await client.prompt("say hello")
@@ -485,6 +489,35 @@ async def test_session_listing_exposes_measured_context_without_reopening_transc
         monkeypatch.setattr(store, "_header", no_transcript)
         [row] = await client.sessions.list()
         assert (row.id, row.model, row.context_tokens, row.context_window) == (session_id, "scripted", 1600, window)
+        assert row.cache_hit_rate == 0.75
+
+
+async def test_hub_cache_observation_is_latest_main_call_and_survives_reopen(tmp_path, monkeypatch):
+    provider = wire(monkeypatch, ScriptedModel("main", "aside", "missing", "miss"))
+    async with client_for(tmp_path) as client:
+        session_id = client.session.id
+        assert client.last_cache_hit_rate is None
+        provider.usage = ModelUsage(input_tokens=200, cache_read_tokens=100, cache_write_tokens=60)
+        await client.prompt("main")
+        assert client.last_cache_hit_rate == 0.5
+        provider.usage = ModelUsage(input_tokens=100, cache_read_tokens=75)
+        await client.session.ask("side question")
+        assert client.last_cache_hit_rate == (await client.sessions.list())[0].cache_hit_rate == 0.5
+        provider.usage = ModelUsage(input_tokens=100, cache_reported=False)
+        await client.prompt("unreported")
+        assert client.last_cache_hit_rate is (await client.sessions.list())[0].cache_hit_rate is None
+        provider.usage = ModelUsage(input_tokens=150)
+        await client.prompt("reported miss")
+        assert client.last_cache_hit_rate == (await client.sessions.list())[0].cache_hit_rate == 0.0
+        assert client.usage.cache_hit_rate is None, "this is not the cumulative rate"
+
+    async with client_for(tmp_path) as client:
+        await client.sessions.open(session_id)
+        assert client.last_cache_hit_rate == 0.0
+        assert await client.session.rewind(None)
+        assert client.last_cache_hit_rate is (await client.sessions.list())[0].cache_hit_rate is None
+        client.sessions.new()
+        assert client.last_cache_hit_rate is None
 
 
 async def test_a_real_run_says_begin_its_text_and_end_to_whoever_watches_it(tmp_path, monkeypatch):

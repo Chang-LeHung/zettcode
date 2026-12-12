@@ -1604,7 +1604,7 @@ def test_the_tables_have_titles_lined_up_with_their_columns():
     opened._show(SESSIONS)
     rows = _rendered(opened, 110, 24)
     head, first = rows[3], rows[4]
-    assert head.split() == ["NAME", "STATE", "UPTIME", "LAST", "CTX", "MODEL", "TITLE", "HARNESS", "WORKSPACE"]
+    assert head.split() == ["NAME", "STATE", "UPTIME", "LAST", "CTX", "CACHE", "MODEL", "TITLE", "HARNESS", "WORKSPACE"]
     assert head.index("HARNESS") == first.index("ZettCode")
     assert head.index("STATE") == first.index("\u25cf"), "STATE sits over the dot"
     assert head.index("LAST") == first.index("2m ago"), "LAST sits over the age it says"
@@ -1613,8 +1613,19 @@ def test_the_tables_have_titles_lined_up_with_their_columns():
     assert head.index("NAME") == first.index("main")
 
     opened._show(DAEMONS)
-    rows = _rendered(opened, 110, 24)
-    assert rows[3].split() == ["NAME", "STATE", "CTX", "UPTIME", "LAST", "MODEL", "TITLE", "HARNESS", "WORKSPACE"]
+    rows = _rendered(opened, 119, 24)
+    assert rows[3].split() == [
+        "NAME",
+        "STATE",
+        "CTX",
+        "CACHE",
+        "UPTIME",
+        "LAST",
+        "MODEL",
+        "TITLE",
+        "HARNESS",
+        "WORKSPACE",
+    ]
     assert rows[3].index("CTX") == rows[4].index("12.5% (16.0k)")
     assert rows[3].index("HARNESS") == rows[4].index("ZettCode")
     assert rows[3].index("LAST") == rows[4].index("1m ago")
@@ -1624,14 +1635,20 @@ def test_the_tables_have_titles_lined_up_with_their_columns():
 
 
 @pytest.mark.parametrize("tab", [SESSIONS, DAEMONS, CHILDREN, HISTORY])
-@pytest.mark.parametrize("width", [84, 120], ids=["paged", "all-columns"])
+@pytest.mark.parametrize("width", [93, 129], ids=["paged", "all-columns"])
 def test_live_values_keep_hub_column_positions_as_digits_change(tab, width):
     day = 86_400
     opened = page()
     opened._show(tab)
 
-    def refresh(seconds, age, tokens):
-        clock = dict(work_started_at=NOW, started_at=NOW, activity=NOW - age, context_tokens=tokens)
+    def refresh(seconds, age, tokens, cache_hit_rate=None):
+        clock = dict(
+            work_started_at=NOW,
+            started_at=NOW,
+            activity=NOW - age,
+            context_tokens=tokens,
+            cache_hit_rate=cache_hit_rate,
+        )
         peer = Peer("worker", "test title", "working", "/work", model="test-model", context_window=1_000_000, **clock)
         daemon = Daemon(
             "id",
@@ -1654,26 +1671,28 @@ def test_live_values_keep_hub_column_positions_as_digits_change(tab, width):
             )
         )
         rows = _rendered(opened, width, 12)
-        assert ("[ / ] cols" in rows[-1]) == (width == 84)
+        assert ("[ / ] cols" in rows[-1]) == (width == 93)
         return rows[3:5]
 
     baseline, _ = refresh(9, 9 * day, 9_000)
-    assert ("WORKSPACE" in baseline) == (width == 120)
-    for seconds, age, tokens, context in (
-        (9, 9, 9_000, "0.9% (9.0k)"),
-        (10, 9, 9_000, "0.9% (9.0k)"),
-        (19, 9, 9_000, "0.9% (9.0k)"),
-        (19, 10, 9_000, "0.9% (9.0k)"),
-        (19, 100, 9_000, "0.9% (9.0k)"),
-        (19, 100, 99_000, "9.9% (99.0k)"),
-        (19, 100, 999_900, "100.0% (999.9k)"),
-        (19, 100, 1_000_000, "1.0M"),
+    assert ("WORKSPACE" in baseline) == (width == 129)
+    for seconds, age, tokens, context, rate in (
+        (9, 9, 9_000, "0.9% (9.0k)", None),
+        (10, 9, 9_000, "0.9% (9.0k)", 0.0),
+        (19, 9, 9_000, "0.9% (9.0k)", 0.05),
+        (19, 10, 9_000, "0.9% (9.0k)", 0.35),
+        (19, 100, 9_000, "0.9% (9.0k)", 1.0),
+        (19, 100, 99_000, "9.9% (99.0k)", 0.51),
+        (19, 100, 999_900, "100.0% (999.9k)", 0.5),
+        (19, 100, 1_000_000, "1.0M", None),
     ):
-        header, row = refresh(seconds, age * day, tokens)
+        header, row = refresh(seconds, age * day, tokens, rate)
         assert header == baseline
         assert row.index("test-model") == header.index("MODEL")
-        if width == 120:
+        if width == 129:
             assert row.index("/work") == header.index("WORKSPACE")
+        cache = NEVER if rate is None else f"{rate:.2%}"
+        assert row[header.index("CACHE") :].startswith(cache)
         assert f"{age}d ago" in row and context in row
         if tab != HISTORY:
             assert f"working({seconds}s)" in row
@@ -1797,7 +1816,13 @@ def test_hub_context_reads_the_roster_and_history_metadata(tmp_path, daemons_on_
         tmp_path,
         {
             "sessions": [
-                {"session_id": "online", "handle": "review", "model": "online-model", "context_tokens": 16000},
+                {
+                    "session_id": "online",
+                    "handle": "review",
+                    "model": "online-model",
+                    "context_tokens": 16000,
+                    "cache_hit_rate": 0.8125,
+                },
                 {"session_id": "unknown", "handle": "legacy"},
             ],
             "edges": [],
@@ -1807,12 +1832,15 @@ def test_hub_context_reads_the_roster_and_history_metadata(tmp_path, daemons_on_
     class Listed:
         async def list(self, *, limit):
             return [
-                SessionInfo("online", None, at(1), at(1)),
-                SessionInfo("old", None, at(60), at(60), "stored-model", 32000, 128000),
+                SessionInfo("online", None, at(1), at(1), cache_hit_rate=0.5),
+                SessionInfo("run-1", None, at(20), at(20), cache_hit_rate=0.25),
+                SessionInfo("old", None, at(60), at(60), "stored-model", 32000, 128000, cache_hit_rate=1.0),
                 SessionInfo("older", None, at(120), at(120)),
             ]
 
     client.sessions = Listed()
+    daemons_on_disk[0].parent_session_id = "self-1"
+    daemons_on_disk[0].cache_hit_rate = 0.0
     reading = _read(client)
     live = hub._session_table(reading)
     history = hub._history_table(reading)
@@ -1820,6 +1848,14 @@ def test_hub_context_reads_the_roster_and_history_metadata(tmp_path, daemons_on_
     assert [row.value for row in history.filtered("STORED-MODEL 25.0% 32.0k").items] == ["old"]
     assert [row.value for row in live.items] == ["online", "unknown"]
     assert [row.value for row in history.items] == ["old", "older"]
+    assert [row.value for row in live.filtered("81.25%").items] == ["online"]
+    assert [row.value for row in history.filtered("100.00%").items] == ["old"]
+    assert [row.value for row in live.filtered("50.00%").items] == []
+    for table in (hub._daemon_table(reading), hub._children_table(reading)):
+        assert [row.value for row in table.filtered("0.00%").items] == ["run-1"]
+        assert [row.value for row in table.filtered("25.00%").items] == []
+    assert [cells[live.titles.index("CACHE") - 1] for cells in live.cells] == ["81.25%", NEVER]
+    assert [cells[history.titles.index("CACHE") - 1] for cells in history.cells] == ["100.00%", NEVER]
     for table, model, ctx in ((live, "online-model", "16.0k"), (history, "stored-model", "25.0% (32.0k)")):
         model_col, ctx_col = (table.titles.index(title) - 1 for title in ("MODEL", "CTX"))
         assert (table.cells[0][model_col], table.cells[0][ctx_col]) == (model, ctx)
@@ -1871,10 +1907,10 @@ def test_a_long_title_is_cut_so_the_other_columns_keep_their_room():
     )
     opened._show(DAEMONS)
 
-    for width in (90, 110):
+    for width in (99, 119):
         rows = _rendered(opened, width, 24)
         assert rows[3].index("MODEL") == rows[4].index("the-model")
-        if width == 110:
+        if width == 119:
             assert rows[3].index("WORKSPACE") == rows[4].index("/work")
         else:
             assert "[ / ] cols" in rows[-1] and "HARNESS" not in rows[3]
@@ -1891,7 +1927,11 @@ def test_narrow_hub_scrolls_columns_without_moving_the_mark_or_switching_tabs():
     from zettcode.tui.testing import Harness
 
     opened = HubPage(
-        data(daemons=(Daemon("id", "很长的名称" * 12, "idle", workspace="/work/末尾", model="test-model"),)),
+        data(
+            daemons=(
+                Daemon("id", "很长的名称" * 12, "idle", workspace="/work/末尾", model="test-model", cache_hit_rate=1.0),
+            )
+        ),
         on_close=lambda: None,
     )
     opened._show(DAEMONS)
@@ -1904,9 +1944,12 @@ def test_narrow_hub_scrolls_columns_without_moving_the_mark_or_switching_tabs():
     assert "STATE" not in drive.text().splitlines()[3]
     assert drive.press("b", alt=True)
     assert "STATE" in drive.text().splitlines()[3]
+    saw_cache = False
     for _ in range(12):
         drive.write("]")
-    rows = drive.text().splitlines()
+        rows = drive.text().splitlines()
+        saw_cache |= "CACHE" in rows[3] and "100.00%" in rows[4]
+    assert saw_cache, "horizontal movement reveals the complete cache reading"
     assert "WORKSPACE" in rows[3] and "/work/末尾" in rows[4]
     assert "很长" in rows[4] and opened.tab == DAEMONS and opened.list.current is mark
     drive.press("right")
@@ -1934,8 +1977,10 @@ def test_marked_row_details_wrap_full_fields_and_return_to_the_same_row(tab):
     from zettcode.tui.testing import Harness
 
     name, title, workspace = "名称" * 25, "*literal-title*" * 8, "/work/" + "long-directory/" * 10 + "末尾"
-    peer = Peer(name, title, "idle", workspace, session_id="marked")
-    daemon = Daemon("marked", name, "dead", workspace=workspace, title=title, parent_session_id="me")
+    peer = Peer(name, title, "idle", workspace, session_id="marked", cache_hit_rate=0.0)
+    daemon = Daemon(
+        "marked", name, "dead", workspace=workspace, title=title, parent_session_id="me", cache_hit_rate=0.0
+    )
     actions = []
     opened = HubPage(
         data(peers=(Peer("other", "", "idle", ""), peer), daemons=(daemon,), stored=(daemon,), me_id="me"),
@@ -1943,25 +1988,37 @@ def test_marked_row_details_wrap_full_fields_and_return_to_the_same_row(tab):
         on_start=actions.append,
     )
     opened._show(tab)
-    opened.list.select(1 if tab == SESSIONS else 0)
+    opened._set_query("literal-title")
     mark = opened.list.current
     drive = Harness(opened, width=35, height=10)
-    assert "Tab tabs · i info" in drive.text()
+    before = drive.render()
+    assert before.lines[-1].lstrip().startswith("i details · Tab tabs")
+    assert any(span.text == "i" and span.style.bold for span in before.styled[-1])
+    assert drive.write("]")
+    columns = opened._columns[tab]
+    assert columns > 0
+    assert not drive.write("v")
     assert drive.write("i")
-    first = drive.text()
-    assert "Row details" in first and "Name: 名称" in first
-    seen = set(first.splitlines())
-    for _ in range(50):
+    first = drive.render()
+    assert "Row details" in first.text
+    assert any(span.text == "Identity" and span.style.bold for row in first.styled for span in row)
+    assert any(span.text.strip() == "Name" and not span.style.bold for row in first.styled for span in row)
+
+    drive.resize(23, 10)  # the labels stack above the values on a narrower terminal
+    seen = set(drive.text().splitlines())
+    for _ in range(65):
         drive.press("down")
         seen.update(drive.text().splitlines())
+    assert {"  Activity", "  Model & usage", "  Cache", "  0.00%", "  Session ID", "  marked"} <= seen
     assert any("*literal-title*" in line for line in seen), "show the title literally, not as Markdown"
     assert any("末尾" in line for line in seen), "the end of the oversized path can be read"
-    assert any("Session ID: marked" in line for line in seen)
+    assert any("Cache-read tokens" in line for line in seen)
     drive.press("enter")
     assert not actions
     assert drive.press("escape")
     assert drive.focused_widget() is opened.list
     assert opened.tab == tab and opened.list.current is mark
+    assert opened._columns[tab] == columns and opened.queries[tab] == "literal-title"
 
 
 @pytest.mark.parametrize("window", [None, 0, -1, 64_000, 32_000])
@@ -2003,7 +2060,11 @@ def test_daemon_context_aligns_percent_and_token_counts_and_uptime_shows_days():
     assert "60.0k" in drive.text().splitlines()[6]
     drive.press("end")
     drive.write("i")
-    assert "Ctx: 60.0k" in drive.text()
+    context = False
+    for _ in range(8):
+        context |= "  Context\n  60.0k" in drive.text()
+        drive.press("page_down")
+    assert context
 
 
 def test_table_projection_is_reused_until_table_width_or_offset_changes(monkeypatch):

@@ -1082,10 +1082,14 @@ async def test_resuming_a_session_with_no_messages_is_nothing_to_do_and_says_why
 
 @pytest.mark.parametrize("failure", [RuntimeError("provider down"), asyncio.CancelledError()])
 async def test_resume_without_a_model_response_keeps_the_indexed_model_and_context(tmp_path, monkeypatch, failure):
+    from zett_agent.model import ModelUsage
+
     from zettcode.engine import core as runtime_module
 
     providers = {
-        "first": ScriptedModel("done", RuntimeError("interrupted"), tokens=(1600, 40)),
+        "first": ScriptedModel(
+            "done", RuntimeError("interrupted"), usage=ModelUsage(input_tokens=1600, cache_read_tokens=400)
+        ),
         "second": ScriptedModel(failure, "continued", tokens=(2300, 40)),
     }
     monkeypatch.setattr(runtime_module, "_build_provider", lambda selected: providers[selected.model])
@@ -1105,10 +1109,12 @@ async def test_resume_without_a_model_response_keeps_the_indexed_model_and_conte
                 await client.session.resume()
         [row] = await client.sessions.list()
         assert (row.model, row.context_tokens, row.context_window) == ("first", 1600, window)
+        assert row.cache_hit_rate == 0.25
 
         await client.session.resume()
         [row] = await client.sessions.list()
         assert (row.model, row.context_tokens, row.context_window) == ("second", 2300, window)
+        assert row.cache_hit_rate == 0.0
 
 
 async def test_optional_index_failure_does_not_mask_a_failed_turn(tmp_path, monkeypatch):

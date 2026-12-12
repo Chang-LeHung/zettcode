@@ -54,6 +54,7 @@ from .events import (
     TextDelta,
     ToolFinished,
     ToolStarted,
+    UsageUpdated,
 )
 from .handlers import ApprovalHandler, QuestionHandler, apply_approval, apply_question
 from .types import (
@@ -478,6 +479,8 @@ class RunStream:
                         if self._raw:
                             yield self._seen(RawEvent(raw.session_id or self._session.id, raw))
                         for event in translate(raw, bridge, hosted):
+                            if isinstance(event, UsageUpdated) and event.session_id == self._session.id:
+                                self._client._describe(busy=True)
                             await self._answer(event)
                             self._hold(event)
                             yield self._seen(event)

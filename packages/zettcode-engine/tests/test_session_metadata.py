@@ -106,6 +106,71 @@ def test_malformed_context_leaves_the_rest_of_session_metadata_intact(tmp_path, 
     assert read_session_metadata(path, "s1") == original.model_copy(update={field: None})
 
 
+async def test_an_unindexable_model_still_replaces_the_cache_observation(tmp_path: Path):
+    store = _store(tmp_path)
+    await store.append("s1", "req", UserMessage(content="hello"))
+    assert store.set_model("s1", "good-model", answered=True, cache_hit_rate=0.75)
+    assert store.set_model("s1", "long-model" * 100, answered=True, cache_hit_rate=None)
+    assert store.session_model("s1") == "good-model"
+    assert store.session_cache_hit_rate("s1") is None
+
+
+async def test_rewind_cannot_leave_a_cache_observation_on_the_wrong_branch(tmp_path: Path, monkeypatch):
+    store = _store(tmp_path)
+    head = await store.append("s1", "req", UserMessage(content="hello"))
+    assert store.set_model("s1", "m", answered=True, cache_hit_rate=0.75)
+    monkeypatch.setattr("zettcode.engine.storage.store.write_session_metadata", lambda *_, **__: False)
+    with pytest.raises(OSError, match="cache observation"):
+        store.rewind("s1", None)
+    assert store.read("s1").head_id == head
+    assert store.session_cache_hit_rate("s1") == 0.75
+
+
+async def test_rewind_retries_cache_invalidation_after_a_post_replace_failure(tmp_path: Path, monkeypatch):
+    store = _store(tmp_path)
+    head = await store.append("s1", "req", UserMessage(content="hello"))
+    assert store.set_model("s1", "m", answered=True, cache_hit_rate=0.75)
+    from zettcode.engine.storage import metadata
+
+    synced = metadata._replace_and_sync
+    attempts = []
+
+    def fail_once(source: str, target: Path) -> None:
+        attempts.append(target)
+        if len(attempts) == 1:
+            os.replace(source, target)
+            raise OSError("sync barrier failed after rename")
+        synced(source, target)
+
+    monkeypatch.setattr(metadata, "_replace_and_sync", fail_once)
+    with pytest.raises(OSError, match="cache observation"):
+        store.rewind("s1", None)
+    assert store.read("s1").head_id == head
+    assert store.session_cache_hit_rate("s1") is None
+    assert store.rewind("s1", None)
+    assert attempts == [_file(store, "s1")] * 2
+
+
+async def test_rewind_refuses_temporarily_unreadable_cache_metadata(tmp_path: Path, monkeypatch):
+    store = _store(tmp_path)
+    head = await store.append("s1", "req", UserMessage(content="hello"))
+    assert store.set_model("s1", "m", answered=True, cache_hit_rate=0.75)
+    path = _file(store, "s1")
+    read_bytes = Path.read_bytes
+
+    def fail_metadata_read(file: Path) -> bytes:
+        if file == path:
+            raise PermissionError("metadata unreadable")
+        return read_bytes(file)
+
+    with monkeypatch.context() as blocked:
+        blocked.setattr(Path, "read_bytes", fail_metadata_read)
+        with pytest.raises(PermissionError, match="metadata unreadable"):
+            store.rewind("s1", None)
+    assert store.read("s1").head_id == head
+    assert store.session_cache_hit_rate("s1") == 0.75
+
+
 async def test_a_message_writes_nothing_to_the_metadata_file(tmp_path: Path):
     """The old log took a line per message; this file is the same bytes after two hundred."""
     store = _store(tmp_path)

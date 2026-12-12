@@ -104,7 +104,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from zettcode.modes import MODE_STEER, MODES
-from zettcode.wire import HARNESS_ZETTCODE, VIA_AGENT, VIA_EXTERNAL, VIA_USER, ImageData, RosterPeer
+from zettcode.wire import HARNESS_ZETTCODE, VIA_AGENT, VIA_EXTERNAL, VIA_USER, ImageData, RosterPeer, cache_hit_fraction
 
 from .text import clean_text, clean_title
 
@@ -321,6 +321,7 @@ class PeerInfo(RosterPeer):
     model: str | None = None
     context_tokens: int | None = None
     context_window: int | None = None
+    cache_hit_rate: float | None = None
 
     def to_wire(self) -> dict[str, str | bool | int | float | None]:
         """Return the entry as it goes over the wire."""
@@ -338,6 +339,7 @@ class PeerInfo(RosterPeer):
             **({"model": self.model} if self.model else {}),
             **({"context_tokens": self.context_tokens} if self.context_tokens is not None else {}),
             **({"context_window": self.context_window} if self.context_window is not None else {}),
+            **({"cache_hit_rate": self.cache_hit_rate} if self.cache_hit_rate is not None else {}),
         }
 
     @classmethod
@@ -364,6 +366,7 @@ class PeerInfo(RosterPeer):
             clean_title(raw.get("model"), MAX_TITLE) or None,
             _context_count(raw.get("context_tokens")),
             _context_count(raw.get("context_window")),
+            cache_hit_fraction(raw.get("cache_hit_rate")),
         )
 
 
@@ -496,6 +499,7 @@ class SessionUpdate:
     model: str | None = None
     context_tokens: int | None = None
     context_window: int | None = None
+    cache_hit_rate: float | None = None
 
     @classmethod
     def parse(cls, raw: Mapping[str, Any]) -> SessionUpdate:
@@ -514,6 +518,7 @@ class SessionUpdate:
             clean_title(raw.get("model"), MAX_TITLE) or None,
             _context_count(raw.get("context_tokens")),
             _context_count(raw.get("context_window")),
+            cache_hit_fraction(raw.get("cache_hit_rate")),
         )
 
 

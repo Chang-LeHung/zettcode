@@ -34,6 +34,7 @@ PYTHON_ONLY: dict[str, dict[str, str]] = {
         "busy": "a run in this process; the TypeScript client reads the server's run state with `runState()`",
         "report_work": "a daemon driver's enclosing turn in this process, not an HTTP client's state to set",
         "measured_context_tokens": "used by native broker descriptions and daemon records in this process",
+        "last_cache_hit_rate": "a per-call observation for the terminal Hub via native broker descriptions and daemon records, not an HTTP field",
         "config": "the server's configuration; `settings()` and `plugins()` report what a client may see",
         "workspace": "the server serves one workspace; `health()` names it",
         "watch_traffic": "the broker's whole-machine view is for the gateway page, which has its own server",

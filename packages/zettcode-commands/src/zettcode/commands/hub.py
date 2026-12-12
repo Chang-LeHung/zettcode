@@ -63,6 +63,7 @@ from zettcode.commands.hub_graph import Link, Node, Picture
 from zettcode.plugin_api.commands import CommandContext, CommandHost, CommandResult
 from zettcode.plugin_api.plugin import TuiPlugin
 from zettcode.presenters.statusline import context_size
+from zettcode.presenters.text import terminal_safe
 from zettcode.sdk.harnesses import external_harness_title
 from zettcode.sdk.history import HistorySource
 from zettcode.tui import (
@@ -80,8 +81,8 @@ from zettcode.tui import (
     Widget,
     event_key,
 )
-from zettcode.tui.render import Style, display_width, truncate
-from zettcode.wire import HARNESS_ZETTCODE
+from zettcode.tui.render import Span, Style, TextLine, display_width, truncate, wrap_columns, wrap_words
+from zettcode.wire import HARNESS_ZETTCODE, cache_hit_fraction
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.plugin_api import PluginContext
@@ -147,6 +148,7 @@ class Peer:
     model: str | None = None
     context_tokens: int | None = None
     context_window: int | None = None
+    cache_hit_rate: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -178,6 +180,7 @@ class Daemon:
     harness: str = HARNESS_ZETTCODE
     context_tokens: int | None = None
     context_window: int | None = None
+    cache_hit_rate: float | None = None
 
 
 class _ResumeOptions(TypedDict, total=False):
@@ -415,6 +418,9 @@ def _cell_width(title: str, cell: str) -> int:
         return max(width, _clock_width(cell))
     if title == "LAST" and cell != NEVER:
         return max(width, len("9999d ago"))
+    if title == "CACHE":
+        # Keep the following columns fixed even when every row has an unknown reading.
+        return len("100.00%")
     if title == "CTX" and cell != NEVER:
         # Rounding can show 100.0%; the compact count keeps one decimal and a suffix.
         return max(width, len("100.0% (999.9k)"))
@@ -466,6 +472,11 @@ def _table(
     )
 
 
+def _cache_cell(rate: float | None) -> str:
+    rate = cache_hit_fraction(rate)
+    return NEVER if rate is None else f"{rate:.2%}"
+
+
 def _session_table(data: HubData) -> Table:
     """Return the Sessions tab: the running sessions, the one that did something most recently first.
 
@@ -488,17 +499,20 @@ def _session_table(data: HubData) -> Table:
                 _duration(peer.started_at, data.now),
                 _ago(peer.activity, data.now),
                 context or NEVER,
+                cache,
                 peer.model or NEVER,
                 truncate(peer.title or "untitled", TABLE_TITLE_WIDTH),
                 runtime,
                 peer.workspace,
             ),
-            f"{peer.handle} {peer.title} {peer.session_id} {runtime} {peer.model or NEVER} {context or NEVER}",
+            f"{peer.handle} {peer.title} {peer.session_id} {runtime} {peer.model or NEVER} {context or NEVER} {cache}",
         )
         for peer in sorted(data.peers, key=lambda peer: peer.activity, reverse=True)
-        for runtime, context in [(_peer_type(peer), context_size(peer.context_tokens, peer.context_window))]
+        for runtime, context, cache in [
+            (_peer_type(peer), context_size(peer.context_tokens, peer.context_window), _cache_cell(peer.cache_hit_rate))
+        ]
     ]
-    return _table(("NAME", "STATE", "UPTIME", "LAST", "CTX", "MODEL", "TITLE", "HARNESS", "WORKSPACE"), rows)
+    return _table(("NAME", "STATE", "UPTIME", "LAST", "CTX", "CACHE", "MODEL", "TITLE", "HARNESS", "WORKSPACE"), rows)
 
 
 def _peer_type(peer: Peer) -> str:
@@ -556,6 +570,7 @@ def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Tab
         )
         model = daemon.model or (NEVER if notice else "no model")
         context = context_cell(index)
+        cache = _cache_cell(daemon.cache_hit_rate)
         rows.append(
             (
                 daemon.session_id,
@@ -564,6 +579,7 @@ def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Tab
                 (
                     _working(said, daemon.work_started_at, data.now),
                     context,
+                    cache,
                     *((_duration(daemon.started_at, data.now) if state != OFFLINE else NEVER,) if not notice else ()),
                     _ago(daemon.activity, data.now),
                     model,
@@ -571,13 +587,15 @@ def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Tab
                     runtime,
                     daemon.workspace,
                 ),
-                f"{daemon.label} {daemon.name} {daemon.title} {daemon.session_id} {runtime} {model} {_unpad_context(context)}",
+                f"{daemon.label} {daemon.name} {daemon.title} {daemon.session_id} {runtime} {model} "
+                f"{_unpad_context(context)} {cache}",
             )
         )
     titles = (
         "NAME",
         "STATE",
         "CTX",
+        "CACHE",
         *(("UPTIME",) if not notice else ()),
         "LAST",
         "MODEL",
@@ -617,6 +635,52 @@ _TABLES: tuple[Callable[[HubData], Table], ...] = (
     _children_table,
     _history_table,
 )
+
+
+_DETAIL_GROUPS = (
+    ("Identity", (("NAME", "Name"), ("TITLE", "Title"), ("WORKSPACE", "Workspace"), ("ID", "Session ID"))),
+    ("Activity", (("STATE", "State"), ("UPTIME", "Uptime"), ("LAST", "Last active"))),
+    ("Model & usage", (("MODEL", "Model"), ("HARNESS", "Harness"), ("CTX", "Context"), ("CACHE", "Cache"))),
+)
+
+
+class _RowDetails(DocumentPage):
+    """Lay out literal row values in the document reader, with room to wrap even on a narrow terminal."""
+
+    def __init__(self, tab: str, fields: Mapping[str, str]) -> None:
+        super().__init__("", title=f"{tab} · Row details", plain=True)
+        self.fields = fields
+
+    def _lines(self, width: int) -> Sequence[TextLine]:
+        theme = self.theme
+        heading = Style(foreground=theme.text, bold=True)
+        label_style = Style(foreground=theme.muted)
+        value_style = Style(foreground=theme.text)
+        label_width = max(len(label) for _, group in _DETAIL_GROUPS for _, label in group) + 2
+        stacked = width < label_width + 16
+        lines: list[TextLine] = []
+        for title, group in _DETAIL_GROUPS:
+            if lines:
+                lines.append(TextLine(()))
+            lines.extend(TextLine((Span(row, heading),)) for row in wrap_columns(title, width))
+            for key, label in group:
+                if key not in self.fields:
+                    continue
+                value = terminal_safe(self.fields[key]) or NEVER
+                if stacked:
+                    lines.extend(TextLine((Span(row, label_style),)) for row in wrap_columns(label, width))
+                room = width if stacked else width - label_width
+                rows = [row for part in value.split("\n") for row in wrap_columns(part, room)]
+                for index, row in enumerate(rows):
+                    label_text = (label if index == 0 else "").ljust(label_width)
+                    prefix = () if stacked else (Span(label_text, label_style),)
+                    lines.append(TextLine((*prefix, Span(row, value_style))))
+        definition = (
+            "Cache-read tokens ÷ total input tokens on the latest main-conversation model call. — means no reading."
+        )
+        lines.append(TextLine(()))
+        lines.extend(TextLine((Span(row, label_style),)) for row in wrap_words(definition, width))
+        return lines
 
 
 class HubPage(ListPage):
@@ -780,6 +844,7 @@ class HubPage(ListPage):
         if stamp:
             canvas.draw_text(self.rect.right - 2 - display_width(stamp), y, stamp, hint)
         footer = self.footer
+        footer_x = self.rect.x + 2
         if self.tab == GRAPH:
             self._draw_graph(canvas, hint, room)
             footer = self.footer  # drawing the graph can clear its selection
@@ -798,19 +863,25 @@ class HubPage(ListPage):
                 )
             if not self.searching:
                 total = len(self.table.widths)
+                columns = f"[ / ] cols {view.first + 1}–{view.last}/{total}" if view.first or view.last < total else ""
                 if compact_tabs:
-                    footer = (
-                        f"Tab tabs {SEPARATOR} i info {SEPARATOR} [ / ] cols {view.first + 1}–{view.last}/{total}"
-                        if view.first or view.last < total
-                        else f"Tab tabs {SEPARATOR} i info {SEPARATOR} {footer}"
+                    footer = f"Tab tabs {SEPARATOR} {columns or footer}"
+                elif columns:
+                    footer = f"{columns} {SEPARATOR} {footer}"
+                if self.list.current is not None and not self.list.current.disabled:
+                    key_style = Style(foreground=theme.accent, background=theme.surface_alt, bold=True)
+                    used = canvas.draw_spans(
+                        footer_x,
+                        self.rect.bottom - 1,
+                        (
+                            Span("i", key_style),
+                            Span(f" {'details' if compact_tabs else 'row details'} {SEPARATOR} ", hint),
+                        ),
+                        max_width=room,
                     )
-                elif view.first or view.last < total:
-                    footer = (
-                        f"[ / ] cols {view.first + 1}–{view.last}/{total} {SEPARATOR} i details {SEPARATOR} {footer}"
-                    )
-                else:
-                    footer = f"i details {SEPARATOR} {footer}"
-        canvas.draw_text(self.rect.x + 2, self.rect.bottom - 1, footer, hint, max_width=room)
+                    footer_x += used
+                    room -= used
+        canvas.draw_text(footer_x, self.rect.bottom - 1, footer, hint, max_width=room)
 
     def _draw_search_and_note(self, canvas: Canvas, theme: Theme, room: int) -> None:
         """Draw the one row under the tabs of a table: the search (what is typed, and how many rows it keeps) and the
@@ -1248,18 +1319,10 @@ class HubPage(ListPage):
             daemon = self._daemon()
             title = daemon.title if daemon is not None else ""
             session_id = daemon.session_id if daemon is not None else ""
-        titles = self.table.titles
-        values = (item.label, *self.table.cells[self.list.selected])
-        fields = []
-        for key, value in zip(titles, values, strict=True):
-            if key == "TITLE":
-                value = title or "untitled"
-            elif key == "CTX":
-                value = _unpad_context(value)
-            fields.append(f"{key.title()}: {value or NEVER}")
-        fields.append(f"Session ID: {session_id or NEVER}")
-        page = DocumentPage("\n\n".join(fields), title=f"{TABS[self.tab]} · Row details", plain=True)
-        self.app.push_screen(Screen(page, name=PAGE_SCREEN, modal=True))
+        cells = (item.label, *self.table.cells[self.list.selected])
+        fields = dict(zip(self.table.titles, cells, strict=True))
+        fields.update(TITLE=title or "untitled", ID=session_id, CTX=_unpad_context(fields["CTX"]))
+        self.app.push_screen(Screen(_RowDetails(TABS[self.tab], fields), name=PAGE_SCREEN, modal=True))
 
     def _show_history(self) -> None:
         chosen = self._daemon()
@@ -1677,6 +1740,7 @@ class HubCommand(TuiPlugin):
                 model=getattr(peer, "model", None),
                 context_tokens=getattr(peer, "context_tokens", None),
                 context_window=getattr(peer, "context_window", None),
+                cache_hit_rate=getattr(peer, "cache_hit_rate", None),
             )
             for peer in client.peers()  # type: ignore[attr-defined]
         )
@@ -1702,6 +1766,8 @@ class HubCommand(TuiPlugin):
                 harness=getattr(info, "harness", HARNESS_ZETTCODE),
                 context_tokens=getattr(info, "context_tokens", None),
                 context_window=getattr(info, "context_window", None),
+                # Keep the record's own last observation even if a stopped daemon's session is reopened elsewhere.
+                cache_hit_rate=getattr(info, "cache_hit_rate", None),
             )
             for info in await asyncio.to_thread(list_daemons)
         )
@@ -1792,6 +1858,7 @@ class HubCommand(TuiPlugin):
                     model=entry.get("model"),
                     context_tokens=entry.get("context_tokens"),
                     context_window=entry.get("context_window"),
+                    cache_hit_rate=cache_hit_fraction(entry.get("cache_hit_rate")),
                 )
                 for entry in graph.get("sessions", ())
                 if str(entry.get("session_id", "")) != me
@@ -1816,6 +1883,7 @@ class HubCommand(TuiPlugin):
                 model=getattr(info, "model", None) or "",
                 context_tokens=getattr(info, "context_tokens", None),
                 context_window=getattr(info, "context_window", None),
+                cache_hit_rate=getattr(info, "cache_hit_rate", None),
                 workspace=str(here),
                 title=info.title or "",
                 activity=moments.get(info.id, 0.0),

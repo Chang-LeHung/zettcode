@@ -215,15 +215,23 @@ A daemon that exits any other way, such as a reboot or Ctrl-C, keeps its record 
 `daemon list` and in `/hub` (Daemons tab). A daemon created as a gateway bot also stays in **Chats**; once it
 has a conversation, it can be restarted there. Only `kill` and `delete` remove the daemon record.
 
-![The /hub page on the Daemons tab: three daemons with their state and current-turn duration, uptime, last activity, title, model and workspace, and the keys that act on the marked row](/screens/hub.svg)
+![The /hub Daemons tab showing context size, cache hit rate, and other details for three daemons](/screens/hub.svg)
 
 In `/hub`, press `Tab` to move through Graph, Sessions, Daemons, Children, and History. **Children** shows only
 daemons explicitly linked to the current session via `--parent-session-id`, including stopped daemons. Their `CTX`
 column shows the latest measured context size in tokens. It also shows a percentage when the recorded model window
-is larger than that count. If the columns do not fit, use `[` / `]` or `Shift` + mouse wheel over the table to reveal
+is larger than that count. On **Sessions**, **Daemons**, **Children**, and **History**, `CACHE` shows cache-read
+input tokens divided by all input tokens (including cache reads and writes) on the latest completed model call in the
+main conversation. It is not a session total and does not include side questions. `0.00%` is a reported miss; `—`
+means there is no reading, including when the provider or harness did not report it or the record predates the column.
+A rewind clears the session’s reading until its next main-conversation model call completes. A stopped daemon
+still shows what its own record last reported, even if you continue the session separately.
+
+If the columns do not fit, use `[` / `]` or `Shift` + mouse wheel over the table to reveal
 more columns without moving the selection. `Alt+←` / `Alt+→` also work when the terminal reports them. The name stays
-on the left; unmodified arrow keys keep their usual behavior. On any table tab, press `i` to read the selected row's
-full name, title, workspace path, and other details. Scroll to read longer values, and press `Esc` to return.
+on the left; unmodified arrow keys keep their usual behavior. On any table tab, follow the **i row details** hint to
+open the selected row's identity, activity, and model usage. Full values such as the title, workspace path, and session
+ID wrap instead of being cut off. Scroll to read them, then press `Esc` to return to the same row and table view.
 
 | Key | On the Daemons and Children tabs |
 | --- | --- |

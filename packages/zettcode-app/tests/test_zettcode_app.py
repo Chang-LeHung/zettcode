@@ -259,6 +259,9 @@ class FakePersistence:
             return self.store.session_model_context(session_id)
         return self.session_model(session_id), None, None
 
+    def session_cache_hit_rate(self, session_id: str):
+        return self.store.session_cache_hit_rate(session_id) if self.store is not None else None
+
     def set_model(self, session_id: str, model: str, **context) -> bool:
         """Record a session's model the way the store does, and say whether anything was written."""
         if self.store is not None:

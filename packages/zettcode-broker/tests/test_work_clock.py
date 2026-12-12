@@ -64,6 +64,21 @@ def test_bad_roster_fields_do_not_drop_valid_siblings(field, bad, model, tokens,
         assert (row.session_id, row.model, row.context_tokens, row.context_window) == ("one", model, tokens, window)
 
 
+@pytest.mark.parametrize("rate", [None, 0.0, 0.75, 1.0])
+def test_cache_hit_rate_round_trips_in_the_roster(rate):
+    wire = _describe(SessionInfo("one", cache_hit_rate=rate))
+    public = Roster().set(1, SessionUpdate.parse(wire)).public().to_wire()
+    assert PeerInfo.from_wire(public).cache_hit_rate == rate
+    assert ("cache_hit_rate" in public) == (rate is not None)
+
+
+@pytest.mark.parametrize("rate", [True, "0.5", -0.1, 1.1, float("inf"), float("nan"), 10**400])
+def test_bad_cache_hit_rates_do_not_drop_the_peer(rate):
+    raw = dict(session_id="one", handle="one", cache_hit_rate=rate)
+    assert SessionUpdate.parse(raw).cache_hit_rate is None
+    assert PeerInfo.from_wire(raw).cache_hit_rate is None
+
+
 @pytest.mark.parametrize("clock", [None, True, "100", -1, 0, float("inf"), float("nan"), 10**400])
 def test_legacy_and_invalid_clocks_never_invent_a_start(clock):
     raw = dict(session_id="one", handle="one", status="working", work_started_at=clock)

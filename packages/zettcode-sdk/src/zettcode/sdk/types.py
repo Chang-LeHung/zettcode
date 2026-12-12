@@ -263,6 +263,7 @@ class SessionInfo:
     model: str | None = None
     context_tokens: int | None = None
     context_window: int | None = None
+    cache_hit_rate: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -422,6 +423,7 @@ class Peer(RosterPeer):
     model: str | None = None
     context_tokens: int | None = None
     context_window: int | None = None
+    cache_hit_rate: float | None = None
 
 
 #: What a session sends back for a turn that did not end in an answer, so the sender is not left waiting.
@@ -574,6 +576,7 @@ class DaemonInfo:
     work_started_at: float | None = None
     parent_session_id: str | None = None
     harness: str | None = None
+    cache_hit_rate: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

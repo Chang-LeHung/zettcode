@@ -24,6 +24,8 @@ from zett_agent.events import AgentEvent, AgentEventType
 from zett_agent.extensions.base import AgentExtension
 from zett_agent.model import AgentModel, ModelEvent, ModelEventType, ModelRequest, ModelResponse, ModelUsage
 
+from ..dialogue.side import is_side_run
+
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from collections.abc import AsyncGenerator, AsyncIterator
 
@@ -231,6 +233,7 @@ class UsageExtension(AgentExtension):
         self.model_config = model_config
         #: The model and count from the most recent measurement, separate from cumulative usage.
         self._measurements: dict[str, tuple[ModelConfig, int]] = {}
+        self._cache_rates: dict[str, float] = {}
         #: Whole-call time by request context, from the call's start to its
         #: terminal response, filled by the model middleware and consumed by
         #: after_model, which takes the first token's wait out of it.
@@ -263,6 +266,17 @@ class UsageExtension(AgentExtension):
         """Return a measurement only when made on the given model and window."""
         measurement = self._measurements.get(session_id)
         return measurement[1] if measurement is not None and measurement[0] == model else None
+
+    def last_cache_hit_rate(self, session_id: str) -> float | None:
+        """Return the last main-conversation model call's measured cache share, if any."""
+        return self._cache_rates.get(session_id)
+
+    def seed_cache_hit_rate(self, session_id: str, rate: float | None) -> None:
+        """Restore an indexed observation, or clear it when the latest call did not report usage."""
+        if rate is None:
+            self._cache_rates.pop(session_id, None)
+        else:
+            self._cache_rates[session_id] = rate
 
     async def on_model_request(
         self, context: AgentRunContext, request: ModelRequest, call_next: ModelRequestNext
@@ -334,6 +348,8 @@ class UsageExtension(AgentExtension):
         tokens = self._context_tokens(session_id, context, response.usage)
         if model is not None and (tokens or changed):
             self.seed_context(session_id, model, tokens or None)
+        if not is_side_run(context):
+            self.seed_cache_hit_rate(session_id, response.usage.cache_hit_rate)
         totals = self.snapshot(session_id).with_usage(response.usage, seconds, context_tokens=tokens)
         self.seed(session_id, totals)
         await context.emit(

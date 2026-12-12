@@ -29,6 +29,7 @@ class SessionInfo:
     model: str | None = None
     context_tokens: int | None = None
     context_window: int | None = None
+    cache_hit_rate: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
