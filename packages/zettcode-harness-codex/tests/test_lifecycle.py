@@ -516,6 +516,7 @@ async def test_rejects_external_executor_before_launch(opening, source, monkeypa
 
 
 pytestmark = pytest.mark.usefixtures("reap_fake_server_on_eof")
+requires_workspace_write = pytest.mark.skipif(os.name != "posix", reason="Codex workspace-write requires POSIX")
 
 
 @pytest.mark.parametrize("mode", ["start", "resume", "refusals", "mcp-start", "mcp-resume"])
@@ -824,6 +825,24 @@ async def test_interrupt_revokes_pending_host_tool(opening):
         assert events[-1] == TurnEnd("mock answer", interrupted=True)
 
 
+@pytest.mark.skipif(os.name != "nt", reason="checks the production gate on Windows")
+async def test_windows_workspace_write_is_refused_before_vendor_launch(opening, monkeypatch):
+    callback = AsyncMock(return_value=ApprovalDecision.ALLOW_ONCE)
+    options = replace(opening, workspace_write=True, request_approval=callback)
+    harness = CodexHarness()
+    factory = Mock()
+    monkeypatch.setattr(harness, "_client", factory)
+
+    with pytest.raises(HarnessUnavailable, match="workspace-write requires the supported POSIX sandbox") as error:
+        async with harness.open(options):
+            pytest.fail("workspace-write must not start on Windows")
+
+    assert error.value.kind == "configuration"
+    factory.assert_not_called()
+    callback.assert_not_awaited()
+
+
+@requires_workspace_write
 @pytest.mark.parametrize(
     ("case", "decision", "dispatch"),
     [
@@ -856,6 +875,7 @@ async def test_workspace_write_reviews_only_one_literal_command(opening, case, d
         callback.assert_not_awaited()
 
 
+@requires_workspace_write
 async def test_workspace_write_refuses_extra_roots(opening):
     options = replace(opening, workspace_write=True, request_approval=AsyncMock())
     with pytest.raises(HarnessUnavailable, match="restricted sandbox policy"):
@@ -863,6 +883,7 @@ async def test_workspace_write_refuses_extra_roots(opening):
             pytest.fail("the sandbox was wider than requested")
 
 
+@requires_workspace_write
 @pytest.mark.parametrize("layer", ["codex", "system", ".codex", None])
 async def test_workspace_write_refuses_rules_and_missing_layer_evidence(opening, layer):
     if layer is not None:
@@ -876,6 +897,7 @@ async def test_workspace_write_refuses_rules_and_missing_layer_evidence(opening,
             pytest.fail("workspace-write must not inherit rules or accept missing evidence")
 
 
+@requires_workspace_write
 async def test_reply_backpressure_closes_instead_of_blocking_revocation(opening, monkeypatch):
     write = os.write
 
@@ -907,6 +929,7 @@ async def test_reply_backpressure_closes_instead_of_blocking_revocation(opening,
     await asyncio.wait_for(exercise(), 5)
 
 
+@requires_workspace_write
 async def test_host_can_deny_an_answer_at_transport_commit_time(opening):
     approve = AsyncMock(return_value=ApprovalDecision.ALLOW_ONCE)
     commit = Mock(return_value=False)
@@ -971,6 +994,7 @@ async def test_plan_withdrawal_cancels_pending_review_without_stale_reply(openin
     await asyncio.wait_for(exercise(), 8)
 
 
+@requires_workspace_write
 async def test_interrupt_declines_the_pending_command_before_next_turn(opening):
     shown, cancelled = asyncio.Event(), asyncio.Event()
     calls = 0
