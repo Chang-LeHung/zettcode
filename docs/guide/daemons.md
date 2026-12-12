@@ -32,7 +32,11 @@ connected sessions and this machine's running daemons across workspaces, with an
 show how they are connected. A parent the tree cannot find is marked unknown, not inferred from a title or name.
 
 Press Tab for **All**, which adds locally indexed history, and Tab again to return to **Active**. Use ↑/↓ to move,
-←/→ or Enter to fold and unfold, and Esc to close. `*` marks the current session independently of the cursor.
+←/→ or Enter to fold and unfold a branch, and Esc to close. Shift+← folds the entire selected subtree; Shift+→
+unfolds it, including historical descendants that only appear in **All**. `*` marks the current session independently
+of the cursor. `HARNESS` shows the recorded harness, or `—` when it is unknown. On narrow screens the workspace
+column can disappear, and `…` in the branch prefix means some ancestor steps were omitted.
+
 Reopen `/tree` for a new snapshot. From the shell, pass `--all` for history, `--json` for flat rows with depths and
 parent IDs, or `--current SESSION` to mark an exact ID. The shell does not guess which session is yours.
 
