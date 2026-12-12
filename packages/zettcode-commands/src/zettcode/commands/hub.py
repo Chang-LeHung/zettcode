@@ -318,6 +318,10 @@ ME_TITLE_WIDTH = 40
 #: "just now", which would claim the row was touched a moment ago.
 NEVER = "\u2014"
 
+#: What the row details say about a native daemon whose record predates the reported compaction threshold. It is not
+#: :data:`NEVER`, which says a harness has no such policy to report, and it is not a guess at a threshold.
+NOT_REPORTED = "Not reported"
+
 
 def _ago(when: float, now: float) -> str:
     """Return how long ago ``when`` was, in the coarsest unit that fits, or :data:`NEVER` when nothing says.
@@ -433,10 +437,19 @@ def _cell_width(title: str, cell: str) -> int:
         # Keep the following columns fixed even when every row has an unknown reading.
         return len("100.00%")
     if title == "CTX" and cell != NEVER:
-        # Rounding can show 100.0%; the compact count keeps one decimal and a suffix.
-        limit_width = _CTX_LIMIT_WIDTH if _COMPACTION_MARK in cell else 0
+        # Rounding can show 100.0%; the compact count keeps one decimal and a suffix. Either mark — the arrow with
+        # a measurement, the hint without one — reserves the whole measured slot, so the columns do not move when
+        # the first measurement arrives.
+        limit_width = _CTX_LIMIT_WIDTH if _COMPACTION_MARK in cell or _COMPACTION_HINT in cell else 0
         return max(width, _CTX_USAGE_WIDTH + limit_width)
     return width
+
+
+def _centered(text: str, width: int) -> str:
+    """Pad ``text`` to ``width`` cells with the spare room split either side, an odd cell going right."""
+    text = truncate(text, width)
+    left = max(0, width - display_width(text)) // 2
+    return " " * left + text + " " * (width - left - display_width(text))
 
 
 def _table(
@@ -550,22 +563,61 @@ def _history_table(data: HubData) -> Table:
 
 
 _COMPACTION_MARK = " → "
+#: What separates a threshold from nothing measured yet: an arrow out of ``—`` would read as a conversion.
+_COMPACTION_HINT = " · compact at "
 # Reserve all three numeric slots when a threshold is present, even before the first measured request.
 _CTX_USAGE_WIDTH = len("100.0% (999.9k)")
 _CTX_LIMIT_WIDTH = len(" → 100.0%")
 
 
+def _context_parts(cell: str) -> tuple[str, str, str]:
+    """Split a CTX cell into its usage, the mark that joins the threshold, and the threshold itself.
+
+    A cell with no threshold comes back whole with two empty strings, whatever its padding.
+    """
+    usage, mark, share = cell.partition(_COMPACTION_MARK)
+    if mark:
+        return usage, mark, share
+    return cell.partition(_COMPACTION_HINT)
+
+
 def _unpad_context(text: str) -> str:
-    usage, arrow, limit = text.partition(_COMPACTION_MARK)
+    """Return a CTX cell without its alignment padding, with the threshold it carries and its mark."""
+    usage, mark, share = _context_parts(text)
     head, sep, count = usage.strip().partition("(")
-    return head + sep + count.lstrip() + arrow + limit
+    return f"{head}{sep}{count.lstrip()}{mark}{share}"
+
+
+def _fitted_context(cell: str, budget: int) -> str:
+    """Fit a CTX cell into ``budget`` columns, keeping the threshold whole or leaving it out.
+
+    A threshold is never shortened, because a cut ``45.5%`` would read as a different number. The unspaced arrow
+    (``27.1% (270.9k)→80%``) is the compact form, and only a measured usage may take it: from ``—`` it would read as
+    a conversion.
+    """
+    aligned_usage, mark, limit = _context_parts(cell)
+    usage = _unpad_context(aligned_usage)
+    full = usage + mark + limit
+    if display_width(full) <= budget:
+        return full
+    if mark == _COMPACTION_MARK and display_width(f"{usage}→{limit}") <= budget:
+        return f"{usage}→{limit}"
+    trimmed = aligned_usage.rstrip()
+    return trimmed if display_width(trimmed) <= budget else usage
 
 
 def _auto_compact(daemon: Daemon) -> tuple[str, str]:
-    """Return the short share and the full threshold, based on the native policy's actual token limit."""
-    tokens, window = daemon.compaction_max_tokens, daemon.context_window
-    if daemon.harness != HARNESS_ZETTCODE or tokens is None or tokens <= 0:
+    """Return the short share and the full threshold, based on the native policy's actual token limit.
+
+    The first is what the table's CTX hint shows and the second is what the row details say. An external harness
+    keeps its own compaction policy, so neither is filled and the details show :data:`NEVER`. A native record that
+    predates the threshold says :data:`NOT_REPORTED`: the table shows no hint, and no value is guessed.
+    """
+    if daemon.harness != HARNESS_ZETTCODE:
         return "", NEVER
+    tokens, window = daemon.compaction_max_tokens, daemon.context_window
+    if tokens is None or tokens <= 0:
+        return "", NOT_REPORTED
     count = f"{tokens:,} tokens"
     if window is None or window <= 0:
         return "", count
@@ -595,7 +647,12 @@ def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Tab
         else:
             usage = NEVER
         share = shares[index]
-        return f"{usage:<{usage_width}}{_COMPACTION_MARK}{share}" if share else usage
+        if not share:
+            return usage
+        if not head:
+            # A threshold with nothing measured yet: a hint, because `— → 40%` reads as a conversion.
+            return f"{NEVER}{_COMPACTION_HINT}{share}"
+        return f"{usage:<{usage_width}}{_COMPACTION_MARK}{share}"
 
     for index, daemon in sorted(enumerate(items), key=lambda row: row[1].activity, reverse=True):
         # No process is one word, whether it was a daemon that was stopped or a session that was only stored: the
@@ -1027,9 +1084,9 @@ class HubPage(ListPage):
                 for index, piece in enumerate(pieces):
                     if first == index == 0:
                         painted.append((piece, hub_graph.colours(theme)[state]))
-                    elif index == ctx_index and "→" in piece:
-                        usage, arrow, limit = piece.partition("→")
-                        painted.extend(((usage, theme.text), (arrow + limit, theme.accent_bright)))
+                    elif index == ctx_index and ("→" in piece or _COMPACTION_HINT in piece):
+                        usage, mark, limit = _context_parts(piece)
+                        painted.extend(((usage, theme.text), (mark + limit, theme.accent_bright)))
                     else:
                         painted.append((piece, theme.muted))
                 return painted
@@ -1045,32 +1102,35 @@ class HubPage(ListPage):
             cell = cells[index]
             budget = min(widths[index], room) if first == last - 1 else widths[index]
             if self.table.titles[index + 1] == "CTX" and display_width(cell) > budget:
-                aligned_usage, arrow, limit = cell.partition(_COMPACTION_MARK)
-                usage = _unpad_context(aligned_usage)
-                full = usage + arrow + limit
-                compact = f"{usage}→{limit}" if arrow else usage
-                # Keep a complete hint or drop it whole. When there is room, retain the aligned numeric slots.
-                if display_width(full) <= budget:
-                    cell = full
-                elif display_width(compact) <= budget:
-                    cell = compact
-                else:
-                    cell = aligned_usage.rstrip() if display_width(aligned_usage.rstrip()) <= budget else usage
+                cell = _fitted_context(cell, budget)
             if index == last - 1:
                 pieces.append(truncate(cell, budget))
             else:
                 pieces.append(cell + " " * (budget - display_width(cell) + COLUMN_GAP))
         return tuple(pieces)
 
+    def _title_pieces(self, view: _TableView) -> tuple[str, ...]:
+        """Center each visible title over its whole column, so a clipped window never moves it.
+
+        A title is centered on the column's own width, not on what is left of it on screen: one centered in a
+        half-shown column would slide as the reader scrolls, while one that is cut is still over the cells it heads.
+        """
+        titles = view.table.titles
+        pieces = []
+        for index in range(view.first, view.last):
+            piece = _centered(titles[index + 1], view.widths[index])
+            pieces.append(piece if index == view.last - 1 else piece + " " * COLUMN_GAP)
+        return tuple(pieces)
+
     def _draw_titles(self, canvas: Canvas, theme: Theme, view: _TableView) -> None:
-        """Draw each title at the same column as the cells under it."""
+        """Draw each title centered in its column, the NAME one frozen over the names."""
         style = Style(foreground=theme.subtle, background=theme.surface_alt, bold=True)
         x, y = self.list.rect.x + self.list.MARKER_WIDTH, self.rect.y + 3
         name_room = max(0, min(view.name, self.list.rect.right - x))
         titles = view.table.titles
-        canvas.draw_text(x, y, truncate(titles[0], name_room), style, max_width=name_room)
+        canvas.draw_text(x, y, _centered(titles[0], view.name), style, max_width=name_room)
         if view.room > 3:
-            pieces = self._column_pieces(titles[1:], view.first, view.last, view.room, view.widths)
+            pieces = self._title_pieces(view)
             canvas.draw_text(x + view.name + self.list.COLUMN_GAP, y, "".join(pieces), style, max_width=view.room)
 
     def _stamp(self, room: int) -> str:
@@ -1403,8 +1463,7 @@ class HubPage(ListPage):
             session_id = daemon.session_id if daemon is not None else ""
         cells = (item.label, *self.table.cells[self.list.selected])
         fields = dict(zip(self.table.titles, cells, strict=True))
-        usage = fields["CTX"].partition(_COMPACTION_MARK)[0]
-        fields.update(TITLE=title or "untitled", ID=session_id, CTX=_unpad_context(usage))
+        fields.update(TITLE=title or "untitled", ID=session_id, CTX=_unpad_context(_context_parts(fields["CTX"])[0]))
         if self.tab in DAEMON_TABS and daemon is not None:
             fields["AUTO_COMPACT"] = _auto_compact(daemon)[1]
         self.app.push_screen(Screen(_RowDetails(TABS[self.tab], fields), name=PAGE_SCREEN, modal=True))

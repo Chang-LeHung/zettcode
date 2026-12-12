@@ -289,6 +289,31 @@ def _rendered(opened: HubPage, width: int, height: int) -> list[str]:
     return ["".join(cell.character or " " for cell in row) for row in canvas.cells]
 
 
+def _columns(opened: HubPage) -> dict[str, tuple[int, int]]:
+    """Where each visible column of the table under the mark starts, and how many cells it takes."""
+    view = opened._column_view()
+    x = opened.list.rect.x + opened.list.MARKER_WIDTH
+    columns = {"NAME": (x, view.name)}
+    x += view.name + opened.list.COLUMN_GAP
+    for index in range(view.first, view.last):
+        columns[view.table.titles[index + 1]] = (x, view.widths[index])
+        x += view.widths[index] + opened.list.COLUMN_GAP
+    return columns
+
+
+def _cell_at(opened: HubPage, title: str) -> int:
+    """The cell a column's data starts at: cells are padded to their column and left-aligned."""
+    return _columns(opened)[title][0]
+
+
+def _title_at(opened: HubPage, title: str) -> int:
+    """The cell a title starts at: it is centered in its whole column, an odd spare cell going right."""
+    from zettcode.tui.render import display_width
+
+    left, width = _columns(opened)[title]
+    return left + (width - display_width(title)) // 2
+
+
 @pytest.mark.parametrize("tab", [SESSIONS, DAEMONS, CHILDREN, HISTORY])
 def test_hub_table_wheel_and_click_only_move_the_mark(tab):
     daemons = tuple(Daemon(f"d-{i}", f"daemon-{i}", "dead", parent_session_id="me") for i in range(12))
@@ -1591,7 +1616,7 @@ def test_a_slow_roster_is_blamed_on_the_roster_not_on_the_daemons(tmp_path, daem
     assert steps["peers"] >= 55 and steps["peers"] > steps["daemons"], steps
 
 
-def test_the_tables_have_titles_lined_up_with_their_columns():
+def test_the_tables_have_their_titles_centered_over_their_columns():
     opened = HubPage(
         data(
             peers=(
@@ -1619,12 +1644,15 @@ def test_the_tables_have_titles_lined_up_with_their_columns():
     rows = _rendered(opened, 110, 24)
     head, first = rows[3], rows[4]
     assert head.split() == ["NAME", "STATE", "UPTIME", "LAST", "CTX", "CACHE", "MODEL", "TITLE", "HARNESS", "WORKSPACE"]
-    assert head.index("HARNESS") == first.index("ZettCode")
-    assert head.index("STATE") == first.index("\u25cf"), "STATE sits over the dot"
-    assert head.index("LAST") == first.index("2m ago"), "LAST sits over the age it says"
-    assert head.index("TITLE") == first.index("the parser")
-    assert head.index("WORKSPACE") == first.index("/work")
-    assert head.index("NAME") == first.index("main")
+    assert head.index("HARNESS") == _title_at(opened, "HARNESS")
+    assert first.index("ZettCode") == _cell_at(opened, "HARNESS")
+    assert head.index("STATE") == _title_at(opened, "STATE")
+    assert first.index("\u25cf") == _cell_at(opened, "STATE"), "STATE sits over the dot"
+    assert head.index("LAST") == _title_at(opened, "LAST")
+    assert first.index("2m ago") == _cell_at(opened, "LAST"), "LAST sits over the age it says"
+    assert head.index("TITLE") == _title_at(opened, "TITLE") and first.index("the parser") == _cell_at(opened, "TITLE")
+    assert first.index("/work") == _cell_at(opened, "WORKSPACE")
+    assert head.index("NAME") == _title_at(opened, "NAME") and first.index("main") == _cell_at(opened, "NAME")
 
     opened._show(DAEMONS)
     rows = _rendered(opened, 119, 24)
@@ -1640,12 +1668,14 @@ def test_the_tables_have_titles_lined_up_with_their_columns():
         "HARNESS",
         "WORKSPACE",
     ]
-    assert rows[3].index("CTX") == rows[4].index("12.5% (16.0k)")
-    assert rows[3].index("HARNESS") == rows[4].index("ZettCode")
-    assert rows[3].index("LAST") == rows[4].index("1m ago")
-    assert rows[3].index("TITLE") == rows[4].index("the-daemon-title")
-    assert rows[3].index("MODEL") == rows[4].index("the-model")
-    assert rows[3].index("WORKSPACE") == rows[4].index("/work")
+    for title in ("NAME", "STATE", "CTX", "CACHE", "UPTIME", "LAST", "MODEL", "TITLE", "HARNESS", "WORKSPACE"):
+        assert rows[3].index(title) == _title_at(opened, title), title
+    assert rows[4].index("12.5% (16.0k)") == _cell_at(opened, "CTX")
+    assert rows[4].index("ZettCode") == _cell_at(opened, "HARNESS")
+    assert rows[4].index("1m ago") == _cell_at(opened, "LAST")
+    assert rows[4].index("the-daemon-title") == _cell_at(opened, "TITLE")
+    assert rows[4].index("the-model") == _cell_at(opened, "MODEL")
+    assert rows[4].index("/work") == _cell_at(opened, "WORKSPACE")
 
 
 @pytest.mark.parametrize("tab", [SESSIONS, DAEMONS, CHILDREN, HISTORY])
@@ -1702,15 +1732,15 @@ def test_live_values_keep_hub_column_positions_as_digits_change(tab, width):
     ):
         header, row = refresh(seconds, age * day, tokens, rate)
         assert header == baseline
-        assert row.index("test-model") == header.index("MODEL")
+        assert row.index("test-model") == _cell_at(opened, "MODEL")
         if width == 129:
-            assert row.index("/work") == header.index("WORKSPACE")
+            assert row.index("/work") == _cell_at(opened, "WORKSPACE")
         cache = NEVER if rate is None else f"{rate:.2%}"
-        assert row[header.index("CACHE") :].startswith(cache)
+        assert row[_cell_at(opened, "CACHE") :].startswith(cache)
         assert f"{age}d ago" in row and context in row
         if tab != HISTORY:
             assert f"working({seconds}s)" in row
-            assert row[header.index("UPTIME") :].startswith(f"{seconds}s ")
+            assert row[_cell_at(opened, "UPTIME") :].startswith(f"{seconds}s ")
 
 
 def test_the_sessions_tab_is_newest_first_and_says_how_long_ago_each_one_was():
@@ -1869,7 +1899,9 @@ def test_hub_context_reads_the_roster_and_history_metadata(tmp_path, daemons_on_
     assert [row.value for row in live.filtered("50.00%").items] == []
     for table in (hub._daemon_table(reading), hub._children_table(reading)):
         ctx = table.titles.index("CTX") - 1
-        assert [cells[ctx].split() for cells in table.cells if "→" in cells[ctx]] == [[NEVER, "→", "45.5%"]]
+        # A threshold with no measured request is a hint; an arrow would claim a conversion out of `—`.
+        assert [cells[ctx] for cells in table.cells if "compact" in cells[ctx]] == [f"{NEVER} · compact at 45.5%"]
+        assert [cells[ctx] for cells in table.cells if "→" in cells[ctx]] == []
         assert [row.value for row in table.filtered("0.00%").items] == ["run-1"]
         assert [row.value for row in table.filtered("25.00%").items] == []
     assert [cells[live.titles.index("CACHE") - 1] for cells in live.cells] == ["81.25%", NEVER]
@@ -1927,9 +1959,9 @@ def test_a_long_title_is_cut_so_the_other_columns_keep_their_room():
 
     for width in (99, 119):
         rows = _rendered(opened, width, 24)
-        assert rows[3].index("MODEL") == rows[4].index("the-model")
+        assert rows[4].index("the-model") == _cell_at(opened, "MODEL")
         if width == 119:
-            assert rows[3].index("WORKSPACE") == rows[4].index("/work")
+            assert rows[4].index("/work") == _cell_at(opened, "WORKSPACE")
         else:
             assert "[ / ] cols" in rows[-1] and "HARNESS" not in rows[3]
         assert "\u2026" in rows[4]
@@ -2048,7 +2080,7 @@ def test_daemon_context_with_no_larger_window_shows_only_the_count(window):
     opened._show(DAEMONS)
 
     rows = _rendered(opened, 110, 12)
-    assert rows[4].index("64.0k") == rows[3].index("CTX")
+    assert rows[4].index("64.0k") == _cell_at(opened, "CTX")
     assert "%" not in rows[4]
 
 
@@ -2114,7 +2146,7 @@ def test_daemon_compaction_point_renders_in_place_and_survives_horizontal_scroll
     assert "27.1% (270.9k) → 80%" in first and "27.1% (270.9k) → 45.5%" in second
     assert first.index("→") == second.index("→")
     assert "→" not in third and "→" not in fourth
-    assert all(row.index("81.25%") == header.index("CACHE") for row in (first, second, third, fourth))
+    assert all(row.index("81.25%") == _cell_at(opened, "CACHE") for row in (first, second, third, fourth))
     limit = next(span for span in frame.styled[4] if "→ 80%" in span.text)
     assert limit.style.background == opened.theme.selection
     assert limit.style.foreground == opened.theme.accent_bright
@@ -2124,8 +2156,12 @@ def test_daemon_compaction_point_renders_in_place_and_survives_horizontal_scroll
         opened.set_data(dataclasses.replace(reading, daemons=(changed, override, legacy, external)))
         updated = drive.render().lines
         assert updated[3] == header
-        assert updated[4].index("→") == first.index("→")
         assert updated[4].index("81.25%") == first.index("81.25%")
+        if tokens is None:
+            # Nothing is measured yet, so the threshold is a hint and not an arrow out of `—`.
+            assert "— · compact at 80%" in updated[4] and "→" not in updated[4]
+        else:
+            assert updated[4].index("→") == first.index("→")
     opened.set_data(reading)
 
     # The hint uses spare room; it must not displace a column that would otherwise fit.
@@ -2160,6 +2196,9 @@ def test_daemon_compaction_point_renders_in_place_and_survives_horizontal_scroll
     assert drive.press("escape") and drive.press("down") and drive.write("i")
     assert "Auto-compact at  45.5% (455,000 tokens)" in drive.text()
     assert drive.press("escape") and drive.press("down") and drive.write("i")
+    assert "Auto-compact at  Not reported" in drive.text()
+    # An external harness has no threshold of ours to report, which is not the same as a missing one.
+    assert drive.press("escape") and drive.press("down") and drive.write("i")
     assert f"Auto-compact at  {NEVER}" in drive.text()
 
 
@@ -2173,6 +2212,119 @@ def test_reported_threshold_does_not_hide_columns_before_first_usage():
             rows = _rendered(opened, width, 12)
             assert rows[3].split() == columns
             assert NEVER in rows[4] and ("81.25%" in rows[4]) == ("CACHE" in columns)
+            # The threshold hint is too long for these widths, so it is left out whole rather than cut.
+            assert "compact" not in rows[4]
+
+
+@pytest.mark.parametrize("tab", [DAEMONS, CHILDREN])
+def test_a_threshold_without_a_measurement_is_a_hint_and_not_an_arrow(tab):
+    from zettcode.tui.testing import Harness
+
+    daemon = Daemon(
+        "native",
+        "builder",
+        "idle",
+        model="model",
+        parent_session_id="me",
+        context_window=1_000_000,
+        compaction_max_tokens=400_000,
+        cache_hit_rate=0.5,
+    )
+    legacy = dataclasses.replace(daemon, session_id="legacy", label="legacy", compaction_max_tokens=None)
+    external = dataclasses.replace(daemon, session_id="codex", label="external", harness="codex")
+    reading = data(daemons=(daemon, legacy, external), me_id="me")
+    opened = HubPage(reading, on_close=lambda: None)
+    opened._show(tab)
+    drive = Harness(opened, width=120, height=12)
+    frame = drive.render()
+    header, first, second, third = frame.lines[3:7]
+    assert "— · compact at 40%" in first and "→" not in first
+    cache = _cell_at(opened, "CACHE")
+    assert first.index("50.00%") == cache == second.index("50.00%") == third.index("50.00%")
+    # The hint is the same information as the arrow, so it is painted like one.
+    hint = next(span for span in frame.styled[4] if "compact at 40%" in span.text)
+    assert hint.style.foreground == opened.theme.accent_bright
+    # A legacy record and an external harness both show no threshold, and neither guesses one.
+    assert "compact" not in second and "compact" not in third and "→" not in second
+
+    opened.set_data(
+        dataclasses.replace(reading, daemons=(dataclasses.replace(daemon, context_tokens=200_000), legacy, external))
+    )
+    assert "20.0% (200.0k) → 40%" in drive.render().lines[4]
+    # The hint already reserved the measured slot, so the columns stay where they were when the first reading
+    # lands: the reader sees a number appear, not the whole table shift right.
+    assert _cell_at(opened, "CACHE") == cache
+
+    opened.set_data(reading)
+    for width in (34, 42, 50):
+        drive.resize(width, 12)
+        rows = drive.render().lines
+        assert "CTX" in rows[3].split()
+        assert NEVER in rows[4] and "compact" not in rows[4]
+
+
+@pytest.mark.parametrize("tab", [DAEMONS, CHILDREN])
+def test_titles_stay_centered_over_their_columns_when_narrow_or_scrolled(tab):
+    from zettcode.tui.testing import Harness
+
+    daemon = Daemon(
+        "native",
+        "builder",
+        "idle",
+        model="model",
+        workspace="/work",
+        parent_session_id="me",
+        context_tokens=270_900,
+        context_window=1_000_000,
+        compaction_max_tokens=800_000,
+        cache_hit_rate=0.8125,
+    )
+    opened = HubPage(data(daemons=(daemon,), me_id="me"), on_close=lambda: None)
+    opened._show(tab)
+    drive = Harness(opened, width=120, height=12)
+    drive.render()
+
+    def checked(rows: list[str]) -> None:
+        view = opened._column_view()
+        assert rows[3].index("NAME") == _title_at(opened, "NAME"), "the frozen NAME heads the names"
+        assert rows[4].index("builder") == _cell_at(opened, "NAME"), "and the names themselves stay left"
+        for index in range(view.first, view.last):
+            title = view.table.titles[index + 1]
+            assert rows[3].index(title) == _title_at(opened, title), title
+
+    checked(drive.render().lines)
+    for width in (80, 50, 42):
+        drive.resize(width, 12)
+        checked(drive.render().lines)
+
+    drive.resize(50, 12)
+    seen = set()
+    for _ in range(6):
+        drive.write("]")
+        seen.add(opened._column_view().first)
+        checked(drive.render().lines)
+    assert len(seen) > 2, "the columns really moved under the titles"
+
+
+def test_a_title_is_centered_in_its_whole_column_before_the_window_clips_it():
+    from zettcode.tui.testing import Harness
+
+    daemon = Daemon("id", "builder", "idle", context_tokens=270_900, context_window=1_000_000)
+    opened = HubPage(data(daemons=(daemon,)), on_close=lambda: None)
+    opened._show(DAEMONS)
+    drive = Harness(opened, width=20, height=12)
+    drive.render()
+    drive.write("]")
+    view = opened._column_view()
+    assert (view.first, view.last) == (1, 2) and view.room < view.widths[1], "CTX alone, cut by the window"
+
+    rows = drive.render().lines
+    left = _cell_at(opened, "CTX")
+    whole = left + (view.widths[1] - len("CTX")) // 2
+    clipped = left + (view.room - len("CTX")) // 2
+    # Centered in the entire column, then clipped: a half-shown column is not centered again in what is left.
+    assert rows[3].index("CT", left) == whole != clipped
+    assert rows[4].index("27.1%", left) == left
 
 
 def test_table_projection_is_reused_until_table_width_or_offset_changes(monkeypatch):
@@ -2509,8 +2661,10 @@ def test_the_titles_still_line_up_with_the_cells_while_typing_and_the_search_has
 
     assert rows[2].lstrip().startswith("/ was") and "1 of 2" in rows[2], "the search and how many it keeps"
     assert rows[3].split()[:2] == ["NAME", "STATE"], "the titles are where they were: the row under the search"
-    assert rows[3].index("STATE") == rows[4].index("\u25cf"), "and over the cells of the rows that are left"
-    assert rows[3].index("MODEL") == rows[4].index("no model")
+    assert rows[3].index("STATE") == _title_at(opened, "STATE")
+    assert rows[4].index("\u25cf") == _cell_at(opened, "STATE"), "and over the cells of the rows that are left"
+    assert rows[3].index("MODEL") == _title_at(opened, "MODEL")
+    assert rows[4].index("no model") == _cell_at(opened, "MODEL")
     assert "was running" in rows[4] and "an old conversation" not in "\n".join(rows)
     assert "type to search" in rows[-1]
 
