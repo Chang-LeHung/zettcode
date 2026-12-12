@@ -216,6 +216,36 @@ def test_a_delivery_with_a_mode_this_version_does_not_know_is_held_as_a_follow_u
     assert seen[-1].mode == "steer", "a peer that says nothing means the protocol's default"
 
 
+@pytest.mark.parametrize("immediate", [False, True])
+async def test_zero_request_timeout_accepts_only_an_already_completed_reply(immediate):
+    client = BrokerClient(request_timeout=0)
+    ack = {"op": "done"}
+    delivered = asyncio.Event()
+
+    class Wire:
+        async def send(self, raw):
+            reply = client._replies[json.loads(raw)["n"]]
+
+            def deliver():
+                if not reply.done():
+                    reply.set_result(ack)
+                delivered.set()
+
+            if immediate:
+                deliver()
+            else:
+                asyncio.get_running_loop().call_soon(deliver)
+
+    client._ws = Wire()
+    if immediate:
+        assert await client._tell({"op": "leave"}) == ack
+    else:
+        with pytest.raises(asyncio.TimeoutError):
+            await client._tell({"op": "leave"})
+    await delivered.wait()
+    assert not client._replies
+
+
 async def test_a_send_right_after_connecting_waits_for_the_registration_it_depends_on(host, monkeypatch):
     inbox = Inbox()
     await connected(host, session(B, "receiver"), on_message=inbox)

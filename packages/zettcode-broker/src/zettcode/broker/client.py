@@ -906,11 +906,19 @@ class BrokerClient:
         self._replies[number] = reply
         try:
             await ws.send(json.dumps({**line, "n": number}))
-            answer = await asyncio.wait_for(reply, self.request_timeout)
+            # On Python 3.10 wait_for can swallow cancellation if the reply arrives at the same time.
+            # A withdrawn choice must not then enter its unbounded wait for an operator's answer.
+            if not reply.done() and self.request_timeout > 0:
+                await asyncio.wait((reply,), timeout=self.request_timeout)
+            if not reply.done():
+                raise asyncio.TimeoutError
+            answer = reply.result()
         except ConnectionClosed as error:
             raise ConnectionError("the connection ended") from error
         finally:
             self._replies.pop(number, None)
+            if not reply.cancel() and not reply.cancelled():
+                reply.exception()  # A concurrent disconnect may have set an error before cancellation won.
         if answer.get("op") == "refused":
             raise Refused.from_wire(answer.get("error"))
         return answer

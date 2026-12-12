@@ -3,10 +3,42 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from uuid import uuid4
 
 from broker_helpers import Host, RawPeer, client_for, eventually, reason, session
 from zettcode.broker.choices import Choice
+from zettcode.broker.client import BrokerClient
+
+
+async def test_withdrawal_wins_when_the_open_acknowledgement_arrives_with_cancellation():
+    client = BrokerClient()
+    client.set_session(session("daemon"))
+    choice = Choice("daemon", str(uuid4()), "Title", "Body", ("A", "B"))
+    sent = []
+
+    class Wire:
+        async def send(self, raw):
+            line = json.loads(raw)
+            sent.append(line)
+            loop = asyncio.get_running_loop()
+            loop.call_soon(client._replies[line["n"]].set_result, {"op": "done"})
+            if line["op"] == "choice_open":
+                # Deliver the reply and then cancel before the request task can resume.
+                loop.call_soon(pending.cancel)
+
+    client._ws = Wire()
+    pending = asyncio.create_task(client.request_choice(choice))
+    try:
+        # If cancellation is swallowed, this would otherwise wait for an operator answer that never arrives.
+        done, _ = await asyncio.wait((pending,), timeout=1)
+        assert done and pending.cancelled()
+        assert [(line["op"], line["id"]) for line in sent] == [("choice_open", choice.id), ("choice_cancel", choice.id)]
+        assert client._choice_result is None and not client._replies
+    finally:
+        if not pending.done():
+            pending.cancel()
+        await asyncio.gather(pending, return_exceptions=True)
 
 
 async def test_first_valid_selection_is_bound_to_owner_and_request(tmp_path):
