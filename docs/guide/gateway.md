@@ -37,6 +37,9 @@ page at its own origin, so they need no extra setting.
   work on local files also need a workspace and let you choose shell permissions. You can add a **System prompt**
   with instructions for the bot. The prompt is fixed at creation; send your first message in the chat after creating
   the bot. Stopping a bot does not erase the visible conversation.
+  For ZettCode bots, **Shell access → Ask first** requires [approval in the terminal's `/inbox`](/guide/daemons#daemon-choices)
+  on the same broker. You cannot approve in the Gateway. An approved command runs once without a sandbox; without an
+  eligible listener, it is denied. The default stays **Sandboxed**, and **Restart** keeps the bot's saved shell level.
 - **Graph** still shows other sessions and their messages. Existing sessions and daemons are not automatically turned
   into bots, and remain available in the terminal.
 - **Pictures** can be attached to a ZettCode bot chat if its model reads images: up to four per message, 4 MiB each

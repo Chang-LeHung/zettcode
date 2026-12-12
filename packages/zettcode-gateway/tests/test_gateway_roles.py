@@ -80,14 +80,21 @@ def test_a_failed_daemon_start_does_not_register_a_role(setup):
     assert not (settings.directory / ROLE_FILE).exists()
 
 
-def test_role_uses_daemon_session_and_prompt_across_stop_restart_and_gateway_recreation(setup):
+@pytest.mark.parametrize("permission", [None, "ask"])
+def test_role_keeps_its_session_prompt_and_shell_level_across_stop_and_restart(setup, permission):
     settings, backend, form = setup
+    if permission is not None:
+        form["permission"] = permission
+    expected_permission = permission or "safe"
     with open_app(settings, backend) as client:
+        config = client.get("/api/config").json()
+        assert config["allow_full"] is False and "ask" in config["permissions"]
         response = client.post("/api/daemons", json=form | {"message": "First review"})
         assert response.status_code == 200, response.text
         thread = response.json()["thread"]
         session_id = thread["id"]
         assert (thread["name"], thread["kind"]) == ("Reviewer", "daemon")
+        assert thread["permission"] == backend.spawned[-1]["permission"] == expected_permission
         assert response.json()["first"]["ok"] is True
         assert backend.daemon_list[session_id].system_prompt == "Review changes."
         assert [entry["id"] for entry in client.get("/api/threads").json()["threads"]] == [session_id]
@@ -99,9 +106,11 @@ def test_role_uses_daemon_session_and_prompt_across_stop_restart_and_gateway_rec
         (stopped,) = client.get("/api/threads").json()["threads"]
         assert stopped["id"] == session_id and not stopped["online"]
         assert client.get(f"/api/threads/{session_id}?all=1").status_code == 200
-        restarted = client.post(f"/api/daemons/{session_id}/restart")
+        assert stopped["permission"] == expected_permission
+        restarted = client.post(f"/api/daemons/{session_id}/restart", json={"permission": "deny"})
         assert restarted.status_code == 200, restarted.text
         assert restarted.json()["thread"]["id"] == session_id
+        assert restarted.json()["thread"]["permission"] == backend.spawned[-1]["permission"] == expected_permission
         assert backend.spawned[-1]["resume"] == session_id
         assert backend.spawned[-1]["system_prompt"] == "Review changes."
         assert client.post(f"/api/daemons/{session_id}/stop").status_code == 200

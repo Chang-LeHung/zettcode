@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import "./dom-setup";
+import { createApp, nextTick } from "vue";
+import SpawnShell from "../src/components/spawn/SpawnShell.vue";
 import { applyTemplate, draft, resetDraft, rolePayload, vendorPayload } from "../src/stores/spawn";
 import type { SpawnForm } from "../src/types";
 
@@ -25,8 +27,31 @@ test("role creation sends standing responsibilities, not a first message or a re
   });
 });
 
+test("the native New form can opt into Ask first without changing its default or enabling Full", async (t) => {
+  Object.assign(globalThis, { Element: window.Element, SVGElement: window.SVGElement });
+  resetDraft({ name: input.name, workspace: input.workspace });
+  const host = document.createElement("div");
+  const app = createApp(SpawnShell);
+  app.mount(host);
+  t.after(() => { app.unmount(); resetDraft(); });
+
+  const group = host.querySelector('[role="radiogroup"]')!;
+  const option = (label: string) => Array.from(group.querySelectorAll("button")).find((button) => button.textContent?.trim() === label)!;
+  assert.equal(option("Sandboxed").getAttribute("aria-checked"), "true");
+  assert.equal(option("Full").disabled, true);
+  const ask = option("Ask first");
+  assert.equal(ask.disabled, false);
+  assert.equal(ask.type, "button");
+  ask.click();
+  await nextTick();
+  assert.equal(ask.getAttribute("aria-checked"), "true");
+  const hint = host.querySelector(`#${group.getAttribute("aria-describedby")}`);
+  assert.match(hint?.textContent ?? "", /\/inbox.*same broker.*not in the Gateway.*once without a sandbox.*it is denied/);
+  assert.equal(rolePayload(draft)?.permission, "ask");
+});
+
 test("vendor creation keeps native model, effort and permissions out of the payload", () => {
-  assert.deepEqual(vendorPayload(input, { provider: "claude", model: " sonnet ", permission: "read" }), {
+  assert.deepEqual(vendorPayload({ ...input, permission: "ask" }, { provider: "claude", model: " sonnet ", permission: "read" }), {
     provider: "claude",
     name: "Review lead",
     workspace: "/work/project",

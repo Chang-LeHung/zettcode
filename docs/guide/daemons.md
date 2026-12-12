@@ -133,8 +133,8 @@ change Claude's rules, or approve later calls. ZettCode sets no answer deadline.
 A native daemon reviews one command at a time, even if the model requests several in parallel. Each command needs
 its own answer. A request is denied if nobody is listening or the last listener disconnects. A new accepted message,
 even a `followup`, withdraws an outstanding choice and denies further shell approvals in that turn. The old turn must
-end before another starts. To restart a native `ask`
-daemon, use `/hub` or `zettcode daemon spawn --resume <id>` rather than the gateway.
+end before another starts. Restart a native `ask` daemon from `/hub` or with `zettcode daemon spawn --resume <id>`.
+For a ZettCode bot created in the [Gateway](/guide/gateway), the bot's **Restart** action also keeps its saved shell level.
 
 A direct protocol client with the broker token can see and answer these requests too. A selection is not proof that a
 human entered it.

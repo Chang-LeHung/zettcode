@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import "./dom-setup";
-import { deleteDaemon, restartNow, stopDaemon } from "../src/components/chat/threadActions";
+import { canRestart, deleteDaemon, restartNow, stopDaemon } from "../src/components/chat/threadActions";
+import { settings } from "../src/stores/config";
 import { loadCreatedBot, lobby, threadOf } from "../src/stores/threads";
 import { setLanguage } from "../src/i18n";
 import { closeSheet, sheets, toasts } from "../src/stores/ui";
@@ -14,6 +15,23 @@ const thread: Thread = {
 };
 
 const vendor: Thread = { ...thread, id: "vendor", kind: "external", provider: "codex" };
+
+test("a stopped native Ask daemon can restart under --no-full without a permission override", async (t) => {
+  const previous = settings.data;
+  settings.data = { version: "", roots: [], models: [], permissions: ["deny", "ask", "safe", "full"], allow_full: false };
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.after(() => { settings.data = previous; t.mock.timers.runAll(); });
+  const stopped: Thread = { ...thread, status: "dead", permission: "ask" };
+  assert.equal(canRestart(stopped), true);
+  assert.equal(canRestart({ ...stopped, permission: "full" }), false);
+  const calls: [string, string | undefined, BodyInit | null | undefined][] = [];
+  t.mock.method(globalThis, "fetch", async (url: string, init?: RequestInit) => {
+    calls.push([url, init?.method, init?.body]);
+    return new Response(JSON.stringify(url === "/api/threads" ? { threads: [] } : { thread: stopped }));
+  });
+  assert.equal(await restartNow(stopped), true);
+  assert.deepEqual(calls[0], ["/api/daemons/role/restart", "POST", "{}"]);
+});
 
 test("vendor lifecycle uses only vendor routes", async (t) => {
   t.mock.timers.enable({ apis: ["setTimeout"] });

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import pathlib
+from uuid import uuid4
 
 import pytest
 from zett_agent.messages import AssistantMessage, UserMessage
 
-from broker_helpers import Host, Inbox, client_for, eventually, session
+from broker_helpers import Host, Inbox, RawPeer, client_for, eventually, reason, session
+from zettcode.broker.choices import APPROVAL_OPTIONS
 from zettcode.engine.storage.store import SessionStore
 from zettcode.gateway.external_backend import ExternalBackend
 from zettcode.gateway.service import GatewayError
@@ -70,6 +72,31 @@ async def test_the_backend_registers_receives_and_replies(host, tmp_path):
         await eventually(lambda: inbox.messages)
         assert inbox.messages[0].text == "back"
         await sender.close()
+    finally:
+        await backend.close()
+
+
+async def test_a_gateway_stream_watch_is_not_an_inbox_for_shell_approvals(host, tmp_path):
+    backend = ExternalBackend(tmp_path / "gw")
+    await backend.start(lambda _: Receipt(True), lambda: None)
+    try:
+        owner = await RawPeer.connect(host.broker.port, token=host.token)
+        try:
+            assert (await owner.register(A, "Native daemon"))["op"] == "done"
+            backend.watch(A)
+            await eventually(lambda: any(line["count"] == 1 for line in owner.pushes("watched")))
+
+            answer = await owner.call(
+                "choice_open",
+                id=str(uuid4()),
+                title="Shell approval",
+                body="Command: echo hello",
+                options=APPROVAL_OPTIONS,
+                approval=True,
+            )
+            assert reason(answer) == "gone", answer
+        finally:
+            await owner.close()
     finally:
         await backend.close()
 

@@ -448,8 +448,8 @@ async def test_the_shell_level_defaults_to_safe_and_full_needs_the_command_line_
         await gateway.spawn({"workspace": work, "permission": "full"})
     assert (refused.value.status, refused.value.code) == (403, "forbidden")
     with pytest.raises(GatewayError) as unknown:
-        await gateway.spawn({"workspace": work, "permission": "ask"})
-    assert unknown.value.status == 400
+        await gateway.spawn({"workspace": work, "permission": "auto"})
+    assert (unknown.value.status, unknown.value.code) == (400, "invalid")
     assert len(backend.spawned) == 1
 
     allowed, other = await make(tmp_path, allow_full=True)
@@ -734,7 +734,7 @@ async def test_the_form_is_told_the_models_the_roots_and_whether_full_is_allowed
     assert [(model["name"], model["default"]) for model in config["models"]] == [("fast", True), ("deep", False)]
     assert config["models"][1]["efforts"] == ["low", "medium", "high"] and config["models"][1]["multimodal"]
     assert config["roots"] == [str((tmp_path / "work").resolve())]
-    assert config["allow_full"] is True and config["permissions"] == ["deny", "safe", "full"]
+    assert config["allow_full"] is True and config["permissions"] == ["deny", "ask", "safe", "full"]
 
 
 async def test_the_folder_picker_lists_the_roots_then_their_folders_and_never_leaves_them(tmp_path):
