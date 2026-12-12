@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
+from dataclasses import replace
 from os import environ
 from os import name as os_name
 from pathlib import Path
@@ -36,6 +37,7 @@ from zettcode.harness import (
 )
 
 from ._client import DenyClient
+from ._tools import TurnTools, tool_specs
 from .catalog import CODEX
 
 # Ordinary sandboxed shell/read tools are still available. These settings suppress other integrations;
@@ -217,6 +219,8 @@ class _Conversation(Conversation):
                 event = await asyncio.to_thread(self._client.next_turn_notification, turn_id)
                 if self._client.protocol_error.is_set():
                     raise HarnessUnavailable("connection", "Codex sent an unsupported or invalid message")
+                for tool_event in self._client.tool_events():
+                    yield tool_event
                 payload = event.payload
                 if event.method == "item/agentMessage/delta":
                     if (
@@ -271,6 +275,7 @@ class _Conversation(Conversation):
         except (CodexError, OSError, ValidationError) as error:
             raise HarnessUnavailable("connection", "Codex lost its stream before completing the turn") from error
         finally:
+            self._client.revoke_tools()
             self._active = False
             if not self._finished:
                 self._closed = True
@@ -284,6 +289,7 @@ class _Conversation(Conversation):
         if self._finished or self._closed or self._starting is None:
             return
         if self._interrupting is None:
+            self._client.revoke_tools()
             self._interrupting = asyncio.create_task(self._interrupt(self._starting))
         await asyncio.shield(self._interrupting)
 
@@ -319,6 +325,12 @@ class CodexHarness(Harness):
         overrides = (*_CONFIG, mcp_override)
         return DenyClient(CodexConfig(cwd=str(workspace), config_overrides=overrides, experimental_api=False))
 
+    def _runtime_client(self, workspace: Path, override: str, messaging: bool) -> DenyClient:
+        client = self._client(workspace, override)
+        if messaging:
+            client.config = replace(client.config, experimental_api=True)
+        return client
+
     @asynccontextmanager
     async def _connection(self, client: DenyClient) -> AsyncIterator[DenyClient]:
         starting = asyncio.create_task(asyncio.to_thread(client.start))
@@ -352,18 +364,22 @@ class CodexHarness(Harness):
             client.on_protocol_error = None
 
     @asynccontextmanager
-    async def _restricted_client(self, workspace: Path) -> AsyncIterator[DenyClient]:
+    async def _restricted_client(self, workspace: Path, *, messaging: bool = False) -> AsyncIterator[DenyClient]:
         # A separate threadless probe is needed because {} merges with lower layers. The runtime
         # reloads config on thread/start and thread/resume. Explicit flags prevent re-enabling known
         # servers in ordinary layers, but this is not isolation against concurrent config edits.
         async with AsyncExitStack() as stack:
-            client = await stack.enter_async_context(self._connection(self._client(workspace)))
+            client = await stack.enter_async_context(
+                self._connection(self._runtime_client(workspace, "mcp_servers={}", messaging))
+            )
             global_servers = await asyncio.to_thread(_read_restrictions, client, None)
             workspace_servers = await asyncio.to_thread(_read_restrictions, client, workspace)
             if global_servers or workspace_servers:
                 override = _disabled_servers(workspace_servers, global_servers)
                 await stack.aclose()
-                client = await stack.enter_async_context(self._connection(self._client(workspace, override)))
+                client = await stack.enter_async_context(
+                    self._connection(self._runtime_client(workspace, override, messaging))
+                )
                 names = global_servers.keys() | workspace_servers.keys()
                 for cwd in (None, workspace):
                     checked = await asyncio.to_thread(_read_restrictions, client, cwd)
@@ -376,13 +392,9 @@ class CodexHarness(Harness):
     async def open(self, options: OpenOptions) -> AsyncIterator[Conversation]:
         if not options.vendor_managed_tools:
             raise HarnessUnavailable("configuration", "Codex read-only still requires opt-in to vendor-managed tools")
-        if (
-            options.tools
-            or options.request_approval is not None
-            or options.operator_approval
-            or options.request_question is not None
-        ):
-            raise HarnessUnavailable("configuration", "This Codex adapter does not support host tools or interactions")
+        if options.request_approval is not None or options.operator_approval or options.request_question is not None:
+            raise HarnessUnavailable("configuration", "This Codex adapter does not support interactive host requests")
+        specs = tool_specs(options.tools)
         if options.resuming or options.has_turns or options.resume_handle is not None:
             if not options.resume_handle or not options.resume_handle.strip():
                 raise HarnessUnavailable("configuration", "No Codex resume handle; refusing to create a replacement")
@@ -404,9 +416,12 @@ class CodexHarness(Harness):
         async with AsyncExitStack() as stack:
 
             async def open_thread() -> tuple[DenyClient, ThreadStartResponse | ThreadResumeResponse]:
-                client = await stack.enter_async_context(self._restricted_client(workspace))
+                client = await stack.enter_async_context(self._restricted_client(workspace, messaging=bool(specs)))
                 if handle is None:
+                    if specs:
+                        params["dynamicTools"] = specs
                     return client, await asyncio.to_thread(client.thread_start, params)
+                # 0.174.0 restores dynamic definitions from the rollout; resume cannot register new ones.
                 return client, await asyncio.to_thread(client.thread_resume, handle, params)
 
             try:
@@ -440,6 +455,8 @@ class CodexHarness(Harness):
             if client.protocol_error.is_set():
                 raise HarnessUnavailable("connection", "Codex sent an unsupported or invalid message")
             client.thread_id = thread.id
+            if specs:
+                client.turn_tools = TurnTools(options.tools, asyncio.get_running_loop())
             conversation = _Conversation(client, thread.id, workspace)
             try:
                 yield conversation

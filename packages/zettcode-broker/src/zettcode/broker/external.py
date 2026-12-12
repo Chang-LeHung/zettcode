@@ -27,7 +27,7 @@ from .choices import Choice, ChoiceAnswer
 from .client import BrokerClient
 from .files import broker_dir, read_note
 from .models import Delivered, GroupDelivered, GroupInfo, Incoming, Receipt, SendError, SessionInfo
-from .protocol import KIND_EXTERNAL, KIND_ZETTCODE, VIA_AGENT, VIA_EXTERNAL, PeerInfo
+from .protocol import KIND_EXTERNAL, KIND_ZETTCODE, PROTOCOL_VERSION, VIA_AGENT, VIA_EXTERNAL, PeerInfo
 
 logger = logging.getLogger("zettcode.broker")
 
@@ -414,6 +414,7 @@ class ExternalPublisher:
         self.name = name
         self.directory = directory or broker_dir()
         self.timeout = timeout
+        self._version: int | None = None
         self._http: Any = None
 
     async def __aenter__(self) -> ExternalPublisher:
@@ -435,6 +436,7 @@ class ExternalPublisher:
         import httpx
 
         await self.close()
+        self._version = note.version
         self._http = httpx.AsyncClient(
             base_url=f"http://127.0.0.1:{note.port}",
             headers={"Authorization": f"Bearer {note.token}"},
@@ -456,24 +458,41 @@ class ExternalPublisher:
             SendError: The broker refused, or the connection failed. A connection that never opened is ``offline``;
                 one that ended while the message was being written is ``lost`` or ``timeout``.
         """
+        if mode not in (MODE_STEER, MODE_FOLLOWUP):
+            raise ValueError("mode is 'steer' or 'followup'")
+        body = await self._post("/messages", {"to": to, "text": text, "from": {"name": self.name}, "mode": mode})
+        return BrokerClient._delivered(body)
+
+    def require_current_protocol(self) -> None:
+        """Refuse version-sensitive owner operations against a broker from another release."""
+        if self._http is None:
+            raise ExternalNotConnected("ExternalPublisher is not connected")
+        if self._version != PROTOCOL_VERSION:
+            raise SendError(
+                "protocol", f"the broker speaks protocol {self._version}, not {PROTOCOL_VERSION}; restart it"
+            )
+
+    async def remove_group_member(self, group: str, session_id: str) -> None:
+        """Remove an exact member ID as the owner, even if its WebSocket has disconnected."""
+        self.require_current_protocol()
+        await self._post("/groups", {"action": "remove", "name": group, "members": [session_id], "exact": True})
+
+    async def _post(self, path: str, payload: dict[str, Any]) -> dict[str, Any]:
         http = self._http
         if http is None:
             raise ExternalNotConnected("ExternalPublisher is not connected")
-        if mode not in (MODE_STEER, MODE_FOLLOWUP):
-            raise ValueError("mode is 'steer' or 'followup'")
         try:
-            response = await http.post(
-                "/messages",
-                json={"to": to, "text": text, "from": {"name": self.name}, "mode": mode},
-            )
+            response = await http.post(path, json=payload)
         except Exception as error:  # noqa: BLE001 - httpx's exception hierarchy is wide; map the useful ones
             import httpx
 
             if isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout)):
                 raise SendError("offline", "no broker answered") from None
             if isinstance(error, httpx.TimeoutException):
-                raise SendError("timeout", "the broker did not answer in time; the message may have arrived") from None
-            raise SendError("lost", f"the broker could not be reached ({type(error).__name__})") from None
+                suffix = "; the message may have arrived" if path == "/messages" else ""
+                raise SendError("timeout", f"the broker did not answer in time{suffix}") from None
+            suffix = "; delivery was not confirmed" if path == "/messages" else ""
+            raise SendError("lost", f"the connection to the broker failed ({type(error).__name__}){suffix}") from None
         try:
             body = response.json()
         except ValueError:
@@ -483,11 +502,7 @@ class ExternalPublisher:
             if isinstance(refusal, dict) and isinstance(refusal.get("reason"), str):
                 raise SendError(refusal["reason"], str(refusal.get("message", "")))
             raise SendError("internal", f"the broker answered {response.status_code}")
-        to_info = PeerInfo.from_wire(body.get("to"))
-        if to_info is None:
-            raise SendError("internal", "the broker's answer did not say who took the message")
-        disposition = body.get("disposition")
-        return Delivered(to_info, disposition if isinstance(disposition, str) else "")
+        return body
 
 
 __all__ = [

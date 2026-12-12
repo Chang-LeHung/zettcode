@@ -99,11 +99,16 @@ Codex daemon 支持 macOS 和 Linux。Windows 还不能保证停止 daemon 时�
 沿用[终端 Codex](./models#use-codex-in-the-terminal)的凭据。不传 `--model` 时用 Codex 的默认模型；
 要指定模型，请传不带 `codex:` 前缀的模型 ID。`read-only` 是默认且唯一的模式：允许沙箱内普通读取，
 不允许写入、沙箱内联网或权限升级。它不是 Claude Code 的 Auto，也不是 ZettCode 的 `deny`。
-Codex daemon 通过 broker 接收并回复文本，但不会获得主动发送 broker 消息的工具或收件箱审批能力。
-`followup` 会排队；`steer` 会先中断当前轮，待其结束后再处理新消息。
+Codex daemon 通过 broker 接收文本，在一对一聊天里照常回复。`followup` 会排队；`steer` 会先中断当前轮，
+待其结束后再处理新消息。
+
+你也可以让新建的 Codex daemon 主动向 `@session` 或 `#group` 发消息。它以自己的会话身份调用 `list_sessions`、
+`list_groups` 和 `send_message`。群发前，先通过网关或已有成员把它加入群；它只能向自己所在的群发消息。
+普通的最终回复不会广播到群。这三个工具不授予管理群、收件箱审批或沙箱内联网的权限。
 
 在 `/hub` 的 **Daemons** 页选中 Codex daemon，按 `h` 可查看本地历史，不会启动 Codex。停止后恢复会保留
 本地 ID；已有消息时会恢复原 Codex 线程，找不到线程会报错，不会新开对话。从未收到消息则没有厂商历史需要恢复。
+在主动消息功能上线前就已经使用过的线程，仍会原样恢复，不会补加发消息工具；要用这三个工具，请启动新的 daemon。
 
 ### 在收件箱里询问实时选项 {#daemon-choices}
 

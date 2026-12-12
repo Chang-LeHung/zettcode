@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from openai_codex.types import JsonObject
 
+from ._tools import refused
+
 _REFUSAL = "This Codex connection does not support client-side requests of this type."
 
 
@@ -20,6 +22,6 @@ def refusal(method: str) -> JsonObject | None:
     if method == "item/tool/requestUserInput":
         return {"answers": {}}
     if method == "item/tool/call":
-        return {"errorMessage": _REFUSAL}
+        return refused(_REFUSAL)
     # Includes account/chatgptAuthTokens/refresh and attestation/generate: no credentials or attestations.
     return None

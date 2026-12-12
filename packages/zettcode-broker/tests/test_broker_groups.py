@@ -117,6 +117,20 @@ async def test_members_come_and_go_and_an_empty_group_is_deleted(trio):
     assert again.value.reason == "invalid"
 
 
+async def test_owner_removal_uses_the_exact_offline_member_id_before_live_aliases(trio):
+    hub, a, b, c = trio
+    group(hub, a, "create", "team", B, C)
+    hub.release(b.session)
+    hub.hear(c.session, {"op": "session", "n": 2, "session_id": C, "title": B})
+    assert hub.roster.resolve(B).session_id == C
+    request = {"action": "remove", "name": "team", "members": [B], "exact": True}
+    with pytest.raises(Refused):
+        hub.manage_group(a.session.key, request)
+    for _ in range(2):
+        hub.manage_group(None, request)
+        assert hub.store.group("team")["members"] == [A, C]
+
+
 async def test_a_group_may_be_named_in_any_language_but_not_with_spaces_or_marks(trio):
     hub, a, *_ = trio
 
@@ -179,6 +193,20 @@ async def test_a_member_that_refuses_is_reported_and_the_rest_still_get_it(trio)
     assert [d["to"]["handle"] for d in reply["delivered"]] == ["charlie"]
     assert [f["handle"] for f in reply["failed"]] == ["bravo"]
     assert hub.history(a.session.key, {"group": "team"})["messages"][0]["status"] == "partial"
+
+
+async def test_group_without_confirmed_delivery_reports_timeout_over_rejection():
+    hub = Hub(ack_timeout=0.05)
+    sender, rejected, timed_out = Line(hub, A, "alpha"), Line(hub, B, "bravo"), Line(hub, C, "charlie")
+    group(hub, sender, "create", "team", B, C)
+    pending = asyncio.create_task(hub.send(sender.session.key, {"group": "team", "text": "one send"}))
+    while (line := await rejected.session.outbox.get())["op"] != "deliver":
+        pass
+    hub.hear(rejected.session, {"op": "ack", "id": line["id"], "accepted": False, "reason": "not taking it"})
+    with pytest.raises(Refused, match="no delivery was confirmed") as refused:
+        await pending
+    assert refused.value.reason == "timeout"
+    assert len(timed_out.pushed("deliver")) == 1
 
 
 async def test_to_and_group_together_are_refused(trio):

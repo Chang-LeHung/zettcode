@@ -5,11 +5,22 @@ from __future__ import annotations
 import asyncio
 import sys
 from dataclasses import replace
-from unittest.mock import Mock
+from unittest.mock import AsyncMock, Mock
 
 import pytest
 
-from zettcode.harness import AssistantText, HarnessUnavailable, Image, OpenOptions, Prompt, Tool, TurnEnd
+from zettcode.harness import (
+    AssistantText,
+    HarnessUnavailable,
+    Image,
+    OpenOptions,
+    Prompt,
+    Tool,
+    ToolCall,
+    ToolOutcome,
+    ToolResult,
+    TurnEnd,
+)
 from zettcode.harness_codex.lifecycle import CodexHarness
 
 _SERVER = """
@@ -38,6 +49,36 @@ def completed(status, *, wrong_thread=False):
     emit({"method": "turn/completed", "params": {"threadId": "other" if wrong_thread else thread_id, "turn": turn}})
 
 
+def check_host_tools():
+    params = {"threadId": thread_id, "turnId": turn_id, "tool": "send_message", "callId": "call-1",
+              "arguments": {"to": "@peer", "message": "nonce"}}
+    if mode == "tools-malformed":
+        emit({"id": None, "method": "item/tool/call", "params": params})
+        assert not sys.stdin.readline()
+        return
+    if mode in ("tools-interrupt", "tools-terminal"):
+        emit({"id": 1, "method": "item/tool/call", "params": params})
+        response = json.loads(sys.stdin.readline())
+        if mode == "tools-interrupt":
+            # The interrupt RPC and revoked tool reply can arrive in either order.
+            other = json.loads(sys.stdin.readline())
+            interrupt, response = (response, other) if "method" in response else (other, response)
+            assert interrupt["method"] == "turn/interrupt", interrupt
+            emit({"id": interrupt["id"], "result": {}})
+        assert response["id"] == 1 and response["result"]["success"] is False, response
+        return
+    cases = [
+        ({"threadId": "wrong"}, False), ({"turnId": "wrong"}, False), ({"tool": "manage_group"}, False),
+        ({"namespace": "other"}, False), ({"arguments": {"from": "wrong"}}, False), ({}, True), ({}, False),
+    ]
+    for ident, (change, success) in enumerate(cases):
+        emit({"id": ident, "method": "item/tool/call", "params": {**params, **change}})
+        result = json.loads(sys.stdin.readline())
+        assert result["id"] == ident and result["result"]["success"] is success, result
+        assert result["result"]["contentItems"] == [{"type": "inputText", "text": "accepted" if success else
+            "Unknown, duplicate, invalid, or inactive host tool call."}], result
+
+
 def check_refusals():
     # Response shapes from `codex app-server generate-json-schema --experimental` (0.174.0).
     cases = {
@@ -48,7 +89,8 @@ def check_refusals():
         "applyPatchApproval": {"decision": "abort"},
         "item/tool/requestUserInput": {"answers": {}},
         "mcpServer/elicitation/request": {"action": "decline"},
-        "item/tool/call": {"errorMessage": "This Codex connection does not support client-side requests of this type."},
+        "item/tool/call": {"success": False, "contentItems": [{"type": "inputText", "text":
+            "This Codex connection does not support client-side requests of this type."}]},
     }
     for ident, (method, expected) in enumerate(cases.items()):
         emit({"id": ident, "method": method, "params": {"untrusted": "accept"}})
@@ -61,7 +103,7 @@ for line in sys.stdin:
     params = request.get("params", {})
     method = request["method"]
     if method == "initialize":
-        assert params["capabilities"] == {"experimentalApi": False}
+        assert params["capabilities"] == {"experimentalApi": mode.startswith("tools-")}
         reply({"userAgent": "codex/0.174.0"})
     elif method == "initialized":
         pass
@@ -96,12 +138,16 @@ for line in sys.stdin:
         if mode.startswith("mcp-"):
             assert mode in ("mcp-start", "mcp-resume"), request
             assert mcp_override == 'mcp_servers={"mcp.user"={enabled=false}}', mcp_override
-        resuming = mode in ("resume", "missing", "wrong-id", "mcp-resume")
+        resuming = mode in ("resume", "missing", "wrong-id", "mcp-resume", "tools-resume", "legacy-resume")
         assert method == ("thread/resume" if resuming else "thread/start"), request
         expected = {"cwd": cwd, "sandbox": "read-only", "approvalPolicy": "never", "approvalsReviewer": "user",
                     "model": "opening-model", "developerInstructions": "extra instructions"}
         if resuming:
             expected["threadId"] = thread_id
+        elif mode.startswith("tools-"):
+            expected["dynamicTools"] = [{"type": "function", "name": name, "description": "test",
+                "inputSchema": {"type": "object", "additionalProperties": False}}
+                for name in ("list_sessions", "list_groups", "send_message")]
         assert params == expected, request
         if mode == "missing":
             emit({"id": request["id"], "error": {"code": -32600, "message": "no rollout found"}})
@@ -137,7 +183,19 @@ for line in sys.stdin:
         # Buffer a delta before the reply.
         emit({"method": "item/agentMessage/delta", "params": {"threadId": thread_id, "turnId": turn_id,
               "itemId": "message", "delta": "mock answer"}})
-        reply({"turn": {"id": turn_id, "items": [], "status": "inProgress"}})
+        status = "completed" if mode == "tools-terminal" else "inProgress"
+        reply({"turn": {"id": turn_id, "items": [], "status": status}})
+        if mode.startswith("tools-"):
+            check_host_tools()
+            if mode == "tools-malformed":
+                break
+            if mode == "tools-interrupt":
+                completed("interrupted")
+                continue
+        elif mode == "legacy-resume":
+            emit({"id": 123, "method": "item/tool/call", "params": {"threadId": thread_id,
+                  "turnId": turn_id, "tool": "send_message", "callId": "legacy", "arguments": {}}})
+            assert json.loads(sys.stdin.readline())["result"]["success"] is False
         if mode in ("account/chatgptAuthTokens/refresh", "attestation/generate", "future/requestApproval"):
             emit({"id": "server-request", "method": mode, "params": {}})
             assert not sys.stdin.readline(), "the client must disconnect, not send success"
@@ -382,6 +440,68 @@ async def test_unsupported_options_fail_before_start(opening, changes, monkeypat
             pytest.fail("unexpectedly opened a conversation")
     assert error.value.kind == "configuration"
     factory.assert_not_called()
+
+
+@pytest.mark.parametrize("mode", ["tools-start", "tools-resume", "legacy-resume", "tools-terminal"])
+async def test_daemon_tools_are_exactly_scoped_and_not_replayed(opening, mode):
+    callback = AsyncMock(return_value=ToolResult("accepted"))
+    tools = tuple(Tool(name, "test", {}, callback) for name in ("list_sessions", "list_groups", "send_message"))
+    if mode.endswith("resume"):
+        opening = replace(opening, resuming=True, has_turns=True, resume_handle="vendor-thread")
+    if mode != "legacy-resume":
+        opening = replace(opening, tools=tools)
+    async with _FakeServerHarness(mode).open(opening) as conversation:
+        assert conversation.resume_handle == "vendor-thread"
+        events = [event async for event in conversation.turn(Prompt("mock prompt"))]
+    if mode in ("legacy-resume", "tools-terminal"):
+        callback.assert_not_awaited()
+    else:
+        args = {"to": "@peer", "message": "nonce"}
+        callback.assert_awaited_once_with(args)
+        assert [event for event in events if isinstance(event, (ToolCall, ToolOutcome))] == [
+            ToolCall("call-1", "send_message", args),
+            ToolOutcome("call-1", "accepted"),
+        ]
+    assert events[-1] == TurnEnd("mock answer")
+
+
+async def test_malformed_tool_envelope_never_dispatches(opening):
+    callback = AsyncMock(return_value=ToolResult("accepted"))
+    tools = tuple(Tool(name, "test", {}, callback) for name in ("list_sessions", "list_groups", "send_message"))
+    async with _FakeServerHarness("tools-malformed").open(replace(opening, tools=tools)) as conversation:
+        with pytest.raises(HarnessUnavailable):
+            _ = [event async for event in conversation.turn(Prompt("mock prompt"))]
+    callback.assert_not_awaited()
+
+
+async def test_interrupt_revokes_pending_host_tool(opening):
+    started, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def callback(_args):
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+
+    tools = tuple(Tool(name, "test", {}, callback) for name in ("list_sessions", "list_groups", "send_message"))
+    async with _FakeServerHarness("tools-interrupt").open(replace(opening, tools=tools)) as conversation:
+
+        async def read_turn():
+            return [event async for event in conversation.turn(Prompt("mock prompt"))]
+
+        turn = asyncio.create_task(read_turn())
+        try:
+            await asyncio.wait_for(started.wait(), 3)
+            await asyncio.wait_for(conversation.interrupt(), 3)
+            events = await asyncio.wait_for(turn, 3)
+        finally:
+            turn.cancel()
+            await asyncio.gather(turn, return_exceptions=True)
+        assert cancelled.is_set()
+        assert any(isinstance(event, ToolCall) for event in events)
+        assert not any(isinstance(event, ToolOutcome) for event in events)
+        assert events[-1] == TurnEnd("mock answer", interrupted=True)
 
 
 async def test_refuses_images_before_submitting_a_turn(opening):

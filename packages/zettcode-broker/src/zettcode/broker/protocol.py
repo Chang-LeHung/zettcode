@@ -79,6 +79,8 @@ change any group; and a session may ``observe`` every message that passes. These
 walls against a local program that can read the note (and so the token): that is the same process owner, who could read
 the sessions' own stores. A group fans a message out to every other member, so one message becomes N-1; what keeps that
 from growing is the hop limit and the rule, in the tool's prompt, to answer only when an answer is needed.
+For temporary publishers, an owner ``POST /groups`` with ``action: "remove"`` and ``exact: true`` treats
+``members`` as exact IDs (no alias lookup, even if an ID is absent). This also works after disconnection.
 
 Compatibility. :data:`PROTOCOL_VERSION` changes whenever anything here changes meaning; a broker speaks one version,
 and a session that finds another one ends an older broker or waits for a newer one (see :mod:`.client`). Within a
@@ -108,7 +110,8 @@ from zettcode.wire import HARNESS_ZETTCODE, VIA_AGENT, VIA_EXTERNAL, VIA_USER, I
 
 from .text import clean_text, clean_title
 
-#: Bumped whenever this protocol changes meaning. 12: live questions can take multiple indices;
+#: Bumped whenever this protocol changes meaning. 13: owner group removal can require exact IDs;
+#: 12: live questions can take multiple indices;
 #: 11: live questions and approvals; 10: a registered external sender can carry forward the hop count.
 #: 9: a one-to-one message may carry pictures (``images`` on a send and
 #: on a ``deliver``, with a longer line for the ``deliver``); 8: group chats (``group`` on a send, the ``groups`` line,
@@ -116,7 +119,7 @@ from .text import clean_text, clean_title
 #: the persistent ``/history``, and observers (``observe``, the ``traffic`` line); 7: a message says whether a busy recipient should steer its running
 #: request with it or wait behind that request (``mode``, default steer); 6 was the HTTP server and its WebSocket per
 #: session, 5 lines of JSON on a TCP socket.
-PROTOCOL_VERSION = 12
+PROTOCOL_VERSION = 13
 
 #: The longest message, in characters. Longer than anyone types, shorter than a paste of a file.
 MAX_TEXT = 32_000

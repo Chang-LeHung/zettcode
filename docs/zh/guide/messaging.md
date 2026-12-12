@@ -59,7 +59,23 @@ shell 什么都不发。这次调用在对话里是单独一行，显示收件�
 
 ## 从脚本发消息
 
-broker 监听 `127.0.0.1`，端口和令牌在 `~/.zettcode/broker/broker.json`。读到这个文件的进程就能列出会话、发消息：
+本机已经启动 broker 时，可以直接发消息，不必启动 agent：
+
+```sh
+zettcode message send --to @fix-the-parser --text '构建失败了。'
+zettcode message send --group '#release' --text '构建已通过。' --mode followup
+```
+
+发送者显示为外部来源 **ZettCode CLI**，不是 Codex 或其他已有会话，命令也没有 `--from`。默认用 `followup` 排队；
+要打断或改变接收者正在做的事，用 `--mode steer`。群发使用本机 broker 的所有者凭据，以临时 CLI 身份加入已有的群，
+发一条消息后清除该成员身份。不创建群，也不执行收到的任务。
+
+命令输出一条 JSON 回执。退出码 `0` 表示至少一位接收者接下了消息，不代表模型已经回答；群发会分别列出
+`delivered` 和 `failed`。broker 拒绝或发送失败时退出码为 `1`，`error.reason` 给出原因。若发送成功但清理成员身份失败，
+回执会附带 `cleanup_warning`，不要为清理而重发。断线或超时可能导致发送结果无法确认。如果 CLI 被强制杀死或清理时
+broker 下线，可能需要手动移除临时成员。
+
+broker 监听 `127.0.0.1`，端口和令牌在 `~/.zettcode/broker/broker.json`。持有该凭据的程序也可以直接调用 HTTP API：
 
 ```sh
 PORT=$(python -c "import json,os;print(json.load(open(os.path.expanduser('~/.zettcode/broker/broker.json')))['port'])")

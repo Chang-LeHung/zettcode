@@ -481,6 +481,7 @@ Several sessions on one machine talk through a background broker (`packages/zett
 | B22 | A message for a session whose inbox is full is kept, not refused: the recipient says `busy` in its ack, the broker writes the message into its database (`held`, at most 500 per session and 20,000 in all, never one with pictures) and one task per session offers it again, oldest first, with a growing pause, until it is taken; a message behind a held one waits behind it, so order is kept; a session that leaves keeps its held messages for when it registers again, also after a broker restart; any other refusal is final and nothing is held; the history row says `held` until it is delivered. | done | `test_broker_held.py` (all); `test_broker_server.py::test_a_session_with_too_many_messages_waiting_for_an_answer_has_the_rest_held_not_queued_for_ever` |
 | B19 | A session reads only its own history: a one-to-one history holds only the messages the asker sent or received, a group's only for a member. The store never stops a message: one that fails to write loses the record, not the send, and the broker with an unusable file remembers in memory only. Replaying the past (`/timeline`) reads the store and sends nothing. The boundary is the token: a request without a session key is the owner, and a session may observe all traffic; this is stated in `protocol.py`, not enforced. | done | `test_broker_groups.py::test_the_history_between_two_is_theirs_alone`, `test_a_store_that_fails_loses_the_record_not_the_message`, `test_the_timeline_returns_a_window_of_the_past_oldest_first`, `test_messages_and_groups_survive_the_store_being_reopened`, `test_gateway_app.py::test_the_timeline_passes_a_window_to_the_broker_and_never_sends_anything` |
 | B23 | The broker's optional `harness` describes the program running a session, not its authorization `kind`. Missing harnesses read as `zettcode`. A Claude Code harness survives status changes and travels with the peer through the live graph, delivery, and persisted history. | done | `test_broker_protocol.py::test_harness_is_optional_and_independent_of_kind`, `test_external.py::test_a_claude_harness_survives_status_relay_and_history_without_changing_permissions`, `test_broker_groups.py::test_messages_and_groups_survive_the_store_being_reopened` |
+| B24 | The CLI sends as its own external identity. A group send registers a temporary publisher, joins through the broker owner and cleans up by exact ID, even after disconnect or ordinary cancellation. Cleanup never resolves aliases and cannot turn an acknowledged delivery into a failed send. A broker of an older protocol is not used for this operation. | done | `test_message_cli.py`, `test_broker_groups.py::test_owner_removal_uses_the_exact_offline_member_id_before_live_aliases`, `test_broker_groups.py::test_group_without_confirmed_delivery_reports_timeout_over_rejection` |
 
 ## The HTTP server
 
@@ -556,8 +557,18 @@ The default Codex harness registration loads only metadata. Its catalog uses the
 only requests `model/list`; an unsolicited server request aborts the probe. The terminal selects a discovered
 `codex:<model>` and saves its vendor handle separately. The daemon's only mode is `read-only`, including by default.
 Both routes opt in to vendor-managed read-only tools with sandbox network access off and no escalation. That is
-**not** no-tools, workspace-only reads, or a sandbox for the App Server process itself. There are no host tools,
-interactive approvals/questions, or image prompts.
+**not** no-tools, workspace-only reads, or a sandbox for the App Server process itself. Neither route offers
+interactive approvals/questions or image prompts. Foreground Codex has no host tools.
+
+Only a new daemon thread registers `list_sessions`, `list_groups`, and `send_message` through App Server stdio.
+0.174.0 restores the definitions from its rollout; the local daemon journal binds the callback opt-in to the same
+saved handle. A pre-feature thread resumes without host tools, never with a replacement thread. The callback checks
+thread and turn before dispatch, rejects replayed call IDs, and is revoked on interrupt, terminal event or close.
+The three callbacks use the daemon's existing broker session and the incoming hop count; they do not expose group
+management or an MCP endpoint. The host does not pass the broker credential in launch arguments, environment, or
+protocol/tool payloads. This is not filesystem read isolation: the existing Codex sandbox does not hide same-user
+files such as the broker's discovery file. See `test_lifecycle.py::test_daemon_tools_are_exactly_scoped_and_not_replayed`
+and `test_codex_e2e.py::test_cli_detached_codex_daemon_interrupt_stop_and_resume`.
 
 The adapter checks integration config before opening, checks the returned thread policy and workspace, and sends
 read-only/no-escalation policy on every turn. The pinned 0.174.0 App Server merges MCP tables; an empty override
