@@ -394,6 +394,59 @@ def test_external_claim_refuses_a_removed_or_superseded_companion(options, remov
     assert current is None if remove else current.permission_revision == "newer"
 
 
+@pytest.mark.parametrize("accepted", [True, False])
+async def test_external_daemon_restores_effort_before_accepting_messages(options, monkeypatch, accepted):
+    class EffortHarness(ClaudeHarness):
+        capabilities = replace(ClaudeHarness.capabilities, select_effort=True)
+
+    class EffortConversation(ClaudeConversation):
+        @property
+        def confirmed_effort(self):
+            return "high" if accepted else "low"
+
+    harness = EffortHarness()
+    session = replace(options, session=SESSION_ID, model=None, effort=None)
+    daemon = external.ExternalDaemon(session, SESSION_ID, harness)
+    daemon.history.initialize(SESSION_ID, harness.id, "sonnet")
+    daemon.history.set_resume_handle(SESSION_ID)
+    daemon.history.set_effort("high")
+    number = daemon.history.begin(Prompt("prior prompt"), sender="peer", via=VIA_USER, group=None)
+    daemon.history.append(number, "end", text="previous reply")
+    # A previous owner could finish writing its journal but fail to update this descriptor.
+    daemon.record.save(replace(daemon.initial, pid=0, model="opus", effort="low", status="idle", token="previous"))
+    before = daemon.history.path.read_bytes()
+
+    @asynccontextmanager
+    async def open_harness(opening):
+        assert (opening.resume_handle, opening.has_turns, opening.model, opening.effort) == (
+            SESSION_ID,
+            True,
+            "sonnet",
+            "high",
+        )
+        assert not daemon.take(_message("before confirmation")).accepted
+        yield EffortConversation(AsyncMock(), SESSION_ID)
+
+    async def work(_conversation):
+        assert daemon.accepting
+        assert daemon.record.state.effort == "high"
+        daemon.stopping.set()
+
+    monkeypatch.setattr(harness, "open", open_harness)
+    monkeypatch.setattr(external, "ExternalDaemon", lambda *_: daemon)
+    monkeypatch.setattr(external, "_stop_on_signals", lambda _: None)
+    monkeypatch.setattr(daemon.broker, "connect", AsyncMock())
+    monkeypatch.setattr(daemon.broker, "close", AsyncMock())
+    monkeypatch.setattr(daemon, "work", work)
+    assert await external.serve_external(session, harness) == (0 if accepted else EXIT_UNUSABLE)
+    assert daemon.accepting == accepted
+    assert daemon.history.resume_handle() == SESSION_ID and daemon.history.effort() == "high"
+    assert [event.payload["text"] for event in daemon.history.events() if event.kind == "user"] == ["prior prompt"]
+    assert State.load(daemon.record.folder).effort == ("high" if accepted else "low")
+    if not accepted:
+        assert daemon.history.path.read_bytes() == before
+
+
 async def test_sdk_connect_failure_does_not_accept_messages(options, monkeypatch):
     harness = ClaudeHarness()
     daemon = external.ExternalDaemon(options, SESSION_ID, harness)

@@ -59,8 +59,8 @@ class DaemonCompanions(Companions):
             try:
                 self.daemons.start(
                     Path(state.workspace),
-                    model=state.model,
-                    effort=state.effort,
+                    model=state.model if state.harness == HARNESS_ZETTCODE else None,
+                    effort=state.effort if state.harness == HARNESS_ZETTCODE else None,
                     resume=state.session_id,
                     harness=state.harness,
                     name=state.name,

@@ -110,6 +110,9 @@ Codex daemon 通过 broker 接收文本，在一对一聊天里照常回复。`f
 本地 ID；已有消息时会恢复原 Codex 线程，找不到线程会报错，不会新开对话。从未收到消息则没有厂商历史需要恢复。
 在主动消息功能上线前就已经使用过的线程，仍会原样恢复，不会补加发消息工具；要用这三个工具，请启动新的 daemon。
 
+同时指定 `--model` 和 `--effort`，可以选择 Codex 模型目录支持的档位。要改档位，停止后用新的 `--effort` 恢复；
+Codex 确认该档位之后，daemon 才会接收消息。
+
 ### 在收件箱里询问实时选项 {#daemon-choices}
 
 ZettCode daemon 调用 `ask_user`，或 Claude Code daemon 调用内置的 `AskUserQuestion` 时，可以在连接到同一会话 broker

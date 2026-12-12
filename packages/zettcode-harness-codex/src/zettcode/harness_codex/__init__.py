@@ -4,9 +4,35 @@ from __future__ import annotations
 
 import asyncio
 from pathlib import Path
+from typing import TYPE_CHECKING
 from unicodedata import category
 
 from zettcode.harness import HarnessModel
+
+if TYPE_CHECKING:
+    from openai_codex.client import CodexClient
+    from openai_codex.generated.v2_all import Model
+
+
+async def _model_pages(client: CodexClient, provider: str | None = None) -> tuple[Model, ...]:
+    from openai_codex import CodexError
+    from openai_codex.types import JsonObject, ModelListResponse
+
+    models: list[Model] = []
+    cursors: set[str] = set()
+    params: JsonObject = {"includeHidden": False}
+    if provider is not None:
+        params["modelProvider"] = provider
+    while True:
+        page = await asyncio.to_thread(client.request, "model/list", params, response_model=ModelListResponse)
+        models.extend(page.data)
+        cursor = page.next_cursor
+        if cursor is None:
+            return tuple(models)
+        if cursor in cursors:
+            raise CodexError("Codex model discovery repeated a pagination cursor")
+        cursors.add(cursor)
+        params = {**params, "cursor": cursor}
 
 
 async def discover_models(workspace: Path) -> tuple[HarnessModel, ...]:
@@ -15,7 +41,7 @@ async def discover_models(workspace: Path) -> tuple[HarnessModel, ...]:
     # cannot override the SDK's default handler, which accepts shell/file approvals.
     from openai_codex import CodexConfig, CodexError
     from openai_codex.client import CodexClient
-    from openai_codex.types import JsonObject, ModelListResponse
+    from openai_codex.types import JsonObject
 
     def refuse_request(_method: str, _params: JsonObject | None) -> JsonObject:
         # No server-initiated interaction is expected during catalog discovery.
@@ -41,29 +67,19 @@ async def discover_models(workspace: Path) -> tuple[HarnessModel, ...]:
         await asyncio.shield(start)
         await asyncio.to_thread(client.initialize)
         models: dict[str, HarnessModel] = {}
-        cursors: set[str] = set()
-        params: JsonObject = {"includeHidden": False}
-        while True:
-            page = await asyncio.to_thread(client.request, "model/list", params, response_model=ModelListResponse)
-            for model in page.data:
-                if (
-                    model.hidden
-                    or not model.id
-                    or ":" in model.id
-                    or any(char.isspace() or category(char).startswith("C") for char in model.id)
-                ):
-                    continue
-                label = model.display_name.strip()
-                if not label or any(category(char).startswith("C") for char in model.display_name):
-                    label = model.id
-                models.setdefault(model.id, HarnessModel(model.id, label))
-            cursor = page.next_cursor
-            if cursor is None:
-                return tuple(models.values())
-            if cursor in cursors:
-                raise CodexError("Codex model discovery repeated a pagination cursor")
-            cursors.add(cursor)
-            params = {"includeHidden": False, "cursor": cursor}
+        for model in await _model_pages(client):
+            if (
+                model.hidden
+                or not model.id
+                or ":" in model.id
+                or any(char.isspace() or category(char).startswith("C") for char in model.id)
+            ):
+                continue
+            label = model.display_name.strip()
+            if not label or any(category(char).startswith("C") for char in model.display_name):
+                label = model.id
+            models.setdefault(model.id, HarnessModel(model.id, label))
+        return tuple(models.values())
     finally:
         # If cancelled during startup, reap the launched runtime rather than racing start().
         try:

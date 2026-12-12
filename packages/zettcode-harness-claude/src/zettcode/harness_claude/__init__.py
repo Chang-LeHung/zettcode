@@ -315,6 +315,10 @@ class ClaudeHarness(Harness):
 
     @asynccontextmanager
     async def open(self, options: OpenOptions) -> AsyncIterator[Conversation]:
+        if options.effort is not None:
+            raise HarnessUnavailable(
+                "configuration", "Claude Code cannot confirm effort without changing model context"
+            )
         # Pre-adapter daemon records used the host UUID on the Claude side, too. Claude also does not
         # create a transcript for a daemon that was opened and stopped without sending a prompt.
         session_id = options.resume_handle if options.resume_handle is not None else options.session_id

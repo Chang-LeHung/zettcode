@@ -7,7 +7,14 @@ from . import discover_models
 CODEX = HarnessDescriptor(
     "codex",
     "Codex (read-only)",
-    Capabilities(resume=True, select_model=True, interrupt_timeout=5.0, daemon_read_only=True, daemon_messaging=True),
+    Capabilities(
+        resume=True,
+        select_model=True,
+        interrupt_timeout=5.0,
+        daemon_read_only=True,
+        daemon_messaging=True,
+        select_effort=True,
+    ),
 )
 
 
