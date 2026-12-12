@@ -188,7 +188,6 @@ export const ZH: Record<string, string> = {
   "Give this bot instructions to follow throughout its conversation. Leave blank for no extra instructions, and send your first message in the chat after creating the bot.": "填写机器人在整个会话中应遵循的指令。留空则不添加额外指令。创建机器人后，再到会话中发送第一条消息。",
   "Enter text, not just spaces.": "请输入文字，不能只输入空白。",
   "Create a bot with full access?": "以完全访问权限创建机器人？",
-  "A bot never asks anyone to approve a command.": "机器人不会请求任何人批准命令。",
   "Choose a conversation on the left, or create a bot.": "在左侧选择一个会话，或新建机器人。",
   "New bot": "新建机器人",
   "Loading chats…": "正在加载会话…",
@@ -485,6 +484,9 @@ export const ZH: Record<string, string> = {
   "Start with full access?": "以完全权限启动?",
   "It will run commands as you in {folder}, with no sandbox and nobody to approve them. Model: {model}.":
     "它会以你的身份在 {folder} 中运行命令,没有沙箱,也没有人审批。模型:{model}。",
+  "Ask first": "先审批",
+  "Approve each command in /inbox in a terminal on the same broker, not in the Gateway. An approved command runs once without a sandbox. Without an eligible listener, it is denied.":
+    "请在连接到同一 broker 的终端 /inbox 中逐条审批，网关不能审批。批准的命令只运行一次，不经过沙箱。没有符合条件的审批端时，命令会被拒绝。",
   Sandboxed: "沙箱",
   Full: "完全",
   "No shell": "无 Shell",

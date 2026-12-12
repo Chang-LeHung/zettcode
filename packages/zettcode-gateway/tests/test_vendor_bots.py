@@ -97,6 +97,16 @@ def test_vendor_catalog_hides_sdk_errors_and_uninstalled_providers_cannot_create
     start.assert_not_awaited()
 
 
+@pytest.mark.parametrize("provider", ["codex", "claude"])
+def test_native_ask_is_not_a_vendor_permission(parts, provider):
+    settings, start, _ = parts
+    with client_for(settings) as client:
+        refused = client.post(URL, json=form_for(settings) | {"provider": provider, "permission": "ask"})
+        assert refused.status_code == 400
+        assert client.get(URL).json() == {"bots": []}
+    start.assert_not_awaited()
+
+
 def test_create_stop_restart_and_delete_owned_vendor_bot(parts):
     settings, start, stop = parts
     with client_for(settings) as client:

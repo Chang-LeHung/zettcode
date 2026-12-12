@@ -130,7 +130,8 @@ Claude Code 在 Auto 模式下通过 SDK 发来的工具权限请求也用同一
 即使模型并行发起多个命令，原生 daemon 也会逐条审批，每条命令都需要单独回答。
 没有订阅者或最后一个订阅者断开时，请求会被拒绝。等待实时选项的回答时，如果 daemon 接收了新消息（包括 `followup`），
 它会撤回该请求，并拒绝这一轮后续的 shell 审批。旧一轮结束后才会开始下一轮。
-重启原生 `ask` daemon 时，请用 `/hub` 或 `zettcode daemon spawn --resume <id>`，不要从网关重启。
+可在 `/hub` 中重启原生 `ask` daemon，也可运行 `zettcode daemon spawn --resume <id>`。
+对于在[网关](/zh/guide/gateway)创建的 ZettCode 机器人，点击**重启**也会沿用保存的 shell 级别。
 
 持有 broker token、直接使用协议的客户端也能查看和回答这些请求。选中的答案并不能证明是人输入的。
 

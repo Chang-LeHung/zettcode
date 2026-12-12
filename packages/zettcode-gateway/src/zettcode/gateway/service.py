@@ -94,6 +94,9 @@ INBOX_THREADS = 50
 #: The most items a thread returns unless asked for all of them.
 ITEM_LIMIT = 400
 
+#: Shell levels for native gateway bots. Vendor bots use their own launch policies.
+NATIVE_SHELL_LEVELS = ("deny", "ask", "safe", "full")
+
 #: The longest a daemon's label may be.
 NAME_LIMIT = 40
 
@@ -755,7 +758,7 @@ class Gateway:
             "version": __version__,
             "roots": [str(root) for root in self.roots],
             "allow_full": self.settings.allow_full,
-            "permissions": ["deny", "safe", "full"],
+            "permissions": list(NATIVE_SHELL_LEVELS),
             "models": [model_view(model, index) for index, model in enumerate(models)],
         }
 
@@ -1117,8 +1120,8 @@ class Gateway:
             raise GatewayError(400, "invalid", "New bots start a new session; use Restart for an existing bot")
         workspace = self.workspace(str(form.get("workspace") or ""))
         permission = str(form.get("permission") or "safe")
-        if permission not in ("deny", "safe", "full"):
-            raise GatewayError(400, "invalid", "The shell level is deny, safe or full")
+        if permission not in NATIVE_SHELL_LEVELS:
+            raise GatewayError(400, "invalid", "The shell level is deny, ask, safe or full")
         if permission == "full" and not self.settings.allow_full:
             raise GatewayError(
                 403, "forbidden", "Starting a daemon with the full shell level was not allowed when the gateway started"
