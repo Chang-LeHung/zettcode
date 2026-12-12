@@ -27,6 +27,8 @@ from pydantic import ValidationError
 from zettcode.harness import (
     AssistantText,
     Conversation,
+    EffortOption,
+    EffortOptions,
     Harness,
     HarnessUnavailable,
     OpenOptions,
@@ -35,6 +37,7 @@ from zettcode.harness import (
     TurnEvent,
 )
 
+from . import _model_pages
 from ._client import DenyClient
 from .catalog import CODEX
 
@@ -171,10 +174,11 @@ async def _finish(task: asyncio.Task[_T]) -> _T:
 
 
 class _Conversation(Conversation):
-    def __init__(self, client: DenyClient, thread_id: str, workspace: Path) -> None:
+    def __init__(self, client: DenyClient, thread_id: str, workspace: Path, effort: str | None = None) -> None:
         self._client = client
         self._thread_id = thread_id
         self._workspace = workspace
+        self._effort = effort
         self._starting: asyncio.Task[TurnStartResponse] | None = None
         self._interrupting: asyncio.Task[None] | None = None
         self._active = False
@@ -184,6 +188,10 @@ class _Conversation(Conversation):
     @property
     def resume_handle(self) -> str:
         return self._thread_id
+
+    @property
+    def confirmed_effort(self) -> str | None:
+        return self._effort
 
     async def turn(self, prompt: Prompt) -> AsyncIterator[TurnEvent]:
         if self._closed:
@@ -198,6 +206,8 @@ class _Conversation(Conversation):
             "approvalsReviewer": "user",
             "sandboxPolicy": {"type": "readOnly", "networkAccess": False},
         }
+        if self._effort is not None:
+            params["effort"] = self._effort
         self._active = True
         self._finished = False
         self._interrupting = None
@@ -372,8 +382,43 @@ class CodexHarness(Harness):
             await asyncio.to_thread(_check_managed_features, client)
             yield client
 
+    @staticmethod
+    async def _efforts(client: DenyClient, model: str, provider: str | None) -> EffortOptions:
+        rows = [row for row in await _model_pages(client, provider) if not row.hidden and row.id == model]
+        if len(rows) != 1 or rows[0].model != model:
+            return EffortOptions()
+        return EffortOptions(
+            tuple(
+                EffortOption(level.reasoning_effort.value, " ".join(level.description.split()))
+                for level in rows[0].supported_reasoning_efforts
+            )
+        )
+
+    @staticmethod
+    def _require_effort(options: OpenOptions, levels: EffortOptions) -> None:
+        if options.effort is not None and all(option.id != options.effort for option in levels.options):
+            raise HarnessUnavailable(
+                "configuration", f"Codex does not offer reasoning effort {options.effort!r} for {options.model}"
+            )
+
+    async def effort_options(self, options: OpenOptions) -> EffortOptions:
+        if options.model is None:
+            raise HarnessUnavailable("configuration", "Choose an explicit Codex model to set reasoning effort")
+        # With a handle, use an exact fresh-process thread/resume. Without one, use an ephemeral
+        # thread for acknowledgement, never a durable throwaway thread or a synthetic prompt.
+        async with self._open(options, probe=True) as (_, levels):
+            return levels
+
     @asynccontextmanager
     async def open(self, options: OpenOptions) -> AsyncIterator[Conversation]:
+        async with self._open(options, probe=False) as (conversation, _):
+            assert conversation is not None
+            yield conversation
+
+    @asynccontextmanager
+    async def _open(
+        self, options: OpenOptions, *, probe: bool
+    ) -> AsyncIterator[tuple[_Conversation | None, EffortOptions]]:
         if not options.vendor_managed_tools:
             raise HarnessUnavailable("configuration", "Codex read-only still requires opt-in to vendor-managed tools")
         if (
@@ -401,16 +446,42 @@ class CodexHarness(Harness):
             params["model"] = options.model
         if options.instructions is not None:
             params["developerInstructions"] = options.instructions
+        if options.effort is not None and options.model is None:
+            raise HarnessUnavailable("configuration", "Choose an explicit Codex model to set reasoning effort")
+        if probe and handle is None:
+            params["ephemeral"] = True
         async with AsyncExitStack() as stack:
 
-            async def open_thread() -> tuple[DenyClient, ThreadStartResponse | ThreadResumeResponse]:
+            async def open_thread() -> tuple[
+                DenyClient, ThreadStartResponse | ThreadResumeResponse | None, EffortOptions
+            ]:
                 client = await stack.enter_async_context(self._restricted_client(workspace))
+                levels = EffortOptions()
+                if options.model is not None and handle is None and (probe or options.effort is not None):
+                    config_params: JsonObject = {"cwd": str(workspace)}
+                    config = await asyncio.to_thread(
+                        client.request, "config/read", config_params, response_model=ConfigReadResponse
+                    )
+                    levels = await self._efforts(client, options.model, config.config.model_provider)
+                    self._require_effort(options, levels)
+                if probe and handle is None and options.effort is None:
+                    return client, None, levels
+                if options.effort is not None:
+                    params["config"] = {"model_reasoning_effort": options.effort}
+                opened: ThreadStartResponse | ThreadResumeResponse
                 if handle is None:
-                    return client, await asyncio.to_thread(client.thread_start, params)
-                return client, await asyncio.to_thread(client.thread_resume, handle, params)
+                    opened = await asyncio.to_thread(client.thread_start, params)
+                else:
+                    opened = await asyncio.to_thread(client.thread_resume, handle, params)
+                if options.model is not None and (probe or options.effort is not None):
+                    if not opened.model_provider or opened.thread.model_provider != opened.model_provider:
+                        raise HarnessUnavailable("configuration", "Codex did not confirm the selected model provider")
+                    levels = await self._efforts(client, options.model, opened.model_provider)
+                    self._require_effort(options, levels)
+                return client, opened, levels
 
             try:
-                client, opened = await asyncio.wait_for(open_thread(), CODEX.startup_timeout - 5)
+                client, opened, levels = await asyncio.wait_for(open_thread(), CODEX.startup_timeout - 5)
             except asyncio.TimeoutError as error:
                 raise HarnessUnavailable("connection", "Codex App Server did not open a thread in time") from error
             except CodexRpcError as error:
@@ -420,6 +491,9 @@ class CodexHarness(Harness):
                 raise HarnessUnavailable("configuration", message) from error
             except (CodexError, OSError, ValidationError) as error:
                 raise HarnessUnavailable("connection", "Could not open the Codex App Server connection") from error
+            if opened is None:
+                yield None, levels
+                return
             sandbox = opened.sandbox.root
             if (
                 getattr(opened.approval_policy.root, "value", None) != "never"
@@ -439,9 +513,20 @@ class CodexHarness(Harness):
                 raise HarnessUnavailable("connection", "Codex did not return the expected idle thread and workspace")
             if client.protocol_error.is_set():
                 raise HarnessUnavailable("connection", "Codex sent an unsupported or invalid message")
+            if probe and handle is None and thread.ephemeral is not True:
+                raise HarnessUnavailable("connection", "Codex did not confirm that the effort probe was ephemeral")
+            if (probe or options.effort is not None) and opened.model != options.model:
+                raise HarnessUnavailable("configuration", "Codex did not confirm the selected model")
+            effective = opened.reasoning_effort.value if opened.reasoning_effort is not None else None
+            if options.effort is not None and effective != options.effort:
+                raise HarnessUnavailable("configuration", f"Codex did not confirm reasoning effort {options.effort!r}")
+            if probe:
+                current = effective if any(option.id == effective for option in levels.options) else None
+                yield None, EffortOptions(levels.options, current)
+                return
             client.thread_id = thread.id
-            conversation = _Conversation(client, thread.id, workspace)
+            conversation = _Conversation(client, thread.id, workspace, options.effort)
             try:
-                yield conversation
+                yield conversation, levels
             finally:
                 conversation._stop()

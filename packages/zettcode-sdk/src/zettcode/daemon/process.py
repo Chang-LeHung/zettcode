@@ -211,7 +211,6 @@ class Daemons:
                     raise SpawnFailed("the saved daemon belongs to another workspace")
                 if backend is not None:
                     name = saved_state.name if name is None else name
-                    model = saved_state.model if model is None else model
                     system_prompt = saved_state.system_prompt if system_prompt is None else system_prompt
                 if plugin_arguments is None:
                     plugin_arguments = saved_state.plugin_arguments
@@ -240,6 +239,7 @@ class Daemons:
                 inherited,
                 supports_auto=harness == HARNESS_CLAUDE_CODE and backend.descriptor.capabilities.operator_approval,
                 read_only=backend.descriptor.capabilities.daemon_read_only,
+                select_effort=backend.descriptor.capabilities.select_effort,
             )
         saved_parent = saved_state.parent_session_id if saved_state is not None else None
         if saved_parent is not None:
@@ -918,8 +918,8 @@ class Daemons:
         try:
             self.start(
                 Path(state.workspace),
-                model=state.model,
-                effort=state.effort,
+                model=state.model if state.harness == HARNESS_ZETTCODE else None,
+                effort=state.effort if state.harness == HARNESS_ZETTCODE else None,
                 resume=record.session_id,
                 harness=state.harness,
                 name=state.name,
@@ -953,8 +953,8 @@ class Daemons:
                 # What the daemon is actually running, not what it was asked to move to: a pending model or level is
                 # applied by the daemon after it starts, and restarting onto a pair that does not go together would
                 # leave nothing running at all.
-                model=state.model,
-                effort=state.effort,
+                model=state.model if state.harness == HARNESS_ZETTCODE else None,
+                effort=state.effort if state.harness == HARNESS_ZETTCODE else None,
                 resume=record.session_id,
                 harness=state.harness,
                 name=state.name,
@@ -1156,10 +1156,11 @@ def _check_external_options(
     *,
     supports_auto: bool = False,
     read_only: bool = False,
+    select_effort: bool = False,
 ) -> None:
     """Fail closed on permissions and settings the external daemon host does not apply."""
     _check_external_permission(title, permission, supports_auto=supports_auto, read_only=read_only)
-    if effort is not None:
+    if effort is not None and not select_effort:
         raise SpawnFailed(f"{title} daemons do not support --effort")
     if compact_percent is not None:
         raise SpawnFailed(f"{title} daemons do not support --compact")

@@ -66,6 +66,70 @@ async def test_the_panel_is_a_rail_with_a_node_and_a_name_for_every_level():
     assert _effort_page(app).level == "medium"
 
 
+async def test_external_effort_picker_waits_for_confirmation_without_touching_native_effort(monkeypatch):
+    from zettcode.harness import EffortOption, EffortOptions
+    from zettcode.sdk.external_session import ForegroundSession
+
+    app = build_app(fresh_session=True)
+    harness = _harness(app)
+    choice = next(item for item in app._external_model_choices() if item.model == "sonnet")
+    app._use_foreground(choice)
+    release = asyncio.Event()
+    started = asyncio.Event()
+
+    async def levels(workspace, vendor, model):
+        assert (vendor, model) == (choice.harness, choice.model)
+        return EffortOptions((EffortOption("low"), EffortOption("medium-high")))
+
+    class Session:
+        effort = "medium-high"
+
+        async def efforts(self):
+            return EffortOptions((EffortOption("low"), EffortOption("medium-high")))
+
+        async def use_effort(self, effort):
+            if effort == "unsupported":
+                raise ValueError("vendor rejected effort")
+            self.effort = effort
+
+        def saved_effort(self):
+            return self.effort
+
+    session = Session()
+
+    async def choose(workspace, vendor, model, effort):
+        assert (vendor, model, effort) == (choice.harness, choice.model, "medium-high")
+        started.set()
+        await release.wait()
+        return session
+
+    monkeypatch.setattr(ForegroundSession, "draft_efforts", levels)
+    monkeypatch.setattr(ForegroundSession, "create_with_effort", choose)
+    native = app.client.effort
+    await _type_command(app, harness, "/effort")
+    page = _effort_page(app)
+    assert page.levels == ("low", "medium-high") and page.current is None
+    harness.press("right")
+    harness.press("enter")
+    await asyncio.wait_for(started.wait(), 2)
+    assert app.foreground_session is None and not any("confirmed reasoning" in e.text for e in app.transcript.entries)
+    assert app.submit("/effort low") is False
+    release.set()
+    await asyncio.wait_for(app.task, 2)
+    assert app.foreground_session is session and app.client.effort == native
+    assert any("confirmed reasoning effort medium-high" in e.text for e in app.transcript.entries)
+
+    await _type_command(app, harness, "/effort unsupported")
+    assert session.effort == "medium-high" and app.foreground_session is session
+    assert any("vendor rejected effort" in e.text for e in app.transcript.entries)
+    await _type_command(app, harness, "/effort")
+    assert _effort_page(app).current == 1
+    harness.press("left")
+    harness.press("enter")
+    await asyncio.wait_for(app.task, 2)
+    assert session.effort == "low" and app.client.effort == native
+
+
 async def test_the_arrows_only_slide_the_knob_and_change_nothing():
     app, harness = await open_panel()
 

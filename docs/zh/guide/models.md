@@ -102,7 +102,17 @@ ZettCode 会为这些会话停用已有的 MCP 服务，但不修改 Codex 的�
 Completions 配 `/effort off` 只是不发 `reasoning_effort`，不会去发 DeepSeek 单独的 `thinking` 开关，所以它
 不保证关掉一个默认就开着思考的 provider。
 
-## 会话恢复什么 {#what-a-session-restores}
+### 外部 harness
+
+选好 Codex 模型后，运行 `/effort`。档位来自 Codex App Server 中当前模型和供应商的目录，不是上面的原生档位列表。
+如果外部 harness 无法确认确切档位，就不显示选择面板。Claude Code 虽有档位目录，但 ZettCode 目前无法在不向模型的
+对话上下文加入额外命令的情况下确认并设置档位。
+
+第一条消息之前和两轮之间都可以改。第一条消息前确认档位，会保存当前模型和 harness，但不会发送消息。之后再改，
+仍在原会话里继续，不会重跑以前的回答。`/resume` 会保留已选的档位；如果厂商已不接受它，下一条消息不会发出。
+这时重新打开 `/effort`，选一档仍然支持的。轮次进行中不能改，等它结束再选。
+
+## 原生会话恢复什么 {#what-a-session-restores}
 
 会话记着它上次用的模型和推理档位。恢复它 —— `/resume`、`/fork` 或 `zettcode -r` —— 两样都放回去，并在对话里
 说明。

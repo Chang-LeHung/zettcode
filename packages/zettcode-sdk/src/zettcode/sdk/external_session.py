@@ -17,6 +17,7 @@ from zettcode.harness import (
     ApprovalDecision,
     ApprovalRequest,
     AssistantText,
+    EffortOptions,
     HarnessUnavailable,
     OpenOptions,
     Prompt,
@@ -29,9 +30,10 @@ from zettcode.harness import (
 )
 
 from .errors import ConfigurationError, SessionLockedError, SessionNotFoundError
+from .external_effort import confirm_open_effort, discover_effort, require_effort
 from .external_history import ExternalHistory, HistoryPage
 from .external_turn import interruptible_external_turn, read_external_turn
-from .harnesses import external_backends
+from .harnesses import ExternalBackend, external_backends
 from .types import SessionInfo
 
 ForegroundApproval = Callable[[ApprovalRequest, ApprovalCapability], Awaitable[ApprovalDecision]]
@@ -227,6 +229,22 @@ class ForegroundSession:
     @classmethod
     def create(cls, workspace: Path, harness: str, model: str) -> ForegroundSession:
         """Bind a fresh local session without asking the vendor to run anything."""
+        return cls._create(workspace, harness, model, str(uuid4()), None)
+
+    @classmethod
+    async def create_with_effort(cls, workspace: Path, harness: str, model: str, effort: str) -> ForegroundSession:
+        """Confirm a fresh model's effort before writing its local binding; do not submit a turn."""
+        backend = cls._effort_backend(harness)
+        session_id = str(uuid4())
+        workspace = workspace.expanduser().resolve()
+        opening = OpenOptions(session_id, workspace, model, vendor_managed_tools=True, effort=effort)
+        await discover_effort(backend.load(), opening, backend.descriptor.startup_timeout)
+        return cls._create(workspace, harness, model, session_id, effort)
+
+    @classmethod
+    def _create(
+        cls, workspace: Path, harness: str, model: str, session_id: str, effort: str | None
+    ) -> ForegroundSession:
         backend = external_backends().get(harness)
         if backend is None:
             raise ConfigurationError(f"Unknown external harness: {harness}")
@@ -237,14 +255,14 @@ class ForegroundSession:
         if not model:
             raise ConfigurationError("Select a model for the external session")
         workspace = workspace.expanduser().resolve()
-        session = cls(workspace, str(uuid4()), harness, model)
+        session = cls(workspace, session_id, harness, model)
         journal = _journal(workspace, session.id)
         claim_workspace(journal.path.parent.parent, workspace)
         lock = journal.writer_lock()
         if not lock.acquire():
             raise SessionLockedError(f"External session {session.id} already has a writer")
         try:
-            journal.initialize(session.id, harness, model, foreground=True)
+            journal.initialize(session.id, harness, model, foreground=True, effort=effort)
         finally:
             lock.release()
         return session
@@ -286,6 +304,65 @@ class ForegroundSession:
         except (ValueError, TypeError, OSError) as error:
             raise ConfigurationError(f"Cannot read history for external session {self.id}: {error}") from error
 
+    def saved_effort(self) -> str | None:
+        """Read the last confirmed selection without loading the vendor adapter."""
+        return _journal(self.workspace, self.id).effort()
+
+    @staticmethod
+    def _effort_backend(harness: str) -> ExternalBackend:
+        backend = external_backends().get(harness)
+        if backend is None:
+            raise ConfigurationError(f"Unknown external harness: {harness}")
+        if not backend.descriptor.capabilities.select_effort:
+            raise ConfigurationError(f"{backend.title} does not support selecting reasoning effort")
+        return backend
+
+    @classmethod
+    async def draft_efforts(cls, workspace: Path, harness: str, model: str) -> EffortOptions:
+        """Discover an unbound model's choices without opening persistent vendor state."""
+        backend = cls._effort_backend(harness)
+        opening = OpenOptions(str(uuid4()), workspace, model, vendor_managed_tools=True)
+        return await discover_effort(backend.load(), opening, backend.descriptor.startup_timeout)
+
+    async def efforts(self) -> EffortOptions:
+        """Refresh the provider's choices for the exact saved binding, without writing history."""
+        return await self._effort_options(None)
+
+    async def use_effort(self, effort: str) -> None:
+        """Confirm and save an exact provider choice for future turns, only while idle."""
+        await self._effort_options(effort)
+
+    async def _effort_options(self, effort: str | None) -> EffortOptions:
+        backend = self._effort_backend(self.harness)
+        journal = _journal(self.workspace, self.id)
+        if not journal.path.is_file():
+            raise SessionNotFoundError(f"No interactive external session {self.id} in this workspace")
+        lock = journal.writer_lock()
+        if not lock.acquire():
+            raise SessionLockedError(f"External session {self.id} is busy; wait for the current operation to finish")
+        try:
+            if self.read(self.workspace, self.id) != self:
+                raise ConfigurationError("The requested harness or model does not match the saved session")
+            handle, has_turns = journal.resume_handle(), journal.has_turns()
+            if has_turns and not handle:
+                raise ConfigurationError("External session has history but no vendor resume handle")
+            opening = OpenOptions(
+                self.id,
+                self.workspace,
+                self.model,
+                resuming=has_turns,
+                resume_handle=handle if has_turns else None,
+                has_turns=has_turns,
+                vendor_managed_tools=True,
+                effort=effort,
+            )
+            result = await discover_effort(backend.load(), opening, backend.descriptor.startup_timeout)
+            if effort is not None:
+                journal.set_effort(effort)
+            return result
+        finally:
+            lock.release()
+
     async def prompt(
         self,
         prompt: Prompt,
@@ -317,8 +394,10 @@ class ForegroundSession:
                 raise ConfigurationError(str(error)) from error
             handle = journal.resume_handle()
             has_turns = journal.has_turns()
-            if has_turns and handle is None:
+            if has_turns and not handle:
                 raise ConfigurationError("External session has history but no vendor resume handle")
+            effort = journal.effort()
+            require_effort(adapter, effort)
             capability = capabilities.foreground_approval
             approvals = (
                 _TurnApprovals(self.id, capability, on_approval)
@@ -349,6 +428,7 @@ class ForegroundSession:
                 request_approval=approvals.request if approvals is not None else None,
                 request_question=questions.request if questions is not None else None,
                 vendor_managed_tools=True,
+                effort=effort,
             )
             async with AsyncExitStack() as stack:
                 if stop is None:
@@ -376,6 +456,9 @@ class ForegroundSession:
                         await asyncio.gather(watcher, return_exceptions=True)
                     if stop.is_set():
                         return TurnEnd(interrupted=True)
+                confirm_open_effort(adapter, conversation, effort)
+                if has_turns and conversation.resume_handle != handle:
+                    raise ConfigurationError("External harness did not reopen the saved vendor conversation")
                 journal.set_resume_handle(conversation.resume_handle)
                 number = journal.begin(prompt, sender="User", via="user", group=None)
                 if approvals is not None:

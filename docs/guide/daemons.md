@@ -119,7 +119,9 @@ active turn and waits for it to end before running the next one.
 
 `/hub` → **Daemons** → `h` shows the local transcript without opening Codex. Stop and resume keep the local ID
 and use the saved Codex thread after the first submitted message. Missing Codex history fails rather than
-starting over. If the daemon never received a message, there is no Codex transcript to restore.
+starting over. If the daemon never received a message, there is no Codex transcript to restore. An explicit
+`--model` and `--effort` select a level from Codex's model catalog. Stop and resume with a different `--effort`
+to change it; Codex must confirm the exact level before the daemon accepts messages.
 
 ### Ask for a live inbox choice {#daemon-choices}
 

@@ -104,6 +104,8 @@ Codex daemon 通过 broker 接收并回复文本，但不会获得主动发送 b
 
 在 `/hub` 的 **Daemons** 页选中 Codex daemon，按 `h` 可查看本地历史，不会启动 Codex。停止后恢复会保留
 本地 ID；已有消息时会恢复原 Codex 线程，找不到线程会报错，不会新开对话。从未收到消息则没有厂商历史需要恢复。
+同时指定 `--model` 和 `--effort`，可以选择 Codex 模型目录支持的档位。要改档位，停止后用新的 `--effort` 恢复；
+Codex 确认该档位之后，daemon 才会接收消息。
 
 ### 在收件箱里询问实时选项 {#daemon-choices}
 

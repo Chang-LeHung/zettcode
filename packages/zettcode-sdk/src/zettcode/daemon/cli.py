@@ -120,7 +120,7 @@ def _build_parser(
         "--effort",
         metavar="LEVEL",
         default=None,
-        help="the reasoning level (default: the middle of the ones the model takes)",
+        help="reasoning level (native: model midpoint; external: saved or vendor default)",
     )
     spawn.add_argument(
         "--compact",

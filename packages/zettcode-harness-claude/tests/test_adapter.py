@@ -91,6 +91,16 @@ HOST_ID = "f10fbf61-3895-480d-90ad-663a0bedaa30"
 VENDOR_ID = "1df081fc-c334-420e-ada9-98ad844ce553"
 
 
+async def test_explicit_effort_is_not_sent_as_a_hidden_claude_command(tmp_path, monkeypatch):
+    monkeypatch.setattr(harness_claude, "ClaudeSDKClient", lambda **_: pytest.fail("started an unsupported effort"))
+    adapter = harness_claude.ClaudeHarness()
+    assert not adapter.capabilities.select_effort
+    opening = OpenOptions(HOST_ID, tmp_path, "sonnet", effort="high")
+    with pytest.raises(HarnessUnavailable, match="without changing model context"):
+        async with adapter.open(opening):
+            pytest.fail("opened with an unsupported effort")
+
+
 @pytest.mark.parametrize("resuming,exists", [(False, False), (True, False), (True, True)])
 async def test_open_keeps_the_vendor_handle_separate(tmp_path, monkeypatch, resuming, exists):
     client = AsyncMock()
