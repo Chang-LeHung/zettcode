@@ -109,7 +109,15 @@ class MessagingMixin(ShellState):
                 f"{'were' if count != 1 else 'was'} waiting and will arrive in this session"
             )
         self._messaging_session = session
-        messenger.describe(session, self._session_title, busy=self._busy)
+        model = self.model
+        messenger.describe(
+            session,
+            self._session_title,
+            busy=self._busy,
+            model=model.name if model is not None else None,
+            context_tokens=self.client.measured_context_tokens,
+            context_window=model.context_window if model is not None else None,
+        )
 
     def _peers_changed(self) -> None:
         """Repaint: the completion menu and the styling of an ``@name`` read the current list."""

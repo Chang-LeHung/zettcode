@@ -45,6 +45,8 @@ class StoredSession:
     title: str | None
     model: str | None = None
     effort: str | None = None
+    context_tokens: int | None = None
+    context_window: int | None = None
 
 
 class SessionsMixin(ContextMixin):
@@ -114,13 +116,16 @@ class SessionsMixin(ContextMixin):
         session = persistence.read(session_id)
         if session.header is None:
             raise ValueError(f"Unknown session: {session_id}")
+        model, tokens, window = persistence.session_model_context(session_id)
         return StoredSession(
             session_id=session_id,
             session=session,
             usage=session_usage(session.branch()),
             title=persistence.session_title(session_id),
-            model=persistence.session_model(session_id),
+            model=model,
             effort=persistence.session_effort(session_id),
+            context_tokens=tokens,
+            context_window=window,
         )
 
     def install_session(self, stored: StoredSession) -> None:
@@ -135,6 +140,8 @@ class SessionsMixin(ContextMixin):
         # still has it. A session that never recorded one, or whose model is gone, keeps whatever
         # is selected now — the shell says so in the second case.
         model = self.runtime.find_model(stored.model) if stored.model else None
+        tokens = stored.context_tokens if model is not None and model.context_window == stored.context_window else None
+        self.runtime.usage.seed_context(session_id, model, tokens)
         if model is not None and model is not self.runtime.active_model:
             self.runtime.use_model(model)
             # The level was put back against the model the shell happened to be on, and `use_model` only moves what is

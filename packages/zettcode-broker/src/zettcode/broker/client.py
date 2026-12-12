@@ -937,6 +937,9 @@ def _describe(info: SessionInfo) -> dict[str, Any]:
         "work_started_at": info.work_started_at,
         "started_at": info.started_at,
         **({"harness": info.harness} if info.harness != HARNESS_ZETTCODE else {}),
+        **({"model": info.model} if info.model else {}),
+        **({"context_tokens": info.context_tokens} if info.context_tokens is not None else {}),
+        **({"context_window": info.context_window} if info.context_window is not None else {}),
     }
 
 

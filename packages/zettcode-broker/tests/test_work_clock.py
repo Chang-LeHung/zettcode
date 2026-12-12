@@ -38,6 +38,32 @@ def test_work_clock_starts_once_resets_on_idle_and_new_session(monkeypatch):
     assert client.session.started_at == 100, "changing sessions or reconnecting does not restart the client"
 
 
+def test_model_and_context_round_trip_in_the_roster():
+    roster = Roster()
+    wire = _describe(SessionInfo("one", model="provider-model", context_tokens=16000, context_window=128000))
+    entry = roster.set(1, SessionUpdate.parse(wire)).public()
+    parsed = PeerInfo.from_wire(entry.to_wire())
+    assert (parsed.model, parsed.context_tokens, parsed.context_window) == ("provider-model", 16000, 128000)
+    wire = _describe(SessionInfo("one", model="provider-model", context_tokens=16000))
+    parsed = PeerInfo.from_wire(roster.set(1, SessionUpdate.parse(wire)).public().to_wire())
+    assert (parsed.model, parsed.context_tokens, parsed.context_window) == ("provider-model", 16000, None)
+
+
+@pytest.mark.parametrize(
+    ("field", "bad", "model", "tokens", "window"),
+    [
+        ("model", ["model"], None, 16000, 128000),
+        *(("context_tokens", bad, "provider-model", None, 128000) for bad in (True, 0, -1, "16000", 10**400)),
+        *(("context_window", bad, "provider-model", 16000, None) for bad in (True, 0, -1, "128000", 10**400)),
+    ],
+)
+def test_bad_roster_fields_do_not_drop_valid_siblings(field, bad, model, tokens, window):
+    wire = _describe(SessionInfo("one", model="provider-model", context_tokens=16000, context_window=128000))
+    raw = {**wire, field: bad, "handle": "one"}
+    for row in (SessionUpdate.parse(raw), PeerInfo.from_wire(raw)):
+        assert (row.session_id, row.model, row.context_tokens, row.context_window) == ("one", model, tokens, window)
+
+
 @pytest.mark.parametrize("clock", [None, True, "100", -1, 0, float("inf"), float("nan"), 10**400])
 def test_legacy_and_invalid_clocks_never_invent_a_start(clock):
     raw = dict(session_id="one", handle="one", status="working", work_started_at=clock)

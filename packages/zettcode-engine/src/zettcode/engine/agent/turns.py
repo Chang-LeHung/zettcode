@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from contextlib import aclosing
 from dataclasses import replace
+from logging import getLogger
 from typing import cast
 
 from zett_agent.agent import AgentRunConfig
@@ -17,6 +18,7 @@ from zett_agent.messages import ImageBytesSource, ImageContent, TextContent, Use
 from zett_agent.model import CacheMode
 from zett_agent.resume import ResumePoint
 
+from zettcode.config import ModelConfig
 from zettcode.engine.dialogue.side import ORIGIN, READER, SIDE, WATCHED, question, watched_by
 from zettcode.prompt import MentionPart, PromptPart, carries_image, model_text_part, plain_text
 
@@ -129,8 +131,9 @@ class TurnsMixin(AgentBase):
         self.require_session()
         await self.runtime.start()
         client = self.runtime.started
-        used = self.runtime.required_model.shown_name
+        used = self.runtime.required_model
         session_id = self.session_id
+        requests = self._requests_before_turn(session_id)
         try:
             # Closed here, not left to the garbage collector: a consumer that stops early (a `break`, `aclose()`)
             # throws GeneratorExit in at the `yield`, and the library's stream must unwind then, or the agent is
@@ -156,7 +159,7 @@ class TurnsMixin(AgentBase):
                     yield event
         finally:
             if not side:
-                self._remember_model(session_id, used)
+                self._remember_model(session_id, used, requests)
 
     async def resume_point(self) -> ResumePoint | None:
         """Report where the active session was interrupted, or ``None`` when there is nothing to pick up.
@@ -205,8 +208,9 @@ class TurnsMixin(AgentBase):
         self.require_session()
         await self.runtime.start()
         client = self.runtime.started
-        used = self.runtime.required_model.shown_name
+        used = self.runtime.required_model
         session_id = self.session_id
+        requests = self._requests_before_turn(session_id)
         try:
             async with aclosing(
                 cast(
@@ -221,21 +225,41 @@ class TurnsMixin(AgentBase):
                 async for event in events:
                     yield event
         finally:
-            self._remember_model(session_id, used)
+            self._remember_model(session_id, used, requests, resumed=True)
 
-    def _remember_model(self, session_id: str, model: str) -> None:
-        """Record the model a turn used in its session, so resuming the session starts on it.
+    def _requests_before_turn(self, session_id: str) -> int | None:
+        """Read the baseline for optional indexing without making it a prerequisite for a turn."""
+        try:
+            return self.runtime.usage.snapshot(session_id).requests
+        except Exception:  # noqa: BLE001 - failure to index must not prevent the turn
+            getLogger(__name__).debug("Could not read the usage baseline for %s", session_id, exc_info=True)
+            return None
 
-        Done when the turn ends, however it ends — a stopped or failed turn used the model too —
-        and not before it, because a session's folder does not exist until its first message is
-        written. A side question is not part of the conversation and records nothing. Metadata is
+    def _remember_model(
+        self, session_id: str, model: ModelConfig, requests: int | None, *, resumed: bool = False
+    ) -> None:
+        """Index the turn's model and context without reading the transcript on a later listing.
+
+        A new turn records its model even if it stops or fails. A resume only replaces the index
+        once a model response reached the usage hook; an interrupted or refused resume may not
+        have received an answer at all. A side question records nothing. Metadata is
         never worth failing a conversation for, so a store that cannot be written or read here is
         passed over; the next turn tries again.
         """
         try:
-            self.runtime.persistence.set_model(session_id, model)
-        except (OSError, ValueError):
-            pass
+            tokens = None
+            answered = False
+            if requests is not None:
+                usage = self.runtime.usage
+                answered = usage.snapshot(session_id).requests > requests
+                if answered:
+                    tokens = usage.measured_context_tokens(session_id, model)
+            if not resumed or answered:
+                self.runtime.persistence.set_model(
+                    session_id, model.shown_name, context_tokens=tokens, context_window=model.context_window
+                )
+        except Exception:  # noqa: BLE001 - optional indexing must not mask a turn's original exception
+            getLogger(__name__).debug("Could not index the turn for %s", session_id, exc_info=True)
 
     @staticmethod
     def request(

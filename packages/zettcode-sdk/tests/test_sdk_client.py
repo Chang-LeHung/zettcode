@@ -470,6 +470,23 @@ async def _drain(run):
     return await run
 
 
+async def test_session_listing_exposes_measured_context_without_reopening_transcript(tmp_path, monkeypatch):
+    wire(monkeypatch, ScriptedModel("done", tokens=(1600, 40)))
+    async with client_for(tmp_path) as client:
+        session_id = client.session.id
+        await client.prompt("say hello")
+        window = client.model.context_window
+        store = client._agent.runtime.persistence
+
+        def no_transcript(*args):
+            pytest.fail("listing must use indexed metadata, not the transcript")
+
+        monkeypatch.setattr(store, "read", no_transcript)
+        monkeypatch.setattr(store, "_header", no_transcript)
+        [row] = await client.sessions.list()
+        assert (row.id, row.model, row.context_tokens, row.context_window) == (session_id, "scripted", 1600, window)
+
+
 async def test_a_real_run_says_begin_its_text_and_end_to_whoever_watches_it(tmp_path, monkeypatch):
     said: list[tuple[str, dict]] = []
 
@@ -479,7 +496,7 @@ async def test_a_real_run_says_begin_its_text_and_end_to_whoever_watches_it(tmp_
         def stream(self, kind, **fields):
             said.append((kind, fields))
 
-        def describe(self, session_id, title, *, busy, work_started_at=None):
+        def describe(self, session_id, title, *, busy, work_started_at=None, **metadata):
             """The SDK tells the line what this session is; this one has nothing to tell."""
 
         async def close(self):
@@ -504,7 +521,7 @@ async def test_enclosing_work_clock_survives_run_release_and_naming(tmp_path, mo
     class Messenger:
         client = type("Wire", (), {"watched": False})()
 
-        def describe(self, session_id, title, *, busy, work_started_at=None):
+        def describe(self, session_id, title, *, busy, work_started_at=None, **metadata):
             described.append((busy, work_started_at))
 
         def stream(self, kind, **fields):

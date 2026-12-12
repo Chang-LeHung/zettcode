@@ -82,7 +82,7 @@ def format_ago(moment: datetime, *, now: datetime | None = None) -> str:
 
 def _session_label(session: SessionInfo) -> str:
     if isinstance(session, ForegroundSessionInfo):
-        choice = saved_choice(session.harness, session.model)
+        choice = saved_choice(session.harness, session.model or "")
         return f"{choice.title} {SEPARATOR} {choice.label}"
     return session.title or UNTITLED_SESSION
 

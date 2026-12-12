@@ -11,6 +11,7 @@ from zett_agent.extensions.events import MessageTiming
 from zett_agent.messages import AssistantMessage
 from zett_agent.model import ModelEvent, ModelResponse, ModelUsage, ServerToolCall
 
+from zettcode.config import ModelConfig
 from zettcode.engine.extensions.usage import USAGE_EVENT_NAME, UsageExtension, UsageSnapshot, session_usage
 from zettcode.presenters.statusline import compact_tokens, context_text, usage_text
 
@@ -33,6 +34,7 @@ class _Context:
     def __init__(self, session_id: str = "s-1", messages: tuple[object, ...] = ()) -> None:
         self.config = _Config(session_id)
         self.state = _State(messages)
+        self.model = None
         self.emitted: list[AgentEvent] = []
 
     async def emit(self, event: AgentEvent) -> None:
@@ -438,6 +440,38 @@ async def test_a_provider_that_stops_reporting_the_input_grows_the_context_inste
 
     assert extension.snapshot("s-1").context_tokens == 5_030, "the prompt and its answer, plus what arrived since"
     assert counted == [2], "only the messages after the baseline are counted"
+
+
+@pytest.mark.parametrize("can_estimate", [False, True])
+async def test_unresolved_provider_does_not_reset_the_context_baseline_or_publish_zero(can_estimate):
+    model = ModelConfig(model="known", token="t")
+    known = object()
+    other = ModelConfig(model="other", token="t")
+    switched = object()
+
+    def config_of(provider):
+        return model if provider is known else other if provider is switched else None
+
+    extension = UsageExtension(
+        model_config=config_of,
+        count_context=(lambda messages: 10 * len(messages)) if can_estimate else None,
+    )
+    context = _Context(messages=("a", "b", "r1"))
+    context.model = known
+    await extension.after_model(context, _response(input_tokens=5_000, output_tokens=10))
+
+    context.model = None
+    context.state.messages += ("t1", "r2")
+    await extension.after_model(context, _response(input_tokens=0, output_tokens=0))
+    assert context.emitted[-1].payload["context_tokens"] == (5_030 if can_estimate else 5_000)
+    assert extension.measured_context_tokens("s-1", model) == 5_000, "do not index the unresolved call's count"
+
+    context.model = switched
+    context.state.messages += ("t2", "r3")
+    await extension.after_model(context, _response(input_tokens=0, output_tokens=0))
+    assert context.emitted[-1].payload["context_tokens"] == (70 if can_estimate else 5_000)
+    assert extension.measured_context_tokens("s-1", other) == (70 if can_estimate else None)
+    assert extension.measured_context_tokens("s-1", model) is None
 
 
 async def test_a_compaction_throws_the_baseline_away_and_counts_the_whole_conversation():

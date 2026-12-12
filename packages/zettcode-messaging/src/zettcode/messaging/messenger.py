@@ -101,7 +101,17 @@ class Messenger:
         await self.client.close()
 
     # -- what this session is ---------------------------------------------------------------------
-    def describe(self, session_id: str, title: str | None, *, busy: bool, work_started_at: float | None = None) -> None:
+    def describe(
+        self,
+        session_id: str,
+        title: str | None,
+        *,
+        busy: bool,
+        work_started_at: float | None = None,
+        model: str | None = None,
+        context_tokens: int | None = None,
+        context_window: int | None = None,
+    ) -> None:
         """Say what this session is now. Cheap when nothing changed, so callers need not check.
 
         Args:
@@ -116,6 +126,9 @@ class Messenger:
             status="working" if busy else "idle",
             direct=self.direct,
             work_started_at=work_started_at,
+            model=model,
+            context_tokens=context_tokens,
+            context_window=context_window,
         )
         current = self.client.session
         if (
@@ -128,6 +141,8 @@ class Messenger:
                 info.direct,
             )
             and (work_started_at is None or current.work_started_at == work_started_at)
+            and (current.model, current.context_tokens, current.context_window)
+            == (model, context_tokens, context_window)
         ):
             return
         self.client.set_session(info)

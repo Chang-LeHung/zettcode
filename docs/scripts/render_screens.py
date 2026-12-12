@@ -660,9 +660,9 @@ HUB_NOW = 1_792_000_000.0
 def hub_canvas() -> Canvas:
     """Paint ``/hub`` on its Daemons tab: what each daemon is doing, and the keys that act on the row under the mark.
 
-    The rows are the shape the tab builds — the daemon's name and title, its session, the model and the level it runs
-    at, and how long ago its record was written — and the keys are the page's own footer, which is where a reader
-    learns that Enter starts an offline daemon and that deleting takes two presses.
+    The table shows the current turn's elapsed time, uptime and last activity alongside the model, title and
+    workspace. The page's own footer tells the reader that Enter starts an offline daemon and deleting takes two
+    presses.
     """
     data = HubData(
         daemons=(
@@ -675,6 +675,7 @@ def hub_canvas() -> Canvas:
                 model="deepseek-v4-pro",
                 name="builder",
                 title="tool builder",
+                workspace="/work/zettcode",
                 effort="medium",
                 permission="safe",
                 activity=HUB_NOW - 12,
@@ -687,6 +688,7 @@ def hub_canvas() -> Canvas:
                 model="claude-sonnet-4-5",
                 name="review-diff-emphasis",
                 title="Review word-level diff emphasis",
+                workspace="/work/zettcode",
                 effort="high",
                 permission="full",
                 activity=HUB_NOW - 240,
@@ -698,6 +700,7 @@ def hub_canvas() -> Canvas:
                 model="deepseek-v4-pro",
                 name="review-tools",
                 title="Review the tools port",
+                workspace="/work/zett-agent",
                 effort="high",
                 permission="full",
                 activity=HUB_NOW - 5400,
@@ -708,7 +711,8 @@ def hub_canvas() -> Canvas:
     )
     page = HubPage(data, on_close=lambda: None, on_stop=lambda sid: None, on_restart=lambda sid: None)
     page._show(DAEMONS)
-    return full_screen(lambda: page, 118, 14)
+    # The table needs 141 columns including gaps, plus four for the margins and two for the row marker.
+    return full_screen(lambda: page, 147, 14)
 
 
 # -- the add-a-model form ---------------------------------------------------------------------------------------
@@ -901,8 +905,8 @@ SCREENS: tuple[tuple[str, Callable[[], Canvas], str], ...] = (
     (
         "hub",
         hub_canvas,
-        "ZettCode's /hub page on the Daemons tab: three daemons with their model and permission level, and the keys "
-        "that start, restart, stop and delete",
+        "ZettCode's /hub page on the Daemons tab: three daemons with their state, current turn duration, uptime, "
+        "last activity, model, title and workspace, and the keys that act on the marked row",
     ),
     (
         "config-form",

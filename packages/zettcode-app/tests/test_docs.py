@@ -501,6 +501,15 @@ def test_the_screens_agree_with_what_the_guide_says_about_them():
         ),
         "context-near": ("158,900 / 200,000", "1,100", "Compaction summary", "93,654"),
         "context-resumed": ("84,000 / 200,000", "pending", "42.0%"),
+        "hub": (
+            "UPTIME",
+            "LAST",
+            "TITLE",
+            "HARNESS",
+            "WORKSPACE",
+            "Review word-level diff emphasis",
+            "/work/zett-agent",
+        ),
     }
     for name, figures in quoted.items():
         for figure in figures:

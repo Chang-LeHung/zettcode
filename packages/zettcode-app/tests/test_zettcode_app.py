@@ -254,10 +254,15 @@ class FakePersistence:
             return self.store.session_model(session_id)
         return self.models.get(session_id)
 
-    def set_model(self, session_id: str, model: str) -> bool:
+    def session_model_context(self, session_id: str):
+        if self.store is not None:
+            return self.store.session_model_context(session_id)
+        return self.session_model(session_id), None, None
+
+    def set_model(self, session_id: str, model: str, **context) -> bool:
         """Record a session's model the way the store does, and say whether anything was written."""
         if self.store is not None:
-            return self.store.set_model(session_id, model)
+            return self.store.set_model(session_id, model, **context)
         written = self.models.get(session_id) != model
         self.models[session_id] = model
         return written
@@ -9999,7 +10004,7 @@ async def test_a_store_that_fails_while_recording_does_not_fail_the_turn(tmp_pat
     app = build_app()
     harness = _harness(app)
 
-    def broken(session_id: str, model: str) -> bool:
+    def broken(session_id: str, model: str, **context) -> bool:
         raise OSError("read-only store")
 
     app.agent.runtime.persistence.set_model = broken

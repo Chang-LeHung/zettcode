@@ -241,13 +241,15 @@ class UsageTracking(Plugin[PluginContext]):
 
     name = "usage-tracking"
     description = "Token accounting"
+    deps = ("capabilities",)
 
     def activate(self, ctx: PluginContext) -> None:
         """Provide the counters and register the extension that fills them."""
         # The count comes from the encoding compaction has already warmed, and answers for a provider that reports no
         # usage of its own; the rate's numerator is the provider's count.
         counter = ctx.service(COMPACTION_COUNTER, CompactionCounter)
-        usage = UsageExtension(count_context=counter.count)
+        capabilities = ctx.service(CAPABILITIES, ModelCapabilities)
+        usage = UsageExtension(count_context=counter.count, model_config=capabilities.config_of)
         ctx.agent.provide(USAGE, usage)
         ctx.agent.register_extension(usage)
 

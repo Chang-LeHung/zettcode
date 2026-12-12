@@ -11,6 +11,7 @@ import zettcode.sdk as zc
 from sdk_helpers import ScriptedModel, asks_for, call, config_for, models, wire
 from zettcode.sdk.errors import (
     NothingToDoError,
+    RunError,
     RunTimeoutError,
     SessionBusyError,
     SessionLockedError,
@@ -1077,6 +1078,51 @@ async def test_resuming_a_session_with_no_messages_is_nothing_to_do_and_says_why
             await client.session.resume()
 
     assert str(caught.value)
+
+
+@pytest.mark.parametrize("failure", [RuntimeError("provider down"), asyncio.CancelledError()])
+async def test_resume_without_a_model_response_keeps_the_indexed_model_and_context(tmp_path, monkeypatch, failure):
+    from zettcode.engine import core as runtime_module
+
+    providers = {
+        "first": ScriptedModel("done", RuntimeError("interrupted"), tokens=(1600, 40)),
+        "second": ScriptedModel(failure, "continued", tokens=(2300, 40)),
+    }
+    monkeypatch.setattr(runtime_module, "_build_provider", lambda selected: providers[selected.model])
+    async with make(tmp_path, models=models("first", "second")) as client:
+        await client.prompt("first reply")
+        with pytest.raises(RunError, match="interrupted"):
+            await client.prompt("an unfinished turn")
+        assert await client.session.resumable() is not None
+        window = client.model.context_window
+
+        client.use_model("second")
+        if isinstance(failure, asyncio.CancelledError):
+            with pytest.raises(asyncio.CancelledError):
+                await client.session.resume()
+        else:
+            with pytest.raises(RunError, match="provider down"):
+                await client.session.resume()
+        [row] = await client.sessions.list()
+        assert (row.model, row.context_tokens, row.context_window) == ("first", 1600, window)
+
+        await client.session.resume()
+        [row] = await client.sessions.list()
+        assert (row.model, row.context_tokens, row.context_window) == ("second", 2300, window)
+
+
+async def test_optional_index_failure_does_not_mask_a_failed_turn(tmp_path, monkeypatch):
+    wire(monkeypatch, ScriptedModel(RuntimeError("provider failed"), "done"))
+    async with make(tmp_path) as client:
+        persistence = client._agent.runtime.persistence
+
+        def fail_index(*args, **kwargs):
+            raise LookupError("index service unavailable")
+
+        monkeypatch.setattr(persistence, "set_model", fail_index)
+        with pytest.raises(RunError, match="provider failed"):
+            await client.prompt("fail")
+        assert (await client.prompt("try again")).text == "done"
 
 
 # -- context and compaction -----------------------------------------------------------------------

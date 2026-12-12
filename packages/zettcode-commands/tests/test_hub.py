@@ -1604,7 +1604,7 @@ def test_the_tables_have_titles_lined_up_with_their_columns():
     opened._show(SESSIONS)
     rows = _rendered(opened, 110, 24)
     head, first = rows[3], rows[4]
-    assert head.split() == ["NAME", "STATE", "UPTIME", "LAST", "TITLE", "HARNESS", "WORKSPACE"]
+    assert head.split() == ["NAME", "STATE", "UPTIME", "LAST", "CTX", "MODEL", "TITLE", "HARNESS", "WORKSPACE"]
     assert head.index("HARNESS") == first.index("ZettCode")
     assert head.index("STATE") == first.index("\u25cf"), "STATE sits over the dot"
     assert head.index("LAST") == first.index("2m ago"), "LAST sits over the age it says"
@@ -1614,13 +1614,70 @@ def test_the_tables_have_titles_lined_up_with_their_columns():
 
     opened._show(DAEMONS)
     rows = _rendered(opened, 110, 24)
-    assert rows[3].split() == ["NAME", "STATE", "CTX", "UPTIME", "LAST", "TITLE", "MODEL", "HARNESS", "WORKSPACE"]
+    assert rows[3].split() == ["NAME", "STATE", "CTX", "UPTIME", "LAST", "MODEL", "TITLE", "HARNESS", "WORKSPACE"]
     assert rows[3].index("CTX") == rows[4].index("12.5% (16.0k)")
     assert rows[3].index("HARNESS") == rows[4].index("ZettCode")
     assert rows[3].index("LAST") == rows[4].index("1m ago")
     assert rows[3].index("TITLE") == rows[4].index("the-daemon-title")
     assert rows[3].index("MODEL") == rows[4].index("the-model")
     assert rows[3].index("WORKSPACE") == rows[4].index("/work")
+
+
+@pytest.mark.parametrize("tab", [SESSIONS, DAEMONS, CHILDREN, HISTORY])
+@pytest.mark.parametrize("width", [84, 120], ids=["paged", "all-columns"])
+def test_live_values_keep_hub_column_positions_as_digits_change(tab, width):
+    day = 86_400
+    opened = page()
+    opened._show(tab)
+
+    def refresh(seconds, age, tokens):
+        clock = dict(work_started_at=NOW, started_at=NOW, activity=NOW - age, context_tokens=tokens)
+        peer = Peer("worker", "test title", "working", "/work", model="test-model", context_window=1_000_000, **clock)
+        daemon = Daemon(
+            "id",
+            "worker",
+            "working",
+            model="test-model",
+            workspace="/work",
+            title="test title",
+            parent_session_id="me",
+            context_window=1_000_000,
+            **clock,
+        )
+        opened.set_data(
+            data(
+                now=NOW + seconds,
+                peers=(peer,),
+                daemons=(daemon,),
+                me_id="me",
+                stored=(dataclasses.replace(daemon, status="offline"),),
+            )
+        )
+        rows = _rendered(opened, width, 12)
+        assert ("[ / ] cols" in rows[-1]) == (width == 84)
+        return rows[3:5]
+
+    baseline, _ = refresh(9, 9 * day, 9_000)
+    assert ("WORKSPACE" in baseline) == (width == 120)
+    for seconds, age, tokens, context in (
+        (9, 9, 9_000, "0.9% (9.0k)"),
+        (10, 9, 9_000, "0.9% (9.0k)"),
+        (19, 9, 9_000, "0.9% (9.0k)"),
+        (19, 10, 9_000, "0.9% (9.0k)"),
+        (19, 100, 9_000, "0.9% (9.0k)"),
+        (19, 100, 99_000, "9.9% (99.0k)"),
+        (19, 100, 999_900, "100.0% (999.9k)"),
+        (19, 100, 1_000_000, "1.0M"),
+    ):
+        header, row = refresh(seconds, age * day, tokens)
+        assert header == baseline
+        assert row.index("test-model") == header.index("MODEL")
+        if width == 120:
+            assert row.index("/work") == header.index("WORKSPACE")
+        assert f"{age}d ago" in row and context in row
+        if tab != HISTORY:
+            assert f"working({seconds}s)" in row
+            assert row[header.index("UPTIME") :].startswith(f"{seconds}s ")
 
 
 def test_the_sessions_tab_is_newest_first_and_says_how_long_ago_each_one_was():
@@ -1715,6 +1772,87 @@ def test_a_reading_dates_a_daemon_by_its_record_or_its_sessions_conversation(mon
     assert activity["run-3"] == NOW - 20, "a daemon with no conversation here is dated by its own last write"
 
 
+@pytest.mark.parametrize("tab", [SESSIONS, DAEMONS, CHILDREN, HISTORY])
+def test_name_width_is_capped_even_when_all_columns_fit(tab):
+    from zettcode.commands.hub import TABLE_NAME_WIDTH
+
+    name = "很长的名称" * 12
+    daemon = Daemon("id", name, "idle", parent_session_id="me")
+    opened = HubPage(
+        data(peers=(Peer(name, "", "idle", ""),), daemons=(daemon,), stored=(daemon,), me_id="me"),
+        on_close=lambda: None,
+    )
+    opened._show(tab)
+    rows = _rendered(opened, 220, 12)
+    assert "…" in rows[4] and "WORKSPACE" in rows[3]
+    assert opened._column_view().name == TABLE_NAME_WIDTH
+    assert opened.list.current.label == name
+
+
+def test_hub_context_reads_the_roster_and_history_metadata(tmp_path, daemons_on_disk):
+    from zettcode.commands import hub
+    from zettcode.sdk.types import SessionInfo
+
+    client = _FakeClient(
+        tmp_path,
+        {
+            "sessions": [
+                {"session_id": "online", "handle": "review", "model": "online-model", "context_tokens": 16000},
+                {"session_id": "unknown", "handle": "legacy"},
+            ],
+            "edges": [],
+        },
+    )
+
+    class Listed:
+        async def list(self, *, limit):
+            return [
+                SessionInfo("online", None, at(1), at(1)),
+                SessionInfo("old", None, at(60), at(60), "stored-model", 32000, 128000),
+                SessionInfo("older", None, at(120), at(120)),
+            ]
+
+    client.sessions = Listed()
+    reading = _read(client)
+    live = hub._session_table(reading)
+    history = hub._history_table(reading)
+    assert [row.value for row in live.filtered("ONLINE-MODEL 16.0k").items] == ["online"]
+    assert [row.value for row in history.filtered("STORED-MODEL 25.0% 32.0k").items] == ["old"]
+    assert [row.value for row in live.items] == ["online", "unknown"]
+    assert [row.value for row in history.items] == ["old", "older"]
+    for table, model, ctx in ((live, "online-model", "16.0k"), (history, "stored-model", "25.0% (32.0k)")):
+        model_col, ctx_col = (table.titles.index(title) - 1 for title in ("MODEL", "CTX"))
+        assert (table.cells[0][model_col], table.cells[0][ctx_col]) == (model, ctx)
+        assert (table.cells[1][model_col], table.cells[1][ctx_col]) == (NEVER, NEVER)
+
+
+def test_history_fallback_ids_use_shortest_visible_unique_prefix_or_tail():
+    ids = (
+        "0195a2be-9ea0-7001-8000-abcdef000001",
+        "0195a2be-9ea0-7002-8000-abcdef000002",
+        "0195a2be-9ea0-7003-8000-abcdef000003",
+        "0195a2be-9ea0-7003-8000-abcdef000004",
+    )
+    opened = HubPage(data(stored=tuple(Daemon(sid, "", "offline") for sid in ids)), on_close=lambda: None)
+    opened._show(HISTORY)
+    _rendered(opened, 150, 12)
+    labels = [item.label for item in opened._column_view().items]
+    assert labels[:2] == [value[:18] for value in ids[:2]]
+    assert all(label.startswith("…") for label in labels[2:])
+    assert len(set(labels)) == len(ids)
+    _rendered(opened, 37, 12)
+    labels = [item.label for item in opened._column_view().items]
+    assert len(set(labels)) == len(ids) and all(label.startswith("…") for label in labels)
+    name_width = opened._column_view().name
+    opened._set_query(labels[-1])
+    assert [item.value for item in opened.list.items] == [ids[-1]]
+    assert opened.list.current.label == ids[-1], "only the projection abbreviates the actionable row"
+    view = opened._column_view()
+    assert view.name == name_width and [item.label for item in view.items] == [labels[-1]]
+    opened._set_query(ids[-1])
+    assert opened.list.current.value == ids[-1]
+
+
 def test_a_long_title_is_cut_so_the_other_columns_keep_their_room():
     opened = HubPage(
         data(
@@ -1742,7 +1880,7 @@ def test_a_long_title_is_cut_so_the_other_columns_keep_their_room():
             assert "[ / ] cols" in rows[-1] and "HARNESS" not in rows[3]
         assert "\u2026" in rows[4]
 
-    assert opened.table.widths[4] <= TABLE_TITLE_WIDTH, "the title column itself is capped"
+    assert opened.table.widths[opened.table.titles.index("TITLE") - 1] == TABLE_TITLE_WIDTH
     for width in (40, 60):
         rows = _rendered(opened, width, 24)
         assert "NAME" in rows[3] and "STATE" in rows[3], "the first columns survive a narrow page"
@@ -1868,23 +2006,32 @@ def test_daemon_context_aligns_percent_and_token_counts_and_uptime_shows_days():
     assert "Ctx: 60.0k" in drive.text()
 
 
-def test_table_projection_is_reused_until_table_width_or_offset_changes():
+def test_table_projection_is_reused_until_table_width_or_offset_changes(monkeypatch):
     opened = page()
     opened._show(SESSIONS)
+    project = opened._project_rows
+    projections = []
+
+    def count(*args):
+        projections.append(args[:2])
+        return project(*args)
+
+    monkeypatch.setattr(opened, "_project_rows", count)
     _rendered(opened, 34, 12)
     first = opened._column_view()
-    assert first.items is not opened.table.items
+    assert first.items is not opened.table.items and len(projections) == 1
     _rendered(opened, 34, 9)
-    assert opened._column_view() is first
+    assert opened._column_view() is first and len(projections) == 1
+    mark = opened.list.current
     assert opened.capture_event(MouseEvent(x=4, y=4, action=MouseAction.SCROLL_DOWN, shift=True), None)
     scrolled = opened._column_view()
-    assert scrolled is not first and scrolled.first == 1
-    assert opened.list.selected == 0
+    assert scrolled is not first and scrolled.first == 1 and len(projections) == 2
+    assert opened.list.current is mark
     _rendered(opened, 35, 9)
     resized = opened._column_view()
-    assert resized is not scrolled
+    assert resized is not scrolled and len(projections) == 3
     opened._show(SESSIONS)
-    assert opened._column_view() is not resized
+    assert opened._column_view() is not resized and len(projections) == 4
 
 
 def test_a_note_does_not_overwrite_the_titles_and_the_graph_has_none():
@@ -2552,6 +2699,40 @@ def test_the_first_s_on_a_working_daemon_says_what_stopping_costs_and_the_second
     asyncio.run(command._stop(opened, object(), "busy"))
     assert asked == [False, True], "the second s forces it"
     assert opened.subtitle == "stopped; its record was kept" and not command._forced
+
+
+@pytest.mark.parametrize("action", ["_stop", "_restart"])
+async def test_unnamed_legacy_daemon_has_a_searchable_label_and_stop_confirmation(
+    tmp_path, daemons_on_disk, monkeypatch, action
+):
+    from zettcode.sdk import daemons
+    from zettcode.sdk.errors import ConfigurationError
+
+    session_id = "0195a2be-9ea0-7001-8000-abcdef000001"
+    legacy = _daemon_info(session_id, "working", str(tmp_path))
+    legacy.model = "legacy-provider"
+    daemons_on_disk.append(legacy)
+    client = _FakeClient(tmp_path)
+    command = HubCommand()
+    opened = HubPage(await command._read(client), on_close=lambda: None)
+    opened._show(DAEMONS)
+    _rendered(opened, 100, 12)
+
+    opened._set_query(f"{session_id[:8]} LEGACY-PROVIDER")
+    assert [row.value for row in opened.list.items] == [session_id]
+    [shown] = opened._column_view().items
+    assert shown.label == session_id[:8]
+    [cells] = opened.table.cells
+    assert cells[opened.table.titles.index("MODEL") - 1] == "legacy-provider"
+    assert cells[opened.table.titles.index("CTX") - 1] == NEVER
+
+    async def stop(chosen, *, keep, force):
+        assert chosen == session_id and keep and not force
+        raise ConfigurationError("busy")
+
+    monkeypatch.setattr(daemons, "stop_daemon", stop)
+    await getattr(command, action)(opened, client, session_id)
+    assert opened.subtitle.startswith(f"{session_id[:8]} is working on a turn: press s or t again")
 
 
 def test_d_asks_first_and_deletes_a_stopped_daemon_on_the_second_press_of_the_same_row():
