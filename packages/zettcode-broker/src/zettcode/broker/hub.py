@@ -551,8 +551,10 @@ class Hub:
             else:
                 delivered.append(result)
         if not delivered:
-            first = failed[0]
-            raise Refused(first["reason"], f"#{name}: nobody took it. @{first['handle']}: {first['message']}")
+            first = next((item for item in failed if item["reason"] in ("timeout", "lost", "internal")), failed[0])
+            raise Refused(
+                first["reason"], f"#{name}: no delivery was confirmed. @{first['handle']}: {first['message']}"
+            )
         stored = self._remember(
             sender,
             KIND_GROUP,
@@ -652,6 +654,11 @@ class Hub:
         raw = body.get("members", [])
         if not isinstance(raw, list) or not all(isinstance(item, str) for item in raw):
             raise Refused("invalid", "members is a list of sessions")
+        exact = body.get("exact", False)
+        if type(exact) is not bool or (exact and (actor is not None or action != "remove")):
+            raise Refused("invalid", "exact removal is available only to the broker owner")
+        if exact and any(SESSION_ID.fullmatch(member) is None for member in raw):
+            raise Refused("invalid", "exact removal requires session IDs")
         found = self.store.group(name)
         if action == "create":
             if found is not None:
@@ -685,7 +692,12 @@ class Hub:
                 for member in members:
                     self.store.add_member(name, member)
             elif action == "remove":
-                for member in self._resolve_members(raw, found["members"]):
+                members = (
+                    [member for member in raw if member in found["members"]]
+                    if exact
+                    else self._resolve_members(raw, found["members"])
+                )
+                for member in members:
                     self.store.remove_member(name, member)
             elif action == "leave":
                 if actor is None:

@@ -69,8 +69,26 @@ through; the broker stops one that would be the seventh.
 
 ## From a script
 
-The broker listens on `127.0.0.1`; the port and token are in `~/.zettcode/broker/broker.json`. Any process that can
-read that file can list sessions and send a message:
+With a local broker already running, send text without starting an agent:
+
+```sh
+zettcode message send --to @fix-the-parser --text 'The build failed.'
+zettcode message send --group '#release' --text 'The build is green.' --mode followup
+```
+
+The sender is **ZettCode CLI**, an external source, not Codex or any other existing session. There is no `--from`
+option. `followup` is the default; use `--mode steer` to interrupt or redirect a busy agent. A group send uses the
+local broker owner's credential to join an existing group with a temporary CLI identity, sends once, then removes
+that identity. It does not create the group or run incoming work.
+
+The command prints one JSON receipt. Exit `0` means at least one recipient took the message, not that a model
+answered; a group receipt lists `delivered` and `failed` separately. Broker failures exit `1` with an `error` and its
+`reason`. If the send succeeded but membership cleanup failed, the receipt includes `cleanup_warning`; do not
+repeat the send just to clean up. A lost connection or timeout can leave delivery unconfirmed. If the CLI is forcibly
+killed or the broker goes offline during cleanup, the temporary member may have to be removed from the group manually.
+
+The broker listens on `127.0.0.1`; the port and token are in `~/.zettcode/broker/broker.json`. A program with that
+credential can also use the HTTP API directly:
 
 ```sh
 PORT=$(python -c "import json,os;print(json.load(open(os.path.expanduser('~/.zettcode/broker/broker.json')))['port'])")

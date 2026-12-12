@@ -218,7 +218,7 @@ class ExternalDaemon:
         self.ready.set()
         return Receipt(True, disposition="queued" if busy else "started")
 
-    def tools(self) -> tuple[Tool, ...]:
+    def tools(self, *, messaging_only: bool = False) -> tuple[Tool, ...]:
         async def list_sessions(_args: Mapping[str, object]) -> ToolResult:
             return ToolResult(json.dumps([peer.to_wire() for peer in self.broker.roster]))
 
@@ -289,7 +289,7 @@ class ExternalDaemon:
             who = ", ".join(roster.get(member, f"{member[:8]} (offline)") for member in found.members)
             return ToolResult(f"Group #{found.name} has {len(found.members)} members: {who}.")
 
-        return (
+        messaging = (
             Tool("list_sessions", "List the sessions reachable through the local ZettCode broker.", {}, list_sessions),
             Tool("list_groups", "List the broker group chats you belong to.", {}, list_groups),
             Tool(
@@ -308,6 +308,11 @@ class ExternalDaemon:
                 },
                 send_message,
             ),
+        )
+        if messaging_only:
+            return messaging
+        return (
+            *messaging,
             Tool(
                 "message_history",
                 "Read your broker messages with one session or in a group. Omit both for your recent messages.",
@@ -531,20 +536,25 @@ async def serve_external(options: Options, harness: Harness) -> int:
         daemon.history.initialize(
             session_id, harness.id, options.model, require_existing=read_only and options.session is not None
         )
+        has_turns = daemon.history.has_turns()
+        handle = daemon.history.resume_handle()
+        # An untouched thread has no saved rollout. A journaled turn must resume the exact thread,
+        # including older threads that were created without dynamic tool definitions.
+        resume = options.session is not None and (not read_only or has_turns)
+        messaging = (
+            read_only
+            and harness.capabilities.daemon_messaging
+            and (not resume or daemon.history.has_daemon_messaging())
+        )
         instructions = (
-            "Reply to the incoming message without sending unsolicited acknowledgments."
-            if read_only
-            else "Use the ZettCode broker tools for messages to other sessions. Do not send unsolicited acknowledgments."
+            "Use the ZettCode broker tools for messages to other sessions. Do not send unsolicited acknowledgments."
+            if messaging or not read_only
+            else "Reply to the incoming message without sending unsolicited acknowledgments."
         )
         if harness.capabilities.user_questions:
             instructions += " Use the built-in question tool for structured user questions, not for tool authorization."
         if options.system_prompt:
             instructions += "\n\n" + options.system_prompt
-        has_turns = daemon.history.has_turns()
-        handle = daemon.history.resume_handle()
-        # An untouched Codex thread has no saved rollout. Only a daemon with no submitted turn may
-        # replace that empty placeholder; after the first journaled prompt, resume must be exact.
-        resume = options.session is not None and (not read_only or has_turns)
         opening = OpenOptions(
             session_id,
             options.workspace,
@@ -552,7 +562,7 @@ async def serve_external(options: Options, harness: Harness) -> int:
             instructions,
             resuming=resume,
             resume_handle=handle if resume else None,
-            tools=() if read_only else daemon.tools(),
+            tools=daemon.tools(messaging_only=read_only) if messaging or not read_only else (),
             has_turns=has_turns,
             request_question=daemon.ask_question if harness.capabilities.user_questions and not read_only else None,
             request_approval=daemon.approve_tool if auto else None,
@@ -572,7 +582,7 @@ async def serve_external(options: Options, harness: Harness) -> int:
             await asyncio.gather(startup_watch, return_exceptions=True)
             if daemon.stopping.is_set():
                 return EXIT_OK
-            daemon.history.set_resume_handle(conversation.resume_handle)
+            daemon.history.set_resume_handle(conversation.resume_handle, daemon_messaging=messaging)
             daemon.mark("idle")
             daemon.accepting = True
             worker = asyncio.create_task(daemon.work(conversation))

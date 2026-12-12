@@ -55,6 +55,7 @@ class _Metadata:
     model: str | None
     foreground: bool
     handle: str | None = None
+    daemon_messaging: bool = False
 
 
 _CHUNK_SIZE = 64 * 1024
@@ -175,8 +176,13 @@ class ExternalHistory:
     def resume_handle(self) -> str | None:
         return self._metadata().handle
 
-    def set_resume_handle(self, handle: str | None) -> None:
-        self._save_metadata(replace(self._metadata(), handle=handle))
+    def has_daemon_messaging(self) -> bool:
+        return self._metadata().daemon_messaging is True
+
+    def set_resume_handle(self, handle: str | None, *, daemon_messaging: bool | None = None) -> None:
+        metadata = self._metadata()
+        enabled = metadata.daemon_messaging if daemon_messaging is None else daemon_messaging
+        self._save_metadata(replace(metadata, handle=handle, daemon_messaging=enabled))
 
     def _latest_turn(self) -> int:
         with self.path.open("rb") as journal:

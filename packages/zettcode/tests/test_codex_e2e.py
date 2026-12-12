@@ -14,7 +14,7 @@ import pytest
 from fake_codex_app_server import MODEL, REFUSALS, THREAD, make_bundle
 from zettcode.broker.external import ExternalSession
 from zettcode.broker.files import Note, write_note
-from zettcode.broker.protocol import PROTOCOL_VERSION
+from zettcode.broker.protocol import PROTOCOL_VERSION, VIA_AGENT
 from zettcode.broker.server import Broker
 from zettcode.sdk.daemons import daemon_history_page
 from zettcode.sdk.types import DIRECT_UNFINISHED
@@ -215,7 +215,11 @@ async def test_cli_detached_codex_daemon_interrupt_stop_and_resume(codex_environ
     try:
         port = await broker.start()
         write_note(directory, Note(os.getpid(), port, broker.token, PROTOCOL_VERSION))
-        async with ExternalSession("codex-test-reader", "Test reader", directory=directory) as reader:
+        async with (
+            ExternalSession("codex-test-reader", "Test reader", directory=directory) as reader,
+            ExternalSession("native-peer", "Native peer", kind="zettcode", directory=directory) as native,
+            ExternalSession("claude-peer", "Claude peer", harness="claude-code", directory=directory) as claude,
+        ):
             spawned = await cli("spawn", "--harness", "codex", "--model", MODEL, "--permission", "read-only")
             session_id = spawned["session"]
             assert session_id != THREAD and spawned["harness"] == "codex"
@@ -233,6 +237,17 @@ async def test_cli_detached_codex_daemon_interrupt_stop_and_resume(codex_environ
             assert (await asyncio.wait_for(reader.receive(), 8)).text == "Fake reply: after interrupt"
             history = await daemon_history_page(workspace, session_id, "codex")
             assert [row.payload["interrupted"] for row in history.events if row.kind == "end"] == [False, True, False]
+            await prompt(reader, "send-nonce: to native-peer private-new")
+            private = await asyncio.wait_for(native.receive(), 8)
+            assert (private.sender.session_id, private.text, private.via, private.hops, private.direct) == (
+                session_id,
+                "private-new",
+                VIA_AGENT,
+                2,
+                False,
+            )
+            await asyncio.wait_for(reader.receive(), 8)
+            await native.manage_group("create", "review", [session_id, claude.session_id])
             await cli("stop", session_id, "--force")
             resumed = await cli("spawn", "--resume", session_id)
             assert resumed["session"] == session_id and resumed["permission"] == "read-only"
@@ -240,7 +255,24 @@ async def test_cli_detached_codex_daemon_interrupt_stop_and_resume(codex_environ
             assert (await asyncio.wait_for(reader.receive(), 8)).text == "Fake reply: after daemon restart"
             history = await daemon_history_page(workspace, session_id, "codex")
             assert history.events[-1].payload["text"] == "Fake reply: after daemon restart"
+            await prompt(reader, "send-nonce: group review broadcast-resumed")
+            for member in (native, claude):
+                incoming = await asyncio.wait_for(member.receive(), 8)
+                assert (incoming.sender.session_id, incoming.text, incoming.group, incoming.hops) == (
+                    session_id,
+                    "broadcast-resumed",
+                    "review",
+                    2,
+                )
+            await asyncio.wait_for(reader.receive(), 8)
+            history = await daemon_history_page(workspace, session_id, "codex")
+            assert [event.payload["name"] for event in history.events if event.kind == "tool_call"] == [
+                "send_message",
+                "send_message",
+            ]
+            assert native.inbox.empty() and claude.inbox.empty() and reader.inbox.empty()
             trace = wire(home)
+            assert sum("proactive_tool" in event for event in trace) == 2
             assert len(calls(trace, "thread/start")) == len(calls(trace, "thread/resume")) == 1
             assert len(calls(trace, "turn/interrupt")) == 1
             assert calls(trace, "thread/resume")[0]["params"]["threadId"] == THREAD

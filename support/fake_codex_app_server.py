@@ -57,6 +57,8 @@ def serve() -> None:
     home = Path(os.environ["CODEX_HOME"])
     rollout = home / "rollout"
     trace = home / "wire.jsonl"
+    registrations = home / "dynamic-tools.json"
+    tools: set[str] = set()
     opened = False
     active = ""
     next_turn = 0
@@ -132,10 +134,14 @@ def serve() -> None:
             )
             assert params.get("model") == MODEL
             if method == "thread/resume":
-                assert params["threadId"] == THREAD
+                assert params["threadId"] == THREAD and "dynamicTools" not in params
                 if not rollout.is_file():
                     emit({"id": request["id"], "error": {"code": -32600, "message": "no rollout found"}})
                     continue
+                tools = set(json.loads(registrations.read_text())) if registrations.exists() else set()
+            else:
+                tools = {tool["name"] for tool in params.get("dynamicTools", [])}
+                registrations.write_text(json.dumps(sorted(tools)))
             opened = True
             reply(
                 {
@@ -182,6 +188,25 @@ def serve() -> None:
                 if received := sys.stdin.readline():
                     record(unsupported_reply=json.loads(received))
                 return
+            if "send-nonce:" in prompt:
+                assert tools == {"list_sessions", "list_groups", "send_message"}, tools
+                destination, target, message = prompt.split("send-nonce:", 1)[1].strip().split(" ", 2)
+                emit(
+                    {
+                        "id": "outbound-tool",
+                        "method": "item/tool/call",
+                        "params": {
+                            "threadId": THREAD,
+                            "turnId": active,
+                            "callId": "outbound-tool",
+                            "tool": "send_message",
+                            "arguments": {destination: target, "message": message, "mode": "followup"},
+                        },
+                    }
+                )
+                result = json.loads(sys.stdin.readline())
+                assert result["id"] == "outbound-tool" and result["result"]["success"] is True, result
+                record(proactive_tool=result["result"])
             if prompt == "test denials":
                 for index, (approval, expected) in enumerate(REFUSALS.items()):
                     ident = f"approval-{index}"

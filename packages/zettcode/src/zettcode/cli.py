@@ -201,8 +201,10 @@ def _build_parser() -> argparse.ArgumentParser:
     _add_plugin(commands)
     _add_harness(commands)
     from zettcode.inbox_cli import add_inbox_arguments
+    from zettcode.message_cli import add_message_arguments
 
     add_inbox_arguments(commands.add_parser("inbox", help="post ordinary items to your local operator inbox"))
+    add_message_arguments(commands.add_parser("message", help="send text through the local session broker"))
     commands.add_parser("acp", help="serve the Agent Client Protocol over stdio (preview)")
     return parser
 
@@ -985,6 +987,10 @@ def main() -> None:
         from zettcode.inbox_cli import inbox_program
 
         raise SystemExit(inbox_program(argv[1:]))
+    if argv[:1] == ["message"]:
+        from zettcode.message_cli import message_program
+
+        raise SystemExit(message_program(argv[1:]))
     if argv[:1] == ["acp"]:
         from zettcode.acp_agent import acp_program
 
@@ -1033,6 +1039,8 @@ def main() -> None:
     options = parse_args()
     if options.command == "inbox":
         raise SystemExit("zettcode inbox: put the word first; the inbox is independent of session options")
+    if options.command == "message":
+        raise SystemExit("zettcode message: put the word first; messaging is independent of session options")
     if options.command == "update":
         from zettcode.update import update_program
 

@@ -113,13 +113,18 @@ cannot yet guarantee that its Codex process is cleaned up.
 Use the same Codex credentials as for [terminal Codex](./models#use-codex-in-the-terminal). Omit `--model`
 for Codex's default or pass a Codex model ID with no `codex:` prefix. `read-only` is the default and only
 Codex mode. It allows ordinary sandboxed reads, not writes, sandbox network access, or escalation. It is
-not Claude Code Auto or ZettCode's `deny`. The daemon accepts text over the broker and replies there,
-but Codex does not receive outgoing broker tools or inbox approvals. `followup` queues; `steer` interrupts the
-active turn and waits for it to end before running the next one.
+not Claude Code Auto or ZettCode's `deny`. The daemon accepts text over the broker and replies normally in its
+one-to-one chat. `followup` queues; `steer` interrupts the active turn and waits for it to end before running the next one.
+
+In a new Codex daemon, you can also ask Codex to send a message to `@session` or `#group`. It can call
+`list_sessions`, `list_groups`, and `send_message` as the daemon's own session. It can write only to a group it
+already belongs to; add it from the gateway or another member. A normal final reply is not a group broadcast.
+Having these tools does not grant group management, inbox approvals, or sandbox network access.
 
 `/hub` → **Daemons** → `h` shows the local transcript without opening Codex. Stop and resume keep the local ID
 and use the saved Codex thread after the first submitted message. Missing Codex history fails rather than
-starting over. If the daemon never received a message, there is no Codex transcript to restore.
+starting over. If the daemon never received a message, there is no Codex transcript to restore. A thread already
+used before messaging was introduced resumes without these tools; start a new daemon to get them.
 
 ### Ask for a live inbox choice {#daemon-choices}
 

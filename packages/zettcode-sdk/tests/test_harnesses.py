@@ -163,7 +163,8 @@ async def test_codex_daemon_uses_read_only_and_exact_resume_with_local_history(t
         @asynccontextmanager
         async def open(self, opts):
             opened.append(opts)
-            assert opts.vendor_managed_tools and not opts.tools
+            assert opts.vendor_managed_tools
+            assert tuple(tool.name for tool in opts.tools) == ("list_sessions", "list_groups", "send_message")
             assert opts.request_approval is None and opts.request_question is None and not opts.operator_approval
             yield Thread()
 
