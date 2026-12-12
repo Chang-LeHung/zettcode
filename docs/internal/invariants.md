@@ -655,7 +655,7 @@ these pinned SDK transport assumptions on upgrade. The fake tests prove wire beh
 `test_lifecycle.py::test_invalid_requests_or_stream_poison_connection_without_success`,
 `test_lifecycle.py::test_unsupported_options_fail_before_start`,
 `test_subcommands.py::test_codex_model_picker_stop_and_local_resume`,
-`test_harnesses.py::test_codex_daemon_uses_read_only_and_exact_resume_with_local_history`.
+`test_harnesses.py::test_codex_daemon_restores_effort_on_exact_resume_with_local_history`.
 
 ### Current-turn clocks
 
