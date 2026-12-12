@@ -558,8 +558,17 @@ Both routes opt in to vendor-managed read-only tools with sandbox network access
 **not** no-tools, workspace-only reads, or a sandbox for the App Server process itself. There are no host tools,
 interactive approvals/questions, or image prompts.
 
-The adapter checks effective integration config before opening, checks the returned thread policy and workspace,
-and sends the same restrictions on every turn. After a journaled prompt, resume must return the exact saved thread;
+The adapter checks integration config before opening, checks the returned thread policy and workspace, and sends
+read-only/no-escalation policy on every turn. The pinned 0.174.0 App Server merges MCP tables; an empty override
+cannot remove inherited servers. A threadless `config/read` inspects global and workspace config, then the adapter
+relaunches with explicit per-server disables if needed. Both views must confirm the disables before start or
+resume; missing/malformed evidence and unexpected or still-enabled servers fail closed. Managed feature pins
+cannot turn the disabled integrations back on. The adapter refuses separate executor configuration, which can
+supply an MCP inventory outside `config/read`. The App Server reloads config in start/resume. This checks stable local configuration, not a snapshot or a security boundary against
+concurrent edits to Codex's config. Do not replace the probe with `mcpServerStatus/list`, which can connect to MCP
+servers. Provider readiness is determined by actual turns, not a login-status command.
+
+After a journaled prompt, resume must return the exact saved thread;
 missing state does not start a replacement. An intact daemon journal with no prompts can start a new placeholder
 because the vendor does not save a rollout until the first turn. Windows daemon starts are refused before launch
 because Windows daemon stop cannot reliably clean up the App Server. The high-level async SDK's

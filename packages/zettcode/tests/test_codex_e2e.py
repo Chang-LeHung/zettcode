@@ -181,6 +181,8 @@ async def test_cli_foreground_codex_history_and_exact_resume(codex_environment):
         "initialize",
         "initialized",
         "config/read",
+        "config/read",
+        "configRequirements/read",
         "thread/resume",
     ]
     assert not rollout.exists(), "missing vendor history must not start a replacement"

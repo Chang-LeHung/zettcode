@@ -15,7 +15,18 @@ from pathlib import Path
 
 MODEL = "fake-codex-model"
 THREAD = "mock-vendor-thread"
-FEATURES = ("hooks", "plugins", "apps", "browser_use", "computer_use", "multi_agent", "multi_agent_v2", "remote_plugin")
+FEATURES = (
+    "hooks",
+    "plugins",
+    "apps",
+    "browser_use",
+    "computer_use",
+    "multi_agent",
+    "multi_agent_v2",
+    "remote_plugin",
+    "skill_mcp_dependency_install",
+    "agent_message_board_mcp",
+)
 REFUSALS = {
     "item/commandExecution/requestApproval": {"decision": "decline"},
     "item/fileChange/requestApproval": {"decision": "decline"},
@@ -96,13 +107,21 @@ def serve() -> None:
                 }
             )
         elif method == "config/read":
-            assert not opened and params == {"cwd": cwd}
+            assert not opened and params in ({}, {"cwd": cwd})
             reply(
                 {
-                    "config": {"mcp_servers": {}, "web_search": "disabled", "features": dict.fromkeys(FEATURES, False)},
+                    "config": {
+                        "mcp_servers": {},
+                        "web_search": "disabled",
+                        "orchestrator": {"mcp": {"enabled": False}},
+                        "features": dict.fromkeys(FEATURES, False),
+                    },
                     "origins": {},
                 }
             )
+        elif method == "configRequirements/read":
+            assert not opened and not params
+            reply({"requirements": None})
         elif method in ("thread/start", "thread/resume"):
             assert not opened
             assert (params["cwd"], params["sandbox"], params["approvalPolicy"], params["approvalsReviewer"]) == (

@@ -46,13 +46,17 @@ terminal, Claude Code uses its native tool set and permissions. ZettCode can sho
 
 Open `/new`, then `/model`, and choose a **Codex (read-only)** row. The picker asks the bundled
 Codex App Server for its actual catalog without sending a prompt. You can also select a reported model by its
-qualified ID, for example `/model codex:gpt-6.2-sol` if that model is offered. Sign in with Codex first
-(`codex login`), or configure credentials for your Codex provider. ZettCode does not use its native model token
-for Codex. If no models are shown, check your Codex setup and reopen `/model` to retry.
+qualified ID, for example `/model codex:gpt-6.2-sol` if that model is offered. ZettCode uses your local Codex
+provider configuration, not your ZettCode model token. ChatGPT sign-in is one option. A Responses API provider
+configured in Codex with `requires_openai_auth = false` can also work without ChatGPT sign-in. ZettCode neither
+runs `codex login` nor gates sessions on `codex login status`; the selected provider must complete an App Server
+turn. If no models are shown, check your Codex setup and reopen `/model` to retry.
 
 Codex accepts text and uses its own read-only tools, with sandbox network and permission escalations disabled.
 Read-only is not no-tools or workspace-only access; Codex can read files available to its sandbox. ZettCode
 does not expose native shell permissions, broker tools, approval prompts, or structured questions to Codex.
+ZettCode disables configured MCP servers for these sessions without editing Codex's configuration. If it cannot
+verify the disables, it refuses to open the session. Do not change Codex configuration while a session is opening.
 Use Esc or Ctrl-C during a turn to request interruption. This does not undo work already done.
 
 ### Resume a saved conversation
