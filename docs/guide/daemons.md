@@ -126,6 +126,9 @@ and use the saved Codex thread after the first submitted message. Missing Codex 
 starting over. If the daemon never received a message, there is no Codex transcript to restore. A thread already
 used before messaging was introduced resumes without these tools; start a new daemon to get them.
 
+An explicit `--model` and `--effort` select a level from Codex's model catalog. Stop and resume with a different
+`--effort` to change it; Codex must confirm the exact level before the daemon accepts messages.
+
 ### Ask for a live inbox choice {#daemon-choices}
 
 When a ZettCode daemon uses `ask_user` or a Claude Code daemon uses its built-in `AskUserQuestion`, open `/inbox` in

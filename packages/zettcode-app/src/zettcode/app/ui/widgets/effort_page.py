@@ -76,7 +76,7 @@ class EffortPage(Widget):
     def __init__(
         self,
         levels: Sequence[str],
-        current: str,
+        current: str | None,
         *,
         notes: Mapping[str, str] | None = None,
         on_select: Callable[[str], None],
@@ -88,7 +88,8 @@ class EffortPage(Widget):
         self.notes = dict(notes or {})
         self.on_select = on_select
         self.on_cancel = on_cancel
-        self.start = self.levels.index(current) if current in self.levels else 0
+        self.current = self.levels.index(current) if current is not None and current in self.levels else None
+        self.start = self.current if self.current is not None else 0
         self.selected = self.start
         self._origin = float(self.start)
         self._set_off = 0.0
@@ -225,8 +226,8 @@ class EffortPage(Widget):
         last = max(1, len(self.levels) - 1)
         position = self.position()
         nearest = min(len(self.levels) - 1, max(0, round(position)))
-        if self.selected != self.start:
-            change = f"{self.levels[self.start]} \u2192 {self.level}"
+        if self.current is not None and self.selected != self.current:
+            change = f"{self.levels[self.current]} \u2192 {self.level}"
             canvas.draw_text(
                 self.rect.right - 2 - display_width(change),
                 self.rect.y + 1,
@@ -265,8 +266,9 @@ class EffortPage(Widget):
             over, rail_y - 1, word, Style(foreground=heat_colour(theme, nearest / last), background=surface, bold=True)
         )
         self._labels(canvas, rail_y + 1, left, right, nearest, muted)
-        now_column = self._column(self.start, left, right) - 1
-        canvas.draw_text(now_column, rail_y + 2, "now", muted, max_width=max(0, self.rect.right - 1 - now_column))
+        if self.current is not None:
+            now_column = self._column(self.current, left, right) - 1
+            canvas.draw_text(now_column, rail_y + 2, "now", muted, max_width=max(0, self.rect.right - 1 - now_column))
         note = self.notes.get(self.level, "")
         if note:
             canvas.draw_text(x, rail_y + 3, truncate(note, room), muted, max_width=room)

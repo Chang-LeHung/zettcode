@@ -36,6 +36,7 @@ from zettcode.harness import (
 from zettcode.messaging.history import format_history
 from zettcode.messaging.relayed import Relayed
 from zettcode.modes import MODE_STEER, MODES
+from zettcode.sdk.external_effort import confirm_open_effort, require_effort
 from zettcode.sdk.external_history import ExternalHistory
 from zettcode.sdk.external_turn import read_external_turn
 from zettcode.sdk.types import DIRECT_EMPTY, DIRECT_FAILED, DIRECT_UNFINISHED
@@ -92,6 +93,7 @@ class ExternalDaemon:
             harness=harness.id,
         )
         self.displaced: State | None = None
+        self.confirmed_effort: str | None = None
         self.stopping = asyncio.Event()
         self.stream_failed = False
         self.accepting = False
@@ -375,6 +377,8 @@ class ExternalDaemon:
                 state,
                 status=status,
                 broker=self.broker.connected,
+                model=self.broker.model,
+                effort=self.confirmed_effort,
                 work_started_at=(state.work_started_at or time.time()) if status == "working" else None,
             )
 
@@ -533,18 +537,24 @@ async def serve_external(options: Options, harness: Harness) -> int:
             return _failed(f"External session {session_id} already has a writer")
         daemon.mark("starting", starting=True)
         beat = asyncio.create_task(daemon.heartbeat())
-        daemon.history.initialize(
-            session_id, harness.id, options.model, require_existing=read_only and options.session is not None
-        )
-        has_turns = daemon.history.has_turns()
-        handle = daemon.history.resume_handle()
+        require_existing = read_only and options.session is not None
+        saved = daemon.history.daemon_resume(session_id, harness.id, require_existing=require_existing)
+        # A descriptor can lag the journal if an earlier launch committed its configuration but failed
+        # before it became ready. Only pre-journal daemons inherit a model from the displaced descriptor.
+        previous_model = saved.model if saved is not None else daemon.displaced.model if daemon.displaced else None
+        model = options.model if options.model is not None else previous_model
+        daemon.broker.model = model
+        effort = options.effort if options.effort is not None else saved.effort if saved is not None else None
+        require_effort(harness, effort)
+        has_turns = saved is not None and daemon.history.has_turns()
+        handle = saved.handle if saved is not None else None
         # An untouched thread has no saved rollout. A journaled turn must resume the exact thread,
         # including older threads that were created without dynamic tool definitions.
         resume = options.session is not None and (not read_only or has_turns)
         messaging = (
             read_only
             and harness.capabilities.daemon_messaging
-            and (not resume or daemon.history.has_daemon_messaging())
+            and (not resume or (saved is not None and saved.daemon_messaging is True))
         )
         instructions = (
             "Use the ZettCode broker tools for messages to other sessions. Do not send unsolicited acknowledgments."
@@ -558,7 +568,7 @@ async def serve_external(options: Options, harness: Harness) -> int:
         opening = OpenOptions(
             session_id,
             options.workspace,
-            options.model,
+            model,
             instructions,
             resuming=resume,
             resume_handle=handle if resume else None,
@@ -568,6 +578,7 @@ async def serve_external(options: Options, harness: Harness) -> int:
             request_approval=daemon.approve_tool if auto else None,
             operator_approval=auto,
             vendor_managed_tools=auto or read_only,
+            effort=effort,
         )
         serving = asyncio.current_task()
         assert serving is not None
@@ -582,7 +593,19 @@ async def serve_external(options: Options, harness: Harness) -> int:
             await asyncio.gather(startup_watch, return_exceptions=True)
             if daemon.stopping.is_set():
                 return EXIT_OK
-            daemon.history.set_resume_handle(conversation.resume_handle, daemon_messaging=messaging)
+            confirm_open_effort(harness, conversation, effort)
+            if resume and handle is not None and conversation.resume_handle != handle:
+                raise HarnessUnavailable("connection", f"{harness.title} did not reopen the saved conversation")
+            daemon.history.initialize(
+                session_id,
+                harness.id,
+                model,
+                require_existing=require_existing,
+                effort=effort,
+                handle=conversation.resume_handle,
+                daemon_messaging=messaging,
+            )
+            daemon.confirmed_effort = effort
             daemon.mark("idle")
             daemon.accepting = True
             worker = asyncio.create_task(daemon.work(conversation))

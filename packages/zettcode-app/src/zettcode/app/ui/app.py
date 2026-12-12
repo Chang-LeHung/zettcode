@@ -128,9 +128,11 @@ from .terminal import TerminalApp
 from .turns import RUN_IN_PROGRESS, TurnTally, failure_line, plan_rows, prompt_pieces, turn_parts
 from .updating import UpdateMixin
 from .widgets import (
+    EFFORT_ROWS,
     WELCOME,
     CommandCompleter,
     Composer,
+    EffortPage,
     FollowUpQueue,
     ModelPage,
     PetView,
@@ -144,7 +146,7 @@ from .widgets.completer import COMMAND_PREFIX
 logger = logging.getLogger("zettcode.terminal")
 
 # Do not run native prompt commands through an external conversation.
-FOREGROUND_COMMANDS = frozenset({"/help", "/hub", "/inbox", "/model", "/new", "/resume"})
+FOREGROUND_COMMANDS = frozenset({"/effort", "/help", "/hub", "/inbox", "/model", "/new", "/resume"})
 
 
 # The contract is last on purpose: the mixins above implement its methods and must be found first.
@@ -1175,6 +1177,61 @@ class ZettCodeApp(
         self.composer._hits = None
         self._refresh_completions()
 
+    async def _harness_effort(self, argument: str) -> CommandResult:
+        """Use the vendor's choices and confirm while the ordinary command slot is held."""
+        from zettcode.sdk.external_session import ForegroundSession
+
+        choice = self._foreground_choice
+        assert choice is not None
+        session = self._foreground_session
+        if (
+            session is None
+            and self._harness_draft
+            and not any(item.argument == choice.argument for item in self._external_model_choices())
+        ):
+            raise ValueError(f"{choice.argument} is no longer offered. Use /model to choose again.")
+        if argument:
+            if session is None:
+                session = await ForegroundSession.create_with_effort(
+                    self.client.workspace, choice.harness, choice.model, argument
+                )
+                self._foreground_session = session
+                self._harness_draft = False
+                self.composer._hits = None
+                self._refresh_completions()
+            else:
+                await session.use_effort(argument)
+            self.transcript.notice(f"{choice.title} confirmed reasoning effort {argument} for the next turn.")
+            return CommandResult(relayout=True)
+
+        if session is None:
+            levels = await ForegroundSession.draft_efforts(self.client.workspace, choice.harness, choice.model)
+            current = levels.current
+        else:
+            levels = await session.efforts()
+            current = session.saved_effort()
+            if current is not None and all(level.id != current for level in levels.options):
+                self.transcript.notice(f"Saved reasoning effort {current} is no longer offered; choose another level.")
+            if current is None:
+                current = levels.current
+        if not levels.options:
+            return CommandResult(message=f"{choice.title} does not offer reasoning effort for {choice.model}.")
+
+        def select(level: str) -> None:
+            self.close_page()
+            # Route through the same idle guard as a typed choice. No announcement before the awaited result.
+            if self._foreground_choice == choice and self._foreground_session is session:
+                self.submit(f"/effort {level}", command=True)
+
+        page = EffortPage(
+            tuple(level.id for level in levels.options),
+            current,
+            notes={level.id: level.description for level in levels.options},
+            on_select=select,
+            on_cancel=self.close_page,
+        )
+        return CommandResult(widget=bottom_panel(page, rows=EFFORT_ROWS))
+
     def _lookup(self, value: str) -> tuple[Command | None, str]:
         """Split a typed line into the command it names and its argument.
 
@@ -1842,6 +1899,7 @@ class ZettCodeApp(
         self._set_busy(True)
         self.app.invalidate()
         completed = False
+        result: CommandResult | None
         try:
             previous_session = self.client.session.id
             if command is None:
@@ -1852,9 +1910,12 @@ class ZettCodeApp(
                     if name == "/new" and self._foreground_catalog is None:
                         # Discover before changing the visible session so cancellation cannot leave it half reset.
                         self._foreground_catalog = await asyncio.to_thread(foreground_choices)
-                    result = self._harness_model(argument) if name == "/model" else None
-                    if result is None:
-                        result = await command.handler(CommandContext(argument=argument, ui=self, host=self))
+                    if name == "/effort" and self._foreground_choice is not None:
+                        result = await self._harness_effort(argument)
+                    else:
+                        result = self._harness_model(argument) if name == "/model" else None
+                        if result is None:
+                            result = await command.handler(CommandContext(argument=argument, ui=self, host=self))
                     result = await self._finish_command(result)
                     if name == "/new" and self.client.session.id != previous_session:
                         self._leave_foreground()

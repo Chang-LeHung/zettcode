@@ -144,7 +144,7 @@ async def test_codex_daemon_uses_read_only_and_exact_resume_with_local_history(t
     if sys.platform == "win32":
         pytest.skip("Codex daemon process cleanup is not supported on Windows")
     monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
-    options = run.Options(tmp_path, "token", harness="codex", model="test-model", permission="read-only")
+    options = run.Options(tmp_path, "token", harness="codex", model="test-model", effort="low", permission="read-only")
     opened = []
     replies: asyncio.Queue[str] = asyncio.Queue()
     online: asyncio.Queue[external.ExternalDaemon] = asyncio.Queue()
@@ -152,6 +152,13 @@ async def test_codex_daemon_uses_read_only_and_exact_resume_with_local_history(t
 
     class Thread(Conversation):
         resume_handle = "codex-vendor-thread"
+
+        def __init__(self, effort):
+            self._effort = effort
+
+        @property
+        def confirmed_effort(self):
+            return self._effort
 
         async def turn(self, prompt):
             yield AssistantText("reply to " + prompt.text)
@@ -166,14 +173,15 @@ async def test_codex_daemon_uses_read_only_and_exact_resume_with_local_history(t
             assert opts.vendor_managed_tools
             assert tuple(tool.name for tool in opts.tools) == ("list_sessions", "list_groups", "send_message")
             assert opts.request_approval is None and opts.request_question is None and not opts.operator_approval
-            yield Thread()
+            yield Thread(opts.effort)
 
     class Broker:
         title = "Codex"
         connected = True
 
-        def __init__(self, _id, _title, *, on_message, **_kwargs):
+        def __init__(self, _id, _title, *, on_message, model, **_kwargs):
             self.host = on_message.__self__
+            self.model = model
 
         async def __aenter__(self):
             online.put_nowait(self.host)
@@ -217,12 +225,19 @@ async def test_codex_daemon_uses_read_only_and_exact_resume_with_local_history(t
     page = await daemon_history_page(tmp_path, session_id, "codex")
     assert page.events[-1].payload["text"] == "reply to first"
     assert session_id != Thread.resume_handle
-    assert await exercise(replace(options, session=session_id), "second") == session_id
-    assert [(o.resuming, o.resume_handle) for o in opened] == [(False, None), (True, Thread.resume_handle)]
+    resumed = replace(options, session=session_id, model=None, effort="high")
+    assert await exercise(resumed, "second") == session_id
+    assert await exercise(replace(resumed, effort=None), "third") == session_id
+    assert [(o.resuming, o.resume_handle, o.model, o.effort) for o in opened] == [
+        (False, None, "test-model", "low"),
+        (True, Thread.resume_handle, "test-model", "high"),
+        (True, Thread.resume_handle, "test-model", "high"),
+    ]
     journal = external.history_for(Registry(), str(tmp_path), session_id)
+    assert journal.has_daemon_messaging() and journal.effort() == "high"
     journal.path.unlink()
     assert await run.serve(replace(options, session=session_id)) == run.EXIT_UNUSABLE
-    assert len(opened) == 2 and not journal.path.exists()
+    assert len(opened) == 3 and not journal.path.exists()
 
 
 async def test_uninstalled_harness_stays_listed_and_readable_but_cannot_resume(tmp_path, monkeypatch, installed):

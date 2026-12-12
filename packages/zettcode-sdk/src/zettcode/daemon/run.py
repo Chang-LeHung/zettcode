@@ -965,6 +965,7 @@ async def serve(options: Options) -> int:
                     options.harness == HARNESS_CLAUDE_CODE and backend.descriptor.capabilities.operator_approval
                 ),
                 read_only=backend.descriptor.capabilities.daemon_read_only,
+                select_effort=backend.descriptor.capabilities.select_effort,
             )
             if options.session is not None:
                 if not backend.descriptor.capabilities.resume:
