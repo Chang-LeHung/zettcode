@@ -164,6 +164,49 @@ async def test_session_cache_does_not_backfill_old_usage_or_replace_old_observat
     assert store.session_cache("s1") == row.session_cache
 
 
+async def test_saved_context_is_bound_to_the_conversation_revision_it_was_measured_on(tmp_path: Path):
+    store = _store(tmp_path)
+    await store.append("s1", "req", UserMessage(content="old question"))
+    await store.append("s1", "req", AssistantMessage(content="old answer"))
+    assert store.set_model("s1", "m", context_tokens=12_000, context_window=64_000, answered=True)
+    folder = store.session_dir("s1")
+    saved = metadata_module.read_saved_metadata(folder, "s1")
+    assert saved is not None and saved[0].context_revision is not None and saved[1] is False
+
+    # A rename rewrites the file and keeps the observation: it is of the branch that is still selected.
+    await store.set_title("s1", "Renamed")
+    assert metadata_module.read_saved_metadata(folder, "s1")[1] is False
+
+    # The reader then goes back to an earlier branch. The old branch's reading may not come back with a rename.
+    assert store.rewind("s1", None)
+    assert metadata_module.read_saved_metadata(folder, "s1")[1] is True
+    await store.set_title("s1", "Renamed again")
+    assert metadata_module.read_saved_metadata(folder, "s1")[1] is True
+
+    # A later measured turn stamps the conversation it measured again. The count and window are the same as the
+    # first turn's, so only the revision itself can be what makes the file worth writing.
+    await store.append("s1", "req", UserMessage(content="new question"))
+    await store.append("s1", "req", AssistantMessage(content="new answer"))
+    assert store.set_model("s1", "m", context_tokens=12_000, context_window=64_000, answered=True)
+    stored, outdated = metadata_module.read_saved_metadata(folder, "s1")
+    assert outdated is False and stored.context_tokens == 12_000
+
+
+async def test_a_saved_context_without_a_revision_is_reported_stale_only_when_its_conversation_moved(tmp_path: Path):
+    store = _store(tmp_path)
+    await store.append("s1", "req", UserMessage(content="question"))
+    assert store.set_model("s1", "m", context_tokens=12_000, context_window=64_000, answered=True)
+    path = _file(store, "s1")
+    metadata = json.loads(path.read_text(encoding="utf-8"))
+    del metadata["context_revision"]
+    path.write_text(json.dumps(metadata), encoding="utf-8")
+
+    # Written before the revision existed: the conversation has not moved since, so it is a historical observation.
+    assert metadata_module.read_saved_metadata(store.session_dir("s1"), "s1")[1] is False
+    _age(store, "s1", FUTURE)
+    assert metadata_module.read_saved_metadata(store.session_dir("s1"), "s1")[1] is True
+
+
 async def test_an_unindexable_model_still_replaces_the_cache_observation(tmp_path: Path):
     store = _store(tmp_path)
     await store.append("s1", "req", UserMessage(content="hello"))

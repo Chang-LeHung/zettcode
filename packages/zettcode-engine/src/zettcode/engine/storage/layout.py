@@ -33,6 +33,7 @@ from pathlib import Path
 
 from zettcode.filelock import is_held
 
+from .index_io import read_small_file
 from .locks import LOCK_FILE
 
 #: Longest workspace folder name; a longer path keeps a hash instead of its tail.
@@ -85,7 +86,12 @@ def workspace_folders(root: Path) -> tuple[Path, ...]:
 
 
 def read_workspace_owner(folder: Path) -> str | None:
-    """Return the path a folder says it belongs to, or ``None`` when it does not say."""
+    """Return the path a folder says it belongs to, or ``None`` when it does not say.
+
+    This is the writable path's reader too (a folder is claimed or taken as ours by its answer), so it keeps the
+    behavior every writer relies on. The read-only Hub path uses :func:`find_owned_workspace`, which reads the
+    note bounded and without following a link instead.
+    """
     try:
         return (folder / OWNER_FILE).read_text(encoding="utf-8").strip() or None
     except (OSError, UnicodeError):
@@ -148,6 +154,31 @@ def find_workspace(root: str | Path, workspace: str | Path) -> Path:
     is where the sessions still are, and the readable one when there are none yet.
     """
     return _choose(Path(root), _resolve(workspace), move=False)
+
+
+def find_owned_workspace(root: Path, workspace: Path) -> Path | None:
+    """Find storage without guessing ownership of an ambiguous readable key, or changing anything.
+
+    Unlike the writable path, nothing this reader finds can be created or claimed, so evidence it cannot trust is
+    skipped: the note is read bounded and without following a link, and only a legacy folder may have none.
+    """
+    path = _resolve(workspace)
+    readable = root / workspace_key(path)
+    legacy = root / legacy_workspace_key(path)
+    for folder, allow_absent_owner in ((readable, False), (legacy, legacy != readable)):
+        if folder.is_symlink() or not folder.is_dir():
+            continue
+        try:
+            owner, _ = read_small_file(folder / OWNER_FILE, 64 * 1024)
+            if owner.decode("utf-8").strip() == str(path):
+                return folder
+        except FileNotFoundError:
+            # Only the legacy key represents the whole path without the readable key's separator ambiguity.
+            if allow_absent_owner:
+                return folder
+        except (OSError, UnicodeError):
+            continue
+    return None
 
 
 def open_workspace(root: str | Path, workspace: str | Path) -> Path:

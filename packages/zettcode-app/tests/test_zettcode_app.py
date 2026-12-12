@@ -226,7 +226,8 @@ class FakePersistence:
             return self.store.session_path(session_id)
         return self.root / "workspace" / session_id / STORE_FILE
 
-    async def list_sessions(self, limit: int | None = None):
+    async def list_sessions(self, limit: int | None = None, *, repair: bool = True):
+        assert repair, "the shell lists sessions with the metadata repair it has always used"
         return self.sessions[:limit] if limit is not None else list(self.sessions)
 
     async def session_stats(self, session_ids):
