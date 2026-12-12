@@ -550,7 +550,7 @@ class SessionPersistenceMixin:
         session = self.read(session_id)
         created_at = self._write_header(session, session_id, parent_session_id, agent_name)
         if created_at is not None:
-            self._begin_metadata(session_id, created_at)
+            self._begin_metadata(session_id, created_at, parent_session_id=parent_session_id)
         if parent is None:
             parent = session.head_id
         elif session.message(parent) is None:
@@ -683,6 +683,26 @@ class SessionPersistenceMixin:
         ):
             raise OSError("could not write the session title to its metadata")
 
+    def index_daemon_parent(self, session_id: str, parent_session_id: str) -> None:
+        """Preserve the daemon's explicit attachment after its process record is removed.
+
+        The caller owns the session lock. The conversation header keeps its own lineage; attaching a
+        daemon to a fork must not change the parent used when the conversation is restored.
+        """
+        metadata = self._metadata(session_id)
+        if metadata is None:
+            created_at = self._write_header(self.read(session_id), session_id, None, None)
+            if created_at is not None:
+                metadata = SessionMetadata(session_id=session_id, created_at=created_at, updated_at=created_at)
+        if metadata is None or (
+            metadata.daemon_parent_session_id != parent_session_id
+            and not write_session_metadata(
+                self._metadata_file(session_id),
+                metadata.model_copy(update={"daemon_parent_session_id": parent_session_id}),
+            )
+        ):
+            raise OSError("could not index the daemon's parent session")
+
     def fork(self, session_id: str) -> str:
         """Copy the context one session carries into a new session, and return its id.
 
@@ -726,6 +746,7 @@ class SessionPersistenceMixin:
             self._begin_metadata(
                 new_id,
                 created_at,
+                parent_session_id=session_id,
                 title=carried,
                 model=self.session_model(session_id),
                 self_compact=self.session_self_compact(session_id),
@@ -1048,6 +1069,7 @@ class SessionPersistenceMixin:
         self_compact: bool | None = None,
         permission: str | None = None,
         effort: str | None = None,
+        parent_session_id: str | None = None,
     ) -> SessionMetadata:
         """Write the metadata of a session that has just been created, and return it."""
         metadata = SessionMetadata(
@@ -1059,6 +1081,7 @@ class SessionPersistenceMixin:
             self_compact=self_compact,
             permission=permission,
             effort=effort,
+            parent_session_id=parent_session_id,
         )
         write_session_metadata(self._metadata_file(session_id), metadata)
         return metadata
@@ -1086,6 +1109,7 @@ class SessionPersistenceMixin:
             created_at=old.created_at if old is not None else header.created_at,
             updated_at=old.updated_at if old is not None else header.created_at,
             title=old.title if old is not None else None,
+            parent_session_id=header.parent_session_id,
         )
         path = self._metadata_file(session_id)
         if write_session_metadata(path, metadata, repair=True):

@@ -604,6 +604,7 @@ async def serve_external(options: Options, harness: Harness) -> int:
                 effort=effort,
                 handle=conversation.resume_handle,
                 daemon_messaging=messaging,
+                parent_session_id=options.parent_session_id,
             )
             daemon.confirmed_effort = effort
             daemon.mark("idle")

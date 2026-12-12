@@ -120,6 +120,7 @@ class ShellCommands(CommandProvider):
                 when_busy="now",
             ),
             Command("/inbox", "read and handle items in your local inbox", "app", self.inbox, when_busy="now"),
+            Command("/tree", "browse active and historical sessions by parent", "app", self.tree, when_busy="now"),
             Command(
                 "/statusline",
                 "choose which parts of the header and status line show: /statusline opens a panel",
@@ -298,6 +299,38 @@ class ShellCommands(CommandProvider):
         if context.argument:
             raise ValueError("Usage: /inbox")
         return CommandResult(widget=await self.shell.operator_inbox_page())
+
+    async def tree(self, context: CommandContext) -> CommandResult:
+        """Open a read-only ancestry snapshot for the visible conversation."""
+        import asyncio
+
+        from zettcode.sdk.session_tree import TreeSession, read_session_tree
+
+        from .widgets.session_tree import SessionTreePage
+
+        if context.argument:
+            raise ValueError("Usage: /tree")
+        shell = self.shell
+        config = shell.client.config
+        local = None
+        if shell.native_session_visible:
+            session = shell.client.session
+            current_id = session.id
+            local = TreeSession(session_id=current_id, workspace=str(config.workspace), active=not session.locked)
+        elif (foreground := shell.foreground_session) is not None:
+            current_id = foreground.id
+            local = TreeSession(
+                session_id=current_id, workspace=str(foreground.workspace), harness=foreground.harness, active=True
+            )
+        else:
+            current_id = None  # An external draft does not yet have its own session ID.
+        snapshot = await asyncio.to_thread(read_session_tree, store=config.store, current_id=current_id, local=local)
+        # An approval or question may have arrived while the snapshot was being read. Do not cover it.
+        screens = shell.app.screens
+        if next(screen for screen in reversed(screens) if screen.interactive) is not screens.base:
+            shell.flash("Session tree not opened: another panel is open", level="info")
+            return CommandResult()
+        return CommandResult(widget=SessionTreePage(snapshot, on_cancel=shell.close_page))
 
     async def statusline(self, context: CommandContext) -> CommandResult:
         """Hide or show parts from the words it takes, or open the panel with a switch for each part.

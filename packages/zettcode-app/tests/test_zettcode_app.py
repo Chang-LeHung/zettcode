@@ -1471,6 +1471,59 @@ async def test_code_review_is_offered_by_help():
     assert "`/code-review`" in help_text(app.commands)
 
 
+async def test_tree_opens_a_read_only_page_at_the_exact_current_session(monkeypatch):
+    from uuid import uuid4
+
+    from zettcode.app.ui.widgets.session_tree import SessionTreePage
+    from zettcode.sdk import session_tree
+    from zettcode.sdk.session_tree import TreeSession, project_tree
+
+    current, parent, other = (str(uuid4()) for _ in range(3))
+    app = ZettCodeApp(TerminalAgent(FakeRuntime(FakeClient([]), session_id=current, plugins=rows_and_commands())))
+    app.app.resize(60, 14)
+    app.app.mount()
+    harness = _harness(app)
+
+    def read_tree(*, store, current_id, local):
+        assert store == app.client.config.store
+        assert current_id == current == local.session_id and local.active
+        return project_tree(
+            [
+                TreeSession(session_id=parent, title="Offline parent"),
+                TreeSession(session_id=current, parent_session_id=parent, title="In this window", active=True),
+                TreeSession(session_id=other, parent_session_id=parent, title="Only in All"),
+            ],
+            current_id=current_id,
+        )
+
+    monkeypatch.setattr(session_tree, "read_session_tree", read_tree)
+    await _type_command(app, harness, "/tree")
+    page = app.app.screens.top.widget
+    assert isinstance(page, SessionTreePage)
+    assert page.list.current.current and "In this window" in harness.render().text
+    harness.press("up")
+    assert not page.list.current.current and any(item.current for item in page.list.items)
+    harness.press("left")
+    assert len(page.list.items) == 1 and parent in page.collapsed
+    harness.press("tab")
+    assert page.include_history and len(page.list.items) == 1
+    harness.press("right")
+    assert len(page.list.items) == 3 and "Only in All" in harness.render().text
+    harness.press("end")
+    all_cursor = page.list.current.value
+    harness.press("tab")
+    assert page.list.current.value.session.session_id == parent
+    harness.press("tab")
+    assert page.list.current.value == all_cursor
+    harness.resize(17, 9)
+    narrow = harness.render().text
+    assert "○" in narrow and "*●" in narrow
+    assert "1·" in narrow  # Depth survives even when a full-width label would not fit.
+    assert page.list.current.value == all_cursor
+    harness.press("escape")
+    assert app.app.screens.top.name == "main"
+
+
 async def test_plugin_commands_join_the_shell_and_run():
     """A command a plugin registered is offered with the others and handled like any other."""
 
@@ -7442,6 +7495,49 @@ async def test_inbox_opens_during_foreground_turn_and_approval_cannot_displace_i
     assert "secret scope" not in drive.render().text
 
 
+async def test_a_delayed_tree_does_not_cover_a_pending_foreground_approval(tmp_path, monkeypatch):
+    import threading
+
+    from zettcode.harness import ApprovalCapability, ApprovalDecision, ApprovalRequest
+    from zettcode.sdk import session_tree
+
+    app = build_app()
+    app.app.begin_painting()
+    drive = _harness(app)
+    read_started = asyncio.Event()
+    finish_read = threading.Event()
+    loop = asyncio.get_running_loop()
+    decisions = []
+
+    def read_tree(**kwargs):
+        assert kwargs["current_id"] == app.foreground_session.id
+        loop.call_soon_threadsafe(read_started.set)
+        assert finish_read.wait(2)
+        return session_tree.project_tree(())
+
+    async def script(opening):
+        await read_started.wait()
+        decisions.append(
+            await opening.request_approval(ApprovalRequest(opening.session_id, "only", "Review item", "scope"))
+        )
+
+    monkeypatch.setattr(session_tree, "read_session_tree", read_tree)
+    await _approval_vendor(app, tmp_path, monkeypatch, ApprovalCapability.ONCE, script)
+    assert app.submit("request a synthetic action")
+    turn = app.task
+    try:
+        assert app.submit("/tree")
+        approval = await _vendor_page(app)
+        finish_read.set()
+        await asyncio.wait_for(asyncio.gather(*app._now_tasks), 2)
+        assert _presented_page(app) is approval and not decisions
+        drive.press("escape")
+        await asyncio.wait_for(turn, 2)
+        assert decisions == [ApprovalDecision.DENY]
+    finally:
+        finish_read.set()
+
+
 @pytest.mark.parametrize("outcome", ["escape", "ctrl-c", "close", "cancel", "timeout", "headless", "resize"])
 async def test_foreground_harness_approval_fails_closed(tmp_path, monkeypatch, outcome):
     from zettcode.harness import ApprovalCapability, ApprovalDecision, ApprovalRequest
@@ -11494,6 +11590,7 @@ async def test_every_command_the_shell_runs_beside_a_request_is_one_that_cannot_
         "/statusline",
         "/theme",
         "/title",
+        "/tree",
         "/usage",
     ]
     assert queued == ["/bgagent", "/btw", "/compact", "/daemon", "/export", "/swarm"]

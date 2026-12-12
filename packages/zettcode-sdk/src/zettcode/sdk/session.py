@@ -1072,6 +1072,14 @@ class Session:
         except SessionLocked as error:
             raise SessionLockedError(str(error)) from error
 
+    async def _index_daemon_parent(self, parent_session_id: str) -> None:
+        """Save the attachment while this daemon owns the current native session."""
+        self._client._check_free()
+        if not self.current or self.locked:
+            raise SessionLockedError("the daemon does not own this session")
+        store = self._client._agent.runtime.persistence
+        await asyncio.to_thread(store.index_daemon_parent, self.id, parent_session_id)
+
     async def name_it(self) -> str | None:
         """Ask the model for a short title from the first exchange, unless one exists; return the session's title.
 

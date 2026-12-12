@@ -128,6 +128,46 @@ def test_metadata_persists_handle_and_model_without_entering_pages(tmp_path):
     assert ExternalHistory(history.path).resume_handle() is None
 
 
+def test_daemon_configuration_survives_reinitialize_and_handle_updates(tmp_path):
+    history = ExternalHistory(tmp_path / "conversation.jsonl")
+    history.initialize("session", "fake", "first")
+    path = history.path.with_name("conversation.jsonl.meta.json")
+    legacy = json.loads(path.read_text(encoding="utf-8"))
+    del legacy["daemon_messaging"], legacy["parent_session_id"], legacy["effort"]
+    path.write_text(json.dumps(legacy), encoding="utf-8")
+    assert not history.has_daemon_messaging() and history.effort() is None
+    assert history.summary("session").parent_session_id is None
+
+    history.initialize(
+        "session",
+        "fake",
+        "second",
+        handle="first-handle",
+        effort="high",
+        daemon_messaging=True,
+        parent_session_id="parent",
+    )
+    reopened = ExternalHistory(history.path)
+    saved = reopened.daemon_resume("session", "fake", require_existing=True)
+    assert (saved.handle, saved.effort, saved.daemon_messaging, saved.parent_session_id) == (
+        "first-handle",
+        "high",
+        True,
+        "parent",
+    )
+    reopened.initialize("session", "fake", "second")
+    reopened.set_resume_handle("second-handle")
+    assert reopened.has_daemon_messaging() and reopened.effort() == "high"
+    assert reopened.resume_handle() == "second-handle"
+    assert reopened.summary("session").parent_session_id == "parent"
+    assert reopened.summary("session").handle is None
+
+    reopened.set_effort("low")
+    reopened.set_resume_handle(None, daemon_messaging=False)
+    assert not reopened.has_daemon_messaging() and reopened.effort() == "low"
+    assert reopened.summary("session").parent_session_id == "parent"
+
+
 def test_missing_journal_with_existing_metadata_is_not_recreated(tmp_path):
     history = ExternalHistory(tmp_path / "conversation.jsonl")
     history.initialize("session", "fake", "first")
