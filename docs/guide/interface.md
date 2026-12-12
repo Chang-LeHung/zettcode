@@ -194,13 +194,22 @@ escalations. The SDK requires a decision rather than forwarding unresolved reque
 escalations and requests without a presenter are denied.
 
 The full-screen panel shows the action and its scope. **Deny** is selected by default, `Esc` and `Ctrl+C` deny, and
-**Allow once** approves only the displayed action without changing permission rules. If the whole request does not
-fit, resize the terminal to review it or deny it. A request is denied if another interactive panel is open when it
-arrives or if no decision is made within 60 seconds. Claude Code's `AskUserQuestion` is not supported in foreground
-sessions; ZettCode declines it instead of showing it here or in `/inbox`.
+**Allow once** approves only the displayed action without changing permission rules. Use `PgUp` and `PgDn` to review
+long requests; every part must be shown before you can approve. A request is denied if another interactive panel is
+open when it arrives or if no decision is made within 60 seconds.
 
 **Full access** is offered only by an adapter that supports it; Claude Code does not offer it today. It requires
 separate confirmation, applies to the current connection, and is never carried over on resume.
+
+### Claude Code questions {#claude-code-questions}
+
+When Claude Code calls `AskUserQuestion` in an interactive session, ZettCode opens a separate question panel. Use
+`PgUp` and `PgDn` to read a long prompt, the arrow keys to pick an option, or `Tab` to enter a custom answer. For
+multiple-choice questions that allow more than one answer, use `Space` to mark options and `Enter` to send them.
+
+Questions in one call appear in order. `Esc` or `Ctrl+C` declines the whole batch, even if you already answered
+some questions. The batch is also declined if another interactive panel is open when the call arrives or if the
+whole batch is not answered within 60 seconds. These answers do not grant tool permissions or go to `/inbox`.
 
 ### What the `safe` sandbox allows {#the-safe-sandbox}
 

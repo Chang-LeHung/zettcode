@@ -6749,6 +6749,32 @@ async def test_every_copy_says_so_in_the_row_above_the_composer():
     assert "gone" not in harness.render().text, "a flash with no time left is not drawn"
 
 
+async def test_copy_confirmation_is_visible_over_a_full_screen_reader(monkeypatch):
+    from zettcode.tui import ListPage, Screen
+
+    app = build_app()
+    drive = _harness(app)
+    page = ListPage([], title="Read-only snapshot", footer="Esc back", on_cancel=app.close_page)
+    screen = app.app.push_screen(Screen(page, name="history", modal=True))
+    written: list[str] = []
+    app.app.set_copy_handler(written.append)
+    assert "Esc back" in drive.text()
+    app.app.copy("saved text")
+    frame = drive.render()
+    assert written == ["saved text"] and app.app.screens.top is screen
+    assert "Read-only snapshot" in frame.text
+    assert frame.text.splitlines()[-1].strip() == "✓ copied 10 chars to clipboard"
+    assert any(
+        "copied 10 chars to clipboard" in span.text and span.style.background == app.app.theme.selection
+        for span in frame.styled[-1]
+    )
+    monkeypatch.setattr("zettcode.app.ui.app.monotonic", lambda: float("inf"))
+    assert drive.text().splitlines()[-1].strip() == "Esc back"
+    assert drive.press("escape")
+    assert app.app.screens.top is app.app.screens.base
+    assert "copied 10 chars to clipboard" not in drive.text()
+
+
 # -- resuming behind the interface -----------------------------------------------
 
 
@@ -6960,7 +6986,10 @@ async def test_foreground_harness_approval_is_scoped_to_the_visible_request(tmp_
     drive.press("down")
     drive.press("down")
     drive.press("enter")
-    drive.press("enter", repeat=True)  # Cannot accept Full with repeated Enter, or before painting confirmation.
+    drive.press("enter", repeat=True)  # An input burst cannot decide before the confirmation paints.
+    assert not app.task.done()
+    assert "Confirm Full access?" in drive.text()
+    drive.press("enter")  # Deny is selected by default on the visible confirmation.
     await asyncio.wait_for(app.task, 2)
     assert decisions == [ApprovalDecision.DENY] * 3
 
@@ -7002,6 +7031,53 @@ async def test_foreground_harness_approval_is_scoped_to_the_visible_request(tmp_
     assert app.client.permission == original_permission
     assert not app.agent.runtime.client.agent.emitted
     assert {item.kind for item in app._foreground_session.history().events} == {"user", "end"}
+
+
+async def test_foreground_approval_requires_every_scope_row_to_be_painted(tmp_path, monkeypatch):
+    from zettcode.harness import ApprovalCapability, ApprovalDecision, ApprovalRequest
+
+    app = build_app()
+    app.app.begin_painting()
+    drive = _harness(app)
+    drive.resize(65, 11)
+    decisions = []
+
+    async def script(opening):
+        ask = opening.request_approval
+        assert ask is not None
+        details = "scope " * 140 + "End of exact scope"
+        decisions.append(await ask(ApprovalRequest(opening.session_id, "long", "Review", details)))
+
+    await _approval_vendor(app, tmp_path, monkeypatch, ApprovalCapability.ONCE, script)
+    assert app.submit("review a long synthetic request")
+    page = await _vendor_page(app)
+    assert "Read all to allow" in drive.text()
+    drive.press("down")
+    for _ in range(20):
+        drive.press("page_down", repeat=True)
+    drive.press("enter")  # A key burst cannot skip or approve a part not yet painted.
+    assert not decisions and "Read all to allow" in drive.text()
+    assert "End of exact scope" not in drive.text()
+    for _ in range(20):
+        frame = drive.text()
+        if "Read all to allow" not in frame:
+            break
+        drive.press("page_down")
+    assert "exact scope" in frame and "Read all to allow" not in frame
+    drive.resize(60, 11)
+    assert "Read all to allow" in drive.text()  # Rewrapped scope is reviewed from the start.
+    drive.press("enter")
+    assert not decisions
+    for _ in range(20):
+        if "Read all to allow" not in drive.text():
+            break
+        drive.press("page_down")
+    assert page.ready
+    drive.press("page_up")
+    drive.text()
+    drive.press("enter")
+    await asyncio.wait_for(app.task, 2)
+    assert decisions == [ApprovalDecision.ALLOW_ONCE]
 
 
 async def test_inbox_opens_during_foreground_turn_and_approval_cannot_displace_it(tmp_path, monkeypatch):
@@ -7076,9 +7152,142 @@ async def test_foreground_harness_approval_fails_closed(tmp_path, monkeypatch, o
             page.list.select(1)
             app.app.resize(15, 8)
             drive.press("enter")  # The old selected row is no longer visible.
+            assert not app.task.done()
+            drive.press("escape")
     await asyncio.wait_for(app.task, 2)
     assert decisions == ([] if outcome in {"cancel", "headless"} else [ApprovalDecision.DENY])
     assert app.app.screens.top is app.app.screens.base
+
+
+@pytest.mark.parametrize("outcome", ["answer", "escape", "ctrl-c", "close", "cancel", "timeout", "busy", "headless"])
+async def test_foreground_harness_question_batch_stays_local(tmp_path, monkeypatch, outcome):
+    from zettcode.app.ui.foreground import ForegroundChoice
+    from zettcode.app.ui.widgets.live_question_page import LiveQuestionPage
+    from zettcode.harness import (
+        Capabilities,
+        Conversation,
+        HarnessDescriptor,
+        QuestionOption,
+        QuestionRequest,
+        TurnEnd,
+        UserQuestion,
+    )
+    from zettcode.harness import Harness as ExternalHarness
+    from zettcode.sdk import external_session
+    from zettcode.sdk.external_session import ForegroundSession
+    from zettcode.sdk.harnesses import ExternalBackend
+
+    inbox_db = tmp_path / "inbox.sqlite3"
+    monkeypatch.setenv("ZETTCODE_INBOX_DB", str(inbox_db))
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    app = build_app()
+    if outcome != "headless":
+        app.app.begin_painting()
+    drive = _harness(app)
+    app.app.resize(100, 24)
+    gate = asyncio.Event()
+    answers = []
+    question = "Which release?\n" + "More context.\n" * 28 + "End of question."
+    options = (QuestionOption("alpha", "Exact first option"), QuestionOption("beta", "Exact second option"))
+    questions = (
+        UserQuestion("Release", question, options),
+        UserQuestion("Includes", "Which includes?", (*options, QuestionOption("gamma")), True),
+        UserQuestion("Details", "Anything else?", options),
+    )
+
+    class VendorTurn(Conversation):
+        resume_handle = "opaque-vendor-state"
+
+        def __init__(self, opening):
+            self.opening = opening
+
+        async def turn(self, prompt):
+            await gate.wait()
+            ask = self.opening.request_question
+            if outcome == "headless":
+                assert ask is None
+            else:
+                assert ask is not None
+                answers.append(await ask(QuestionRequest(self.opening.session_id, "questions", questions)))
+            yield TurnEnd()
+
+    class Vendor(ExternalHarness):
+        id = "question-test"
+        title = "Synthetic vendor"
+        capabilities = Capabilities(resume=True, select_model=True, user_questions=True)
+
+        @asynccontextmanager
+        async def open(self, options):
+            yield VendorTurn(options)
+
+    async def visible(previous=None):
+        async def find():
+            while True:
+                page = app.app.screens.top.widget
+                if isinstance(page, LiveQuestionPage) and page is not previous:
+                    return page
+                await asyncio.sleep(0)
+
+        return await asyncio.wait_for(find(), 2)
+
+    vendor = Vendor()
+    descriptor = HarnessDescriptor(vendor.id, vendor.title, vendor.capabilities)
+    monkeypatch.setattr(external_session, "external_backends", lambda: {vendor.id: ExternalBackend(descriptor, Vendor)})
+    app._foreground_choice = ForegroundChoice(vendor.id, vendor.title, "model", "Model")
+    session = app._foreground_session = ForegroundSession.create(app.client.workspace, vendor.id, "model")
+    permission = app.client.permission
+    if outcome == "timeout":
+        monkeypatch.setattr(external_session, "_QUESTION_TIMEOUT", 0.05)
+    assert app.submit("ask the vendor")
+    if outcome == "busy":
+        assert app.submit("/inbox")
+        await asyncio.wait_for(asyncio.gather(*app._now_tasks), 2)
+        inbox = app.app.screens.top.widget
+    gate.set()
+    if outcome not in {"headless", "busy"}:
+        first = await visible()
+        assert "Synthetic vendor · Question 1/3" in drive.render().text
+        for _ in range(3):
+            drive.press("page_down")
+        assert "End of question." in drive.render().text
+        assert "Exact second option" in drive.render().text
+        assert app.submit("/inbox") is False
+        assert not app._choices and not inbox_db.exists()
+        if outcome != "timeout":
+            drive.press("down")
+            drive.press("enter")
+            second = await visible(first)
+            first.options.on_select(first.options.items[0])  # A retired page cannot answer the next one.
+            assert "Synthetic vendor · Question 2/3" in drive.render().text
+            if outcome == "answer":
+                drive.press("enter", repeat=True)
+                drive.write(" ")
+                drive.press("down")
+                drive.press("down")
+                drive.write(" ")
+                drive.press("enter")
+                await visible(second)
+                assert "Synthetic vendor · Question 3/3" in drive.render().text
+                drive.press("tab")
+                drive.paste("  beta, literally  ")
+                drive.press("enter")
+            elif outcome == "close":
+                app.app.close()
+            elif outcome == "cancel":
+                app.task.cancel()
+            else:
+                drive.press("escape" if outcome == "escape" else "ctrl_c")
+    await asyncio.wait_for(app.task, 2)
+    if outcome == "busy":
+        assert app.app.screens.top.widget is inbox
+        drive.press("escape")
+        assert any("another panel is open" in entry.text for entry in app.transcript.entries)
+    expected = [((1,), (0, 2), "  beta, literally  ")] if outcome == "answer" else [None]
+    assert answers == ([] if outcome in {"cancel", "headless"} else expected)
+    assert app.app.screens.top is app.app.screens.base
+    assert not app._choices and app.client.permission == permission
+    assert not app.agent.runtime.client.agent.emitted
+    assert {event.kind for event in session.history().events} <= {"user", "end"}
 
 
 def _saved_foreground_pages(app, tmp_path, monkeypatch):

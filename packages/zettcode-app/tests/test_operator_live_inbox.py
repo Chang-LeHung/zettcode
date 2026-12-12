@@ -180,6 +180,8 @@ async def test_live_choices_share_one_broker_and_do_not_touch_sqlite(tmp_path, m
         first.press("enter")
         assert await answered(pending) == "  1, 2 (my own answer)  "
         for approval in (False, True):
+            # The owner can receive the answer before this terminal receives its acknowledgement.
+            await eventually(lambda: apps[0][0]._choice_send is None)
             item = Choice(
                 "daemon",
                 str(uuid4()),
@@ -204,6 +206,8 @@ async def test_live_choices_share_one_broker_and_do_not_touch_sqlite(tmp_path, m
                     assert "Operator inbox" in first.text() and "Tool approval · Review" in first.text()
                     assert not pending.done()
                     first.press("enter")
+                    first.press("enter")  # A second Enter before the first frame must not submit Deny.
+                    assert apps[0][0]._choice_send is None
                     assert "Approve escalation?" in first.text()
             first.press("down")
             first.press("enter")
@@ -214,11 +218,15 @@ async def test_live_choices_share_one_broker_and_do_not_touch_sqlite(tmp_path, m
         first.press("up")
         first.press("enter")
         first.resize(55, 14)
-        assert "Resize to review" in first.text()
-        assert "Allow once" not in first.text()
+        assert "Read all to allow" in first.text()
         first.press("down")
+        for _ in range(10):
+            if "Read all to allow" not in first.text():
+                break
+            first.press("page_down")
+        assert "Read all to allow" not in first.text()
         first.press("enter")
-        assert await answered(pending) == 0
+        assert await answered(pending) == 1
         assert [(row.id, row.pending) for row in store.items()] == [(note, True)]
 
         second.press("enter")

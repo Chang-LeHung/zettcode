@@ -12,9 +12,11 @@ import asyncio
 from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING
+from unicodedata import category
 
-from zettcode.harness import ApprovalCapability, ApprovalDecision, ApprovalRequest
+from zettcode.harness import ApprovalCapability, ApprovalDecision, ApprovalRequest, QuestionAnswer, QuestionRequest
 from zettcode.plugin_api.commands import CommandUi
+from zettcode.presenters.text import terminal_safe
 from zettcode.sdk.types import Usage
 from zettcode.tui import Anchor, Overlay, OverlaySlot, Screen, Toast
 
@@ -136,6 +138,89 @@ class NoticesMixin(CommandUi, ShellState):
                     tui.pop_screen()
                 if tui.screens.top is screen:
                     tui.pop_screen()
+
+    async def _foreground_question(
+        self, harness: str, request: QuestionRequest, *, is_current: Callable[[], bool]
+    ) -> tuple[QuestionAnswer, ...] | None:
+        """Read a local batch in order; return nothing unless all pages are answered."""
+        from .widgets.live_question_page import LiveQuestionPage
+
+        tui = self.app
+
+        def live() -> bool:
+            return self.app is tui and tui.presenting and is_current()
+
+        def top_interactive() -> Screen:
+            return next(screen for screen in reversed(tui.screens) if screen.interactive)
+
+        if not live():
+            return None
+        if top_interactive() is not tui.screens.base:
+            self.transcript.notice("External question declined because another panel is open.")
+            tui.invalidate()
+            return None
+
+        async def show(index: int) -> QuestionAnswer | None:
+            question = request.questions[index]
+            answer: asyncio.Future[QuestionAnswer | None] = asyncio.get_running_loop().create_future()
+
+            def respond(value: QuestionAnswer | None) -> None:
+                if not answer.done():
+                    answer.set_result(value if live() and top_interactive() is screen else None)
+
+            def submit_text(text: str) -> None:
+                if (
+                    1 <= len(text) <= 4096
+                    and text.strip()
+                    and all(char in "\n\t" or category(char) not in {"Cc", "Cs"} for char in text)
+                ):
+                    respond(text)
+                else:
+                    page.notice = "Enter 1–4096 characters of nonblank text (no control codes)."
+                    tui.invalidate()
+
+            labels = tuple(terminal_safe(option.label).replace("\n", "�") for option in question.options)
+            prompt = [
+                f"{terminal_safe(harness)} · Question {index + 1}/{len(request.questions)}",
+                terminal_safe(question.title),
+                terminal_safe(question.text),
+                "",
+                "Options:",
+            ]
+            for number, (label, option) in enumerate(zip(labels, question.options, strict=True), 1):
+                description = terminal_safe(option.description)
+                prompt.append(f"{number}. {label}" + (f" — {description}" if description else ""))
+            page = LiveQuestionPage(
+                "\n".join(prompt),
+                labels,
+                on_option=lambda option: respond((option,)),
+                on_answer=submit_text,
+                on_cancel=lambda: respond(None),
+                on_multiple=respond if question.multi_select else None,
+                foreground=True,
+            )
+            screen = Screen(page, name=PAGE_SCREEN, modal=True)
+            try:
+                tui.push_screen(screen)
+                value = await answer
+                return value if live() and top_interactive() is screen else None
+            finally:
+                answer.cancel()
+                if top_interactive() is screen:
+                    while tui.screens.top is not screen and tui.screens.top.name == TOAST_SCREEN:
+                        tui.pop_screen()
+                    if tui.screens.top is screen:
+                        tui.pop_screen()
+
+        answers: list[QuestionAnswer] = []
+        for index in range(len(request.questions)):
+            if not live() or top_interactive() is not tui.screens.base:
+                return None
+            answer = await show(index)
+            if answer is None:
+                return None
+            answers.append(answer)
+        return tuple(answers)
 
     # -- questions from the model -------------------------------------------
     def _ask_requested(self, question: QuestionAsked) -> None:

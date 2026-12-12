@@ -1,4 +1,4 @@
-"""A broker question with a scrollable prompt and controls on the same page."""
+"""A live question with a scrollable prompt and controls on the same page."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from zettcode.tui import (
     TextArea,
     TextEvent,
     Widget,
+    key_id,
 )
 
 from .document_page import DocumentPage
@@ -34,13 +35,16 @@ class LiveQuestionPage(Widget):
         on_answer: Callable[[str], None] | None,
         on_cancel: Callable[[], None],
         on_multiple: Callable[[tuple[int, ...]], None] | None = None,
+        foreground: bool = False,
     ) -> None:
         super().__init__()
         self.notice = ""
         self.expired = False
+        self.foreground = foreground
+        self._painted = False
 
         def select(row: ListItem) -> None:
-            if self.expired or self.options.rect.empty:
+            if self.expired or self.options.rect.empty or (self.foreground and not self._painted):
                 return
             if on_multiple is not None:
                 if self.checked:
@@ -72,6 +76,8 @@ class LiveQuestionPage(Widget):
         return (*options, *answer, self.prompt)
 
     def layout(self, rect: Rect) -> None:
+        if rect != self.rect:
+            self._painted = False
         super().layout(rect)
         has_options = bool(self.options.items) and not self.expired
         has_answer = self.on_answer is not None and not self.expired
@@ -109,18 +115,29 @@ class LiveQuestionPage(Widget):
             keys = "↑/↓ choose · Enter send · Esc back"
         else:
             keys = "Enter send · Esc back"
+        if self.foreground:
+            keys = keys.replace("Esc back", "Esc decline batch")
         hint = self.notice or keys
         canvas.draw_text(rect.x, rect.bottom - 1, hint, Style(foreground=self.theme.muted), max_width=rect.width)
+        self._painted = True
 
     def capture_event(self, event: AnyEvent, host: Host) -> bool:
         key = event.key if isinstance(event, KeyEvent) else None
-        if key == "escape":
+        if key == "escape" or (self.foreground and isinstance(event, KeyEvent) and key_id(event) == "ctrl_c"):
             self.on_cancel()
             return True
         if key in ("page_up", "page_down") and not self.prompt.rect.empty:
             return self.prompt.handle(event, host)
         if self.expired:
             return isinstance(event, (KeyEvent, PasteEvent, TextEvent))
+        if self.foreground and isinstance(event, KeyEvent) and key == "enter":
+            # Real terminals can deliver a burst without setting repeat. Do not submit before the page paints.
+            if not self._painted:
+                self.notice = "Review the question, then press Enter to send."
+                host.invalidate()
+                return True
+            if event.repeat:
+                return True
         focused = host.focused_widget()
         if self.on_multiple is not None and focused is self.options:
             space = key == "space" or (isinstance(event, TextEvent) and event.text == " ")
@@ -153,6 +170,10 @@ class LiveQuestionPage(Widget):
     def interrupt(self) -> bool:
         self.on_cancel()
         return True
+
+    def on_unmount(self) -> None:
+        if self.foreground:
+            self.on_cancel()
 
     def expire(self) -> None:
         self.expired = True

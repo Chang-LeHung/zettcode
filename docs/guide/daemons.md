@@ -124,11 +124,11 @@ SQLite and do not grant permission to run tools.
 
 In Auto, if Claude Code sends a tool permission request to the SDK, `/inbox` shows it separately as **Tool approval**.
 Press `Enter` to open the review directly. Review the source, exact tool arguments, and scope, then choose **Deny** or
-**Allow once**. If the review does not fit, resize to see the whole request. Press `Esc` to return to the inbox
-without answering. Allowing it does not change Claude's
+**Allow once**. Use `PgUp` and `PgDn` to review long requests; every part must be shown before you can approve.
+Press `Esc` to return to the inbox without answering. Allowing it does not change Claude's
 rules or approve subsequent calls. ZettCode sets no answer deadline; Claude Code can still withdraw the request.
-No listener, a last-listener disconnect, or a request that cannot be shown in full means denial. A new accepted
-message withdraws the pending approval, even for `followup`; the old turn must end before another starts.
+The request is denied if nobody is listening or the last listener disconnects. A new accepted message withdraws
+the pending approval, even for `followup`; the old turn must end before another starts.
 
 A direct protocol client with the broker token can see and answer these requests too. A selection is not proof that a
 human entered it.

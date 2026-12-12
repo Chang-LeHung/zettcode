@@ -80,6 +80,8 @@ if TYPE_CHECKING:
         ApprovalDecision,
         ApprovalRequest,
         AssistantText,
+        QuestionAnswer,
+        QuestionRequest,
         ToolCall,
         ToolOutcome,
     )
@@ -352,6 +354,7 @@ class ZettCodeApp(
             on_copy=self._copied,
         )
         terminal.inbox_badge = self._inbox_badge
+        terminal.copy_flash = self._panel_copy_flash
         # The terminal tab says what this session is about, like any editor tab.
         self.app.title = self._terminal_title
         # Focus reports are about the window, not the widget under the pointer: watch them here, before routing.
@@ -368,6 +371,7 @@ class ZettCodeApp(
         #: because the status line is a standing report of what the shell is doing,
         #: while this answers something the reader just did.
         self._flash: tuple[str, float, str] | None = None
+        self._copy_flash_screen: Screen | None = None
         self._effort_animation: tuple[str, str, float] | None = None
         #: The context re-measure a restore started, replaced by the next restore.
         self._measure_task: asyncio.Task[None] | None = None
@@ -521,9 +525,21 @@ class ZettCodeApp(
         """
         n = len(text)
         if copy_route() == "terminal":
-            self.flash(f"sent {n} chars to your terminal's clipboard", level="success")
+            message = f"sent {n} chars to your terminal's clipboard"
         else:
-            self.flash(f"copied {n} chars to clipboard", level="success")
+            message = f"copied {n} chars to clipboard"
+        self.flash(message, level="success")
+        self._copy_flash_screen = next(
+            (screen for screen in reversed(self.app.screens) if screen.interactive and screen.modal), None
+        )
+
+    def _panel_copy_flash(self) -> TextLine:
+        """Use the chat's own success pill above a modal page, without a new screen."""
+        if self._copy_flash_screen is not None:
+            top = next(screen for screen in reversed(self.app.screens) if screen.interactive)
+            if top is self._copy_flash_screen:
+                return self._flash_line(in_panel=True)
+        return TextLine(())
 
     def start_effort_animation(self, previous: str, current: str) -> None:
         """Animate the effort slot for a second, when the moment is right for it.
@@ -592,10 +608,11 @@ class ZettCodeApp(
                 message that answers something the reader just did and should be seen to
                 have worked.
         """
+        self._copy_flash_screen = None
         self._flash = (message, monotonic() + seconds, level)
         self.app.request_layout()
 
-    def _flash_line(self) -> TextLine:
+    def _flash_line(self, *, in_panel: bool = False) -> TextLine:
         """Return the flash as a styled line, which is what that row paints.
 
         A plain flash is the accent rather than the muted grey the hints use, and
@@ -607,7 +624,7 @@ class ZettCodeApp(
         stripe across the screen.
         """
         message = self._flash_text()
-        if not message:
+        if not message or (self._copy_flash_screen is not None and not in_panel):
             return TextLine(())
         theme = self.app.theme
         if self._flash is not None and self._flash[2] == "success":
@@ -627,6 +644,7 @@ class ZettCodeApp(
         message, expires, _ = self._flash
         if monotonic() >= expires:
             self._flash = None
+            self._copy_flash_screen = None
             return ""
         return message
 
@@ -758,6 +776,7 @@ class ZettCodeApp(
         tui.set_copy_handler(self._copied)
         if isinstance(tui, TerminalApp):
             tui.inbox_badge = self._inbox_badge
+            tui.copy_flash = self._panel_copy_flash
         tui.title = self._terminal_title
         tui.reduced_motion = placeholder.reduced_motion
         tui.auto_theme = placeholder.auto_theme
@@ -1288,8 +1307,12 @@ class ZettCodeApp(
                 if command and self._turn_running:
                     chosen, argument = self._lookup(value)
                     if chosen is not None and chosen.name == "/inbox" and chosen.busy_policy(argument) == "now":
-                        self._run_command_now(chosen, argument)
-                        return True
+                        from .widgets.live_question_page import LiveQuestionPage
+
+                        widget = next(screen.widget for screen in reversed(self.app.screens) if screen.interactive)
+                        if not (isinstance(widget, LiveQuestionPage) and widget.foreground):
+                            self._run_command_now(chosen, argument)
+                            return True
                 self._refuse_busy()
                 return False
             if command:
@@ -1440,8 +1463,17 @@ class ZettCodeApp(
             async def approve(request: ApprovalRequest, capability: ApprovalCapability) -> ApprovalDecision:
                 return await self._foreground_approval(choice.title, request, capability, is_current=is_current)
 
+            async def ask(request: QuestionRequest) -> tuple[QuestionAnswer, ...] | None:
+                # A busy /inbox command may be loading its page off-thread. Do not open a
+                # question underneath a panel that is already on its way.
+                if any(not task.done() for task in self._now_tasks):
+                    self.transcript.notice("External question declined because another panel is opening.")
+                    self.app.invalidate()
+                    return None
+                return await self._foreground_question(choice.title, request, is_current=is_current)
+
             if self.app.presenting:
-                end = await session.prompt(Prompt(value), on_event=on_event, on_approval=approve)
+                end = await session.prompt(Prompt(value), on_event=on_event, on_approval=approve, on_question=ask)
             else:
                 end = await session.prompt(Prompt(value), on_event=on_event)
             if end.interrupted:

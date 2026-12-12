@@ -19,6 +19,9 @@ from zettcode.harness import (
     HarnessUnavailable,
     OpenOptions,
     Prompt,
+    QuestionAnswer,
+    QuestionHandler,
+    QuestionRequest,
     ToolCall,
     ToolOutcome,
     TurnEnd,
@@ -32,6 +35,71 @@ from .types import SessionInfo
 
 ForegroundApproval = Callable[[ApprovalRequest, ApprovalCapability], Awaitable[ApprovalDecision]]
 _APPROVAL_TIMEOUT = 60.0
+_QUESTION_TIMEOUT = 60.0
+
+
+class _TurnQuestions:
+    """One local batch at a time, on a callback owned by this turn only."""
+
+    def __init__(self, session_id: str, present: QuestionHandler) -> None:
+        self.session_id = session_id
+        self.present = present
+        self.active = False
+        self.pending: asyncio.Future[tuple[QuestionAnswer, ...] | None] | None = None
+        self.seen: set[str] = set()
+
+    async def request(self, request: QuestionRequest) -> tuple[QuestionAnswer, ...] | None:
+        if not (
+            self.active
+            and isinstance(request, QuestionRequest)
+            and request.session_id == self.session_id
+            and isinstance(request.request_id, str)
+            and 0 < len(request.request_id) <= 256
+            and request.request_id.isprintable()
+            and request.request_id.strip()
+            and request.request_id not in self.seen
+            and request.questions
+        ):
+            return None
+        self.seen.add(request.request_id)
+        if self.pending is not None:
+            return None
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + _QUESTION_TIMEOUT
+        try:
+            task = self.pending = asyncio.ensure_future(self.present(request))
+            task.add_done_callback(self._settled)
+            done, _ = await asyncio.wait((task,), timeout=_QUESTION_TIMEOUT)
+            if self.active and loop.time() < deadline and done and not task.cancelled():
+                # The adapter checks each answer against the original, parsed vendor input.
+                answers = task.result()
+                if isinstance(answers, tuple) and len(answers) == len(request.questions):
+                    return answers
+        except Exception:  # noqa: BLE001 - a failed presenter never supplies an answer
+            pass
+        finally:
+            try:
+                await self.dismiss()
+            finally:
+                self.pending = None
+        return None
+
+    def close(self) -> None:
+        self.active = False
+        if self.pending is not None and not self.pending.done():
+            self.pending.cancel()
+
+    async def dismiss(self) -> None:
+        if (task := self.pending) is not None and not task.done():
+            task.cancel()
+            # Give the panel's finally block a chance to run, without extending the deadline
+            # for a presenter that does not cooperate with cancellation.
+            await asyncio.wait((task,), timeout=0)
+
+    @staticmethod
+    def _settled(task: asyncio.Future[tuple[QuestionAnswer, ...] | None]) -> None:
+        if not task.cancelled():
+            task.exception()
 
 
 class _TurnApprovals:
@@ -224,8 +292,9 @@ class ForegroundSession:
         *,
         on_event: Callable[[AssistantText | ToolCall | ToolOutcome], None] | None = None,
         on_approval: ForegroundApproval | None = None,
+        on_question: QuestionHandler | None = None,
     ) -> TurnEnd:
-        """Run one turn using the saved binding. Approvals need a live presenter; host questions are unsupported."""
+        """Run one turn using the saved binding. Interactive routes need an opted-in adapter and presenter."""
         backend = external_backends().get(self.harness)
         if backend is None:
             raise ConfigurationError(f"Unknown external harness: {self.harness}")
@@ -255,6 +324,18 @@ class ForegroundSession:
                 if isinstance(capability, ApprovalCapability) and on_approval is not None
                 else None
             )
+            questions = (
+                _TurnQuestions(self.id, on_question)
+                if capabilities.user_questions and on_question is not None
+                else None
+            )
+
+            def close_interactions() -> None:
+                if approvals is not None:
+                    approvals.close()
+                if questions is not None:
+                    questions.close()
+
             opening = OpenOptions(
                 self.id,
                 self.workspace,
@@ -263,6 +344,7 @@ class ForegroundSession:
                 resume_handle=handle,
                 has_turns=has_turns,
                 request_approval=approvals.request if approvals is not None else None,
+                request_question=questions.request if questions is not None else None,
                 vendor_managed_tools=True,
             )
             async with adapter.open(opening) as conversation:
@@ -270,6 +352,8 @@ class ForegroundSession:
                 number = journal.begin(prompt, sender="User", via="user", group=None)
                 if approvals is not None:
                     approvals.active = True
+                if questions is not None:
+                    questions.active = True
                 try:
                     end = await read_external_turn(
                         conversation,
@@ -277,11 +361,12 @@ class ForegroundSession:
                         journal,
                         number,
                         on_event=on_event,
-                        on_terminal=approvals.close if approvals is not None else None,
+                        on_terminal=close_interactions,
                     )
                 finally:
-                    if approvals is not None:
-                        approvals.close()
+                    close_interactions()
+                    if questions is not None:
+                        await questions.dismiss()
                 journal.set_resume_handle(conversation.resume_handle)
                 detail = {"error_kind": end.error_kind} if end.error_kind is not None else {}
                 journal.append(number, "end", text=end.text, error=end.error, interrupted=end.interrupted, **detail)

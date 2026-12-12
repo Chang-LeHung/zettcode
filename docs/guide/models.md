@@ -38,8 +38,9 @@ To select a model directly, type its qualified alias, for example `/model claude
 After the first message, the harness is fixed. In a Claude Code conversation, both menus show only the
 current model; selecting it leaves the conversation unchanged. Claude Code accepts text only. Use `/new`
 to choose a different model or harness, or `/resume` to switch to another saved conversation. In a live
-terminal, Claude Code uses its native tool set and permissions, but ZettCode does not support foreground
-`AskUserQuestion` prompts. ZettCode can present certain [read or edit escalations](./interface#external-harness-approvals).
+terminal, Claude Code uses its native tool set and permissions. ZettCode can show
+[`AskUserQuestion` prompts](./interface#claude-code-questions) and certain
+[read or edit escalations](./interface#external-harness-approvals) in separate panels.
 
 `/resume` lists native and interactive external sessions in the current workspace, with the harness and model on
 external rows. It does not list external daemon conversations. Choose a row or pass its full local ID to
