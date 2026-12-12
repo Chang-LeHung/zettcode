@@ -1678,6 +1678,197 @@ def test_the_tables_have_their_titles_centered_over_their_columns():
     assert rows[4].index("/work") == _cell_at(opened, "WORKSPACE")
 
 
+def test_the_model_column_carries_the_effort_the_record_reports_beside_the_model():
+    """The level a daemon's process last reported comes after its model, in the column MODEL already had.
+
+    A record that never reported one, and a stored session that has no record at all, keep the model name alone: the
+    column is not a place to guess a level from the configuration or from what a session used to run on.
+    """
+    launched = Daemon(
+        "d-1",
+        "builder",
+        "idle",
+        model="gpt-6.2-sol",
+        effort="high",
+        workspace="/work",
+        title="t",
+        parent_session_id="me",
+        activity=NOW - 60,
+    )
+    quiet = Daemon("d-2", "reader", "dead", model="plain-model", workspace="/work", title="t", activity=NOW - 120)
+    stored = Daemon("s-1", "old", "offline", model="stored-model", effort="high", activity=NOW - 300)
+    opened = HubPage(data(daemons=(launched, quiet), stored=(stored,), me_id="me"), on_close=lambda: None)
+
+    opened._show(DAEMONS)
+    rows = _rendered(opened, 140, 24)
+    assert rows[4].index("gpt-6.2-sol · high") == _cell_at(opened, "MODEL")
+    assert rows[5].index("plain-model") == _cell_at(opened, "MODEL") and "·" not in rows[5]
+    assert [item.value for item in opened.table.filtered("high").items] == ["d-1"]
+
+    opened._show(CHILDREN)
+    rows = _rendered(opened, 140, 24)
+    assert "gpt-6.2-sol · high" in rows[4], "Children draws the same rows"
+
+    opened._show(HISTORY)
+    rows = _rendered(opened, 140, 24)
+    assert rows[4].index("stored-model") == _cell_at(opened, "MODEL") and "·" not in rows[4]
+    assert [item.value for item in opened.table.filtered("stored-model").items] == ["s-1"]
+    assert not opened.table.filtered("high").items, "a stored session has no reported level to find it by"
+
+
+def test_a_narrow_model_column_drops_the_effort_whole_and_keeps_the_other_columns():
+    from zettcode.commands.hub import COLUMN_GAP
+
+    daemon = Daemon(
+        "d-1", "builder", "idle", model="gpt-6.2-sol", effort="high", workspace="/work", title="t", activity=NOW - 60
+    )
+    opened = HubPage(data(daemons=(daemon,)), on_close=lambda: None)
+    opened._show(DAEMONS)
+    table = opened.table
+    gaps = COLUMN_GAP * (len(table.widths) - 1)
+    minimum = table.name_width + COLUMN_GAP + sum(table.minimum_widths) + gaps
+    full = table.name_width + COLUMN_GAP + sum(table.widths) + gaps
+    assert minimum < full, "the level really costs width"
+    _rendered(opened, 200, 24)  # the page's margins and marker do not depend on the width
+    margin = opened.list.rect.width - opened._column_view().room
+
+    rows = _rendered(opened, minimum + margin, 24)
+    assert "[ / ] cols" not in rows[-1], "the level does not cost the table a column"
+    assert "WORKSPACE" in rows[3] and "/work" in rows[4]
+    assert rows[4].index("gpt-6.2-sol") == _cell_at(opened, "MODEL")
+    assert "·" not in rows[4], "the level goes whole, never cut into another word"
+
+    rows = _rendered(opened, full + margin, 24)
+    assert rows[4].index("gpt-6.2-sol · high") == _cell_at(opened, "MODEL")
+
+
+def test_a_model_longer_than_its_column_is_cut_after_the_level_has_gone():
+    from zettcode.tui.testing import Harness
+
+    daemon = Daemon("id", "builder", "idle", model="a-very-long-model-name", effort="high", workspace="/work")
+    opened = HubPage(data(daemons=(daemon,)), on_close=lambda: None)
+    opened._show(DAEMONS)
+    drive = Harness(opened, width=36, height=12)
+    title = row = ""
+    for _ in range(len(opened.table.widths)):
+        rows = drive.render().lines
+        if opened._column_view().first == opened.table.titles.index("MODEL") - 1:
+            title, row = rows[3], rows[4]
+            break
+        drive.write("]")
+    assert "MODEL" in title, "the column was scrolled to and is the only one left"
+    assert "a-very-long-model" in row and "\u2026" in row, "a long model name is cut by its column like any value"
+    assert "·" not in row and "high" not in row, "the level goes before the name is cut"
+
+
+def test_a_filtered_table_keeps_the_level_dropped_whole():
+    """A search keeps the columns where they were, so a filtered table drops the level exactly as the whole one did."""
+    from zettcode.commands.hub import COLUMN_GAP
+
+    launched = Daemon(
+        "d-1", "builder", "idle", model="gpt-6.2-sol", effort="high", workspace="/work", activity=NOW - 60
+    )
+    quiet = Daemon("d-2", "reader", "idle", model="plain-model", workspace="/work", activity=NOW - 120)
+    opened = HubPage(data(daemons=(launched, quiet)), on_close=lambda: None)
+    opened._show(DAEMONS)
+    table = opened.table
+    gaps = COLUMN_GAP * (len(table.widths) - 1)
+    minimum = table.name_width + COLUMN_GAP + sum(table.minimum_widths) + gaps
+    _rendered(opened, 200, 24)  # the page's margins and marker do not depend on the width
+    margin = opened.list.rect.width - opened._column_view().room
+
+    opened._set_query("high")
+    rows = _rendered(opened, minimum + margin, 24)
+    assert [item.value for item in opened.list.items] == ["d-1"], "only the row whose level matched is left"
+    assert rows[4].index("gpt-6.2-sol") == _cell_at(opened, "MODEL")
+    assert "·" not in rows[4], "the narrow window still drops the level whole"
+
+
+def test_a_short_model_name_keeps_the_model_title_whole():
+    """A name shorter than the title must not pull the column below ``MODEL`` and cut its own header.
+
+    ``o3`` is a real name, and the level beside it is the only thing that would make the column wider than the name;
+    the column's minimum is the names never below the title, so the header stays whole at every width that shows it.
+    """
+    daemon = Daemon(
+        "id",
+        "builder",
+        "idle",
+        model="o3",
+        effort="high",
+        workspace="/work",
+        context_tokens=1_000,
+        context_window=1_000_000,
+        compaction_max_tokens=800_000,
+        activity=NOW - 60,
+    )
+    opened = HubPage(data(daemons=(daemon,)), on_close=lambda: None)
+    opened._show(DAEMONS)
+    index = opened.table.titles.index("MODEL") - 1
+
+    assert opened.table.minimum_widths[index] >= len("MODEL")
+    seen = set()
+    for width in range(80, 141, 2):
+        head = _rendered(opened, width, 12)[3]
+        assert "MOD\u2026" not in head, f"{width} columns cut the title of a column that is on screen"
+        seen.update(head.split())
+    assert "MODEL" in seen
+
+
+def test_the_compaction_threshold_has_the_spare_before_the_level():
+    """Both hints ask for room, and the measured threshold is served first: the level waits for what is left."""
+    from zettcode.commands.hub import COLUMN_GAP
+
+    daemon = Daemon(
+        "id",
+        "builder",
+        "idle",
+        model="gpt-6.2-sol",
+        effort="high",
+        workspace="/work",
+        context_tokens=270_900,
+        context_window=1_000_000,
+        compaction_max_tokens=800_000,
+        activity=NOW - 60,
+    )
+    opened = HubPage(data(daemons=(daemon,)), on_close=lambda: None)
+    opened._show(DAEMONS)
+    table = opened.table
+    ctx, model = (table.titles.index(title) - 1 for title in ("CTX", "MODEL"))
+    gaps = COLUMN_GAP * (len(table.widths) - 1)
+    minimum = table.name_width + COLUMN_GAP + sum(table.minimum_widths) + gaps
+    full = table.name_width + COLUMN_GAP + sum(table.widths) + gaps
+    _rendered(opened, 200, 24)  # the page's margins and marker do not depend on the width
+    margin = opened.list.rect.width - opened._column_view().room
+
+    rows = _rendered(opened, minimum + margin + table.widths[ctx] - table.minimum_widths[ctx] + 1, 24)
+    assert "80%" in rows[4], "the threshold has the spare room"
+    assert "·" not in rows[4], "and the level waits until the threshold is whole"
+
+    rows = _rendered(opened, full + margin, 24)
+    assert "80%" in rows[4] and "· high" in rows[4]
+
+
+def test_only_the_daemon_tabs_and_their_model_column_gain_the_level():
+    """The level is written inside MODEL: no table gains a column, and the other tabs keep their own rows."""
+    daemon = Daemon("d", "builder", "idle", model="m", effort="high", workspace="/work")
+    stored = Daemon("s", "old", "offline", model="m", effort="high")
+    opened = HubPage(
+        data(peers=(Peer("p", "t", "idle", "/work", model="m"),), daemons=(daemon,), stored=(stored,)),
+        on_close=lambda: None,
+    )
+    expected = {
+        SESSIONS: ("NAME", "STATE", "UPTIME", "LAST", "CTX", "CACHE", "MODEL", "TITLE", "HARNESS", "WORKSPACE"),
+        DAEMONS: ("NAME", "STATE", "CTX", "CACHE", "UPTIME", "LAST", "MODEL", "TITLE", "HARNESS", "WORKSPACE"),
+        CHILDREN: ("NAME", "STATE", "CTX", "CACHE", "UPTIME", "LAST", "MODEL", "TITLE", "HARNESS", "WORKSPACE"),
+        HISTORY: ("NAME", "STATE", "CTX", "CACHE", "LAST", "MODEL", "TITLE", "HARNESS", "WORKSPACE"),
+    }
+    for tab, titles in expected.items():
+        opened._show(tab)
+        assert opened.table.titles == titles, TABS[tab]
+        assert "EFFORT" not in opened.table.titles
+
+
 @pytest.mark.parametrize("tab", [SESSIONS, DAEMONS, CHILDREN, HISTORY])
 @pytest.mark.parametrize("width", [93, 129], ids=["paged", "all-columns"])
 def test_live_values_keep_hub_column_positions_as_digits_change(tab, width):
@@ -2069,6 +2260,65 @@ def test_marked_row_details_wrap_full_fields_and_return_to_the_same_row(tab):
     assert drive.focused_widget() is opened.list
     assert opened.tab == tab and opened.list.current is mark
     assert opened._columns[tab] == columns and opened.queries[tab] == "literal-title"
+
+
+@pytest.mark.parametrize("tab", [DAEMONS, CHILDREN])
+def test_row_details_give_the_effort_its_own_line_and_the_model_alone(tab):
+    from zettcode.tui.testing import Harness
+
+    launched = Daemon(
+        "marked",
+        "builder",
+        "idle",
+        model="gpt-6.2-sol",
+        effort="high",
+        workspace="/work",
+        title="t",
+        parent_session_id="me",
+        activity=NOW - 60,
+    )
+    quiet = Daemon(
+        "other",
+        "reader",
+        "dead",
+        workspace="/work",
+        title="t",
+        parent_session_id="me",
+        activity=NOW - 120,
+    )
+    opened = HubPage(data(daemons=(launched, quiet), me_id="me"), on_close=lambda: None)
+    opened._show(tab)
+    drive = Harness(opened, width=80, height=24)
+
+    assert drive.write("i")
+    lines = drive.text().splitlines()
+    assert ["Model", "gpt-6.2-sol"] in (line.split() for line in lines), "the model keeps its line to itself"
+    assert ["Effort", "high"] in (line.split() for line in lines)
+    assert "gpt-6.2-sol · high" not in drive.text(), "the table's packed cell is not what the details say"
+
+    assert drive.press("escape")
+    assert drive.press("down")
+    assert drive.write("i")
+    rows = [line.split() for line in drive.text().splitlines()]
+    assert ["Model", "no", "model"] in rows, "a record with no model says what the table says"
+    assert ["Effort", NEVER] in rows, "a record with no level says so"
+
+
+@pytest.mark.parametrize("tab", [SESSIONS, HISTORY])
+def test_a_session_row_details_has_no_effort_line(tab):
+    """Only a daemon record reports a level; a running session and a stored one have no line for one."""
+    from zettcode.tui.testing import Harness
+
+    peer = Peer("marked", "t", "idle", "/work", session_id="marked", model="m")
+    stored = Daemon("marked", "old", "offline", model="m", effort="high", workspace="/work", title="t")
+    opened = HubPage(data(peers=(peer,), stored=(stored,)), on_close=lambda: None)
+    opened._show(tab)
+    drive = Harness(opened, width=80, height=24)
+
+    assert drive.write("i")
+    rows = [line.split() for line in drive.text().splitlines()]
+    assert ["Model", "m"] in rows
+    assert not any(row[:1] == ["Effort"] for row in rows), "no record, no level"
 
 
 @pytest.mark.parametrize("window", [None, 0, -1, 64_000, 32_000])

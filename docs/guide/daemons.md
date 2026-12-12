@@ -251,6 +251,12 @@ for **Auto-compact at**, including the exact token limit. A `--compact` override
 from before the threshold was recorded says `Not reported`, which is not a guess at one, and an external harness,
 whose compaction policy this program does not read, says `—`.
 
+On **Daemons** and **Children**, `MODEL` writes the model the record names and, after it, the reasoning level its
+process last reported — `GPT-6.2-sol · high`. That level is what the daemon runs at, not one a reader asked for and not
+a default from the configuration, so a record that never reported one is shown by its model name alone; **History**
+rows have no record at all and show only the model. A narrow window drops the level whole rather than cutting it into
+another level's name, and keeps the model and the columns beside it. Press `i` for **Effort** on a line of its own.
+
 On **Sessions**, **Daemons**, **Children**, and **History**, `CACHE` shows cache-read
 input tokens divided by all input tokens (including cache reads and writes) on the latest completed model call in the
 main conversation. It is not a session total and does not include side questions. `0.00%` is a reported miss; `—`

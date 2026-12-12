@@ -158,9 +158,11 @@ class Daemon:
     ``label`` is what the row is called; ``name`` and ``title`` are the two things it may be called after, kept apart
     because a search finds either. ``effort``, ``permission`` and ``system_prompt`` are what the record says the
     daemon ran at, so that starting it again does not change them: a daemon that was denied a shell is not given one
-    by pressing Enter, and one started as a reviewer is not started as a builder. ``activity`` is when the daemon's
-    record was last written, or for an ``offline`` row when its conversation last changed; the tab is sorted by it,
-    newest first.
+    by pressing Enter, and one started as a reviewer is not started as a builder. ``effort`` is also what the MODEL
+    column writes beside the model — the level its process last reported, not a request waiting to be applied and not a
+    configuration default, so a record that never reported one is shown by its model name alone. ``activity`` is when
+    the daemon's record was last written, or for an ``offline`` row when its conversation last changed; the tab is
+    sorted by it, newest first.
     """
 
     session_id: str
@@ -249,18 +251,28 @@ class Table:
     name_width: int = 4
     #: Minimum CTX width without the optional compaction hint; zero for tables without a hint.
     ctx_usage_width: int = 0
+    #: Minimum MODEL width without the optional effort beside the model name; zero for tables without one.
+    model_width: int = 0
 
     @property
     def minimum_widths(self) -> tuple[int, ...]:
-        if not self.ctx_usage_width:
-            return self.widths
-        ctx = self.titles.index("CTX") - 1
-        return (*self.widths[:ctx], self.ctx_usage_width, *self.widths[ctx + 1 :])
+        """The widths the columns need without the optional hints (a threshold, a reasoning level)."""
+        widths = list(self.widths)
+        if self.ctx_usage_width:
+            widths[self.titles.index("CTX") - 1] = self.ctx_usage_width
+        if self.model_width:
+            widths[self.titles.index("MODEL") - 1] = self.model_width
+        return tuple(widths)
+
+    def fits(self, room: int, *, hints: bool) -> bool:
+        """Return whether every column fits at its width with the optional hints, or at its minimum without them."""
+        widths = self.widths if hints else self.minimum_widths
+        gaps = COLUMN_GAP * max(0, len(widths) - 1)
+        return self.name_width + COLUMN_GAP + sum(widths) + gaps <= room
 
     def name_layout(self, room: int) -> tuple[int, bool]:
         """Keep the full table's NAME width even when a filter hides its widest row."""
-        gaps = COLUMN_GAP * max(0, len(self.widths) - 1)
-        fits = self.name_width + COLUMN_GAP + sum(self.minimum_widths) + gaps <= room
+        fits = self.fits(room, hints=False)
         return (self.name_width if fits else min(self.name_width, max(4, room // 3))), fits
 
     def filtered(self, query: str, *, name_width: int | None = None) -> Table:
@@ -452,6 +464,23 @@ def _centered(text: str, width: int) -> str:
     return " " * left + text + " " * (width - left - display_width(text))
 
 
+def _grown_into_spare(
+    widths: tuple[int, ...], table: Table, title: str, first: int, last: int, detail: int
+) -> tuple[int, ...]:
+    """Widen one column's optional hint into the window's spare room, never past its full width.
+
+    A hint can use the spare space of a window, but does not decide which columns fit: a window that fits the columns
+    without it keeps them all, and the hint is written only where a cell has room for it.
+    """
+    index = table.titles.index(title) - 1
+    if not first <= index < last or widths[index] >= table.widths[index]:
+        return widths
+    spare = detail - sum(widths[first:last]) - COLUMN_GAP * (last - first - 1)
+    if spare <= 0:
+        return widths
+    return (*widths[:index], min(table.widths[index], widths[index] + spare), *widths[index + 1 :])
+
+
 def _table(
     titles: tuple[str, ...],
     rows: Sequence[tuple[str, str, str, tuple[str, ...], str]],
@@ -565,6 +594,8 @@ def _history_table(data: HubData) -> Table:
 _COMPACTION_MARK = " → "
 #: What separates a threshold from nothing measured yet: an arrow out of ``—`` would read as a conversion.
 _COMPACTION_HINT = " · compact at "
+#: What joins a daemon's model to the reasoning level its record reports, in the MODEL cell and what it is found by.
+_EFFORT_MARK = " · "
 # Reserve all three numeric slots when a threshold is present, even before the first measured request.
 _CTX_USAGE_WIDTH = len("100.0% (999.9k)")
 _CTX_LIMIT_WIDTH = len(" → 100.0%")
@@ -604,6 +635,26 @@ def _fitted_context(cell: str, budget: int) -> str:
         return f"{usage}→{limit}"
     trimmed = aligned_usage.rstrip()
     return trimmed if display_width(trimmed) <= budget else usage
+
+
+def _model_parts(cell: str) -> tuple[str, str, str]:
+    """Split a MODEL cell into its model, the mark that joins the reasoning level, and the level itself.
+
+    A cell with no level comes back whole, with two empty strings.
+    """
+    model, mark, effort = cell.partition(_EFFORT_MARK)
+    return (model, mark, effort) if mark else (cell, "", "")
+
+
+def _fitted_model(cell: str, budget: int) -> str:
+    """Fit a MODEL cell into ``budget`` columns, keeping the level whole or leaving it out.
+
+    A level is never shortened, because a cut ``hig`` would read as another level, and the model name is what says
+    which agent a row is: a narrow window drops the hint and keeps the name, which is then cut by the caller if even
+    that does not fit.
+    """
+    model, mark, _ = _model_parts(cell)
+    return model if mark and display_width(cell) > budget else cell
 
 
 def _auto_compact(daemon: Daemon) -> tuple[str, str]:
@@ -666,6 +717,9 @@ def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Tab
             else external_harness_title(daemon.harness) or daemon.harness
         )
         model = daemon.model or (NEVER if notice else "no model")
+        # The reasoning level the record reports, beside the model it belongs to: a stored session has no record and
+        # so no level, and no model at all leaves the hint off rather than writing a level next to "no model".
+        effort = "" if notice or not daemon.model else daemon.effort
         context = context_cell(index)
         cache = _cache_cell(daemon.cache_hit_rate)
         rows.append(
@@ -679,12 +733,12 @@ def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Tab
                     cache,
                     *((_duration(daemon.started_at, data.now) if state != OFFLINE else NEVER,) if not notice else ()),
                     _ago(daemon.activity, data.now),
-                    model,
+                    f"{model}{_EFFORT_MARK}{effort}" if effort else model,
                     truncate(daemon.title or "untitled", TABLE_TITLE_WIDTH),
                     runtime,
                     daemon.workspace,
                 ),
-                f"{daemon.label} {daemon.name} {daemon.title} {daemon.session_id} {runtime} {model} "
+                f"{daemon.label} {daemon.name} {daemon.title} {daemon.session_id} {runtime} {model} {effort} "
                 f"{_unpad_context(context)} {cache}",
             )
         )
@@ -709,6 +763,19 @@ def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Tab
         # The full width reserves room for a future reading, but an all-unknown usage column can fit as just CTX/—.
         minimum = usage_width if any(head for head, _, _ in contexts) else len("CTX")
         table = dataclasses.replace(table, ctx_usage_width=minimum)
+    model_index = titles.index("MODEL") - 1
+    if any(_model_parts(cells[model_index])[1] for cells in table.cells if cells):
+        # The level is a hint beside the model name: the column can be as narrow as the names alone — never narrower
+        # than its own title — and the hint is dropped whole when there is no room for it rather than costing the
+        # reader another column.
+        table = dataclasses.replace(
+            table,
+            model_width=max(
+                display_width(titles[model_index + 1]),
+                *(display_width(_model_parts(cells[model_index])[0]) for cells in table.cells if cells),
+            ),
+        )
+
     if notice and data.offline_cut:
         # A row of words, not a session: it cannot be marked, so no key acts on it, and it has no `find`, so no search
         # keeps it. The two lists stay the same length.
@@ -745,6 +812,7 @@ _DETAIL_GROUPS = (
         "Model & usage",
         (
             ("MODEL", "Model"),
+            ("EFFORT", "Effort"),
             ("HARNESS", "Harness"),
             ("CTX", "Context"),
             ("AUTO_COMPACT", "Auto-compact at"),
@@ -1032,6 +1100,8 @@ class HubPage(ListPage):
         widths = table.minimum_widths
         room = max(0, width - self.list.MARKER_WIDTH)
         name, fits = table.name_layout(room)
+        if fits and table.fits(room, hints=True):
+            widths = table.widths  # every column and every hint has room
         first, last = 0, len(widths)
         detail = max(0, room - name - self.list.COLUMN_GAP)
         items = table.items
@@ -1043,12 +1113,9 @@ class HubPage(ListPage):
                 used += COLUMN_GAP + widths[last]
                 last += 1
         if table.ctx_usage_width:
-            ctx = table.titles.index("CTX") - 1
-            if first <= ctx < last:
-                spare = detail - sum(widths[first:last]) - COLUMN_GAP * (last - first - 1)
-                # The hint can use spare space, but does not decide which columns fit.
-                width_for_ctx = min(table.widths[ctx], widths[ctx] + max(0, spare))
-                widths = (*widths[:ctx], width_for_ctx, *widths[ctx + 1 :])
+            widths = _grown_into_spare(widths, table, "CTX", first, last, detail)
+        if table.model_width:
+            widths = _grown_into_spare(widths, table, "MODEL", first, last, detail)
         if widths:
             items = self._project_rows(first, last, name, detail, _short_ids(table.fallback_ids, name), widths)
         view = _TableView(table, width, offset, first, last, name, detail, widths, items)
@@ -1101,8 +1168,11 @@ class HubPage(ListPage):
         for index in range(first, last):
             cell = cells[index]
             budget = min(widths[index], room) if first == last - 1 else widths[index]
-            if self.table.titles[index + 1] == "CTX" and display_width(cell) > budget:
+            title = self.table.titles[index + 1]
+            if title == "CTX" and display_width(cell) > budget:
                 cell = _fitted_context(cell, budget)
+            elif title == "MODEL" and display_width(cell) > budget:
+                cell = _fitted_model(cell, budget)
             if index == last - 1:
                 pieces.append(truncate(cell, budget))
             else:
@@ -1466,6 +1536,10 @@ class HubPage(ListPage):
         fields.update(TITLE=title or "untitled", ID=session_id, CTX=_unpad_context(_context_parts(fields["CTX"])[0]))
         if self.tab in DAEMON_TABS and daemon is not None:
             fields["AUTO_COMPACT"] = _auto_compact(daemon)[1]
+            # The table packs the level beside the model to save a column; the details give each its own line, and
+            # MODEL keeps the name the table shows (or its "no model") without one.
+            fields["MODEL"] = daemon.model or "no model"
+            fields["EFFORT"] = daemon.effort or ""
         self.app.push_screen(Screen(_RowDetails(TABS[self.tab], fields), name=PAGE_SCREEN, modal=True))
 
     def _show_history(self) -> None:
