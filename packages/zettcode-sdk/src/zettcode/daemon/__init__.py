@@ -16,10 +16,12 @@ from zettcode.engine.plugins.children import CHILD_STATE_ENV, PLUGIN_ARGS_ENV
 #: Native daemon shell levels. ``ask`` uses live approvals in the terminal inbox.
 PERMISSIONS = ("deny", "ask", "safe", "full")
 #: External modes are validated against the selected adapter before starting it.
-SPAWN_PERMISSIONS = (*PERMISSIONS, "auto", "read-only")
+SPAWN_PERMISSIONS = (*PERMISSIONS, "auto", "read-only", "workspace-write")
+COLLABORATION_MODES = ("default", "plan")
 
 __all__ = [
     "CHILD_STATE_ENV",
+    "COLLABORATION_MODES",
     "PERMISSIONS",
     "PLUGIN_ARGS_ENV",
     "SPAWN_PERMISSIONS",

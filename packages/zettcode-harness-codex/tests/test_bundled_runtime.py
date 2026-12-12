@@ -14,7 +14,7 @@ from importlib.metadata import entry_points
 import pytest
 from codex_cli_bin import bundled_codex_path
 
-from zettcode.harness import AssistantText, OpenOptions, Prompt, TurnEnd
+from zettcode.harness import ApprovalDecision, AssistantText, HarnessUnavailable, OpenOptions, Prompt, TurnEnd
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="needs the POSIX bundled Codex runtime")
 
@@ -59,7 +59,8 @@ def codex_workspace(tmp_path, monkeypatch):
     return workspace, user_config, home
 
 
-async def test_pinned_runtime_disables_inherited_user_and_project_mcp(codex_workspace, monkeypatch):
+@pytest.fixture
+def stop_codex_on_eof(monkeypatch):
     # Stdio EOF is the App Server's normal graceful shutdown. This also runs where signals to
     # subprocesses are unavailable in the test sandbox; don't change teardown for other executables.
     terminate = subprocess.Popen.terminate
@@ -72,6 +73,10 @@ async def test_pinned_runtime_disables_inherited_user_and_project_mcp(codex_work
             assert proc.wait(timeout=5) == 0
 
     monkeypatch.setattr(subprocess.Popen, "terminate", terminate_on_eof)
+
+
+@pytest.mark.usefixtures("stop_codex_on_eof")
+async def test_pinned_runtime_disables_inherited_user_and_project_mcp(codex_workspace):
     workspace, config, _ = codex_workspace
     before = config.read_bytes()
     options = OpenOptions("host-session", workspace, vendor_managed_tools=True)
@@ -79,6 +84,27 @@ async def test_pinned_runtime_disables_inherited_user_and_project_mcp(codex_work
         assert conversation.resume_handle
     assert config.read_bytes() == before
     assert not tuple(workspace.glob("*.marker"))
+
+
+@pytest.mark.usefixtures("stop_codex_on_eof")
+@pytest.mark.parametrize("source", ["user", "project"])
+async def test_pinned_runtime_refuses_inherited_execpolicy_allow(codex_workspace, source):
+    workspace, _, home = codex_workspace
+    rules = (home if source == "user" else workspace / ".codex") / "rules"
+    rules.mkdir()
+    allow = rules / "fixture.rules"
+    allow.write_text('prefix_rule(pattern=["/bin/echo"], decision="allow")\n', encoding="utf-8")
+
+    async def deny(_request):
+        return ApprovalDecision.DENY
+
+    options = OpenOptions(
+        "host-session", workspace, vendor_managed_tools=True, workspace_write=True, request_approval=deny
+    )
+    with pytest.raises(HarnessUnavailable, match="cannot inherit execpolicy rules"):
+        async with _registered_adapter().open(options):
+            pytest.fail("started workspace-write with an inherited allow rule")
+    assert allow.is_file()
 
 
 async def test_pinned_runtime_custom_provider_turn_interrupt_and_exact_resume(codex_workspace):

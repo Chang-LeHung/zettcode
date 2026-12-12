@@ -273,6 +273,8 @@ def test_the_levels_the_sdk_offers_are_the_daemons_own():
 async def test_spawn_refuses_what_it_can_see_is_wrong_before_it_starts_anything(folders):
     with pytest.raises(ConfigurationError, match="deny, ask, safe, full"):
         await daemons.spawn_daemon(folders, permission="invalid")
+    with pytest.raises(ConfigurationError, match="collaboration mode"):
+        await daemons.spawn_daemon(folders, collaboration_mode="other")
     with pytest.raises(ConfigurationError, match="No such directory"):
         await daemons.spawn_daemon(folders / "absent")
     with pytest.raises(ConfigurationError, match="system prompt"):
@@ -303,6 +305,7 @@ async def test_spawn_forwards_an_omitted_permission_to_the_process_layer(folders
             "name": "review",
             "title": "Fix the parser",
             "permission": None,
+            "collaboration_mode": None,
             "system_prompt": None,
             "plugin_state": None,
             "inherited_permission": None,
@@ -310,6 +313,36 @@ async def test_spawn_forwards_an_omitted_permission_to_the_process_layer(folders
     ]
     assert made.session_id == "01made" and made.name == "review"
     assert made.harness == "zettcode"
+
+
+async def test_active_client_passes_external_modes_to_spawn(folders, monkeypatch):
+    config = config_for(folders)
+
+    def start(self, workspace, **options):
+        assert options["harness"] == "codex"
+        assert options["permission"] == "workspace-write"
+        assert options["collaboration_mode"] == "plan"
+        entry = Registry().record(workspace, "01made", create=True)
+        entry.save(
+            State(
+                "01made",
+                str(workspace),
+                0,
+                "idle",
+                "token",
+                1.0,
+                harness=options["harness"],
+                permission=options["permission"],
+                collaboration_mode=options["collaboration_mode"],
+            )
+        )
+        return entry
+
+    monkeypatch.setattr(Daemons, "start", start)
+    async with Client(config=config) as client:
+        spawned = await client.spawn_daemon(harness="codex", permission="workspace-write", collaboration_mode="plan")
+    assert (spawned.harness, spawned.permission, spawned.collaboration_mode) == ("codex", "workspace-write", "plan")
+    assert daemons.list_daemons()[0].collaboration_mode == "plan"
 
 
 async def test_active_client_resume_does_not_replace_saved_ask_with_full(folders, monkeypatch):

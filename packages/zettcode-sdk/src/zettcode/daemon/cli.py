@@ -29,7 +29,7 @@ from typing import TYPE_CHECKING
 from zettcode.sdk.harnesses import harness_ids
 from zettcode.table import block, table
 
-from . import PERMISSIONS, PLUGIN_ARGS_ENV, SPAWN_PERMISSIONS
+from . import COLLABORATION_MODES, PERMISSIONS, PLUGIN_ARGS_ENV, SPAWN_PERMISSIONS
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from collections.abc import Sequence
@@ -141,9 +141,15 @@ def _build_parser(
         choices=SPAWN_PERMISSIONS,
         help=(
             "ZettCode shell level (deny, ask, safe or full; ask uses the live inbox, new sessions default to full), "
-            "Claude Code mode (auto or deny; new sessions default to auto), or Codex read-only "
-            "(the default and only mode for Codex). Resumes keep the saved level."
+            "Claude Code mode (auto or deny; new sessions default to auto), or Codex read-only (default) "
+            "or workspace-write (live inbox approvals for escalations). Resumes keep the saved level."
         ),
+    )
+    spawn.add_argument(
+        "--collaboration-mode",
+        choices=COLLABORATION_MODES,
+        help="Codex collaboration mode: default for new sessions, or plan for structured inbox questions. "
+        "Resumes keep the saved mode.",
     )
     spawn.add_argument(
         "--title",
@@ -297,6 +303,7 @@ def _build_parser(
     run.add_argument("--title", default=None, help=argparse.SUPPRESS)
     run.add_argument("--harness", default="zettcode", choices=harness_ids(), help=argparse.SUPPRESS)
     run.add_argument("--permission", required=True, choices=SPAWN_PERMISSIONS, help=argparse.SUPPRESS)
+    run.add_argument("--collaboration-mode", choices=COLLABORATION_MODES, default="default", help=argparse.SUPPRESS)
     run.add_argument("--system", default=None, help=argparse.SUPPRESS)
     run.add_argument("--parent-session-id", default=None, help=argparse.SUPPRESS)
     if not with_plugins:
@@ -391,6 +398,8 @@ def _entry(record: Record) -> list[str]:
         ("output", _tokens_cell(state.output_tokens)),
         ("shell", state.permission or "?"),
     ]
+    if state.harness != "zettcode":
+        fields.append(("collaboration", state.collaboration_mode))
     if state.parent_session_id is not None:
         fields.append(("parent", state.parent_session_id))
     if state.system_prompt:
@@ -447,6 +456,7 @@ def _record_json(record: Record) -> dict[str, object]:
         "model": state.model if state is not None else None,
         "effort": state.effort if state is not None else None,
         "permission": state.permission if state is not None else None,
+        "collaboration_mode": state.collaboration_mode if state is not None else None,
         "system_prompt": state.system_prompt if state is not None else None,
         "parent_session_id": state.parent_session_id if state is not None else None,
         "status": record.status,
@@ -483,6 +493,7 @@ def _spawn(args: argparse.Namespace, harness: str, plugin_arguments: dict[str, d
             name=args.name,
             title=args.title,
             permission=args.permission,
+            collaboration_mode=args.collaboration_mode,
             system_prompt=args.system,
             plugin_arguments=plugin_arguments,
             plugin_state=_plugin_state(),
@@ -512,6 +523,8 @@ def _spawn(args: argparse.Namespace, harness: str, plugin_arguments: dict[str, d
         if args.compact is not None:
             print(f"compact  {str(args.compact).removesuffix('.0')}%")
         print(f"shell    {state.permission or '?'}")
+        if state.harness != "zettcode":
+            print(f"collaboration {state.collaboration_mode}")
         if state.system_prompt:
             print(f"role     {_role_cell(state.system_prompt)}")
     print()
@@ -674,6 +687,8 @@ def _update(args: argparse.Namespace) -> int:
         print(f"title    {state.title or '-'}")
         print(f"model    {state.model or '?'}" + (f" · effort {state.effort}" if state.effort else ""))
         print(f"shell    {state.permission or '?'}")
+        if state.harness != "zettcode":
+            print(f"collaboration {state.collaboration_mode}")
         if state.system_prompt:
             print(f"role     {_role_cell(state.system_prompt)}")
         if state.requested_model is not None or state.requested_effort is not None:
@@ -776,6 +791,7 @@ def _run(args: argparse.Namespace) -> int:
         name=args.name,
         title=args.title,
         permission=args.permission,
+        collaboration_mode=args.collaboration_mode,
         harness=args.harness,
         system_prompt=args.system,
         plugin_arguments=_plugin_arguments(),

@@ -2,7 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import asyncio
+import json
+import os
+from collections.abc import Awaitable, Callable
+from concurrent.futures import Future
+from dataclasses import dataclass
 from subprocess import TimeoutExpired
 from threading import Event, Lock
 
@@ -12,10 +17,19 @@ from openai_codex.generated.v2_all import TurnStartResponse, TurnStatus
 from openai_codex.models import JsonObject, JsonValue, TurnCompletedNotification
 from pydantic import ValidationError
 
-from zettcode.harness import ToolCall, ToolOutcome
+from zettcode.harness import OpenOptions, ToolCall, ToolOutcome
 
+from ._interactions import COMMAND, QUESTION, RequestId, interaction, request_id
 from ._requests import refusal
 from ._tools import TOOL_METHOD, TurnTools, refused
+
+
+@dataclass(slots=True)
+class _PendingInteraction:
+    ident: RequestId
+    method: str
+    item: str
+    future: Future[None] | None = None
 
 
 class DenyClient(CodexClient):
@@ -31,6 +45,11 @@ class DenyClient(CodexClient):
         self.turn_tools: TurnTools | None = None
         self._turn_revoked = True
         self._start_request: JsonValue = None
+        self.interactions: tuple[OpenOptions, asyncio.AbstractEventLoop] | None = None
+        self._pending: _PendingInteraction | None = None
+        self._interaction_ids: set[RequestId] = set()
+        self._interaction_items: set[tuple[str, str]] = set()
+        self._commands: dict[str, tuple[str, str]] = {}
         super().__init__(config, approval_handler=self._handle_request)
 
     def _reject(self, reason: str) -> CodexError:
@@ -56,6 +75,7 @@ class DenyClient(CodexClient):
             if (
                 params is None
                 or self._turn_revoked
+                or self._pending is not None
                 or self.protocol_error.is_set()
                 or not self._turn_id
                 or params.get("threadId") != self.thread_id
@@ -67,6 +87,157 @@ class DenyClient(CodexClient):
         result = tools.wait(future)
         with self._turn_guard:
             return tools.finish(call_id, future, result)
+
+    def _reader_loop(self) -> None:
+        # SDK 0.174.0 invokes its synchronous approval handler inline, without the wire ID.
+        # Keep its router, but let interactive replies race with withdrawal under our turn lock.
+        try:
+            while True:
+                message = self._read_message()
+                if (method := message.get("method")) is not None:
+                    assert isinstance(method, str)
+                    if "id" not in message:
+                        self._router.route_notification(self._coerce_notification(method, message.get("params")))
+                        continue
+                    ident = request_id(message["id"])
+                    assert ident is not None
+                    if self.interactions is not None:
+                        # Even a request of another method cannot reuse a pending reply's ID.
+                        if ident in self._interaction_ids or len(self._interaction_ids) >= 4096:
+                            raise self._reject("Reused Codex server request ID or too many requests on this connection")
+                        self._interaction_ids.add(ident)
+                    if not self._defer_interaction(ident, method, message.get("params")):
+                        response = self._handle_server_request(message)
+                        self._write_message({"id": ident, "result": response})
+                else:
+                    self._router.route_response(message)
+        except BaseException as error:
+            self._reader_stopped.set()
+            self.revoke_turn()
+            self._router.fail_all(error)
+
+    def _defer_interaction(self, ident: RequestId, method: str, params: JsonValue) -> bool:
+        if self.interactions is None or method not in (COMMAND, QUESTION):
+            return False
+        options, loop = self.interactions
+        with self._turn_guard:
+            item = params.get("itemId") if isinstance(params, dict) else None
+            if (
+                self._turn_revoked
+                or self.protocol_error.is_set()
+                or self._pending is not None
+                or not self._turn_id
+                or not isinstance(params, dict)
+                or params.get("threadId") != self.thread_id
+                or params.get("turnId") != self._turn_id
+                or not isinstance(item, str)
+                or not item.strip()
+                or not item.isprintable()
+                or len(item) > 256
+                or (method, item) in self._interaction_items
+                or (method == COMMAND and self._commands.get(item) != (params.get("command"), params.get("cwd")))
+                or (invoke := interaction(options, ident, method, params)) is None
+            ):
+                return False
+            self._interaction_items.add((method, item))
+            pending = self._pending = _PendingInteraction(ident, method, item)
+            if options.begin_interaction is not None:
+                options.begin_interaction()
+            work = self._review(pending, invoke)
+            try:
+                pending.future = asyncio.run_coroutine_threadsafe(work, loop)
+            except RuntimeError:
+                work.close()
+                self._withdraw_locked()
+                return False
+            return True
+
+    async def _review(self, pending: _PendingInteraction, invoke: Callable[[], Awaitable[JsonObject]]) -> None:
+        try:
+            response = await invoke()
+        except (Exception, asyncio.CancelledError):  # noqa: BLE001 - an unavailable host can only deny
+            denied = refusal(pending.method)
+            assert denied is not None
+            response = denied
+        try:
+            await asyncio.to_thread(self._reply_interaction, pending, response)
+        except CodexError:
+            pass  # _write_message has already poisoned the transport (or close is in progress).
+
+    def _reply_interaction(self, pending: _PendingInteraction, response: JsonObject) -> None:
+        with self._turn_guard:
+            if self._pending is not pending or self._turn_revoked or self._reader_stopped.is_set():
+                return
+            self._pending = None
+            commit = self.interactions[0].commit_interaction if self.interactions is not None else None
+
+            def send() -> None:
+                self._write_interaction_reply(pending.ident, response)
+
+            if commit is None:
+                send()
+            elif not commit(send):
+                self._write_interaction_reply(pending.ident, refusal(pending.method))
+
+    def _write_interaction_reply(self, ident: RequestId, response: JsonObject | None) -> None:
+        # The host can revoke from the event loop. Never make it wait for a full pipe or an
+        # RPC writer while holding the commit lock. On backpressure, close the connection:
+        # a partially written frame has no newline and cannot be retried or followed by a denial.
+        frame = (json.dumps({"id": ident, "result": response}) + "\n").encode()
+        if not self._lock.acquire(blocking=False):
+            raise self._reject("Codex interaction reply would block behind another write")
+        try:
+            if self._reader_stopped.is_set() or self._proc is None or self._proc.stdin is None:
+                raise CodexError("Codex App Server is closing")
+            fd = self._proc.stdin.fileno()
+            os.set_blocking(fd, False)
+            try:
+                if os.write(fd, frame) != len(frame):
+                    raise self._reject("Codex interaction reply filled the App Server pipe")
+            finally:
+                os.set_blocking(fd, True)
+        except (OSError, ValueError) as error:
+            raise self._reject("Could not write the Codex interaction reply without blocking") from error
+        finally:
+            self._lock.release()
+
+    def _withdraw_locked(self, *, deny: bool = False) -> None:
+        if (pending := self._pending) is not None:
+            self._pending = None
+            if pending.future is not None:
+                pending.future.cancel()
+            # Host interruption must decline an outstanding action. Vendor withdrawal and terminal
+            # events have already closed the request; sending a response then would be stale.
+            if deny and not self._reader_stopped.is_set():
+                self._write_interaction_reply(pending.ident, refusal(pending.method))
+            if self.interactions is not None and (commit := self.interactions[0].commit_interaction) is not None:
+                commit(None)
+
+    def _observe_item(self, method: str, params: JsonObject) -> None:
+        item = params.get("item")
+        ident = item.get("id") if isinstance(item, dict) else None
+        if not isinstance(item, dict) or not isinstance(ident, str) or not 0 < len(ident) <= 256:
+            return
+        with self._turn_guard:
+            if self._turn_revoked or params.get("threadId") != self.thread_id or params.get("turnId") != self._turn_id:
+                return
+            if method == "item/completed":
+                self._commands.pop(ident, None)
+                if self._pending is not None and ident == self._pending.item:
+                    self._withdraw_locked()
+            elif item.get("type") == "commandExecution" and self.interactions is not None:
+                command, cwd = item.get("command"), item.get("cwd")
+                if ident in self._commands:
+                    raise self._reject("Duplicate Codex command item")
+                if (
+                    item.get("status") == "inProgress"
+                    and len(self._commands) < 256
+                    and isinstance(command, str)
+                    and len(command) <= 4096
+                    and isinstance(cwd, str)
+                    and len(cwd) <= 4096
+                ):
+                    self._commands[ident] = command, cwd
 
     def _read_message(self) -> dict[str, JsonValue]:
         # SDK 0.174.0 has no sticky reader failure: protect calls made after it has failed the last
@@ -82,15 +253,23 @@ class DenyClient(CodexClient):
             if not isinstance(message["method"], str):
                 raise self._reject("Malformed Codex App Server method")
             if "id" in message:
-                ident = message["id"]
-                if not (isinstance(ident, str) or (type(ident) is int and -(2**63) <= ident < 2**63)):
+                if request_id(message["id"]) is None:
                     raise self._reject("Malformed Codex App Server request ID")
             else:
                 params = message.get("params")
                 thread_id = params.get("threadId") if isinstance(params, dict) else None
                 if self.thread_id is not None and thread_id is not None and thread_id != self.thread_id:
                     raise self._reject("Codex returned an event for another thread")
-                if message["method"] == "turn/completed":
+                if message["method"] == "serverRequest/resolved":
+                    resolved = request_id(params.get("requestId")) if isinstance(params, dict) else None
+                    if resolved is None or not thread_id or thread_id != self.thread_id:
+                        raise self._reject("Invalid Codex request withdrawal")
+                    with self._turn_guard:
+                        if self._pending is not None and resolved == self._pending.ident:
+                            self._withdraw_locked()
+                elif message["method"] in ("item/started", "item/completed") and isinstance(params, dict):
+                    self._observe_item(message["method"], params)
+                elif message["method"] == "turn/completed":
                     try:
                         completed = TurnCompletedNotification.model_validate(params)
                     except ValidationError as error:
@@ -130,7 +309,7 @@ class DenyClient(CodexClient):
         # with fail_all(). These two private SDK seams must be rechecked on any SDK upgrade.
         if self._reader_stopped.is_set():
             raise CodexError("Codex App Server reader has stopped")
-        if payload.get("method") == "turn/start" and self.turn_tools is not None:
+        if payload.get("method") == "turn/start":
             with self._turn_guard:
                 self._start_request = payload["id"]
         try:
@@ -144,17 +323,20 @@ class DenyClient(CodexClient):
             self._turn_starting = True
             self._turn_revoked = False
             self._start_request = None
+            self._interaction_items.clear()
+            self._commands.clear()
             if self.turn_tools is not None:
                 self.turn_tools.begin()
 
-    def _revoke_locked(self) -> None:
+    def _revoke_locked(self, *, deny: bool = False) -> None:
         self._turn_revoked = True
         if self.turn_tools is not None:
             self.turn_tools.revoke()
+        self._withdraw_locked(deny=deny)
 
-    def revoke_tools(self) -> None:
+    def revoke_turn(self, *, deny: bool = False) -> None:
         with self._turn_guard:
-            self._revoke_locked()
+            self._revoke_locked(deny=deny)
 
     def tool_events(self) -> list[ToolCall | ToolOutcome]:
         with self._turn_guard:
@@ -175,7 +357,6 @@ class DenyClient(CodexClient):
         # Unlike SDK close(), terminate before closing a pipe on which another thread may be
         # blocked writing, and reap even after a forced kill. This client is single-use.
         self._reader_stopped.set()
-        self.revoke_tools()
         self._router.fail_all(TransportClosedError("Codex connection closed"))
         try:
             if (proc := self._proc) is not None:
@@ -186,4 +367,5 @@ class DenyClient(CodexClient):
                     proc.kill()
                     proc.wait(timeout=2)
         finally:
+            self.revoke_turn()
             super().close()

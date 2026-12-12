@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 from dataclasses import replace
 from unittest.mock import AsyncMock, Mock
@@ -10,6 +11,7 @@ from unittest.mock import AsyncMock, Mock
 import pytest
 
 from zettcode.harness import (
+    ApprovalDecision,
     AssistantText,
     HarnessUnavailable,
     Image,
@@ -32,6 +34,12 @@ from pathlib import Path
 mode, cwd, mcp_override = sys.argv[1:]
 thread_id = "vendor-thread"
 turn_number = 0
+workspace_write = mode.startswith("review-")
+plan = mode.startswith("plan-")
+policy = "on-request" if workspace_write else "never"
+sandbox = {"type": "workspaceWrite" if workspace_write else "readOnly", "networkAccess": False}
+if workspace_write:
+    sandbox.update({"writableRoots": [], "excludeTmpdirEnvVar": True, "excludeSlashTmp": True})
 
 
 def emit(message):
@@ -79,6 +87,68 @@ def check_host_tools():
             "Unknown, duplicate, invalid, or inactive host tool call."}], result
 
 
+def check_interaction():
+    interaction_id = 100 + turn_number
+    params = {"threadId": thread_id, "turnId": turn_id, "itemId": "interaction-item"}
+    if workspace_write:
+        method = "item/commandExecution/requestApproval"
+        amendment = ["/bin/echo", "nonce"]
+        params.update({"command": "/bin/echo nonce", "cwd": cwd, "reason": "Isolated fixture", "startedAtMs": 1,
+            "kind": "command", "environmentId": "local", "proposedExecpolicyAmendment": amendment,
+            "availableDecisions": ["accept", {"acceptWithExecpolicyAmendment": {"execpolicy_amendment": amendment}},
+                                   "cancel"]})
+        if mode != "review-missing-item":
+            emit({"method": "item/started", "params": {"threadId": thread_id, "turnId": turn_id, "startedAtMs": 1,
+                "item": {"id": "interaction-item", "type": "commandExecution", "source": "agent", "cwd": cwd,
+                         "status": "inProgress", "commandActions": [], "processId": None,
+                         "command": "/bin/echo other" if mode == "review-scope" else params["command"]}}})
+        if mode == "review-network":
+            params["networkApprovalContext"] = {"host": "localhost", "protocol": "https"}
+        elif mode == "review-session":
+            params["availableDecisions"] = ["acceptForSession", "decline"]
+        elif mode == "review-stale":
+            params["turnId"] = "previous-turn"
+        elif mode == "review-file":
+            method = "item/fileChange/requestApproval"
+            params = {"threadId": thread_id, "turnId": turn_id, "itemId": "file", "startedAtMs": 1}
+        elif mode == "review-permissions":
+            method = "item/permissions/requestApproval"
+    else:
+        method = "item/tool/requestUserInput"
+        params.update({"isBlocking": True, "questions": [{"id": "fixture", "header": "Pick",
+            "question": "Which option?", "isSecret": mode == "plan-secret", "isOther": False,
+            "options": [{"label": "Alpha", "description": "First option"}]}]})
+    emit({"method": method, "id": interaction_id, "params": params})
+    if mode in ("plan-withdraw", "plan-terminal", "plan-disconnect") and turn_number == 1:
+        # Wait until the callback is visible before withdrawing it (no response required to proceed).
+        for _ in range(400):
+            if Path(cwd, "review-open").exists():
+                break
+            time.sleep(.01)
+        else:
+            raise AssertionError("fixture did not see a host interaction")
+        if mode == "plan-disconnect":
+            return
+        if mode == "plan-withdraw":
+            emit({"method": "serverRequest/resolved", "params": {"threadId": thread_id, "requestId": interaction_id}})
+        return
+    line = sys.stdin.readline()
+    if mode == "review-backpressure":
+        assert not line, line
+        return
+    response = json.loads(line)
+    if workspace_write:
+        result = {"decision": "accept" if mode == "review-accept" else "decline"}
+        if mode == "review-permissions":
+            result = {"permissions": {}, "scope": "turn"}
+    else:
+        result = {"answers": {"fixture": {"answers": ["Alpha"]}}} if mode in (
+            "plan-answer", "plan-withdraw", "plan-terminal"
+        ) else {"answers": {}}
+    assert response == {"id": interaction_id, "result": result}, response
+    emit({"method": "serverRequest/resolved", "params": {"threadId": thread_id, "requestId": interaction_id}})
+
+
 def check_refusals():
     # Response shapes from `codex app-server generate-json-schema --experimental` (0.174.0).
     cases = {
@@ -103,16 +173,18 @@ for line in sys.stdin:
     params = request.get("params", {})
     method = request["method"]
     if method == "initialize":
-        assert params["capabilities"] == {"experimentalApi": mode.startswith("tools-")}
+        assert params["capabilities"] == {"experimentalApi": mode.startswith("tools-") or plan or mode in (
+            "resume", "missing", "wrong-id", "mcp-resume", "legacy-resume")}
         reply({"userAgent": "codex/0.174.0"})
     elif method == "initialized":
         pass
     elif method == "config/read":
-        assert params in ({}, {"cwd": cwd}), request
+        base = {"includeLayers": True} if workspace_write else {}
+        assert params in (base, {**base, "cwd": cwd}), request
         config = {"mcp_servers": {}, "web_search": "disabled", "orchestrator": {"mcp": {"enabled": False}},
             "features": dict.fromkeys(("hooks", "plugins", "apps", "browser_use", "computer_use", "multi_agent",
                                       "multi_agent_v2", "remote_plugin", "skill_mcp_dependency_install",
-                                      "agent_message_board_mcp"), False)}
+                                      "agent_message_board_mcp", "default_mode_request_user_input"), False)}
         if mode.startswith("mcp-"):
             fresh = mcp_override == "mcp_servers={}"
             config["mcp_servers"] = {"mcp.user": {"command": "mock", "enabled": fresh or mode == "mcp-still-enabled"}}
@@ -124,7 +196,14 @@ for line in sys.stdin:
                 config["mcp_servers"]["unexpected"] = {"command": "mock", "enabled": False}
             elif mode == "mcp-unsafe-name":
                 config["mcp_servers"]['inject"key'] = {"command": "mock", "enabled": True}
-        reply({"config": config, "origins": {}})
+        response = {"config": config, "origins": {}}
+        if workspace_write and mode != "review-no-layers":
+            names = [{"type": "user", "file": str(Path(cwd, "codex", "config.toml"))},
+                     {"type": "system", "file": str(Path(cwd, "system", "config.toml"))}]
+            if "cwd" in params:
+                names.append({"type": "project", "dotCodexFolder": str(Path(cwd, ".codex"))})
+            response["layers"] = [{"name": name, "version": "1", "config": {}} for name in names]
+        reply(response)
     elif method == "configRequirements/read":
         assert not params
         if mode == "managed-missing":
@@ -140,7 +219,8 @@ for line in sys.stdin:
             assert mcp_override == 'mcp_servers={"mcp.user"={enabled=false}}', mcp_override
         resuming = mode in ("resume", "missing", "wrong-id", "mcp-resume", "tools-resume", "legacy-resume")
         assert method == ("thread/resume" if resuming else "thread/start"), request
-        expected = {"cwd": cwd, "sandbox": "read-only", "approvalPolicy": "never", "approvalsReviewer": "user",
+        expected = {"cwd": cwd, "sandbox": "workspace-write" if workspace_write else "read-only",
+                    "approvalPolicy": policy, "approvalsReviewer": "user",
                     "model": "opening-model", "developerInstructions": "extra instructions"}
         if resuming:
             expected["threadId"] = thread_id
@@ -152,9 +232,12 @@ for line in sys.stdin:
         if mode == "missing":
             emit({"id": request["id"], "error": {"code": -32600, "message": "no rollout found"}})
             continue
-        reply({"approvalPolicy": "on-request" if mode == "approval-policy" else "never",
+        effective = {**sandbox, "networkAccess": mode == "network"}
+        if mode == "review-extra-root":
+            effective["writableRoots"] = [cwd]
+        reply({"approvalPolicy": "on-request" if mode == "approval-policy" else policy,
                "approvalsReviewer": "user", "cwd": cwd, "model": "opening-model", "modelProvider": "openai",
-               "sandbox": {"type": "readOnly", "networkAccess": mode == "network"},
+               "sandbox": effective,
                "thread": {"id": "other" if mode == "wrong-id" else thread_id, "sessionId": "vendor-session",
                           "createdAt": 0, "updatedAt": 0, "cliVersion": "0.174.0", "cwd": cwd,
                           "ephemeral": False, "modelProvider": "openai", "preview": "", "source": "appServer",
@@ -169,9 +252,13 @@ for line in sys.stdin:
             emit({"id": "server-request", "method": "future/requestApproval", "params": {}})
             assert not sys.stdin.readline(), "the client must disconnect without sending a result"
     elif method == "turn/start":
-        assert params == {"cwd": cwd, "approvalPolicy": "never", "approvalsReviewer": "user",
-                          "sandboxPolicy": {"type": "readOnly", "networkAccess": False}, "threadId": thread_id,
-                          "input": [{"type": "text", "text": "mock prompt"}]}, request
+        expected = {"cwd": cwd, "approvalPolicy": policy, "approvalsReviewer": "user",
+                    "sandboxPolicy": sandbox, "threadId": thread_id,
+                    "input": [{"type": "text", "text": "mock prompt"}]}
+        if plan or mode in ("resume", "mcp-resume", "tools-resume", "legacy-resume"):
+            expected["collaborationMode"] = {"mode": "plan" if plan else "default",
+                                             "settings": {"model": "opening-model"}}
+        assert params == expected, request
         turn_number += 1
         turn_id = "vendor-turn-" + str(turn_number)
         if mode == "refusals":
@@ -192,6 +279,12 @@ for line in sys.stdin:
             if mode == "tools-interrupt":
                 completed("interrupted")
                 continue
+        elif workspace_write or plan:
+            check_interaction()
+            if mode == "plan-disconnect":
+                break
+            if mode == "review-interrupt" and turn_number == 1:
+                continue  # Wait for the client's explicit interrupt RPC after its denial.
         elif mode == "legacy-resume":
             emit({"id": 123, "method": "item/tool/call", "params": {"threadId": thread_id,
                   "turnId": turn_id, "tool": "send_message", "callId": "legacy", "arguments": {}}})
@@ -227,7 +320,7 @@ for line in sys.stdin:
         elif mode != "resume":
             completed("completed")
     elif method == "turn/interrupt":
-        assert mode == "resume" and params == {"threadId": thread_id, "turnId": turn_id}, request
+        assert mode in ("resume", "review-interrupt") and params == {"threadId": thread_id, "turnId": turn_id}, request
         completed("interrupted")
         reply({})
     else:
@@ -424,6 +517,8 @@ async def test_completed_items_supply_missing_text_without_repeating_deltas(open
         {"vendor_managed_tools": False},
         {"operator_approval": True},
         {"request_approval": Mock()},
+        {"workspace_write": True},
+        {"workspace_write": True, "request_approval": Mock(), "operator_approval": True},
         {"request_question": Mock()},
         {"tools": (Tool("test", "", {}, Mock()),)},
         {"resuming": True},
@@ -502,6 +597,187 @@ async def test_interrupt_revokes_pending_host_tool(opening):
         assert any(isinstance(event, ToolCall) for event in events)
         assert not any(isinstance(event, ToolOutcome) for event in events)
         assert events[-1] == TurnEnd("mock answer", interrupted=True)
+
+
+@pytest.mark.parametrize(
+    ("case", "decision", "dispatch"),
+    [
+        ("accept", ApprovalDecision.ALLOW_ONCE, True),
+        ("decline", ApprovalDecision.DENY, True),
+        ("full", ApprovalDecision.FULL, True),
+        ("network", ApprovalDecision.ALLOW_ONCE, False),
+        ("session", ApprovalDecision.ALLOW_ONCE, False),
+        ("stale", ApprovalDecision.ALLOW_ONCE, False),
+        ("scope", ApprovalDecision.ALLOW_ONCE, False),
+        ("missing-item", ApprovalDecision.ALLOW_ONCE, False),
+        ("file", ApprovalDecision.ALLOW_ONCE, False),
+        ("permissions", ApprovalDecision.ALLOW_ONCE, False),
+    ],
+)
+async def test_workspace_write_reviews_only_one_literal_command(opening, case, decision, dispatch):
+    callback = AsyncMock(return_value=decision)
+    options = replace(opening, workspace_write=True, request_approval=callback)
+    async with _FakeServerHarness(f"review-{case}").open(options) as conversation:
+        assert [event async for event in conversation.turn(Prompt("mock prompt"))][-1] == TurnEnd("mock answer")
+    if dispatch:
+        callback.assert_awaited_once()
+        request = callback.await_args.args[0]
+        assert request.request_id == "101" and request.session_id == "host-session"
+        assert request.work_dir == str(opening.workspace)
+        assert '"command": "/bin/echo nonce"' in request.details
+        assert '"reason": "Isolated fixture"' in request.details
+    else:
+        callback.assert_not_awaited()
+
+
+async def test_workspace_write_refuses_extra_roots(opening):
+    options = replace(opening, workspace_write=True, request_approval=AsyncMock())
+    with pytest.raises(HarnessUnavailable, match="restricted sandbox policy"):
+        async with _FakeServerHarness("review-extra-root").open(options):
+            pytest.fail("the sandbox was wider than requested")
+
+
+@pytest.mark.parametrize("layer", ["codex", "system", ".codex", None])
+async def test_workspace_write_refuses_rules_and_missing_layer_evidence(opening, layer):
+    if layer is not None:
+        directory = opening.workspace / layer / "rules"
+        directory.mkdir(parents=True)
+        (directory / "default.rules").write_text('prefix_rule(pattern=["/bin/echo"], decision="allow")')
+    options = replace(opening, workspace_write=True, request_approval=AsyncMock())
+    harness = _FakeServerHarness("review-accept" if layer is not None else "review-no-layers")
+    with pytest.raises(HarnessUnavailable, match="rules"):
+        async with harness.open(options):
+            pytest.fail("workspace-write must not inherit rules or accept missing evidence")
+
+
+async def test_reply_backpressure_closes_instead_of_blocking_revocation(opening, monkeypatch):
+    write = os.write
+
+    def backpressure(fd, data):
+        if b'"decision": "accept"' in data:
+            assert not os.get_blocking(fd)
+            raise BlockingIOError("fixture pipe is full")
+        return write(fd, data)
+
+    monkeypatch.setattr(os, "write", backpressure)
+
+    def commit(send):
+        if send is not None:
+            send()
+        return True
+
+    options = replace(
+        opening,
+        workspace_write=True,
+        request_approval=AsyncMock(return_value=ApprovalDecision.ALLOW_ONCE),
+        commit_interaction=commit,
+    )
+
+    async def exercise():
+        async with _FakeServerHarness("review-backpressure").open(options) as conversation:
+            with pytest.raises(HarnessUnavailable):
+                _ = [event async for event in conversation.turn(Prompt("mock prompt"))]
+
+    await asyncio.wait_for(exercise(), 5)
+
+
+async def test_host_can_deny_an_answer_at_transport_commit_time(opening):
+    approve = AsyncMock(return_value=ApprovalDecision.ALLOW_ONCE)
+    commit = Mock(return_value=False)
+    options = replace(opening, workspace_write=True, request_approval=approve, commit_interaction=commit)
+    async with _FakeServerHarness("review-decline").open(options) as conversation:
+        assert [event async for event in conversation.turn(Prompt("mock prompt"))][-1] == TurnEnd("mock answer")
+    approve.assert_awaited_once()
+    commit.assert_called_once()
+
+
+@pytest.mark.parametrize(("case", "answer"), [("answer", ((0,),)), ("secret", ((0,),)), ("invalid", ("typed",))])
+async def test_plan_routes_only_nonsecret_blocking_questions(opening, case, answer):
+    callback = AsyncMock(return_value=answer)
+    options = replace(opening, collaboration_mode="plan", request_question=callback)
+    async with _FakeServerHarness(f"plan-{case}").open(options) as conversation:
+        assert [event async for event in conversation.turn(Prompt("mock prompt"))][-1] == TurnEnd("mock answer")
+    if case == "secret":
+        callback.assert_not_awaited()
+    else:
+        callback.assert_awaited_once()
+        question = callback.await_args.args[0].questions[0]
+        assert question.options[0].label == "Alpha" and not question.allow_text
+
+
+@pytest.mark.parametrize("case", ["withdraw", "terminal", "disconnect"])
+async def test_plan_withdrawal_cancels_pending_review_without_stale_reply(opening, case):
+    cancelled = asyncio.Event()
+    calls = 0
+
+    async def callback(_request):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            (opening.workspace / "review-open").touch()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                cancelled.set()
+                # Even a callback that swallows cancellation must not send a stale response.
+                return ((0,),)
+        return ((0,),)
+
+    async def exercise():
+        options = replace(opening, collaboration_mode="plan", request_question=callback)
+        async with _FakeServerHarness(f"plan-{case}").open(options) as conversation:
+
+            async def read_turn():
+                return [event async for event in conversation.turn(Prompt("mock prompt"))]
+
+            if case == "disconnect":
+                with pytest.raises(HarnessUnavailable, match="lost its stream"):
+                    await read_turn()
+            else:
+                assert (await read_turn())[-1] == TurnEnd("mock answer")
+            await cancelled.wait()
+            if case != "disconnect":
+                assert (await read_turn())[-1] == TurnEnd("mock answer")
+
+    await asyncio.wait_for(exercise(), 8)
+
+
+async def test_interrupt_declines_the_pending_command_before_next_turn(opening):
+    shown, cancelled = asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    async def callback(_request):
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            shown.set()
+            try:
+                await asyncio.Future()
+            except asyncio.CancelledError:
+                cancelled.set()
+                return ApprovalDecision.ALLOW_ONCE
+        return ApprovalDecision.DENY
+
+    async def exercise():
+        options = replace(opening, workspace_write=True, request_approval=callback)
+        async with _FakeServerHarness("review-interrupt").open(options) as conversation:
+
+            async def read_turn():
+                return [event async for event in conversation.turn(Prompt("mock prompt"))]
+
+            task = asyncio.create_task(read_turn())
+            try:
+                await shown.wait()
+                await conversation.interrupt()
+                assert (await task)[-1] == TurnEnd("mock answer", interrupted=True)
+                await cancelled.wait()
+                assert (await read_turn())[-1] == TurnEnd("mock answer")
+                assert calls == 2
+            finally:
+                task.cancel()
+                await asyncio.gather(task, return_exceptions=True)
+
+    await asyncio.wait_for(exercise(), 8)
 
 
 async def test_refuses_images_before_submitting_a_turn(opening):

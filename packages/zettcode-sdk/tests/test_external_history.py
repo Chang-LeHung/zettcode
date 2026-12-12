@@ -9,21 +9,28 @@ from dataclasses import replace
 from unittest.mock import AsyncMock
 from uuid import UUID
 
+import pytest
+
 from zettcode.broker.models import Incoming
 from zettcode.broker.protocol import VIA_USER, PeerInfo
 from zettcode.daemon import external, state
 from zettcode.daemon.run import EXIT_OK, EXIT_UNUSABLE, Options
 from zettcode.harness import (
+    ApprovalDecision,
+    ApprovalRequest,
     AssistantText,
     Capabilities,
     Conversation,
     Harness,
     OpenOptions,
     Prompt,
+    QuestionOption,
+    QuestionRequest,
     ToolCall,
     ToolOutcome,
     TurnEnd,
     TurnEvent,
+    UserQuestion,
 )
 from zettcode.modes import MODE_FOLLOWUP, MODE_STEER
 from zettcode.sdk.daemons import daemon_history_page
@@ -70,8 +77,179 @@ class _Harness(Harness):
         yield conversation
 
 
+class _InteractiveHarness(_Harness):
+    capabilities = Capabilities(
+        resume=True,
+        user_questions=True,
+        daemon_read_only=True,
+        daemon_workspace_write=True,
+        daemon_plan=True,
+        daemon_messaging=True,
+        resume_after_first_turn=True,
+        text_only=True,
+    )
+
+
 def _message(text: str, *, mode: str = MODE_FOLLOWUP) -> Incoming:
     return Incoming(PeerInfo("peer-id", "peer", "Peer", "", "idle"), text, 4, VIA_USER, direct=True, mode=mode)
+
+
+@pytest.mark.parametrize("permission", ["read-only", "workspace-write"])
+@pytest.mark.parametrize("mode", ["default", "plan"])
+@pytest.mark.parametrize("saved_messaging", [None, False, True])
+async def test_interactive_daemon_modes_and_exact_resume(tmp_path, monkeypatch, permission, mode, saved_messaging):
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    monkeypatch.setattr(external, "_stop_on_signals", lambda _: None)
+    monkeypatch.setattr(external, "uuid4", lambda: UUID(SESSION_ID))
+    harness = _InteractiveHarness()
+    resume = None if saved_messaging is None else SESSION_ID
+    options = Options(tmp_path, "t", session=resume, permission=permission, harness=harness.id, collaboration_mode=mode)
+    daemon = external.ExternalDaemon(options, SESSION_ID, harness)
+    monkeypatch.setattr(external, "ExternalDaemon", lambda *_: daemon)
+    monkeypatch.setattr(daemon.broker, "connect", AsyncMock())
+    monkeypatch.setattr(daemon.broker, "close", AsyncMock())
+    if resume is not None:
+        external.claim_workspace(daemon.history.path.parent.parent, tmp_path)
+        daemon.history.initialize(SESSION_ID, harness.id, None)
+        daemon.history.begin(Prompt("previous turn"), sender="peer", via=VIA_USER, group="")
+        daemon.history.set_resume_handle(HANDLE, daemon_messaging=saved_messaging)
+
+    async def ready():
+        while not daemon.accepting:
+            await asyncio.sleep(0)
+
+    worker = asyncio.create_task(external.serve_external(options, harness))
+    try:
+        opening, _ = await asyncio.wait_for(harness.opened.get(), 2)
+        await asyncio.wait_for(ready(), 2)
+        assert opening.workspace_write is (permission == "workspace-write")
+        assert opening.vendor_managed_tools and not opening.operator_approval
+        assert opening.collaboration_mode == mode
+        assert opening.resuming is opening.has_turns is (resume is not None)
+        assert opening.resume_handle == (HANDLE if resume is not None else None)
+        expected = () if saved_messaging is False else ("list_sessions", "list_groups", "send_message")
+        assert tuple(tool.name for tool in opening.tools) == expected
+        assert (opening.request_approval is not None) is opening.workspace_write
+        assert (opening.request_question is not None) is (mode == "plan")
+        daemon.active = _message("current turn")
+        request_choice = AsyncMock(return_value=1)
+        monkeypatch.setattr(daemon.broker, "request_choice", request_choice)
+        if opening.request_approval is not None:
+            opening.begin_interaction()
+            details = '{"command": ["echo", "literal\\\\ntext"]}\n'
+            request = ApprovalRequest(SESSION_ID, "approval", "Review once", details, "/workspace")
+            assert await opening.request_approval(request) is ApprovalDecision.ALLOW_ONCE
+            choice = request_choice.await_args.args[0]
+            assert choice.title == request.action and choice.approval
+            assert choice.body == 'Working directory: "/workspace"\n\n' + details
+        if opening.request_question is not None:
+            opening.begin_interaction()
+            request_choice.return_value = "not an option"
+            question = UserQuestion("Select", "Which?", (QuestionOption("One"),), allow_text=False)
+            request = QuestionRequest(SESSION_ID, "question", (question,))
+            assert await opening.request_question(request) is None
+            assert request_choice.await_args.args[0].allow_text is False
+            request_choice.return_value = 0
+            assert await opening.request_question(request) == ((0,),)
+    finally:
+        daemon.stopping.set()
+        assert await asyncio.wait_for(worker, 2) == EXIT_OK
+    assert daemon.record.state.permission == permission
+    assert daemon.record.state.collaboration_mode == mode
+    assert daemon.history.has_daemon_messaging() is (saved_messaging is not False)
+
+
+@pytest.mark.parametrize("revoke", ["steer", "followup", "stop", "withdrawn", None])
+async def test_codex_host_revokes_an_answer_after_broker_return_before_commit(tmp_path, monkeypatch, revoke):
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    harness = _InteractiveHarness()
+    daemon = external.ExternalDaemon(Options(tmp_path, "t", permission="workspace-write"), SESSION_ID, harness)
+    daemon.accepting = True
+    daemon.active = _message("current turn")
+    monkeypatch.setattr(daemon.broker, "request_choice", AsyncMock(return_value=1))
+    request = ApprovalRequest(SESSION_ID, "approval", "Review once", '{"command": "/bin/echo fixture"}', "/tmp")
+    daemon.begin_interaction()
+    assert await daemon.approve_tool(request) is ApprovalDecision.ALLOW_ONCE
+    assert daemon.choice_task is None  # Broker no longer has a pending choice to retract.
+
+    released = asyncio.Event()
+    sent = []
+
+    async def deferred_transport():
+        await released.wait()
+        return await asyncio.to_thread(daemon.commit_interaction, lambda: sent.append(True))
+
+    commit = asyncio.create_task(deferred_transport())
+    if revoke == "stop":
+        daemon.stopping.set()
+    elif revoke == "withdrawn":
+        assert not daemon.commit_interaction(None)
+        assert daemon.take(_message("new request", mode=MODE_FOLLOWUP)).accepted
+        assert not daemon.steer.is_set()
+        commit.cancel()  # Vendor retirement also drops the pending send.
+        with pytest.raises(asyncio.CancelledError):
+            await commit
+        assert not sent
+        return
+    elif revoke is not None:
+        assert daemon.take(_message("new request", mode=revoke)).accepted
+        assert daemon.steer.is_set()
+    released.set()
+    assert (await commit) is (revoke is None)
+    assert sent == ([True] if revoke is None else [])
+
+
+async def test_withdrawn_codex_choice_does_not_interrupt_followups_during_broker_cleanup(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    harness = _InteractiveHarness()
+    daemon = external.ExternalDaemon(Options(tmp_path, "t", permission="workspace-write"), SESSION_ID, harness)
+    daemon.accepting = True
+    daemon.active = _message("current turn")
+    shown, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
+
+    async def display(_choice):
+        shown.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cleaning.set()
+            await release.wait()
+
+    monkeypatch.setattr(daemon.broker, "request_choice", display)
+    request = ApprovalRequest(SESSION_ID, "id", "Review once", "fixture")
+    daemon.begin_interaction()
+    pending = asyncio.create_task(daemon.approve_tool(request))
+    try:
+        await shown.wait()
+        daemon.commit_interaction(None)
+        pending.cancel()
+        await cleaning.wait()
+        assert daemon.choice_task is not None
+        assert daemon.take(_message("queued followup")).accepted
+        assert daemon.followups and not daemon.steer.is_set()
+    finally:
+        release.set()
+        await asyncio.gather(pending, return_exceptions=True)
+
+    daemon.begin_interaction()
+    daemon.commit_interaction(None)
+    assert await daemon.approve_tool(request) is ApprovalDecision.DENY  # Host dispatch lost the withdrawal race.
+
+
+async def test_exact_resume_does_not_replace_a_thread_with_a_missing_handle(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    monkeypatch.setattr(external, "_stop_on_signals", lambda _: None)
+    harness = _InteractiveHarness()
+    options = Options(tmp_path, "t", session=SESSION_ID, harness=harness.id, permission="workspace-write")
+    journal = external.history_for(state.Registry(), str(tmp_path), SESSION_ID)
+    external.claim_workspace(journal.path.parent.parent, tmp_path)
+    journal.initialize(SESSION_ID, harness.id, None)
+    journal.begin(Prompt("previous turn"), sender="peer", via=VIA_USER, group="")
+
+    assert await external.serve_external(options, harness) == EXIT_UNUSABLE
+    assert "refusing to create a replacement" in capsys.readouterr().err
+    assert harness.opened.empty()
+    assert journal.has_turns()
 
 
 async def test_external_daemon_refuses_a_held_journal_writer_lock(tmp_path, monkeypatch, capsys):

@@ -534,7 +534,8 @@ class DaemonInfo:
         model: The model it runs on.
         effort: The reasoning level it runs at, or ``None`` for the model's own.
         permission: Native shell level (``deny``, ``ask``, ``safe``, or ``full``), Claude Code mode
-            (``auto`` or ``deny``), or Codex mode (``read-only``).
+            (``auto`` or ``deny``), or Codex mode (``read-only`` or ``workspace-write``).
+        collaboration_mode: The daemon's collaboration mode, independent of its permission.
         system_prompt: The role it was started with, added to the system prompt of every request, or ``None`` when it
             was given none.
         pid: Its process id, or ``0`` when it never recorded one.
@@ -580,6 +581,7 @@ class DaemonInfo:
     cache_hit_rate: float | None = None
     #: Native daemon's last reported automatic compaction threshold, in tokens, or ``None`` when unreported.
     compaction_max_tokens: int | None = None
+    collaboration_mode: Literal["default", "plan"] = "default"
 
 
 @dataclass(frozen=True, slots=True)

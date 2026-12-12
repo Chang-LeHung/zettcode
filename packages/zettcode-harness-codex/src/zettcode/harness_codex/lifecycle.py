@@ -1,4 +1,4 @@
-"""Codex lifecycle adapter for explicit read-only, deny-escalation use."""
+"""Restricted native Codex conversations through the pinned App Server."""
 
 from __future__ import annotations
 
@@ -17,9 +17,13 @@ from openai_codex.generated.v2_all import (
     AgentMessageThreadItem,
     ConfigReadResponse,
     ConfigRequirementsReadResponse,
+    ProjectConfigLayerSource,
+    SystemConfigLayerSource,
     ThreadResumeResponse,
     ThreadStartResponse,
     TurnStartResponse,
+    UserConfigLayerSource,
+    WorkspaceWriteSandboxPolicy,
 )
 from openai_codex.models import AgentMessageDeltaNotification, ErrorNotification, ItemCompletedNotification
 from openai_codex.types import JsonObject, TurnCompletedNotification, TurnStatus
@@ -57,6 +61,7 @@ _CONFIG = (
     "features.remote_plugin=false",
     "features.skill_mcp_dependency_install=false",
     "features.agent_message_board_mcp=false",
+    "features.default_mode_request_user_input=false",
     "orchestrator.mcp.enabled=false",
 )
 _DISABLED_FEATURES = tuple(
@@ -107,10 +112,54 @@ def _check_managed_features(client: DenyClient) -> None:
         raise HarnessUnavailable("permission", "Codex has managed feature requirements incompatible with this adapter")
 
 
-def _read_restrictions(client: DenyClient, cwd: Path | None) -> dict[str, tuple[bool, str]]:
-    config = client.request(
-        "config/read", {"cwd": str(cwd)} if cwd is not None else {}, response_model=ConfigReadResponse
-    ).config
+def _reject_inherited_rules(response: ConfigReadResponse) -> None:
+    # In 0.174.0 an enabled user, system or project layer loads .rules from its config folder.
+    # A pre-existing allow rule can bypass on-request entirely. Never parse or edit those rules.
+    if response.layers is None:
+        raise HarnessUnavailable("permission", "Codex did not report the configuration layers needed to check rules")
+    types: set[str] = set()
+    for layer in response.layers:
+        if layer.disabled_reason is not None:
+            continue
+        source = layer.name.root
+        types.add(source.type)
+        if isinstance(source, (SystemConfigLayerSource, UserConfigLayerSource)):
+            path = Path(source.file.root)
+            directory = path.parent
+        elif isinstance(source, ProjectConfigLayerSource):
+            path = directory = Path(source.dot_codex_folder.root)
+        else:
+            continue
+        if not path.is_absolute():
+            raise HarnessUnavailable("permission", "Codex did not report absolute configuration paths")
+        try:
+            rules = directory / "rules"
+            try:
+                entries = list(rules.iterdir())
+            except FileNotFoundError:
+                # A dangling symlink or inaccessible directory is not evidence of no rules.
+                rules.lstat()
+                raise HarnessUnavailable("permission", "Could not verify a Codex rules directory") from None
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            raise HarnessUnavailable("permission", "Could not verify a Codex rules directory") from error
+        if any(entry.suffix == ".rules" for entry in entries):
+            raise HarnessUnavailable(
+                "permission", "Codex workspace-write cannot inherit execpolicy rules; use a rules-free configuration"
+            )
+    if not {"system", "user"} <= types:
+        raise HarnessUnavailable("permission", "Codex did not confirm its system and user configuration layers")
+
+
+def _read_restrictions(client: DenyClient, cwd: Path | None, *, write: bool = False) -> dict[str, tuple[bool, str]]:
+    params: JsonObject = {"cwd": str(cwd)} if cwd is not None else {}
+    if write:
+        params["includeLayers"] = True
+    result = client.request("config/read", params, response_model=ConfigReadResponse)
+    if write:
+        _reject_inherited_rules(result)
+    config = result.config
     extra = config.model_extra or {}
     features = extra.get("features")
     orchestrator = extra.get("orchestrator")
@@ -173,10 +222,10 @@ async def _finish(task: asyncio.Task[_T]) -> _T:
 
 
 class _Conversation(Conversation):
-    def __init__(self, client: DenyClient, thread_id: str, workspace: Path) -> None:
+    def __init__(self, client: DenyClient, thread_id: str, turn_params: JsonObject) -> None:
         self._client = client
         self._thread_id = thread_id
-        self._workspace = workspace
+        self._turn_params = turn_params
         self._starting: asyncio.Task[TurnStartResponse] | None = None
         self._interrupting: asyncio.Task[None] | None = None
         self._active = False
@@ -194,12 +243,6 @@ class _Conversation(Conversation):
             raise HarnessUnavailable("connection", "The previous Codex turn is still active")
         if prompt.images:
             raise HarnessUnavailable("configuration", "This Codex adapter supports text prompts only")
-        params: JsonObject = {
-            "cwd": str(self._workspace),
-            "approvalPolicy": "never",
-            "approvalsReviewer": "user",
-            "sandboxPolicy": {"type": "readOnly", "networkAccess": False},
-        }
         self._active = True
         self._finished = False
         self._interrupting = None
@@ -209,7 +252,7 @@ class _Conversation(Conversation):
         failed = False
         self._client.expect_turn()
         self._starting = asyncio.create_task(
-            asyncio.to_thread(self._client.turn_start, self._thread_id, prompt.text, params)
+            asyncio.to_thread(self._client.turn_start, self._thread_id, prompt.text, self._turn_params)
         )
         try:
             started = await asyncio.wait_for(asyncio.shield(self._starting), CODEX.startup_timeout)
@@ -275,7 +318,7 @@ class _Conversation(Conversation):
         except (CodexError, OSError, ValidationError) as error:
             raise HarnessUnavailable("connection", "Codex lost its stream before completing the turn") from error
         finally:
-            self._client.revoke_tools()
+            self._client.revoke_turn()
             self._active = False
             if not self._finished:
                 self._closed = True
@@ -289,12 +332,12 @@ class _Conversation(Conversation):
         if self._finished or self._closed or self._starting is None:
             return
         if self._interrupting is None:
-            self._client.revoke_tools()
             self._interrupting = asyncio.create_task(self._interrupt(self._starting))
         await asyncio.shield(self._interrupting)
 
     async def _interrupt(self, starting: asyncio.Task[TurnStartResponse]) -> None:
         try:
+            await asyncio.to_thread(self._client.revoke_turn, deny=True)
             turn_id = (await asyncio.shield(starting)).turn.id
             if not self._finished and not self._closed:
                 await asyncio.to_thread(self._client.turn_interrupt, self._thread_id, turn_id)
@@ -315,7 +358,7 @@ def _retrieve_exception(task: asyncio.Future[_T]) -> None:
 
 
 class CodexHarness(Harness):
-    """Open a Codex conversation with vendor-managed read-only tools and no escalation."""
+    """Open a restricted Codex conversation without handing over host permissions."""
 
     id = CODEX.id
     title = CODEX.title
@@ -325,10 +368,18 @@ class CodexHarness(Harness):
         overrides = (*_CONFIG, mcp_override)
         return DenyClient(CodexConfig(cwd=str(workspace), config_overrides=overrides, experimental_api=False))
 
-    def _runtime_client(self, workspace: Path, override: str, messaging: bool) -> DenyClient:
+    def _runtime_client(self, workspace: Path, override: str, experimental: bool, write: bool) -> DenyClient:
         client = self._client(workspace, override)
-        if messaging:
-            client.config = replace(client.config, experimental_api=True)
+        config = client.config.config_overrides
+        if write:
+            config = tuple(
+                setting for setting in config if not setting.startswith(("approval_policy=", "sandbox_mode="))
+            ) + (
+                'approval_policy="on-request"',
+                'sandbox_mode="workspace-write"',
+                "sandbox_workspace_write={writable_roots=[],network_access=false,exclude_tmpdir_env_var=true,exclude_slash_tmp=true}",
+            )
+        client.config = replace(client.config, experimental_api=experimental, config_overrides=config)
         return client
 
     @asynccontextmanager
@@ -364,25 +415,27 @@ class CodexHarness(Harness):
             client.on_protocol_error = None
 
     @asynccontextmanager
-    async def _restricted_client(self, workspace: Path, *, messaging: bool = False) -> AsyncIterator[DenyClient]:
+    async def _restricted_client(
+        self, workspace: Path, *, experimental: bool, write: bool
+    ) -> AsyncIterator[DenyClient]:
         # A separate threadless probe is needed because {} merges with lower layers. The runtime
         # reloads config on thread/start and thread/resume. Explicit flags prevent re-enabling known
         # servers in ordinary layers, but this is not isolation against concurrent config edits.
         async with AsyncExitStack() as stack:
             client = await stack.enter_async_context(
-                self._connection(self._runtime_client(workspace, "mcp_servers={}", messaging))
+                self._connection(self._runtime_client(workspace, "mcp_servers={}", experimental, write))
             )
-            global_servers = await asyncio.to_thread(_read_restrictions, client, None)
-            workspace_servers = await asyncio.to_thread(_read_restrictions, client, workspace)
+            global_servers = await asyncio.to_thread(_read_restrictions, client, None, write=write)
+            workspace_servers = await asyncio.to_thread(_read_restrictions, client, workspace, write=write)
             if global_servers or workspace_servers:
                 override = _disabled_servers(workspace_servers, global_servers)
                 await stack.aclose()
                 client = await stack.enter_async_context(
-                    self._connection(self._runtime_client(workspace, override, messaging))
+                    self._connection(self._runtime_client(workspace, override, experimental, write))
                 )
                 names = global_servers.keys() | workspace_servers.keys()
                 for cwd in (None, workspace):
-                    checked = await asyncio.to_thread(_read_restrictions, client, cwd)
+                    checked = await asyncio.to_thread(_read_restrictions, client, cwd, write=write)
                     if checked.keys() - names or any(enabled for enabled, _ in checked.values()):
                         raise HarnessUnavailable("permission", "Codex did not confirm that MCP servers are disabled")
             await asyncio.to_thread(_check_managed_features, client)
@@ -391,9 +444,15 @@ class CodexHarness(Harness):
     @asynccontextmanager
     async def open(self, options: OpenOptions) -> AsyncIterator[Conversation]:
         if not options.vendor_managed_tools:
-            raise HarnessUnavailable("configuration", "Codex read-only still requires opt-in to vendor-managed tools")
-        if options.request_approval is not None or options.operator_approval or options.request_question is not None:
-            raise HarnessUnavailable("configuration", "This Codex adapter does not support interactive host requests")
+            raise HarnessUnavailable("configuration", "Codex requires opt-in to vendor-managed tools")
+        if options.operator_approval or (options.request_approval is not None) != options.workspace_write:
+            raise HarnessUnavailable("configuration", "Codex workspace-write requires manual once-only review")
+        if options.collaboration_mode not in ("default", "plan") or (
+            options.request_question is not None and options.collaboration_mode != "plan"
+        ):
+            raise HarnessUnavailable("configuration", "Codex native questions are supported only in Plan mode")
+        if options.workspace_write and os_name != "posix":
+            raise HarnessUnavailable("configuration", "Codex workspace-write requires the supported POSIX sandbox")
         specs = tool_specs(options.tools)
         if options.resuming or options.has_turns or options.resume_handle is not None:
             if not options.resume_handle or not options.resume_handle.strip():
@@ -403,12 +462,14 @@ class CodexHarness(Harness):
             handle = None
         workspace = options.workspace.resolve()
         _require_local_executor(workspace)
-        params: JsonObject = {
-            "cwd": str(workspace),
-            "approvalPolicy": "never",
-            "approvalsReviewer": "user",
-            "sandbox": "read-only",
-        }
+        policy = "on-request" if options.workspace_write else "never"
+        base: JsonObject = {"cwd": str(workspace), "approvalPolicy": policy, "approvalsReviewer": "user"}
+        params: JsonObject = {**base, "sandbox": "workspace-write" if options.workspace_write else "read-only"}
+        sandbox_type = "workspaceWrite" if options.workspace_write else "readOnly"
+        sandbox_policy: JsonObject = {"type": sandbox_type, "networkAccess": False}
+        if options.workspace_write:
+            sandbox_policy.update({"writableRoots": [], "excludeTmpdirEnvVar": True, "excludeSlashTmp": True})
+        turn_params: JsonObject = {**base, "sandboxPolicy": sandbox_policy}
         if options.model is not None:
             params["model"] = options.model
         if options.instructions is not None:
@@ -416,7 +477,13 @@ class CodexHarness(Harness):
         async with AsyncExitStack() as stack:
 
             async def open_thread() -> tuple[DenyClient, ThreadStartResponse | ThreadResumeResponse]:
-                client = await stack.enter_async_context(self._restricted_client(workspace, messaging=bool(specs)))
+                client = await stack.enter_async_context(
+                    self._restricted_client(
+                        workspace,
+                        experimental=bool(specs) or handle is not None or options.collaboration_mode == "plan",
+                        write=options.workspace_write,
+                    )
+                )
                 if handle is None:
                     if specs:
                         params["dynamicTools"] = specs
@@ -437,12 +504,20 @@ class CodexHarness(Harness):
                 raise HarnessUnavailable("connection", "Could not open the Codex App Server connection") from error
             sandbox = opened.sandbox.root
             if (
-                getattr(opened.approval_policy.root, "value", None) != "never"
+                getattr(opened.approval_policy.root, "value", None) != policy
                 or opened.approvals_reviewer.value != "user"
-                or sandbox.type != "readOnly"
-                or sandbox.network_access is not False
+                or sandbox.type != sandbox_type
+                or getattr(sandbox, "network_access", None) is not False
+                or (
+                    isinstance(sandbox, WorkspaceWriteSandboxPolicy)
+                    and (
+                        sandbox.writable_roots != []
+                        or sandbox.exclude_tmpdir_env_var is not True
+                        or sandbox.exclude_slash_tmp is not True
+                    )
+                )
             ):
-                raise HarnessUnavailable("permission", "Codex did not confirm read-only, deny-escalation policy")
+                raise HarnessUnavailable("permission", "Codex did not confirm the requested restricted sandbox policy")
             thread = opened.thread
             if (
                 not thread.id
@@ -454,10 +529,20 @@ class CodexHarness(Harness):
                 raise HarnessUnavailable("connection", "Codex did not return the expected idle thread and workspace")
             if client.protocol_error.is_set():
                 raise HarnessUnavailable("connection", "Codex sent an unsupported or invalid message")
-            client.thread_id = thread.id
+            loop = asyncio.get_running_loop()
+            if options.collaboration_mode == "plan" or handle is not None:
+                # A resumed rollout may retain a mode from its previous launch. Apply the requested
+                # mode even when switching back to Default; this does not enable the Default question feature.
+                settings: JsonObject = {"model": opened.model}
+                if opened.reasoning_effort is not None:
+                    settings["reasoning_effort"] = opened.reasoning_effort.value
+                turn_params["collaborationMode"] = {"mode": options.collaboration_mode, "settings": settings}
             if specs:
-                client.turn_tools = TurnTools(options.tools, asyncio.get_running_loop())
-            conversation = _Conversation(client, thread.id, workspace)
+                client.turn_tools = TurnTools(options.tools, loop)
+            if options.request_approval is not None or options.request_question is not None:
+                client.interactions = (options, loop)
+            client.thread_id = thread.id
+            conversation = _Conversation(client, thread.id, turn_params)
             try:
                 yield conversation
             finally:
