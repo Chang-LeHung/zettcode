@@ -417,10 +417,10 @@ async def test_sdk_connect_failure_does_not_accept_messages(options, monkeypatch
 
 async def test_resume_refuses_missing_vendor_transcript_but_keeps_local_history(options, monkeypatch, capsys):
     harness = ClaudeHarness()
-    resume = replace(options, session=SESSION_ID)
+    resume = replace(options, session=SESSION_ID, parent_session_id="new-parent")
     daemon = external.ExternalDaemon(resume, SESSION_ID, harness)
     daemon.history.initialize(SESSION_ID, harness.id, options.model)
-    daemon.history.set_resume_handle(SESSION_ID)
+    daemon.history.set_resume_handle(SESSION_ID, parent_session_id="previous-parent")
     daemon.history.begin(Prompt("saved prompt"), sender="peer", via=VIA_USER, group=None)
     monkeypatch.setattr(external, "ExternalDaemon", lambda *_: daemon)
     monkeypatch.setattr(external, "_stop_on_signals", lambda _: None)
@@ -431,6 +431,7 @@ async def test_resume_refuses_missing_vendor_transcript_but_keeps_local_history(
 
     assert await external.serve_external(resume, harness) == EXIT_UNUSABLE
     assert "transcript is missing" in capsys.readouterr().err
+    assert daemon.history.summary(SESSION_ID).parent_session_id == "previous-parent"
     assert any(event.payload.get("text") == "saved prompt" for event in daemon.history.events())
 
 

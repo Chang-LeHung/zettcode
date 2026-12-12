@@ -85,6 +85,34 @@ async def test_a_new_session_gets_a_metadata_file_in_its_own_folder(tmp_path: Pa
     assert _file(store, "s1").parent == store.session_dir("s1")
 
 
+async def test_indexed_parent_survives_a_fork_and_metadata_repair(tmp_path: Path, monkeypatch):
+    store = _store(tmp_path)
+    await store.append("parent", "req", UserMessage(content="hello"))
+    await store.append("child", "req", UserMessage(content="hello"), parent_session_id="parent")
+    fork = store.fork("child")
+    await store.set_title(fork, "Fork title")
+    store.index_daemon_parent(fork, "live-broker-parent")
+    assert store.read(fork).parent_session_id == "child"
+    assert read_session_metadata(_file(store, "child"), "child").parent_session_id == "parent"
+    assert read_session_metadata(_file(store, fork), fork).parent_session_id == "child"
+
+    _file(store, "child").unlink()
+    _log_line(store.legacy_metadata_path, SessionStarted(session_id="child", created_at=LONG_AGO))
+    _log_line(store.legacy_metadata_path, SessionTitle(session_id="child", title="Legacy title"))
+    with monkeypatch.context() as patch:
+
+        def no_header(*args):
+            pytest.fail("tree listing must not open a transcript")
+
+        patch.setattr(SessionStore, "_header", no_header)
+        rows = list(metadata_module.indexed_sessions(tmp_path))
+        assert (str(store.workspace), "child", "Legacy title", None, None) in rows
+        assert (str(store.workspace), fork, "Fork title", "child", "live-broker-parent") in rows
+        assert not _file(store, "child").exists()
+    await store.list_sessions()
+    assert read_session_metadata(_file(store, "child"), "child").parent_session_id == "parent"
+
+
 @pytest.mark.parametrize("field", ["context_tokens", "context_window"])
 @pytest.mark.parametrize("bad", [True, "16000", 16000.0, 0, -1, 10**400, {"tokens": 16000}])
 def test_malformed_context_leaves_the_rest_of_session_metadata_intact(tmp_path, field, bad):

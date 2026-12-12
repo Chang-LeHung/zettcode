@@ -4,6 +4,7 @@ The command is a management surface only. Nothing is ever sent through it — a 
 session is, with ``send_message``, using its session id. What is here is the life around that:
 
     zettcode daemon list
+    zettcode daemon tree [--all] [--json] [--current SESSION]
     zettcode daemon spawn
     zettcode daemon update <session-id>
     zettcode daemon prompt <session-id> TEXT...
@@ -73,6 +74,11 @@ def _build_parser(
         description="Show every daemon recorded under ~/.zettcode/daemon, whichever workspace it works in.",
     )
     listing.add_argument("--json", action="store_true", help="print the daemons as JSON, for a program to read")
+
+    tree = commands.add_parser("tree", help="show sessions and daemons by their recorded parent across workspaces")
+    tree.add_argument("--all", action="store_true", help="include all locally indexed history")
+    tree.add_argument("--json", action="store_true", help="print flat preorder rows and broker status as JSON")
+    tree.add_argument("--current", metavar="SESSION", help="mark this exact session ID as current if it is shown")
 
     models = commands.add_parser(
         "model",
@@ -319,6 +325,8 @@ def daemon_program(argv: Sequence[str] | None = None) -> int:
     args = parser.parse_args(words)
     if args.command == "list":
         return _list(args.json)
+    if args.command == "tree":
+        return _tree(args.all, args.json, args.current)
     if args.command == "model":
         return _models(args.workspace, args.json)
     if args.command == "spawn":
@@ -371,6 +379,41 @@ def _list(as_json: bool) -> int:
             print(line)
     if any(record.dead for record in found):
         print("\nA dead record is one whose process is gone; `zettcode daemon kill <id>` removes it.")
+    return EXIT_OK
+
+
+def _tree(include_history: bool, as_json: bool, current_id: str | None) -> int:
+    """Print the shared projection without opening or joining a broker session."""
+    from dataclasses import asdict
+
+    from zettcode.broker.text import clean_title
+    from zettcode.sdk.session_tree import read_session_tree
+    from zettcode.table import pad
+
+    tree = read_session_tree(current_id=current_id)
+    rows = tree.all if include_history else tree.active
+    if as_json:
+        print(json.dumps({"broker_error": tree.broker_error, "rows": [asdict(row) for row in rows]}, indent=2))
+        return EXIT_OK
+    if tree.broker_error:
+        print(f"{tree.broker_error}; showing local records only.", file=sys.stderr)
+    if not rows:
+        print("No indexed sessions or daemons." if include_history else "No active sessions or daemons.")
+    for row in rows:
+        session = row.session
+        label = clean_title(session.title or session.name, 200)
+        state = (session.status or "active") if session.active else "offline"
+        annotations = ", ".join(part for part in (state, session.kind, row.issue) if part)
+        indent = "  " * min(row.depth, 12)
+        if row.depth > 12:
+            indent += f"[{row.depth}] "
+        marker = "* " if row.current else "  "
+        branch = "└─ " if row.depth else ""
+        workspace = clean_title(session.workspace, 300)
+        print(
+            f"{marker}{indent}{branch}{session.session_id} [{pad(clean_title(annotations, 100), 0)}]"
+            f"{' ' + pad(label, 0) if label else ''}{' — ' + pad(workspace, 0) if workspace else ''}"
+        )
     return EXIT_OK
 
 

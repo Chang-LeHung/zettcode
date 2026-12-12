@@ -667,6 +667,17 @@ async def test_cli_attaches_to_a_live_broker_session_and_keeps_it_after_the_pare
         assert resumed["session"] == child_id and resumed["parent_session_id"] == parent_id
         assert daemon_program(["list", "--json"]) == 0
         assert json.loads(capsys.readouterr().out)[0]["parent_session_id"] == parent_id
+        assert await asyncio.to_thread(daemon_program, ["tree", "--json"]) == 0
+        rows = json.loads(capsys.readouterr().out)["rows"]
+        child = next(row for row in rows if row["session"]["session_id"] == child_id)
+        assert child["tree_parent_id"] == parent_id
+        assert any(row["session"]["session_id"] == parent_id and row["issue"] == "unknown parent" for row in rows)
+        assert await asyncio.to_thread(daemon_program, ["kill", child_id]) == 0
+        capsys.readouterr()
+        assert await asyncio.to_thread(daemon_program, ["tree", "--all", "--json"]) == 0
+        rows = json.loads(capsys.readouterr().out)["rows"]
+        child = next(row for row in rows if row["session"]["session_id"] == child_id)
+        assert not child["session"]["active"] and child["tree_parent_id"] == parent_id
     finally:
         if child_id is not None and (record := daemons.registry.find(child_id)) is not None:
             await asyncio.to_thread(daemons.stop, record)

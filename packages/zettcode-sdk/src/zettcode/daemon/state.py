@@ -71,7 +71,7 @@ def pid_runs(pid: int) -> bool:
     POSIX asks with signal zero. Windows cannot: ``os.kill(pid, 0)`` there *is* ``CTRL_C_EVENT``, so it would send a
     Ctrl+C rather than ask anything. It goes through the kernel's own handle instead.
     """
-    if pid <= 0:
+    if not 0 < pid <= (0xFFFFFFFF if os.name == "nt" else 0x7FFFFFFF):
         return False
     if os.name == "nt":  # pragma: no cover - exercised on Windows only
         return _windows_pid_runs(pid)
@@ -288,7 +288,7 @@ class State:
             return replace(
                 state, cache_hit_rate=cache_hit_fraction(state.cache_hit_rate), compaction_max_tokens=threshold
             )
-        except (OSError, ValueError, TypeError, OverflowError):
+        except (OSError, ValueError, TypeError, OverflowError, RecursionError):
             return None
 
     def save(self, folder: Path) -> None:

@@ -42,6 +42,7 @@ import json
 import os
 import sys
 import tempfile
+from collections.abc import Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -52,6 +53,9 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError, field_valid
 from zettcode._compat import StrEnum
 from zettcode.filelock import SingletonLock
 from zettcode.wire import cache_hit_fraction
+
+from .layout import read_workspace_owner, workspace_folders
+from .records import SAFE_SESSION_ID, STORE_FILE
 
 #: The old per-workspace log, inside the workspace folder. Read, never written.
 METADATA_FILE = "metadata.jsonl"
@@ -108,6 +112,15 @@ class SessionMetadata(BaseModel):
     #: recorded at all: a conversation that reasoned at ``high`` and is resumed at the level a *new* session starts
     #: at would answer the same question with less care, and nothing on screen would say why.
     effort: str | None = None
+    #: The immutable parent in the conversation header, copied here for history browsers.
+    parent_session_id: str | None = None
+    #: A daemon's explicit broker attachment, independent of a fork or delegation parent.
+    daemon_parent_session_id: str | None = None
+
+    @field_validator("parent_session_id", "daemon_parent_session_id", mode="before")
+    @classmethod
+    def _optional_parent(cls, value: object) -> str | None:
+        return value if isinstance(value, str) else None
 
     @field_validator("context_tokens", "context_window", mode="before")
     @classmethod
@@ -352,3 +365,40 @@ def read_metadata(path: Path) -> list[SessionInfo]:
     sessions = list(rows.values())
     sessions.sort(key=lambda info: (info.updated_at, info.session_id), reverse=True)
     return sessions
+
+
+def indexed_sessions(root: Path) -> Iterator[tuple[str | None, str, str | None, str | None, str | None]]:
+    """Yield workspace, ID, title, conversation parent and daemon parent without opening transcripts.
+
+    The old workspace log can supply a title but never a parent. Do not use the regular session
+    listing here: it repairs missing metadata as a side effect.
+    """
+    for folder in workspace_folders(root):
+        workspace = read_workspace_owner(folder)
+        legacy: dict[str, str | None] | None = None
+        for session in workspace_folders(folder):
+            session_id = session.name
+            if not SAFE_SESSION_ID.fullmatch(session_id) or ".." in session_id:
+                continue
+            try:
+                if not (session / STORE_FILE).is_file():
+                    continue
+            except OSError:
+                continue
+            metadata = read_session_metadata(session / SESSION_METADATA_FILE, session_id)
+            if metadata is not None:
+                yield (
+                    workspace,
+                    session_id,
+                    metadata.title,
+                    metadata.parent_session_id,
+                    metadata.daemon_parent_session_id,
+                )
+                continue
+            if legacy is None:
+                try:
+                    legacy = {row.session_id: row.title for row in read_metadata(folder / METADATA_FILE)}
+                except (OSError, ValueError):
+                    legacy = {}
+            if session_id in legacy:
+                yield workspace, session_id, legacy[session_id], None, None

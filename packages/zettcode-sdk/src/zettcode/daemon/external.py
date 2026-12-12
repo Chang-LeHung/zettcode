@@ -529,7 +529,10 @@ async def serve_external(options: Options, harness: Harness) -> int:
         daemon.mark("starting", starting=True)
         beat = asyncio.create_task(daemon.heartbeat())
         daemon.history.initialize(
-            session_id, harness.id, options.model, require_existing=read_only and options.session is not None
+            session_id,
+            harness.id,
+            options.model,
+            require_existing=read_only and options.session is not None,
         )
         instructions = (
             "Reply to the incoming message without sending unsolicited acknowledgments."
@@ -572,7 +575,7 @@ async def serve_external(options: Options, harness: Harness) -> int:
             await asyncio.gather(startup_watch, return_exceptions=True)
             if daemon.stopping.is_set():
                 return EXIT_OK
-            daemon.history.set_resume_handle(conversation.resume_handle)
+            daemon.history.set_resume_handle(conversation.resume_handle, parent_session_id=options.parent_session_id)
             daemon.mark("idle")
             daemon.accepting = True
             worker = asyncio.create_task(daemon.work(conversation))

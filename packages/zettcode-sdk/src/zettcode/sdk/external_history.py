@@ -55,6 +55,7 @@ class _Metadata:
     model: str | None
     foreground: bool
     handle: str | None = None
+    parent_session_id: str | None = None
 
 
 _CHUNK_SIZE = 64 * 1024
@@ -158,6 +159,22 @@ class ExternalHistory:
         self._save_metadata(metadata)
         self._append(0, "open", {"model": model})
 
+    def summary(self, session_id: str) -> _Metadata | None:
+        """Read the journal's index, without opening the conversation or exposing its resume handle."""
+        try:
+            metadata = self._metadata()
+            if (
+                not self.path.is_file()
+                or metadata.session_id != session_id
+                or not isinstance(metadata.harness, str)
+                or type(metadata.foreground) is not bool
+                or (metadata.parent_session_id is not None and not isinstance(metadata.parent_session_id, str))
+            ):
+                return None
+        except (OSError, TypeError, ValueError, RecursionError):
+            return None
+        return replace(metadata, handle=None)
+
     def foreground_binding(self) -> tuple[str, str, str] | None:
         """Return the session, harness and model of a foreground journal, or None for a daemon journal."""
         metadata = self._metadata()
@@ -175,8 +192,11 @@ class ExternalHistory:
     def resume_handle(self) -> str | None:
         return self._metadata().handle
 
-    def set_resume_handle(self, handle: str | None) -> None:
-        self._save_metadata(replace(self._metadata(), handle=handle))
+    def set_resume_handle(self, handle: str | None, *, parent_session_id: str | None = None) -> None:
+        metadata = self._metadata()
+        self._save_metadata(
+            replace(metadata, handle=handle, parent_session_id=parent_session_id or metadata.parent_session_id)
+        )
 
     def _latest_turn(self) -> int:
         with self.path.open("rb") as journal:
