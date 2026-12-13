@@ -7657,9 +7657,9 @@ async def test_foreground_harness_question_batch_stays_local(tmp_path, monkeypat
     async def visible(previous=None):
         async def find():
             while True:
-                page = app.app.screens.top.widget
-                if isinstance(page, LiveQuestionPage) and page is not previous:
-                    return page
+                for page in walk(app.app.screens.top.widget):
+                    if isinstance(page, LiveQuestionPage) and page is not previous:
+                        return page
                 await asyncio.sleep(0)
 
         return await asyncio.wait_for(find(), 2)
@@ -7680,8 +7680,14 @@ async def test_foreground_harness_question_batch_stays_local(tmp_path, monkeypat
     gate.set()
     if outcome not in {"headless", "busy"}:
         first = await visible()
-        assert "Synthetic vendor · Question 1/3" in drive.render().text
-        for _ in range(3):
+        drive.press("enter")  # A burst of keys cannot send an unpainted question.
+        frame = drive.render()
+        assert "Synthetic vendor · Question 1/3" in frame.text
+        assert "ask the vendor" in "\n".join(frame.lines[: first.rect.y])
+        assert app.app.screens.top.modal and first.rect.bottom == frame.height
+        for _ in range(15):
+            if "Exact second option" in drive.render().text:
+                break
             drive.press("page_down")
         assert "End of question." in drive.render().text
         assert "Exact second option" in drive.render().text

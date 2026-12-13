@@ -172,6 +172,10 @@ async def test_live_choices_share_one_broker_and_only_acknowledged_approvals_lea
             drive.press("enter")
             rendered = drive.text()
             assert "**literal** When?" in rendered
+            _, question = app._choice_review
+            frame = drive.render()
+            assert app.app.screens.top.modal and question.rect.bottom == frame.height
+            assert "Operator inbox" in "\n".join(frame.lines[: question.rect.y])
             assert "Session: review-daemon (daemon)" in rendered
             assert "Title: Review daemon" in rendered
             assert "Model: example�model" in rendered and "Harness: claude-code" in rendered
@@ -264,6 +268,7 @@ async def test_live_choices_share_one_broker_and_only_acknowledged_approvals_lea
         await eventually(lambda: "Live choice · Pick many" in first.text())
         first.press("up")
         first.press("enter")
+        assert "[ ] One" in first.text()  # Paint the new question before interacting with it.
         first.press("space")
         first.press("tab")
         first.paste("  1, 2 (my own answer)  ")
