@@ -239,12 +239,14 @@ class UserPresenter(Presenter[TextEntry]):
         arrow over arrow, text over text.
         """
         style = Style(foreground=theme.text, background=theme.surface_alt)
+        arrow = Style(foreground=theme.accent, background=theme.surface_alt, bold=True)
         marker = PROMPT
         if entry.side:
             # A side question is answered on screen and nowhere else: it keeps a
             # surface of its own, so the row reads as a note beside the
             # conversation rather than as one of its turns.
             style = Style(foreground=theme.subtle, background=theme.surface_side)
+            arrow = style
             marker = f"btw {PROMPT}"
         # Room kept free on the right, so no row runs into the edge of the surface.
         margin = min(CONTENT_INDENT, max(0, width - 1))
@@ -256,7 +258,12 @@ class UserPresenter(Presenter[TextEntry]):
             prefix = f"{marker} " if index == 0 else f"{pad} "
             body = truncate(f"{prefix}{row.text}", width)
             padding = " " * max(0, width - display_width(body))
-            lines.append(TextLine((Span(body + padding, style),)))
+            # The arrow is the one accent on the surface, so each message is found at a glance when scrolling.
+            lead = display_width(marker) if index == 0 else 0
+            if lead and body.startswith(marker):
+                lines.append(TextLine((Span(marker, arrow), Span(body[len(marker) :] + padding, style))))
+            else:
+                lines.append(TextLine((Span(body + padding, style),)))
         lines.append(background)
         return lines
 
@@ -433,7 +440,9 @@ class ThinkingPresenter(Presenter[ThinkingEntry]):
         if entry.expanded:
             waiting = "summary" if entry.title == COMPACTING_LABEL else "reasoning"
             source = "\n".join(entry.text.splitlines()) if entry.text else f"Waiting for {waiting}{ELLIPSIS}"
-            lines.extend(self.text_lines(source, width, Style(foreground=theme.subtle), indent=CONTENT_INDENT))
+            lines.extend(
+                self.text_lines(source, width, Style(foreground=theme.subtle, italic=True), indent=CONTENT_INDENT)
+            )
         return lines
 
 
@@ -476,8 +485,13 @@ class ToolPresenter(Presenter[T]):
             EntryStatus.FAILED: theme.error,
             EntryStatus.SKIPPED: theme.warning,
         }.get(entry.status, hue)
-        marker = Style(foreground=colour)
-        label = Style(foreground=colour)
+        # The glyph says how it ended (a settled call is the addition green: it went well), the verb says what was
+        # done in the tool's hue, and what it was done to stays in the body colour, so a transcript of forty rows
+        # reads as a column of verbs rather than a wall of one colour. A row that failed or never ran is one colour.
+        settled = {EntryStatus.COMPLETED: theme.addition}.get(entry.status, colour)
+        marker = Style(foreground=settled)
+        label = Style(foreground=colour, bold=entry.status not in (EntryStatus.FAILED, EntryStatus.SKIPPED))
+        target = Style(foreground=colour if entry.status in (EntryStatus.FAILED, EntryStatus.SKIPPED) else theme.text)
         muted = Style(foreground=theme.muted)
         timing = f"  {duration_text(entry.duration)}" if entry.duration is not None else ""
         disclosure = "" if not entry.foldable else (f" {EXPANDED}" if entry.expanded else f" {MARKER}")
@@ -486,7 +500,11 @@ class ToolPresenter(Presenter[T]):
         # A running title is painted flat, exactly as a settled one is: the
         # waiting row owns the motion, and a row that does not move is a row an
         # animation step never has to rebuild.
-        heading: list[Span] = [Span(f"{symbol} ", marker), Span(title, label), *self.after_title(entry, theme)]
+        verb, space, rest = title.partition(" ")
+        heading: list[Span] = [Span(f"{symbol} ", marker), Span(verb, label)]
+        if rest:
+            heading.append(Span(space + rest, target))
+        heading.extend(self.after_title(entry, theme))
         if timing:
             heading.append(Span(timing, muted))
         if disclosure:
@@ -530,15 +548,24 @@ class ToolPresenter(Presenter[T]):
         if not output:
             return []
         limit = TOOL_EXPANDED_ROWS if entry.expanded else TOOL_PREVIEW_ROWS
-        return ToolPresenter.detail_lines(output, width, theme, muted, limit=limit, language=language)
+        # What a failed call printed is the reason it failed: tinted toward the error colour, still readable.
+        tone = blend(theme.subtle, theme.error, 0.5) if entry.status is EntryStatus.FAILED else None
+        return ToolPresenter.detail_lines(output, width, theme, muted, limit=limit, language=language, tone=tone)
 
     @staticmethod
     def detail_lines(
-        output: str, width: int, theme: Theme, muted: Style, *, limit: int, language: str | None
+        output: str,
+        width: int,
+        theme: Theme,
+        muted: Style,
+        *,
+        limit: int,
+        language: str | None,
+        tone: str | None = None,
     ) -> list[TextLine]:
-        """Draw a bounded group of detail rows below the heading."""
+        """Draw a bounded group of detail rows below the heading, in ``tone`` when the caller has one."""
         rows, omitted = bounded_rows(output, max(1, width - CONTENT_INDENT * 2), limit)
-        detail = Style(foreground=theme.subtle)
+        detail = Style(foreground=tone or theme.subtle)
         gutter = Style(foreground=theme.muted)
         lines: list[TextLine] = []
         for index, row in enumerate(rows):
@@ -825,7 +852,7 @@ class ChangesPresenter(Presenter[ChangesEntry]):
         if len(files) == 1:
             return [TextLine(), self._row("Changed ", files[0], theme, muted, room)]
         shown = files[:MAX_CHANGED_ROWS]
-        rows = [TextLine(), TextLine((Span(f"Changed {len(files)} files", muted),))]
+        rows = [TextLine(), TextLine((Span(f"Changed {len(files)} files", Style(foreground=theme.subtle)),))]
         rows.extend(self._row("  ", item, theme, muted, room) for item in shown)
         if len(files) > len(shown):
             rows.append(TextLine((Span(f"  {ELLIPSIS} and {len(files) - len(shown)} more", muted),)))
@@ -841,7 +868,8 @@ class ChangesPresenter(Presenter[ChangesEntry]):
         )
         used = display_width(lead) + sum(display_width(span.text) for span in counts)
         name = truncate(item.path, max(1, room - used))
-        return TextLine((Span(lead + name, muted), *counts))
+        # The word is quiet, the file is what the line is about.
+        return TextLine((Span(lead, muted), Span(name, Style(foreground=theme.text)), *counts))
 
 
 class MarkdownPresenter(Presenter[MarkdownEntry]):
