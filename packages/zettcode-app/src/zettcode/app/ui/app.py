@@ -1495,7 +1495,11 @@ class ZettCodeApp(
         self._foreground_stop = (
             asyncio.Event()
             if backend is not None
-            and (choice.harness == AGY or backend.descriptor.capabilities.daemon_read_only)
+            and (
+                choice.harness == AGY
+                or backend.descriptor.capabilities.foreground_interrupt
+                or backend.descriptor.capabilities.daemon_read_only
+            )
             and backend.descriptor.capabilities.interrupt_timeout is not None
             else None
         )

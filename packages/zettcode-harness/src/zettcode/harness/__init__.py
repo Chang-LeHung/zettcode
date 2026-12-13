@@ -129,6 +129,15 @@ class OpenOptions:
     # An exact provider effort ID. A supporting adapter must validate it against fresh model/profile metadata
     # and confirm it before yielding the open conversation. None leaves the provider's default in charge.
     effort: str | None = None
+    # Explicit vendor workspace-write sandbox with manual, once-only review, not automatic approval mode.
+    workspace_write: bool = False
+    # Independent of sandbox and review policy; do not infer it from the presence of a question handler.
+    collaboration_mode: Literal["default", "plan"] = "default"
+    # Optional host-side gate for adapters with at most one deferred reply. Notify the host before
+    # dispatching each request, then commit or retire it before admitting another one. These hooks
+    # run on transport threads; the gate serializes a synchronous nonblocking send with host revocation.
+    begin_interaction: Callable[[], None] | None = None
+    commit_interaction: Callable[[Callable[[], None] | None], bool] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -263,12 +272,21 @@ class Capabilities:
     # A daemon may explicitly delegate vendor-managed, read-only tools without escalation.
     # Such adapters must enforce the restriction themselves; this is not the host's no-tools `deny` mode.
     daemon_read_only: bool = False
-    # A read-only daemon can additionally bind the three broker messaging tools through its host.
+    # The adapter can bind the three broker messaging tools through its host.
     daemon_messaging: bool = False
     # Discover and confirm exact effort choices without a prompt, for the chosen model and vendor binding.
     select_effort: bool = False
     # Accept and confirm an explicit effort on open, without offering non-mutating option discovery.
     open_effort: bool = False
+    # Explicit modes; support does not widen a saved permission or change the default.
+    daemon_workspace_write: bool = False
+    daemon_plan: bool = False
+    text_only: bool = False
+    daemon_posix_only: bool = False
+    # An unused vendor conversation has no resume state. Submitted turns require the saved handle.
+    resume_after_first_turn: bool = False
+    # Foreground host must interrupt and drain instead of only cancelling the stream.
+    foreground_interrupt: bool = False
 
 
 HARNESS_ID_MAX = 40

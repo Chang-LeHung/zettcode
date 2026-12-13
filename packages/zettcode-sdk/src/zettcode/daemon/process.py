@@ -20,12 +20,12 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import IO, TYPE_CHECKING, NoReturn
+from typing import IO, TYPE_CHECKING, Literal, NoReturn
 
 from zettcode.sdk.harnesses import external_backends, external_harness_title, harness_ids
 from zettcode.wire import HARNESS_CLAUDE_CODE, HARNESS_ZETTCODE
 
-from . import CHILD_STATE_ENV, HARNESS_AGY, PERMISSIONS, PLUGIN_ARGS_ENV, SPAWN_PERMISSIONS
+from . import CHILD_STATE_ENV, COLLABORATION_MODES, HARNESS_AGY, PERMISSIONS, PLUGIN_ARGS_ENV, SPAWN_PERMISSIONS
 from .state import START_SECONDS, Record, Registry, State, TitleUpdate, pid_runs
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
@@ -93,6 +93,7 @@ class Daemons:
         name: str | None = None,
         title: str | None = None,
         permission: str | None = None,
+        collaboration_mode: Literal["default", "plan"] | None = None,
         system_prompt: str | None = None,
         plugin_arguments: Mapping[str, Mapping[str, object]] | None = None,
         plugin_state: dict[str, dict[str, object]] | None = None,
@@ -115,6 +116,7 @@ class Daemons:
             title: What to call the session. ``None`` lets it name itself from its first answer.
             permission: Defaults to ``full`` for ZettCode and ``auto`` for new Claude Code daemons.
                 An omitted permission on resume retains the level in the daemon's record.
+            collaboration_mode: An independent mode for capable harnesses, defaulting to the saved mode on resume.
             inherited_permission: An active client's default for a native session with no daemon record.
             expected_stopped_token: For a settings restart, require this stopped launch at the child's claim.
             expected_permission_revision: Require the same permission write at the child's claim.
@@ -206,10 +208,16 @@ class Daemons:
                         saved=saved_state,
                         read_only=backend is not None and backend.descriptor.capabilities.daemon_read_only,
                     )
+            if collaboration_mode is not None and (backend is None or not backend.descriptor.capabilities.daemon_plan):
+                raise SpawnFailed("--collaboration-mode requires an external harness that supports it")
+            if collaboration_mode is None:
+                collaboration_mode = saved_state.collaboration_mode if saved_state is not None else "default"
             if backend is None and permission not in PERMISSIONS:
                 if permission == "auto":
                     raise SpawnFailed("--permission auto is only available for external harnesses that support it")
-                raise SpawnFailed("--permission read-only requires an external harness that supports it")
+                raise SpawnFailed(f"--permission {permission} requires an external harness that supports it")
+            if backend is None and collaboration_mode != "default":
+                raise SpawnFailed("--collaboration-mode requires an external harness that supports it")
             if previous is not None:
                 assert saved_state is not None
                 if previous.alive:
@@ -248,6 +256,7 @@ class Daemons:
                 backend.title,
                 backend.descriptor.capabilities,
                 permission,
+                collaboration_mode,
                 effort,
                 compact_percent,
                 arguments,
@@ -312,6 +321,7 @@ class Daemons:
                             parent_session_id=parent_session_id,
                             compact_percent=compact_percent,
                             harness=harness,
+                            collaboration_mode=collaboration_mode,
                             expected_stopped_token=expected_stopped_token,
                             expected_permission_revision=expected_permission_revision,
                         )
@@ -371,6 +381,8 @@ class Daemons:
         if options.title is not None:
             argv += ["--title", options.title]
         argv += ["--permission", options.permission]
+        if options.collaboration_mode != "default":
+            argv += ["--collaboration-mode", options.collaboration_mode]
         if options.system_prompt is not None:
             argv += ["--system", options.system_prompt]
         if options.parent_session_id is not None:
@@ -664,6 +676,10 @@ class Daemons:
                         "Stop and resume the Claude Code daemon with --permission deny or auto to change mode"
                     )
                 backend = external_backends().get(state.harness)
+                if (backend is not None and backend.descriptor.capabilities.daemon_workspace_write) or (
+                    state.permission == "workspace-write"
+                ):
+                    raise UpdateFailed(f"{harness_title} daemons cannot change permission through update")
                 if (backend is not None and backend.descriptor.capabilities.daemon_read_only) or (
                     state.permission == "read-only"
                 ):
@@ -1147,6 +1163,7 @@ def _options(
     harness: str = "zettcode",
     expected_stopped_token: str | None = None,
     expected_permission_revision: str | None = None,
+    collaboration_mode: Literal["default", "plan"] = "default",
 ) -> Options:
     """Build what ``daemon run`` should be told, without importing its module until it is needed."""
     from .run import Options
@@ -1165,6 +1182,7 @@ def _options(
         parent_session_id=parent_session_id,
         compact_percent=compact_percent,
         harness=harness,
+        collaboration_mode=collaboration_mode,
         expected_stopped_token=expected_stopped_token,
         expected_permission_revision=expected_permission_revision,
     )
@@ -1185,10 +1203,12 @@ def _default_permission(harness: str, *, resuming: bool, saved: State | None, re
     if harness == HARNESS_ZETTCODE:
         # A legacy record with no level dates from the safe default. Resuming it must not widen access.
         return (saved.permission or "safe") if saved is not None else "full"
-    if resuming:
-        return saved.permission if saved is not None and saved.permission is not None else "deny"
+    if saved is not None and saved.permission is not None:
+        return saved.permission
     if read_only:
         return "read-only"
+    if resuming:
+        return "deny"
     return "auto" if harness == HARNESS_CLAUDE_CODE else "deny"
 
 
@@ -1197,12 +1217,29 @@ def _check_external_options(
     title: str,
     capabilities: Capabilities,
     permission: str,
+    collaboration_mode: Literal["default", "plan"],
     effort: str | None,
     compact_percent: float | None,
     plugin_arguments: Mapping[str, Mapping[str, object]],
     plugin_state: Mapping[str, Mapping[str, object]],
 ) -> None:
     """Fail closed on permissions and settings the external daemon host does not apply."""
+    _check_external_modes(capabilities, harness, title, permission, collaboration_mode)
+    if effort is not None and not (capabilities.select_effort or capabilities.open_effort):
+        raise SpawnFailed(f"{title} daemons do not support --effort")
+    if compact_percent is not None:
+        raise SpawnFailed(f"{title} daemons do not support --compact")
+    if plugin_arguments or plugin_state:
+        raise SpawnFailed(f"{title} daemons do not support ZettCode plugin arguments or inherited plugin state")
+
+
+def _check_external_modes(
+    capabilities: Capabilities,
+    harness: str,
+    title: str,
+    permission: str,
+    collaboration_mode: Literal["default", "plan"],
+) -> None:
     read_only = capabilities.daemon_read_only
     supports_auto = capabilities.operator_approval and capabilities.interrupt_timeout is not None
     if harness == HARNESS_AGY:
@@ -1211,21 +1248,21 @@ def _check_external_options(
         if permission != "auto":
             raise SpawnFailed(f"{title} daemons require explicit --permission auto; deny is not supported")
     else:
-        modes = ("deny", "auto") if harness == HARNESS_CLAUDE_CODE and supports_auto else ("deny",)
-        if read_only:
-            modes = ("read-only",)
+        modes: tuple[str, ...] = ("read-only",) if read_only else ("deny",)
+        if not read_only and harness == HARNESS_CLAUDE_CODE and supports_auto:
+            modes += ("auto",)
+        if capabilities.daemon_workspace_write:
+            modes += ("workspace-write",)
         if permission not in modes:
             raise SpawnFailed(f"{title} daemons only support --permission {' or '.join(modes)}")
-    if read_only and os.name == "nt":
+    if collaboration_mode not in COLLABORATION_MODES:
+        raise SpawnFailed("--collaboration-mode must be default or plan")
+    if collaboration_mode == "plan" and not (capabilities.daemon_plan and capabilities.user_questions):
+        raise SpawnFailed(f"{title} daemons do not support --collaboration-mode plan")
+    if (capabilities.daemon_posix_only and os.name != "posix") or (read_only and os.name == "nt"):
         raise SpawnFailed(
             f"{title} daemons are not supported on Windows: the daemon cannot guarantee App Server cleanup"
         )
-    if effort is not None and not (capabilities.select_effort or capabilities.open_effort):
-        raise SpawnFailed(f"{title} daemons do not support --effort")
-    if compact_percent is not None:
-        raise SpawnFailed(f"{title} daemons do not support --compact")
-    if plugin_arguments or plugin_state:
-        raise SpawnFailed(f"{title} daemons do not support ZettCode plugin arguments or inherited plugin state")
 
 
 def _resolve_parent_session_id(session_id: str | None) -> str | None:

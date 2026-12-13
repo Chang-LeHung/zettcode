@@ -24,7 +24,7 @@ import time
 from collections import deque
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
 
 from zettcode.broker.choices import APPROVAL_OPTIONS, MAX_QUESTION_BODY, Choice, ChoiceAnswer
@@ -128,7 +128,8 @@ class Options:
         name: A label the reader gave this daemon, so ``daemon list`` says what it is for.
         title: What to call the session, when the reader named it at the start; ``None`` lets it name itself.
         permission: Native shell level (``deny``, ``ask``, ``safe``, or ``full``), Claude Code mode (``auto`` or
-            ``deny``), Codex mode (``read-only``), or Antigravity CLI mode (explicit ``auto``).
+            ``deny``), Codex mode (``read-only`` or ``workspace-write``), or Antigravity CLI mode (explicit ``auto``).
+        collaboration_mode: Independent mode passed to an external adapter.
         system_prompt: A role for this daemon, appended to the system prompt of every request it makes; ``None`` adds
             none. It is the process's, not the session's: `zettcode resume` opens the conversation without it.
         plugin_arguments: Values the plugin options parsed, by entry-point name.
@@ -153,6 +154,7 @@ class Options:
     #: Settings restarts may only claim the stopped launch they intended to replace.
     expected_stopped_token: str | None = None
     expected_permission_revision: str | None = None
+    collaboration_mode: Literal["default", "plan"] = "default"
 
 
 class Daemon:
@@ -981,6 +983,7 @@ async def serve(options: Options) -> int:
                 backend.title,
                 backend.descriptor.capabilities,
                 options.permission,
+                options.collaboration_mode,
                 options.effort,
                 options.compact_percent,
                 options.plugin_arguments,
@@ -1002,8 +1005,10 @@ async def serve(options: Options) -> int:
         return _failed(f"unsupported daemon harness: {options.harness!r}")
     if options.permission == "auto":
         return _failed("--permission auto is only available for external harnesses that support it")
-    if options.permission == "read-only":
-        return _failed("--permission read-only requires an external harness that supports it")
+    if options.permission in ("read-only", "workspace-write"):
+        return _failed(f"--permission {options.permission} requires an external harness that supports it")
+    if options.collaboration_mode != "default":
+        return _failed("--collaboration-mode requires an external harness that supports it")
     try:
         client = _client(options)
     except (ConfigurationError, SessionLockedError, SessionNotFoundError, WorkspaceConflictError) as error:
