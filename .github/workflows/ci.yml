@@ -185,7 +185,7 @@ jobs:
               zettcode|zettcode-app|zettcode-broker|zettcode-messaging|zettcode-sdk|zettcode-server) workers="-n 2" ;;
             esac
             echo "--- $suite"
-            uv run --no-sync pytest "$suite" -q $workers || exit 1
+            uv run --no-sync pytest "$suite" -v $workers -o faulthandler_timeout=180 || exit 1
           done
 
   typescript:
