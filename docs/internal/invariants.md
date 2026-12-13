@@ -614,11 +614,12 @@ traverses the validated All subtree even from Active without affecting unrelated
 
 The default Codex harness registration loads only metadata. Its catalog uses the pinned bundled App Server and
 only requests `model/list`; an unsolicited server request aborts the probe. The terminal selects a discovered
-`codex:<model>` and saves its vendor handle separately. Foreground Codex remains text-only with no host tools.
-Both hosts default to `read-only` and Default mode; `workspace-write` and Plan are independent opt-ins preserved
-on exact resume. Foreground modes are set before the first turn and stored only in the foreground binding, not
-in the daemon registry. Workspace-write requires a supported POSIX sandbox. Both sandboxes use vendor-managed
-tools and disable sandbox network access.
+`codex:<model>` and saves its vendor handle separately. Foreground Codex remains text-only with no host tools,
+and defaults to `read-only` and Default mode. New Codex daemons default to `workspace-write` on supported
+platforms and Default collaboration. Exact resumes keep both saved settings; a legacy daemon record without
+them resumes as `read-only` and Default. Foreground modes are set before the first turn and stored only in the
+foreground binding, not in the daemon registry. Workspace-write requires a supported POSIX sandbox. Both
+sandboxes use vendor-managed tools and disable sandbox network access.
 That is **not** no-tools, workspace-only reads, or a sandbox for the App Server process itself.
 
 Only a new daemon thread registers `list_sessions`, `list_groups`, and `send_message` through App Server stdio.

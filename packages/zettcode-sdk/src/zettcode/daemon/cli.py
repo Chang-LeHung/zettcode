@@ -147,8 +147,8 @@ def _build_parser(
         choices=SPAWN_PERMISSIONS,
         help=(
             "ZettCode shell level (deny, ask, safe or full; ask uses the live inbox, new sessions default to full), "
-            "Claude Code mode (auto or deny; new sessions default to auto), Codex read-only (default) or "
-            "workspace-write (live inbox approvals for escalations), or Antigravity CLI auto "
+            "Claude Code mode (auto or deny; new sessions default to auto), Codex workspace-write (default on "
+            "supported platforms; live inbox approvals for escalations) or read-only, or Antigravity CLI auto "
             "(explicit --permission auto required for new sessions). Resumes keep the saved level."
         ),
     )
