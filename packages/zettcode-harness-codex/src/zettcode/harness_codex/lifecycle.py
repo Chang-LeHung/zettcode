@@ -15,13 +15,20 @@ from typing import TypeVar
 from openai_codex import CodexConfig, CodexError, CodexRpcError
 from openai_codex.generated.v2_all import (
     AgentMessageThreadItem,
+    CommandExecutionStatus,
+    CommandExecutionThreadItem,
     ConfigReadResponse,
     ConfigRequirementsReadResponse,
     ThreadResumeResponse,
     ThreadStartResponse,
     TurnStartResponse,
 )
-from openai_codex.models import AgentMessageDeltaNotification, ErrorNotification, ItemCompletedNotification
+from openai_codex.models import (
+    AgentMessageDeltaNotification,
+    ErrorNotification,
+    ItemCompletedNotification,
+    ItemStartedNotification,
+)
 from openai_codex.types import JsonObject, TurnCompletedNotification, TurnStatus
 from pydantic import ValidationError
 
@@ -34,13 +41,15 @@ from zettcode.harness import (
     HarnessUnavailable,
     OpenOptions,
     Prompt,
+    ToolCall,
+    ToolOutcome,
     TurnEnd,
     TurnEvent,
 )
 
 from . import _model_pages
 from ._client import DenyClient
-from ._tools import TurnTools, tool_specs
+from ._tools import NATIVE_CALL_PREFIX, TurnTools, tool_specs
 from .catalog import CODEX
 
 # Ordinary sandboxed shell/read tools are still available. These settings suppress other integrations;
@@ -175,6 +184,30 @@ async def _finish(task: asyncio.Task[_T]) -> _T:
     return task.result()
 
 
+class _CommandEvents:
+    """Project native command items for one turn without acting on the command."""
+
+    def __init__(self) -> None:
+        self._seen: dict[str, bool] = {}  # item ID -> outcome already emitted
+
+    def observe(self, item: CommandExecutionThreadItem, *, started: bool = False) -> tuple[ToolCall | ToolOutcome, ...]:
+        events: list[ToolCall | ToolOutcome] = []
+        call_id = NATIVE_CALL_PREFIX + item.id
+        if item.id not in self._seen:
+            self._seen[item.id] = False
+            events.append(ToolCall(call_id, item.type, {"command": item.command, "cwd": item.cwd.root}))
+        if not started and not self._seen[item.id] and item.status is not CommandExecutionStatus.in_progress:
+            self._seen[item.id] = True
+            error = item.status is not CommandExecutionStatus.completed or item.exit_code not in (None, 0)
+            output = item.aggregated_output
+            if output is None and error:
+                status = f"Codex command {item.status.value}"
+                exit_status = f" (exit code {item.exit_code})" if item.exit_code is not None else ""
+                output = f"{status}{exit_status}."
+            events.append(ToolOutcome(call_id, output, error))
+        return tuple(events)
+
+
 class _Conversation(Conversation):
     def __init__(self, client: DenyClient, thread_id: str, workspace: Path, effort: str | None = None) -> None:
         self._client = client
@@ -215,6 +248,7 @@ class _Conversation(Conversation):
         self._interrupting = None
         turn_id = None
         seen_items: set[str] = set()
+        commands = _CommandEvents()
         visible: list[str] = []
         failed = False
         self._client.expect_turn()
@@ -243,15 +277,22 @@ class _Conversation(Conversation):
                         seen_items.add(payload.item_id)
                         visible.append(payload.delta)
                         yield AssistantText(payload.delta)
-                elif isinstance(payload, ItemCompletedNotification) and isinstance(
-                    item := payload.item.root, AgentMessageThreadItem
-                ):
-                    if payload.thread_id != self._thread_id or payload.turn_id != turn_id:
-                        raise HarnessUnavailable("connection", "Codex returned a completed item for another turn")
-                    if item.id not in seen_items and item.text:
-                        seen_items.add(item.id)
-                        visible.append(item.text)
-                        yield AssistantText(item.text)
+                elif isinstance(payload, (ItemStartedNotification, ItemCompletedNotification)):
+                    item = payload.item.root
+                    if isinstance(item, CommandExecutionThreadItem):
+                        if payload.thread_id != self._thread_id or payload.turn_id != turn_id:
+                            raise HarnessUnavailable("connection", "Codex returned a command item for another turn")
+                        for command_event in commands.observe(
+                            item, started=isinstance(payload, ItemStartedNotification)
+                        ):
+                            yield command_event
+                    elif isinstance(payload, ItemCompletedNotification) and isinstance(item, AgentMessageThreadItem):
+                        if payload.thread_id != self._thread_id or payload.turn_id != turn_id:
+                            raise HarnessUnavailable("connection", "Codex returned a completed item for another turn")
+                        if item.id not in seen_items and item.text:
+                            seen_items.add(item.id)
+                            visible.append(item.text)
+                            yield AssistantText(item.text)
                 elif event.method == "error":
                     if not isinstance(payload, ErrorNotification):
                         raise HarnessUnavailable("connection", "Codex returned an invalid error event")
@@ -266,18 +307,29 @@ class _Conversation(Conversation):
                         raise HarnessUnavailable("connection", "Codex returned an invalid terminal event")
                     self._finished = True
                     interrupted = payload.turn.status == TurnStatus.interrupted
-                    if not interrupted and (failed or payload.turn.status == TurnStatus.failed or payload.turn.error):
+                    failed = not interrupted and (
+                        failed or payload.turn.status == TurnStatus.failed or payload.turn.error is not None
+                    )
+                    for thread_item in payload.turn.items:
+                        item = thread_item.root
+                        if isinstance(item, CommandExecutionThreadItem):
+                            for command_event in commands.observe(item):
+                                yield command_event
+                        elif (
+                            not failed
+                            and isinstance(item, AgentMessageThreadItem)
+                            and item.id not in seen_items
+                            and item.text
+                        ):
+                            seen_items.add(item.id)
+                            visible.append(item.text)
+                            yield AssistantText(item.text)
+                    if failed:
                         self._closed = True
                         yield TurnEnd(
                             error="Codex reported a failed turn", error_kind="unknown", conversation_closed=True
                         )
                     else:
-                        for thread_item in payload.turn.items:
-                            item = thread_item.root
-                            if isinstance(item, AgentMessageThreadItem) and item.id not in seen_items and item.text:
-                                seen_items.add(item.id)
-                                visible.append(item.text)
-                                yield AssistantText(item.text)
                         if self._client.protocol_error.is_set():
                             raise HarnessUnavailable("connection", "Codex sent an unsupported or invalid message")
                         yield TurnEnd(text="".join(visible) or None, interrupted=interrupted)

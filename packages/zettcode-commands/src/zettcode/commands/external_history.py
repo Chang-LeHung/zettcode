@@ -107,7 +107,7 @@ class HistoryView(Widget):
                 self.older = batch.older
                 self.view.clear_selection()
                 self.transcript.clear()
-                replay_external(self.transcript, self.events, has_older=self.older is not None)
+                replay_external(self.transcript, self.events, harness=self.harness, has_older=self.older is not None)
                 for entry in self.transcript.entries:
                     if isinstance(entry, ToolEntry) and entry.call_id in expanded:
                         self.transcript.toggle(entry.id)

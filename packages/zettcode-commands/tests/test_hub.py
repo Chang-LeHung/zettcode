@@ -380,27 +380,37 @@ def test_hub_table_wheel_and_click_only_move_the_mark(tab):
 
 
 @pytest.mark.parametrize("tab", [DAEMONS, CHILDREN])
-async def test_external_history_reads_older_events_and_does_not_run_daemon_actions(tmp_path, tab):
+@pytest.mark.parametrize(
+    "harness, name, args, title, raw_key",
+    [
+        ("agy", "read_file", {"Path": "app.py", "StartLine": 1, "EndLine": 2}, "Read app.py · lines 1–2", '"Path"'),
+        ("claude-code", "Bash", {"command": "pwd", "description": "Show cwd"}, "Bash pwd", '"description"'),
+        ("codex", "commandExecution", {"command": "pwd", "cwd": "/other"}, "Bash pwd · /other", '"cwd"'),
+    ],
+)
+async def test_external_history_reads_older_events_and_does_not_run_daemon_actions(
+    tmp_path, tab, harness, name, args, title, raw_key
+):
     from zettcode.harness import ToolCall, ToolOutcome
     from zettcode.sdk.external_history import ExternalHistory, HistoryEvent, HistoryPage
     from zettcode.sdk.history import HistorySource
 
     journal = ExternalHistory(tmp_path / "external.jsonl")
-    journal.initialize("claude", "claude-code", None)
-    journal.append_tool(2, ToolCall("c", "list", {"quiet": True}))
+    journal.initialize("external", harness, None)
+    journal.append_tool(2, ToolCall("c", name, args))
     journal.append_tool(2, ToolOutcome("c", "denied", error=True))
     journal.append_tool(2, ToolCall("other", "send", {}))
     journal.append(2, "end", interrupted=True)
 
     async def read(source, before):
-        assert source == HistorySource("claude", "/other", "claude-code")
+        assert source == HistorySource("external", "/other", harness)
         if before is None:
             saved = journal.page(session_id=source.session_id, harness=source.harness)
             return HistoryPage(saved.events, older=6)
         assert before == 6
         return HistoryPage((HistoryEvent(1, "tool", {"name": "legacy"}),), older=None)
 
-    chosen = Daemon("claude", "reviewer", "dead", workspace="/other", parent_session_id="me", harness="claude-code")
+    chosen = Daemon("external", "reviewer", "dead", workspace="/other", parent_session_id="me", harness=harness)
     acted: list[str] = []
     opened = HubPage(
         data(daemons=(chosen,), me_id="me"),
@@ -420,14 +430,16 @@ async def test_external_history_reads_older_events_and_does_not_run_daemon_actio
         await view.task
         rows = _rendered(opened, 88, 24)
         screen = "\n".join(rows)
-        for text in ("External history · reviewer", '"quiet": true', "Result not confirmed", "Interrupted"):
+        for text in ("External history · reviewer", title, "Result not confirmed", "Interrupted"):
             assert text in screen
+        assert raw_key not in screen
         tool = view.transcript.entries[0]
         assert tool.status == "failed" and "denied" in tool.text and not tool.expanded
-        y = next(index for index, row in enumerate(rows) if "list" in row)
+        y = next(index for index, row in enumerate(rows) if title in row)
         assert app.dispatch(MouseEvent(x=4, y=y, action=MouseAction.DOWN))
         assert app.dispatch(MouseEvent(x=4, y=y, button=3, action=MouseAction.UP))
         assert tool.expanded
+        assert raw_key in "\n".join(_rendered(opened, 88, 24))
         for key in ("enter", "d", "d", "tab"):
             assert app.dispatch(KeyEvent(key=key))
         assert app.dispatch(MouseEvent(x=4, y=4, action=MouseAction.SCROLL_UP))
@@ -435,7 +447,7 @@ async def test_external_history_reads_older_events_and_does_not_run_daemon_actio
         await view.task
         rows = _rendered(opened, 88, 24)
         assert "legacy (older record; no details)" in "\n".join(rows)
-        assert any("list" in row and EXPANDED in row for row in rows)
+        assert any(title in row and EXPANDED in row for row in rows)
         assert view.view.top == 0
         assert view.view.badge_rect() is None
         assert app.dispatch(KeyEvent(key="escape"))

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Sequence
 
 from zettcode.plugin_api.entries import Entry, EntryStatus
@@ -15,6 +14,7 @@ def replay_external(
     transcript: Transcript,
     events: Sequence[HistoryEvent],
     *,
+    harness: str,
     has_older: bool,
     show_sender: bool = True,
     anchors: dict[int | str, Entry] | None = None,
@@ -26,7 +26,7 @@ def replay_external(
 
     calls = {call_key(event) for event in events if event.kind == TOOL_CALL}
     assistant_turns = {event.turn for event in events if event.kind == ASSISTANT}
-    arguments: dict[str, str] = {}
+    pending: dict[str, None] = {}
     for event in events:
         data = event.payload
         call = call_key(event)
@@ -38,19 +38,21 @@ def replay_external(
         elif event.kind == ASSISTANT:
             transcript.append_answer(str(data.get("text", "")))
         elif event.kind == TOOL_CALL:
-            args = data.get("arguments")
-            arguments[call] = json.dumps(args, ensure_ascii=False, indent=2)
-            transcript.start_tool(call, str(data.get("name", "Tool")), {})
+            pending[call] = None
+            name = data.get("name")
+            transcript.start_external_tool(
+                harness, call, name if isinstance(name, str) else "Tool", data.get("arguments")
+            )
             anchor = call
         elif event.kind == TOOL_RESULT:
             status = EntryStatus.FAILED if data.get("error") else EntryStatus.COMPLETED
-            text = str(data.get("text") or "(no text)")
+            output = data.get("text")
             if call not in calls:
-                transcript.start_tool(call, "Tool result", {})  # the call may be on an older page
+                transcript.start_external_tool(harness, call, "Tool result", None)  # call may be on an older page
                 if anchors is not None:
                     anchors[call] = transcript.entries[-1]
-            body = f"Arguments: {arguments.pop(call)}\n\n{text}" if call in arguments else text
-            transcript.complete_tool(call, body, status=status, wait=False)
+            pending.pop(call, None)
+            transcript.complete_tool(call, output if isinstance(output, str) else "", status=status, wait=False)
         elif event.kind == LEGACY_TOOL:
             transcript.notice(f"{data.get('name')} (older record; no details)")
         elif event.kind == TURN_END:
@@ -64,7 +66,5 @@ def replay_external(
                     transcript.append_answer(str(answer))
         if anchors is not None and event.kind != TOOL_RESULT and transcript.version != version:
             anchors[anchor] = transcript.entries[-1]
-    for call, args in arguments.items():
-        transcript.complete_tool(
-            call, f"Result not confirmed\nArguments: {args}", status=EntryStatus.SKIPPED, wait=False
-        )
+    for call in pending:
+        transcript.complete_tool(call, "Result not confirmed", status=EntryStatus.SKIPPED, wait=False)

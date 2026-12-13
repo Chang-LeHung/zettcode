@@ -469,7 +469,7 @@ class ToolPresenter(Presenter[T]):
                 EntryStatus.SKIPPED: SKIPPED,
             }.get(entry.status, STATUS)
         )
-        hue = tool_color(entry.tool, theme)
+        hue = tool_color(entry.presentation_tool, theme)
         # A failure is the error colour, and a row that did not happen at all — a skipped tool, a cancelled
         # question — is a caution rather than a result, so it is amber and not the tool's own hue.
         colour = {
@@ -493,6 +493,21 @@ class ToolPresenter(Presenter[T]):
             heading.append(Span(disclosure, muted))
         lines = [TextLine(), TextLine(tuple(heading))]
         lines.extend(self.body_lines(entry, width, theme, muted))
+        if entry.expanded and entry.external_arguments is not None:
+            # A diff replaces the ordinary result preview. Recover the recorded result before adding the input.
+            if isinstance(entry, FileChangeEntry) and entry.shows_diff and entry.text:
+                lines.append(TextLine((Span(f"{' ' * (CONTENT_INDENT * 2)}Result:", muted),)))
+                lines.extend(self.output_lines(entry, width, theme, muted, language=None))
+            lines.extend(
+                self.detail_lines(
+                    f"Arguments: {entry.external_arguments}",
+                    width,
+                    theme,
+                    muted,
+                    limit=TOOL_EXPANDED_ROWS,
+                    language=None,
+                )
+            )
         return [layout_rich_lines((line,), width, wrap=False)[0] if line.spans else line for line in lines]
 
     def after_title(self, entry: T, theme: Theme) -> list[Span]:
@@ -512,6 +527,13 @@ class ToolPresenter(Presenter[T]):
         if not output:
             return []
         limit = TOOL_EXPANDED_ROWS if entry.expanded else TOOL_PREVIEW_ROWS
+        return ToolPresenter.detail_lines(output, width, theme, muted, limit=limit, language=language)
+
+    @staticmethod
+    def detail_lines(
+        output: str, width: int, theme: Theme, muted: Style, *, limit: int, language: str | None
+    ) -> list[TextLine]:
+        """Draw a bounded group of detail rows below the heading."""
         rows, omitted = bounded_rows(output, max(1, width - CONTENT_INDENT * 2), limit)
         detail = Style(foreground=theme.subtle)
         gutter = Style(foreground=theme.muted)
@@ -540,7 +562,7 @@ class NamedToolPresenter(ToolPresenter[T]):
         plain entry for the same tool — one a handler opened without its family class — is left to the fallback
         instead of failing on a field it does not have.
         """
-        if not isinstance(entry, ToolEntry) or entry.tool not in self.names:
+        if not isinstance(entry, ToolEntry) or entry.presentation_tool not in self.names:
             return next(entry)
         if self.requires is not None and not isinstance(entry, self.requires):
             return next(entry)
