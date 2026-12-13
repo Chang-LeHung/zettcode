@@ -39,7 +39,7 @@ from zettcode.harness import (
 from zettcode.messaging.relayed import Relayed
 
 from .errors import ConfigurationError, SessionLockedError, SessionNotFoundError
-from .external_effort import confirm_open_effort, discover_effort, require_effort
+from .external_effort import confirm_open_effort, discover_effort, open_bound_effort, require_effort
 from .external_history import ExternalHistory, HistoryPage
 from .external_turn import interruptible_external_turn, read_external_turn
 from .harnesses import ExternalBackend, external_backends
@@ -353,8 +353,14 @@ class ForegroundSession:
             collaboration_mode=collaboration_mode,
             request_approval=_deny_probe_approval if workspace_write else None,
         )
-        await discover_effort(backend.load(), opening, backend.descriptor.startup_timeout)
-        return cls._create(workspace, harness, model, session_id, effort, workspace_write, collaboration_mode)
+        handle = None
+        if backend.descriptor.capabilities.bound_effort:
+            handle, _ = await open_bound_effort(backend.load(), opening, backend.descriptor.startup_timeout)
+        else:
+            await discover_effort(backend.load(), opening, backend.descriptor.startup_timeout)
+        return cls._create(
+            workspace, harness, model, session_id, effort, workspace_write, collaboration_mode, handle=handle
+        )
 
     @classmethod
     def _create(
@@ -366,6 +372,8 @@ class ForegroundSession:
         effort: str | None,
         workspace_write: bool,
         collaboration_mode: Literal["default", "plan"],
+        *,
+        handle: str | None = None,
     ) -> ForegroundSession:
         backend = external_backends().get(harness)
         if backend is None:
@@ -391,6 +399,7 @@ class ForegroundSession:
                 model,
                 foreground=True,
                 effort=effort,
+                handle=handle,
                 workspace_write=workspace_write,
                 collaboration_mode=collaboration_mode,
             )
@@ -450,9 +459,42 @@ class ForegroundSession:
         backend = external_backends().get(harness)
         if backend is None:
             raise ConfigurationError(f"Unknown external harness: {harness}")
-        if not backend.descriptor.capabilities.select_effort:
+        capabilities = backend.descriptor.capabilities
+        if not (capabilities.select_effort or capabilities.bound_effort):
             raise ConfigurationError(f"{backend.title} does not support selecting reasoning effort")
         return backend
+
+    @classmethod
+    async def bind_efforts(
+        cls,
+        workspace: Path,
+        harness: str,
+        model: str,
+        *,
+        workspace_write: bool = False,
+        collaboration_mode: Literal["default", "plan"] = "default",
+    ) -> tuple[ForegroundSession, EffortOptions]:
+        """Bind a vendor that needs a real, resumable conversation for its model-specific catalog."""
+        backend = cls._effort_backend(harness)
+        if not backend.descriptor.capabilities.bound_effort:
+            raise ConfigurationError(f"{backend.title} does not require a conversation for reasoning effort discovery")
+        _check_modes(backend.descriptor.capabilities, workspace_write, collaboration_mode)
+        workspace = workspace.expanduser().resolve()
+        session_id = str(uuid4())
+        opening = OpenOptions(
+            session_id,
+            workspace,
+            model,
+            vendor_managed_tools=True,
+            workspace_write=workspace_write,
+            collaboration_mode=collaboration_mode,
+            request_approval=_deny_probe_approval if workspace_write else None,
+        )
+        handle, levels = await open_bound_effort(backend.load(), opening, backend.descriptor.startup_timeout)
+        session = cls._create(
+            workspace, harness, model, session_id, None, workspace_write, collaboration_mode, handle=handle
+        )
+        return session, levels
 
     @classmethod
     async def draft_efforts(
@@ -501,12 +543,14 @@ class ForegroundSession:
             handle, has_turns = journal.resume_handle(), journal.has_turns()
             if has_turns and not handle:
                 raise ConfigurationError("External session has history but no vendor resume handle")
+            bound = backend.descriptor.capabilities.bound_effort
+            resuming = has_turns or (bound and handle is not None)
             opening = OpenOptions(
                 self.id,
                 self.workspace,
                 self.model,
-                resuming=has_turns,
-                resume_handle=handle if has_turns else None,
+                resuming=resuming,
+                resume_handle=handle if resuming else None,
                 has_turns=has_turns,
                 vendor_managed_tools=True,
                 effort=effort,
@@ -514,9 +558,16 @@ class ForegroundSession:
                 collaboration_mode=self.collaboration_mode,
                 request_approval=_deny_probe_approval if self.workspace_write else None,
             )
-            result = await discover_effort(backend.load(), opening, backend.descriptor.startup_timeout)
-            if effort is not None:
-                journal.set_effort(effort)
+            if bound:
+                opened_handle, result = await open_bound_effort(
+                    backend.load(), opening, backend.descriptor.startup_timeout
+                )
+                if effort is not None or not resuming:
+                    journal.set_effort(effort if effort is not None else journal.effort(), handle=opened_handle)
+            else:
+                result = await discover_effort(backend.load(), opening, backend.descriptor.startup_timeout)
+                if effort is not None:
+                    journal.set_effort(effort)
             return result
         finally:
             lock.release()
@@ -663,12 +714,13 @@ class ForegroundSession:
 
             if stop is not None and stop.is_set():
                 return TurnEnd(interrupted=True)
+            resuming = has_turns or (capabilities.bound_effort and handle is not None)
             opening = OpenOptions(
                 self.id,
                 self.workspace,
                 self.model,
-                resuming=has_turns,
-                resume_handle=handle if has_turns else None,
+                resuming=resuming,
+                resume_handle=handle if resuming else None,
                 has_turns=has_turns,
                 tools=tuple(scoped(tool) for tool in tools),
                 request_approval=approve_current if approvals is not None else None,
@@ -709,7 +761,7 @@ class ForegroundSession:
                 if relayed is not None and is_current is not None and not is_current():
                     return TurnEnd(interrupted=True)
                 confirm_open_effort(adapter, conversation, effort)
-                if has_turns and conversation.resume_handle != handle:
+                if resuming and conversation.resume_handle != handle:
                     raise ConfigurationError("External harness did not reopen the saved vendor conversation")
                 journal.set_resume_handle(conversation.resume_handle)
                 raw, unfinished = journal.latest_daemon_usage()

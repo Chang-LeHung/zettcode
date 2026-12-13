@@ -259,6 +259,11 @@ class Conversation(ABC):
         """Exact effective effort after opening, or None if the provider did not confirm one."""
         return None
 
+    @property
+    def efforts(self) -> EffortOptions:
+        """Options confirmed by this opened conversation, for adapters with bound_effort."""
+        return EffortOptions()
+
     @abstractmethod
     def turn(self, prompt: Prompt) -> AsyncIterator[TurnEvent]:
         """Send a prompt and read visible events until the terminal event."""
@@ -291,6 +296,9 @@ class Capabilities:
     select_effort: bool = False
     # Accept and confirm an explicit effort on open, without offering non-mutating option discovery.
     open_effort: bool = False
+    # Discover effort on an actual conversation opened before its first turn, not a disposable probe.
+    # The handle must be resumable before prompting, including with tools registered on resume.
+    bound_effort: bool = False
     # Explicit modes; support does not widen a saved permission or change the default.
     daemon_workspace_write: bool = False
     daemon_plan: bool = False

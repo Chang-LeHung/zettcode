@@ -93,6 +93,7 @@ def _descriptor_matches(descriptor: HarnessDescriptor, name: str) -> bool:
             for flag in (
                 capabilities.select_effort,
                 capabilities.open_effort,
+                capabilities.bound_effort,
                 capabilities.daemon_read_only,
                 capabilities.daemon_workspace_write,
                 capabilities.daemon_plan,
@@ -112,6 +113,7 @@ def _descriptor_matches(descriptor: HarnessDescriptor, name: str) -> bool:
             and not isinstance(capabilities.foreground_approval, ApprovalCapability)
         )
         or not _positive_timeout(descriptor.startup_timeout)
+        or (capabilities.bound_effort and not (capabilities.open_effort and capabilities.resume))
         or (descriptor.models and not capabilities.select_model)
     ):
         return False

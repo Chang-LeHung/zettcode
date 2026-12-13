@@ -255,8 +255,9 @@ class ExternalHistory:
             raise ValueError("invalid saved external effort")
         return effort
 
-    def set_effort(self, effort: str) -> None:
-        self._save_metadata(replace(self._metadata(), effort=effort))
+    def set_effort(self, effort: str | None, *, handle: str | None = None) -> None:
+        metadata = self._metadata()
+        self._save_metadata(replace(metadata, effort=effort, handle=handle or metadata.handle))
 
     def resume_handle(self) -> str | None:
         return self._metadata().handle

@@ -127,6 +127,8 @@ Completions 配 `/effort off` 只是不发 `reasoning_effort`，不会去发 Dee
 ### 外部 harness
 
 选好 Codex 模型后，运行 `/effort`。档位来自 Codex App Server 中当前模型和供应商的目录，不是上面的原生档位列表。
+AGY 也支持 `/effort`，档位以 AGY 为所选模型返回的选项为准。新 AGY 会话打开选择面板时，就会绑定模型并打开厂商会话，
+但不会发送消息；第一轮会沿用这个会话。
 如果外部 harness 无法确认确切档位，就不显示选择面板。Claude Code 虽有档位目录，但 ZettCode 目前无法在不向模型的
 对话上下文加入额外命令的情况下确认并设置档位。
 

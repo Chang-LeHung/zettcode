@@ -28,6 +28,36 @@ async def discover_effort(adapter: Harness, options: OpenOptions, timeout: float
         raise ConfigurationError(f"{adapter.title} did not return reasoning effort options in time") from error
     except HarnessUnavailable as error:
         raise ConfigurationError(str(error)) from error
+    return _validate(adapter, options, result)
+
+
+async def open_bound_effort(adapter: Harness, options: OpenOptions, timeout: float) -> tuple[str, EffortOptions]:
+    """Confirm on the actual vendor handle and require clean close before the host saves anything."""
+    require_effort(adapter, options.effort)
+
+    async def open_and_close() -> tuple[str, EffortOptions]:
+        async with adapter.open(options) as conversation:
+            handle = conversation.resume_handle
+            if (
+                not isinstance(handle, str)
+                or not handle.strip()
+                or (options.resuming and handle != options.resume_handle)
+            ):
+                raise ConfigurationError(f"{adapter.title} did not open the expected vendor conversation")
+            if conversation.confirmed_model != options.model:
+                raise ConfigurationError(f"{adapter.title} did not confirm model {options.model!r}")
+            confirm_open_effort(adapter, conversation, options.effort)
+            return handle, _validate(adapter, options, conversation.efforts)
+
+    try:
+        return await asyncio.wait_for(open_and_close(), timeout)
+    except asyncio.TimeoutError as error:
+        raise ConfigurationError(f"{adapter.title} did not return reasoning effort options in time") from error
+    except HarnessUnavailable as error:
+        raise ConfigurationError(str(error)) from error
+
+
+def _validate(adapter: Harness, options: OpenOptions, result: EffortOptions) -> EffortOptions:
     if not isinstance(result, EffortOptions) or not isinstance(result.options, tuple):
         raise ConfigurationError(f"{adapter.title} returned invalid reasoning effort options")
     seen: set[str] = set()

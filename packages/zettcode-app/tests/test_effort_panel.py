@@ -132,6 +132,63 @@ async def test_external_effort_picker_waits_for_confirmation_without_touching_na
     assert session.effort == "low" and app.client.effort == native
 
 
+async def test_agy_picker_binds_without_selecting_and_keeps_title_on_rejection(monkeypatch):
+    from types import SimpleNamespace
+
+    from zettcode.app.ui.foreground import ForegroundChoice
+    from zettcode.harness import EffortOption, EffortOptions
+    from zettcode.harness_agy.catalog import AGY
+    from zettcode.sdk.external_session import ForegroundSession
+
+    app = build_app(fresh_session=True)
+    drive = _harness(app)
+    choice = ForegroundChoice("agy", "AGY", "vendor-model", "Vendor Model")
+    app._foreground_catalog = (choice,)
+    app._use_foreground(choice)
+    app._session_title = "Previous title"
+    monkeypatch.setattr(app_module, "external_backends", lambda: {"agy": SimpleNamespace(descriptor=AGY)})
+    offered = EffortOptions((EffortOption("low"), EffortOption("medium")), "low")
+    changes = []
+
+    class Session:
+        harness = "agy"
+        id = "bound"
+        model = "vendor-model"
+
+        def saved_effort(self):
+            return changes[-1] if changes else None
+
+        async def use_effort(self, level):
+            if level not in {choice.id for choice in offered.options}:
+                raise ValueError("AGY did not offer the requested thought_level option")
+            changes.append(level)
+
+        async def efforts(self):
+            return offered
+
+    bound = Session()
+
+    async def bind(workspace, harness, model, *, workspace_write, collaboration_mode):
+        assert (workspace, harness, model) == (app.client.workspace, choice.harness, choice.model)
+        assert (workspace_write, collaboration_mode) == (False, "default")
+        return bound, offered
+
+    monkeypatch.setattr(ForegroundSession, "bind_efforts", bind)
+    await _type_command(app, drive, "/effort")
+    assert app.foreground_session is bound and not app._harness_draft
+    assert _effort_page(app).levels == ("low", "medium") and not changes
+    drive.press("right")
+    drive.press("enter")
+    await asyncio.wait_for(app.task, 2)
+    assert changes == ["medium"] and app._foreground_effort == "medium"
+    await _type_command(app, drive, "/effort unsupported")
+    assert changes == ["medium"] and app._foreground_effort == "medium"
+    assert app._session_title == "Previous title"
+    assert any("did not offer" in entry.text for entry in app.transcript.entries)
+    await _type_command(app, drive, "/effort")
+    assert _effort_page(app).current == 1
+
+
 async def test_the_arrows_only_slide_the_knob_and_change_nothing():
     app, harness = await open_panel()
 
