@@ -75,6 +75,7 @@ from zettcode.sdk.events import QuestionAsked
 from zettcode.sdk.harnesses import external_backends
 from zettcode.sdk.relay import incoming_of
 from zettcode.sdk.types import CacheMode, Usage
+from zettcode.wire import HARNESS_CLAUDE_CODE
 
 if TYPE_CHECKING:
     from zettcode.harness import (
@@ -87,6 +88,7 @@ if TYPE_CHECKING:
         ToolCall,
         ToolOutcome,
     )
+    from zettcode.plugin_api.entries import MarkdownEntry
     from zettcode.sdk.external_session import ForegroundSession
 
 from ..agent.agent import SessionLink, TerminalAgent
@@ -1575,9 +1577,17 @@ class ZettCodeApp(
         started = monotonic()
         outcome = f"{choice.title} failed"
         streamed = False
+        preview: MarkdownEntry | None = None
+
+        def on_preview(delta: str | None) -> None:
+            nonlocal preview
+            if preview is not None or delta is not None:
+                preview = self.transcript.preview_answer(preview, delta)
+                self.app.invalidate()
 
         def on_event(event: AssistantText | ToolCall | ToolOutcome) -> None:
             nonlocal streamed
+            on_preview(None)
             streamed |= isinstance(event, AssistantText) and bool(event.text)
             draw_event(self.transcript, event, harness=choice.harness)
             self.app.invalidate()
@@ -1624,6 +1634,7 @@ class ZettCodeApp(
                     choice.title, request, is_current=is_current, codex=choice.harness == "codex"
                 )
 
+            present_preview = on_preview if choice.harness == HARNESS_CLAUDE_CODE else None
             broker_bound = self._foreground_broker_binding() is session
             if relayed is not None and not (broker_bound and self._messaging_live):
                 raise RuntimeError("This foreground session is no longer accepting broker messages")
@@ -1649,6 +1660,7 @@ class ZettCodeApp(
                     is_current=messaging_current if relayed is not None else is_current,
                     tools=messaging_tools(messenger, session.id, messaging_current) if messenger is not None else (),
                     relayed=relayed,
+                    on_preview=present_preview,
                 )
             elif (stop := self._foreground_stop) is not None:
                 if isinstance(stop, ForegroundStop) and self.app.presenting:
@@ -1659,11 +1671,15 @@ class ZettCodeApp(
                     on_approval=approve if self.app.presenting else None,
                     on_question=ask if self.app.presenting else None,
                     stop=stop,
+                    on_preview=present_preview,
                 )
             elif self.app.presenting:
-                end = await session.prompt(Prompt(value), on_event=on_event, on_approval=approve, on_question=ask)
+                end = await session.prompt(
+                    Prompt(value), on_event=on_event, on_approval=approve, on_question=ask, on_preview=present_preview
+                )
             else:
-                end = await session.prompt(Prompt(value), on_event=on_event)
+                end = await session.prompt(Prompt(value), on_event=on_event, on_preview=present_preview)
+            on_preview(None)
             if self._foreground_session is session:
                 self._foreground_usage = self._foreground_usage.observe(end.telemetry)
                 if end.telemetry is not None:
@@ -1686,6 +1702,7 @@ class ZettCodeApp(
             logger.exception("foreground_turn.failed")
             self.transcript.error(f"{choice.title}: {describe_error(error)}")
         finally:
+            on_preview(None)
             if not observed and session is not None and self._foreground_session is session:
                 self._foreground_usage = self._foreground_usage.observe(None)
             if detach is not None:

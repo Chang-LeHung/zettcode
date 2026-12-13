@@ -139,6 +139,16 @@ class EntryLog:
         self.version += 1
         return entry
 
+    def _remove(self, entry: Entry) -> None:
+        for index, item in enumerate(self.entries):
+            if item is entry:
+                self.entries.pop(index)
+                if index < self._turn_from:
+                    self._turn_from -= 1
+                self._touch(index)
+                self.version += 1
+                return
+
     def _trim(self) -> None:
         """Drop the oldest entries once the display cap is well past.
 

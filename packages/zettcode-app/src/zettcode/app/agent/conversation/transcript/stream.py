@@ -125,6 +125,21 @@ class StreamMixin(TurnMixin):
         current.text += delta
         self._changed(current)
 
+    def preview_answer(self, row: MarkdownEntry | None, delta: str | None) -> MarkdownEntry | None:
+        """Grow a disposable answer row without modifying committed text."""
+        if delta is None:
+            if row is not None:
+                self._remove(row)
+            return None
+        if row is None:
+            row = self._add(MarkdownEntry(id=self._next_id, kind=EntryKind.ANSWER))
+        self.heard()
+        delta = self.renderers.text(ANSWER, delta, opening=not row.text)
+        row.markdown.append(delta)
+        row.text += delta
+        self._changed(row)
+        return row
+
     # -- tools ----------------------------------------------------------------
     def start_tool(self, call_id: str, name: str, arguments: Mapping[str, object]) -> None:
         """Open a tool row, closing the reasoning span it interrupts.

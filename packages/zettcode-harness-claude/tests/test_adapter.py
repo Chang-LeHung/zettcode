@@ -9,6 +9,7 @@ from claude_agent_sdk import (
     CLIConnectionError,
     CLINotFoundError,
     ResultMessage,
+    StreamEvent,
     TextBlock,
     ToolResultBlock,
     ToolUseBlock,
@@ -334,3 +335,42 @@ async def test_telemetry_uses_bound_main_agent_step_and_result_not_cumulative_mo
             ),
         )
     ]
+
+
+@pytest.mark.parametrize("raw_is_current", [False, True])
+async def test_raw_attribution_never_changes_committed_text_or_telemetry(raw_is_current):
+    client = AsyncMock()
+    prompt_id = None
+
+    async def query(prompt):
+        nonlocal prompt_id
+        async for frame in prompt:
+            prompt_id = frame["uuid"]
+
+    async def events():
+        yield AssistantMessage([], "model", user_message_uuid="other" if raw_is_current else prompt_id)
+        yield StreamEvent(
+            "wire",
+            VENDOR_ID,
+            {"type": "message_start", "message": {"id": "raw"}},
+            user_message_uuid=prompt_id if raw_is_current else "other",
+        )
+        yield AssistantMessage(
+            [TextBlock("committed")],
+            "model",
+            session_id=VENDOR_ID,
+            message_id="typed",
+            usage={"input_tokens": 10, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0},
+        )
+        yield ResultMessage("success", 1, 1, False, 1, VENDOR_ID, user_message_uuid=prompt_id)
+
+    client.query = query
+    client.receive_messages = events
+    expected = (
+        [TurnEnd(telemetry=TurnTelemetry())]
+        if raw_is_current
+        else [AssistantText("committed"), TurnEnd(telemetry=TurnTelemetry("model", context_tokens=10))]
+    )
+    for preview_text in (False, True):
+        conversation = harness_claude.ClaudeConversation(client, VENDOR_ID, preview_text=preview_text)
+        assert [event async for event in conversation.turn(Prompt("hello"))] == expected

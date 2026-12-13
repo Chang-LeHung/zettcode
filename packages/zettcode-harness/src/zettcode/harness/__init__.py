@@ -138,6 +138,8 @@ class OpenOptions:
     # run on transport threads; the gate serializes a synchronous nonblocking send with host revocation.
     begin_interaction: Callable[[], None] | None = None
     commit_interaction: Callable[[Callable[[], None] | None], bool] | None = None
+    # Opt in to transient display updates; never journal or relay them.
+    preview_text: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -217,7 +219,18 @@ class TurnEnd:
     telemetry: TurnTelemetry | None = None
 
 
-TurnEvent = AssistantText | ToolCall | ToolOutcome | TurnEnd
+@dataclass(frozen=True, slots=True)
+class AssistantPreview:
+    """Append provisional text, or discard it with None.
+
+    A host also discards the preview at any committed visible event or when the turn ends.
+    Committed text is authoritative, not a suffix of the preview.
+    """
+
+    delta: str | None
+
+
+TurnEvent = AssistantText | ToolCall | ToolOutcome | AssistantPreview | TurnEnd
 
 
 class Conversation(ABC):
