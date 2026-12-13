@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Sequence
 
+from zettcode.messaging.relayed import Relayed
 from zettcode.plugin_api.entries import Entry, EntryStatus
 from zettcode.sdk.external_history import ASSISTANT, LEGACY_TOOL, TOOL_CALL, TOOL_RESULT, TURN_END, USER, HistoryEvent
 
@@ -16,7 +17,6 @@ def replay_external(
     *,
     harness: str,
     has_older: bool,
-    show_sender: bool = True,
     anchors: dict[int | str, Entry] | None = None,
 ) -> None:
     """Draw the visible events, optionally indexing rows by a key stable across prepends."""
@@ -34,7 +34,25 @@ def replay_external(
         anchor: int | str = id(event)
         if event.kind == USER:
             text = str(data.get("text", "")) + ("\n[Image attachments]" if data.get("images") else "")
-            transcript.user_message(f"{data.get('sender') or 'User'}: {text}" if show_sender else text)
+            sender, via, group = data.get("sender"), data.get("via"), data.get("group")
+            sender_id = data.get("sender_id")
+            # Earlier foreground journals recorded sender and origin but no stable ID.
+            if (
+                isinstance(sender, str)
+                and isinstance(via, str)
+                and (isinstance(sender_id, str) or (sender, via, group) != ("User", "user", None))
+            ):
+                transcript.relayed_message(
+                    Relayed(
+                        sender_id if isinstance(sender_id, str) else "",
+                        sender,
+                        text,
+                        via=via,
+                        group=group if isinstance(group, str) else "",
+                    )
+                )
+            else:
+                transcript.user_message(text)
         elif event.kind == ASSISTANT:
             transcript.append_answer(str(data.get("text", "")))
         elif event.kind == TOOL_CALL:

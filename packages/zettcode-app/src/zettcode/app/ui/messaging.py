@@ -28,11 +28,11 @@ import asyncio
 from typing import TYPE_CHECKING
 
 from zettcode.broker.client import Receipt
-from zettcode.daemon import HARNESS_AGY as AGY
 from zettcode.messaging.inbox import Inbox as RelayInbox
 from zettcode.messaging.relay import PREVIEW, Relay
 from zettcode.messaging.relayed import Relayed
 from zettcode.plugin_api import Inbox, Waiting
+from zettcode.sdk.harnesses import external_backends
 
 from ..agent.agent.foreground_delivery import ForegroundDelivery
 from .shell import ShellState
@@ -67,32 +67,39 @@ class MessagingMixin(ShellState):
     _foreground_relay: Relay | None = None
     _foreground_relay_binding: ForegroundSession | None = None
 
-    def _agy_binding(self) -> ForegroundSession | None:
+    def _foreground_broker_binding(self) -> ForegroundSession | None:
         session = self._foreground_session
         choice = self._foreground_choice
-        if choice is not None and choice.harness == AGY and session is not None and session.harness == AGY:
-            return session
-        return None
+        if session is None or choice is None:
+            return None
+        config = self.agent.runtime.config
+        if not config.sessions_enabled or choice.harness not in config.trusted_foreground_harnesses:
+            return None
+        if session.harness != choice.harness:
+            return None
+        backend = external_backends().get(session.harness)
+        return session if backend is not None and backend.descriptor.capabilities.foreground_broker else None
 
     def _sync_foreground_relay(self, session: ForegroundSession | None) -> None:
         if session is self._foreground_relay_binding:
             return
-        # Never reuse an accepted AGY queue in a different conversation (including the parked native one).
+        # Never reuse an accepted foreground queue in a different conversation (including the parked native one).
         if self._foreground_relay is not None and (count := len(self._foreground_relay.waiting)):
             noun = "message" if count == 1 else "messages"
-            self.transcript.notice(f"Discarded {count} waiting {noun} when leaving the AGY session.")
+            self.transcript.notice(f"Discarded {count} waiting {noun} when leaving the external session.")
         self._foreground_relay = None
         self._foreground_relay_binding = session
         if session is None:
             return
-        inbox = RelayInbox(ForegroundDelivery())
+        # External journals replay one sender and destination per turn. Keep queued messages separate.
+        inbox = RelayInbox(ForegroundDelivery(), batch_relays=False)
 
         def start(item: Waiting) -> bool:
             if (
                 not self._messaging_live
                 or self._updating
                 or self._busy
-                or self._agy_binding() is not session
+                or self._foreground_broker_binding() is not session
                 or not isinstance(item.payload, Relayed)
                 or (self._task is not None and not self._task.done() and self._task is not asyncio.current_task())
             ):
@@ -129,6 +136,7 @@ class MessagingMixin(ShellState):
         """Leave the broker. Nothing here may delay leaving."""
         messenger = self.messenger
         self._messaging_live = False
+        self._sync_foreground_relay(None)
         start = self._messaging_start
         if start is not None:
             await asyncio.gather(start, return_exceptions=True)
@@ -144,7 +152,7 @@ class MessagingMixin(ShellState):
         messenger = self.messenger
         if messenger is None or not self._messaging_live:
             return
-        foreground = self._agy_binding()
+        foreground = self._foreground_broker_binding()
         self._sync_foreground_relay(foreground)
         messenger.direct = self._foreground_choice is None
         if foreground is not None:
@@ -154,6 +162,7 @@ class MessagingMixin(ShellState):
                 self._foreground_choice.title if self._foreground_choice else None,
                 busy=self._busy,
                 model=foreground.model,
+                harness=foreground.harness,
             )
             return
         session = self.client.session.id
@@ -213,7 +222,7 @@ class MessagingMixin(ShellState):
         if self._updating:
             return Receipt(False, "this window is installing an update; try again when it is done")
         if self._foreground_choice is not None:
-            session = self._agy_binding()
+            session = self._foreground_broker_binding()
             messenger = self.messenger
             relay = self._foreground_relay
             if (
@@ -222,12 +231,14 @@ class MessagingMixin(ShellState):
                 or self._foreground_relay_binding is not session
                 or messenger is None
                 or not messenger.connected
+                or messenger.client.session is None
+                or messenger.client.session.session_id != session.id
                 or messenger.conflict is not None
                 or not any(peer.session_id == session.id for peer in messenger.client.roster)
             ):
                 return Receipt(False, f"{self._foreground_choice.title} foreground session is not accepting messages")
             if relayed.direct or relayed.images or not relayed.text.strip():
-                return Receipt(False, "AGY accepts ordinary text messages only")
+                return Receipt(False, "External foreground sessions accept ordinary text messages only")
             return relay.receive(relayed)
         if self.client.session.locked:
             return Receipt(False, "this session is open in another ZettCode process, so it is read-only here")
@@ -338,14 +349,13 @@ class MessagingMixin(ShellState):
     def _start_next_relayed(self) -> bool:
         """Start the oldest waiting messages, if there are any and nothing is running.
 
-        The ones that waited start as a single turn (see :func:`~zettcode.messaging.relayed.batch_size`): a window that was busy
-        answers them together instead of one turn each, and a chat window's message is always a turn of its own. The
-        queue is the relay's; this only refuses while the window is installing an update.
+        Native sessions batch ordinary relay messages. External sessions run one message per turn to preserve each
+        sender and destination. A chat window's message is always a turn of its own. An update holds both queues.
         """
         if self._updating:
             return False
         if self._foreground_choice is not None:
-            session = self._agy_binding()
+            session = self._foreground_broker_binding()
             relay = self._foreground_relay
             return (
                 session is not None
@@ -356,5 +366,5 @@ class MessagingMixin(ShellState):
         return self._relay.start_next()
 
     def _start_foreground_relay(self, relayed: Relayed) -> None:
-        """Start an AGY turn from its own queue, never the native prompt path."""
+        """Start a foreground turn from its own queue, never the native prompt path."""
         raise NotImplementedError

@@ -23,6 +23,7 @@ from zettcode.broker.models import GroupDelivered, GroupInfo
 from zettcode.broker.protocol import VIA_AGENT, ImageData
 from zettcode.config import ZettCodeConfig
 from zettcode.modes import MODE_STEER
+from zettcode.wire import HARNESS_ZETTCODE
 
 from .relayed import Relayed
 
@@ -116,6 +117,7 @@ class Messenger:
         cache_hit_rate: float | None = None,
         session_cache: SessionCache | None = None,
         branch_cache: BranchCache | None = None,
+        harness: str = HARNESS_ZETTCODE,
     ) -> None:
         """Say what this session is now. Cheap when nothing changed, so callers need not check.
 
@@ -137,6 +139,7 @@ class Messenger:
             cache_hit_rate=cache_hit_rate,
             session_cache=session_cache,
             branch_cache=branch_cache,
+            harness=harness,
         )
         current = self.client.session
         if (
@@ -154,6 +157,7 @@ class Messenger:
             and current.cache_hit_rate == cache_hit_rate
             and current.session_cache == session_cache
             and current.branch_cache == branch_cache
+            and current.harness == harness
         ):
             return
         self.client.set_session(info)
@@ -271,6 +275,7 @@ class Messenger:
         direct: bool = False,
         mode: str = MODE_STEER,
         images: Sequence[ImageData] = (),
+        exact: bool = False,
     ) -> Delivered:
         """Send a message and return once the other session has taken it.
 
@@ -285,12 +290,15 @@ class Messenger:
             mode: What a busy recipient does with it: ``"steer"`` (the default) hands it to the running request,
                 ``"followup"`` waits until that request ends.
             images: Pictures to send with a ``direct`` message.
+            exact: Require a registered session ID, without falling back to a handle or title.
 
         Raises:
             SendError: Nobody was reached, and why.
         """
         hops = self.answering.hops if self.answering is not None and via == VIA_AGENT else 0
-        return await self.client.send(to, text, hops=hops, via=via, direct=direct, mode=mode, images=images)
+        return await self.client.send(
+            to, text, hops=hops, via=via, direct=direct, mode=mode, images=images, exact=exact
+        )
 
     async def send_group(
         self, group: str, text: str, *, via: str = VIA_AGENT, mode: str = MODE_STEER

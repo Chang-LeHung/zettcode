@@ -95,6 +95,7 @@ def _options(
         if options.tools
         else {}
     )
+    broker_tools = [f"mcp__zettcode__{spec.name}" for spec in options.tools]
     if options.vendor_managed_tools:
         return ClaudeAgentOptions(
             cwd=options.workspace,
@@ -104,6 +105,8 @@ def _options(
             permission_mode="auto" if options.operator_approval else "default",
             can_use_tool=permission,
             mcp_servers=mcp_servers,
+            # Allow only the host's scoped MCP tools, without replacing the vendor tool set or its rules.
+            allowed_tools=[] if options.operator_approval else broker_tools,
             extra_args={"replay-user-messages": None},
             # The SDK emits --system-prompt= for None. The bare preset leaves the CLI prompt in place.
             system_prompt=system,
@@ -127,7 +130,7 @@ def _options(
         extra_args={"replay-user-messages": None},
         system_prompt=system,
         mcp_servers=mcp_servers,
-        allowed_tools=[f"mcp__zettcode__{spec.name}" for spec in options.tools],
+        allowed_tools=broker_tools,
     )
 
 

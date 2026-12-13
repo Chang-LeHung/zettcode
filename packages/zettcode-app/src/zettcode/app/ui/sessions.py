@@ -14,7 +14,6 @@ from typing import TYPE_CHECKING
 
 from zettcode.app.errors import COMMAND_ERRORS
 from zettcode.collector import collector_paused
-from zettcode.daemon import HARNESS_AGY as AGY
 from zettcode.plugin_api.entries import Entry, ToolEntry
 from zettcode.plugin_api.state import Activity
 from zettcode.presenters.presenters import block_for
@@ -257,7 +256,6 @@ class SessionMixin(ShellState):
             events,
             harness=session.harness,
             has_older=page.older is not None,
-            show_sender=session.harness == AGY,
             anchors=anchors,
         )
         return ForegroundHistory(events, page.older, rows.entries, anchors)

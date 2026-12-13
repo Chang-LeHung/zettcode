@@ -143,6 +143,7 @@ SETTINGS: tuple[str, ...] = (
     "jit_harness",
     "shell_network",
     "sessions_enabled",
+    "trusted_foreground_harnesses",
     "update_enabled",
     "update_file",
     "harness_dir",
@@ -399,7 +400,7 @@ class Client:
         ask_user_enabled, skills_enabled, skill_roots, skills_scope, mcp_enabled, mcp_config, mcp_scope,
         self_compaction, statusline_hidden, plugins_enabled, disabled_plugins, enabled_plugins, plugin_settings, plugins_file, plugins_dir, subagent_enabled,
         subagent_max_iterations, subagent_messaging, todowrite_enabled, jit_harness, shell_network,
-        sessions_enabled, update_enabled, update_file, harness_dir, harness_use: One
+        sessions_enabled, trusted_foreground_harnesses, update_enabled, update_file, harness_dir, harness_use: One
             :class:`~zettcode.config.ZettCodeConfig` field each, laid over the configuration this client read. Every
             one is named and typed here, so a misspelt setting is a ``TypeError`` from Python rather than a
             configuration error; a value of the wrong type is still a ``ConfigurationError``. ``None`` is a value
@@ -475,6 +476,7 @@ class Client:
         jit_harness: bool = _UNSET,
         shell_network: bool = _UNSET,
         sessions_enabled: bool = _UNSET,
+        trusted_foreground_harnesses: tuple[str, ...] = _UNSET,
         update_enabled: bool = _UNSET,
         update_file: str | Path = _UNSET,
         harness_dir: str | Path = _UNSET,

@@ -121,7 +121,9 @@ PLUGIN_KEYS = frozenset({"enabled", "disable", "enable"})
 UPDATE_KEYS = frozenset({"enabled"})
 
 #: Keys the ``[sessions]`` table may set.
-SESSIONS_KEYS = frozenset({"enabled"})
+SESSIONS_KEYS = frozenset({"enabled", "trusted_foreground_harnesses"})
+# Preserve the previously shipped AGY integration. No other external harness is trusted by default.
+DEFAULT_TRUSTED_FOREGROUND_HARNESSES = ("agy",)
 
 #: Keys the ``[ui]`` table may set.
 UI_KEYS = frozenset({"theme", "pet", "pet_position"})
@@ -587,6 +589,8 @@ class ZettCodeConfig:
     plugins_file: Path = DEFAULT_PLUGINS_FILE
     #: Single-file plugins: one ``.py`` each, loaded at the next start instead of being installed into site-packages.
     plugins_dir: Path = field(default_factory=plugins_dir)
+    #: External foreground harnesses trusted to start turns from broker messages with normal vendor permissions.
+    trusted_foreground_harnesses: tuple[str, ...] = DEFAULT_TRUSTED_FOREGROUND_HARNESSES
 
     def __post_init__(self) -> None:
         """Normalize the paths and reject settings that cannot build a runtime.
@@ -616,6 +620,11 @@ class ZettCodeConfig:
             name for name in self.statusline_hidden if name not in STATUSLINE_KEYS and not name.startswith(TURN_PREFIX)
         ]:
             raise ValueError(f"statusline_hidden names no part: {', '.join(stray)}")
+        object.__setattr__(
+            self,
+            "trusted_foreground_harnesses",
+            _read_names(self.trusted_foreground_harnesses, "trusted_foreground_harnesses"),
+        )
         object.__setattr__(self, "workspace", workspace)
         object.__setattr__(self, "store", store)
         object.__setattr__(
@@ -983,8 +992,12 @@ def _read_plugin_names(raw: object, source: Path, key: str) -> tuple[str, ...]:
     """Return the entry-point names a ``[plugins]`` list holds, validating the shape."""
     if raw is None:
         return ()
-    if not isinstance(raw, list) or any(not isinstance(entry, str) or not entry.strip() for entry in raw):
-        raise ValueError(f"Config key 'plugins.{key}' in {source} must be an array of non-empty strings")
+    return _read_names(raw, f"Config key 'plugins.{key}' in {source}")
+
+
+def _read_names(raw: object, where: str) -> tuple[str, ...]:
+    if not isinstance(raw, (list, tuple)) or any(not isinstance(entry, str) or not entry.strip() for entry in raw):
+        raise ValueError(f"{where} must be an array of non-empty strings")
     return tuple(entry.strip() for entry in raw)
 
 
@@ -1157,5 +1170,9 @@ def load_config(
         harness_use=str(_setting(harness, "use", str, "")).strip(),
         shell_network=bool(_setting(shell, "network", bool, False)),
         sessions_enabled=bool(_setting(sessions, "enabled", bool, True)),
+        trusted_foreground_harnesses=_read_names(
+            sessions.get("trusted_foreground_harnesses", list(DEFAULT_TRUSTED_FOREGROUND_HARNESSES)),
+            f"Config key 'sessions.trusted_foreground_harnesses' in {source}",
+        ),
         update_enabled=bool(_setting(update, "enabled", bool, True)),
     )

@@ -53,7 +53,6 @@ from zettcode.tui.widgets import Rule
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.sdk.client import Client
 from zettcode.app.errors import COMMAND_ERRORS
-from zettcode.daemon import HARNESS_AGY as AGY
 from zettcode.error_text import describe_error
 from zettcode.mentions import MentionRegistry, SessionMentions
 from zettcode.messaging.relay import Relay
@@ -1495,7 +1494,13 @@ class ZettCodeApp(
         self._foreground_stop = (
             asyncio.Event()
             if backend is not None
-            and (choice.harness == AGY or backend.descriptor.capabilities.daemon_read_only)
+            and (
+                backend.descriptor.capabilities.daemon_read_only
+                or (
+                    backend.descriptor.capabilities.foreground_broker
+                    and choice.harness in self.agent.runtime.config.trusted_foreground_harnesses
+                )
+            )
             and backend.descriptor.capabilities.interrupt_timeout is not None
             else None
         )
@@ -1520,7 +1525,7 @@ class ZettCodeApp(
         self._set_busy(False)
         self._activity = Activity.READY
         self.app.invalidate()
-        if self._foreground_choice is not None and self._foreground_choice.harness == AGY:
+        if self._foreground_relay is not None:
             self._start_next_relayed()
 
     async def _run_foreground(self, value: str, *, relayed: Relayed | None = None) -> None:
@@ -1540,7 +1545,7 @@ class ZettCodeApp(
             draw_event(self.transcript, event, harness=choice.harness)
             self.app.invalidate()
 
-        messenger = self.messenger if choice.harness == AGY and self._messaging_live else None
+        messenger: SessionLink | None = None
         try:
             if relayed is None:
                 self.transcript.user_message(value)
@@ -1567,10 +1572,19 @@ class ZettCodeApp(
                     return None
                 return await self._foreground_question(choice.title, request, is_current=is_current)
 
-            if choice.harness == AGY:
+            broker_bound = self._foreground_broker_binding() is session
+            if relayed is not None and not (broker_bound and self._messaging_live):
+                raise RuntimeError("This foreground session is no longer accepting broker messages")
+            if broker_bound:
+                messenger = self.messenger if self._messaging_live else None
 
                 def messaging_current() -> bool:
-                    return self._messaging_live and self.messenger is messenger and is_current()
+                    return (
+                        self._messaging_live
+                        and self.messenger is messenger
+                        and is_current()
+                        and self._foreground_broker_binding() is session
+                    )
 
                 if messenger is not None:
                     messenger.answering = relayed
@@ -1580,7 +1594,7 @@ class ZettCodeApp(
                     stop=self._foreground_stop,
                     on_approval=approve if self.app.presenting else None,
                     on_question=ask if self.app.presenting else None,
-                    is_current=is_current,
+                    is_current=messaging_current if relayed is not None else is_current,
                     tools=messaging_tools(messenger, session.id, messaging_current) if messenger is not None else (),
                     relayed=relayed,
                 )

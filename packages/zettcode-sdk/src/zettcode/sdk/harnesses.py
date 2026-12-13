@@ -88,6 +88,7 @@ def _descriptor_matches(descriptor: HarnessDescriptor, name: str) -> bool:
         or type(capabilities.select_model) is not bool
         or type(capabilities.operator_approval) is not bool
         or type(capabilities.user_questions) is not bool
+        or type(capabilities.foreground_broker) is not bool
         or type(capabilities.daemon_read_only) is not bool
         or type(capabilities.select_effort) is not bool
         or type(capabilities.open_effort) is not bool

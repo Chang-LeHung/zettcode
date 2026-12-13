@@ -269,6 +269,9 @@ class Capabilities:
     select_effort: bool = False
     # Accept and confirm an explicit effort on open, without offering non-mutating option discovery.
     open_effort: bool = False
+    # A foreground turn can host scoped broker tools and receive ordinary relayed text.
+    # This advertises support, not permission to run a broker-initiated turn.
+    foreground_broker: bool = False
 
 
 HARNESS_ID_MAX = 40

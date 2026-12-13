@@ -351,6 +351,8 @@ class FakeConfig:
     plugins_file: Path = Path("/tmp/zettcode-plugins.json")
     plugins_dir: Path = Path("/tmp/zettcode-plugins")
     harness_dir: Path = Path("/tmp/zettcode-harness")
+    sessions_enabled: bool = True
+    trusted_foreground_harnesses: tuple[str, ...] = ("agy",)
     update_enabled: bool = True
     update_file: Path = Path("/tmp/zettcode-update.json")
     themes_dir: Path = Path("/tmp/zettcode-no-themes")
