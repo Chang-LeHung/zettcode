@@ -17,8 +17,11 @@ sending a message is not reading.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
+
 from zett_agent.agent import AgentRunContext
 from zett_agent.extensions.base import AgentExtension
+from zett_agent.messages import UserMessage
 from zett_agent.tools.base import AgentTool, tool
 
 from zettcode.broker.client import SendError
@@ -27,6 +30,7 @@ from zettcode.modes import MODE_STEER, MODES
 
 from .history import format_history
 from .messenger import Messenger
+from .relayed import Relayed, relay_of
 
 LIST_SESSIONS_TOOL_NAME = "list_sessions"
 SEND_MESSAGE_TOOL_NAME = "send_message"
@@ -64,11 +68,20 @@ class SessionMessagingExtension(AgentExtension):
         self.messenger = messenger
 
     async def on_tool(self, context: AgentRunContext) -> None:
-        """Register both tools for this request."""
+        """Register both tools for this request, with the message it answers."""
         context.register_tool(self._list_tool())
-        context.register_tool(self._send_tool())
+        context.register_tool(self._send_tool(self._answering(context.input_message), context))
         context.register_tool(self._history_tool())
         context.register_tool(self._group_tool())
+
+    @staticmethod
+    def _answering(message: object) -> Relayed | None:
+        """Return the message this request answers, or ``None`` when it answers nothing but its own reader."""
+        attributes = getattr(message, "attributes", None)
+        if not isinstance(attributes, Mapping):
+            return None
+        text = str(attributes.get("prompt") or getattr(message, "text", ""))
+        return relay_of(attributes, text)
 
     def _list_tool(self) -> AgentTool:
         """Create the tool that lists the other active sessions."""
@@ -118,9 +131,25 @@ class SessionMessagingExtension(AgentExtension):
 
         return list_sessions
 
-    def _send_tool(self) -> AgentTool:
-        """Create the tool that sends a message to another active session."""
+    def _send_tool(self, answering: Relayed | None = None, context: AgentRunContext | None = None) -> AgentTool:
+        """Create the tool that sends a message to another active session.
+
+        ``answering`` is the message this request answers; its hop count rides on the reply, which is what ends
+        two daemons that keep answering each other. A request the shell runs for its own reader answers nothing.
+        A resumed request restores its history after this tool is registered, so its message is read when the
+        tool runs rather than now.
+        """
         messenger = self.messenger
+
+        def carried() -> int | None:
+            """Return the hops this send carries, reading the restored history of a resumed request if needed."""
+            relayed = answering
+            if relayed is None and context is not None and context.input_message is None:
+                newest = next(
+                    (item for item in reversed(context.state.messages) if isinstance(item, UserMessage)), None
+                )
+                relayed = self._answering(newest)
+            return relayed.hops if relayed is not None else None
 
         @tool(name=SEND_MESSAGE_TOOL_NAME)
         async def send_message(to: str = "", message: str = "", mode: str = MODE_STEER, group: str = "") -> str:
@@ -165,11 +194,11 @@ class SessionMessagingExtension(AgentExtension):
                 raise ValueError("give exactly one of 'to' (a session) or 'group' (a group chat)")
             try:
                 if group:
-                    sent = await messenger.send_group(group, message, via=VIA_AGENT, mode=mode)
+                    sent = await messenger.send_group(group, message, via=VIA_AGENT, mode=mode, hops=carried())
                     names = ", ".join(peer.handle for peer, _ in sent.delivered)
                     note = f"; not delivered to {', '.join(h for h, _ in sent.failed)}" if sent.failed else ""
                     return f"Delivered to #{sent.group}: {names}{note}."
-                delivered = await messenger.send(to, message, via=VIA_AGENT, mode=mode)
+                delivered = await messenger.send(to, message, via=VIA_AGENT, mode=mode, hops=carried())
             except SendError as error:
                 raise ValueError(_sentence(error)) from error
             peer = delivered.to
