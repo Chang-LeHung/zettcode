@@ -379,6 +379,8 @@ async def test_trusted_codex_revokes_interaction_commit_when_presentation_ends(
         commits.append(commit(lambda: writes.append("after")))
 
     _vendor(tmp_path, monkeypatch, app, script, harness="codex")
+    if workspace_write:
+        monkeypatch.setattr(external_session, "os_name", "posix")
     app._foreground_workspace_write = workspace_write
     app._foreground_collaboration = collaboration
     app.agent.runtime.config = replace(app.agent.runtime.config, trusted_foreground_harnesses=("codex",))
