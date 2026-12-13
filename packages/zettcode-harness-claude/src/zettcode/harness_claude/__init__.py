@@ -380,8 +380,8 @@ class ClaudeConversation(Conversation):
         raise HarnessUnavailable("connection", "Claude Code closed its stream without a result")
 
     async def interrupt(self) -> None:
-        # A daemon interrupt racing a pending review must not send a stale allow to Claude.
-        if self._approvals is not None and self._approvals.operator:
+        # An interrupt racing a pending review must not send a stale allow to Claude.
+        if self._approvals is not None:
             self._approvals.end_turn()
         self._end_questions()
         await self.client.interrupt()

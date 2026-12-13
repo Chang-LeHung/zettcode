@@ -200,9 +200,11 @@ At `ask` the panel shows the command and its directory.
 
 This panel is separate from `/permission`, which controls ZettCode's own shell tool. Interactive Claude Code uses
 its native tool set and default permission mode. Operations Claude already allows, including through its own
-settings, can run without a ZettCode prompt. ZettCode only presents supported workspace `Read` and `Edit`
-escalations. The SDK requires a decision rather than forwarding unresolved requests to a native prompt, so other
-escalations and requests without a presenter are denied.
+settings, can run without a ZettCode prompt. ZettCode presents supported `Bash` commands and workspace `Read`,
+`Edit`, and `Write` requests when Claude asks for approval. A `Bash` approval shows the complete command, but Claude
+does not report its effective working directory or sandbox status in the request. Requests to run in the background
+or explicitly disable sandboxing are not supported. Other unsupported requests, including ones whose scope is too
+large to show in full, and requests without a presenter are denied rather than sent to a native prompt.
 
 The panel sits at the bottom of the screen, over the conversation, and shows the action and its scope. **Deny** is
 selected by default, `Esc` and `Ctrl+C` deny, and **Allow once** approves only the displayed action without changing

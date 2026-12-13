@@ -39,8 +39,8 @@ After the first message, the harness is fixed. In a Claude Code conversation, bo
 current model; selecting it leaves the conversation unchanged. Claude Code accepts text only. Use `/new`
 to choose a different model or harness, or `/resume` to switch to another saved conversation. In a live
 terminal, Claude Code uses its native tool set and permissions. ZettCode can show
-[`AskUserQuestion` prompts](./interface#claude-code-questions) and certain
-[read or edit escalations](./interface#external-harness-approvals) in separate panels.
+[`AskUserQuestion` prompts](./interface#claude-code-questions) and supported
+[shell or workspace file approvals](./interface#external-harness-approvals) in separate panels.
 
 ### Use Codex in the terminal
 
