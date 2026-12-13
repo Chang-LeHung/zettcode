@@ -737,6 +737,8 @@ async def test_exporting_to_a_place_that_cannot_be_written_is_an_error_not_a_han
 
 
 async def test_native_model_prefix_is_stable_across_sessions(tmp_path, monkeypatch):
+    import json
+
     from zett_agent.messages import SystemMessage, UserMessage
 
     config = config_for(tmp_path, agents_md_enabled=True)
@@ -756,7 +758,8 @@ async def test_native_model_prefix_is_stable_across_sessions(tmp_path, monkeypat
         assert a.messages[:-1] and all(isinstance(m, SystemMessage) for m in a.messages[:-1])
         instructions = "\n".join(m.content for m in a.messages if isinstance(m, SystemMessage))
         assert "Project instruction for the prefix test." in instructions and role in instructions
-        assert f'Current working directory: "{config.workspace.resolve()}".' in instructions
+        cwd = json.dumps(str(config.workspace.resolve()), ensure_ascii=False)
+        assert f"Current working directory: {cwd}." in instructions
         assert "ZETTCODE_SESSION_ID" in instructions
         assert isinstance(a.messages[-1], UserMessage) and isinstance(b.messages[-1], UserMessage)
         assert a.tools == b.tools
