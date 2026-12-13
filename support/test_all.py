@@ -44,7 +44,7 @@ def _jobs(given: str | None) -> int:
     return max(1, (os.cpu_count() or 4) * 6 // 10)
 
 
-def _run(package: Path, jobs: int) -> tuple[Path, int, str, float]:
+def _run(package: Path, jobs: int, *, stream: bool = False) -> tuple[Path, int, str, float]:
     """Run one package's suite and return it with its exit code, output and elapsed seconds."""
     started = time.monotonic()
     env = os.environ.copy()
@@ -54,14 +54,17 @@ def _run(package: Path, jobs: int) -> tuple[Path, int, str, float]:
     workers = 0 if jobs == 1 else min(PARALLEL.get(package.name, 0), jobs)
     if workers and " -n" not in f" {env.get('PYTEST_ADDOPTS', '')}":
         env["PYTEST_ADDOPTS"] = f"{env.get('PYTEST_ADDOPTS', '')} -n {workers}".strip()
+    if stream:
+        print(f"--- {package.relative_to(ROOT)}", flush=True)
     result = subprocess.run(
         ["make", "--no-print-directory", "-C", str(package), "test"],
         cwd=ROOT,
         text=True,
-        capture_output=True,
+        capture_output=not stream,
         env=env,
     )
-    return package, result.returncode, (result.stdout + result.stderr), time.monotonic() - started
+    output = "" if stream else (result.stdout + result.stderr)
+    return package, result.returncode, output, time.monotonic() - started
 
 
 def main(argv: list[str]) -> int:
@@ -74,15 +77,23 @@ def main(argv: list[str]) -> int:
 
     print(f"--- {len(packages)} package suites, {jobs} at a time", flush=True)
     failed: list[Path] = []
-    with ThreadPoolExecutor(max_workers=jobs) as pool:
-        futures = [pool.submit(_run, package, jobs) for package in packages]
-        for future in as_completed(futures):
-            package, code, output, elapsed = future.result()
+    if jobs == 1:
+        for package in packages:
+            package, code, _output, elapsed = _run(package, jobs, stream=True)
             state = "failed" if code else "ok"
             print(f"--- {package.relative_to(ROOT)}  {elapsed:.1f}s  {state}", flush=True)
-            print(output.rstrip(), flush=True)
             if code:
                 failed.append(package)
+    else:
+        with ThreadPoolExecutor(max_workers=jobs) as pool:
+            futures = [pool.submit(_run, package, jobs) for package in packages]
+            for future in as_completed(futures):
+                package, code, output, elapsed = future.result()
+                state = "failed" if code else "ok"
+                print(f"--- {package.relative_to(ROOT)}  {elapsed:.1f}s  {state}", flush=True)
+                print(output.rstrip(), flush=True)
+                if code:
+                    failed.append(package)
 
     if failed:
         names = ", ".join(str(package.relative_to(ROOT)) for package in failed)
