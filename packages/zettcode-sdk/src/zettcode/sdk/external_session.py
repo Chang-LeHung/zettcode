@@ -15,6 +15,7 @@ from typing import Literal
 from uuid import UUID, uuid4
 
 from zettcode.daemon import HARNESS_AGY as AGY
+from zettcode.daemon.external_usage import ExternalUsage, effort_id, model_id, tokens
 from zettcode.engine.storage.layout import claim_workspace, find_workspace
 from zettcode.harness import (
     ApprovalCapability,
@@ -34,6 +35,7 @@ from zettcode.harness import (
     ToolOutcome,
     ToolResult,
     TurnEnd,
+    TurnTelemetry,
 )
 from zettcode.messaging.relayed import Relayed
 
@@ -290,6 +292,18 @@ def list_foreground_sessions(workspace: Path, *, limit: int = 20) -> list[Foregr
     return nlargest(limit, summaries(), key=lambda info: (info.updated_at, info.id))
 
 
+def _foreground_status(
+    raw: object, unfinished: bool, saved_effort: str | None
+) -> tuple[ExternalUsage, str | None, str | None]:
+    data = raw if isinstance(raw, dict) else {}
+    usage = ExternalUsage.from_wire(raw)
+    usage = replace(usage, context=tokens(data.get("context")), window=tokens(data.get("window")))
+    if unfinished:
+        usage = usage.observe(None)
+    effort = saved_effort or effort_id(data.get("effort"))
+    return usage, model_id(data.get("model")), effort
+
+
 @dataclass(frozen=True, slots=True)
 class ForegroundSession:
     """A handle to a local interactive session with a fixed harness, model and modes."""
@@ -421,6 +435,12 @@ class ForegroundSession:
             )
         except (ValueError, TypeError, OSError) as error:
             raise ConfigurationError(f"Cannot read history for external session {self.id}: {error}") from error
+
+    def saved_status(self) -> tuple[ExternalUsage, str | None, str | None]:
+        """Read the last foreground measurement without opening the vendor conversation."""
+        journal = _journal(self.workspace, self.id)
+        raw, unfinished = journal.latest_daemon_usage()
+        return _foreground_status(raw, unfinished, journal.effort())
 
     def saved_effort(self) -> str | None:
         """Read the last confirmed selection without loading the vendor adapter."""
@@ -678,6 +698,10 @@ class ForegroundSession:
                 if has_turns and conversation.resume_handle != handle:
                     raise ConfigurationError("External harness did not reopen the saved vendor conversation")
                 journal.set_resume_handle(conversation.resume_handle)
+                raw, unfinished = journal.latest_daemon_usage()
+                previous, previous_model, previous_effort = _foreground_status(raw, unfinished, effort)
+                if raw is None and not unfinished:
+                    previous = ExternalUsage(complete=True)
                 if relayed is None:
                     number = journal.begin(prompt, sender="User", via="user", group=None)
                     vendor_prompt = prompt
@@ -720,8 +744,26 @@ class ForegroundSession:
                     if questions is not None:
                         await questions.dismiss()
                 journal.set_resume_handle(conversation.resume_handle)
-                detail = {"error_kind": end.error_kind} if end.error_kind is not None else {}
-                journal.append(number, "end", text=end.text, error=end.error, interrupted=end.interrupted, **detail)
+                telemetry = end.telemetry or TurnTelemetry()
+                measured_model = model_id(telemetry.model) or model_id(conversation.confirmed_model)
+                measured_effort = effort_id(telemetry.effort) or effort_id(conversation.confirmed_effort)
+                end = replace(end, telemetry=replace(telemetry, model=measured_model, effort=measured_effort))
+                usage = previous.observe(end.telemetry)
+                journal.append(
+                    number,
+                    "end",
+                    text=end.text,
+                    error=end.error,
+                    error_kind=end.error_kind,
+                    interrupted=end.interrupted,
+                    usage={
+                        **usage.to_wire(),
+                        "context": usage.context,
+                        "window": usage.window,
+                        "model": measured_model or previous_model,
+                        "effort": measured_effort or previous_effort,
+                    },
+                )
             return end
         finally:
             lock.release()

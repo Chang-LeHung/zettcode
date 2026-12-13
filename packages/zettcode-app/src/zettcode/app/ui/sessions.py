@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING
 from zettcode.app.errors import COMMAND_ERRORS
 from zettcode.collector import collector_paused
 from zettcode.daemon import HARNESS_AGY as AGY
+from zettcode.daemon.external_usage import ExternalUsage
 from zettcode.plugin_api.entries import Entry, ToolEntry
 from zettcode.plugin_api.state import Activity
 from zettcode.presenters.presenters import block_for
@@ -223,13 +224,13 @@ class SessionMixin(ShellState):
             raise ValueError(f"Use /resume or /new to leave the {self._foreground_choice.title} conversation.")
         if allow_foreground:
             try:
-                session, history = await asyncio.to_thread(self._load_foreground, session_id)
+                session, history, status = await asyncio.to_thread(self._load_foreground, session_id)
             except SessionNotFoundError:
                 pass  # not an interactive external ID; the native store can still resolve it
             else:
                 if self.client.busy:
                     raise SessionBusyError("A run is already in progress on this client")
-                self._install_foreground(session, history)
+                self._install_foreground(session, history, status)
                 return
         stored = await asyncio.to_thread(self._load_session, session_id)
         self._install_session(stored)
@@ -237,9 +238,11 @@ class SessionMixin(ShellState):
     _foreground_history: ForegroundHistory | None = None
     _foreground_history_task: asyncio.Task[None] | None = None
 
-    def _load_foreground(self, session_id: str) -> tuple[ForegroundSession, ForegroundHistory]:
+    def _load_foreground(
+        self, session_id: str
+    ) -> tuple[ForegroundSession, ForegroundHistory, tuple[ExternalUsage, str | None, str | None]]:
         session = ForegroundSession.read(self.client.workspace, session_id)
-        return session, self._read_foreground_page(session)
+        return session, self._read_foreground_page(session), session.saved_status()
 
     def _read_foreground_page(
         self, session: ForegroundSession, history: ForegroundHistory | None = None
@@ -278,6 +281,8 @@ class SessionMixin(ShellState):
         self._cancel_foreground_history()
         self._foreground_history = None
         self._foreground_session = None
+        self._foreground_usage = ExternalUsage(complete=True)
+        self._foreground_model = self._foreground_effort = None
         self._foreground_choice = None
         self._foreground_workspace_write = False
         self._foreground_collaboration = "default"
@@ -327,12 +332,18 @@ class SessionMixin(ShellState):
 
     def restore_foreground(self, session: ForegroundSession) -> None:
         """Restore a CLI-resolved binding without scheduling work or loading its adapter."""
-        self._install_foreground(session, self._read_foreground_page(session))
+        self._install_foreground(session, self._read_foreground_page(session), session.saved_status())
 
-    def _install_foreground(self, session: ForegroundSession, history: ForegroundHistory) -> None:
+    def _install_foreground(
+        self,
+        session: ForegroundSession,
+        history: ForegroundHistory,
+        status: tuple[ExternalUsage, str | None, str | None],
+    ) -> None:
         choice = saved_choice(session.harness, session.model)
         self._cancel_foreground_history()
         self._foreground_session = session
+        self._foreground_usage, self._foreground_model, self._foreground_effort = status
         self._foreground_history = history
         self._foreground_choice = choice
         self._foreground_workspace_write = session.workspace_write

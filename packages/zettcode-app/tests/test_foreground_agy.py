@@ -26,6 +26,7 @@ from zettcode.harness import (
     QuestionOption,
     QuestionRequest,
     TurnEnd,
+    TurnTelemetry,
     UserQuestion,
 )
 from zettcode.messaging.messenger import Messenger
@@ -95,8 +96,8 @@ def _vendor(tmp_path, monkeypatch, app, script):
         resume_handle = "private-vendor-session"
 
         async def turn(self, prompt):
-            await script(calls[-1], prompt)
-            yield TurnEnd(text="synthetic result")
+            telemetry = await script(calls[-1], prompt)
+            yield TurnEnd(text="synthetic result", telemetry=telemetry)
 
     class Vendor(Harness):
         id = "agy"
@@ -119,6 +120,49 @@ def _vendor(tmp_path, monkeypatch, app, script):
     monkeypatch.setattr(external_session, "external_backends", lambda: {vendor.id: backend})
     app._foreground_choice = ForegroundChoice("agy", "AGY", "test", "Test")
     return calls
+
+
+async def test_external_foreground_status_uses_vendor_measurement_and_native_completion(tmp_path, monkeypatch):
+    app = build_app()
+    app.adopt(TerminalApp(app.root))
+    drive = Drive(app=app.app, width=115, height=20)
+
+    async def script(_options, prompt):
+        if prompt.text == "context only":
+            return TurnTelemetry(context_tokens=12000, context_window=100000)
+        if prompt.text == "broken stream":
+            raise RuntimeError("vendor stream closed")
+        return TurnTelemetry(
+            model="vendor-model",
+            effort="medium",
+            context_tokens=18000,
+            context_window=100000,
+            input_tokens=100,
+            cached_input_tokens=0,
+        )
+
+    _vendor(tmp_path, monkeypatch, app, script)
+    try:
+        assert app.submit("context only")
+        await eventually(lambda: "ctx 12.0%" in app._status_left().text)
+        assert "cache —" in app._status_left().text
+        assert "Processed for" in drive.text()
+        assert app.submit("measured zero")
+        await eventually(lambda: "0.0% cached" in app._status_left().text)
+        assert "ctx 18.0%" in app._status_left().text
+        assert "vendor-model · medium" in app._model_header_right().text
+        saved = app.foreground_session
+        assert saved is not None
+        app._leave_foreground()
+        assert "ctx 18.0%" not in app._status_left().text
+        app.restore_foreground(saved)
+        assert "ctx 18.0%" in app._status_left().text
+        assert "vendor-model · medium" in app._model_header_right().text
+        assert "User: measured zero" not in drive.text()
+        assert app.submit("broken stream")
+        await eventually(lambda: "ctx —" in app._status_left().text)
+    finally:
+        await app.stop_background()
 
 
 async def test_agy_foreground_uses_local_panels_without_publishing_broker_choices(tmp_path, monkeypatch):

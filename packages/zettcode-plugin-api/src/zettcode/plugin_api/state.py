@@ -127,6 +127,8 @@ class ActivityState:
     frame: int
     permission: str = "ask"
     self_compact: bool = False
+    #: External foreground measurements; unlike native Usage, missing counters are not zero.
+    external_usage: tuple[int | None, int | None, float | None] | None = None
 
     @property
     def label(self) -> str:

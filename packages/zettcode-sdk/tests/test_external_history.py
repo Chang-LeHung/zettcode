@@ -170,6 +170,7 @@ async def test_codex_host_revokes_an_answer_after_broker_return_before_commit(tm
     daemon = external.ExternalDaemon(Options(tmp_path, "t", permission="workspace-write"), SESSION_ID, harness)
     daemon.accepting = True
     daemon.active = _message("current turn")
+    daemon.record.save(replace(daemon.initial, status="working"))
     monkeypatch.setattr(daemon.broker, "request_choice", AsyncMock(return_value=1))
     request = ApprovalRequest(SESSION_ID, "approval", "Review once", '{"command": "/bin/echo fixture"}', "/tmp")
     daemon.begin_interaction()
@@ -209,6 +210,7 @@ async def test_withdrawn_codex_choice_does_not_interrupt_followups_during_broker
     daemon = external.ExternalDaemon(Options(tmp_path, "t", permission="workspace-write"), SESSION_ID, harness)
     daemon.accepting = True
     daemon.active = _message("current turn")
+    daemon.record.save(replace(daemon.initial, status="working"))
     shown, cleaning, release = asyncio.Event(), asyncio.Event(), asyncio.Event()
 
     async def display(_choice):

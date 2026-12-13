@@ -87,6 +87,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only, so the imports stay la
     import asyncio
     from collections.abc import Sequence
 
+    from zettcode.daemon.external_usage import ExternalUsage
     from zettcode.mentions import MentionRegistry
     from zettcode.messaging.relayed import Relayed
     from zettcode.plugin_api.commands import Command
@@ -195,6 +196,9 @@ class ShellState:
     _harness_draft: bool
     _foreground_choice: ForegroundChoice | None
     _foreground_session: ForegroundSession | None
+    _foreground_usage: ExternalUsage
+    _foreground_model: str | None
+    _foreground_effort: str | None
     _foreground_workspace_write: bool
     _foreground_collaboration: Literal["default", "plan"]
     _foreground_stop: asyncio.Event | None
