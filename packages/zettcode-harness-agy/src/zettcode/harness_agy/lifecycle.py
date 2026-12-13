@@ -399,18 +399,43 @@ class AgyConversation(Conversation):
                 return deny
             request, allow, reject = parsed
             rejected = {"outcome": {"outcome": "selected", "optionId": reject}}
-            handler = self.options.request_approval
             if (
-                handler is None
-                or observed is None
+                observed is None
                 or observed.get("status") not in ("pending", "in_progress")
                 or not _approval_scope_matches(observed, call, params)
             ):
                 return rejected
+            auto_review = _object(_object(_object(params.get("_meta")).get("antigravity")).get("autoReview"))
+            bridge = self.bridge
+            if (
+                bridge is not None
+                and bridge.is_active_message_tool(request.action)
+                and auto_review.get("decision") == "escalated"
+                and _object(auto_review.get("trigger")).get("type") == "default_fallback"
+            ):
+                # The bridge already grants this session this exact broker capability. Do not override
+                # explicit vendor policy or extend the exception to other tools or MCP servers.
+                async def approve_message() -> ApprovalDecision:
+                    return (
+                        ApprovalDecision.ALLOW_ONCE
+                        if bridge.is_active_message_tool(request.action)
+                        else ApprovalDecision.DENY
+                    )
+
+                invoke: Callable[[], Awaitable[ApprovalDecision]] = approve_message
+            else:
+                handler = self.options.request_approval
+                if handler is None:
+                    return rejected
+
+                async def ask() -> ApprovalDecision:
+                    return await handler(request)
+
+                invoke = ask
             return self._bind(
                 turn,
                 tool_id,
-                lambda: handler(request),
+                invoke,
                 lambda answer: (
                     {"outcome": {"outcome": "selected", "optionId": allow}}
                     if answer is ApprovalDecision.ALLOW_ONCE

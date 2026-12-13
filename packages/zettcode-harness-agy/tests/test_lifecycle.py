@@ -448,6 +448,51 @@ async def test_permission_matches_only_the_identical_auto_review_envelope(fake, 
         assert '"autoReview"' in shown[0].details
 
 
+@pytest.mark.parametrize("variant", ["own", "foreign", "policy", "mismatched"])
+@run_async
+async def test_only_own_broker_send_default_fallback_is_automatically_allowed(fake, monkeypatch, variant):
+    shown = []
+    name = "mcp_zettcode-0123456789abcdef_send_message"
+
+    class Bridge:
+        def is_active_message_tool(self, action):
+            return action == name
+
+    async def approve(request):
+        shown.append(request)
+        return ApprovalDecision.DENY
+
+    context, agents = fake(request_approval=approve)
+    async with context as conversation:
+        agent = agents[0]
+        running = asyncio.create_task(consume(conversation))
+        prompt = await agent.next()
+        monkeypatch.setattr(conversation, "bridge", Bridge())
+        meta = {
+            "antigravity": {
+                "autoReview": {
+                    "mode": "auto",
+                    "decision": "escalated",
+                    "trigger": {"type": "explicit_policy" if variant == "policy" else "default_fallback"},
+                }
+            }
+        }
+        call = tool(name=f"foreign_{name}" if variant == "foreign" else name)
+        request = permission("p", call)
+        request["params"]["_meta"] = meta
+        observed = {**call, "_meta": meta}
+        if variant == "mismatched":
+            observed["args"] = {"sample": False}
+        try:
+            agent.feed(update(**observed), request)
+            assert (await agent.next())["result"] == (ALLOW if variant == "own" else DENY)
+        finally:
+            monkeypatch.setattr(conversation, "bridge", None)
+            agent.feed(reply(prompt, {"stopReason": "end_turn"}))
+            await running
+    assert len(shown) == int(variant in {"foreign", "policy"})
+
+
 @pytest.mark.parametrize("change", ["scope", "withdraw", "finish", "terminal"])
 @run_async
 async def test_pending_approval_is_revoked_and_cannot_answer_late(fake, change):
