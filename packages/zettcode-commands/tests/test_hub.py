@@ -2793,14 +2793,13 @@ def test_a_session_row_details_has_no_effort_line(tab):
 
 #: One literal level per harness that reports one, paired with that harness: the details never map one harness's words
 #: onto another's, so a mapping regression would change the pair and fail here. ZettCode's four levels, a Claude Code
-#: mode, AGY's ``auto``, and Codex's two sandbox modes.
+#: mode, and Codex's two sandbox modes.
 _REPORTED_PERMISSIONS = (
     ("zettcode", "deny"),
     ("zettcode", "ask"),
     ("zettcode", "safe"),
     ("zettcode", "full"),
     ("claude-code", "acceptEdits"),
-    ("agy", "auto"),
     ("codex", "read-only"),
     ("codex", "workspace-write"),
 )
@@ -2844,6 +2843,20 @@ def test_daemon_row_details_show_the_permission_the_record_reports(tab, harness,
     stacked = drive.text().splitlines()
     label = next(index for index, line in enumerate(stacked) if line.strip() == "Permission")
     assert stacked[label + 1].strip() == permission, "stacked, the level is the line under its label"
+
+
+@pytest.mark.parametrize("tab", [DAEMONS, CHILDREN])
+def test_daemon_row_details_omit_agy_fixed_auto_mode(tab):
+    from zettcode.tui.testing import Harness
+
+    daemon = Daemon("marked", "builder", "idle", parent_session_id="me", harness="agy", permission="auto")
+    opened = HubPage(data(daemons=(daemon,), me_id="me"), on_close=lambda: None)
+    opened._show(tab)
+    drive = Harness(opened, width=80, height=24)
+
+    assert drive.write("i")
+    assert "Session ID" in drive.text()
+    assert all(not line.strip().startswith("Permission") for line in drive.text().splitlines())
 
 
 @pytest.mark.parametrize("tab", [DAEMONS, CHILDREN])
