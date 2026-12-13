@@ -44,6 +44,9 @@ POLL_SECONDS = 0.05
 #: A live title request normally lands within one heartbeat (five seconds).
 TITLE_SECONDS = 8.0
 
+#: How long a caller that already read its acknowledgement keeps trying to clear the slot.
+ACK_CLEAR_SECONDS = 2.0
+
 __all__ = ["Daemons", "KILL_GRACE", "SpawnFailed", "StillRunning", "StillWorking", "UpdateFailed"]
 
 
@@ -906,10 +909,7 @@ class Daemons:
             reply = state.title_update
             if reply is not None and reply.id == request.id and reply.done:
                 # Read the result before releasing the slot, so concurrent callers cannot consume each other's ack.
-                remaining = min(POLL_SECONDS, max(0.0, request.deadline - time.monotonic()))
-                with contextlib.suppress(OSError), record.editing(wait=remaining) as current:
-                    if current is not None and current.same_owner(expected) and current.title_update == reply:
-                        record.save(dataclasses.replace(current, title_update=None))
+                Daemons._clear_acknowledgement(record, expected, reply)
                 if reply.error is not None:
                     raise UpdateFailed(f"the daemon could not rename its session: {reply.error}")
                 return fresh
@@ -919,6 +919,27 @@ class Daemons:
                 )
             time.sleep(POLL_SECONDS)
         raise UpdateFailed("the daemon did not confirm the title update in time; check daemon list before retrying")
+
+    @staticmethod
+    def _clear_acknowledgement(record: Record, expected: State, reply: TitleUpdate) -> None:
+        """Take a read acknowledgement out of the slot, retrying while the daemon's own writes hold the lock.
+
+        The caller already has the answer, so a slot that cannot be cleared yet must not turn its success
+        into a failure. Retrying keeps the daemon's next title edit from finding a finished request and
+        reporting it as one still in progress until its deadline passes.
+        """
+        until = min(reply.deadline, time.monotonic() + ACK_CLEAR_SECONDS)
+        while True:
+            wait = min(POLL_SECONDS, max(0.0, until - time.monotonic()))
+            try:
+                with record.editing(wait=wait) as current:
+                    if current is not None and current.same_owner(expected) and current.title_update == reply:
+                        record.save(dataclasses.replace(current, title_update=None))
+                return
+            except OSError:
+                if time.monotonic() >= until:
+                    return
+                time.sleep(0.01)
 
     def _put_back(self, record: Record, state: State, said: str) -> str:
         """Start a daemon this command stopped back at the level it had, and return the sentence to raise.

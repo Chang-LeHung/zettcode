@@ -17,7 +17,7 @@ import pytest
 from zettcode.daemon import process
 from zettcode.daemon.cli import daemon_program
 from zettcode.daemon.run import Inbox, Options, _client
-from zettcode.daemon.state import Record, Registry, State
+from zettcode.daemon.state import Record, Registry, State, TitleUpdate
 from zettcode.engine.plugins.environment import SESSION_ENV
 from zettcode.sdk.types import IncomingMessage
 from zettcode.wire import SessionCache
@@ -315,6 +315,42 @@ async def test_live_title_rejects_a_concurrent_edit_and_never_applies_an_expired
         await daemon._apply_title()
         await daemon.mark("idle")  # And another retains its acknowledgement.
         assert (await caller).title == client.session.title == "Fresh edit"
+
+
+async def test_a_read_acknowledgement_is_cleared_even_while_the_lock_is_busy(home, monkeypatch):
+    """The caller already has its answer, so it retries clearing instead of leaving a finished slot behind."""
+
+    from zettcode.daemon.process import Daemons
+    from zettcode.daemon.run import Daemon
+
+    options = Options(workspace=home, token="test-owner", permission="deny")
+    async with _client(options) as client:
+        daemon = Daemon(client, options)
+        await daemon.mark("starting")
+        await daemon.mark("idle")
+        reply = TitleUpdate("answered", "Original", time.monotonic() + 60, done=True)
+        with daemon.record.editing() as current:
+            assert current is not None
+            daemon.record.save(replace(current, title_update=reply))
+        expected = State.load(daemon.record.folder)
+        assert expected is not None and expected.title_update == reply
+        attempts, original = 0, daemon.record.editing
+
+        @contextlib.contextmanager
+        def busy(*, wait=0.0, allow_malformed=False):
+            nonlocal attempts
+            attempts += 1
+            if attempts <= 2:
+                raise OSError("another process is writing the daemon's state")
+            with original(wait=wait, allow_malformed=allow_malformed) as current:
+                yield current
+
+        monkeypatch.setattr(daemon.record, "editing", busy)
+        result = Daemons._await_title(daemon.record, expected, reply)
+        assert result.state is not None and result.state.title_update == reply
+        assert attempts == 3
+        cleared = State.load(daemon.record.folder)
+        assert cleared is not None and cleared.title_update is None
 
 
 async def test_stop_withdraws_a_live_title_even_if_a_turn_is_marking_its_status(home, monkeypatch):
