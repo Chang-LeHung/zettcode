@@ -161,13 +161,17 @@ class ClaudeApprovals:
         ):
             return denial
         self.seen.add(request_id)
+        agent_id = context.agent_id
         if (
             self.pending is not None
-            or (not self.operator and context.agent_id is not None)
+            or (agent_id is not None and not _text(agent_id, _DETAILS_LIMIT))
             or context.signal is not None
             or not isinstance(context.suggestions, list)
             or any(not isinstance(update, PermissionUpdate) for update in context.suggestions)
         ):
+            return denial
+        action = f"Subagent: {name}" if not self.operator and agent_id is not None else name
+        if len(action) > name_limit:
             return denial
 
         try:
@@ -202,6 +206,8 @@ class ClaudeApprovals:
                     }
                     if blocked_path is not None:
                         scope["blocked_path"] = blocked_path
+                    if agent_id is not None:
+                        scope["agent_id"] = agent_id
                 else:
                     if not _file_input(name, reviewed):
                         return denial
@@ -213,18 +219,23 @@ class ClaudeApprovals:
                         if resolved is None:
                             return denial
                         file_scope.append((path, resolved))
-                    scope = {"input": reviewed, "blocked_path": blocked_path} if blocked_path else reviewed
                     aliases = {path: str(resolved) for path, resolved in file_scope if Path(path) != resolved}
-                    if aliases:
-                        scope = {"input": reviewed, "resolved_paths": aliases}
+                    if blocked_path is not None or aliases or agent_id is not None:
+                        scope = {"input": reviewed}
+                        if aliases:
+                            scope["resolved_paths"] = aliases
                         if blocked_path is not None:
                             scope["blocked_path"] = blocked_path
+                        if agent_id is not None:
+                            scope["agent_id"] = agent_id
+                    else:
+                        scope = reviewed
                 details = json.dumps(scope, ensure_ascii=True, sort_keys=True)
             # Only the checked file paths establish a foreground directory scope.
             work_dir = str(self.workspace) if self.operator or file_scope else None
             if len(details) > _DETAILS_LIMIT or (work_dir is not None and not _text(work_dir, _DETAILS_LIMIT)):
                 return denial
-            request = ApprovalRequest(self.session_id, request_id, name, details, work_dir, context.decision_reason)
+            request = ApprovalRequest(self.session_id, request_id, action, details, work_dir, context.decision_reason)
 
             loop = asyncio.get_running_loop()
             deadline = None if self.operator else loop.time() + _TIMEOUT
@@ -242,7 +253,7 @@ class ClaudeApprovals:
                         self.operator
                         or (
                             context.tool_use_id == request_id
-                            and context.agent_id is None
+                            and context.agent_id == agent_id
                             and context.signal is None
                             and (not generic or _literal_scope(arguments, context) == details)
                         )
