@@ -279,6 +279,8 @@ class SessionMixin(ShellState):
         self._foreground_history = None
         self._foreground_session = None
         self._foreground_choice = None
+        self._foreground_workspace_write = False
+        self._foreground_collaboration = "default"
 
     async def _prepend_foreground(self, session: ForegroundSession, previous: ForegroundHistory) -> None:
         try:
@@ -333,6 +335,8 @@ class SessionMixin(ShellState):
         self._foreground_session = session
         self._foreground_history = history
         self._foreground_choice = choice
+        self._foreground_workspace_write = session.workspace_write
+        self._foreground_collaboration = session.collaboration_mode
         self._harness_draft = False
         self.transcript.clear()
         self.transcript.replace_history(history.rows)

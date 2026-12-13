@@ -8,7 +8,10 @@ from contextlib import AsyncExitStack
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from heapq import nlargest
+from os import name as os_name
 from pathlib import Path
+from threading import Lock
+from typing import Literal
 from uuid import UUID, uuid4
 
 from zettcode.daemon import HARNESS_AGY as AGY
@@ -18,6 +21,7 @@ from zettcode.harness import (
     ApprovalDecision,
     ApprovalRequest,
     AssistantText,
+    Capabilities,
     EffortOptions,
     HarnessUnavailable,
     OpenOptions,
@@ -161,6 +165,71 @@ class _TurnApprovals:
             self.pending.cancel()
 
 
+class ForegroundStop(asyncio.Event):
+    """Stop a foreground turn and serialize revocation with its nonblocking transport writes."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._guard = Lock()
+        self._revoked = False
+
+    def revoke(self) -> None:
+        """Permanently bar reply commits without interrupting the turn."""
+        with self._guard:
+            self._revoked = True
+
+    def set(self) -> None:
+        self.revoke()
+        super().set()
+
+    def commit(self, send: Callable[[], None]) -> bool:
+        with self._guard:
+            if self._revoked:
+                return False
+            send()
+            return True
+
+
+class _InteractionCommit:
+    """A turn-local gate for the adapter's nonblocking transport write."""
+
+    def __init__(self, stop: ForegroundStop | None) -> None:
+        self._guard = Lock()
+        self._closed = False
+        self._stop = stop
+
+    def close(self) -> None:
+        with self._guard:
+            self._closed = True
+
+    def commit(self, send: Callable[[], None] | None) -> bool:
+        with self._guard:
+            if send is None or self._closed:
+                return False
+            if self._stop is not None:
+                return self._stop.commit(send)
+            send()
+            return True
+
+
+def _check_modes(capabilities: Capabilities, workspace_write: bool, collaboration_mode: str) -> None:
+    if type(workspace_write) is not bool or collaboration_mode not in ("default", "plan"):
+        raise ConfigurationError("Invalid foreground sandbox or collaboration mode")
+    if workspace_write and (
+        not capabilities.foreground_workspace_write or capabilities.foreground_approval is not ApprovalCapability.ONCE
+    ):
+        raise ConfigurationError("This harness does not support foreground workspace-write with once-only review")
+    if workspace_write and os_name != "posix":
+        raise ConfigurationError("Foreground workspace-write requires a supported POSIX sandbox")
+    if collaboration_mode == "plan" and not (capabilities.foreground_plan and capabilities.user_questions):
+        raise ConfigurationError("This harness does not support foreground Plan mode")
+
+
+async def _deny_probe_approval(_request: ApprovalRequest) -> ApprovalDecision:
+    # An effort probe can verify a workspace-write binding, but it never submits a turn or approves anything.
+    return ApprovalDecision.DENY
+
+
 def _approval_text(value: object, limit: int) -> bool:
     return isinstance(value, str) and len(value) <= limit and bool(value.strip())
 
@@ -223,31 +292,67 @@ def list_foreground_sessions(workspace: Path, *, limit: int = 20) -> list[Foregr
 
 @dataclass(frozen=True, slots=True)
 class ForegroundSession:
-    """A handle to a local interactive session with a fixed harness and model."""
+    """A handle to a local interactive session with a fixed harness, model and modes."""
 
     workspace: Path
     id: str
     harness: str
     model: str
+    workspace_write: bool = False
+    collaboration_mode: Literal["default", "plan"] = "default"
 
     @classmethod
-    def create(cls, workspace: Path, harness: str, model: str) -> ForegroundSession:
+    def create(
+        cls,
+        workspace: Path,
+        harness: str,
+        model: str,
+        *,
+        workspace_write: bool = False,
+        collaboration_mode: Literal["default", "plan"] = "default",
+    ) -> ForegroundSession:
         """Bind a fresh local session without asking the vendor to run anything."""
-        return cls._create(workspace, harness, model, str(uuid4()), None)
+        return cls._create(workspace, harness, model, str(uuid4()), None, workspace_write, collaboration_mode)
 
     @classmethod
-    async def create_with_effort(cls, workspace: Path, harness: str, model: str, effort: str) -> ForegroundSession:
+    async def create_with_effort(
+        cls,
+        workspace: Path,
+        harness: str,
+        model: str,
+        effort: str,
+        *,
+        workspace_write: bool = False,
+        collaboration_mode: Literal["default", "plan"] = "default",
+    ) -> ForegroundSession:
         """Confirm a fresh model's effort before writing its local binding; do not submit a turn."""
         backend = cls._effort_backend(harness)
+        _check_modes(backend.descriptor.capabilities, workspace_write, collaboration_mode)
         session_id = str(uuid4())
         workspace = workspace.expanduser().resolve()
-        opening = OpenOptions(session_id, workspace, model, vendor_managed_tools=True, effort=effort)
+        opening = OpenOptions(
+            session_id,
+            workspace,
+            model,
+            vendor_managed_tools=True,
+            effort=effort,
+            workspace_write=workspace_write,
+            collaboration_mode=collaboration_mode,
+            request_approval=_deny_probe_approval if workspace_write else None,
+        )
         await discover_effort(backend.load(), opening, backend.descriptor.startup_timeout)
-        return cls._create(workspace, harness, model, session_id, effort)
+        return cls._create(workspace, harness, model, session_id, effort, workspace_write, collaboration_mode)
 
     @classmethod
     def _create(
-        cls, workspace: Path, harness: str, model: str, session_id: str, effort: str | None
+        cls,
+        workspace: Path,
+        harness: str,
+        model: str,
+        session_id: str,
+        effort: str | None,
+        workspace_write: bool,
+        collaboration_mode: Literal["default", "plan"],
     ) -> ForegroundSession:
         backend = external_backends().get(harness)
         if backend is None:
@@ -258,15 +363,24 @@ class ForegroundSession:
         model = model.strip()
         if not model:
             raise ConfigurationError("Select a model for the external session")
+        _check_modes(capabilities, workspace_write, collaboration_mode)
         workspace = workspace.expanduser().resolve()
-        session = cls(workspace, session_id, harness, model)
+        session = cls(workspace, session_id, harness, model, workspace_write, collaboration_mode)
         journal = _journal(workspace, session.id)
         claim_workspace(journal.path.parent.parent, workspace)
         lock = journal.writer_lock()
         if not lock.acquire():
             raise SessionLockedError(f"External session {session.id} already has a writer")
         try:
-            journal.initialize(session.id, harness, model, foreground=True, effort=effort)
+            journal.initialize(
+                session.id,
+                harness,
+                model,
+                foreground=True,
+                effort=effort,
+                workspace_write=workspace_write,
+                collaboration_mode=collaboration_mode,
+            )
         finally:
             lock.release()
         return session
@@ -294,13 +408,13 @@ class ForegroundSession:
             raise ConfigurationError(f"Metadata for external session {session_id} names a different session")
         if not journal.path.is_file():
             raise ConfigurationError(f"Missing journal for external session {session_id}")
-        _, harness, model = binding
-        return cls(workspace, session_id, harness, model)
+        _, harness, model, workspace_write, collaboration_mode = binding
+        return cls(workspace, session_id, harness, model, workspace_write, collaboration_mode)
 
     def history(self, *, before: int | None = None, limit: int = 50) -> HistoryPage:
         """Read a page of local visible events without opening the harness or taking a writer lock."""
         if self.read(self.workspace, self.id) != self:
-            raise ConfigurationError("The requested harness or model does not match the saved session")
+            raise ConfigurationError("The requested harness, model or modes do not match the saved session")
         try:
             return _journal(self.workspace, self.id).page(
                 session_id=self.id, harness=self.harness, before=before, limit=limit
@@ -322,10 +436,27 @@ class ForegroundSession:
         return backend
 
     @classmethod
-    async def draft_efforts(cls, workspace: Path, harness: str, model: str) -> EffortOptions:
+    async def draft_efforts(
+        cls,
+        workspace: Path,
+        harness: str,
+        model: str,
+        *,
+        workspace_write: bool = False,
+        collaboration_mode: Literal["default", "plan"] = "default",
+    ) -> EffortOptions:
         """Discover an unbound model's choices without opening persistent vendor state."""
         backend = cls._effort_backend(harness)
-        opening = OpenOptions(str(uuid4()), workspace, model, vendor_managed_tools=True)
+        _check_modes(backend.descriptor.capabilities, workspace_write, collaboration_mode)
+        opening = OpenOptions(
+            str(uuid4()),
+            workspace,
+            model,
+            vendor_managed_tools=True,
+            workspace_write=workspace_write,
+            collaboration_mode=collaboration_mode,
+            request_approval=_deny_probe_approval if workspace_write else None,
+        )
         return await discover_effort(backend.load(), opening, backend.descriptor.startup_timeout)
 
     async def efforts(self) -> EffortOptions:
@@ -346,7 +477,8 @@ class ForegroundSession:
             raise SessionLockedError(f"External session {self.id} is busy; wait for the current operation to finish")
         try:
             if self.read(self.workspace, self.id) != self:
-                raise ConfigurationError("The requested harness or model does not match the saved session")
+                raise ConfigurationError("The requested harness, model or modes do not match the saved session")
+            _check_modes(backend.descriptor.capabilities, self.workspace_write, self.collaboration_mode)
             handle, has_turns = journal.resume_handle(), journal.has_turns()
             if has_turns and not handle:
                 raise ConfigurationError("External session has history but no vendor resume handle")
@@ -359,6 +491,9 @@ class ForegroundSession:
                 has_turns=has_turns,
                 vendor_managed_tools=True,
                 effort=effort,
+                workspace_write=self.workspace_write,
+                collaboration_mode=self.collaboration_mode,
+                request_approval=_deny_probe_approval if self.workspace_write else None,
             )
             result = await discover_effort(backend.load(), opening, backend.descriptor.startup_timeout)
             if effort is not None:
@@ -379,7 +514,13 @@ class ForegroundSession:
         is_current: Callable[[], bool] | None = None,
         relayed: Relayed | None = None,
     ) -> TurnEnd:
-        """Run a bound turn with optional local presenters and turn-scoped host tools."""
+        """Run a bound turn with optional local presenters and turn-scoped host tools.
+
+        For workspace-write or Plan, a caller providing ``is_current`` must pass a
+        ``ForegroundStop`` and call its ``revoke()`` (or ``set()`` to also interrupt)
+        before giving up ownership. The predicate is only checked on the event loop;
+        revocation is serialized with the adapter's actual transport write.
+        """
         if relayed is not None and (self.harness != AGY or relayed.direct or relayed.images):
             raise ValueError("Foreground relay requires an ordinary text message to AGY")
         backend = external_backends().get(self.harness)
@@ -393,10 +534,20 @@ class ForegroundSession:
             raise SessionLockedError(f"External session {self.id} already has a turn running")
         try:
             if self.read(self.workspace, self.id) != self:
-                raise ConfigurationError("The requested harness or model does not match the saved session")
+                raise ConfigurationError("The requested harness, model or modes do not match the saved session")
             capabilities = backend.descriptor.capabilities
             if not (capabilities.resume and capabilities.select_model):
                 raise ConfigurationError(f"{backend.title} does not support resumable model-bound sessions")
+            _check_modes(capabilities, self.workspace_write, self.collaboration_mode)
+            explicit_review = self.workspace_write or self.collaboration_mode == "plan"
+            review_stop = stop if isinstance(stop, ForegroundStop) else None
+            if explicit_review and review_stop is None:
+                if is_current is not None:
+                    raise ConfigurationError("Interactive foreground ownership requires ForegroundStop")
+                if stop is not None:
+                    raise ConfigurationError("Stopping an interactive foreground turn requires ForegroundStop")
+            if self.workspace_write and on_approval is None:
+                raise ConfigurationError("Foreground workspace-write requires a live once-only approval presenter")
             try:
                 adapter = backend.load()
             except HarnessUnavailable as error:
@@ -436,17 +587,26 @@ class ForegroundSession:
             capability = capabilities.foreground_approval
             approvals = (
                 _TurnApprovals(self.id, capability, on_approval)
-                if isinstance(capability, ApprovalCapability) and on_approval is not None
+                if isinstance(capability, ApprovalCapability)
+                and on_approval is not None
+                and (self.workspace_write or not capabilities.foreground_workspace_write)
                 else None
             )
             questions = (
                 _TurnQuestions(self.id, on_question)
-                if capabilities.user_questions and not capabilities.daemon_plan and on_question is not None
+                if capabilities.user_questions
+                and (
+                    self.collaboration_mode == "plan" or not (capabilities.foreground_plan or capabilities.daemon_plan)
+                )
+                and on_question is not None
                 else None
             )
+            commit = _InteractionCommit(review_stop) if explicit_review else None
 
             def close_interactions() -> None:
                 nonlocal active
+                if commit is not None:
+                    commit.close()
                 if not active:
                     return
                 active = False
@@ -484,6 +644,9 @@ class ForegroundSession:
                 request_question=question_current if questions is not None else None,
                 vendor_managed_tools=True,
                 effort=effort,
+                workspace_write=self.workspace_write,
+                collaboration_mode=self.collaboration_mode,
+                commit_interaction=commit.commit if commit is not None else None,
             )
             async with AsyncExitStack() as stack:
                 if stop is None:
@@ -544,7 +707,11 @@ class ForegroundSession:
                         end = await stream
                     else:
                         end = await interruptible_external_turn(
-                            conversation, stream, stop, capabilities.interrupt_timeout
+                            conversation,
+                            stream,
+                            stop,
+                            capabilities.interrupt_timeout,
+                            revoke=close_interactions if commit is not None else None,
                         )
                 finally:
                     if revoker is not None:

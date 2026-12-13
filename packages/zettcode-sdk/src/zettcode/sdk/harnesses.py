@@ -101,6 +101,8 @@ def _descriptor_matches(descriptor: HarnessDescriptor, name: str) -> bool:
                 capabilities.daemon_posix_only,
                 capabilities.resume_after_first_turn,
                 capabilities.foreground_interrupt,
+                capabilities.foreground_workspace_write,
+                capabilities.foreground_plan,
             )
         )
         or (capabilities.interrupt_timeout is not None and not _positive_timeout(capabilities.interrupt_timeout))

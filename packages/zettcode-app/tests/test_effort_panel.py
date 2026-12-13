@@ -77,7 +77,8 @@ async def test_external_effort_picker_waits_for_confirmation_without_touching_na
     release = asyncio.Event()
     started = asyncio.Event()
 
-    async def levels(workspace, vendor, model):
+    async def levels(workspace, vendor, model, *, workspace_write, collaboration_mode):
+        assert (workspace_write, collaboration_mode) == (False, "default")
         assert (vendor, model) == (choice.harness, choice.model)
         return EffortOptions((EffortOption("low"), EffortOption("medium-high")))
 
@@ -97,7 +98,8 @@ async def test_external_effort_picker_waits_for_confirmation_without_touching_na
 
     session = Session()
 
-    async def choose(workspace, vendor, model, effort):
+    async def choose(workspace, vendor, model, effort, *, workspace_write, collaboration_mode):
+        assert (workspace_write, collaboration_mode) == (False, "default")
         assert (vendor, model, effort) == (choice.harness, choice.model, "medium-high")
         started.set()
         await release.wait()

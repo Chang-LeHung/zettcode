@@ -58,6 +58,8 @@ class _Metadata:
     daemon_messaging: bool = False
     effort: str | None = None
     parent_session_id: str | None = None
+    foreground_workspace_write: bool = False
+    foreground_collaboration_mode: Literal["default", "plan"] = "default"
 
 
 _CHUNK_SIZE = 64 * 1024
@@ -119,7 +121,12 @@ class ExternalHistory:
         with NamedTemporaryFile(mode="w", encoding="utf-8", dir=self.path.parent, delete=False) as target:
             temporary = Path(target.name)
             try:
-                json.dump(asdict(metadata), target, ensure_ascii=False)
+                fields = asdict(metadata)
+                if not metadata.foreground_workspace_write:
+                    fields.pop("foreground_workspace_write")
+                if metadata.foreground_collaboration_mode == "default":
+                    fields.pop("foreground_collaboration_mode")
+                json.dump(fields, target, ensure_ascii=False)
                 target.write("\n")
                 target.close()
                 temporary.replace(self._metadata_path)
@@ -152,9 +159,13 @@ class ExternalHistory:
         handle: str | None = None,
         daemon_messaging: bool | None = None,
         parent_session_id: str | None = None,
+        workspace_write: bool = False,
+        collaboration_mode: Literal["default", "plan"] = "default",
     ) -> None:
         if foreground and not model:
             raise ValueError("an interactive external conversation needs a model")
+        if not foreground and (workspace_write or collaboration_mode != "default"):
+            raise ValueError("only foreground journals bind interactive modes")
         self.path.parent.mkdir(parents=True, mode=0o700, exist_ok=True)
         try:
             metadata = self._metadata()
@@ -176,6 +187,8 @@ class ExternalHistory:
                 daemon_messaging=bool(daemon_messaging),
                 effort=effort,
                 parent_session_id=parent_session_id,
+                foreground_workspace_write=workspace_write,
+                foreground_collaboration_mode=collaboration_mode,
             )
         else:
             if not self.path.is_file():
@@ -211,16 +224,27 @@ class ExternalHistory:
             return None
         return replace(metadata, handle=None)
 
-    def foreground_binding(self) -> tuple[str, str, str] | None:
-        """Return the session, harness and model of a foreground journal, or None for a daemon journal."""
+    def foreground_binding(self) -> tuple[str, str, str, bool, Literal["default", "plan"]] | None:
+        """Return the fixed foreground binding, or None for a daemon journal."""
         metadata = self._metadata()
         if metadata.foreground is False:
             return None
         binding = (metadata.session_id, metadata.harness, metadata.model)
-        if metadata.foreground is not True or not all(isinstance(item, str) and item.strip() for item in binding):
+        if (
+            metadata.foreground is not True
+            or not all(isinstance(item, str) and item.strip() for item in binding)
+            or type(metadata.foreground_workspace_write) is not bool
+            or metadata.foreground_collaboration_mode not in ("default", "plan")
+        ):
             raise ValueError("invalid interactive external session binding")
         assert metadata.model is not None
-        return metadata.session_id, metadata.harness, metadata.model
+        return (
+            metadata.session_id,
+            metadata.harness,
+            metadata.model,
+            metadata.foreground_workspace_write,
+            metadata.foreground_collaboration_mode,
+        )
 
     def has_turns(self) -> bool:
         return self._latest_turn() > 0

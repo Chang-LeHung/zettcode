@@ -191,7 +191,7 @@ def test_foreground_metadata_cannot_be_reinitialized(tmp_path):
     history.initialize("session", "fake", "model", foreground=True)
     history.set_resume_handle("saved")
     reopened = ExternalHistory(history.path)
-    assert reopened.foreground_binding() == ("session", "fake", "model")
+    assert reopened.foreground_binding() == ("session", "fake", "model", False, "default")
     assert reopened.resume_handle() == "saved"
     with pytest.raises(ValueError, match="cannot be reinitialized"):
         reopened.initialize("session", "fake", "other")

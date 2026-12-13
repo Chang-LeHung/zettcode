@@ -3689,7 +3689,8 @@ async def test_foreground_picker_binds_only_on_first_text_and_new_resets(monkeyp
             await release.wait()
             return TurnEnd("external answer")
 
-    def create(workspace, backend, model):
+    def create(workspace, backend, model, *, workspace_write, collaboration_mode):
+        assert (workspace_write, collaboration_mode) == (False, "default")
         created.append((workspace, backend, model))
         return External()
 
@@ -7572,6 +7573,32 @@ async def test_a_delayed_tree_does_not_cover_a_pending_foreground_approval(tmp_p
         assert decisions == [ApprovalDecision.DENY]
     finally:
         finish_read.set()
+
+
+async def test_codex_approval_escape_wins_over_enter_in_the_same_input_burst():
+    from zettcode.harness import ApprovalCapability, ApprovalDecision, ApprovalRequest
+
+    app = build_app()
+    drive = _harness(app)
+    app.app.begin_painting()
+    decision = asyncio.create_task(
+        app._foreground_approval(
+            "Codex",
+            ApprovalRequest("session", "request", "Review item", "Command: synthetic\nAccess: workspace"),
+            ApprovalCapability.ONCE,
+            is_current=lambda: True,
+            codex=True,
+        )
+    )
+    page = await _vendor_page(app)
+    frame = drive.render().text
+    assert "Command: synthetic" in frame and "Access: workspace" in frame
+    assert "Full access" not in frame
+    page.list.select(1)
+    drive.press("enter")
+    drive.press("escape")
+    assert await asyncio.wait_for(decision, 2) is ApprovalDecision.DENY
+    assert app.app.screens.top is app.app.screens.base
 
 
 @pytest.mark.parametrize("outcome", ["escape", "ctrl-c", "close", "cancel", "timeout", "headless", "resize"])

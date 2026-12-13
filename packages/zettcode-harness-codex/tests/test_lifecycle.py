@@ -147,6 +147,14 @@ def check_interaction():
         params.update({"isBlocking": True, "questions": [{"id": "fixture", "header": "Pick",
             "question": "Which option?", "isSecret": mode == "plan-secret", "isOther": False,
             "options": [{"label": "Alpha", "description": "First option"}]}]})
+    if mode == "plan-request-budget":
+        # Even requests refused without opening a presenter count toward the connection budget.
+        for ident in range(4096):
+            emit({"method": method, "id": ident, "params": {**params, "isBlocking": False}})
+            assert json.loads(sys.stdin.readline()) == {"id": ident, "result": {"answers": {}}}
+        emit({"method": method, "id": 4096, "params": params})
+        assert not sys.stdin.readline(), "budget exhaustion must close without accepting a new request"
+        return
     emit({"method": method, "id": interaction_id, "params": params})
     if mode in ("plan-withdraw", "plan-terminal", "plan-disconnect") and turn_number == 1:
         # Wait until the callback is visible before withdrawing it (no response required to proceed).
@@ -966,6 +974,23 @@ async def test_plan_routes_only_nonsecret_blocking_questions(opening, case, answ
         callback.assert_awaited_once()
         question = callback.await_args.args[0].questions[0]
         assert question.options[0].label == "Alpha" and not question.allow_text
+
+
+async def test_interaction_request_budget_exhaustion_closes_before_presenting(opening):
+    callback = AsyncMock(return_value=((0,),))
+    options = replace(opening, collaboration_mode="plan", request_question=callback)
+
+    async def exercise():
+        async with _FakeServerHarness("plan-request-budget").open(options) as conversation:
+            with pytest.raises(HarnessUnavailable) as failed:
+                async for event in conversation.turn(Prompt("mock prompt")):
+                    assert not isinstance(event, TurnEnd)
+            assert failed.value.kind == "connection"
+            with pytest.raises(HarnessUnavailable, match="closed"):
+                await anext(conversation.turn(Prompt("mock prompt")))
+
+    await asyncio.wait_for(exercise(), 10)
+    callback.assert_not_awaited()
 
 
 @pytest.mark.parametrize("case", ["withdraw", "terminal", "disconnect"])

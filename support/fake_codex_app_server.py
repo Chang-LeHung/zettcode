@@ -15,6 +15,8 @@ from pathlib import Path
 
 MODEL = "fake-codex-model"
 THREAD = "mock-vendor-thread"
+REVIEW_COMMAND = "/bin/echo 'local review nonce'"
+REVIEW_PROMPT = "test foreground local interactions"
 FEATURES = (
     "hooks",
     "plugins",
@@ -53,8 +55,15 @@ def make_bundle(directory: Path) -> None:
 def serve() -> None:
     config = sys.argv[1:]
     assert config[-3:] == ["app-server", "--listen", "stdio://"], config
-    assert 'sandbox_mode="read-only"' in config and 'approval_policy="never"' in config
-    cwd = str(Path.cwd())
+    workspace_write = 'sandbox_mode="workspace-write"' in config
+    sandbox_mode = "workspace-write" if workspace_write else "read-only"
+    policy = "on-request" if workspace_write else "never"
+    assert [option for option in config if option.startswith("sandbox_mode=")] == [f'sandbox_mode="{sandbox_mode}"']
+    assert [option for option in config if option.startswith("approval_policy=")] == [f'approval_policy="{policy}"']
+    sandbox = {"type": "workspaceWrite" if workspace_write else "readOnly", "networkAccess": False}
+    if workspace_write:
+        sandbox.update(writableRoots=[], excludeTmpdirEnvVar=True, excludeSlashTmp=True)
+    cwd = str(Path.cwd().resolve())
     home = Path(os.environ["CODEX_HOME"])
     rollout = home / "rollout"
     trace = home / "wire.jsonl"
@@ -82,6 +91,96 @@ def serve() -> None:
         emit({"method": "turn/completed", "params": {"threadId": THREAD, "turn": turn}})
         active = ""
 
+    def interaction(ident: str, method: str, params: dict, expected: dict) -> None:
+        emit({"id": ident, "method": method, "params": {"threadId": THREAD, "turnId": active, **params}})
+        response = json.loads(sys.stdin.readline())
+        assert response == {"id": ident, "result": expected}, response
+        record(interaction=ident, result=response["result"])
+        emit({"method": "serverRequest/resolved", "params": {"threadId": THREAD, "requestId": ident}})
+
+    def local_interactions() -> None:
+        for ident in ("allow-once", "deny", "dismiss", "dismiss-burst"):
+            item = {
+                "id": ident,
+                "type": "commandExecution",
+                "source": "agent",
+                "cwd": cwd,
+                "status": "inProgress",
+                "commandActions": [],
+                "processId": None,
+                "command": REVIEW_COMMAND,
+            }
+            emit(
+                {
+                    "method": "item/started",
+                    "params": {"threadId": THREAD, "turnId": active, "startedAtMs": 1, "item": item},
+                }
+            )
+            allowed = ident == "allow-once"
+            interaction(
+                ident,
+                "item/commandExecution/requestApproval",
+                {
+                    "itemId": ident,
+                    "command": REVIEW_COMMAND,
+                    "cwd": cwd,
+                    "reason": "Isolated local review fixture",
+                    "startedAtMs": 1,
+                    "kind": "command",
+                    "environmentId": "local",
+                    "availableDecisions": ["accept", "acceptForSession", "decline"],
+                },
+                {"decision": "accept" if allowed else "decline"},
+            )
+            emit(
+                {
+                    "method": "item/completed",
+                    "params": {
+                        "threadId": THREAD,
+                        "turnId": active,
+                        "completedAtMs": 2,
+                        "item": {**item, "status": "completed" if allowed else "declined"},
+                    },
+                }
+            )
+        interaction(
+            "plan-choice",
+            "item/tool/requestUserInput",
+            {
+                "itemId": "plan-question",
+                "isBlocking": True,
+                "questions": [
+                    {
+                        "id": "approach",
+                        "header": "Approach",
+                        "question": "Which approach should the plan use?",
+                        "isSecret": False,
+                        "isOther": False,
+                        "options": [
+                            {"label": "Alpha", "description": "First approach"},
+                            {"label": "Beta", "description": "Second approach"},
+                        ],
+                    }
+                ],
+            },
+            {"answers": {"approach": {"answers": ["Beta"]}}},
+        )
+        interaction(
+            "no-host-tool",
+            "item/tool/call",
+            {"callId": "no-host-tool", "tool": "send_message", "arguments": {"to": "unused", "message": "nonce"}},
+            {
+                "success": False,
+                "contentItems": [
+                    {
+                        "type": "inputText",
+                        "text": "This Codex connection does not support client-side requests of this type.",
+                    }
+                ],
+            },
+        )
+
+    effort = None
     for line in sys.stdin:
         request = json.loads(line)
         method = request["method"]
@@ -92,7 +191,10 @@ def serve() -> None:
         elif method == "initialized":
             pass
         elif method == "model/list":
-            assert not opened and params == {"includeHidden": False}
+            if opened:
+                assert effort is not None and params == {"includeHidden": False, "modelProvider": "openai"}
+            else:
+                assert params == {"includeHidden": False}
             reply(
                 {
                     "data": [
@@ -102,7 +204,7 @@ def serve() -> None:
                             "displayName": "Fake Codex model",
                             "description": "",
                             "defaultReasoningEffort": "medium",
-                            "supportedReasoningEfforts": [],
+                            "supportedReasoningEfforts": [{"reasoningEffort": "high", "description": "High"}],
                             "isDefault": True,
                             "hidden": False,
                         }
@@ -110,18 +212,26 @@ def serve() -> None:
                 }
             )
         elif method == "config/read":
-            assert not opened and params in ({}, {"cwd": cwd})
-            reply(
-                {
-                    "config": {
-                        "mcp_servers": {},
-                        "web_search": "disabled",
-                        "orchestrator": {"mcp": {"enabled": False}},
-                        "features": dict.fromkeys(FEATURES, False),
-                    },
-                    "origins": {},
-                }
-            )
+            base = {"includeLayers": True} if workspace_write else {}
+            assert not opened and params in (base, {**base, "cwd": cwd}, {"cwd": cwd})
+            result = {
+                "config": {
+                    "mcp_servers": {},
+                    "web_search": "disabled",
+                    "orchestrator": {"mcp": {"enabled": False}},
+                    "features": dict.fromkeys(FEATURES, False),
+                },
+                "origins": {},
+            }
+            if params.get("includeLayers"):
+                layers = [
+                    {"type": "user", "file": str(home / "config.toml")},
+                    {"type": "system", "file": str(home / "system" / "config.toml")},
+                ]
+                if "cwd" in params:
+                    layers.append({"type": "project", "dotCodexFolder": str(Path(cwd) / ".codex")})
+                result["layers"] = [{"name": name, "version": "1", "config": {}} for name in layers]
+            reply(result)
         elif method == "configRequirements/read":
             assert not opened and not params
             reply({"requirements": None})
@@ -129,29 +239,35 @@ def serve() -> None:
             assert not opened
             assert (params["cwd"], params["sandbox"], params["approvalPolicy"], params["approvalsReviewer"]) == (
                 cwd,
-                "read-only",
-                "never",
+                sandbox_mode,
+                policy,
                 "user",
             )
             assert params.get("model") == MODEL
+            effort = "high" if "config" in params else None
+            if effort is not None:
+                assert params["config"] == {"model_reasoning_effort": effort}
+            ephemeral = params.get("ephemeral", False)
             if method == "thread/resume":
-                assert params["threadId"] == THREAD and "dynamicTools" not in params
+                assert params["threadId"] == THREAD and "dynamicTools" not in params and not ephemeral
                 if not rollout.is_file():
                     emit({"id": request["id"], "error": {"code": -32600, "message": "no rollout found"}})
                     continue
                 tools = set(json.loads(registrations.read_text())) if registrations.exists() else set()
             else:
                 tools = {tool["name"] for tool in params.get("dynamicTools", [])}
-                registrations.write_text(json.dumps(sorted(tools)))
+                if not ephemeral:
+                    registrations.write_text(json.dumps(sorted(tools)))
             opened = True
             reply(
                 {
-                    "approvalPolicy": "never",
+                    "approvalPolicy": policy,
                     "approvalsReviewer": "user",
                     "cwd": cwd,
                     "model": MODEL,
                     "modelProvider": "openai",
-                    "sandbox": {"type": "readOnly", "networkAccess": False},
+                    "reasoningEffort": effort,
+                    "sandbox": sandbox,
                     "thread": {
                         "id": THREAD,
                         "sessionId": "vendor-session",
@@ -159,7 +275,7 @@ def serve() -> None:
                         "updatedAt": 0,
                         "cliVersion": "0.174.0",
                         "cwd": cwd,
-                        "ephemeral": False,
+                        "ephemeral": ephemeral,
                         "modelProvider": "openai",
                         "preview": "",
                         "source": "appServer",
@@ -169,14 +285,15 @@ def serve() -> None:
                 }
             )
         elif method == "turn/start":
-            assert opened and not active
+            assert opened and not active and not ephemeral
             assert (params["threadId"], params["cwd"], params["approvalPolicy"], params["approvalsReviewer"]) == (
                 THREAD,
                 cwd,
-                "never",
+                policy,
                 "user",
             )
-            assert params["sandboxPolicy"] == {"type": "readOnly", "networkAccess": False}
+            assert params["sandboxPolicy"] == sandbox
+            assert params.get("effort") == effort
             assert len(params["input"]) == 1 and params["input"][0]["type"] == "text"
             prompt = params["input"][0]["text"]
             rollout.touch()
@@ -208,6 +325,9 @@ def serve() -> None:
                 result = json.loads(sys.stdin.readline())
                 assert result["id"] == "outbound-tool" and result["result"]["success"] is True, result
                 record(proactive_tool=result["result"])
+            if prompt == REVIEW_PROMPT:
+                assert not tools, tools
+                local_interactions()
             if prompt == "test denials":
                 for index, (approval, expected) in enumerate(REFUSALS.items()):
                     ident = f"approval-{index}"

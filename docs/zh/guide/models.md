@@ -33,17 +33,24 @@ Claude Code 只接收文本。要换模型或 harness，用 `/new` 开一个新�
 
 ### 在终端中使用 Codex {#use-codex-in-the-terminal}
 
-先运行 `/new`，再用 `/model` 选择 **Codex (read-only)** 下的模型。菜单向随 ZettCode 安装的 Codex App Server
+先运行 `/new`，再用 `/model` 选择 **Codex** 下的模型。菜单向随 ZettCode 安装的 Codex App Server
 查询实际可选模型，不发送消息。也可以输入带前缀的模型 ID，例如 `/model codex:gpt-6.2-sol`，前提是菜单列出了该模型。
 ZettCode 沿用本机的 Codex 供应商配置，不使用 ZettCode 原生模型的 token。可以登录 ChatGPT，也可以在 Codex 中配置
 不要求 ChatGPT 登录（`requires_openai_auth = false`）的 Responses API 供应商。ZettCode 不会执行 `codex login`，
 也不以 `codex login status` 的结果判断能否对话；是否可用取决于所选供应商能否完成 App Server 的对话轮次。
 如果查不到模型，请检查 Codex 配置，再打开 `/model` 重试。
 
-Codex 只接收文本，沿用自己的只读工具，禁止沙箱内联网及权限升级。只读不等于没有工具，也不等于只能读工作区：
-Codex 可以读取其沙箱允许访问的文件。ZettCode 不向 Codex 提供原生 shell 权限、broker 工具、审批提示或结构化提问。
-ZettCode 会为这些会话停用已有的 MCP 服务，但不修改 Codex 的配置文件。如果无法确认服务已停用，ZettCode 会拒绝开启会话。
-请勿在会话开启时修改 Codex 配置。轮次运行时，按 Esc 或 Ctrl-C 可以请求中断；这不会撤销已经完成的动作。
+Codex 只接收文本。新会话默认使用**只读沙箱**和 **Default 协作模式**。只读不等于只能读工作区：Codex 可以读取沙箱允许访问的文件。
+在发送第一条消息之前，可以分别设置这两项：
+
+- `/codex workspace-write` 只在受支持的 POSIX 主机上可用，允许写入工作区。遇到支持审批的命令，终端会在当前会话里显示完整命令和工作目录。
+  可以选择 **Deny** 拒绝，也可以选择 **Allow once**，让这条命令在常规沙箱之外运行一次；这不会授予 Full 权限，也不会保存审批规则。
+- `/codex plan` 进入 Plan 模式。Codex 的问题出现在当前会话的面板里：要么答完所有问题，要么按 Esc 拒绝整组。Plan 不改变沙箱权限。
+
+首轮之前，可以用 `/codex read-only` 或 `/codex default` 恢复默认值。`/codex` 显示当前设置。恢复会话时会保留这两项；要改设置，用 `/new`。
+前台审批和提问不经过 `/inbox`，原生 shell 权限和守护进程设置也不适用。沙箱内禁止联网。ZettCode 会停用已有的 MCP 服务，
+但不修改 Codex 配置；无法确认服务已停用就拒绝开启会话。Workspace-write 也拒绝继承已有的 Codex 命令执行规则。请勿在会话开启时修改 Codex 配置。
+面板打开时，Esc 或 Ctrl-C 会拒绝当前请求；没有面板时会请求中断轮次，但不会撤销已经完成的动作。
 
 ### 在终端中使用 Antigravity CLI {#use-antigravity-cli-in-the-terminal}
 

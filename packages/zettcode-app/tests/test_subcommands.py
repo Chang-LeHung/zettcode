@@ -259,7 +259,8 @@ async def test_model_enter_distinguishes_native_and_claude_and_keeps_the_bound_a
         async def prompt(self, prompt, *, on_event):
             return TurnEnd("external answer")
 
-    def create(workspace, backend, model):
+    def create(workspace, backend, model, *, workspace_write, collaboration_mode):
+        assert (workspace_write, collaboration_mode) == (False, "default")
         created.append((backend, model))
         return External()
 
@@ -364,7 +365,8 @@ async def test_model_catalog_updates_once_without_changing_bound_sessions(
 
     opened = []
 
-    def create(workspace, backend, model):
+    def create(workspace, backend, model, *, workspace_write, collaboration_mode):
+        assert (workspace_write, collaboration_mode) == (False, "default")
         opened.append((backend, model))
         return External()
 
@@ -441,11 +443,15 @@ async def test_failed_model_discovery_only_retries_on_explicit_picker_open(monke
     assert live[0] in [item.value for item in _presented_page(app).list.items]
 
 
-async def test_codex_model_picker_stop_and_local_resume(tmp_path, monkeypatch, no_live_model_discovery):
+@pytest.mark.parametrize("collaboration", ["default", "plan"])
+async def test_codex_model_picker_stop_and_local_resume(tmp_path, monkeypatch, no_live_model_discovery, collaboration):
     from contextlib import asynccontextmanager
     from dataclasses import replace
 
-    from zettcode.harness import AssistantText, Conversation, Harness
+    from zettcode.app.ui import commands as shell_commands
+    from zettcode.app.ui.widgets.live_question_page import LiveQuestionPage
+    from zettcode.harness import AssistantText, Conversation, Harness, QuestionOption, QuestionRequest, UserQuestion
+    from zettcode.tui import walk
 
     monkeypatch.setattr(app_module.ZettCodeApp, "_start_model_discovery", no_live_model_discovery)
     app = build_app(fresh_session=True)
@@ -457,6 +463,10 @@ async def test_codex_model_picker_stop_and_local_resume(tmp_path, monkeypatch, n
     opened = []
     started = asyncio.Event()
     interrupted = asyncio.Event()
+    answers = []
+    replied = asyncio.Event()
+    try_commit = asyncio.Event()
+    committed = []
 
     class Turn(Conversation):
         resume_handle = "codex-vendor-thread"
@@ -468,13 +478,23 @@ async def test_codex_model_picker_stop_and_local_resume(tmp_path, monkeypatch, n
                 await interrupted.wait()
                 yield TurnEnd(interrupted=True)
             else:
+                opening = opened[-1]
+                if opening.request_question is not None:
+                    question = UserQuestion("Release", "Which release?", (QuestionOption("alpha"),), allow_text=False)
+                    answers.append(
+                        await opening.request_question(QuestionRequest(opening.session_id, "question", (question,)))
+                    )
+                    replied.set()
+                    await try_commit.wait()
+                    committed.append(opening.commit_interaction(lambda: committed.append("sent")))
                 yield TurnEnd("mock answer")
 
         async def interrupt(self):
             interrupted.set()
 
     class MockHarness(Harness):
-        id, title, capabilities = actual.descriptor.id, actual.title, actual.descriptor.capabilities
+        id, title = actual.descriptor.id, actual.title
+        capabilities = replace(actual.descriptor.capabilities, foreground_plan=True)
 
         @asynccontextmanager
         async def open(self, opts):
@@ -485,7 +505,8 @@ async def test_codex_model_picker_stop_and_local_resume(tmp_path, monkeypatch, n
         assert cwd == workspace
         return (HarnessModel("fake-model", "Codex Test Model"),)
 
-    backends = {"codex": replace(actual, factory=MockHarness, model_discovery=discover)}
+    descriptor = replace(actual.descriptor, capabilities=MockHarness.capabilities)
+    backends = {"codex": replace(actual, descriptor=descriptor, factory=MockHarness, model_discovery=discover)}
     for module in ("app.ui.app", "app.ui.foreground", "sdk.external_session"):
         monkeypatch.setattr(f"zettcode.{module}.external_backends", lambda: backends)
     terminal = _harness(app)
@@ -496,11 +517,19 @@ async def test_codex_model_picker_stop_and_local_resume(tmp_path, monkeypatch, n
 
     await command("/model")
     await asyncio.wait_for(app._foreground_catalog_task, 2)
-    expected = ForegroundChoice("codex", "Codex (read-only)", "fake-model", "Codex Test Model")
+    expected = ForegroundChoice("codex", "Codex", "fake-model", "Codex Test Model")
     assert expected in [item.value for item in _presented_page(app).list.items]
     assert not opened
     terminal.press("escape")
     await command("/model codex:fake-model")
+    monkeypatch.setattr(shell_commands, "os_name", "nt")
+    cmd, _ = app._lookup("/codex")
+    assert cmd is not None
+    assert [word.name for word in cmd.options()] == ["read-only", "default", "plan"]
+    await command("/codex workspace-write")
+    assert any("requires a supported POSIX sandbox" in row.text for row in app.transcript.entries)
+    await command(f"/codex {collaboration}")
+    app.app.begin_painting()
     assert app.submit("stop this")
     await asyncio.wait_for(started.wait(), 2)
     terminal.press("ctrl_c")
@@ -508,12 +537,42 @@ async def test_codex_model_picker_stop_and_local_resume(tmp_path, monkeypatch, n
     saved = app._foreground_session
     assert saved.id != Turn.resume_handle
     assert saved.history().events[-1].payload["interrupted"] is True
+    assert saved.collaboration_mode == collaboration and not saved.workspace_write
+    assert cmd.options() == ()
+    await command("/codex read-only")
+    assert any("fixed for this session" in row.text for row in app.transcript.entries)
     await command("/new")
+    assert app._foreground_collaboration == "default" and not app._foreground_workspace_write
     await command(f"/resume {saved.id}")
     assert len(opened) == 1 and app._foreground_session == saved
-    await command("next")
+    assert app._foreground_collaboration == collaboration
+    assert collaboration.title() in terminal.render().text
+    assert app.submit("next")
+    if collaboration == "plan":
+
+        async def visible_question():
+            while True:
+                for widget in walk(app.app.screens.top.widget):
+                    if isinstance(widget, LiveQuestionPage):
+                        return widget
+                await asyncio.sleep(0)
+
+        page = await asyncio.wait_for(visible_question(), 2)
+        assert page.on_answer is None
+        assert "Which release?" in terminal.render().text
+        assert app.submit("/inbox") is False
+        terminal.press("enter")
+        await asyncio.wait_for(replied.wait(), 2)
+        assert answers == [((0,),)]
+        app.app.end_painting()
+        try_commit.set()
+    await asyncio.wait_for(app.task, 2)
+    if collaboration == "plan":
+        assert committed == [False]
     assert opened[-1].resume_handle == Turn.resume_handle
     assert opened[-1].model == "fake-model" and opened[-1].request_approval is None
+    assert opened[-1].collaboration_mode == collaboration
+    assert (opened[-1].request_question is not None) == (collaboration == "plan")
 
 
 async def test_second_harness_model_picker_uses_entry_point_metadata_only(monkeypatch):

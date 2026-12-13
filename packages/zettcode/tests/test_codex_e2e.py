@@ -11,7 +11,7 @@ from pathlib import Path
 
 import pytest
 
-from fake_codex_app_server import MODEL, REFUSALS, THREAD, make_bundle
+from fake_codex_app_server import MODEL, REFUSALS, REVIEW_PROMPT, THREAD, make_bundle
 from zettcode.broker.external import ExternalSession
 from zettcode.broker.files import Note, write_note
 from zettcode.broker.protocol import PROTOCOL_VERSION, VIA_AGENT
@@ -29,8 +29,123 @@ import subprocess
 import sys
 from pathlib import Path
 
+from fake_codex_app_server import MODEL, REVIEW_COMMAND, REVIEW_PROMPT
+from zettcode.app.operator_inbox import InboxStore
+from zettcode.app.ui.widgets.harness_approval_page import HarnessApprovalPage
+from zettcode.app.ui.widgets.live_question_page import LiveQuestionPage
+from zettcode.broker.client import BrokerClient
+from zettcode.broker.external import ExternalSession
 from zettcode.cli import build_application, parse_args
+from zettcode.tui.core import walk
 from zettcode.tui.testing import Harness
+
+async def local_interactions(app, driver, mode, session_id, submit):
+    async def status(expected):
+        await submit("/codex")
+        actual = app.transcript.entries[-1].text
+        assert actual == f"Codex: {expected}", actual
+
+    async def pick_codex():
+        await submit("/model")
+        await asyncio.wait_for(app._foreground_catalog_task, 10)
+        driver.press("escape")
+        assert any(row.argument == f"codex:{MODEL}" for row in app._foreground_catalog), app._foreground_catalog
+        await submit(f"/model codex:{MODEL}")
+        assert app._foreground_choice is not None, [row.text for row in app.transcript.entries]
+
+    async def rejected(word):
+        await submit(f"/codex {word}")
+        assert "fixed for this session. Use /new." in app.transcript.entries[-1].text
+
+    def local_only():
+        assert not app._choices and not InboxStore().approval_receipts()
+
+    def check_reply(prompt, *, reviewed=False):
+        events = app._foreground_session.history().events
+        assert events[-1].payload["text"] == f"Fake reply: {prompt}"
+        reviews = ["allow-once", "deny", "dismiss", "dismiss-burst"] if reviewed else []
+        # Native command telemetry is real turn output; the review and host-tool RPCs are not tool activity.
+        for kind in ("tool_call", "tool_result"):
+            assert [event.payload["call_id"] for event in events if event.kind == kind] == [
+                f"codex:commandExecution:{ident}" for ident in reviews
+            ]
+        local_only()
+
+    async def next_page(kind, previous=None):
+        async def find():
+            while not app.task.done():
+                for widget in walk(app.app.screens.top.widget):
+                    if isinstance(widget, kind) and widget is not previous:
+                        local_only()
+                        return widget
+                await asyncio.sleep(0.01)
+            raise AssertionError([row.text for row in app.transcript.entries])
+
+        return await asyncio.wait_for(find(), 8)
+
+    if mode == "local-start":
+        await pick_codex()
+        await status("read-only · Default")
+        await submit("/codex workspace-write")
+        await status("workspace-write · Default")
+        await submit("/codex plan")
+        await status("workspace-write · Plan")
+        assert app._foreground_session is None
+        await submit("/effort high")
+        assert app._foreground_session is not None, [row.text for row in app.transcript.entries]
+        assert app._foreground_session.saved_effort() == "high"
+        await status("workspace-write · Plan")
+
+        directory = f"Directory: {Path.cwd().resolve()}"
+        app.app.resize(max(100, len(directory) + 10), 28)
+        assert app.submit(REVIEW_PROMPT)
+        previous = None
+        for keys in (("down", "enter"), ("enter",), ("escape",), ("down", "enter", "escape")):
+            previous = await next_page(HarnessApprovalPage, previous)
+            text = driver.render().text
+            lines = {line.strip() for line in text.splitlines()}
+            assert f'"command": "{REVIEW_COMMAND}",' in text, text
+            assert directory in lines, text
+            assert "Approve escalation?" in text and "Deny" in text and "Allow once" in text
+            assert "Full access" not in text
+            for key in keys:
+                driver.press(key)
+
+        await next_page(LiveQuestionPage)
+        text = driver.render().text
+        assert "Which approach should the plan use?" in text and "Second approach" in text, text
+        driver.press("down")
+        driver.press("enter")
+        await asyncio.wait_for(app.task, 8)
+        check_reply(REVIEW_PROMPT, reviewed=True)
+        assert app.app.screens.top is app.app.screens.base
+        session = app._foreground_session
+        assert session.workspace_write is True and session.collaboration_mode == "plan"
+        await rejected("read-only")
+        await rejected("default")
+        await status("workspace-write · Plan")
+        print("session-id=" + session.id)
+    else:
+        session = app._foreground_session
+        assert session.id == session_id and session.workspace_write is True and session.collaboration_mode == "plan"
+        assert session.saved_effort() == "high"
+        assert any(row.text == f"Fake reply: {REVIEW_PROMPT}" for row in app.transcript.entries if row.kind == "answer")
+        await status("workspace-write · Plan")
+        await rejected("read-only")
+        await rejected("default")
+        await submit("after local review resume")
+        check_reply("after local review resume", reviewed=True)
+        await submit("/new")
+        assert app._foreground_session is None and app._foreground_choice is None
+        assert not app._foreground_workspace_write and app._foreground_collaboration == "default"
+        await pick_codex()
+        await status("read-only · Default")
+        await submit("test denials")
+        check_reply("test denials")
+        session = app._foreground_session
+        assert session.id != session_id and session.workspace_write is False and session.collaboration_mode == "default"
+        assert session.saved_effort() is None
+
 
 async def exercise(mode, session_id):
     sys.argv[1:] = ["-w", str(Path.cwd()), *(["--resume", session_id] if session_id else [])]
@@ -44,7 +159,18 @@ async def exercise(mode, session_id):
         await asyncio.wait_for(app.task, 8)
 
     try:
-        if mode == "start":
+        if mode.startswith("local-"):
+            publications = []
+
+            async def forbid_publication(self, choice):
+                publications.append(choice)
+                raise AssertionError("A foreground interaction must not publish a broker choice")
+
+            BrokerClient.request_choice = ExternalSession.request_choice = forbid_publication
+            app.app.begin_painting()
+            await local_interactions(app, driver, mode, session_id, submit)
+            assert not publications
+        elif mode == "start":
             await submit("/model")
             await asyncio.wait_for(app._foreground_catalog_task, 10)
             assert any(row.argument == "codex:fake-codex-model" for row in app._foreground_catalog)
@@ -115,6 +241,7 @@ def codex_environment(tmp_path, monkeypatch):
         "ZETTCODE_BROKER_DIR": tmp_path / "broker",
         "ZETTCODE_DAEMON_DIR": tmp_path / "daemon",
         "ZETTCODE_PLUGINS_DIR": tmp_path / "plugins",
+        "ZETTCODE_INBOX_DB": tmp_path / "inbox.sqlite3",
         "PYTHONDONTWRITEBYTECODE": "1",
     }
     for name, value in settings.items():
@@ -126,7 +253,10 @@ def codex_environment(tmp_path, monkeypatch):
         'raise ImportError("No Claude runtime in isolated Codex E2E")\n', encoding="utf-8"
     )
     pythonpath = os.environ.get("PYTHONPATH")
-    monkeypatch.setenv("PYTHONPATH", os.pathsep.join(filter(None, (str(tmp_path / "bundle"), pythonpath))))
+    support = Path(__file__).resolve().parents[3] / "support"
+    monkeypatch.setenv(
+        "PYTHONPATH", os.pathsep.join(filter(None, (str(tmp_path / "bundle"), str(support), pythonpath)))
+    )
     return tmp_path / "workspace", tmp_path / "codex"
 
 
@@ -191,6 +321,87 @@ async def test_cli_foreground_codex_history_and_exact_resume(codex_environment):
     final = wire(home)
     assert len(calls(final, "thread/start")) == 1
     assert not any("unsupported_reply" in row for row in final)
+
+
+async def test_cli_foreground_codex_local_interactions_and_resume(codex_environment):
+    workspace, home = codex_environment
+    out = await run_python(workspace, "-c", _FOREGROUND, "local-start", "")
+    session_id = next(line.removeprefix("session-id=") for line in out.splitlines() if line.startswith("session-id="))
+    assert session_id != THREAD
+    initial = wire(home)
+    assert [(row["interaction"], row["result"]) for row in initial if "interaction" in row] == [
+        ("allow-once", {"decision": "accept"}),
+        ("deny", {"decision": "decline"}),
+        ("dismiss", {"decision": "decline"}),
+        ("dismiss-burst", {"decision": "decline"}),
+        ("plan-choice", {"answers": {"approach": {"answers": ["Beta"]}}}),
+        (
+            "no-host-tool",
+            {
+                "success": False,
+                "contentItems": [
+                    {
+                        "type": "inputText",
+                        "text": "This Codex connection does not support client-side requests of this type.",
+                    }
+                ],
+            },
+        ),
+    ]
+    probe, first = calls(initial, "thread/start")
+    assert probe["params"]["ephemeral"] is True
+    assert probe["params"]["config"] == {"model_reasoning_effort": "high"}
+    assert probe["params"]["sandbox"] == "workspace-write" and "dynamicTools" not in probe["params"]
+    assert "ephemeral" not in first["params"]
+    assert len(calls(initial, "turn/start")) == 1 and not calls(initial, "thread/resume")
+
+    await run_python(workspace, "-c", _FOREGROUND, "local-resume", session_id)
+    trace = wire(home)
+    started = [row for row in calls(trace, "thread/start") if not row["params"].get("ephemeral")]
+    resumed = calls(trace, "thread/resume")
+    turns = calls(trace, "turn/start")
+    assert len(calls(trace, "thread/start")) == 3
+    assert len(started) == 2 and len(resumed) == 1 and len(turns) == 3
+    assert resumed[0]["params"]["threadId"] == THREAD
+    assert len({row["pid"] for row in (probe, *started, *resumed)}) == 4
+    cwd = str(workspace.resolve())
+    for opened, turn, prompt, write in zip(
+        (started[0], resumed[0], started[1]),
+        turns,
+        (REVIEW_PROMPT, "after local review resume", "test denials"),
+        (True, True, False),
+        strict=True,
+    ):
+        opening, turn_params = opened["params"], turn["params"]
+        assert turn["pid"] == opened["pid"]
+        assert opening["model"] == MODEL and "dynamicTools" not in opening
+        assert opening["sandbox"] == ("workspace-write" if write else "read-only")
+        assert turn_params["threadId"] == THREAD and turn_params["input"] == [{"type": "text", "text": prompt}]
+        for params in (opening, turn_params):
+            assert (params["cwd"], params["approvalPolicy"], params["approvalsReviewer"]) == (
+                cwd,
+                "on-request" if write else "never",
+                "user",
+            )
+        if write:
+            assert opening["config"] == {"model_reasoning_effort": "high"}
+            assert turn_params["effort"] == "high"
+            assert turn_params["collaborationMode"] == {
+                "mode": "plan",
+                "settings": {"model": MODEL, "reasoning_effort": "high"},
+            }
+            assert turn_params["sandboxPolicy"] == {
+                "type": "workspaceWrite",
+                "networkAccess": False,
+                "writableRoots": [],
+                "excludeTmpdirEnvVar": True,
+                "excludeSlashTmp": True,
+            }
+        else:
+            assert "config" not in opening and "effort" not in turn_params
+            assert "collaborationMode" not in turn_params
+            assert turn_params["sandboxPolicy"] == {"type": "readOnly", "networkAccess": False}
+    assert {row["denied"] for row in trace[len(initial) :] if "denied" in row} == REFUSALS.keys()
 
 
 async def test_cli_detached_codex_daemon_interrupt_stop_and_resume(codex_environment):

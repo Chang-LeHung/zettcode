@@ -148,7 +148,7 @@ from .widgets.completer import COMMAND_PREFIX
 logger = logging.getLogger("zettcode.terminal")
 
 # Do not run native prompt commands through an external conversation.
-FOREGROUND_COMMANDS = frozenset({"/effort", "/help", "/hub", "/inbox", "/model", "/new", "/resume", "/tree"})
+FOREGROUND_COMMANDS = frozenset({"/codex", "/effort", "/help", "/hub", "/inbox", "/model", "/new", "/resume", "/tree"})
 
 
 # The contract is last on purpose: the mixins above implement its methods and must be found first.
@@ -237,6 +237,8 @@ class ZettCodeApp(
         self._foreground_catalog_fallback = False
         self._foreground_choice = None
         self._foreground_session: ForegroundSession | None = None
+        self._foreground_workspace_write = False
+        self._foreground_collaboration = "default"
         self._foreground_stop = None
         self._plugin_rows: tuple[UiRow, ...] = agent.plugin_rows
         # The plugins' commands are listed first, then the shell's, then the agent's. A name the shell or the agent
@@ -699,6 +701,10 @@ class ZettCodeApp(
         # Keep the broker socket alive to receive any outstanding approval acknowledgement,
         # but reject inbound chat from the moment shutdown starts.
         self._messaging_live = False
+        if self._foreground_stop is not None and (
+            self._foreground_workspace_write or self._foreground_collaboration == "plan"
+        ):
+            self._foreground_stop.set()  # Revoke local vendor replies before shutdown first yields.
         await self._stop_operator_inbox()
         history = self._cancel_foreground_history()
         if history is not None:
@@ -1172,6 +1178,9 @@ class ZettCodeApp(
         """Apply an unbound external choice without changing the native placeholder's model."""
         if self.client.busy or self.client.session.locked:
             raise ValueError(f"Cannot choose {choice.title} while the native session is busy or read-only.")
+        if self._foreground_choice is None or self._foreground_choice.harness != choice.harness:
+            self._foreground_workspace_write = False
+            self._foreground_collaboration = "default"
         self._foreground_choice = choice
         # Native turn hooks are not fired by a picker or a foreground turn: their host client still
         # points at the native placeholder, not the vendor conversation.
@@ -1195,7 +1204,12 @@ class ZettCodeApp(
         if argument:
             if session is None:
                 session = await ForegroundSession.create_with_effort(
-                    self.client.workspace, choice.harness, choice.model, argument
+                    self.client.workspace,
+                    choice.harness,
+                    choice.model,
+                    argument,
+                    workspace_write=self._foreground_workspace_write,
+                    collaboration_mode=self._foreground_collaboration,
                 )
                 self._foreground_session = session
                 self._harness_draft = False
@@ -1207,7 +1221,13 @@ class ZettCodeApp(
             return CommandResult(relayout=True)
 
         if session is None:
-            levels = await ForegroundSession.draft_efforts(self.client.workspace, choice.harness, choice.model)
+            levels = await ForegroundSession.draft_efforts(
+                self.client.workspace,
+                choice.harness,
+                choice.model,
+                workspace_write=self._foreground_workspace_write,
+                collaboration_mode=self._foreground_collaboration,
+            )
             current = levels.current
         else:
             levels = await session.efforts()
@@ -1377,10 +1397,15 @@ class ZettCodeApp(
                         and chosen.name in ("/inbox", "/tree")
                         and chosen.busy_policy(argument) == "now"
                     ):
+                        from .widgets.harness_approval_page import HarnessApprovalPage
                         from .widgets.live_question_page import LiveQuestionPage
 
                         widget = next(screen.widget for screen in reversed(self.app.screens) if screen.interactive)
-                        if not any(isinstance(child, LiveQuestionPage) and child.foreground for child in walk(widget)):
+                        if not any(
+                            (isinstance(child, LiveQuestionPage) and child.foreground)
+                            or (choice.harness == "codex" and isinstance(child, HarnessApprovalPage))
+                            for child in walk(widget)
+                        ):
                             self._run_command_now(chosen, argument)
                             return True
                 self._refuse_busy()
@@ -1491,9 +1516,12 @@ class ZettCodeApp(
     def _start_foreground(self, value: str, *, relayed: Relayed | None = None) -> None:
         choice = self._foreground_choice
         assert choice is not None
+        from zettcode.sdk.external_session import ForegroundStop
+
         backend = external_backends().get(choice.harness)
+        live_review = self._foreground_workspace_write or self._foreground_collaboration == "plan"
         self._foreground_stop = (
-            asyncio.Event()
+            (ForegroundStop() if live_review else asyncio.Event())
             if backend is not None
             and (
                 choice.harness == AGY
@@ -1529,8 +1557,8 @@ class ZettCodeApp(
 
     async def _run_foreground(self, value: str, *, relayed: Relayed | None = None) -> None:
         """Open the bound harness and stream into the transcript without calling the native client."""
-        from zettcode.harness import AssistantText, Prompt
-        from zettcode.sdk.external_session import ForegroundSession
+        from zettcode.harness import ApprovalDecision, AssistantText, Prompt
+        from zettcode.sdk.external_session import ForegroundSession, ForegroundStop
 
         task = asyncio.current_task()
         choice = self._foreground_choice
@@ -1545,6 +1573,7 @@ class ZettCodeApp(
             self.app.invalidate()
 
         messenger = self.messenger if choice.harness == AGY and self._messaging_live else None
+        detach: Callable[[], None] | None = None
         try:
             if relayed is None:
                 self.transcript.user_message(value)
@@ -1552,7 +1581,13 @@ class ZettCodeApp(
                 self.transcript.relayed_message(relayed)
             self.transcript.wait_for_model(choice.title, tips=False)
             if self._foreground_session is None:
-                self._foreground_session = ForegroundSession.create(self.client.workspace, choice.harness, choice.model)
+                self._foreground_session = ForegroundSession.create(
+                    self.client.workspace,
+                    choice.harness,
+                    choice.model,
+                    workspace_write=self._foreground_workspace_write,
+                    collaboration_mode=self._foreground_collaboration,
+                )
                 self._sync_messaging()
             session = self._foreground_session
 
@@ -1560,7 +1595,11 @@ class ZettCodeApp(
                 return self._task is task and self._foreground_session is session and self._foreground_choice is choice
 
             async def approve(request: ApprovalRequest, capability: ApprovalCapability) -> ApprovalDecision:
-                return await self._foreground_approval(choice.title, request, capability, is_current=is_current)
+                if choice.harness == "codex" and any(not task.done() for task in self._now_tasks):
+                    return ApprovalDecision.DENY
+                return await self._foreground_approval(
+                    choice.title, request, capability, is_current=is_current, codex=choice.harness == "codex"
+                )
 
             async def ask(request: QuestionRequest) -> tuple[QuestionAnswer, ...] | None:
                 # A busy /inbox command may be loading its page off-thread. Do not open a
@@ -1569,7 +1608,9 @@ class ZettCodeApp(
                     self.transcript.notice("External question declined because another panel is opening.")
                     self.app.invalidate()
                     return None
-                return await self._foreground_question(choice.title, request, is_current=is_current)
+                return await self._foreground_question(
+                    choice.title, request, is_current=is_current, codex=choice.harness == "codex"
+                )
 
             if choice.harness == AGY:
 
@@ -1588,13 +1629,15 @@ class ZettCodeApp(
                     tools=messaging_tools(messenger, session.id, messaging_current) if messenger is not None else (),
                     relayed=relayed,
                 )
-            elif self._foreground_stop is not None:
+            elif (stop := self._foreground_stop) is not None:
+                if isinstance(stop, ForegroundStop) and self.app.presenting:
+                    detach = self.app.on_presentation_end(stop.revoke)
                 end = await session.prompt(
                     Prompt(value),
                     on_event=on_event,
                     on_approval=approve if self.app.presenting else None,
                     on_question=ask if self.app.presenting else None,
-                    stop=self._foreground_stop,
+                    stop=stop,
                 )
             elif self.app.presenting:
                 end = await session.prompt(Prompt(value), on_event=on_event, on_approval=approve, on_question=ask)
@@ -1616,6 +1659,8 @@ class ZettCodeApp(
             logger.exception("foreground_turn.failed")
             self.transcript.error(f"{choice.title}: {describe_error(error)}")
         finally:
+            if detach is not None:
+                detach()
             if messenger is not None:
                 messenger.answering = None
             self._close_run()

@@ -113,6 +113,20 @@ def canvas_text(app: TuiApp) -> str:
     return "\n".join("".join(cell.character for cell in row if not cell.continuation) for row in canvas.cells)
 
 
+@pytest.mark.parametrize("end", ["end_painting", "exit", "close"])
+def test_presentation_end_notifies_before_teardown_and_only_once(end):
+    app = TuiApp(Pane("root", []))
+    app.mount()
+    app.begin_painting()
+    seen = []
+    app.on_presentation_end(lambda: seen.append(app.presenting))
+    app.on_presentation_end(lambda: pytest.fail("detached listener fired"))()
+    getattr(app, end)()
+    app.close()
+    app.end_painting()
+    assert seen == [True]
+
+
 def test_popping_a_screen_clears_what_the_overlay_covered():
     app = TuiApp(Filler("A"), width=12, height=4)
     app.mount()

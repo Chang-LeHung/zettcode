@@ -135,6 +135,7 @@ class NoticesMixin(CommandUi, ShellState):
         capability: ApprovalCapability,
         *,
         is_current: Callable[[], bool],
+        codex: bool,
     ) -> ApprovalDecision:
         """Suspend one vendor escalation without emitting a native permission answer."""
         from .widgets.harness_approval_page import HarnessApprovalPage, painted_over
@@ -153,8 +154,13 @@ class NoticesMixin(CommandUi, ShellState):
             self.transcript.notice("External approval denied because another panel is open.")
             return ApprovalDecision.DENY
         answer: asyncio.Future[ApprovalDecision] = asyncio.get_running_loop().create_future()
+        dismissed = False
 
         def respond(decision: ApprovalDecision) -> None:
+            nonlocal dismissed
+            # While the panel is still visible, a dismissal wins over Enter.
+            if codex and decision is ApprovalDecision.DENY:
+                dismissed = True
             if not answer.done():
                 answer.set_result(decision if live() and top_interactive() is screen else ApprovalDecision.DENY)
 
@@ -163,6 +169,7 @@ class NoticesMixin(CommandUi, ShellState):
             request,
             capability,
             on_answer=respond,
+            formatted_details=codex,
             # A toast lets keys through to what it covers, so the page has to
             # know when something is painted over it: `screen` is bound before
             # any key can arrive, and `notify` keeps its toast above the panel.
@@ -174,7 +181,7 @@ class NoticesMixin(CommandUi, ShellState):
         try:
             tui.push_screen(screen)
             decision = await answer
-            return decision if live() and top_interactive() is screen else ApprovalDecision.DENY
+            return decision if not dismissed and live() and top_interactive() is screen else ApprovalDecision.DENY
         finally:
             answer.cancel()
             if top_interactive() is screen:
@@ -184,7 +191,7 @@ class NoticesMixin(CommandUi, ShellState):
                     tui.pop_screen()
 
     async def _foreground_question(
-        self, harness: str, request: QuestionRequest, *, is_current: Callable[[], bool]
+        self, harness: str, request: QuestionRequest, *, is_current: Callable[[], bool], codex: bool
     ) -> tuple[QuestionAnswer, ...] | None:
         """Read a local batch in order; return nothing unless all pages are answered."""
         from .widgets.live_question_page import LiveQuestionPage
@@ -207,8 +214,12 @@ class NoticesMixin(CommandUi, ShellState):
         async def show(index: int) -> QuestionAnswer | None:
             question = request.questions[index]
             answer: asyncio.Future[QuestionAnswer | None] = asyncio.get_running_loop().create_future()
+            dismissed = False
 
             def respond(value: QuestionAnswer | None) -> None:
+                nonlocal dismissed
+                if codex and value is None:
+                    dismissed = True
                 if not answer.done():
                     answer.set_result(value if live() and top_interactive() is screen else None)
 
@@ -236,7 +247,7 @@ class NoticesMixin(CommandUi, ShellState):
             try:
                 tui.push_screen(screen)
                 value = await answer
-                return value if live() and top_interactive() is screen else None
+                return value if not dismissed and live() and top_interactive() is screen else None
             finally:
                 answer.cancel()
                 if top_interactive() is screen:

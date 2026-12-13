@@ -44,7 +44,7 @@ terminal, Claude Code uses its native tool set and permissions. ZettCode can sho
 
 ### Use Codex in the terminal
 
-Open `/new`, then `/model`, and choose a **Codex (read-only)** row. The picker asks the bundled
+Open `/new`, then `/model`, and choose a **Codex** row. The picker asks the bundled
 Codex App Server for its actual catalog without sending a prompt. You can also select a reported model by its
 qualified ID, for example `/model codex:gpt-6.2-sol` if that model is offered. ZettCode uses your local Codex
 provider configuration, not your ZettCode model token. ChatGPT sign-in is one option. A Responses API provider
@@ -52,12 +52,23 @@ configured in Codex with `requires_openai_auth = false` can also work without Ch
 runs `codex login` nor gates sessions on `codex login status`; the selected provider must complete an App Server
 turn. If no models are shown, check your Codex setup and reopen `/model` to retry.
 
-Codex accepts text and uses its own read-only tools, with sandbox network and permission escalations disabled.
-Read-only is not no-tools or workspace-only access; Codex can read files available to its sandbox. ZettCode
-does not expose native shell permissions, broker tools, approval prompts, or structured questions to Codex.
-ZettCode disables configured MCP servers for these sessions without editing Codex's configuration. If it cannot
-verify the disables, it refuses to open the session. Do not change Codex configuration while a session is opening.
-Use Esc or Ctrl-C during a turn to request interruption. This does not undo work already done.
+Codex accepts text. New conversations start **read-only** and in **Default** collaboration mode. Read-only
+still lets Codex read files available to its sandbox, not just files in the workspace. Before sending your
+first message, you can set either option independently:
+
+- `/codex workspace-write` (supported POSIX hosts only) allows workspace writes. A supported command escalation
+  shows the full command and working directory in a local panel. Choose **Deny** or **Allow once**. The latter
+  runs that specific command outside its normal sandbox; it does not grant Full access or save a rule.
+- `/codex plan` enables Plan mode with local question panels. Answer every question or press Esc to decline
+  the whole batch. Plan does not change the sandbox.
+
+Use `/codex read-only` or `/codex default` to undo a selection before the first turn, or `/codex` to check the
+current modes. Resuming a session keeps both selections; use `/new` to change them. These panels never go
+through `/inbox`, and native shell permissions and daemon settings do not apply. Sandbox network access is off.
+ZettCode disables configured MCP servers without editing Codex's configuration and refuses to open a session if
+it cannot verify the disables. Workspace-write also refuses inherited Codex execution rules. Do not change
+Codex configuration while a session is opening. Esc or Ctrl-C dismisses a review panel, or interrupts a turn
+when no panel is open. Interruption does not undo work already done.
 
 ### Use Antigravity CLI in the terminal
 

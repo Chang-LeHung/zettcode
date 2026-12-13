@@ -1,12 +1,12 @@
 """Codex harness registration; loading the descriptor does not import the vendor SDK."""
 
-from zettcode.harness import Capabilities, Harness, HarnessDescriptor, HarnessRegistration
+from zettcode.harness import ApprovalCapability, Capabilities, Harness, HarnessDescriptor, HarnessRegistration
 
 from . import discover_models
 
 CODEX = HarnessDescriptor(
     "codex",
-    "Codex (read-only)",
+    "Codex",
     Capabilities(
         resume=True,
         select_model=True,
@@ -21,6 +21,9 @@ CODEX = HarnessDescriptor(
         daemon_posix_only=True,
         resume_after_first_turn=True,
         foreground_interrupt=True,
+        foreground_approval=ApprovalCapability.ONCE,
+        foreground_workspace_write=True,
+        foreground_plan=True,
     ),
 )
 
