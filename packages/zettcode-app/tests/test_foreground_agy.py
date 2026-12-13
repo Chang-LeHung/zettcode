@@ -12,6 +12,7 @@ import pytest
 from test_zettcode_app import build_app
 
 from broker_helpers import Inbox, eventually, session
+from zettcode.app.ui import app as app_module
 from zettcode.app.ui import messaging
 from zettcode.app.ui.foreground import ForegroundChoice
 from zettcode.app.ui.terminal import TerminalApp
@@ -93,7 +94,7 @@ class _Broker:
         self.hub.store.close()
 
 
-def _vendor(tmp_path, monkeypatch, app, script, *, harness="agy", broker_supported=True):
+def _vendor(tmp_path, monkeypatch, app, script, *, harness="agy", broker_supported=True, before_open=None):
     calls = []
 
     class VendorTurn(Conversation):
@@ -105,18 +106,23 @@ def _vendor(tmp_path, monkeypatch, app, script, *, harness="agy", broker_support
 
     class Vendor(Harness):
         id = harness
-        title = "AGY" if harness == "agy" else "Claude Code"
+        title = {"agy": "AGY", "claude-code": "Claude Code", "codex": "Codex"}[harness]
         capabilities = Capabilities(
             resume=True,
             select_model=True,
             foreground_approval=ApprovalCapability.ONCE,
             user_questions=True,
             foreground_broker=broker_supported,
+            foreground_workspace_write=harness == "codex",
+            foreground_plan=harness == "codex",
+            interrupt_timeout=2 if harness == "codex" else None,
         )
 
         @asynccontextmanager
         async def open(self, options):
             calls.append(options)
+            if before_open is not None:
+                await before_open()
             yield VendorTurn()
 
     monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
@@ -124,6 +130,7 @@ def _vendor(tmp_path, monkeypatch, app, script, *, harness="agy", broker_support
     backend = ExternalBackend(HarnessDescriptor(vendor.id, vendor.title, vendor.capabilities), lambda: vendor)
     monkeypatch.setattr(external_session, "external_backends", lambda: {vendor.id: backend})
     monkeypatch.setattr(messaging, "external_backends", lambda: {vendor.id: backend})
+    monkeypatch.setattr(app_module, "external_backends", lambda: {vendor.id: backend})
     app._foreground_choice = ForegroundChoice(vendor.id, vendor.title, "test", "Test")
     return calls
 
@@ -271,8 +278,10 @@ async def test_agy_without_local_presenter_does_not_request_a_broker_choice(tmp_
         await broker.close()
 
 
-@pytest.mark.parametrize("supported, trusted", [(True, False), (False, True)])
-async def test_untrusted_or_unsupported_foreground_stays_private(tmp_path, monkeypatch, supported, trusted):
+@pytest.mark.parametrize(
+    "harness, supported, trusted", [("claude-code", True, False), ("claude-code", False, True), ("codex", True, False)]
+)
+async def test_untrusted_or_unsupported_foreground_stays_private(tmp_path, monkeypatch, harness, supported, trusted):
     broker = _Broker()
     app = build_app()
     client = broker.client()
@@ -282,9 +291,9 @@ async def test_untrusted_or_unsupported_foreground_stays_private(tmp_path, monke
         assert options.vendor_managed_tools and not options.tools
         assert prompt.text == "local only"
 
-    calls = _vendor(tmp_path, monkeypatch, app, script, harness="claude-code", broker_supported=supported)
+    calls = _vendor(tmp_path, monkeypatch, app, script, harness=harness, broker_supported=supported)
     if trusted:
-        app.agent.runtime.config = replace(app.agent.runtime.config, trusted_foreground_harnesses=("claude-code",))
+        app.agent.runtime.config = replace(app.agent.runtime.config, trusted_foreground_harnesses=(harness,))
     app._start_messaging()
     try:
         assert await client.wait_connected(2)
@@ -298,7 +307,96 @@ async def test_untrusted_or_unsupported_foreground_stays_private(tmp_path, monke
         await broker.close()
 
 
-@pytest.mark.parametrize("harness", ["agy", "claude-code"])
+async def test_codex_failed_open_does_not_publish_or_enable_a_legacy_thread(tmp_path, monkeypatch):
+    broker = _Broker()
+    app = build_app()
+    client = broker.client()
+    app.messenger = Messenger(client)
+    entered, release = asyncio.Event(), asyncio.Event()
+    prompts = []
+
+    async def before_open():
+        if len(calls) == 1:
+            entered.set()
+            await release.wait()
+            raise RuntimeError("synthetic open failure")
+
+    async def script(options, prompt):
+        assert not options.tools
+        prompts.append(prompt.text)
+
+    calls = _vendor(tmp_path, monkeypatch, app, script, harness="codex", before_open=before_open)
+    app.agent.runtime.config = replace(app.agent.runtime.config, trusted_foreground_harnesses=("codex",))
+    app._start_messaging()
+    try:
+        assert await client.wait_connected(2)
+        assert app.submit("fails before open")
+        await asyncio.wait_for(entered.wait(), 2)
+        bound = app.foreground_session
+        assert calls[0].tools and client.session is None
+        assert not bound.history().events
+        release.set()
+        await asyncio.wait_for(app.task, 2)
+        assert client.session is None and not bound.can_bind_broker_tools()
+        app.agent.runtime.config = replace(app.agent.runtime.config, trusted_foreground_harnesses=())
+        assert app.submit("bind without tools")
+        await asyncio.wait_for(app.task, 2)
+        app.agent.runtime.config = replace(app.agent.runtime.config, trusted_foreground_harnesses=("codex",))
+        app.restore_foreground(ForegroundSession.read(app.client.workspace, bound.id))
+        assert client.session is None
+        assert not app._relay_received(Relayed("peer", "Peer", "no route")).accepted
+        assert app.submit("resume the tool-free thread")
+        await asyncio.wait_for(app.task, 2)
+        assert calls[2].resuming and calls[2].resume_handle == "private-vendor-session"
+        assert prompts == ["bind without tools", "resume the tool-free thread"]
+        assert client.session is None and not bound.can_bind_broker_tools()
+    finally:
+        release.set()
+        await app.stop_background()
+        await broker.close()
+
+
+@pytest.mark.parametrize("workspace_write, collaboration", [(True, "default"), (False, "plan")])
+async def test_trusted_codex_revokes_interaction_commit_when_presentation_ends(
+    tmp_path, monkeypatch, workspace_write, collaboration
+):
+    broker = _Broker()
+    app = build_app()
+    app.adopt(TerminalApp(app.root))
+    Drive(app=app.app, width=115, height=20)
+    app.app.begin_painting()
+    app.messenger = Messenger(broker.client())
+    entered, release = asyncio.Event(), asyncio.Event()
+    writes, commits = [], []
+
+    async def script(options, _prompt):
+        assert app.app.presenting and options.tools
+        assert (options.workspace_write, options.collaboration_mode) == (workspace_write, collaboration)
+        commit = options.commit_interaction
+        commits.append(commit(lambda: writes.append("before")))
+        entered.set()
+        await release.wait()
+        commits.append(commit(lambda: writes.append("after")))
+
+    _vendor(tmp_path, monkeypatch, app, script, harness="codex")
+    app._foreground_workspace_write = workspace_write
+    app._foreground_collaboration = collaboration
+    app.agent.runtime.config = replace(app.agent.runtime.config, trusted_foreground_harnesses=("codex",))
+    app._start_messaging()
+    try:
+        assert app.submit("review")
+        await asyncio.wait_for(entered.wait(), 2)
+        app.app.end_painting()
+        release.set()
+        await asyncio.wait_for(app.task, 2)
+        assert commits == [True, False] and writes == ["before"]
+    finally:
+        release.set()
+        await app.stop_background()
+        await broker.close()
+
+
+@pytest.mark.parametrize("harness", ["agy", "claude-code", "codex"])
 async def test_foreground_relay_queues_and_keeps_hops_while_tools_use_the_foreground_sender(
     tmp_path, monkeypatch, harness
 ):
@@ -323,7 +421,10 @@ async def test_foreground_relay_queues_and_keeps_hops_while_tools_use_the_foregr
     async def script(options, prompt):
         prompts.append(prompt.text)
         tools = {tool.name: tool for tool in options.tools}
-        assert set(tools) == {"list_sessions", "list_groups", "send_message", "message_history", "manage_group"}
+        expected = {"list_sessions", "list_groups", "send_message"}
+        if harness != "codex":
+            expected |= {"message_history", "manage_group"}
+        assert set(tools) == expected
         if len(prompts) == 1:
             assert not (await tools["list_sessions"].call({})).error
             assert not (await tools["send_message"].call({"to": "peer", "message": "local send"})).error
@@ -334,7 +435,9 @@ async def test_foreground_relay_queues_and_keeps_hops_while_tools_use_the_foregr
             assert "queued group text" not in prompt.text
             assert (await tools["send_message"].call({"to": "peer", "group": "x", "message": "no"})).error
             assert not (await tools["send_message"].call({"to": "peer", "message": "scoped reply"})).error
-            assert not (await tools["message_history"].call({"session": "peer"})).error
+            assert not (await tools["list_groups"].call({})).error
+            if harness != "codex":
+                assert not (await tools["message_history"].call({"session": "peer"})).error
         else:
             assert "queued group text" in prompt.text and "#review" in prompt.text and "group-peer" in prompt.text
             result = await tools["send_message"].call({"to": "group-peer", "message": "private result"})

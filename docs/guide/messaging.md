@@ -118,23 +118,26 @@ directly. The broker protocol is described in `packages/zettcode-broker/src/zett
 enabled = false
 ```
 
-## Claude Code in the terminal
+## Claude Code and Codex in the terminal
 
-Claude Code foreground sessions are not reachable through the broker by default. To enable text messaging in
-ZettCode's Claude Code sessions, add `claude-code` to this list in your trusted ZettCode config and restart ZettCode:
+Claude Code and Codex foreground sessions are not reachable through the broker by default. To enable text messaging,
+add `claude-code`, `codex`, or both to this list in your trusted ZettCode config and restart ZettCode:
 
 ```toml
 # ~/.zettcode/config.toml
 [sessions]
-trusted_foreground_harnesses = ["agy", "claude-code"]
+trusted_foreground_harnesses = ["agy", "claude-code", "codex"]
 ```
 
-Only opt in if you trust the senders with access to your broker. Their messages can start Claude Code turns
-without a keystroke, and Claude's existing permissions, including any tools it already allows, apply. Unresolved
-approvals and Claude's questions still go to the local terminal. A session becomes reachable after it is bound
-(on the first local prompt or on resume). Queued messages run one per turn so each keeps its own sender and group.
-Direct chat, images, and steering a running turn are not supported. `agy` keeps Antigravity messaging enabled; omit it
-from the list to turn that off, or use `enabled = false` to turn the broker off altogether.
+Only opt in if you trust the senders with access to your broker. Their messages can start turns without a keystroke,
+under the session's existing permissions. Approvals and questions still go to the local terminal. A session becomes
+reachable after its first local prompt or when you resume a session with messaging tools. For Codex, enable messaging
+before the first prompt: existing threads created without messaging stay private because Codex cannot add tools on
+resume. Codex can list sessions and groups and send messages; history and group management are not model tools in Codex.
+
+Queued messages run one per turn so each keeps its own sender and group. Direct chat, images, and steering a running
+turn are not supported. `agy` keeps Antigravity messaging enabled; omit it from the list to turn that off, or use
+`enabled = false` to turn the broker off altogether.
 
 ## The graph {#the-graph}
 

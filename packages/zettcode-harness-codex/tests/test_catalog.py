@@ -57,6 +57,7 @@ registered = points[0].load()
 assert registered.discover_models is discover_models
 assert registered.descriptor.id == 'codex'
 assert registered.descriptor.capabilities.daemon_read_only
+assert registered.descriptor.capabilities.foreground_broker
 assert 'openai_codex' not in sys.modules
 assert 'zettcode.harness_codex.lifecycle' not in sys.modules
 """,

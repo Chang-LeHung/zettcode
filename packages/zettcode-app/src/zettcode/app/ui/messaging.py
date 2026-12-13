@@ -67,7 +67,7 @@ class MessagingMixin(ShellState):
     _foreground_relay: Relay | None = None
     _foreground_relay_binding: ForegroundSession | None = None
 
-    def _foreground_broker_binding(self) -> ForegroundSession | None:
+    def _foreground_broker_binding(self, *, allow_unbound: bool = False) -> ForegroundSession | None:
         session = self._foreground_session
         choice = self._foreground_choice
         if session is None or choice is None:
@@ -78,7 +78,11 @@ class MessagingMixin(ShellState):
         if session.harness != choice.harness:
             return None
         backend = external_backends().get(session.harness)
-        return session if backend is not None and backend.descriptor.capabilities.foreground_broker else None
+        if backend is None or not backend.descriptor.capabilities.foreground_broker:
+            return None
+        if session.harness == "codex" and not session.can_bind_broker_tools(allow_unbound=allow_unbound):
+            return None
+        return session
 
     def _sync_foreground_relay(self, session: ForegroundSession | None) -> None:
         if session is self._foreground_relay_binding:

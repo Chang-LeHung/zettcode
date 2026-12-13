@@ -22,7 +22,7 @@ _MAX_CALLS = 256  # bound the per-turn replay guard
 
 def tool_specs(tools: tuple[Tool, ...]) -> list[JsonValue]:
     if tools and (len(tools) != len(_NAMES) or {tool.name for tool in tools} != _NAMES):
-        raise HarnessUnavailable("configuration", "This Codex adapter supports only daemon messaging tools")
+        raise HarnessUnavailable("configuration", "This Codex adapter supports only the three broker messaging tools")
     return [
         {
             "type": "function",

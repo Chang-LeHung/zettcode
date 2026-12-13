@@ -36,7 +36,7 @@ from zettcode.harness import (
     TurnEnd,
     TurnTelemetry,
 )
-from zettcode.messaging.relayed import Relayed
+from zettcode.messaging.relayed import REPLY_TOOL, Relayed
 
 from .errors import ConfigurationError, SessionLockedError, SessionNotFoundError
 from .external_effort import confirm_open_effort, discover_effort, open_bound_effort, require_effort
@@ -454,6 +454,18 @@ class ForegroundSession:
         """Read the last confirmed selection without loading the vendor adapter."""
         return _journal(self.workspace, self.id).effort()
 
+    def can_bind_broker_tools(self, *, allow_unbound: bool = False) -> bool:
+        """Whether this binding can host broker tools, independently of the caller's trust decision."""
+        if self.harness != "codex":
+            return True
+        journal = _journal(self.workspace, self.id)
+        try:
+            if not journal.has_turns():
+                return allow_unbound
+            return journal.has_foreground_messaging()
+        except (OSError, TypeError, ValueError):
+            return False
+
     @staticmethod
     def _effort_backend(harness: str) -> ExternalBackend:
         backend = external_backends().get(harness)
@@ -578,6 +590,7 @@ class ForegroundSession:
         *,
         on_event: Callable[[AssistantText | ToolCall | ToolOutcome], None] | None = None,
         on_preview: Callable[[str | None], None] | None = None,
+        on_ready: Callable[[], None] | None = None,
         on_approval: ForegroundApproval | None = None,
         on_question: QuestionHandler | None = None,
         stop: asyncio.Event | None = None,
@@ -589,6 +602,7 @@ class ForegroundSession:
 
         ``on_preview`` receives transient text deltas (or None to discard them), not journal events.
         The presenter must also discard its preview when a visible event commits or this call exits.
+        ``on_ready`` runs after the exact vendor conversation opens and its binding and prompt are journaled.
 
         For workspace-write or Plan, a caller providing ``is_current`` must pass a
         ``ForegroundStop`` and call its ``revoke()`` (or ``set()`` to also interrupt)
@@ -638,6 +652,14 @@ class ForegroundSession:
             has_turns = journal.has_turns()
             if has_turns and not handle:
                 raise ConfigurationError("External session has history but no vendor resume handle")
+            resuming = has_turns or (capabilities.bound_effort and handle is not None)
+            track_messaging = self.harness == "codex"
+            if track_messaging and resuming and not journal.has_foreground_messaging():
+                # The vendor's saved thread cannot acquire tools on resume.
+                tools = ()
+            can_reply = any(tool.name == REPLY_TOOL for tool in tools)
+            if track_messaging and relayed is not None and not can_reply:
+                raise ConfigurationError("This Codex session has no active broker reply tools")
             effort = journal.effort()
             require_effort(adapter, effort)
             active = False
@@ -714,7 +736,6 @@ class ForegroundSession:
 
             if stop is not None and stop.is_set():
                 return TurnEnd(interrupted=True)
-            resuming = has_turns or (capabilities.bound_effort and handle is not None)
             opening = OpenOptions(
                 self.id,
                 self.workspace,
@@ -763,7 +784,10 @@ class ForegroundSession:
                 confirm_open_effort(adapter, conversation, effort)
                 if resuming and conversation.resume_handle != handle:
                     raise ConfigurationError("External harness did not reopen the saved vendor conversation")
-                journal.set_resume_handle(conversation.resume_handle)
+                journal.set_resume_handle(
+                    conversation.resume_handle,
+                    foreground_messaging=can_reply if track_messaging and not resuming else None,
+                )
                 raw, unfinished = journal.latest_daemon_usage()
                 previous, previous_model, previous_effort = _foreground_status(raw, unfinished, effort)
                 if raw is None and not unfinished:
@@ -780,6 +804,8 @@ class ForegroundSession:
                         sender_id=relayed.sender_id,
                     )
                     vendor_prompt = Prompt(relayed.framed())
+                if on_ready is not None:
+                    on_ready()
                 active = True
                 if approvals is not None:
                     approvals.active = True

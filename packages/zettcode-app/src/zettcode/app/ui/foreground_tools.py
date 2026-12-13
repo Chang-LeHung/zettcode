@@ -12,7 +12,9 @@ from zettcode.messaging.messenger import Messenger
 from zettcode.modes import MODE_STEER, MODES
 
 
-def messaging_tools(messenger: Messenger, session_id: str, current: Callable[[], bool]) -> tuple[Tool, ...]:
+def messaging_tools(
+    messenger: Messenger, session_id: str, current: Callable[[], bool], *, messaging_only: bool = False
+) -> tuple[Tool, ...]:
     actions = ("create", "add", "remove", "leave", "delete")
 
     def tool(
@@ -114,7 +116,7 @@ def messaging_tools(messenger: Messenger, session_id: str, current: Callable[[],
         )
 
     string = {"type": "string"}
-    return (
+    trio = (
         tool("list_sessions", "List reachable ZettCode sessions.", {}, [], list_sessions),
         tool("list_groups", "List the broker groups you belong to.", {}, [], list_groups),
         tool(
@@ -129,6 +131,11 @@ def messaging_tools(messenger: Messenger, session_id: str, current: Callable[[],
             ["message"],
             send_message,
         ),
+    )
+    if messaging_only:
+        return trio
+    return (
+        *trio,
         tool(
             "message_history",
             "Read recent broker messages with a session or in a group.",
