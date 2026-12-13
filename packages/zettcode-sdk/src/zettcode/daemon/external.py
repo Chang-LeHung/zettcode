@@ -290,8 +290,9 @@ class ExternalDaemon:
                         )
                     )
                 target = target.strip()
-                # For reply guidance's target, a departed sender must never resolve as another peer's alias.
-                if not active.direct and not active.group and target == active.sender.session_id:
+                # Reply guidance's targets are the sender's exact ID: a departed sender must never resolve as another
+                # peer's alias, whether the turn came privately or from a group.
+                if not active.direct and target == active.sender.session_id:
                     delivery = await self.broker.send(target, text, mode=mode, hops=active.hops, exact=True)
                 else:
                     delivery = await self.broker.send(target, text, mode=mode, hops=active.hops)
@@ -527,7 +528,21 @@ class ExternalDaemon:
         if not self.reply_tool_registered or not self.broker.connected:
             return f"{local} No broker messaging tool is available for this turn."
         if message.group:
-            return f"{local} Do not automatically send a reply or completion report to the group."
+            # A group is where chatter compounds: every member reads every send, and an acknowledgment invites another.
+            # The rules are the same whoever wrote it, a ZettCode session or an external harness in the group.
+            target = json.dumps(message.sender.session_id)
+            everyone = f'{REPLY_TOOL}(group="{message.group}", message=..., mode="{MODE_FOLLOWUP}")'
+            sender = f'{REPLY_TOOL}(to={target}, message=..., mode="{MODE_FOLLOWUP}")'
+            return (
+                f"{local} In this group, reply only if the message explicitly asks you for a substantive answer or "
+                "result, or the sender must act on a blocker or clarification before the work can continue. Never "
+                "reply just to acknowledge, thank, confirm or close, and never answer a result or status report that "
+                "asks nothing new. Respect any instruction not to reply or to keep the answer here. If a reply is "
+                "needed, make exactly one actual broker tool call before ending the turn: to the group only when "
+                f"every member needs it ({everyone}); otherwise privately to that exact sender ({sender}). Do not "
+                "just describe the call in your final text. If the tool fails or is unavailable, leave the result "
+                "locally; do not retry or use another route, and do not claim delivery unless the tool confirms it."
+            )
         if message.sender.kind != KIND_ZETTCODE or message.via not in (VIA_AGENT, VIA_USER):
             return local
         target = json.dumps(message.sender.session_id)
