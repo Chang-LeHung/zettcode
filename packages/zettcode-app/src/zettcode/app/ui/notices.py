@@ -17,13 +17,46 @@ from zettcode.harness import ApprovalCapability, ApprovalDecision, ApprovalReque
 from zettcode.plugin_api.commands import CommandUi
 from zettcode.presenters.text import terminal_safe
 from zettcode.sdk.types import Usage
-from zettcode.tui import Anchor, Overlay, OverlaySlot, Screen, Toast
+from zettcode.tui import Anchor, Overlay, OverlaySlot, Rect, Screen, Toast, walk
+from zettcode.tui.core.geometry import Constraints
 
 from .shell import APPROVAL_ROWS, ASK_SCREEN, PAGE_SCREEN, TOAST_SCREEN, ShellState
 from .widgets import ApprovalChoice, ApprovalPage, AskUserPage, bottom_panel
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.sdk.events import ApprovalRequested, QuestionAsked
+
+
+class _Notice(Overlay):
+    """A toast that keeps clear of an open approval panel, on every layout.
+
+    The panel's top edge moves with the terminal size, so the anchor is resolved
+    when this layer is laid out rather than once when the toast was pushed: an
+    offset remembered from the old size lands the toast inside the scope after a
+    resize, over rows the reader has not read. A panel that starts higher than
+    the toast is tall has nowhere to put it, and it stays on the bottom corner —
+    where the panel credits no scope row and takes no positive answer until the
+    toast is gone.
+    """
+
+    def __init__(self, toast: Toast, panel_top: Callable[[], int | None]) -> None:
+        """Keep the toast and the reader the panel's current top row."""
+        super().__init__([OverlaySlot(toast, _corner())])
+        self.toast = toast
+        self.panel_top = panel_top
+
+    def layout(self, rect: Rect) -> None:
+        """Resolve the anchor against the panel as it is now, then place the toast."""
+        top = self.panel_top()
+        rows = self.toast.measure(Constraints.unbounded()).height
+        clear = top - rect.height if top is not None and top >= rows else None
+        self.slots = (OverlaySlot(self.toast, _corner(clear)),)
+        super().layout(rect)
+
+
+def _corner(offset_y: int | None = None) -> Anchor:
+    """Return the bottom-right anchor a notice sits at, or the one that clears a panel."""
+    return Anchor(horizontal="end", vertical="end", offset_x=-1, offset_y=-1 if offset_y is None else offset_y)
 
 
 class NoticesMixin(CommandUi, ShellState):
@@ -104,7 +137,7 @@ class NoticesMixin(CommandUi, ShellState):
         is_current: Callable[[], bool],
     ) -> ApprovalDecision:
         """Suspend one vendor escalation without emitting a native permission answer."""
-        from .widgets.harness_approval_page import HarnessApprovalPage
+        from .widgets.harness_approval_page import HarnessApprovalPage, painted_over
 
         tui = self.app
 
@@ -125,8 +158,19 @@ class NoticesMixin(CommandUi, ShellState):
             if not answer.done():
                 answer.set_result(decision if live() and top_interactive() is screen else ApprovalDecision.DENY)
 
-        page = HarnessApprovalPage(harness, request, capability, on_answer=respond)
-        screen = Screen(page, name=PAGE_SCREEN, modal=True)
+        page = HarnessApprovalPage(
+            harness,
+            request,
+            capability,
+            on_answer=respond,
+            # A toast lets keys through to what it covers, so the page has to
+            # know when something is painted over it: `screen` is bound before
+            # any key can arrive, and `notify` keeps its toast above the panel.
+            occluded=lambda: painted_over(tui.screens, screen, page.rect),
+        )
+        # The same compact panel the question route uses: the scope scrolls
+        # inside it, so the conversation it interrupts stays readable above.
+        screen = Screen(page.panel(), name=PAGE_SCREEN, modal=True)
         try:
             tui.push_screen(screen)
             decision = await answer
@@ -293,6 +337,13 @@ class NoticesMixin(CommandUi, ShellState):
     def notify(self, message: str, *, level: str = "info") -> None:
         """Show a toast, replacing any toast that is still on screen.
 
+        A notice never covers an approval panel: the rows a decision is made on
+        are the panel's last ones, so while one is open the toast rests on the
+        panel's top edge — and it is placed again on every layout, because a
+        resize moves that edge. A panel with no room above itself leaves the
+        toast where it is, and the panel then credits no row of its scope and
+        takes no positive answer while it is covered (H53).
+
         Args:
             message: Text shown in the toast.
             level: Colour key understood by ``Toast``.
@@ -300,10 +351,21 @@ class NoticesMixin(CommandUi, ShellState):
         while len(self.app.screens) > 1 and self.app.screens.top.name == TOAST_SCREEN:
             self.app.pop_screen()
         toast = Toast(message, level=level, duration=2)
-        overlay = Overlay([OverlaySlot(toast, Anchor(horizontal="end", vertical="end", offset_x=-1, offset_y=-1))])
         # A paint-only layer: the toast shows over the shell but must not take
         # input, or scrolling the transcript under it would stop working.
-        self.app.push_screen(Screen(overlay, name=TOAST_SCREEN, interactive=False))
+        self.app.push_screen(Screen(_Notice(toast, self._approval_top), name=TOAST_SCREEN, interactive=False))
+
+    def _approval_top(self) -> int | None:
+        """Return the row an open approval panel starts on, or ``None`` when none is open."""
+        from .widgets.harness_approval_page import HarnessApprovalPage
+
+        page = next((layer for layer in reversed(self.app.screens) if layer.interactive), None)
+        approval = (
+            next((widget for widget in walk(page.widget) if isinstance(widget, HarnessApprovalPage)), None)
+            if page is not None
+            else None
+        )
+        return None if approval is None or approval.rect.empty else approval.rect.y
 
     def markdown(self, text: str) -> None:
         """Append Markdown to the transcript, parsed like an answer."""

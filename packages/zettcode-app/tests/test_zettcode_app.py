@@ -7332,6 +7332,22 @@ async def _vendor_page(app):
     return await asyncio.wait_for(find(), 2)
 
 
+def _review_scope(drive: Harness, page: ListPage) -> None:
+    """Page through a compact approval until it has painted every scope row.
+
+    The panel is anchored over the conversation rather than covering it, so a
+    scope longer than the panel is read a page at a time; the gate refuses a
+    positive answer until the last row has been on screen.
+    """
+    drive.render()
+    for _ in range(len(page.rows) + 4):
+        if page.ready:
+            return
+        drive.press("page_down")
+        drive.render()
+    raise AssertionError("the approval scope was never painted in full")
+
+
 async def test_foreground_harness_approval_is_scoped_to_the_visible_request(tmp_path, monkeypatch):
     from zettcode.harness import ApprovalCapability, ApprovalDecision, ApprovalRequest
 
@@ -7365,17 +7381,24 @@ async def test_foreground_harness_approval_is_scoped_to_the_visible_request(tmp_
         "Synthetic vendor · Approve escalation?",
         "Action: Review item",
         r"Details: scope\nexact\x1b",
-        "end of scope",
-        "Directory: project",
-        "Reason: requested",
         "Deny",
         "Allow once",
         "Full access",
     ):
         assert shown in text
+    # The panel sits at the bottom edge rather than covering the shell: the tail
+    # of this scope is one page down, and the conversation stays above it.
+    assert page.rect.bottom == app.app.height and page.rect.height < app.app.height
+    assert "end of scope" not in text
     assert decisions == [ApprovalDecision.DENY]
     drive.press("down")
     drive.press("down")
+    drive.press("enter")  # Full access before the scope is reviewed does nothing.
+    assert not app.task.done()
+    _review_scope(drive, page)
+    text = drive.render().text
+    for shown in ("end of scope", "Directory: project", "Reason: requested"):
+        assert shown in text
     drive.press("enter")
     drive.press("enter", repeat=True)  # An input burst cannot decide before the confirmation paints.
     assert not app.task.done()
@@ -7389,11 +7412,13 @@ async def test_foreground_harness_approval_is_scoped_to_the_visible_request(tmp_
     assert confirm is not page and opened[-1].resuming
     page.list.on_select(page.list.items[1])  # Old widget's answer cannot answer the new request.
     drive.render()
+    _review_scope(drive, confirm)
     drive.press("up")
     drive.press("enter")
     text = drive.render().text
     assert "Confirm Full access?" in text and "all future actions on this connection" in text
     assert "Never carried on resume" in text
+    _review_scope(drive, confirm)  # The confirmation starts its own full review.
     drive.press("down")
     drive.press("enter")
     assert not app.task.done()
@@ -7407,9 +7432,10 @@ async def test_foreground_harness_approval_is_scoped_to_the_visible_request(tmp_
     ]
 
     assert app.submit("resume once more")
-    await _vendor_page(app)
+    resumed = await _vendor_page(app)
     assert opened[-1].resuming
     assert "Approve escalation?" in drive.render().text
+    _review_scope(drive, resumed)
     drive.press("down")
     drive.press("enter")
     await asyncio.wait_for(app.task, 2)

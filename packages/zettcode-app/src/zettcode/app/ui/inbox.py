@@ -17,7 +17,7 @@ from zettcode.tui import Host, KeyEvent, ListItem, ListPage, MouseAction, MouseE
 from ..operator_inbox import APPROVAL_HISTORY_LIMIT, ApprovalReceipt, InboxItem
 from .shell import PAGE_SCREEN, TOAST_SCREEN, ShellState
 from .widgets.document_page import DocumentPage
-from .widgets.harness_approval_page import HarnessApprovalPage
+from .widgets.harness_approval_page import HarnessApprovalPage, painted_over
 from .widgets.live_question_page import LiveQuestionPage
 
 if TYPE_CHECKING:
@@ -377,6 +377,17 @@ class OperatorInboxMixin(ShellState):
 
         tui = self.app
 
+        def owns_screen() -> bool:
+            """Return whether this review is the layer a cancel would close.
+
+            A toast is paint-only and sits above the review without taking input,
+            so the top *interactive* layer is what a cancel belongs to; the
+            physical top is the toast's, which is nobody's to close.
+            """
+            if self.app is not tui:
+                return False
+            return next((layer for layer in reversed(tui.screens) if layer.interactive), None) is screen
+
         def is_reviewing() -> bool:
             if self.app is not tui:
                 return False
@@ -385,7 +396,10 @@ class OperatorInboxMixin(ShellState):
             return next(layer for layer in reversed(tui.screens) if layer.name != TOAST_SCREEN) is screen
 
         def back() -> None:
-            if is_reviewing():
+            # Backing out sends nothing, so a paint-only layer above must not hold
+            # it: Esc, and Ctrl-C through the panel's interrupt, still close the
+            # review. Answering keeps the stricter `is_reviewing`.
+            if owns_screen():
                 self._choice_review = None
                 self.close_page()
 
@@ -419,6 +433,9 @@ class OperatorInboxMixin(ShellState):
                 source_fields=source,
                 on_back=back,
                 formatted_details=True,
+                # A toast lets keys through to what it covers, and this review
+                # already refuses an answer from below the top of the stack.
+                occluded=lambda: painted_over(tui.screens, screen, review.rect),
             )
         else:
             options = tuple(map(_one_line, item.options))
@@ -434,8 +451,9 @@ class OperatorInboxMixin(ShellState):
                 on_cancel=back,
                 on_multiple=submit if item.multiple else None,
             )
-        panel = review.panel() if isinstance(review, LiveQuestionPage) else review
-        screen = Screen(panel, name=PAGE_SCREEN, modal=True)
+        # Both reviews are anchored to the bottom, so the list behind them stays
+        # readable while one of them is answered.
+        screen = Screen(review.panel(), name=PAGE_SCREEN, modal=True)
         self._choice_review = item, review
         tui.push_screen(screen)
 
