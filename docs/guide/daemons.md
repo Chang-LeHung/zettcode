@@ -344,8 +344,13 @@ report show `—`. A stopped daemon keeps its own last branch snapshot. For an o
 show the matching local conversation's current saved branch instead; its details say this is not a daemon report.
 
 For external harnesses, `CACHE` uses only vendor-reported counters and never recovers them from transcripts. Codex
-reports thread totals without a call count. Claude Code reports main-loop usage for individually tracked turns.
-Press `i` to see the scope. Antigravity shows the model, effort, and context reported over ACP; its cache stays `—`.
+reports thread totals without a call count; a turn with no new usage report does not erase the last valid total.
+Claude Code's rate uses only measured main-loop turns. Press `i` to see the counters and coverage.
+Antigravity shows the model, effort, and context reported over ACP; its cache stays `—`.
+When upgrading the shared broker, let running daemon turns finish and close old foreground sessions, gateways, and
+other clients using that broker across all workspaces. In a terminal, run `zettcode broker restart` with the new
+version and the same `ZETTCODE_BROKER_DIR` if you set it. If it finds running daemons, it asks before stopping and
+resuming them. Reopen clients with the new version only after the restart succeeds.
 
 On **Daemons** and **Children**, a `*` beside `CTX` means the value came from saved native session metadata, not from
 the daemon. Hub uses it only when the daemon has not reported its context and the workspace and full session ID match.

@@ -123,7 +123,9 @@ from zettcode.wire import (
 
 from .text import clean_text, clean_title
 
-#: Bumped whenever this protocol changes meaning. 13: owner group removal can require exact IDs;
+#: Bumped whenever this protocol changes meaning. 15: preserve scoped vendor cache and native branch cache
+#: in the roster and graph; older brokers strip or reject these measurements.
+#: 13: owner group removal can require exact IDs;
 #: 12: live questions can take multiple indices;
 #: 11: live questions and approvals; 10: a registered external sender can carry forward the hop count.
 #: 9: a one-to-one message may carry pictures (``images`` on a send and
@@ -132,7 +134,7 @@ from .text import clean_text, clean_title
 #: the persistent ``/history``, and observers (``observe``, the ``traffic`` line); 7: a message says whether a busy recipient should steer its running
 #: request with it or wait behind that request (``mode``, default steer); 6 was the HTTP server and its WebSocket per
 #: session, 5 lines of JSON on a TCP socket.
-PROTOCOL_VERSION = 14
+PROTOCOL_VERSION = 15
 
 #: The longest message, in characters. Longer than anyone types, shorter than a paste of a file.
 MAX_TEXT = 32_000

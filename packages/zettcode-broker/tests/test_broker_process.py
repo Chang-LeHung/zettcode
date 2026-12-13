@@ -13,6 +13,7 @@ import signal
 import subprocess
 import sys
 import time
+from dataclasses import replace
 from pathlib import Path
 
 import pytest
@@ -32,6 +33,7 @@ from zettcode.broker.finder import spawn_broker
 from zettcode.broker.protocol import PROTOCOL_VERSION
 from zettcode.broker.runner import IDLE_VARIABLE, idle_seconds
 from zettcode.filelock import SingletonLock
+from zettcode.wire import BranchCache, SessionCache
 
 A = "01a10b75-aaaa-7000-8000-000000000001"
 B = "02b20c86-bbbb-7000-8000-000000000002"
@@ -563,19 +565,29 @@ async def test_a_session_that_finds_a_broker_of_an_older_protocol_ends_it_and_st
 
 async def test_a_session_still_connected_to_the_replaced_broker_is_told_and_looks_for_the_next(home: Path):
     leftover = _real_client(home)
-    leftover.set_session(session(A, "left over"))
+    vendor_cache = SessionCache(31_360, 32_664, scope="thread")
+    leftover.set_session(replace(session(A, "left over"), harness="codex", session_cache=vendor_cache))
     await leftover.start()
     assert await leftover.wait_connected(15), leftover.last_error
-    _age_the_note(home, PROTOCOL_VERSION - 1)
+    old = read_note(home)
+    assert old is not None
+    # Early protocol 14 brokers did not preserve scoped vendor or native branch cache counters.
+    _age_the_note(home, 14)
     upgraded = _real_client(home)
-    upgraded.set_session(session(B, "upgraded"))
+    branch_cache = BranchCache(0, 500, 1)
+    upgraded.set_session(replace(session(B, "upgraded"), branch_cache=branch_cache))
     try:
         await upgraded.start()
         assert await upgraded.wait_connected(20), upgraded.last_error
+        fresh = read_note(home)
+        assert fresh is not None and fresh.pid != old.pid and fresh.version == PROTOCOL_VERSION >= 15
 
         # It spoke this version all along (only the note was aged), so once told, it finds the new broker too.
         assert await leftover.wait_connected(20), leftover.last_error
         await eventually(lambda: any(e.session_id == A for e in upgraded.others()), 10)
+        rows = {row["session_id"]: row for row in (await upgraded.graph(window=1))["sessions"]}
+        assert rows[A]["session_cache"] == vendor_cache.to_wire()
+        assert rows[B]["branch_cache"] == branch_cache.to_wire()
     finally:
         await upgraded.close()
         await leftover.close()
