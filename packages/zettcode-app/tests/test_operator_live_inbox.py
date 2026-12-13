@@ -238,16 +238,16 @@ async def test_live_choices_share_one_broker_and_only_acknowledged_approvals_lea
         for drive in (first, second):
             drive.press("up")
             drive.press("enter")
-            assert "[ ] One" in drive.text() and "Space toggle" in drive.text()
+            assert "1. One" in drive.text() and "Space toggle" in drive.text()
         first.press("enter")
         assert "Check an option" in first.text() and not pending.done()
         first.write(" ")  # Plain terminals send Space as a printable event.
-        assert "[x] One" in first.text()
+        assert "✓ 1. One" in first.text()
         first.press("down")
         first.press("space")
-        assert "[x] Two" in first.text()
+        assert "✓ 2. Two" in first.text()
         first.press("space")
-        assert "[ ] Two" in first.text()
+        assert "✓ 2. Two" not in first.text() and "2. Two" in first.text()
         first.press("down")
         first.press("space")
         first.press("tab")
@@ -256,7 +256,7 @@ async def test_live_choices_share_one_broker_and_only_acknowledged_approvals_lea
             if "End of prompt" in first.text():
                 break
             first.press("page_down")
-        assert "End of prompt" in first.text() and "[x] Three" in first.text()
+        assert "End of prompt" in first.text() and "✓ 3. Three" in first.text()
         first.press("enter")
         assert await answered(pending) == (0, 2)
         await eventually(lambda: "Choice no longer pending" in second.text())
@@ -268,7 +268,9 @@ async def test_live_choices_share_one_broker_and_only_acknowledged_approvals_lea
         await eventually(lambda: "Live choice · Pick many" in first.text())
         first.press("up")
         first.press("enter")
-        assert "[ ] One" in first.text()  # Paint the new question before interacting with it.
+        assert (
+            "1. One" in first.text() and "✓ 1. One" not in first.text()
+        )  # Paint the new question before interacting with it.
         first.press("space")
         first.press("tab")
         first.paste("  1, 2 (my own answer)  ")

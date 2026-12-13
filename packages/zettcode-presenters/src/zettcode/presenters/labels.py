@@ -13,7 +13,7 @@ from __future__ import annotations
 
 from pathlib import Path, PurePath
 
-from zettcode.tui import ARROW_DOWN, ARROW_UP, ELLIPSIS, HEADER, OPTION, STATUS
+from zettcode.tui import ARROW_DOWN, ARROW_UP, ELLIPSIS, HEADER, OPTION, SEPARATOR, STATUS
 from zettcode.tui.render import display_width
 
 from .statusline import TURN_PARTS, Row, StatusRow
@@ -83,7 +83,7 @@ def compact_path(path: PurePath, *, limit: int | None = 38) -> str:
 TITLE_COLUMNS = 36
 
 
-def header_left(workspace: PurePath, name: str = "", handle: str = "") -> Row:
+def header_left(workspace: PurePath, name: str = "", handle: str = "", harness: str = "") -> Row:
     """Label the app, the session, and the workspace it runs in.
 
     The session comes before the workspace because a row that is too narrow loses its right end first, and which
@@ -95,9 +95,11 @@ def header_left(workspace: PurePath, name: str = "", handle: str = "") -> Row:
             is how a frame drawn before there is one looks.
         handle: The name other sessions address this one by (without the ``@``); empty when messaging is off or the
             session is not registered yet.
+        harness: Active external harness slug (e.g. ``"claude-code"``), or ``""`` for native ZettCode.
     """
     row = Row(lead="  ")
-    row.add("app", "The mark and name of the program at the start of the header", f"{HEADER} zettcode").gap()
+    brand = f"{HEADER} zettcode {SEPARATOR} {harness}" if harness else f"{HEADER} zettcode"
+    row.add("app", "The mark and name of the program at the start of the header", brand).gap()
     row.add("session", "The session's title; New session until it has one", _fit(name, TITLE_COLUMNS) if name else "")
     row.add(
         "handle", "The @name other sessions reach this one by, when messaging is on", f"@{handle}" if handle else ""

@@ -118,7 +118,7 @@ its harness and permission mode, including previously saved `deny`. To change mo
 separately from Claude Code's resume data. This
 includes tool arguments and text results, which may contain sensitive information. A call with no recorded result is
 unconfirmed, not necessarily undone. Deleting the daemon record does not delete either copy of the history.
-In `/hub`, highlight the daemon on **Daemons** or **Children** and press `h` to read its local history without
+In `/hub`, highlight the daemon on **Daemons** or **Subagents** and press `h` to read its local history without
 resuming it. Scroll with the mouse wheel or arrow keys, click a tool row to expand it, and press Esc to return.
 Scroll up at the top to load older events. `zettcode resume` still does not open
 external sessions. ZettCode keeps an `events.jsonl` log and a metadata file per session under
@@ -311,10 +311,10 @@ has a conversation, it can be restarted there. Only `kill` and `delete` remove t
 
 ![The /hub Daemons tab showing context size, cache hit rate, and other details for three daemons](/screens/hub.svg)
 
-In `/hub`, press `Tab` to move through Graph, Sessions, Daemons, Children, and History. **Children** shows only
+In `/hub`, press `Tab` to move through Graph, Sessions, Daemons, Subagents, and History. **Subagents** shows only
 daemons explicitly linked to the current session via `--parent-session-id`, including stopped daemons. Their `CTX`
 column shows the latest measured context size in tokens. It also shows a percentage when the recorded model window
-is larger than that count. On **Daemons** and **Children**, `→ 80%` marks the daemon's reported automatic compaction
+is larger than that count. On **Daemons** and **Subagents**, `→ 80%` marks the daemon's reported automatic compaction
 threshold, not the time of its last compaction. The runtime uses its own estimate to decide whether a request exceeds
 that threshold; the measured `CTX` on the left comes from the latest model call. Until that call has been measured the
 threshold is written as a hint instead, `— · compact at 80%`, because an arrow out of `—` would read as a conversion.
@@ -323,13 +323,13 @@ for **Auto-compact at**, including the exact token limit. A `--compact` override
 from before the threshold was recorded says `Not reported`, which is not a guess at one, and an external harness,
 whose compaction policy this program does not read, says `—`.
 
-On **Daemons** and **Children**, `MODEL` writes the model the record names and, after it, the reasoning level its
+On **Daemons** and **Subagents**, `MODEL` writes the model the record names and, after it, the reasoning level its
 process last reported — `GPT-6.2-sol · high`. That level is what the daemon runs at, not one a reader asked for and not
 a default from the configuration, so a record that never reported one is shown by its model name alone; **History**
 rows have no record at all and show only the model. A narrow window drops the level whole rather than cutting it into
 another level's name, and keeps the model and the columns beside it. Press `i` for **Effort** on a line of its own.
 
-For native ZettCode rows on **Sessions**, **Daemons**, **Children**, and **History**, `CACHE` uses the terminal status
+For native ZettCode rows on **Sessions**, **Daemons**, **Subagents**, and **History**, `CACHE` uses the terminal status
 line's cache-hit rate: cache-read tokens divided by total input tokens, including reads and writes. The two displays
 round differently. The tally follows the selected conversation branch, not every branch ever written. It includes
 recorded side questions and individual calls in tool loops, across model switches. Compaction keeps earlier calls on

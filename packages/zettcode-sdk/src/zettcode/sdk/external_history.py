@@ -15,6 +15,8 @@ from zettcode.harness import Prompt, ToolCall, ToolOutcome
 
 USER = "user"
 ASSISTANT = "assistant"
+REASONING = "reasoning"
+PLAN = "plan"
 TOOL_CALL = "tool_call"
 TOOL_RESULT = "tool_result"
 TURN_END = "end"
@@ -312,11 +314,14 @@ class ExternalHistory:
         self._append(turn, USER, payload)
         return turn
 
-    def append(self, turn: int, kind: Literal["assistant", "end"], **payload: object) -> None:
+    def append(self, turn: int, kind: Literal["assistant", "reasoning", "plan", "end"], **payload: object) -> None:
         self._append(turn, kind, payload)
 
     def append_tool(self, turn: int, event: ToolCall | ToolOutcome) -> None:
-        self._append(turn, TOOL_CALL if isinstance(event, ToolCall) else TOOL_RESULT, asdict(event))
+        payload = asdict(event)
+        if isinstance(event, ToolOutcome) and not event.cancelled:
+            payload.pop("cancelled", None)
+        self._append(turn, TOOL_CALL if isinstance(event, ToolCall) else TOOL_RESULT, payload)
 
     def events(self) -> Iterator[HistoryEvent]:
         with self.path.open("rb") as journal:

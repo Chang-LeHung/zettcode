@@ -23,12 +23,15 @@ from zettcode.harness import (
     HarnessModel,
     HarnessUnavailable,
     OpenOptions,
+    PlanUpdate,
     Prompt,
+    ReasoningText,
     ToolCall,
     ToolOutcome,
     TurnEnd,
     TurnEvent,
     TurnTelemetry,
+    VisibleEvent,
 )
 
 from ._interactions import approval, question
@@ -209,7 +212,7 @@ class _Interaction:
 
 class _Turn:
     def __init__(self) -> None:
-        self.events: asyncio.Queue[AssistantText | ToolCall | ToolOutcome] = asyncio.Queue(maxsize=1024)
+        self.events: asyncio.Queue[VisibleEvent] = asyncio.Queue(maxsize=1024)
         self.active = False
         self.interrupted = False
         self.sent = False
@@ -257,6 +260,36 @@ class _Turn:
                     raise ValueError("AGY text exceeds turn limit")
                 self.fragments.append(text)
                 self.events.put_nowait(AssistantText(text))
+            return
+        if kind == "agent_thought_chunk":
+            content = update.get("content")
+            if (
+                isinstance(content, dict)
+                and content.get("type") == "text"
+                and isinstance(text := content.get("text"), str)
+                and text
+            ):
+                self.text_size += len(text)
+                if self.text_size > 4 * 1024 * 1024:
+                    raise ValueError("AGY text exceeds turn limit")
+                self.events.put_nowait(ReasoningText(text))
+            return
+        if kind == "plan":
+            entries = update.get("entries")
+            if isinstance(entries, list):
+                items: list[tuple[str, str]] = []
+                for entry in entries[:200]:
+                    if isinstance(entry, dict) and isinstance(content := entry.get("content"), str):
+                        text = content.strip()[:1024]
+                        if not text:
+                            continue
+                        self.text_size += len(text)
+                        if self.text_size > 4 * 1024 * 1024:
+                            raise ValueError("AGY text exceeds turn limit")
+                        raw_status = entry.get("status")
+                        norm = raw_status if raw_status in ("pending", "in_progress", "completed") else "pending"
+                        items.append((norm, text))
+                self.events.put_nowait(PlanUpdate(tuple(items)))
             return
         if kind not in ("tool_call", "tool_call_update") or not _text(ident := update.get("toolCallId")):
             return
@@ -306,7 +339,9 @@ class _Turn:
             parts: list[str] = []
             if isinstance(content, list):
                 for item in content:
-                    if isinstance(item, dict) and item.get("type") == "content":
+                    if not isinstance(item, dict):
+                        continue
+                    if item.get("type") == "content":
                         block = item.get("content")
                         if (
                             isinstance(block, dict)
@@ -314,7 +349,16 @@ class _Turn:
                             and isinstance(text := block.get("text"), str)
                         ):
                             parts.append(text)
-            self.events.put_nowait(ToolOutcome(ident, "\n".join(parts)[:32768] if parts else None, status == "failed"))
+                    elif item.get("type") == "diff" and isinstance(path := item.get("path"), str):
+                        parts.append(f"Updated {path}")
+            self.events.put_nowait(
+                ToolOutcome(
+                    ident,
+                    "\n".join(parts)[:32768] if parts else None,
+                    error=status == "failed",
+                    cancelled=status == "cancelled",
+                )
+            )
 
 
 class AgyConversation(Conversation):
@@ -615,7 +659,7 @@ class AgyConversation(Conversation):
             raise HarnessUnavailable("connection", "The AGY connection is busy or cannot continue")
         turn = self.current = _Turn()
         pending: asyncio.Task[Json] | None = None
-        event: asyncio.Task[AssistantText | ToolCall | ToolOutcome] | None = None
+        event: asyncio.Task[VisibleEvent] | None = None
         end: TurnEnd
         try:
             if self.rpc is None:

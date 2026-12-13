@@ -66,6 +66,8 @@ class SessionState:
     name: str
     workspace: Path
     handle: str = ""
+    #: Active external harness id (e.g. ``"claude-code"``, ``"codex"``, ``"agy"``), or ``""`` for native.
+    harness: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -129,6 +131,10 @@ class ActivityState:
     self_compact: bool = False
     #: External foreground measurements; unlike native Usage, missing counters are not zero.
     external_usage: tuple[int | None, int | None, float | None] | None = None
+    #: External foreground mode badge (e.g. Codex sandbox/collaboration mode), shown in the status ``mode`` slot.
+    external_mode: str = ""
+    #: External foreground cumulative ``(input_tokens, output_tokens)``, when reported by the adapter.
+    external_tokens: tuple[int | None, int | None] | None = None
 
     @property
     def label(self) -> str:
