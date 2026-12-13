@@ -18,11 +18,9 @@ The host does not interpret level IDs, use a native fallback, or mutate live dae
   an existing transcript in a probe, but cannot apply the setting to the next persistent connection. Do not enable
   this capability until there is a verified, profile-aware application with exact acknowledgement and no context
   injection.
-- **Antigravity CLI 1.5.30 (follow-up, after its adapter lands):** ACP reports a select `configOptions` row with
-  `id: thought_level`, `currentValue`, and choices; `session/set_config_option` with an invalid option failed with
-  `-32602`. Read the effort row after selecting the specific model, not from the initial session's default. A real
-  `session/new` → config write → `session/close` with no prompts was nevertheless resumable from a fresh process.
-  A scratch session that changes its model is therefore not a no-durable-state probe. To enable selection before the
-  first prompt, either find a supported nonpersistent discovery API or explicitly bind that first real vendor ID
-  and reuse it; do not repeatedly create throwaway conversations. Require an exact post-write `currentValue` for
-  the selected model and verify reapplication on a fresh-process resume before enabling the control.
+- **Antigravity CLI 1.5.30:** ACP's `thought_level` select control supplies the choices and exact `currentValue` for
+  the selected model. A configured `session/new` is durable even without a prompt, so AGY advertises `bound_effort`,
+  not `select_effort`. Opening the picker in a new session binds the actual vendor ID; the picker does not save an
+  effort. A typed first choice binds the handle and saves the effort only after confirmation and close. Later choices
+  reopen the same handle and reapply model, effort and Auto. The first prompt also resumes that handle and can
+  register turn-scoped MCP tools on resume. No discovery or selection sends a prompt.

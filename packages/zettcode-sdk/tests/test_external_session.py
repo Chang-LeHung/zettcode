@@ -22,6 +22,7 @@ from zettcode.harness import (
     Prompt,
     QuestionOption,
     QuestionRequest,
+    Tool,
     TurnEnd,
     TurnEvent,
     UserQuestion,
@@ -188,6 +189,105 @@ async def test_effort_is_confirmed_before_and_between_turns_on_the_exact_handle(
     assert adapter.opened[-1].resume_handle == ScriptedConversation.resume_handle
     assert adapter.opened[-1].effort == "max"
     assert [event.payload["text"] for event in restored.history().events if event.kind == "user"] == ["first", "second"]
+
+
+@pytest.mark.parametrize("use_picker", [True, False])
+async def test_bound_effort_reuses_the_first_handle_and_never_commits_failed_settings(setup, monkeypatch, use_picker):
+    workspace, adapter = setup
+    _with_foreground_modes(adapter, monkeypatch, open_effort=True, bound_effort=True)
+    adapter.release.set()
+    levels = (EffortOption("low"), EffortOption("medium"))
+    model = "model-a"
+    handle = ScriptedConversation.resume_handle
+    failure = None
+
+    class BoundConversation(ScriptedConversation):
+        def __init__(self, options):
+            super().__init__(adapter.started, adapter.release)
+            self.requested = options
+            if failure == "wrong-handle":
+                self.resume_handle = "replacement"
+
+        @property
+        def confirmed_model(self):
+            return self.requested.model
+
+        @property
+        def confirmed_effort(self):
+            return "low" if failure == "unconfirmed" else self.requested.effort or "low"
+
+        @property
+        def efforts(self):
+            return EffortOptions(levels, self.confirmed_effort)
+
+    @asynccontextmanager
+    async def bound_open(options):
+        adapter.opened.append(options)
+        assert options.model == model and options.vendor_managed_tools
+        if options.effort is not None and options.effort not in {level.id for level in levels}:
+            raise HarnessUnavailable("configuration", "not offered")
+        if failure == "open":
+            raise HarnessUnavailable("connection", "cannot open")
+        yield BoundConversation(options)
+        if failure == "close":
+            raise HarnessUnavailable("connection", "cannot close")
+
+    monkeypatch.setattr(adapter, "open", bound_open)
+    with pytest.raises(ConfigurationError, match="not offered"):
+        await ForegroundSession.create_with_effort(workspace, adapter.id, model, "unsupported")
+    assert not list_foreground_sessions(workspace)
+    adapter.opened.clear()
+    if use_picker:
+        session, offered = await ForegroundSession.bind_efforts(workspace, adapter.id, model)
+        assert offered == EffortOptions(levels, "low") and session.saved_effort() is None
+        await session.use_effort("low")
+        assert adapter.opened[-1].resuming and not adapter.opened[-1].has_turns
+        assert adapter.opened[-1].resume_handle == handle
+    else:
+        session = await ForegroundSession.create_with_effort(workspace, adapter.id, model, "low")
+    assert not adapter.opened[0].resuming and not session.history().events
+    assert all(not opened.tools for opened in adapter.opened)
+    assert not adapter.started.is_set()
+    session = ForegroundSession.read(workspace, session.id)
+    assert session.saved_effort() == "low"
+
+    async def no_call(_):
+        pytest.fail("the fake reply does not call host tools")
+
+    tool = Tool("test", "A turn-only tool", {}, no_call)
+    await session.prompt(Prompt("first"), tools=(tool,))
+    assert adapter.opened[-1].resuming and not adapter.opened[-1].has_turns
+    assert adapter.opened[-1].resume_handle == handle and adapter.opened[-1].effort == "low"
+    assert [item.name for item in adapter.opened[-1].tools] == [tool.name]
+
+    journal = external_session._journal(workspace, session.id)
+    saved = journal._metadata_path.read_bytes(), journal.path.read_bytes()
+    assert await session.efforts() == EffortOptions(levels, "low")
+    with pytest.raises(ConfigurationError, match="not offered"):
+        await session.use_effort("unsupported")
+    for kind, message in (
+        ("unconfirmed", "did not confirm"),
+        ("open", "cannot open"),
+        ("close", "cannot close"),
+        ("wrong-handle", "expected vendor conversation"),
+    ):
+        failure = kind
+        with pytest.raises(ConfigurationError, match=message):
+            await session.use_effort("medium")
+    assert (journal._metadata_path.read_bytes(), journal.path.read_bytes()) == saved
+
+    failure = None
+    await session.use_effort("medium")
+    assert session.saved_effort() == "medium" and journal.resume_handle() == handle
+    assert journal.path.read_bytes() == saved[1]
+    failure = "unconfirmed"
+    with pytest.raises(ConfigurationError, match="did not confirm"):
+        await session.prompt(Prompt("do not send"))
+    assert journal.path.read_bytes() == saved[1] and session.saved_effort() == "medium"
+    failure = None
+    await ForegroundSession.read(workspace, session.id).prompt(Prompt("second"))
+    assert adapter.opened[-1].has_turns and adapter.opened[-1].resume_handle == handle
+    assert adapter.opened[-1].effort == "medium"
 
 
 async def test_old_external_metadata_and_an_adapter_without_effort_keep_default(setup):

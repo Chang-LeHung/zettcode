@@ -17,6 +17,8 @@ from zettcode.harness import (
     ApprovalDecision,
     AssistantText,
     Conversation,
+    EffortOption,
+    EffortOptions,
     Harness,
     HarnessModel,
     HarnessUnavailable,
@@ -328,7 +330,7 @@ class AgyConversation(Conversation):
         self._poisoned = False
         self._configured = False
         self._confirmed_model: str | None = None
-        self._confirmed_effort: str | None = None
+        self._efforts = EffortOptions()
         self._connection_seen: set[int | str] = set()
         self._interaction_serial = 0
 
@@ -342,7 +344,11 @@ class AgyConversation(Conversation):
 
     @property
     def confirmed_effort(self) -> str | None:
-        return self._confirmed_effort
+        return self.efforts.current
+
+    @property
+    def efforts(self) -> EffortOptions:
+        return self._efforts
 
     def _handle(self, method: str, params: Json, rid: int | str | None) -> Json | Answer | None:
         turn = self.current
@@ -506,7 +512,8 @@ class AgyConversation(Conversation):
 
     def _read_selection(self, value: Json) -> None:
         self._confirmed_model = _controls(value, "model")[0]
-        self._confirmed_effort = _controls(value, "thought_level")[0]
+        effort, choices = _controls(value, "thought_level")
+        self._efforts = EffortOptions(tuple(EffortOption(choice.id, choice.label) for choice in choices), effort)
 
     async def start(self) -> None:
         stack = AsyncExitStack()
@@ -744,4 +751,9 @@ class AgyHarness(Harness):
         try:
             yield conversation
         finally:
+            # A turn retires its own RPC (and reports its own failures). If the initial connection
+            # is still open, its settings must survive idle close for the readback to count.
+            closing_idle = conversation.rpc is not None
             await conversation.stop()
+        if closing_idle and conversation._poisoned:
+            raise HarnessUnavailable("configuration", "AGY did not preserve the requested settings through close")

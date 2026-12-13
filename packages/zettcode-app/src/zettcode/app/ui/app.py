@@ -1217,10 +1217,7 @@ class ZettCodeApp(
                     workspace_write=self._foreground_workspace_write,
                     collaboration_mode=self._foreground_collaboration,
                 )
-                self._foreground_session = session
-                self._harness_draft = False
-                self.composer._hits = None
-                self._refresh_completions()
+                self._bind_foreground_effort_session(session)
             else:
                 await session.use_effort(argument)
             self._foreground_effort = argument
@@ -1228,13 +1225,24 @@ class ZettCodeApp(
             return CommandResult(relayout=True)
 
         if session is None:
-            levels = await ForegroundSession.draft_efforts(
-                self.client.workspace,
-                choice.harness,
-                choice.model,
-                workspace_write=self._foreground_workspace_write,
-                collaboration_mode=self._foreground_collaboration,
-            )
+            backend = external_backends().get(choice.harness)
+            if backend is not None and backend.descriptor.capabilities.bound_effort:
+                session, levels = await ForegroundSession.bind_efforts(
+                    self.client.workspace,
+                    choice.harness,
+                    choice.model,
+                    workspace_write=self._foreground_workspace_write,
+                    collaboration_mode=self._foreground_collaboration,
+                )
+                self._bind_foreground_effort_session(session)
+            else:
+                levels = await ForegroundSession.draft_efforts(
+                    self.client.workspace,
+                    choice.harness,
+                    choice.model,
+                    workspace_write=self._foreground_workspace_write,
+                    collaboration_mode=self._foreground_collaboration,
+                )
             current = levels.current
         else:
             levels = await session.efforts()
@@ -1260,6 +1268,13 @@ class ZettCodeApp(
             on_cancel=self.close_page,
         )
         return CommandResult(widget=bottom_panel(page, rows=EFFORT_ROWS))
+
+    def _bind_foreground_effort_session(self, session: ForegroundSession) -> None:
+        self._foreground_session = session
+        self._harness_draft = False
+        self._sync_messaging()
+        self.composer._hits = None
+        self._refresh_completions()
 
     def _lookup(self, value: str) -> tuple[Command | None, str]:
         """Split a typed line into the command it names and its argument.

@@ -13,6 +13,8 @@ import pytest
 from zettcode.harness import (
     ApprovalDecision,
     AssistantText,
+    EffortOption,
+    EffortOptions,
     HarnessUnavailable,
     OpenOptions,
     Prompt,
@@ -62,7 +64,8 @@ class Agent:
         self.reader.feed_data(b"".join(json.dumps({"jsonrpc": "2.0", **row}).encode() + b"\n" for row in frames))
 
     def settings(self):
-        choices = {"model": ("other", "picked"), "thought_level": ("low", "high"), "mode": ("default", "auto")}
+        levels = ("high", "medium", "low") if self.controls["model"] == "picked" else ("low",)
+        choices = {"model": ("other", "picked"), "thought_level": levels, "mode": ("default", "auto")}
         if self.omit_auto:
             choices["mode"] = ("default",)
         return {
@@ -103,6 +106,9 @@ class Agent:
             else:
                 assert method == "session/close"
                 result = {}
+                if self.refuse == "close-drift":
+                    self.feed(reply(row, result), update(sessionUpdate="current_mode_update", currentModeId="default"))
+                    continue
             if self.refuse == "mode-drift" and method == "session/set_config_option" and params["configId"] == "mode":
                 self.feed(reply(row, result), update(sessionUpdate="current_mode_update", currentModeId="default"))
             elif self.refuse == "default-model-update" and method == "session/set_config_option":
@@ -232,6 +238,32 @@ async def test_settings_in_order_on_new_and_exact_resume(fake):
             ("mode", "auto"),
         ]
         assert setup[-1][0] == "session/close"
+
+
+@pytest.mark.parametrize("resume", [False, True])
+@run_async
+async def test_effort_catalog_is_from_selected_model_and_confirmed_without_a_prompt(fake, resume):
+    opening, agents = fake(model="picked", effort="medium", resuming=resume, resume_handle=SID if resume else None)
+    async with opening as conversation:
+        assert conversation.resume_handle == SID
+        assert conversation.efforts == EffortOptions(
+            (EffortOption("high", "high"), EffortOption("medium", "medium"), EffortOption("low", "low")),
+            "medium",
+        )
+    (agent,) = agents
+    assert agent.setup[1][0] == ("session/resume" if resume else "session/new")
+    assert agent.setup[-1][0] == "session/close" and agent.controls["mode"] == "auto"
+    assert agent.closed and agent.queue.empty()
+
+
+@run_async
+async def test_setting_drift_during_idle_close_rejects_the_selection(fake):
+    opening, agents = fake(model="picked", effort="medium", refuse="close-drift")
+    with pytest.raises(HarnessUnavailable, match="preserve the requested settings through close"):
+        async with opening as conversation:
+            assert conversation.confirmed_effort == "medium"
+    (agent,) = agents
+    assert agent.closed and agent.queue.empty()
 
 
 @run_async

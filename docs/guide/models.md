@@ -161,7 +161,9 @@ that a provider with thinking enabled by default will disable it.
 ### External harnesses
 
 After selecting a Codex model, open `/effort`. The choices come from the model and provider in Codex's App Server
-catalog, not the native list above. An external adapter that cannot confirm an exact level does not get a picker.
+catalog, not the native list above. AGY also supports `/effort`, using the levels it reports for the selected model.
+Opening the picker on a fresh AGY session binds the chosen model and opens its vendor conversation without sending
+a message; the first turn reuses that conversation. An adapter that cannot confirm an exact level does not get a picker.
 This includes Claude Code: its model catalog lists levels, but ZettCode cannot confirm and apply them without
 adding a command to the model's conversation context.
 

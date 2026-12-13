@@ -18,6 +18,7 @@ AGY = HarnessDescriptor(
         resume=True,
         select_model=True,
         open_effort=True,
+        bound_effort=True,
         interrupt_timeout=8.0,
         foreground_approval=ApprovalCapability.ONCE,
         operator_approval=True,
