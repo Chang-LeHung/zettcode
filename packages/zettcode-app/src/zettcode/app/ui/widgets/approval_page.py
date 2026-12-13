@@ -8,7 +8,7 @@ from dataclasses import dataclass
 from zettcode._compat import StrEnum
 from zettcode.plugin_api.panels import pressed
 from zettcode.tui import MARKER, SEPARATOR, Canvas, Host, MouseAction, MouseEvent, Widget
-from zettcode.tui.render import ELLIPSIS, SHELL, Span, Style, highlight, wrap_spans
+from zettcode.tui.render import ELLIPSIS, SHELL, Span, Style, display_width, highlight, truncate, wrap_spans
 
 
 class ApprovalChoice(StrEnum):
@@ -37,17 +37,32 @@ class ApprovalChoice(StrEnum):
 
 @dataclass(frozen=True, slots=True)
 class ApprovalOption:
-    """One numbered line of the prompt.
+    """One numbered line of the prompt, in the three widths it is read at.
 
     Attributes:
         choice: Decision handed to the page's ``on_choice`` callback.
         key: Key that triggers this row without moving the selection first.
         label: Sentence drawn after the number and before the key hint.
+        brief: The same row when the sentence does not fit: it keeps what the row
+            does to later commands, because that is what tells the ``s`` and ``a``
+            rows apart, and starts with the mode so a further cut keeps it.
+        short: The mode alone, for a panel with no room for the brief form.
     """
 
     choice: ApprovalChoice
     key: str
     label: str
+    brief: str
+    short: str
+
+    def words(self, tier: int) -> str:
+        """Return this row's wording at one of the three widths the panel chooses between.
+
+        Args:
+            tier: ``0`` the sentence, ``1`` the brief form that keeps what the row
+                does to later commands, ``2`` the mode alone.
+        """
+        return (self.label, self.brief, self.short)[max(0, min(2, tier))]
 
 
 #: How a key name is spelled in a hint; Escape is the one that shortens.
@@ -79,7 +94,12 @@ class ApprovalPage(Widget):
     The panel answers the question the agent is blocked on, so it names every
     option and its key instead of relying on the list conventions alone; the
     arrows and Enter still work, and the digits pick a row outright. Escape
-    takes the ``Abort`` row.
+    takes the ``Abort`` row. When the sentences do not all fit, every row swaps
+    for the brief form that keeps the key: at 56 columns the ``s`` and ``a`` rows
+    read ``Sandbox; no more asks (s)`` and ``Full access; no more asks (a)``. With
+    less room again they keep the mode alone — ``Run sandboxed (s)``, ``Full
+    access (a)`` — so a narrow panel never reduces two rows to the same words,
+    and the keys are the last thing to go, since they are how a row is answered.
 
     It owns no fill colour: the page clears its rectangle and paints text
     straight onto the terminal's own background, with the surrounding border as
@@ -136,14 +156,51 @@ class ApprovalPage(Widget):
 
         A row the runtime cannot honour (``Always`` without storage) or that would
         move the level to where it already is (``safe`` at ``safe``) is left out.
+        Each row also carries its own short form, and the ``s`` and ``a`` ones
+        start with what they do to later commands, because that is the only thing
+        that tells them apart.
         """
-        options = [ApprovalOption(ApprovalChoice.RUN, "y", "Yes, proceed")]
+        options = [
+            ApprovalOption(ApprovalChoice.RUN, "y", "Yes, proceed", "Proceed", "Proceed"),
+        ]
         if remember_supported:
-            options.append(ApprovalOption(ApprovalChoice.ALWAYS, "p", "Yes, and don't ask again for this command"))
+            options.append(
+                ApprovalOption(
+                    ApprovalChoice.ALWAYS,
+                    "p",
+                    "Yes, and don't ask again for this command",
+                    "Always this command",
+                    "Always this command",
+                )
+            )
         if permission == "ask":
-            options.append(ApprovalOption(ApprovalChoice.RUN_SAFE, "s", "Yes, and stop asking; run commands sandboxed"))
-        options.append(ApprovalOption(ApprovalChoice.RUN_AUTO, "a", "Yes, and stop asking; full access, no sandbox"))
-        options.append(ApprovalOption(ApprovalChoice.ABORT, "escape", "No, and say what to do differently"))
+            options.append(
+                ApprovalOption(
+                    ApprovalChoice.RUN_SAFE,
+                    "s",
+                    "Yes, and stop asking; run commands sandboxed",
+                    "Sandbox; no more asks",
+                    "Run sandboxed",
+                )
+            )
+        options.append(
+            ApprovalOption(
+                ApprovalChoice.RUN_AUTO,
+                "a",
+                "Yes, and stop asking; full access, no sandbox",
+                "Full access; no more asks",
+                "Full access",
+            )
+        )
+        options.append(
+            ApprovalOption(
+                ApprovalChoice.ABORT,
+                "escape",
+                "No, and say what to do differently",
+                "No, say what to do",
+                "No, say what to do",
+            )
+        )
         return tuple(options)
 
     @property
@@ -245,8 +302,30 @@ class ApprovalPage(Widget):
         if self.work_dir:
             canvas.draw_text(x, top, f"in {self.work_dir}", hint, max_width=room)
             top += 1
+        tier = self._row_tier(room)
         for index, option in enumerate(self.options):
-            self._render_option(canvas, top + index, index, option)
+            self._render_option(canvas, top + index, index, option, tier=tier)
+
+    def _row_tier(self, room: int) -> int:
+        """Return the widest wording every row fits in.
+
+        The rows are read as one set: one clipped row beside four spelled-out
+        ones reads as odd rather than as short, so the panel picks a width for
+        all of them — the sentences, or the brief form that still says what each
+        row does to later commands, or the mode alone.
+        """
+        for tier in range(3):
+            if all(
+                display_width(f"{MARKER} {index}. {option.words(tier)}{self._hint(option)}") <= room
+                for index, option in enumerate(self.options, 1)
+            ):
+                return tier
+        return 2
+
+    @staticmethod
+    def _hint(option: ApprovalOption) -> str:
+        """Return the key hint drawn after one row's label."""
+        return f" ({_KEY_HINTS.get(option.key, option.key)})"
 
     def _command_rows(self, width: int) -> list[tuple[Span, ...]]:
         """Return the highlighted command, wrapped and cut to the rows that fit.
@@ -267,8 +346,18 @@ class ApprovalPage(Widget):
             return rows
         return [*rows[: max(0, budget - 1)], (indent, Span(ELLIPSIS, Style(foreground=self.theme.muted)))]
 
-    def _render_option(self, canvas: Canvas, y: int, index: int, option: ApprovalOption) -> None:
-        """Draw one numbered row, banding the highlighted one."""
+    def _render_option(self, canvas: Canvas, y: int, index: int, option: ApprovalOption, *, tier: int = 0) -> None:
+        """Draw one numbered row, banding the highlighted one.
+
+        Args:
+            canvas: Surface to paint on.
+            y: Row the option starts on.
+            index: Zero-based position, drawn as the row's number.
+            option: The row to draw.
+            tier: Which of the option's three wordings to use, chosen for the
+                whole set by :meth:`_row_tier`. The key hint is paid for first
+                either way: it is how the row is answered.
+        """
         if y >= self.rect.bottom - 1:
             return
         theme = self.theme
@@ -279,6 +368,11 @@ class ApprovalPage(Widget):
         else:
             style = Style(foreground=theme.text)
         marker = f"{MARKER} " if selected else "  "
-        hint = f" ({_KEY_HINTS.get(option.key, option.key)})"
-        text = f"{index + 1}. {option.label}{hint}"
-        canvas.draw_text(self.rect.x + 2, y, marker + text, style, max_width=max(0, self.rect.width - 4))
+        hint = self._hint(option)
+        room = max(0, self.rect.width - 4)
+        lead = f"{marker}{index + 1}. "
+        budget = room - display_width(lead) - display_width(hint)
+        label = option.words(tier)
+        if display_width(label) > budget:
+            label = truncate(label, budget)
+        canvas.draw_text(self.rect.x + 2, y, f"{lead}{label}{hint}", style, max_width=room)

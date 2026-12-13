@@ -660,7 +660,11 @@ name their keys — run once (``y``), always allow this command (``p``, only whe
 the runtime can remember one), stop asking for read-only commands (``s``, only
 while the level is ``ask``), stop asking for any command (``a``), or abort
 (``esc``). Arrows, Enter, the number keys, and clicks all pick a row, and Escape
-aborts.
+aborts. When the sentences do not fit, every row swaps to the brief form it
+carries — ``Sandbox; no more asks``, ``Full access; no more asks`` — and with
+less room again to the mode alone, ``Run sandboxed`` / ``Full access``. The set
+abbreviates together, the words that tell ``s`` from ``a`` stay, and the keys
+stay last, because a row's key is how it is answered.
 
 The ``s`` and ``a`` rows are the ``/permission`` ladder seen from one command, and
 they are the same change: both go through ``change_permission``, so the level,
@@ -724,7 +728,17 @@ which hands the page back to the terminal and keeps the shell blending into the
 profile it was started in.
 
 `app/ui/app.py` assembles the header, transcript, composer, and status line,
-and owns the keymap, the slash commands, the approval panel, and the toasts.
+and owns the keymap, the slash commands, the approval panel, and the toasts. A
+toast is a paint-only layer: it keeps the frame loop alive for its countdown and
+lets keys fall through, so a panel's keys keep arriving while its frame sits over
+them. `notify` therefore stands the toast on the top edge of an open approval
+panel rather than over the rows a decision is taken on — resolved on every
+layout, since a resize moves that edge — the panel credits no scope row while
+anything paints over it and takes no positive answer until the cover is gone,
+and `Ctrl-C` finds the top *interactive* screen rather than the top layer, which
+is what keeps it denying through the foreground panel and lets an Inbox review
+back out of the same layer without sending anything. Esc in the Inbox takes that
+same path; only an answer still requires the review to be the physical top.
 `TranscriptView` lets `ScrollView` select and copy both headers and bodies. An
 unmodified stationary primary click on any nonblank row of a foldable entry toggles
 it on release. It retains the original entry identity through streaming and automatic

@@ -204,10 +204,10 @@ settings, can run without a ZettCode prompt. ZettCode only presents supported wo
 escalations. The SDK requires a decision rather than forwarding unresolved requests to a native prompt, so other
 escalations and requests without a presenter are denied.
 
-The full-screen panel shows the action and its scope. **Deny** is selected by default, `Esc` and `Ctrl+C` deny, and
-**Allow once** approves only the displayed action without changing permission rules. Use `PgUp` and `PgDn` to review
-long requests; every part must be shown before you can approve. A request is denied if another interactive panel is
-open when it arrives or if no decision is made within 60 seconds.
+The panel sits at the bottom of the screen, over the conversation, and shows the action and its scope. **Deny** is
+selected by default, `Esc` and `Ctrl+C` deny, and **Allow once** approves only the displayed action without changing
+permission rules. Use `PgUp` and `PgDn` to review long requests; every part must be shown before you can approve. A
+request is denied if another interactive panel is open when it arrives or if no decision is made within 60 seconds.
 
 **Full access** is offered only by an adapter that supports it; Claude Code does not offer it today. It requires
 separate confirmation, applies to the current connection, and is never carried over on resume.

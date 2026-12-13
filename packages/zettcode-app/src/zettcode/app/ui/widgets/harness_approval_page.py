@@ -2,18 +2,85 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from unicodedata import category
 
 from zettcode.harness import ApprovalCapability, ApprovalDecision, ApprovalRequest
 from zettcode.plugin_api.panels import pressed
-from zettcode.tui import AnyEvent, Canvas, Host, KeyEvent, ListItem, ListPage, Rect
+from zettcode.tui import (
+    Anchor,
+    AnyEvent,
+    Canvas,
+    Host,
+    KeyEvent,
+    ListItem,
+    ListPage,
+    Overlay,
+    OverlaySlot,
+    Rect,
+    Screen,
+    walk,
+)
+from zettcode.tui.core.geometry import Constraints, Size
 from zettcode.tui.render import Style, display_width, wrap_columns
 
 _DENY = ListItem(ApprovalDecision.DENY, "Deny")
 _ONCE = ListItem(ApprovalDecision.ALLOW_ONCE, "Allow once")
 _FULL = ListItem(ApprovalDecision.FULL, "Full access…", danger=True)
 _CONFIRM = ListItem(ApprovalDecision.FULL, "Confirm Full access", danger=True)
+
+#: Rows the panel spends on everything but its scope and its choices: the blank
+#: row and the title above the scope, the row under it that says where in the
+#: scope the reader is, and the footer.
+CHROME_ROWS = 4
+#: The rows the shell keeps above the conversation — the header and the rule under
+#: it. The panel leaves them uncovered too, but they are not conversation, so it
+#: has to pay for them before it counts the rows the reader may keep watching.
+SHELL_ROWS = 2
+#: Rows of the conversation left in view above the panel, at most: the review is
+#: read over the transcript it interrupted, never on a page of its own.
+KEEP_ROWS = 8
+#: The least conversation a panel leaves, unless the terminal cannot spare it.
+KEEP_ROWS_MIN = 3
+
+
+class _Panel(Overlay):
+    """A bottom panel that still answers Ctrl-C for the page inside it.
+
+    The shell interrupts whatever screen is on top, and once the page is
+    anchored that is this overlay: without the forward, ``Ctrl-C`` would close
+    the layer and leave an escalation neither approved nor denied.
+    """
+
+    def interrupt(self) -> bool:
+        """Stop what the anchored page is doing, as the page on its own would."""
+        return any(slot.widget.interrupt() for slot in self.slots)
+
+
+def painted_over(screens: Iterable[Screen], screen: Screen, rect: Rect) -> bool:
+    """Return whether something above ``screen`` paints over ``rect``.
+
+    What the answer protects is the last thing the panel says: the rows the
+    decision is taken on. An interactive layer above it owns the screen outright;
+    a paint-only one — the toast — lets keys fall through to what it covers, and
+    then counts only where its leaves actually paint, which is why a notice that
+    stands above the panel leaves the panel answerable.
+
+    Args:
+        screens: The screen stack, oldest first.
+        screen: The layer this page is drawn in.
+        rect: The page's rectangle.
+    """
+    layers = list(screens)
+    if screen not in layers:
+        return True
+    for layer in layers[layers.index(screen) + 1 :]:
+        if layer.interactive:
+            return True
+        leaves = (widget for widget in walk(layer.widget) if not widget.children and not widget.rect.empty)
+        if any(not leaf.rect.intersection(rect).empty for leaf in leaves):
+            return True
+    return False
 
 
 def _literal(text: str) -> str:
@@ -25,7 +92,39 @@ def _literal(text: str) -> str:
 
 
 class HarnessApprovalPage(ListPage):
-    """A deny-first picker. Every scope row must be painted before approving."""
+    """A deny-first picker over the conversation. Every scope row must be painted before approving.
+
+    Shape, anchored to the bottom edge the way the question panel is::
+
+        the conversation, still readable   <- whatever the panel does not cover
+
+        AGY · Approve escalation?
+        Action: edit one file
+        ...                                <- the scope, wrapped to the panel
+        1–6/24 · PgUp/PgDn · Read all to allow
+          \u25b8 Deny
+            Allow once
+        \u2191/\u2193 choose · Enter select · Esc deny
+
+    The page asks for the rows its scope takes and gives back the ones the shell
+    and the conversation above it keep (:meth:`measure`): the header and the rule
+    are not the panel's to cover, and at least three rows of the transcript stay
+    visible whenever the terminal can spare them, so a long scope scrolls inside
+    a compact panel instead of covering the screen it interrupts. Nothing about
+    the gate depends on that size: a row is reviewed only once it was painted,
+    ``PgUp``/``PgDn`` cannot run ahead of the painted part, and a rewrap or the
+    Full confirmation starts the review again.
+
+    A narrow panel shortens its footer and its status row to the smallest form
+    that still names the keys and the gate, and puts ``Approve escalation?`` ahead
+    of a clipped vendor label, so the half that says a decision is being asked for
+    survives the cut.
+
+    ``occluded`` is the shell's answer to "is anything painting over this panel":
+    a toast is paint-only, so its frame can cover the choice rows while the keys
+    still arrive here, and a covered panel takes no positive answer until it is
+    back on top. Deny needs no such wait.
+    """
 
     def __init__(
         self,
@@ -38,12 +137,15 @@ class HarnessApprovalPage(ListPage):
         source_fields: tuple[str, ...] = (),
         on_back: Callable[[], None] | None = None,
         formatted_details: bool = False,
+        occluded: Callable[[], bool] | None = None,
     ) -> None:
         self.on_answer = on_answer
+        self._occluded = occluded
         self._on_cancel = on_back if on_back is not None else self._deny
         self._escape_hint = "Esc back" if on_back is not None else "Esc deny"
         self._deny_on_unmount = deny_on_unmount
-        self.title_review = f"{_literal(harness)} · Approve escalation?"
+        self.vendor = _literal(harness)
+        self.title_review = f"{self.vendor} · Approve escalation?"
         self.fields = [_literal(field) for field in source_fields]
         self.fields.append(f"Action: {_literal(request.action)}")
         lines = request.details.split("\n")
@@ -57,6 +159,7 @@ class HarnessApprovalPage(ListPage):
         if request.reason is not None:
             self.fields.append(f"Reason: {_literal(request.reason)}")
         self.confirming = False
+        self.expired = False
         self.ready = False
         self._painted_choices = False
         self.rows: list[str] = []
@@ -84,18 +187,23 @@ class HarnessApprovalPage(ListPage):
             return
         if item is _DENY:
             self._deny()
-        elif not self.ready:
+        elif not self.ready or self._covered():
+            # A paint-only layer — a toast — can sit over the choice rows while
+            # the keys still arrive here, so a positive answer waits until the row
+            # it would confirm is on screen again. Deny needs no such wait.
             return
         elif not self.confirming and item is _ONCE:
             self.on_answer(ApprovalDecision.ALLOW_ONCE)
         elif not self.confirming and item is _FULL and _FULL in self.list.items:
             self.confirming = True
             self._reset_review()  # The separate confirmation must also be shown in full.
-            self.title = "Confirm Full access?"
             self.list.set_items([_DENY, _CONFIRM])
-            self.footer = "Select Full, then press Shift-F · Esc deny"
             if self.app is not None:
                 self.app.request_layout()
+
+    def _covered(self) -> bool:
+        """Return whether something is painting over this panel right now."""
+        return self._occluded is not None and self._occluded()
 
     def capture_event(self, event: AnyEvent, host: Host) -> bool:
         if isinstance(event, KeyEvent) and event.key in ("page_up", "page_down"):
@@ -108,7 +216,7 @@ class HarnessApprovalPage(ListPage):
                 host.invalidate()
             return True
         if self.confirming and pressed(event) == "F":
-            if self.ready and self.list.current is _CONFIRM and not event.meta:
+            if self.ready and self.list.current is _CONFIRM and not event.meta and not self._covered():
                 self.on_answer(ApprovalDecision.FULL)
             return True
         return super().capture_event(event, host)
@@ -124,16 +232,103 @@ class HarnessApprovalPage(ListPage):
     def expire(self) -> None:
         """Withdraw the choices and details when the live request is no longer available."""
         self.ready = False
-        self.title = "Approval no longer pending"
+        self.expired = True
         self.fields.clear()
-        self.footer = "Esc back to inbox"
         self.list.set_items([])
         if self.app is not None:
             self.app.request_layout()
 
+    def panel(self) -> Overlay:
+        """Anchor to the bottom edge, leaving the conversation above it in view."""
+        return _Panel([OverlaySlot(self, Anchor(horizontal="stretch", vertical="end"))])
+
     def _reset_review(self) -> None:
         self.ready = False
         self._offset = self._reviewed = self._width = 0
+
+    def _scope_rows(self, width: int) -> list[str]:
+        """Return the scope wrapped to a panel ``width`` columns wide."""
+        room = max(1, width - 4)
+        warning = (
+            [
+                "Full access for this and all future actions on this connection.",
+                "No sandbox or further approvals. Never carried on resume.",
+            ]
+            if self.confirming
+            else []
+        )
+        return [row for line in (*warning, *self.fields) for row in wrap_columns(line, room)]
+
+    def _footer_rows(self, *, scrolling: bool) -> tuple[str, str]:
+        """Return the hint on the bottom row, and the short form for a narrow panel.
+
+        Args:
+            scrolling: Whether the scope is longer than the rows the panel can
+                show, so the short form has to keep the paging keys as well.
+        """
+        if self.expired:
+            return ("Esc back to inbox", "Esc back")
+        if self.confirming:
+            return (
+                f"Select Full, then press Shift-F · {self._escape_hint}",
+                f"Select Full · Shift-F · {self._escape_hint}",
+            )
+        paging = "PgUp/PgDn · " if scrolling else ""
+        return (
+            f"↑/↓ choose · Enter select · {self._escape_hint}",
+            f"↑↓ Enter · {paging}{self._escape_hint}",
+        )
+
+    def _status_row(self, start: int, end: int, room: int) -> str:
+        """Return the row that says where in the scope the reader is and what is left.
+
+        A narrow panel keeps the gate and then the paging keys, in that order:
+        ``Read all to allow`` is the one fact that must not be the part that got
+        cut, and the keys are also on the footer.
+        """
+        rows = f"{start}–{end}/{len(self.rows)}"
+        left = self._reviewed < len(self.rows)
+        for status in (
+            f"{rows} · PgUp/PgDn" + (" · Read all to allow" if left else ""),
+            f"{rows} · PgUp/PgDn" + (" · Read all" if left else ""),
+            f"{rows}" + (" · Read all" if left else ""),
+        ):
+            if display_width(status) <= room:
+                return status
+        return rows
+
+    def _title(self, room: int) -> str:
+        """Return the heading, with the fixed part first when the vendor label does not fit.
+
+        A narrow panel puts ``Approve escalation?`` ahead of a clipped vendor
+        label: that half is what says a decision is being asked for, so it is the
+        half that has to survive the cut.
+        """
+        if self.expired:
+            return "Approval no longer pending"
+        if self.confirming:
+            return "Confirm Full access?"
+        if display_width(self.title_review) <= room:
+            return self.title_review
+        return f"Approve escalation? · {self.vendor}"
+
+    def measure(self, constraints: Constraints) -> Size:
+        """Ask for the rows the scope takes, less the ones the shell and the conversation keep.
+
+        The panel grows with the scope up to the room left above it, so a long
+        review scrolls inside a compact panel rather than covering the screen it
+        interrupts. Above it stay the shell's header and rule, and then as much of
+        the conversation as the terminal can spare — never so much that the panel
+        cannot show a single scope row.
+        """
+        width = constraints.max_width or 80
+        items = len(self.list.items)
+        height = CHROME_ROWS + items + len(self._scope_rows(width))
+        if (available := constraints.max_height) is not None:
+            keep = SHELL_ROWS + min(KEEP_ROWS, max(KEEP_ROWS_MIN, available // 4))
+            keep = min(keep, max(SHELL_ROWS, available - (CHROME_ROWS + items + 1)))
+            height = min(height, available - keep)
+        return constraints.constrain(Size(width, height))
 
     def layout(self, rect: Rect) -> None:
         super().layout(rect)
@@ -141,25 +336,21 @@ class HarnessApprovalPage(ListPage):
         self._painted_choices = False
         self._visible = 0
         self.list.layout(Rect(rect.x, rect.y, 0, 0))
-        if not self.list.items:
-            return
-        room = rect.width - 4
-        available = rect.height - 5 - len(self.list.items)
-        if available < 1 or room < max(display_width(self.title), display_width(self.footer)):
-            self._reset_review()
-            return
-        if room != self._width:
+        room = max(0, rect.width - 4)
+        available = rect.height - CHROME_ROWS - len(self.list.items)
+        if self.list.items and room != self._width:
             self._reset_review()
             self._width = room
-            warning = (
-                [
-                    "Full access for this and all future actions on this connection.",
-                    "No sandbox or further approvals. Never carried on resume.",
-                ]
-                if self.confirming
-                else []
-            )
-            self.rows = [row for line in (*warning, *self.fields) for row in wrap_columns(line, room)]
+            self.rows = self._scope_rows(rect.width)
+        scrolling = bool(self.list.items) and 1 <= available < len(self.rows)
+        full, compact = self._footer_rows(scrolling=scrolling)
+        self.title = self._title(room)
+        self.footer = full if display_width(full) <= room else compact
+        if not self.list.items:
+            return
+        if available < 1 or room < display_width(self.footer):
+            self._reset_review()
+            return
         self._visible = min(available, len(self.rows))
         self._offset = min(self._offset, len(self.rows) - self._visible)
         self.list.layout(Rect(rect.x + 2, rect.y + 3 + self._visible, room, len(self.list.items)))
@@ -173,14 +364,17 @@ class HarnessApprovalPage(ListPage):
         if self._visible:
             for index, row in enumerate(self.rows[self._offset : end]):
                 canvas.draw_text(x, y + index, row, style, max_width=room)
-            if self._offset <= self._reviewed:
+            # Rows painted under something else were not shown to anyone, so they
+            # are not reviewed: a scope a toast covers stays unread, whatever the
+            # window did while it was there.
+            covered = self._covered()
+            if not covered and self._offset <= self._reviewed:
                 self._reviewed = max(self._reviewed, end)
             if self._visible < len(self.rows):
-                status = f"{self._offset + 1}–{end}/{len(self.rows)} · PgUp/PgDn"
-                if self._reviewed < len(self.rows):
-                    status += " · Read all to allow"
-                canvas.draw_text(x, y + self._visible, status, style, max_width=room)
+                canvas.draw_text(
+                    x, y + self._visible, self._status_row(self._offset + 1, end, room), style, max_width=room
+                )
             self._painted_choices = True
-            self.ready = self._reviewed == len(self.rows)
+            self.ready = not covered and self._reviewed == len(self.rows)
         elif self.list.items and y < self.rect.bottom - 1:
             canvas.draw_text(x, y, f"Resize to review · {self._escape_hint}", style, max_width=room)

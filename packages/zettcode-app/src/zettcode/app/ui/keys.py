@@ -464,8 +464,12 @@ class KeysMixin(ShellState):
             self._cancel_ask(self._asks[0])
             host.invalidate()
             return True
-        if self.app.screens.top.name == PAGE_SCREEN:
-            if self.app.screens.top.widget.interrupt():
+        # The page, not the layer that happens to paint last: a toast is paint-only
+        # and sits above a panel without taking input, so reading `top` here sent
+        # Ctrl-C over an open approval to the generic stop path instead of denying.
+        page = next((layer for layer in reversed(self.app.screens) if layer.interactive), None)
+        if page is not None and page.name == PAGE_SCREEN:
+            if page.widget.interrupt():
                 host.invalidate()
                 return True
             self.close_page()
