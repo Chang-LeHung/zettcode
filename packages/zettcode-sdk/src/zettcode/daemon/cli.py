@@ -476,7 +476,7 @@ def _short(value: float, unit: str) -> str:
 
 def _context_cell(state: State) -> str:
     """Return how full the context was, of what window and as a share of it, when the daemon recorded both."""
-    if not state.context_tokens:
+    if state.context_tokens is None:
         return "-"
     if not state.context_window or state.context_tokens >= state.context_window:
         # At or past the window this is not a share of it: the shell refuses such a figure for the same reason.

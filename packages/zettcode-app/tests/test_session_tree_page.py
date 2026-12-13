@@ -286,6 +286,28 @@ def test_columns_and_details_show_only_available_metadata_and_keep_cursor():
     assert "Model:" not in terminal.text() and "Context:" not in terminal.text()
 
 
+def test_tree_details_label_vendor_cache_scope_without_inventing_call_coverage():
+    for harness, cache, coverage in (
+        (
+            "codex",
+            SessionCache(0, 100, scope="thread"),
+            "0.0% (vendor thread totals; call coverage not reported)",
+        ),
+        (
+            "claude-code",
+            SessionCache(25, 100, 1, 2, scope="turn"),
+            "25.0% (1/2 tracked vendor turns measured; incomplete history)",
+        ),
+    ):
+        _, terminal = _panel(
+            [_session("vendor", harness=harness, telemetry=TreeTelemetry(session_cache=cache))], width=110
+        )
+        assert terminal.write("i")
+        details = terminal.text()
+        assert f"Session cache hit: {coverage}" in details
+        assert "calls measured" not in details
+
+
 def test_local_only_view_explains_roster_failure_without_claiming_history_is_offline():
     _, terminal = _panel(
         [_session("old", active=False, title="Saved history")],

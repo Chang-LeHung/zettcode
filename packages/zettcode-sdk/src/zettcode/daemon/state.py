@@ -229,11 +229,9 @@ class State:
                 if not isinstance(request, dict):
                     return None
                 data["title_update"] = TitleUpdate(**request)
-            data["session_cache"] = (
-                SessionCache.from_wire(data.get("session_cache"))
-                if data.get("harness", HARNESS_ZETTCODE) == HARNESS_ZETTCODE
-                else None
-            )
+            cache = SessionCache.from_wire(data.get("session_cache"))
+            native = data.get("harness", HARNESS_ZETTCODE) == HARNESS_ZETTCODE
+            data["session_cache"] = cache if cache is not None and (cache.scope == "call") == native else None
             state = cls(**{key: value for key, value in data.items() if key in known})
             if type(state.live_title) is not bool or not isinstance(state.permission_revision, str):
                 return None
@@ -301,7 +299,10 @@ class State:
         """Write this state into ``folder`` atomically, so a reader never sees half of it."""
         folder.mkdir(parents=True, exist_ok=True)
         temporary = folder / f".state.{os.getpid()}.tmp"
-        temporary.write_text(json.dumps(asdict(self), indent=2) + "\n", encoding="utf-8")
+        data = asdict(self)
+        if self.session_cache is not None:
+            data["session_cache"] = self.session_cache.to_wire()
+        temporary.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
         os.replace(temporary, folder / STATE_FILE)
 
 

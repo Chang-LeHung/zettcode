@@ -122,9 +122,15 @@ def _detail_body(row: TreeRow, *, local_only: bool) -> str:
     elif telemetry.context_window is not None:
         fields.append(("Context window", f"{telemetry.context_window:,} tokens"))
     if (cache := telemetry.session_cache) is not None and (rate := cache.rate) is not None:
-        fields.append(
-            ("Session cache hit", f"{rate:.1%} ({cache.measured_calls}/{cache.observed_calls} calls measured)")
-        )
+        if cache.scope == "thread":
+            coverage = "vendor thread totals; call coverage not reported"
+        elif cache.scope == "turn":
+            coverage = f"{cache.measured_calls}/{cache.observed_calls} tracked vendor turns measured"
+            if not cache.from_start:
+                coverage += "; incomplete history"
+        else:
+            coverage = f"{cache.measured_calls}/{cache.observed_calls} calls measured"
+        fields.append(("Session cache hit", f"{rate:.1%} ({coverage})"))
     # Literal values: a title or path is not Markdown, and should not elide its end.
     return "\n".join(f"{label}: {_literal(value)}" for label, value in fields if value)
 

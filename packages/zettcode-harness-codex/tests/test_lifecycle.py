@@ -20,6 +20,7 @@ from zettcode.harness import (
     ToolOutcome,
     ToolResult,
     TurnEnd,
+    TurnTelemetry,
 )
 from zettcode.harness_codex.lifecycle import CodexHarness
 
@@ -176,7 +177,7 @@ for line in sys.stdin:
             assert mode in ("mcp-start", "mcp-resume"), request
             assert mcp_override == 'mcp_servers={"mcp.user"={enabled=false}}', mcp_override
         resuming = mode in ("resume", "missing", "wrong-id", "mcp-resume", "tools-resume", "legacy-resume",
-                            "effort-resume", "effort-coerced", "effort-alternate")
+                            "effort-resume", "effort-coerced", "effort-alternate", "telemetry-resume")
         provider = "alternate" if mode == "effort-alternate" else "openai"
         assert method == ("thread/resume" if resuming else "thread/start"), request
         expected = {"cwd": cwd, "sandbox": "read-only", "approvalPolicy": "never", "approvalsReviewer": "user",
@@ -267,6 +268,31 @@ for line in sys.stdin:
             completed("completed")
         elif mode in ("command-items", "command-failed-turn", "tools-commands"):
             completed("failed" if mode == "command-failed-turn" else "completed", items=command_items())
+        elif mode in ("telemetry", "telemetry-overflow", "telemetry-resume"):
+            def tokens(sent, cached, made):
+                return {"inputTokens": sent, "cachedInputTokens": cached, "outputTokens": made,
+                        "reasoningOutputTokens": 0, "totalTokens": sent + made}
+            last, total = tokens(75, 0, 25), tokens(600, 0, 100)
+            overflow = mode == "telemetry-overflow" and turn_number == 2
+            if overflow:
+                # Prior total can exceed the window; Codex then writes zero as the synthetic last delta.
+                last, total = tokens(0, 0, 0), dict(tokens(0, 0, 0), totalTokens=1000)
+            elif mode == "telemetry-overflow":
+                total = tokens(1200, 0, 100)
+            elif mode == "telemetry-resume" and turn_number == 2:
+                total = tokens(700, 25, 125)  # Spending-only update, with the previous occupancy.
+            elif mode == "telemetry-resume" and turn_number == 3:
+                last, total = tokens(105, 15, 25), tokens(805, 40, 150)
+            for tid, last, total, window in (
+                ("wrong-turn", tokens(55, 55, 1), tokens(55, 55, 1), 10),
+                (turn_id, last, total, 1000),
+            ):
+                emit({"method": "thread/tokenUsage/updated", "params": {"threadId": thread_id, "turnId": tid,
+                      "tokenUsage": {"last": last, "total": total, "modelContextWindow": window}}})
+            if overflow:
+                emit({"method": "error", "params": {"threadId": thread_id, "turnId": turn_id, "willRetry": False,
+                      "error": {"message": "overflow", "codexErrorInfo": "contextWindowExceeded"}}})
+            completed("failed" if overflow else "completed")
         elif mode == "item-text":
             for item_id, text in (("message", "mock answer"), ("extra", "second message")):
                 emit({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id,
@@ -334,7 +360,8 @@ async def test_effort_uses_selected_model_catalog_and_exact_same_thread_ack(open
     async with _FakeServerHarness("effort-initial").open(first) as conversation:
         assert conversation.confirmed_effort == "low"
         handle = conversation.resume_handle
-        assert [event async for event in conversation.turn(Prompt("mock prompt"))][-1] == TurnEnd("mock answer")
+        end = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
+        assert end == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model", conversation.confirmed_effort))
     resumed = replace(opening, resuming=True, has_turns=True, resume_handle=handle, effort="high")
     with pytest.raises(HarnessUnavailable, match="did not confirm"):
         await _FakeServerHarness("effort-coerced").effort_options(resumed)
@@ -345,7 +372,8 @@ async def test_effort_uses_selected_model_catalog_and_exact_same_thread_ack(open
     assert (await adapter.effort_options(resumed)).current == "high"
     async with adapter.open(resumed) as conversation:
         assert conversation.resume_handle == handle and conversation.confirmed_effort == "high"
-        assert [event async for event in conversation.turn(Prompt("mock prompt"))][-1] == TurnEnd("mock answer")
+        end = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
+        assert end == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model", conversation.confirmed_effort))
 
 
 @pytest.mark.parametrize("source", ["environment", "file", "tilde-home", "empty-home", "non-utf8-codex-home"])
@@ -398,9 +426,59 @@ async def test_lifecycle_uses_exact_policy_and_correlated_turns(opening, mode):
                     events.append(event)
                     if isinstance(event, AssistantText) and mode == "resume":
                         await asyncio.gather(conversation.interrupt(), conversation.interrupt())
-                assert events == [AssistantText("mock answer"), TurnEnd("mock answer", interrupted=mode == "resume")]
+                interrupted = mode == "resume"
+                telemetry = None if interrupted else TurnTelemetry("opening-model")
+                assert events == [
+                    AssistantText("mock answer"),
+                    TurnEnd("mock answer", interrupted=interrupted, telemetry=telemetry),
+                ]
 
     await asyncio.wait_for(exercise(), 10)
+
+
+async def test_telemetry_uses_callback_for_the_exact_turn_and_keeps_totals_separate(opening):
+    async with _FakeServerHarness("telemetry").open(opening) as conversation:
+        assert conversation.confirmed_model == "opening-model"
+        end = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
+        assert end.telemetry == TurnTelemetry(
+            "opening-model",
+            context_tokens=100,
+            context_window=1000,
+            input_tokens=600,
+            cached_input_tokens=0,
+            output_tokens=100,
+            thread_totals=True,
+        )
+        # Codex can attach the same occupied context to a new turn when the backend sent no usage.
+        repeated = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
+        assert repeated.telemetry == replace(end.telemetry, context_tokens=None, context_window=None)
+
+
+async def test_resumed_thread_uses_first_snapshot_as_baseline_not_fresh_context(opening):
+    options = replace(opening, resuming=True, has_turns=True, resume_handle="vendor-thread")
+    async with _FakeServerHarness("telemetry-resume").open(options) as conversation:
+        first = [event async for event in conversation.turn(Prompt("mock prompt"))][-1].telemetry
+        assert first.context_tokens is None and first.context_window is None
+        assert first.input_tokens == 600
+        spending_only = [event async for event in conversation.turn(Prompt("mock prompt"))][-1].telemetry
+        assert spending_only.context_tokens is None and spending_only.context_window is None
+        assert spending_only.input_tokens == 700 and spending_only.cached_input_tokens == 25
+        subsequent = [event async for event in conversation.turn(Prompt("mock prompt"))][-1].telemetry
+        assert (subsequent.context_tokens, subsequent.context_window) == (130, 1000)
+        assert subsequent.cached_input_tokens == 40
+
+
+async def test_failed_overflow_invalidates_an_existing_thread_snapshot(opening):
+    async with _FakeServerHarness("telemetry-overflow").open(opening) as conversation:
+        first = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
+        assert first.telemetry.input_tokens == 1200
+        end = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
+        assert end == TurnEnd(
+            error="Codex reported a failed turn",
+            error_kind="unknown",
+            conversation_closed=True,
+            telemetry=TurnTelemetry(thread_totals=True),
+        )
 
 
 @pytest.mark.parametrize(
@@ -488,7 +566,7 @@ async def test_completed_items_supply_missing_text_without_repeating_deltas(open
             assert [event async for event in conversation.turn(Prompt("mock prompt"))] == [
                 AssistantText("mock answer"),
                 AssistantText("second message"),
-                TurnEnd("mock answersecond message"),
+                TurnEnd("mock answersecond message", telemetry=TurnTelemetry("opening-model")),
             ]
 
     await asyncio.wait_for(exercise(), 10)
@@ -545,7 +623,7 @@ async def test_native_command_items_are_observed_once_without_dispatch(opening, 
     if mode == "command-failed-turn":
         expected.append(TurnEnd(error="Codex reported a failed turn", error_kind="unknown", conversation_closed=True))
     else:
-        expected.append(TurnEnd("mock answer"))
+        expected.append(TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model")))
     assert events == expected
 
 
@@ -593,7 +671,7 @@ async def test_daemon_tools_are_exactly_scoped_and_not_replayed(opening, mode):
             ToolCall("call-1", "send_message", args),
             ToolOutcome("call-1", "accepted"),
         ]
-    assert events[-1] == TurnEnd("mock answer")
+    assert events[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
 
 
 async def test_malformed_tool_envelope_never_dispatches(opening):
@@ -642,7 +720,7 @@ async def test_refuses_images_before_submitting_a_turn(opening):
                 await anext(conversation.turn(Prompt("mock prompt", (Image("image/png", ""),))))
             assert [event async for event in conversation.turn(Prompt("mock prompt"))] == [
                 AssistantText("mock answer"),
-                TurnEnd("mock answer"),
+                TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model")),
             ]
 
     await asyncio.wait_for(exercise(), 10)

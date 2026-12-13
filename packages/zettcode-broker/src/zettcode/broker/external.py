@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any, TypeAlias
 
 from zettcode.modes import MODE_FOLLOWUP, MODE_STEER
-from zettcode.wire import HARNESS_ZETTCODE
+from zettcode.wire import HARNESS_ZETTCODE, SessionCache
 
 from .choices import Choice, ChoiceAnswer
 from .client import BrokerClient
@@ -309,8 +309,15 @@ class ExternalSession:
             raise ExternalNotConnected("the external session is not connected")
         return await self._client.join_group(group)
 
-    async def set_status(self, status: str) -> None:
-        """Say whether this session is ``idle`` or ``working``."""
+    async def set_status(
+        self,
+        status: str,
+        *,
+        context_tokens: int | None = None,
+        context_window: int | None = None,
+        session_cache: SessionCache | None = None,
+    ) -> None:
+        """Publish status and an optional same-session usage snapshot."""
         if self._closed:
             raise ExternalNotConnected("this external session was closed; make a new one")
         if status not in ("idle", "working"):
@@ -325,6 +332,9 @@ class ExternalSession:
                 direct=self.direct,
                 harness=self.harness,
                 model=self.model,
+                context_tokens=context_tokens,
+                context_window=context_window,
+                session_cache=session_cache,
             )
         )
 

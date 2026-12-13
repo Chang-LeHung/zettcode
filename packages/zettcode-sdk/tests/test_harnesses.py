@@ -190,8 +190,8 @@ async def test_codex_daemon_uses_read_only_and_exact_resume_with_local_history(t
         async def __aexit__(self, *_):
             pass
 
-        async def set_status(self, _status):
-            pass
+        async def set_status(self, _status, *, context_tokens, context_window, session_cache):
+            assert (context_tokens, context_window, session_cache) == (None, None, None)
 
         async def reply(self, _message, text):
             replies.put_nowait(text)

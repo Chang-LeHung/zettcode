@@ -15,12 +15,17 @@ from typing import TypeVar
 from openai_codex import CodexConfig, CodexError, CodexRpcError
 from openai_codex.generated.v2_all import (
     AgentMessageThreadItem,
+    CodexErrorInfoValue,
     CommandExecutionStatus,
     CommandExecutionThreadItem,
     ConfigReadResponse,
     ConfigRequirementsReadResponse,
+    ModelReroutedNotification,
     ThreadResumeResponse,
     ThreadStartResponse,
+    ThreadTokenUsage,
+    ThreadTokenUsageUpdatedNotification,
+    TokenUsageBreakdown,
     TurnStartResponse,
 )
 from openai_codex.models import (
@@ -45,6 +50,7 @@ from zettcode.harness import (
     ToolOutcome,
     TurnEnd,
     TurnEvent,
+    TurnTelemetry,
 )
 
 from . import _model_pages
@@ -208,12 +214,61 @@ class _CommandEvents:
         return tuple(events)
 
 
+def _accounted(usage: ThreadTokenUsage) -> bool:
+    return usage.total.total_tokens == usage.total.input_tokens + usage.total.output_tokens
+
+
+def _turn_telemetry(usage: ThreadTokenUsage | None, model: str, effort: str | None, *, fresh: bool) -> TurnTelemetry:
+    if usage is None:
+        return TurnTelemetry(model=model, effort=effort)
+    last, total = usage.last, usage.total
+    # Codex uses last.totalTokens for context, including when the server recomputes
+    # occupancy after compaction. Totals are a separate snapshot, not turn increments.
+    # On overflow Codex can replace both totals with synthetic markers. The last
+    # total is then a difference from prior thread spend, not context occupancy.
+    has_totals = _accounted(usage)
+    return TurnTelemetry(
+        model=model,
+        effort=effort,
+        context_tokens=last.total_tokens if has_totals and fresh else None,
+        context_window=usage.model_context_window if has_totals and fresh else None,
+        input_tokens=total.input_tokens if has_totals else None,
+        cached_input_tokens=total.cached_input_tokens if has_totals else None,
+        output_tokens=total.output_tokens if has_totals else None,
+        thread_totals=True,
+    )
+
+
 class _Conversation(Conversation):
-    def __init__(self, client: DenyClient, thread_id: str, workspace: Path, effort: str | None = None) -> None:
+    def __init__(
+        self,
+        client: DenyClient,
+        thread_id: str,
+        workspace: Path,
+        model: str,
+        effort: str | None,
+        *,
+        requested_effort: str | None,
+        resumed: bool,
+    ) -> None:
         self._client = client
+        # A fresh thread has no spend. On resume, the first notification may replay older occupancy
+        # under the current turn ID; use it as a baseline, not proof of a fresh model response.
+        self._usage_baseline: tuple[int, TokenUsageBreakdown] | None = (
+            None
+            if resumed
+            else (
+                0,
+                TokenUsageBreakdown(
+                    input_tokens=0, cached_input_tokens=0, output_tokens=0, reasoning_output_tokens=0, total_tokens=0
+                ),
+            )
+        )
         self._thread_id = thread_id
         self._workspace = workspace
+        self._model = model
         self._effort = effort
+        self._requested_effort = requested_effort
         self._starting: asyncio.Task[TurnStartResponse] | None = None
         self._interrupting: asyncio.Task[None] | None = None
         self._active = False
@@ -223,6 +278,10 @@ class _Conversation(Conversation):
     @property
     def resume_handle(self) -> str:
         return self._thread_id
+
+    @property
+    def confirmed_model(self) -> str:
+        return self._model
 
     @property
     def confirmed_effort(self) -> str | None:
@@ -241,8 +300,8 @@ class _Conversation(Conversation):
             "approvalsReviewer": "user",
             "sandboxPolicy": {"type": "readOnly", "networkAccess": False},
         }
-        if self._effort is not None:
-            params["effort"] = self._effort
+        if self._requested_effort is not None:
+            params["effort"] = self._requested_effort
         self._active = True
         self._finished = False
         self._interrupting = None
@@ -251,6 +310,10 @@ class _Conversation(Conversation):
         commands = _CommandEvents()
         visible: list[str] = []
         failed = False
+        overflow = False
+        baseline = self._usage_baseline
+        model, effort = self._model, self._effort
+        usage = None
         self._client.expect_turn()
         self._starting = asyncio.create_task(
             asyncio.to_thread(self._client.turn_start, self._thread_id, prompt.text, params)
@@ -266,7 +329,16 @@ class _Conversation(Conversation):
                 for tool_event in self._client.tool_events():
                     yield tool_event
                 payload = event.payload
-                if event.method == "item/agentMessage/delta":
+                if isinstance(payload, ThreadTokenUsageUpdatedNotification):
+                    if (payload.thread_id, payload.turn_id) == (self._thread_id, turn_id):
+                        usage = payload.token_usage
+                        if baseline is None and _accounted(usage):
+                            baseline = (usage.total.total_tokens, usage.last)
+                elif isinstance(payload, ModelReroutedNotification):
+                    if (payload.thread_id, payload.turn_id) == (self._thread_id, turn_id):
+                        model, effort = payload.to_model, None
+                        usage = None  # The previous window and context belonged to the previous model.
+                elif event.method == "item/agentMessage/delta":
                     if (
                         not isinstance(payload, AgentMessageDeltaNotification)
                         or payload.thread_id != self._thread_id
@@ -294,9 +366,14 @@ class _Conversation(Conversation):
                             visible.append(item.text)
                             yield AssistantText(item.text)
                 elif event.method == "error":
-                    if not isinstance(payload, ErrorNotification):
+                    if not isinstance(payload, ErrorNotification) or (payload.thread_id, payload.turn_id) != (
+                        self._thread_id,
+                        turn_id,
+                    ):
                         raise HarnessUnavailable("connection", "Codex returned an invalid error event")
                     failed |= not payload.will_retry
+                    info = payload.error.codex_error_info
+                    overflow |= info is not None and info.root == CodexErrorInfoValue.context_window_exceeded
                 elif event.method == "turn/completed":
                     if (
                         not isinstance(payload, TurnCompletedNotification)
@@ -307,8 +384,21 @@ class _Conversation(Conversation):
                         raise HarnessUnavailable("connection", "Codex returned an invalid terminal event")
                     self._finished = True
                     interrupted = payload.turn.status == TurnStatus.interrupted
+                    error = payload.turn.error
+                    info = error.codex_error_info if error is not None else None
+                    overflow |= info is not None and info.root == CodexErrorInfoValue.context_window_exceeded
+                    invalidated = overflow or (usage is not None and not _accounted(usage))
+                    fresh = False
+                    if invalidated:
+                        self._usage_baseline = None
+                    elif usage is not None:
+                        # Failed resamples can advance spending while preserving the previous occupancy.
+                        total = usage.total.total_tokens
+                        fresh = baseline is not None and total > baseline[0] and usage.last != baseline[1]
+                        self._usage_baseline = (total, usage.last)
+                    invalidation = TurnTelemetry(thread_totals=True) if invalidated else None
                     failed = not interrupted and (
-                        failed or payload.turn.status == TurnStatus.failed or payload.turn.error is not None
+                        failed or payload.turn.status == TurnStatus.failed or error is not None
                     )
                     for thread_item in payload.turn.items:
                         item = thread_item.root
@@ -327,12 +417,19 @@ class _Conversation(Conversation):
                     if failed:
                         self._closed = True
                         yield TurnEnd(
-                            error="Codex reported a failed turn", error_kind="unknown", conversation_closed=True
+                            error="Codex reported a failed turn",
+                            error_kind="unknown",
+                            conversation_closed=True,
+                            telemetry=invalidation,
                         )
                     else:
                         if self._client.protocol_error.is_set():
                             raise HarnessUnavailable("connection", "Codex sent an unsupported or invalid message")
-                        yield TurnEnd(text="".join(visible) or None, interrupted=interrupted)
+                        telemetry = invalidation
+                        if telemetry is None and not interrupted:
+                            # The usage message names no model, and the window can come from turn-start settings.
+                            telemetry = _turn_telemetry(usage, model, effort, fresh=fresh and model == self._model)
+                        yield TurnEnd(text="".join(visible) or None, interrupted=interrupted, telemetry=telemetry)
                     return
         except (CodexError, OSError, ValidationError) as error:
             raise HarnessUnavailable("connection", "Codex lost its stream before completing the turn") from error
@@ -594,7 +691,15 @@ class CodexHarness(Harness):
             client.thread_id = thread.id
             if specs:
                 client.turn_tools = TurnTools(options.tools, asyncio.get_running_loop())
-            conversation = _Conversation(client, thread.id, workspace, options.effort)
+            conversation = _Conversation(
+                client,
+                thread.id,
+                workspace,
+                opened.model,
+                effective,
+                requested_effort=options.effort,
+                resumed=handle is not None,
+            )
             try:
                 yield conversation, levels
             finally:

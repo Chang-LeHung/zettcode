@@ -337,7 +337,7 @@ class PeerInfo(RosterPeer):
     cache_hit_rate: float | None = None
     session_cache: SessionCache | None = None
 
-    def to_wire(self) -> dict[str, str | bool | int | float | dict[str, int | bool] | None]:
+    def to_wire(self) -> dict[str, str | bool | int | float | dict[str, int | bool | str] | None]:
         """Return the entry as it goes over the wire."""
         return {
             "session_id": self.session_id,
@@ -379,16 +379,16 @@ class PeerInfo(RosterPeer):
             timestamp(raw, "started_at"),
             _harness(raw),
             clean_title(raw.get("model"), MAX_TITLE) or None,
-            _context_count(raw.get("context_tokens")),
+            _context_count(raw.get("context_tokens"), allow_zero=_harness(raw) != HARNESS_ZETTCODE),
             _context_count(raw.get("context_window")),
             cache_hit_fraction(raw.get("cache_hit_rate")),
             SessionCache.from_wire(raw.get("session_cache")),
         )
 
 
-def _context_count(value: object) -> int | None:
-    """Report a positive bounded count; legacy and invalid values stay unknown."""
-    return value if type(value) is int and 0 < value <= 2**53 - 1 else None
+def _context_count(value: object, *, allow_zero: bool = False) -> int | None:
+    """Report a bounded count; only external occupancy can attest a measured zero."""
+    return value if type(value) is int and (0 if allow_zero else 1) <= value <= 2**53 - 1 else None
 
 
 def work_start(raw: Mapping[str, Any]) -> float | None:
@@ -533,7 +533,7 @@ class SessionUpdate:
             timestamp(raw, "started_at"),
             _harness(raw),
             clean_title(raw.get("model"), MAX_TITLE) or None,
-            _context_count(raw.get("context_tokens")),
+            _context_count(raw.get("context_tokens"), allow_zero=_harness(raw) != HARNESS_ZETTCODE),
             _context_count(raw.get("context_window")),
             cache_hit_fraction(raw.get("cache_hit_rate")),
             SessionCache.from_wire(raw.get("session_cache")),

@@ -10,7 +10,15 @@ from typing import cast
 
 import pytest
 
-from zettcode.harness import ApprovalDecision, AssistantText, HarnessUnavailable, OpenOptions, Prompt, TurnEnd
+from zettcode.harness import (
+    ApprovalDecision,
+    AssistantText,
+    HarnessUnavailable,
+    OpenOptions,
+    Prompt,
+    TurnEnd,
+    TurnTelemetry,
+)
 from zettcode.harness_agy import lifecycle
 from zettcode.harness_agy._rpc import Rpc
 
@@ -97,6 +105,9 @@ class Agent:
                 result = {}
             if self.refuse == "mode-drift" and method == "session/set_config_option" and params["configId"] == "mode":
                 self.feed(reply(row, result), update(sessionUpdate="current_mode_update", currentModeId="default"))
+            elif self.refuse == "default-model-update" and method == "session/set_config_option":
+                self.controls["model"] = "picked"
+                self.feed(reply(row, result), update(sessionUpdate="config_option_update", **self.settings()))
             else:
                 self.feed(reply(row, result))
 
@@ -203,7 +214,10 @@ async def test_settings_in_order_on_new_and_exact_resume(fake):
                 reply(prompt, {"stopReason": "end_turn"}),
                 update(sessionUpdate="agent_message_chunk", content={"type": "text", "text": "late"}),
             )
-            assert await running == [AssistantText("last"), TurnEnd(text="last")]
+            assert await running == [
+                AssistantText("last"),
+                TurnEnd(text="last", telemetry=TurnTelemetry("picked", "high")),
+            ]
             assert agent.closed
     first, second = (agent.setup for agent in agents)
     assert first[1][0] == "session/new"
@@ -218,6 +232,48 @@ async def test_settings_in_order_on_new_and_exact_resume(fake):
             ("mode", "auto"),
         ]
         assert setup[-1][0] == "session/close"
+
+
+@run_async
+async def test_default_selection_and_context_use_only_this_sessions_active_turn(fake):
+    opening, agents = fake()
+    async with opening as conversation:
+        assert (conversation.confirmed_model, conversation.confirmed_effort) == ("other", "low")
+        running = asyncio.create_task(consume(conversation))
+        agent = agents[0]
+        prompt = await agent.next()
+        valid = update(sessionUpdate="usage_update", used=0, size=1000)
+        foreign = update(sessionUpdate="usage_update", used=900, size=1000)
+        foreign["params"]["sessionId"] = "foreign"
+        agent.feed(valid, foreign, reply(prompt, {"stopReason": "end_turn"}), foreign)
+        assert await running == [TurnEnd(telemetry=TurnTelemetry("other", "low", 0, 1000))]
+        running = asyncio.create_task(consume(conversation))
+        while len(agents) < 2:
+            await asyncio.sleep(0)
+        agent = agents[1]
+        prompt = await agent.next()
+        agent.controls["model"] = "picked"
+        agent.feed(
+            valid,
+            update(sessionUpdate="config_option_update", **agent.settings()),
+            reply(prompt, {"stopReason": "end_turn"}),
+        )
+        assert await running == [TurnEnd(telemetry=TurnTelemetry("picked", "low"))]
+
+
+@run_async
+async def test_same_read_config_update_supersedes_mode_reply(fake):
+    context, agents = fake(refuse="default-model-update")
+    async with context as conversation:
+        assert conversation.confirmed_model == "picked"
+        running = asyncio.create_task(consume(conversation))
+        agent = agents[0]
+        prompt = await agent.next()
+        agent.feed(
+            update(sessionUpdate="usage_update", used=250, size=1000),
+            reply(prompt, {"stopReason": "end_turn"}),
+        )
+        assert await running == [TurnEnd(telemetry=TurnTelemetry("picked", "low", 250, 1000))]
 
 
 @pytest.mark.parametrize("failure", ["model", "thought_level", "mode", "no-auto", "different-id"])
@@ -286,7 +342,7 @@ async def test_wire_settlement_or_consumer_close_disarms_bridge(fake, close_cons
                 await asyncio.sleep(0)
                 assert not bridge.armed
                 assert not agent.closed  # The turn consumer has not resumed or run cleanup.
-                assert await anext(stream) == TurnEnd(text="first")
+                assert await anext(stream) == TurnEnd(text="first", telemetry=TurnTelemetry("other", "low"))
         finally:
             await stream.aclose()
 
@@ -347,7 +403,7 @@ async def test_once_only_and_cross_requests(fake, monkeypatch):
         for rid in ("again", "first"):
             assert await agent.next() == {"jsonrpc": "2.0", **reply({"id": rid}, CANCELLED)}
         agent.feed(reply(prompt, {"stopReason": "end_turn"}))
-        assert (await running)[-1] == TurnEnd()
+        assert (await running)[-1] == TurnEnd(telemetry=TurnTelemetry("other", "low"))
         assert shown.empty()
 
 
@@ -505,7 +561,7 @@ async def test_interrupt_requires_matching_prompt_ack_and_retires_transport(fake
         await interrupt
         agent.feed(reply(prompt, {"stopReason": reason}))
         if reason == "cancelled":
-            assert await running == [TurnEnd(interrupted=True)]
+            assert await running == [TurnEnd(interrupted=True, telemetry=TurnTelemetry("other", "low"))]
             assert agent.closed
             again = asyncio.create_task(consume(conversation))
             while len(agents) < 2:
@@ -513,7 +569,7 @@ async def test_interrupt_requires_matching_prompt_ack_and_retires_transport(fake
             resumed = agents[-1]
             new_prompt = await resumed.next()
             resumed.feed(reply(new_prompt, {"stopReason": "end_turn"}))
-            assert await again == [TurnEnd()]
+            assert await again == [TurnEnd(telemetry=TurnTelemetry("other", "low"))]
             assert resumed.setup[1][0] == "session/resume"
         else:
             with pytest.raises(HarnessUnavailable, match="acknowledge"):

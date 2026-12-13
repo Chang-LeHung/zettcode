@@ -555,9 +555,12 @@ def _cache_coverage(cache: SessionCache | None) -> str:
         if cache.input_tokens
         else "No measured input"
     )
-    calls = f"{cache.measured_calls:,} of {cache.observed_calls:,} tracked calls measured"
-    scope = "" if cache.from_start else "\nIncomplete history (older or unrecorded calls)"
-    return f"{tokens}\n{calls}{scope}"
+    if cache.scope == "thread":
+        return f"{tokens}\nVendor thread totals (call coverage not reported)"
+    unit = "turns" if cache.scope == "turn" else "calls"
+    coverage = f"{cache.measured_calls:,} of {cache.observed_calls:,} tracked {unit} measured"
+    scope = "" if cache.from_start else f"\nIncomplete history (older or unrecorded {unit})"
+    return f"{tokens}\n{coverage}{scope}"
 
 
 def _session_table(data: HubData) -> Table:
@@ -1599,7 +1602,7 @@ class HubPage(ListPage):
         )
         if self.tab in DAEMON_TABS and daemon is not None:
             fields["CTX_SOURCE"] = daemon.context_source or (
-                "Daemon report" if (daemon.context_tokens or 0) > 0 else "Not reported by the daemon"
+                "Daemon report" if daemon.context_tokens is not None else "Not reported by the daemon"
             )
             fields["AUTO_COMPACT"] = _auto_compact(daemon)[1]
             # The table packs the level beside the model to save a column; the details give each its own line, and
@@ -1980,13 +1983,14 @@ class HubCommand(TuiPlugin):
                     )
                 # The process reads the current shell level from the record, not this potentially stale row.
                 kept: _ResumeOptions = {}
-                if chosen.effort:
+                if chosen.harness == HARNESS_ZETTCODE and chosen.effort:
                     kept["effort"] = chosen.effort
                 if chosen.name:
                     kept["name"] = chosen.name
                 if chosen.system_prompt:
                     kept["system_prompt"] = chosen.system_prompt
-                model = None if page.tab == HISTORY else chosen.model or None
+                # External records name the effective model, not a new model request. The journal owns reopening.
+                model = (chosen.model or None) if page.tab != HISTORY and chosen.harness == HARNESS_ZETTCODE else None
                 started = await spawn_daemon(workspace, model=model, resume=session_id, **kept)
             except Exception as error:  # noqa: BLE001 - the page says what happened, whatever it was
                 text = str(error)
@@ -2268,7 +2272,7 @@ async def _with_saved_usage(client: object, daemons: tuple[Daemon, ...]) -> tupl
             read_failed = True
     rows = []
     for daemon, key in zip(daemons, keys, strict=True):
-        if (daemon.context_tokens or 0) > 0:
+        if daemon.context_tokens is not None and (daemon.harness != HARNESS_ZETTCODE or daemon.context_tokens > 0):
             rows.append(daemon)
             continue
         if daemon.harness != HARNESS_ZETTCODE:

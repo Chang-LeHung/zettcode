@@ -321,7 +321,10 @@ missing counters is not a miss and does not enter the denominator. `0.00%` is a 
 measured input is available. Press `i` to see the token counts and how many tracked calls were measured. The details
 flag known gaps in tracking. If the store cannot save even the gap marker, a stopped process cannot report that
 loss later. Old history is not reconstructed from transcripts or from the old single-call percentage.
-An older broker that does not carry the new field or an external harness that does not report it shows `—`.
+An older broker or a harness that does not report a value shows `—`. External daemons show the model and context
+that the vendor reports. Codex supplies thread-wide cache totals without a call count; Claude Code supplies main-loop
+usage for individually tracked turns. The details identify the scope. Antigravity uses the model, effort, and context
+reported over ACP; its cache rate stays `—` when there is no verified cache measurement.
 
 Resuming a session keeps its tally. Rewinding changes the conversation the model sees, not the calls already made.
 A new session or fork starts a new tally. A stopped daemon keeps the snapshot it last reported, even if you continue
