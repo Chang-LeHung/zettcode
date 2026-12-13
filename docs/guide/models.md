@@ -52,9 +52,10 @@ configured in Codex with `requires_openai_auth = false` can also work without Ch
 runs `codex login` nor gates sessions on `codex login status`; the selected provider must complete an App Server
 turn. If no models are shown, check your Codex setup and reopen `/model` to retry.
 
-Codex accepts text. New conversations start **read-only** and in **Default** collaboration mode. Read-only
-still lets Codex read files available to its sandbox, not just files in the workspace. Before sending your
-first message, you can set either option independently:
+Codex accepts text. New terminal conversations default to **workspace-write** on supported POSIX hosts and
+**read-only** elsewhere, with **Default** collaboration mode on both. A normal write inside the workspace doesn't
+need approval in workspace-write mode. Read-only can still read files outside the workspace where the sandbox
+allows it. Before sending your first message, you can choose the sandbox and collaboration mode independently:
 
 - `/codex workspace-write` (supported POSIX hosts only) allows workspace writes. A supported command escalation
   shows the full command and working directory in a local panel. Choose **Deny** or **Allow once**. The latter
@@ -62,12 +63,16 @@ first message, you can set either option independently:
 - `/codex plan` enables Plan mode with local question panels. Answer every question or press Esc to decline
   the whole batch. Plan does not change the sandbox.
 
-Use `/codex read-only` or `/codex default` to undo a selection before the first turn, or `/codex` to check the
+Use `/codex read-only` to opt out of writes, `/codex default` to leave Plan mode, or `/codex` to check the
 current modes. Resuming a session keeps both selections; use `/new` to change them. These panels never go
 through `/inbox`, and native shell permissions and daemon settings do not apply. Sandbox network access is off.
 ZettCode disables configured MCP servers without editing Codex's configuration and refuses to open a session if
-it cannot verify the disables. Workspace-write also refuses inherited Codex execution rules. Do not change
-Codex configuration while a session is opening. Esc or Ctrl-C dismisses a review panel, or interrupts a turn
+it cannot verify the disables. If Codex cannot safely open workspace-write (for example, because it finds
+inherited execution rules), ZettCode reports the reason without sending your message or falling back. To proceed
+read-only after a refused first open, run `/codex read-only` in the same draft. This restores your saved message
+in the composer; press Enter to resubmit it.
+Do not change Codex configuration while a session is opening.
+Esc or Ctrl-C dismisses a review panel, or interrupts a turn
 when no panel is open. Interruption does not undo work already done.
 
 ### Use Antigravity CLI in the terminal

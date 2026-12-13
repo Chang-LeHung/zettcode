@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass
+from os import name as os_name
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -28,6 +29,11 @@ class ForegroundChoice:
     def argument(self) -> str:
         """Distinguish this choice from a native model with the same bare name."""
         return f"{self.harness}:{self.model}"
+
+
+def codex_workspace_write_supported() -> bool:
+    """Share the platform gate for the draft default and the explicit switch."""
+    return os_name == "posix"
 
 
 def _foreground_backends() -> tuple[ExternalBackend, ...]:

@@ -15,7 +15,6 @@ and ``/statusline`` open panels that edit state the shell owns; self-compaction 
 from __future__ import annotations
 
 from collections.abc import Sequence
-from os import name as os_name
 from typing import TYPE_CHECKING
 
 from zettcode.config_edit import ConfigEditError
@@ -31,6 +30,7 @@ from zettcode.plugin_api.commands import (
 from zettcode.presenters.statusline import NAMES, Part
 from zettcode.wire import HARNESS_ZETTCODE
 
+from .foreground import codex_workspace_write_supported
 from .widgets import (
     PetPage,
     StatuslinePage,
@@ -144,9 +144,10 @@ class ShellCommands(CommandProvider):
         shell = self.shell
         if shell._foreground_choice is None or shell._foreground_choice.harness != "codex" or not shell._harness_draft:
             return ()
-        words = [Subcommand("read-only", "use the read-only sandbox (default)")]
-        if os_name == "posix":
-            words.append(Subcommand("workspace-write", "allow workspace writes; review escalations once"))
+        write_supported = codex_workspace_write_supported()
+        words = [Subcommand("read-only", "use the read-only sandbox" if write_supported else "use read-only (default)")]
+        if write_supported:
+            words.append(Subcommand("workspace-write", "allow workspace writes; review escalations once (default)"))
         words.append(Subcommand("default", "use Default collaboration (no native questions)"))
         words.append(Subcommand("plan", "use Plan collaboration with local questions"))
         return tuple(words)
@@ -162,9 +163,13 @@ class ShellCommands(CommandProvider):
             if not shell._harness_draft:
                 raise ValueError("The Codex sandbox and collaboration mode are fixed for this session. Use /new.")
             if word in ("read-only", "workspace-write"):
-                if word == "workspace-write" and os_name != "posix":
+                if word == "workspace-write" and not codex_workspace_write_supported():
                     raise ValueError("Codex workspace-write requires a supported POSIX sandbox.")
                 shell._foreground_workspace_write = word == "workspace-write"
+                if word == "read-only":
+                    retry, shell._foreground_retry_text = shell._foreground_retry_text, None
+                    if retry is not None and not shell.composer.text:
+                        shell.composer.set_text(retry)
             elif word in ("default", "plan"):
                 shell._foreground_collaboration = "plan" if word == "plan" else "default"
             else:

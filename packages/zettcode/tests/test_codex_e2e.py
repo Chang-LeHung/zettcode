@@ -85,8 +85,6 @@ async def local_interactions(app, driver, mode, session_id, submit):
 
     if mode == "local-start":
         await pick_codex()
-        await status("read-only · Default")
-        await submit("/codex workspace-write")
         await status("workspace-write · Default")
         await submit("/codex plan")
         await status("workspace-write · Plan")
@@ -139,6 +137,8 @@ async def local_interactions(app, driver, mode, session_id, submit):
         assert app._foreground_session is None and app._foreground_choice is None
         assert not app._foreground_workspace_write and app._foreground_collaboration == "default"
         await pick_codex()
+        await status("workspace-write · Default")
+        await submit("/codex read-only")
         await status("read-only · Default")
         await submit("test denials")
         check_reply("test denials")
@@ -170,12 +170,47 @@ async def exercise(mode, session_id):
             app.app.begin_painting()
             await local_interactions(app, driver, mode, session_id, submit)
             assert not publications
-        elif mode == "start":
+        elif mode in ("start", "default-write", "rules-refused"):
             await submit("/model")
             await asyncio.wait_for(app._foreground_catalog_task, 10)
             assert any(row.argument == "codex:fake-codex-model" for row in app._foreground_catalog)
             driver.press("escape")
             await submit("/model codex:fake-codex-model")
+            if mode == "default-write":
+                app.app.begin_painting()
+                await submit("first default write turn")
+                assert app._foreground_session.workspace_write
+                assert app._foreground_session.collaboration_mode == "default"
+                assert app._foreground_session.history().events[-1].payload["text"] == (
+                    "Fake reply: first default write turn"
+                )
+                return
+            if mode == "rules-refused":
+                app.app.begin_painting()
+                await submit("/effort high")
+                assert app._foreground_session is None and app._harness_draft
+                assert any("run /codex read-only and retry /effort" in row.text for row in app.transcript.entries)
+                choice = app._foreground_choice
+                app.composer.set_text("test denials")
+                app.composer.submit()
+                await asyncio.wait_for(app.task, 8)
+                assert app._foreground_session is None and app._harness_draft
+                assert app._foreground_choice is choice and app._foreground_workspace_write
+                assert not app.composer.text and app._foreground_retry_text == "test denials"
+                assert any("cannot inherit execpolicy rules" in row.text for row in app.transcript.entries)
+                assert any("Your prompt is saved. Run /codex read-only" in row.text for row in app.transcript.entries)
+                app.composer.set_text("/codex read-only")
+                app.composer.submit()
+                await asyncio.wait_for(app.task, 8)
+                assert app.composer.text == "test denials"
+                assert app._foreground_session is None and not app._foreground_workspace_write
+                assert app._foreground_retry_text is None
+                app.composer.submit()
+                await asyncio.wait_for(app.task, 8)
+                assert not app._foreground_session.workspace_write
+                assert app._foreground_session.history().events[-1].payload["text"] == "Fake reply: test denials"
+                return
+            await submit("/codex read-only")
             await submit("test denials")
             assert app._foreground_session.history().events[-1].payload["text"] == "Fake reply: test denials"
             assert app.submit("wait for interrupt")
@@ -321,6 +356,39 @@ async def test_cli_foreground_codex_history_and_exact_resume(codex_environment):
     final = wire(home)
     assert len(calls(final, "thread/start")) == 1
     assert not any("unsupported_reply" in row for row in final)
+
+
+async def test_cli_foreground_codex_first_turn_defaults_to_workspace_write(codex_environment):
+    workspace, home = codex_environment
+    await run_python(workspace, "-c", _FOREGROUND, "default-write", "")
+    trace = wire(home)
+    (opened,) = calls(trace, "thread/start")
+    (turn,) = calls(trace, "turn/start")
+    assert opened["params"]["sandbox"] == "workspace-write"
+    assert not opened["params"].get("ephemeral") and opened["pid"] == turn["pid"]
+    assert turn["params"]["sandboxPolicy"]["type"] == "workspaceWrite"
+    assert turn["params"]["approvalPolicy"] == "on-request"
+    assert turn["params"]["approvalsReviewer"] == "user"
+    assert "collaborationMode" not in turn["params"]
+    assert not any("interaction" in row for row in trace)
+
+
+async def test_cli_foreground_codex_default_refuses_rules_without_downgrade(codex_environment):
+    workspace, home = codex_environment
+    rules = home / "rules" / "default.rules"
+    rules.parent.mkdir()
+    rule = 'prefix_rule(pattern=["/bin/echo"], decision="allow")'
+    rules.write_text(rule, encoding="utf-8")
+    await run_python(workspace, "-c", _FOREGROUND, "rules-refused", "")
+    trace = wire(home)
+    checked_layers = [row for row in calls(trace, "config/read") if row["params"].get("includeLayers")]
+    assert len(checked_layers) == 2  # one refused effort probe and one refused first open
+    (opened,) = calls(trace, "thread/start")
+    (turn,) = calls(trace, "turn/start")
+    assert opened["params"]["sandbox"] == "read-only"
+    assert turn["params"]["approvalPolicy"] == "never"
+    assert turn["params"]["input"] == [{"type": "text", "text": "test denials"}]
+    assert rules.read_text(encoding="utf-8") == rule
 
 
 async def test_cli_foreground_codex_local_interactions_and_resume(codex_environment):

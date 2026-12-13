@@ -622,12 +622,14 @@ traverses the validated All subtree even from Active without affecting unrelated
 
 The default Codex harness registration loads only metadata. Its catalog uses the pinned bundled App Server and
 only requests `model/list`; an unsolicited server request aborts the probe. The terminal selects a discovered
-`codex:<model>` and saves its vendor handle separately. Foreground Codex remains text-only with no host tools,
-and defaults to `read-only` and Default mode. New Codex daemons default to `workspace-write` on supported
-platforms and Default collaboration. Exact resumes keep both saved settings; a legacy daemon record without
-them resumes as `read-only` and Default. Foreground modes are set before the first turn and stored only in the
-foreground binding, not in the daemon registry. Workspace-write requires a supported POSIX sandbox. Both
-sandboxes use vendor-managed tools and disable sandbox network access.
+`codex:<model>` and saves its vendor handle separately. New terminal Codex drafts and new Codex daemons default
+to `workspace-write` on supported platforms and Default collaboration. The real foreground open checks vendor
+restrictions and the returned sandbox before sending any prompt. Refused workspace-write opens never turn into
+read-only runs. On a fresh refusal the shell retains the prompt without changing saved journals and restores it to
+the composer after an explicit read-only choice. The user still has to resubmit. Exact resumes keep both saved
+settings; a legacy daemon record without them resumes as `read-only` and Default. Foreground modes are set before the
+first turn and stored only in the foreground binding, not in the daemon registry. Workspace-write requires a supported
+POSIX sandbox. Both sandboxes use vendor-managed tools and disable sandbox network access.
 That is **not** no-tools, workspace-only reads, or a sandbox for the App Server process itself.
 
 Only a new daemon thread registers `list_sessions`, `list_groups`, and `send_message` through App Server stdio.
@@ -668,7 +670,7 @@ these pinned SDK transport assumptions on upgrade. The fake tests prove wire beh
 | Workspace-write and Plan are independent of each other and never inferred on legacy resume. The workspace-write sandbox is checked before use. A once-only approval requires the native local command callback and a matching live `item/started` with identical command and cwd; only the vendor's literal `accept` is sent. File, network and permission grants, persistent decisions, unknown scope and mismatched items are never surfaced as once-only. | done | SDK `test_daemon.py::test_external_spawn_and_resume_keep_the_harness_and_mode`, `test_external_history.py::test_interactive_daemon_modes_and_exact_resume`; Codex `test_lifecycle.py::test_workspace_write_reviews_only_one_literal_command`, `test_workspace_write_refuses_extra_roots`, `test_workspace_write_refuses_rules_and_missing_layer_evidence`, `test_bundled_runtime.py::test_pinned_runtime_refuses_inherited_execpolicy_allow` |
 | Only blocking non-secret Plan questions reach the Inbox; no partial answer is returned. Human review never blocks the stdio reader. The pending reply is bound to the active item, turn, thread and wire request ID; vendor withdrawal, item/turn completion, interrupt and stream loss retire it. A late answer cannot reply to the next turn. | done | `test_lifecycle.py::test_plan_routes_only_nonsecret_blocking_questions`, `test_plan_withdrawal_cancels_pending_review_without_stale_reply`, `test_interrupt_declines_the_pending_command_before_next_turn`; SDK `test_external_history.py::test_codex_host_revokes_an_answer_after_broker_return_before_commit` |
 | Foreground Codex binds sandbox and collaboration modes before the first turn and restores both with the exact vendor thread. Escalations and Plan questions use only local foreground panels, not Inbox, broker choices or native permissions. Stopping, closing or retiring the turn bars a pending positive reply at transport commit. An SDK caller with an ownership predicate revokes through `ForegroundStop` before relinquishing ownership. | done | `test_codex_e2e.py::test_cli_foreground_codex_local_interactions_and_resume`; SDK `test_external_session.py::test_explicit_foreground_modes_are_independent_and_resumed`, `test_foreground_commit_refuses_answers_after_revocation`, `test_foreground_ownership_loss_revokes_a_positive_reply_before_commit` |
-
+| A new POSIX terminal Codex draft requests workspace-write by default. The configured rules check must succeed before a prompt is sent; if it refuses, only an explicit read-only choice can start a read-only turn. | done | `test_codex_e2e.py::test_cli_foreground_codex_first_turn_defaults_to_workspace_write`, `test_cli_foreground_codex_default_refuses_rules_without_downgrade`; app `test_subcommands.py::test_codex_model_picker_stop_and_local_resume` |
 | Trusted foreground Codex only publishes a text broker binding with the three messaging tools registered on the exact vendor thread. A failed fresh open or a legacy tool-free thread is not reachable, and resume never installs tools or replaces a thread with history. Ending presentation revokes workspace-write and Plan replies even on the broker branch. | done | app `test_foreground_agy.py::test_foreground_relay_queues_and_keeps_hops_while_tools_use_the_foreground_sender`, `test_codex_failed_open_does_not_publish_or_enable_a_legacy_thread`, `test_trusted_codex_revokes_interaction_commit_when_presentation_ends` |
 
 **Done:** `test_catalog.py::test_codex_registration_loads_the_lazy_catalog_without_loading_the_vendor_sdk`,

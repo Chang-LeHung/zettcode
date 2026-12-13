@@ -448,7 +448,7 @@ async def test_codex_model_picker_stop_and_local_resume(tmp_path, monkeypatch, n
     from contextlib import asynccontextmanager
     from dataclasses import replace
 
-    from zettcode.app.ui import commands as shell_commands
+    from zettcode.app.ui import foreground
     from zettcode.app.ui.widgets.live_question_page import LiveQuestionPage
     from zettcode.harness import AssistantText, Conversation, Harness, QuestionOption, QuestionRequest, UserQuestion
     from zettcode.tui import walk
@@ -521,8 +521,10 @@ async def test_codex_model_picker_stop_and_local_resume(tmp_path, monkeypatch, n
     assert expected in [item.value for item in _presented_page(app).list.items]
     assert not opened
     terminal.press("escape")
+    monkeypatch.setattr(foreground, "os_name", "nt")
     await command("/model codex:fake-model")
-    monkeypatch.setattr(shell_commands, "os_name", "nt")
+    await command("/codex")
+    assert app.transcript.entries[-1].text == "Codex: read-only · Default"
     cmd, _ = app._lookup("/codex")
     assert cmd is not None
     assert [word.name for word in cmd.options()] == ["read-only", "default", "plan"]
@@ -573,6 +575,22 @@ async def test_codex_model_picker_stop_and_local_resume(tmp_path, monkeypatch, n
     assert opened[-1].model == "fake-model" and opened[-1].request_approval is None
     assert opened[-1].collaboration_mode == collaboration
     assert (opened[-1].request_question is not None) == (collaboration == "plan")
+
+
+@pytest.mark.parametrize("harness", ["codex", "claude-code"])
+def test_foreground_choice_change_drops_saved_retry_but_preserves_editor(harness):
+    app = build_app(fresh_session=True)
+    original = ForegroundChoice("codex", "Codex", "first-model", "First Model")
+    app._use_foreground(original)
+    app._foreground_retry_text = "saved prompt from first model"
+    app.composer.set_text("new draft text")
+
+    app._use_foreground(original)
+    assert app._foreground_retry_text == "saved prompt from first model"
+
+    app._use_foreground(ForegroundChoice(harness, harness, "second-model", "Second Model"))
+    assert app._foreground_retry_text is None
+    assert app.composer.text == "new draft text"
 
 
 async def test_second_harness_model_picker_uses_entry_point_metadata_only(monkeypatch):
