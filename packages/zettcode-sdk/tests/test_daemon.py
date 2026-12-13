@@ -509,6 +509,35 @@ def test_stopping_a_dead_daemon_can_keep_its_record_listed(home):
     assert [one.session_id for one in Registry().all()] == ["01a1"]
 
 
+def test_a_kept_stop_waits_for_the_session_lock_before_it_returns(home, monkeypatch):
+    from zettcode.engine.storage import SessionLocks, SessionStore
+
+    record = Registry().record(home, "01a1", create=True)
+    record.save(state_for(home))
+    record.beat()
+    locks = SessionLocks(SessionStore(workspace=home).session_dir)
+    assert locks.claim("01a1")
+    waited: list[float] = []
+
+    def signal(pid, number):
+        # The daemon drops its heartbeat first and closes the client holding the session afterwards.
+        record.end_beat()
+        return True
+
+    def sleep(seconds):
+        waited.append(seconds)
+        locks.release()
+
+    monkeypatch.setattr(process, "_signal", signal)
+    monkeypatch.setattr(process, "pid_runs", lambda pid: True)
+    monkeypatch.setattr(process.time, "sleep", sleep)
+    try:
+        assert process.Daemons().stop(record, keep=True) == "stopped; its record was kept"
+        assert waited, "the lock, not the heartbeat, says when the session may be resumed"
+    finally:
+        locks.release()
+
+
 def test_a_working_daemon_is_not_stopped_without_force_and_nothing_is_signalled(home, monkeypatch):
     record = Registry().record(home, "01a1", create=True)
     record.save(state_for(home, status="working"))

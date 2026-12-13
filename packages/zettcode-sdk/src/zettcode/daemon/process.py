@@ -442,7 +442,11 @@ class Daemons:
         it is ``working`` is read from the state file, which can be a
         moment old, so a daemon that has just changed turn may be judged by the one before; ``--force`` is the answer to
         that, not a retry. The session is never touched — it is a conversation like any
-        other, and ``zettcode resume <id>`` opens it afterwards.
+        other, and ``zettcode resume <id>`` opens it afterwards. By default a stop also removes the record, and that
+        removal is its answer; a native record kept with ``keep`` that finishes within its grace is not reported
+        stopped until the daemon has released the session lock, so resuming straight away cannot meet the old
+        process's writer. A record that is already offline returns at once, and one that reaches its deadline
+        reports what it did instead.
 
         Raises:
             StillWorking: The daemon is in the middle of a turn and ``force`` was not given; stopping it would throw
@@ -495,12 +499,18 @@ class Daemons:
         deadline = time.monotonic() + grace
         while time.monotonic() < deadline:
             # The daemon removes its own record on the way out when this stop asked it to (``keep`` unset), so the
-            # folder going is the proof it stopped — a pid can outlive the process it named, as a zombie its parent has not reaped. A
-            # record that was asked to stay has no folder to go, and its proof is the heartbeat the daemon takes away.
+            # folder going is the proof it stopped — a pid can outlive the process it named, as a zombie its parent
+            # has not reaped. A record that was asked to stay has no folder to go, and its first proof is the
+            # heartbeat the daemon takes away.
             if not record.folder.exists():
                 return "stopped; its record was removed" if keep else "stopped"
             if not pid_runs(pid) or ((keep or state.harness != HARNESS_ZETTCODE) and not record.beating()):
-                if not for_update or not self._session_is_locked(state):
+                # A native daemon's heartbeat goes before the client that holds the session lock is closed, so a
+                # record kept by its heartbeat alone could be resumed into "this session is open in another
+                # ZettCode process". Its lock is the proof that the next start may claim the session. An external
+                # daemon holds the journal's own lock and releases it before it takes the heartbeat away, so
+                # probing the native store here would only create a lock nobody holds.
+                if state.harness != HARNESS_ZETTCODE or not self._session_is_locked(state):
                     return self._finish_stop(record, state, keep=keep)
             time.sleep(POLL_SECONDS)
         if for_update:
