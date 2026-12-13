@@ -11451,8 +11451,10 @@ async def test_a_side_question_the_shell_did_not_ask_is_not_drawn(watched: bool)
     await _run_turn(app, harness)
 
     after_the_turn = list(app.transcript.entries)
+    snapshot = UsageSnapshot(input_tokens=200, cache_read_tokens=100, requests=2)
     app.agent.runtime.client.events = [
         AgentEvent(AgentEventType.TEXT_DELTA, "s", delta="the recap's own words"),
+        AgentEvent(AgentEventType.CUSTOM, app.client.session.id, name="session_usage", payload=snapshot.to_payload()),
     ]
     # What a plugin does when it asks the session something for itself: a side question, not a turn of the reader's,
     # and one nobody watches — the recap draws only the quote it makes of the answer.
@@ -11461,6 +11463,7 @@ async def test_a_side_question_the_shell_did_not_ask_is_not_drawn(watched: bool)
     assert answer == "the recap's own words", "the asker still gets the answer, to show its own way"
     assert list(app.transcript.entries) == after_the_turn, "and nothing lands after the turn that ended"
     assert "the recap's own words" not in _rendered(app.transcript, 70)
+    assert app._usage.cache_hit_rate == 0.5, "its usage still appears on the status line"
 
     # The turn after it is drawn: the gate opened again, and did not stay shut over the reader's next request.
     app.agent.runtime.client.events = [AgentEvent(AgentEventType.TEXT_DELTA, "s", delta="the next answer")]

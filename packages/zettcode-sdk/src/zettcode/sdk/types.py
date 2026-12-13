@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
 from zettcode.engine.inbox import WaitingLike
 from zettcode.modes import MODE_STEER
-from zettcode.wire import HARNESS_ZETTCODE, RosterPeer, SessionCache
+from zettcode.wire import HARNESS_ZETTCODE, BranchCache, RosterPeer, SessionCache, branch_cache_rate
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from .events import Event
@@ -117,9 +117,7 @@ class Usage:
         ``None`` means no input yet, or a counted call that said nothing about what it read from the cache.
         A reported zero read is a measured miss, and stays ``0.0``.
         """
-        if not self.cache_reported or not self.input_tokens:
-            return None
-        return self.cache_read_tokens / self.input_tokens
+        return branch_cache_rate(self.cache_read_tokens, self.input_tokens, self.cache_reported)
 
     @property
     def output_rate(self) -> float | None:
@@ -443,6 +441,7 @@ class Peer(RosterPeer):
     context_window: int | None = None
     cache_hit_rate: float | None = None
     session_cache: SessionCache | None = None
+    branch_cache: BranchCache | None = None
 
 
 #: What a session sends back for a turn that did not end in an answer, so the sender is not left waiting.
@@ -600,6 +599,7 @@ class DaemonInfo:
     #: Native daemon's last reported automatic compaction threshold, in tokens, or ``None`` when unreported.
     compaction_max_tokens: int | None = None
     session_cache: SessionCache | None = None
+    branch_cache: BranchCache | None = None
 
 
 @dataclass(frozen=True, slots=True)

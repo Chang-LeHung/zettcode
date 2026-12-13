@@ -9,7 +9,7 @@ from zettcode.broker.hub import Hub
 from zettcode.broker.models import SessionInfo
 from zettcode.broker.protocol import PeerInfo, SessionUpdate
 from zettcode.broker.roster import Roster
-from zettcode.wire import SessionCache
+from zettcode.wire import BranchCache, SessionCache
 
 
 def test_work_clock_starts_once_resets_on_idle_and_new_session(monkeypatch):
@@ -91,14 +91,18 @@ def test_bad_cache_hit_rates_do_not_drop_the_peer(rate):
 @pytest.mark.parametrize("cache", [None, SessionCache(from_start=True), SessionCache(200, 800, 2, 3)])
 def test_session_cache_round_trips_in_the_roster_and_graph_without_replacing_the_latest_rate(cache):
     hub = Hub()
-    wire = _describe(SessionInfo("one", cache_hit_rate=0.0, session_cache=cache))
+    branch = BranchCache(600, 800, 3, False)
+    wire = _describe(SessionInfo("one", cache_hit_rate=0.0, session_cache=cache, branch_cache=branch))
     assert ("session_cache" in wire) == (cache is not None)
     hub.roster.set(1, SessionUpdate.parse(wire))
     for result in (hub.listing(), hub.graph(), hub.graph(window=1)):
         [row] = result["sessions"]
         peer = PeerInfo.from_wire(row)
         assert peer.session_cache == cache and peer.cache_hit_rate == 0.0
+        assert peer.branch_cache == branch and peer.branch_cache.rate is None
+        assert SessionCache.from_wire(row["branch_cache"]) is None
         assert ("session_cache" in row) == (cache is not None)
+        assert peer.to_wire(include_branch_cache=False) == {k: v for k, v in row.items() if k != "branch_cache"}
 
 
 @pytest.mark.parametrize("cache", [{"read_tokens": -1}, {"from_start": True}, 0.5, True])

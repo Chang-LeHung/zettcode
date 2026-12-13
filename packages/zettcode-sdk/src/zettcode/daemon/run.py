@@ -39,7 +39,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
     from collections.abc import Callable, Mapping
 
     from zettcode.sdk.client import Client
-    from zettcode.wire import SessionCache
+    from zettcode.wire import BranchCache, SessionCache
 
 #: Messages that may wait behind the turn in progress. Past this the daemon says its inbox is full, and the broker
 #: keeps the message and offers it again when there is room, so a message is neither lost nor living somewhere nobody
@@ -641,7 +641,7 @@ class Daemon:
             self.stopping.set()
             self.record.end_beat()
             raise
-        sent, made, context, cache_rate, session_cache = self._spend()
+        sent, made, context, cache_rate, session_cache, branch_cache = self._spend()
         window, threshold = self._context_limits()
         state = State(
             session_id=self.client.session.id,
@@ -664,6 +664,7 @@ class Daemon:
             compaction_max_tokens=threshold,
             cache_hit_rate=cache_rate,
             session_cache=session_cache,
+            branch_cache=branch_cache,
             broker=self._connected(),
             plugin_arguments={key: dict(value) for key, value in self.options.plugin_arguments.items()} or None,
             plugin_state=plugin_state,
@@ -729,16 +730,19 @@ class Daemon:
             return "stopping"
         return status
 
-    def _spend(self) -> tuple[int | None, int | None, int | None, float | None, SessionCache | None]:
-        """Return token totals, the context level, and the per-call and session cache observations."""
+    def _spend(
+        self,
+    ) -> tuple[int | None, int | None, int | None, float | None, SessionCache | None, BranchCache | None]:
+        """Return token totals, the context level, and the three separately scoped cache observations."""
         try:
             usage = self.client.usage
             context = self.client.measured_context_tokens
             cache_rate = getattr(self.client, "last_cache_hit_rate", None)
             session_cache = getattr(self.client, "session_cache", None)
+            branch_cache = getattr(self.client, "branch_cache", None)
         except Exception:  # noqa: BLE001 - counters are a nicety beside the status a reader needs
-            return None, None, None, None, None
-        return usage.input_tokens, usage.output_tokens, context, cache_rate, session_cache
+            return None, None, None, None, None, None
+        return usage.input_tokens, usage.output_tokens, context, cache_rate, session_cache, branch_cache
 
     def _context_limits(self) -> tuple[int | None, int | None]:
         """Read the active window and live policy, not the model's configured threshold."""
@@ -788,8 +792,8 @@ class Daemon:
         current = State.load(self.record.folder)
         if current is None or not self._owns(current):
             return
-        sent, made, context, cache_rate, session_cache = self._spend()
-        if sent is None and made is None and context is None and cache_rate is None and session_cache is None:
+        sent, made, context, cache_rate, session_cache, branch_cache = self._spend()
+        if all(value is None for value in (sent, made, context, cache_rate, session_cache, branch_cache)):
             # The client could not say what it spent; writing Nones over real numbers would make `list` lose them.
             return
         window, threshold = self._context_limits()
@@ -803,7 +807,8 @@ class Daemon:
             current.compaction_max_tokens,
             current.cache_hit_rate,
             current.session_cache,
-        ) == (sent, made, context, window, threshold, cache_rate, session_cache):
+            current.branch_cache,
+        ) == (sent, made, context, window, threshold, cache_rate, session_cache, branch_cache):
             return
         try:
             self.record.change(
@@ -816,6 +821,7 @@ class Daemon:
                     compaction_max_tokens=threshold,
                     cache_hit_rate=cache_rate,
                     session_cache=session_cache,
+                    branch_cache=branch_cache,
                 ),
                 wait=0,
             )

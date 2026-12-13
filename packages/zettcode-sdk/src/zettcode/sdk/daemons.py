@@ -120,6 +120,7 @@ def _info(record: Record) -> DaemonInfo:
         harness=state.harness,
         cache_hit_rate=state.cache_hit_rate,
         session_cache=state.session_cache,
+        branch_cache=state.branch_cache,
         compaction_max_tokens=state.compaction_max_tokens,
     )
 

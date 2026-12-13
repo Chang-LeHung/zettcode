@@ -709,10 +709,17 @@ def test_a_session_that_never_reported_its_cache_has_no_share_and_does_not_dilut
 
 def test_the_graph_needs_a_sign_in_and_is_what_the_broker_reported(parts):
     client, backend, _ = parts
-    from zettcode.wire import SessionCache
+    from zettcode.wire import BranchCache, SessionCache
 
     backend.graph_data = {
-        "sessions": [{"session_id": "native", "cache_hit_rate": 0.0, "session_cache": SessionCache().to_wire()}],
+        "sessions": [
+            {
+                "session_id": "native",
+                "cache_hit_rate": 0.0,
+                "session_cache": SessionCache().to_wire(),
+                "branch_cache": BranchCache().to_wire(),
+            }
+        ],
         "groups": [],
         "edges": [],
         "recent": [a_message(1, 10.0)],

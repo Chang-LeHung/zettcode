@@ -24,7 +24,7 @@ message graph through the SDK, the sessions stored for this workspace, and the d
   saved metadata fills that one value in, marked ``*``: a request that is exact down to the workspace and the full
   session id, reads one small index file, and never repairs it, opens a transcript, or writes. It only fills a value
   the daemon did not report, and takes CTX as the count and window of one known model — a saved snapshot, not what
-  the process is working with now. CACHE is never filled this way: it stays the daemon's own cumulative tally.
+  the process is working with now. CACHE uses the separate selected-branch report or bounded transcript recovery.
 * **Children**: the Daemons table and keys, limited to records whose explicit parent is the reader's session.
   Stopped children stay listed; sharing a workspace or exchanging messages does not make a daemon a child.
 * **History**: the sessions of this workspace that are only stored, with no process and no daemon record. ``Enter``
@@ -87,7 +87,7 @@ from zettcode.tui import (
     event_key,
 )
 from zettcode.tui.render import Span, Style, TextLine, display_width, truncate, wrap_columns, wrap_words
-from zettcode.wire import HARNESS_ZETTCODE, SessionCache
+from zettcode.wire import HARNESS_CLAUDE_CODE, HARNESS_ZETTCODE, BranchCache, SessionCache
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.plugin_api import PluginContext
@@ -157,6 +157,7 @@ class Peer:
     model: str | None = None
     context_tokens: int | None = None
     context_window: int | None = None
+    branch_cache: BranchCache | None = None
     session_cache: SessionCache | None = None
 
 
@@ -191,20 +192,23 @@ class Daemon:
     harness: str = HARNESS_ZETTCODE
     context_tokens: int | None = None
     context_window: int | None = None
-    session_cache: SessionCache | None = None
+    branch_cache: BranchCache | None = None
     compaction_max_tokens: int | None = None
     #: A context reading from this session's saved metadata, shown only where the record reports none.
     saved_context: tuple[int, int] | None = None
-    #: Where that reading came from, or why there is none. The CACHE column is never filled this way.
+    #: Where that context reading came from, or why there is none.
     context_source: str = ""
+    cache_note: str = ""
+    session_cache: SessionCache | None = None
 
 
 class _ResumeOptions(TypedDict, total=False):
-    """Only recorded optional fields accepted by the SDK's daemon spawn."""
+    """Optional values to pass to the SDK's daemon spawn."""
 
     effort: str
     name: str
     system_prompt: str
+    harness: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -232,6 +236,8 @@ class HubData:
     me_id: str = ""
     #: Whether stored sessions older than the :data:`OFFLINE_LIMIT` newest were left out, which the table says.
     offline_cut: bool = False
+    #: Whether the read-only discovery budget skipped any unindexed transcripts.
+    offline_legacy_limited: bool = False
     #: The reading's own clock, in seconds since the epoch: every LAST cell is an age counted from it, so the ages
     #: are those of the moment the page was read and not of the moment a row happened to be drawn.
     now: float = 0.0
@@ -542,25 +548,53 @@ def _table(
     )
 
 
-def _cache_cell(cache: SessionCache | None) -> str:
+def _cache_cell(cache: BranchCache | SessionCache | None) -> str:
     rate = cache.rate if cache is not None else None
     return NEVER if rate is None else f"{rate:.2%}"
 
 
-def _cache_coverage(cache: SessionCache | None) -> str:
+def _cache_coverage(cache: BranchCache | None, note: str) -> str:
     if cache is None:
-        return "Not tracked or not reported"
+        return note or "No status-line cache counters reported"
+    scope = note or "Selected conversation branch"
+    calls = f"{cache.requests:,} recorded model calls"
+    if not cache.cache_reported:
+        return f"Cache reporting missing for one or more calls\n{calls}\n{scope}"
     tokens = (
-        f"{cache.read_tokens:,} of {cache.input_tokens:,} input tokens read from cache"
+        f"{cache.cache_read_tokens:,} of {cache.input_tokens:,} input tokens read from cache"
         if cache.input_tokens
         else "No measured input"
     )
-    if cache.scope == "thread":
-        return f"{tokens}\nVendor thread totals (call coverage not reported)"
-    unit = "turns" if cache.scope == "turn" else "calls"
-    coverage = f"{cache.measured_calls:,} of {cache.observed_calls:,} tracked {unit} measured"
-    scope = "" if cache.from_start else f"\nIncomplete history (older or unrecorded {unit})"
-    return f"{tokens}\n{coverage}{scope}"
+    return f"{tokens}\n{calls}\n{scope}"
+
+
+def _row_cache(row: Peer | Daemon | None) -> BranchCache | SessionCache | None:
+    """Route each harness to its own counters, never treating a native lifetime tally as branch coverage."""
+    if row is None:
+        return None
+    if row.harness == HARNESS_ZETTCODE:
+        return row.branch_cache
+    scope = {"codex": "thread", HARNESS_CLAUDE_CODE: "turn"}.get(row.harness)
+    cache = row.session_cache
+    return cache if cache is not None and cache.scope == scope else None
+
+
+def _row_cache_coverage(row: Peer | Daemon | None) -> str:
+    cache = _row_cache(row)
+    if isinstance(cache, SessionCache):
+        tokens = (
+            f"{cache.read_tokens:,} of {cache.input_tokens:,} input tokens read from cache"
+            if cache.input_tokens
+            else "No measured input"
+        )
+        if cache.scope == "thread":
+            return f"{tokens}\nVendor thread totals (call coverage not reported)"
+        coverage = f"{cache.measured_calls:,} of {cache.observed_calls:,} tracked turns measured"
+        scope = "" if cache.from_start else "\nIncomplete history (older or unrecorded turns)"
+        return f"{tokens}\n{coverage}{scope}"
+    if row is not None and row.harness != HARNESS_ZETTCODE:
+        return "No vendor cache measurement reported"
+    return _cache_coverage(cache, row.cache_note if isinstance(row, Daemon) else "")
 
 
 def _session_table(data: HubData) -> Table:
@@ -595,7 +629,7 @@ def _session_table(data: HubData) -> Table:
         )
         for peer in sorted(data.peers, key=lambda peer: peer.activity, reverse=True)
         for runtime, context, cache in [
-            (_peer_type(peer), context_size(peer.context_tokens, peer.context_window), _cache_cell(peer.session_cache))
+            (_peer_type(peer), context_size(peer.context_tokens, peer.context_window), _cache_cell(_row_cache(peer)))
         ]
     ]
     return _table(("NAME", "STATE", "UPTIME", "LAST", "CTX", "CACHE", "MODEL", "TITLE", "HARNESS", "WORKSPACE"), rows)
@@ -768,7 +802,7 @@ def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Tab
         # so no level, and no model at all leaves the hint off rather than writing a level next to "no model".
         effort = "" if notice or not daemon.model else daemon.effort
         context = context_cell(index)
-        cache = _cache_cell(daemon.session_cache)
+        cache = _cache_cell(_row_cache(daemon))
         rows.append(
             (
                 daemon.session_id,
@@ -825,9 +859,8 @@ def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Tab
             ),
         )
 
-    if notice and data.offline_cut:
-        # A row of words, not a session: it cannot be marked, so no key acts on it, and it has no `find`, so no search
-        # keeps it. The two lists stay the same length.
+    if notice and data.offline_cut and not data.offline_legacy_limited:
+        # A row of words, not a session: it cannot be marked or acted on, and no search keeps it.
         cut = ListItem(None, "\u2026", f"only the newest {OFFLINE_LIMIT} stored sessions were looked at", disabled=True)
         table = dataclasses.replace(
             table,
@@ -906,8 +939,8 @@ class _RowDetails(DocumentPage):
                     prefix = () if stacked else (Span(label_text, label_style),)
                     lines.append(TextLine((*prefix, Span(row, value_style))))
         definition = (
-            "Cache-read tokens ÷ total input tokens across measured main-conversation model calls. "
-            "— means no measured input."
+            "Cache-read tokens ÷ total input tokens. Native rows use the status line's selected branch; "
+            "external rows use vendor measurements only. — means the ratio is unavailable."
         )
         lines.append(TextLine(()))
         lines.extend(TextLine((Span(row, label_style),)) for row in wrap_words(definition, width))
@@ -936,10 +969,8 @@ class HubPage(ListPage):
         #: Where the mark was on each tab, by place: what a tab is put back where it was with when the row it was on
         #: is gone (see :attr:`marked`, which is tried first).
         self.marks = [0] * len(TABS)
-        #: The id of the row under the mark on each tab, or ``None`` when nothing was marked there. The rows are
-        #: ordered by when each last changed, so a reading can move the one under the mark; the mark follows this id,
-        #: and what the reader chose stays what is marked. ``str`` because a row's value is a session id or a handle.
-        self.marked: list[str | None] = [None] * len(TABS)
+        #: Exact source under the mark: workspace, harness and session ID for stored rows; the roster key otherwise.
+        self.marked: list[str | tuple[str, str, str] | None] = [None] * len(TABS)
         #: What was typed after ``/`` on each tab, and whether the reader is still typing it (on the tab in front).
         self.queries = [""] * len(TABS)
         self._columns = [0] * len(TABS)
@@ -1142,8 +1173,11 @@ class HubPage(ListPage):
                 used += display_width(count)
             used += 3  # air between the search and the note
         left = room - used
-        if self.subtitle is not None and left >= 6:
-            canvas.draw_text(x + used, y, truncate(self.subtitle, left), notice, max_width=left)
+        note = self.subtitle
+        if not note and self.tab == HISTORY and self.data.offline_legacy_limited:
+            note = "legacy history lookup limit reached; some sessions were not checked"
+        if note and left >= 6:
+            canvas.draw_text(x + used, y, truncate(note, left), notice, max_width=left)
 
     def _column_view(self) -> _TableView:
         """Reuse the geometry and paint-only rows until the table, width, or offset changes."""
@@ -1382,9 +1416,15 @@ class HubPage(ListPage):
     def _hold_mark(self) -> None:
         """Remember what the mark on the tab in front is on: the row's id, and its place as the fallback."""
         self.marks[self.tab] = max(0, self.list.selected)
-        rows, chosen = self.list.items, self.list.selected
-        row = rows[chosen] if 0 <= chosen < len(rows) else None
-        self.marked[self.tab] = str(row.value) if row is not None and row.value else None
+        chosen = self.list.selected
+        self.marked[self.tab] = self._mark_at(chosen) if 0 <= chosen < len(self.table.items) else None
+
+    def _mark_at(self, index: int) -> str | tuple[str, str, str] | None:
+        if self.table.daemon_rows:
+            row = self.table.daemon_rows[index]
+            return (row.workspace, row.harness, row.session_id) if row is not None else None
+        value = self.table.items[index].value
+        return str(value) if value else None
 
     def note(self, text: str) -> None:
         """Say one line under the tabs — what a key just did, or why it could not.
@@ -1433,15 +1473,11 @@ class HubPage(ListPage):
         self.footer = self._footer()
         self._repaint()
 
-    def _place_of(self, mark: str | None, rows: Sequence[ListItem]) -> int:
-        """Return the index in ``rows`` of the row ``mark`` names, or the remembered place when that row is gone.
-
-        The rows are keyed by the session id (the handle only when the broker has not given one), so a session that
-        was renamed between two readings is still the same row to the mark.
-        """
+    def _place_of(self, mark: str | tuple[str, str, str] | None, rows: Sequence[ListItem]) -> int:
+        """Return the exact marked source's index, or the remembered place if it has gone."""
         if mark is not None:
             for index, row in enumerate(rows):
-                if not row.disabled and row.value and str(row.value) == mark:
+                if not row.disabled and self._mark_at(index) == mark:
                     return index
         return min(self.marks[self.tab], len(rows) - 1)
 
@@ -1586,19 +1622,19 @@ class HubPage(ListPage):
             peer = next((peer for peer in self.data.peers if (peer.session_id or peer.handle) == item.value), None)
             title = peer.title if peer is not None else ""
             session_id = peer.session_id if peer is not None else ""
-            cache = peer.session_cache if peer is not None else None
+            row: Peer | Daemon | None = peer
         else:
             daemon = self._daemon()
             title = daemon.title if daemon is not None else ""
             session_id = daemon.session_id if daemon is not None else ""
-            cache = daemon.session_cache if daemon is not None else None
+            row = daemon
         cells = (item.label, *self.table.cells[self.list.selected])
         fields = dict(zip(self.table.titles, cells, strict=True))
         fields.update(
             TITLE=title or "untitled",
             ID=session_id,
             CTX=_unpad_context(_context_parts(_unmarked(fields["CTX"]))[0]),
-            CACHE_COVERAGE=_cache_coverage(cache),
+            CACHE_COVERAGE=_row_cache_coverage(row),
         )
         if self.tab in DAEMON_TABS and daemon is not None:
             fields["CTX_SOURCE"] = daemon.context_source or (
@@ -1718,7 +1754,7 @@ class HubPage(ListPage):
         workspace and is not affected.
         """
         owners = [daemon for daemon in self.data.daemons if daemon.session_id == chosen.session_id]
-        if len(owners) < 2:
+        if len(owners) < (1 if self.tab == HISTORY else 2):
             return False
         self.note(
             f"another daemon record uses this session ID, so nothing was {action}; "
@@ -1795,7 +1831,9 @@ class HubCommand(TuiPlugin):
             on_close=self._closer(host),
             on_refresh=lambda: self._start(self._refresh(page, client), page),
             on_stop=lambda session_id: self._start(self._stop(page, client, session_id), page),
-            on_start=lambda session_id: self._start(self._resume(page, client, session_id), page),
+            on_start=lambda session_id: self._start(
+                self._resume(page, client, session_id, from_history=page.tab == HISTORY), page
+            ),
             on_restart=lambda session_id: self._start(self._restart(page, client, session_id), page),
             on_delete=lambda session_id: self._start(self._delete(page, client, session_id), page),
             history_workspace=str(client.workspace) if getattr(client, "workspace", None) else "",
@@ -1945,7 +1983,7 @@ class HubCommand(TuiPlugin):
         await self._refresh(page, client)
         page.note(f"deleted: {said}")
 
-    async def _resume(self, page: HubPage, client: object, session_id: str) -> None:
+    async def _resume(self, page: HubPage, client: object, session_id: str, *, from_history: bool = False) -> None:
         """Start a daemon on an offline session, resuming it: one whose daemon was stopped, or one that is only stored.
 
         A daemon that was stopped starts on the workspace, model, reasoning level, shell level and role its record
@@ -1961,9 +1999,8 @@ class HubCommand(TuiPlugin):
         """
         from zettcode.sdk.daemons import spawn_daemon
 
-        chosen = next(
-            (daemon for daemon in (*page.data.daemons, *page.data.stored) if daemon.session_id == session_id), None
-        )
+        rows = page.data.stored if from_history else page.data.daemons
+        chosen = next((row for row in rows if row.session_id == session_id), None)
         if chosen is None:
             return
         if chosen.status not in STARTABLE:
@@ -1989,8 +2026,10 @@ class HubCommand(TuiPlugin):
                     kept["name"] = chosen.name
                 if chosen.system_prompt:
                     kept["system_prompt"] = chosen.system_prompt
+                if from_history:
+                    kept["harness"] = HARNESS_ZETTCODE  # The registry may have changed since this row was read.
                 # External records name the effective model, not a new model request. The journal owns reopening.
-                model = (chosen.model or None) if page.tab != HISTORY and chosen.harness == HARNESS_ZETTCODE else None
+                model = (chosen.model or None) if not from_history and chosen.harness == HARNESS_ZETTCODE else None
                 started = await spawn_daemon(workspace, model=model, resume=session_id, **kept)
             except Exception as error:  # noqa: BLE001 - the page says what happened, whatever it was
                 text = str(error)
@@ -2004,7 +2043,7 @@ class HubCommand(TuiPlugin):
                 )
             else:
                 note = f"started {started.session_id[:8]}"
-                if page.tab == HISTORY:
+                if from_history:
                     note += "; it is on the Daemons tab now"  # the row leaves this tab: the spawn wrote a record
             await self._refresh(page, client)
         finally:
@@ -2048,6 +2087,7 @@ class HubCommand(TuiPlugin):
                 model=getattr(peer, "model", None),
                 context_tokens=getattr(peer, "context_tokens", None),
                 context_window=getattr(peer, "context_window", None),
+                branch_cache=getattr(peer, "branch_cache", None),
                 session_cache=getattr(peer, "session_cache", None),
             )
             for peer in client.peers()  # type: ignore[attr-defined]
@@ -2075,6 +2115,7 @@ class HubCommand(TuiPlugin):
                 context_tokens=getattr(info, "context_tokens", None),
                 context_window=getattr(info, "context_window", None),
                 # Keep the daemon's own snapshot even if its session is later reopened elsewhere.
+                branch_cache=getattr(info, "branch_cache", None),
                 session_cache=getattr(info, "session_cache", None),
                 compaction_max_tokens=getattr(info, "compaction_max_tokens", None),
             )
@@ -2092,6 +2133,7 @@ class HubCommand(TuiPlugin):
         except Exception:  # noqa: BLE001 - a store that cannot be read costs only the names of sessions that are gone
             listed = ()
         cut = len(listed) > OFFLINE_LIMIT
+        legacy_limited = getattr(listed, "legacy_limited", False)
         # When each stored session of this workspace last changed, by id: its conversation's newest write. Taken from
         # the whole listing, before the table's own cut, because the limit is about how many offline rows are shown
         # and not about what a roster or a daemon row may be dated by: a session older than the newest two hundred
@@ -2141,10 +2183,17 @@ class HubCommand(TuiPlugin):
         if not graph_ok:
             # Nothing to say about who talks to whom, so the picture is empty and says why, not a lone stopped box.
             nodes, links = (), ()
+        legacy = [row for row in daemons if row.harness == HARNESS_ZETTCODE and row.branch_cache is None]
+        daemon_targets = tuple(
+            (row.workspace, row.session_id)
+            for row in sorted(legacy, key=lambda item: item.activity, reverse=True)[:OFFLINE_LIMIT]
+        )
         # When each daemon's row last changed: the record's newest write, or its session's conversation when that is
         # newer (a turn writes the state at its start and end, and the conversation keeps changing in between).
         daemons = tuple(
             dataclasses.replace(daemon, activity=max(daemon.activity, moments.get(daemon.session_id, 0.0)))
+            if daemon.harness == HARNESS_ZETTCODE and _is_in(daemon.workspace, here)
+            else daemon
             for daemon in daemons
         )
         # Offline: the stored sessions of this workspace that nothing accounts for — not the reader's own, not in the
@@ -2168,6 +2217,7 @@ class HubCommand(TuiPlugin):
                     model=entry.get("model"),
                     context_tokens=entry.get("context_tokens"),
                     context_window=entry.get("context_window"),
+                    branch_cache=BranchCache.from_wire(entry.get("branch_cache")),
                     session_cache=SessionCache.from_wire(entry.get("session_cache")),
                 )
                 for entry in graph.get("sessions", ())
@@ -2179,12 +2229,22 @@ class HubCommand(TuiPlugin):
         traffic = _traffic(graph)
         peers = tuple(
             dataclasses.replace(
-                peer, activity=max(moments.get(peer.session_id, 0.0), traffic.get(peer.session_id, 0.0))
+                peer,
+                activity=max(
+                    moments.get(peer.session_id, 0.0)
+                    if peer.harness == HARNESS_ZETTCODE and (not peer.workspace or _is_in(peer.workspace, here))
+                    else 0.0,
+                    traffic.get(peer.session_id, 0.0),
+                ),
             )
             for peer in peers
         )
-        roster = {peer.session_id for peer in peers}
-        accounted = {me, *roster, *(daemon.session_id for daemon in daemons)}
+        roster = {
+            peer.session_id
+            for peer in peers
+            if peer.harness == HARNESS_ZETTCODE and (not peer.workspace or _is_in(peer.workspace, here))
+        }
+        accounted = {me, *roster, *(row.session_id for row in ours if row.harness == HARNESS_ZETTCODE)}
         offline = tuple(
             Daemon(
                 session_id=info.id,
@@ -2193,7 +2253,6 @@ class HubCommand(TuiPlugin):
                 model=getattr(info, "model", None) or "",
                 context_tokens=getattr(info, "context_tokens", None),
                 context_window=getattr(info, "context_window", None),
-                session_cache=getattr(info, "session_cache", None),
                 workspace=str(here),
                 title=info.title or "",
                 activity=moments.get(info.id, 0.0),
@@ -2201,6 +2260,7 @@ class HubCommand(TuiPlugin):
             for info in listed
             if info.id not in accounted
         )
+        offline, daemons = await _with_branch_cache(client, offline, daemons, daemon_targets)
         lap("build")
         return HubData(
             peers=peers,
@@ -2215,6 +2275,7 @@ class HubCommand(TuiPlugin):
             me_title=me_title,
             me_id=me,
             offline_cut=cut,
+            offline_legacy_limited=legacy_limited,
             now=now,
             read_at=read_at,
             began=clock,
@@ -2251,9 +2312,7 @@ def _saved_context(daemon: Daemon, saved: SavedSessionUsage) -> tuple[tuple[int,
 async def _with_saved_usage(client: object, daemons: tuple[Daemon, ...]) -> tuple[Daemon, ...]:
     """Project a saved context reading onto rows whose record reports none, and nothing else.
 
-    The CACHE column is deliberately not filled here: it is the session's cumulative tally as the daemon (or the
-    History listing) reports it, and a fallback that synthesized it from saved metadata would make a lifetime figure
-    look like whatever the column means next.
+    CACHE has its own branch report and transcript recovery. Never substitute the lifetime tally from metadata.
     """
     keys = tuple(_usage_target(daemon) for daemon in daemons)
     # Most recently active rows first, so the cap keeps what the reader is looking at. The SDK lists newest records
@@ -2290,6 +2349,44 @@ async def _with_saved_usage(client: object, daemons: tuple[Daemon, ...]) -> tupl
             context, context_source = _saved_context(daemon, snapshot)
         rows.append(dataclasses.replace(daemon, saved_context=context, context_source=context_source))
     return tuple(rows)
+
+
+async def _with_branch_cache(
+    client: object,
+    offline: tuple[Daemon, ...],
+    daemons: tuple[Daemon, ...],
+    targets: Sequence[tuple[str, str]],
+) -> tuple[tuple[Daemon, ...], tuple[Daemon, ...]]:
+    history: dict[str, BranchCache] = {}
+    saved: dict[tuple[str, str], BranchCache] = {}
+    if offline or targets:
+        try:
+            history, saved = await client.sessions.saved_branch_cache(  # type: ignore[attr-defined]
+                tuple(row.session_id for row in offline), targets
+            )
+        except Exception:  # noqa: BLE001 - an optional local reading must not blank the Hub
+            pass
+    offline = tuple(
+        dataclasses.replace(
+            row,
+            branch_cache=history.get(row.session_id),
+            cache_note=(
+                "Saved selected conversation branch"
+                if row.session_id in history
+                else "No recoverable selected-branch cache counters in this refresh"
+            ),
+        )
+        for row in offline
+    )
+    daemons = tuple(
+        dataclasses.replace(row, cache_note="Daemon's last reported branch snapshot")
+        if row.branch_cache is not None
+        else dataclasses.replace(row, branch_cache=cache, cache_note="Saved conversation branch (not a daemon report)")
+        if (cache := saved.get((row.workspace, row.session_id))) is not None and row.harness == HARNESS_ZETTCODE
+        else row
+        for row in daemons
+    )
+    return offline, daemons
 
 
 async def _recent_graph(client: object, me: str) -> tuple[dict[str, Any], set[str] | None, int | None]:

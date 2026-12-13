@@ -54,7 +54,7 @@ def messaging_tools(messenger: Messenger, session_id: str, current: Callable[[],
         )
 
     async def list_sessions(_args: Mapping[str, object]) -> ToolResult:
-        return ToolResult(json.dumps([peer.to_wire() for peer in messenger.peers()]))
+        return ToolResult(json.dumps([peer.to_wire(include_branch_cache=False) for peer in messenger.peers()]))
 
     async def list_groups(_args: Mapping[str, object]) -> ToolResult:
         return ToolResult(json.dumps([group.name for group in messenger.groups()]))

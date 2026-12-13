@@ -30,6 +30,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import stat
 import threading
 from collections import Counter
 from collections.abc import Iterator, Mapping, Sequence
@@ -55,10 +56,12 @@ from zett_agent.ids import new_uuid7
 from zett_agent.messages import AnyMessage, AssistantMessage, SystemMessage, ToolMessage
 from zett_agent.model import ModelUsage
 
+from zettcode.engine.extensions.usage import session_usage
 from zettcode.engine.service_contracts import SessionStoreService, UsageLedgerService
-from zettcode.wire import SessionCache
+from zettcode.wire import BranchCache, SessionCache
 
 from ..dialogue.side import ORIGIN, READER, SIDE, WATCHED, is_side, is_watched_side
+from .index_io import BINARY_READ_FLAGS, file_stamp, same_open_file
 from .layout import claim_workspace, open_workspace
 from .ledger import Ledger, LedgerReader, SessionStats
 from .locks import prune_empty
@@ -68,6 +71,7 @@ from .metadata import (
     METADATA_FILE,
     SESSION_METADATA_FILE,
     SessionInfo,
+    SessionListing,
     SessionMetadata,
     info_of,
     read_indexed_metadata,
@@ -100,6 +104,18 @@ KEPT_OUTPUT = "tool-output"
 
 #: How many bytes before the end of a read are remembered, to tell an appended file from a replaced one.
 _ANCHOR = 64
+
+# Limits for read-only legacy discovery; indexed rows do not consume the header budget.
+_LISTING_HEADER_BYTES = 64 * 1024
+_LISTING_HEADER_PROBES = 256
+_LISTING_METADATA_BYTES = 4 * 1024 * 1024
+
+
+@dataclass(slots=True)
+class _ListingBudget:
+    headers: int
+    legacy: dict[str, SessionInfo] | None = None
+    limited: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -202,6 +218,8 @@ class SessionPersistenceMixin:
         self._sessions: dict[str, tuple[tuple[int, int] | None, Session]] = {}
         #: Where the last full or partial read of each session stopped, so a log that only grew is read from there.
         self._readings: dict[str, _Reading] = {}
+        # The non-repairing listing reuses even negative legacy header probes while the file is unchanged.
+        self._listing_headers: dict[str, tuple[tuple[int, ...], SessionLine | None]] = {}
         #: A read now runs on a worker thread for the framework's restore hook,
         #: while appends still fold into the same cache on the loop. The lock
         #: orders only the cache lookups and the publish; the parse itself runs
@@ -217,6 +235,17 @@ class SessionPersistenceMixin:
         #: Reads the totals the sessions panel shows; made on the first ask, since most runs never list.
         self._ledger: LedgerReader | None = None
         super().__init__()
+
+    @classmethod
+    def parse_branch_cache(cls, path: Path, session_id: str, data: bytes) -> BranchCache | None:
+        """Interpret a bounded file snapshot just as a normal resume interprets the selected branch."""
+        session, _ = cls._parse_records(path, None, data)
+        if session.header is None or session.header.session_id != session_id:
+            return None
+        branch = session.branch()
+        if any(line.session_id != session_id for line in branch):
+            return None
+        return session_usage(branch).branch_cache
 
     # -- files --------------------------------------------------------------
     def session_dir(self, session_id: str) -> Path:
@@ -343,6 +372,10 @@ class SessionPersistenceMixin:
         return handle.read(anchor) == known.anchor
 
     def _parse_tail(self, path: Path, known: _Reading | None, data: bytes) -> tuple[Session, _Reading]:
+        return self._parse_records(path, known, data)
+
+    @classmethod
+    def _parse_records(cls, path: Path, known: _Reading | None, data: bytes) -> tuple[Session, _Reading]:
         """Parse ``data`` (the whole file, or what follows ``known``) and return the session and where it ended.
 
         Only whole lines are consumed: a final line with no newline is parsed when it is complete JSON (the writer
@@ -381,7 +414,7 @@ class SessionPersistenceMixin:
                 case CompactionLine():
                     compactions.append(parsed)
                 case HeadLine():
-                    self._check_head(parsed, messages)
+                    cls._check_head(parsed, messages)
                     head_id = parsed.head_id
                 case other:
                     raise ValueError(f"Unknown session record: {type(other).__name__}")
@@ -401,13 +434,13 @@ class SessionPersistenceMixin:
                     case CompactionLine():
                         compactions.append(parsed)
                     case HeadLine():
-                        self._check_head(parsed, messages)
+                        cls._check_head(parsed, messages)
                         head_id = parsed.head_id
                     case other:
                         raise ValueError(f"Unknown session record: {type(other).__name__}")
         elif trailing:
             consumed += len(trailing)  # blanks only
-        self._check_links(path, messages, compactions)
+        cls._check_links(path, messages, compactions)
         session = Session(header=header, messages=tuple(messages), compactions=tuple(compactions), head_id=head_id)
         end = base + consumed
         # The anchor comes from the bytes just parsed, never from a second look at the file: a writer could have
@@ -1079,18 +1112,20 @@ class SessionPersistenceMixin:
         if not write_session_metadata(self._metadata_file(session_id), updated):
             raise OSError(f"Could not save the permission level for session {session_id!r}")
 
-    async def list_sessions(self, *, limit: int = 100, offset: int = 0, repair: bool = True) -> list[SessionInfo]:
+    async def list_sessions(
+        self, *, limit: int = 100, offset: int = 0, repair: bool = True
+    ) -> SessionListing[SessionInfo]:
         """Return session metadata by latest activity, newest first.
 
-        Each row is read from the session's own metadata file. By default, an older session
-        with no usable metadata is carried over from its conversation header and the old log.
-        With ``repair=False``, skip such sessions without opening their conversations or writing.
+        Each row is read from the session's own metadata file. Older sessions with no usable metadata
+        are carried over from their conversation header and the old log. With ``repair=False`` the
+        header probe is bounded and the metadata is not written back.
         """
         if limit < 1:
             raise ValueError("limit must be positive")
         if offset < 0:
             raise ValueError("offset cannot be negative")
-        # A file per session, off the event loop even in the read-only case.
+        # Read off the event loop, even without writing anything back.
         return await asyncio.to_thread(self._listing, limit, offset, repair=repair)
 
     async def session_stats(self, session_ids: Sequence[str]) -> dict[str, SessionStats]:
@@ -1105,22 +1140,27 @@ class SessionPersistenceMixin:
             self._ledger = LedgerReader(self.root, self.workspace)
         return await asyncio.to_thread(self._ledger.stats, tuple(session_ids))
 
-    def _listing(self, limit: int, offset: int, *, repair: bool) -> list[SessionInfo]:
+    def _listing(self, limit: int, offset: int, *, repair: bool) -> SessionListing[SessionInfo]:
         """Read every session's row and return one page of them, newest activity first."""
         rows: list[SessionInfo] = []
-        for session_id in self.session_ids():
-            if repair:
-                metadata = self._metadata(session_id)
-            else:
-                indexed = read_indexed_metadata(self.session_dir(session_id), session_id)
-                metadata = indexed[0] if indexed is not None else None
+        budget = _ListingBudget(_LISTING_HEADER_PROBES)
+        ids = self.session_ids()
+        ordered = ids if repair else sorted(ids, key=self._listing_activity, reverse=True)
+        for session_id in ordered:
+            metadata = self._metadata(session_id) if repair else self._readonly_metadata(session_id, budget)
             if metadata is not None:
                 row = info_of(metadata, self.session_path(session_id))
                 if row.session_cache is not None and session_id in self._session_cache_gaps:
                     row = replace(row, session_cache=replace(row.session_cache, from_start=False))
                 rows.append(row)
         rows.sort(key=lambda info: (info.updated_at, info.session_id), reverse=True)
-        return rows[offset : offset + limit]
+        return SessionListing(rows[offset : offset + limit], legacy_limited=budget.limited)
+
+    def _listing_activity(self, session_id: str) -> int:
+        try:
+            return self.session_path(session_id).lstat().st_mtime_ns
+        except OSError:
+            return 0
 
     # -- metadata -------------------------------------------------------------
     def _metadata_file(self, session_id: str) -> Path:
@@ -1166,26 +1206,78 @@ class SessionPersistenceMixin:
         Returns:
             The metadata, or ``None`` when the session has no conversation.
         """
-        found = read_session_metadata(self._metadata_file(session_id), session_id)
+        path = self._metadata_file(session_id)
+        found = read_session_metadata(path, session_id)
         if found is not None:
             return found
         header = self._header(session_id)
         if header is None:
             return None
-        old = self._legacy_rows().get(session_id)
-        metadata = SessionMetadata(
+        metadata = self._from_header(session_id, header, self._legacy_rows().get(session_id))
+        if write_session_metadata(path, metadata, repair=True):
+            return metadata
+        return read_session_metadata(path, session_id) or metadata
+
+    def _readonly_metadata(self, session_id: str, budget: _ListingBudget) -> SessionMetadata | None:
+        indexed = read_indexed_metadata(self.session_dir(session_id), session_id)
+        if indexed is not None:
+            return indexed[0]
+        header = self._listing_header(session_id, budget)
+        if header is None:
+            return None
+        if budget.legacy is None:
+            try:
+                budget.legacy = self._legacy_rows(max_bytes=_LISTING_METADATA_BYTES)
+            except (OSError, ValueError):
+                budget.legacy = {}
+        return self._from_header(session_id, header, budget.legacy.get(session_id))
+
+    @staticmethod
+    def _from_header(session_id: str, header: SessionLine, old: SessionInfo | None) -> SessionMetadata:
+        return SessionMetadata(
             session_id=session_id,
             created_at=old.created_at if old is not None else header.created_at,
             updated_at=old.updated_at if old is not None else header.created_at,
             title=old.title if old is not None else None,
             parent_session_id=header.parent_session_id,
         )
-        path = self._metadata_file(session_id)
-        if write_session_metadata(path, metadata, repair=True):
-            return metadata
-        return read_session_metadata(path, session_id) or metadata
 
-    def _legacy_rows(self) -> dict[str, SessionInfo]:
+    def _listing_header(self, session_id: str, budget: _ListingBudget) -> SessionLine | None:
+        """Probe only a bounded prefix of an unindexed log, once per file stamp."""
+        path = self.session_path(session_id)
+        try:
+            info = path.lstat()
+            if not stat.S_ISREG(info.st_mode):
+                return None
+            stamp = file_stamp(info)
+            with self._cache_lock:
+                cached = self._listing_headers.get(session_id)
+            if cached is not None and cached[0] == stamp:
+                return cached[1]
+            if budget.headers <= 0:
+                budget.limited = True
+                return None
+            budget.headers -= 1
+            with os.fdopen(os.open(path, BINARY_READ_FLAGS), "rb") as handle:
+                opened = os.fstat(handle.fileno())
+                if not same_open_file(info, opened):
+                    return None
+                line = handle.readline(_LISTING_HEADER_BYTES)
+                if file_stamp(os.fstat(handle.fileno())) != file_stamp(opened) or file_stamp(path.lstat()) != stamp:
+                    return None
+            record = LINES.validate_json(line) if len(line) < _LISTING_HEADER_BYTES else None
+            header = record if isinstance(record, SessionLine) and record.session_id == session_id else None
+        except OSError:
+            return None
+        except ValidationError:
+            header = None
+        with self._cache_lock:
+            if len(self._listing_headers) >= 8192:
+                self._listing_headers.pop(next(iter(self._listing_headers)))
+            self._listing_headers[session_id] = (stamp, header)
+        return header
+
+    def _legacy_rows(self, *, max_bytes: int | None = None) -> dict[str, SessionInfo]:
         """Return what the old workspace log says about each session, folded once per change.
 
         Raises:
@@ -1201,7 +1293,8 @@ class SessionPersistenceMixin:
             return {}
         stamp = (stat.st_mtime_ns, stat.st_size)
         if self._legacy is None or self._legacy[0] != stamp:
-            self._legacy = (stamp, {info.session_id: info for info in read_metadata(path)})
+            rows = read_metadata(path) if max_bytes is None else read_metadata(path, max_bytes=max_bytes)
+            self._legacy = (stamp, {info.session_id: info for info in rows})
         return self._legacy[1]
 
     async def close(self) -> None:

@@ -435,7 +435,14 @@ def test_junk_in_the_options_is_ignored():
 
 
 def test_a_usage_event_becomes_the_sessions_totals():
-    payload = {"input_tokens": 120, "output_tokens": 30, "cache_read_tokens": 80, "requests": 2, "seconds": 1.5}
+    payload = {
+        "input_tokens": 120,
+        "output_tokens": 30,
+        "cache_read_tokens": 80,
+        "cache_reported": True,
+        "requests": 2,
+        "seconds": 1.5,
+    }
 
     updated = one(custom(USAGE_EVENT_NAME, payload))
 
@@ -444,9 +451,20 @@ def test_a_usage_event_becomes_the_sessions_totals():
     )
 
 
+@pytest.mark.parametrize("coverage", [{}, {"cache_reported": False}, {"cache_reported": "true"}])
+def test_a_usage_event_without_confirmed_coverage_keeps_counts_but_not_a_rate(coverage):
+    payload = {"input_tokens": 120, "cache_read_tokens": 80, **coverage}
+
+    usage = one(custom(USAGE_EVENT_NAME, payload)).usage
+
+    assert (usage.input_tokens, usage.cache_read_tokens) == (120, 80)
+    assert not usage.cache_reported and usage.cache_hit_rate is None
+
+
 def test_a_usage_event_with_junk_reads_as_zeros_rather_than_failing():
-    assert one(custom(USAGE_EVENT_NAME, {"input_tokens": "lots", "seconds": None})).usage == Usage()
-    assert one(custom(USAGE_EVENT_NAME, "junk")).usage == Usage()
+    unknown = Usage(cache_reported=False)
+    assert one(custom(USAGE_EVENT_NAME, {"input_tokens": "lots", "seconds": None})).usage == unknown
+    assert one(custom(USAGE_EVENT_NAME, "junk")).usage == unknown
 
 
 def test_an_mcp_notice_is_a_notice():

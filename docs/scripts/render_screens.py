@@ -74,7 +74,7 @@ from zettcode.sdk.types import (
     WorkspaceUsage,
 )
 from zettcode.tui import DARK, Canvas, Screen
-from zettcode.wire import SessionCache
+from zettcode.wire import BranchCache
 
 #: The page the documentation shows is the dark palette on the same background the home page's picture uses.
 THEME = replace(DARK, background="#232a2e")
@@ -676,7 +676,7 @@ def hub_canvas() -> Canvas:
                 model="deepseek-v4-pro",
                 context_tokens=32_000,
                 context_window=128_000,
-                session_cache=SessionCache(75_000, 80_000, 4, 4, True),
+                branch_cache=BranchCache(75_000, 80_000, 4),
                 name="builder",
                 title="tool builder",
                 workspace="/work/zettcode",
@@ -692,7 +692,7 @@ def hub_canvas() -> Canvas:
                 model="claude-sonnet-4-5",
                 context_tokens=9_000,
                 context_window=200_000,
-                session_cache=SessionCache(0, 9_000, 1, 1, True),
+                branch_cache=BranchCache(0, 9_000, 1),
                 name="review-diff-emphasis",
                 title="Review word-level diff emphasis",
                 workspace="/work/zettcode",

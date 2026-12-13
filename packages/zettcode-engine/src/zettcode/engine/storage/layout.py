@@ -29,6 +29,7 @@ import base64
 import hashlib
 import os
 import re
+import stat
 from pathlib import Path
 
 from zettcode.filelock import is_held
@@ -157,25 +158,29 @@ def find_workspace(root: str | Path, workspace: str | Path) -> Path:
 
 
 def find_owned_workspace(root: Path, workspace: Path) -> Path | None:
-    """Find storage without guessing ownership of an ambiguous readable key, or changing anything.
+    """Find storage without guessing ownership of an ambiguous readable key, or changing anything."""
+    found = find_owned_workspace_with_stamp(root, workspace)
+    return found[0] if found is not None else None
 
-    Unlike the writable path, nothing this reader finds can be created or claimed, so evidence it cannot trust is
-    skipped: the note is read bounded and without following a link, and only a legacy folder may have none.
-    """
+
+def find_owned_workspace_with_stamp(root: Path, workspace: Path) -> tuple[Path, os.stat_result] | None:
+    """Return the directory's identity before checking its bounded, no-follow owner note."""
     path = _resolve(workspace)
-    readable = root / workspace_key(path)
-    legacy = root / legacy_workspace_key(path)
-    for folder, allow_absent_owner in ((readable, False), (legacy, legacy != readable)):
-        if folder.is_symlink() or not folder.is_dir():
+    readable, legacy = root / workspace_key(path), root / legacy_workspace_key(path)
+    for folder in dict.fromkeys((readable, legacy)):
+        try:
+            folder_stat = folder.lstat()
+        except OSError:
+            continue
+        if not stat.S_ISDIR(folder_stat.st_mode):
             continue
         try:
             owner, _ = read_small_file(folder / OWNER_FILE, 64 * 1024)
             if owner.decode("utf-8").strip() == str(path):
-                return folder
+                return folder, folder_stat
         except FileNotFoundError:
-            # Only the legacy key represents the whole path without the readable key's separator ambiguity.
-            if allow_absent_owner:
-                return folder
+            if folder != readable:  # Only the older key identifies the whole path.
+                return folder, folder_stat
         except (OSError, UnicodeError):
             continue
     return None

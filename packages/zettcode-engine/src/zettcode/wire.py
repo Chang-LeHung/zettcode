@@ -86,6 +86,48 @@ class SessionCache:
         return cls(read, sent, measured, observed, from_start, scope)
 
 
+@dataclass(frozen=True, slots=True)
+class BranchCache:
+    """Cache counters from the cumulative usage the status line reads.
+
+    The distinct wire shape is intentional: neither a last-call percentage nor a #453 lifetime tally describes
+    the selected branch. Older readers do not mistake this for a lifetime tally, even when all calls reported.
+    """
+
+    cache_read_tokens: int = 0
+    input_tokens: int = 0
+    requests: int = 0
+    cache_reported: bool = True
+
+    @property
+    def rate(self) -> float | None:
+        """Return the share when the counted calls measured their cache reads and there was input."""
+        return branch_cache_rate(self.cache_read_tokens, self.input_tokens, self.cache_reported)
+
+    def to_wire(self) -> dict[str, int | bool]:
+        """Return the compact status-line counters."""
+        return asdict(self)
+
+    @classmethod
+    def from_wire(cls, raw: object) -> BranchCache | None:
+        """Read only the active-branch shape, not older cache fields or partially reported counters."""
+        if not isinstance(raw, Mapping):
+            return None
+        read, sent, requests, reported = (
+            raw.get(key) for key in ("cache_read_tokens", "input_tokens", "requests", "cache_reported")
+        )
+        if not (type(read) is type(sent) is type(requests) is int and type(reported) is bool):
+            return None
+        if not (0 <= read <= sent <= 2**53 - 1 and 0 <= requests <= 2**53 - 1 and (requests or not sent)):
+            return None
+        return cls(read, sent, requests, reported)
+
+
+def branch_cache_rate(read: int, sent: int, reported: bool) -> float | None:
+    """One cache-share rule for replay, SDK usage, the status line, and Hub."""
+    return read / sent if reported and sent else None
+
+
 class RosterPeer(ABC):
     """Another session as completion and addressing read it.
 
