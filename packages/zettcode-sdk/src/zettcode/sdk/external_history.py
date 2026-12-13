@@ -61,6 +61,8 @@ class _Metadata:
     foreground_workspace_write: bool = False
     foreground_collaboration_mode: Literal["default", "plan"] = "default"
     foreground_messaging: bool = False
+    # The last model a daemon turn confirmed, for display only. It never opens the vendor conversation.
+    effective_model: str | None = None
 
 
 _CHUNK_SIZE = 64 * 1024
@@ -203,6 +205,8 @@ class ExternalHistory:
             metadata = replace(
                 metadata,
                 model=model,
+                # An observation belongs to the selection it was made under; a different request retires it.
+                effective_model=metadata.effective_model if metadata.model == model else None,
                 handle=handle or metadata.handle,
                 effort=effort or metadata.effort,
                 daemon_messaging=metadata.daemon_messaging if daemon_messaging is None else daemon_messaging,
@@ -261,6 +265,26 @@ class ExternalHistory:
     def set_effort(self, effort: str | None, *, handle: str | None = None) -> None:
         metadata = self._metadata()
         self._save_metadata(replace(metadata, effort=effort, handle=handle or metadata.handle))
+
+    def effective_model(self) -> str | None:
+        effective = self._metadata().effective_model
+        if effective is not None and (not isinstance(effective, str) or not effective):
+            raise ValueError("invalid saved external effective model")
+        return effective
+
+    def set_effective_model(self, model: str) -> None:
+        """Record a model a daemon turn reported, as an observation for display only.
+
+        This is not the reopen selection: ``model`` keeps saying what the daemon was asked to run, and only that
+        opens the vendor conversation again. Only a turn that reported a model calls this, so an unidentified turn
+        leaves the observation alone and nothing here clears it; an equal observation is not a second write. The
+        interactive binding stays out of this path, because a display value is not its bound model.
+        """
+        metadata = self._metadata()
+        if metadata.foreground:
+            raise ValueError("only a daemon journal records an effective model")
+        if metadata.effective_model != model:
+            self._save_metadata(replace(metadata, effective_model=model))
 
     def resume_handle(self) -> str | None:
         return self._metadata().handle

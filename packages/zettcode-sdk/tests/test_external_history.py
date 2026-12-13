@@ -37,6 +37,7 @@ from zettcode.harness import (
 from zettcode.modes import MODE_FOLLOWUP, MODE_STEER
 from zettcode.sdk.daemons import daemon_history_page
 from zettcode.sdk.external_history import ExternalHistory, HistoryEvent
+from zettcode.sdk.types import DIRECT_FAILED
 
 SESSION_ID = "00112233-4455-6677-8899-aabbccddeeff"
 HANDLE = "vendor:conversation/session?opaque=1"
@@ -91,6 +92,33 @@ class _InteractiveHarness(_Harness):
         resume_after_first_turn=True,
         text_only=True,
     )
+
+
+class _ConfirmingConversation(_Conversation):
+    """A vendor that names the model only in a turn's telemetry, as Claude Code does."""
+
+    def __init__(self, handle: str | None, model: str | None) -> None:
+        super().__init__(handle)
+        self.model = model
+
+    async def turn(self, prompt: Prompt) -> AsyncIterator[TurnEvent]:
+        self.prompts.put_nowait(prompt)
+        answer = await self.answers.get()
+        self._handle = HANDLE
+        yield AssistantText(answer)
+        yield TurnEnd(answer, telemetry=TurnTelemetry(model=self.model))
+
+
+class _ConfirmingHarness(_Harness):
+    def __init__(self, model: str | None) -> None:
+        super().__init__()
+        self.model = model
+
+    @asynccontextmanager
+    async def open(self, options: OpenOptions) -> AsyncIterator[Conversation]:
+        conversation = _ConfirmingConversation(options.resume_handle, self.model)
+        self.opened.put_nowait((options, conversation))
+        yield conversation
 
 
 def _message(text: str, *, mode: str = MODE_FOLLOWUP) -> Incoming:
@@ -273,6 +301,12 @@ async def test_exact_resume_does_not_replace_a_thread_with_a_missing_handle(tmp_
     assert journal.has_turns()
 
 
+async def _accepting(daemon: external.ExternalDaemon) -> None:
+    # The adapter yields before the host finishes startup and admits broker messages.
+    while not daemon.accepting:
+        await asyncio.sleep(0.001)
+
+
 async def test_external_daemon_refuses_a_held_journal_writer_lock(tmp_path, monkeypatch, capsys):
     workspace = tmp_path / "workspace"
     workspace.mkdir()
@@ -421,6 +455,266 @@ async def test_context_needs_the_turns_own_confirmed_model_but_cache_does_not(tm
     assert daemon.broker.model == "requested"
     assert daemon.usage.context is None and daemon.usage.window is None
     assert daemon.usage.cache.rate == 0.25
+
+
+async def test_a_turn_observes_only_the_model_the_vendor_confirmed(tmp_path, monkeypatch):
+    """The request never moves; only the display observation follows a confirmed turn."""
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    monkeypatch.setenv("ZETTCODE_BROKER_DIR", str(tmp_path / "broker"))
+    harness = _Harness()
+    options = Options(tmp_path, "token", model="requested", permission="deny", harness=harness.id)
+    daemon = external.ExternalDaemon(options, SESSION_ID, harness)
+    daemon.history.initialize(SESSION_ID, harness.id, options.model, handle=HANDLE)
+    assert daemon.history.summary(SESSION_ID).effective_model is None
+
+    async def turn(model: str | None, *, telemetry: bool = True) -> None:
+        conversation = _ConfirmingConversation(HANDLE, model) if telemetry else _Conversation(HANDLE)
+        conversation.answers.put_nowait("answer")
+        await daemon.turn(conversation, _message("prompt"))
+
+    await turn("vendor-x")
+    saved = daemon.history.summary(SESSION_ID)
+    assert (saved.model, saved.effective_model) == ("requested", "vendor-x")
+    assert daemon.broker.model == "vendor-x"
+    # A turn that cannot identify its model changes neither the request nor the observation.
+    await turn(None)
+    assert daemon.history.summary(SESSION_ID).effective_model == "vendor-x"
+    # Nor does a turn with no telemetry at all.
+    await turn(None, telemetry=False)
+    assert daemon.history.summary(SESSION_ID).effective_model == "vendor-x"
+    assert daemon.broker.model == "vendor-x"
+    # A turn that confirms another model replaces the observation, never the request.
+    await turn("vendor-y")
+    saved = daemon.history.summary(SESSION_ID)
+    assert (saved.model, saved.effective_model) == ("requested", "vendor-y")
+    assert daemon.broker.model == "vendor-y"
+    assert [event.turn for event in daemon.history.events() if event.kind == "end"] == [1, 2, 3, 4]
+
+
+def test_an_effective_model_is_saved_once_and_only_for_a_daemon(tmp_path):
+    history = ExternalHistory(tmp_path / "events.jsonl")
+    history.initialize(SESSION_ID, "agy", None, handle=HANDLE)
+    history.set_effective_model("vendor-x")
+    metadata = history.path.with_name("events.jsonl.meta.json")
+    written = metadata.stat()
+    assert history.effective_model() == "vendor-x"
+    assert history.summary(SESSION_ID).model is None, "an observation is not the requested selection"
+    history.set_effective_model("vendor-x")
+    again = metadata.stat()
+    assert (again.st_ino, again.st_mtime_ns) == (written.st_ino, written.st_mtime_ns)
+
+    # The interactive binding has no display observation; its model is what it opens with.
+    foreground = ExternalHistory(tmp_path / "interactive.jsonl")
+    foreground.initialize("interactive", "claude-code", "vendor-x", foreground=True, handle=HANDLE)
+    before = foreground.path.with_name("interactive.jsonl.meta.json").read_bytes()
+    with pytest.raises(ValueError, match="only a daemon journal"):
+        foreground.set_effective_model("vendor-y")
+    assert foreground.path.with_name("interactive.jsonl.meta.json").read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("requested", "resume_model", "opened"),
+    [(None, None, None), ("vendor-a", None, "vendor-a"), ("vendor-a", "vendor-a", "vendor-a")],
+)
+async def test_a_resumed_daemon_opens_on_its_request_and_shows_the_observed_model(
+    tmp_path, monkeypatch, requested, resume_model, opened
+):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    monkeypatch.setenv("ZETTCODE_BROKER_DIR", str(tmp_path / "broker"))
+    monkeypatch.setattr(external, "_stop_on_signals", lambda _: None)
+    monkeypatch.setattr(external, "uuid4", lambda: UUID(SESSION_ID))
+    harness = _ConfirmingHarness("vendor-b")
+    options = Options(workspace, "token", model=requested, permission="deny", harness=harness.id)
+    resuming = replace(options, session=SESSION_ID, token="second", model=resume_model)
+    first = external.ExternalDaemon(options, SESSION_ID, harness)
+    resumed = external.ExternalDaemon(resuming, SESSION_ID, harness)
+    daemons = iter((first, resumed))
+    monkeypatch.setattr(external, "ExternalDaemon", lambda *_: next(daemons))
+    replies: asyncio.Queue[tuple[Incoming, str]] = asyncio.Queue()
+
+    async def reply(message, text):
+        replies.put_nowait((message, text))
+
+    for daemon in (first, resumed):
+        monkeypatch.setattr(daemon.broker, "connect", AsyncMock())
+        monkeypatch.setattr(daemon.broker, "close", AsyncMock())
+        monkeypatch.setattr(daemon.broker, "reply", reply)
+
+    worker = asyncio.create_task(external.serve_external(options, harness))
+    try:
+        opening, conversation = await asyncio.wait_for(harness.opened.get(), 2)
+        assert (opening.model, opening.resuming) == (requested, False)
+        await asyncio.wait_for(_accepting(first), 2)
+        message = _message("first")
+        assert first.take(message).accepted
+        assert await asyncio.wait_for(conversation.prompts.get(), 2) == Prompt(message.text)
+        conversation.answers.put_nowait("answer")
+        assert await asyncio.wait_for(replies.get(), 2) == (message, "answer")
+    finally:
+        first.stopping.set()
+        assert await asyncio.wait_for(worker, 2) == EXIT_OK
+
+    journal = ExternalHistory(first.history.path)
+    saved = journal.summary(SESSION_ID)
+    assert (saved.model, saved.effective_model) == (requested, "vendor-b")
+    assert journal.resume_handle() == HANDLE
+
+    # The vendor reports another model for the resumed turn, so the observation follows it.
+    harness.model = "vendor-a"
+    worker = asyncio.create_task(external.serve_external(resuming, harness))
+    try:
+        opening, conversation = await asyncio.wait_for(harness.opened.get(), 2)
+        assert (opening.model, opening.resuming, opening.resume_handle) == (opened, True, HANDLE)
+        await asyncio.wait_for(_accepting(resumed), 2)
+        # The record shows what the vendor reported, before the resumed conversation runs another turn.
+        assert state.State.load(resumed.record.folder).model == "vendor-b"
+        assert resumed.broker.model == "vendor-b"
+        assert [event.turn for event in journal.events() if event.kind == "user"] == [1]
+        assert journal.summary(SESSION_ID).model == requested, "resume never rewrites the request"
+        message = _message("after resume")
+        assert resumed.take(message).accepted
+        assert await asyncio.wait_for(conversation.prompts.get(), 2) == Prompt(message.text)
+        conversation.answers.put_nowait("answer")
+        assert await asyncio.wait_for(replies.get(), 2) == (message, "answer")
+    finally:
+        resumed.stopping.set()
+        assert await asyncio.wait_for(worker, 2) == EXIT_OK
+
+    saved = journal.summary(SESSION_ID)
+    assert (saved.model, saved.effective_model) == (requested, "vendor-a")
+    assert resumed.broker.model == "vendor-a"
+
+
+async def test_a_new_request_is_shown_until_a_turn_confirms_another(tmp_path, monkeypatch):
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    monkeypatch.setenv("ZETTCODE_BROKER_DIR", str(tmp_path / "broker"))
+    monkeypatch.setattr(external, "_stop_on_signals", lambda _: None)
+    harness = _ConfirmingHarness("vendor-y")
+    resuming = Options(workspace, "token", model="vendor-x", permission="deny", harness=harness.id, session=SESSION_ID)
+    daemon = external.ExternalDaemon(resuming, SESSION_ID, harness)
+    journal = daemon.history
+    journal.initialize(SESSION_ID, harness.id, "vendor-a", handle=HANDLE)
+    journal.append(journal.begin(Prompt("saved prompt"), sender="peer", via=VIA_USER, group=None), "end", text="old")
+    journal.set_effective_model("vendor-b")
+
+    @asynccontextmanager
+    async def open_harness(opening):
+        assert (opening.model, opening.resuming, opening.resume_handle) == ("vendor-x", True, HANDLE)
+        yield _ConfirmingConversation(opening.resume_handle, harness.model)
+
+    async def work(conversation):
+        assert daemon.accepting
+        # The new request is what the reader asked for, and the old observation is gone with the old selection.
+        saved = journal.summary(SESSION_ID)
+        assert (saved.model, saved.effective_model) == ("vendor-x", None)
+        assert state.State.load(daemon.record.folder).model == "vendor-x"
+        conversation.answers.put_nowait("answer")
+        await daemon.turn(conversation, _message("after the request"))
+        daemon.stopping.set()
+
+    monkeypatch.setattr(harness, "open", open_harness)
+    monkeypatch.setattr(external, "ExternalDaemon", lambda *_: daemon)
+    monkeypatch.setattr(daemon.broker, "connect", AsyncMock())
+    monkeypatch.setattr(daemon.broker, "close", AsyncMock())
+    monkeypatch.setattr(daemon.broker, "reply", AsyncMock())
+    monkeypatch.setattr(daemon, "work", work)
+    assert await external.serve_external(resuming, harness) == EXIT_OK
+    saved = journal.summary(SESSION_ID)
+    assert (saved.model, saved.effective_model) == ("vendor-x", "vendor-y")
+    assert daemon.broker.model == "vendor-y"
+
+
+async def test_a_failed_observation_write_leaves_the_turn_unconfirmed(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    monkeypatch.setenv("ZETTCODE_BROKER_DIR", str(tmp_path / "broker"))
+    harness = _Harness()
+    options = Options(tmp_path, "token", model="requested", permission="deny", harness=harness.id)
+    daemon = external.ExternalDaemon(options, SESSION_ID, harness)
+    daemon.history.initialize(SESSION_ID, harness.id, options.model, handle=HANDLE)
+    daemon.mark("starting", starting=True)
+    daemon.accepting = True
+    monkeypatch.setattr(daemon.broker, "reply", AsyncMock())
+
+    original = ExternalHistory._save_metadata
+
+    def failing(history: ExternalHistory, metadata) -> None:
+        if metadata.effective_model is not None:
+            raise OSError("no space left")
+        original(history, metadata)
+
+    monkeypatch.setattr(ExternalHistory, "_save_metadata", failing)
+    conversation = _ConfirmingConversation(HANDLE, "vendor-x")
+    conversation.answers.put_nowait("answer")
+    message = _message("prompt")
+    assert daemon.take(message).accepted
+    await asyncio.wait_for(daemon.work(conversation), 2)
+
+    # The turn never committed: no end event, no new observation, and the sender was told it failed.
+    assert daemon.history.effective_model() is None
+    assert [event.kind for event in daemon.history.events()] == ["open", "user", "assistant"]
+    ((sent, text),) = (call.args for call in daemon.broker.reply.await_args_list)
+    assert sent.text == message.text and text.startswith(DIRECT_FAILED) and "no space left" not in text
+
+
+def test_an_observation_without_a_recorded_end_is_display_only(tmp_path):
+    """A process that dies between the observation and the end leaves no committed turn or reopen input."""
+    history = ExternalHistory(tmp_path / "events.jsonl")
+    history.initialize(SESSION_ID, "agy", "vendor-a", handle=HANDLE)
+    history.begin(Prompt("died mid-turn"), sender="peer", via=VIA_USER, group=None)
+    history.set_effective_model("vendor-b")
+    assert [event.kind for event in history.events()] == ["open", "user"]
+    assert history.effective_model() == "vendor-b"
+    assert history.summary(SESSION_ID).model == "vendor-a", "the request still opens the conversation"
+
+
+@pytest.mark.parametrize(("resume_model", "opened"), [(None, "reported-model"), ("vendor-z", "vendor-z")])
+async def test_a_daemon_with_no_journal_inherits_the_displaced_records_model(
+    tmp_path, monkeypatch, resume_model, opened
+):
+    """A permitted pre-journal resume falls back to the descriptor, unless `--model` names one."""
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    monkeypatch.setenv("ZETTCODE_BROKER_DIR", str(tmp_path / "broker"))
+    monkeypatch.setattr(external, "_stop_on_signals", lambda _: None)
+    harness = _ConfirmingHarness("vendor-x")
+    resuming = Options(
+        workspace, "token", model=resume_model, permission="deny", harness=harness.id, session=SESSION_ID
+    )
+    daemon = external.ExternalDaemon(resuming, SESSION_ID, harness)
+    # A previous owner committed its configuration but failed before its journal could say what it asked for.
+    daemon.record.save(replace(daemon.initial, pid=0, model="reported-model", status="idle", token="previous"))
+
+    @asynccontextmanager
+    async def open_harness(opening):
+        assert (opening.model, opening.resuming, opening.resume_handle) == (opened, True, None)
+        yield _ConfirmingConversation(None, "vendor-x")
+
+    async def work(_conversation):
+        daemon.stopping.set()
+
+    monkeypatch.setattr(harness, "open", open_harness)
+    monkeypatch.setattr(external, "ExternalDaemon", lambda *_: daemon)
+    monkeypatch.setattr(daemon.broker, "connect", AsyncMock())
+    monkeypatch.setattr(daemon.broker, "close", AsyncMock())
+    monkeypatch.setattr(daemon, "work", work)
+    assert await external.serve_external(resuming, harness) == EXIT_OK
+    assert daemon.history.summary(SESSION_ID).model == opened
+
+
+def test_a_missing_metadata_file_is_never_treated_as_a_pre_journal_daemon(tmp_path):
+    """Only a journal that never existed permits the descriptor fallback; a read-only resume needs the journal."""
+    history = ExternalHistory(tmp_path / "events.jsonl")
+    with pytest.raises(ValueError, match="metadata is missing; refusing to recreate it"):
+        history.daemon_resume("session", "fake", require_existing=True)
+    history.path.touch()
+    with pytest.raises(ValueError, match="metadata is missing; refusing to recreate it"):
+        history.daemon_resume("session", "fake", require_existing=False)
+    assert not history.path.with_name("events.jsonl.meta.json").exists()
 
 
 async def test_failed_thread_overflow_clears_usage_from_descriptor_and_resume(tmp_path, monkeypatch):

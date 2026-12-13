@@ -115,9 +115,12 @@ undo actions that already happened.
 Stop a Claude Code daemon and run `zettcode daemon spawn --resume <id>` to resume it; the daemon record remembers
 its harness and permission mode, including previously saved `deny`. To change mode, stop the daemon and pass
 `--permission auto` or `--permission deny` with `--resume`. ZettCode also saves the visible conversation locally,
-separately from Claude Code's resume data. This
-includes tool arguments and text results, which may contain sensitive information. A call with no recorded result is
-unconfirmed, not necessarily undone. Deleting the daemon record does not delete either copy of the history.
+separately from Claude Code's resume data. This includes tool arguments and text results, which may contain
+sensitive information. It also records the model each turn reports and shows it in the daemon's record and the
+session tree; that report is displayed, not used to choose the model a resume runs. ZettCode passes the model given
+with `--model`, or otherwise the model the daemon was already asked to run, and leaves the choice to the vendor when
+neither names one. A call with no recorded result is unconfirmed, not necessarily undone. Deleting the daemon record
+does not delete either copy of the history.
 In `/hub`, highlight the daemon on **Daemons** or **Children** and press `h` to read its local history without
 resuming it. Scroll with the mouse wheel or arrow keys, click a tool row to expand it, and press Esc to return.
 Scroll up at the top to load older events. `zettcode resume` still does not open

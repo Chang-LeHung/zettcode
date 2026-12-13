@@ -677,6 +677,11 @@ class ExternalDaemon:
         ):
             # An invalid thread replacement must not resurrect the old tally on resume.
             detail["usage"] = usage.to_wire()
+        if model is not None:
+            # The record and the listing show what the vendor reported. This is display metadata, written before
+            # the end event so a torn turn never looks committed, and it never opens the next conversation: an
+            # unidentified turn keeps the saved observation, and an equal one is not a second write.
+            self.history.set_effective_model(model)
         self.history.append(number, "end", text=end.text, error=end.error, interrupted=interrupted, **detail)
         self.usage = usage
         if report is not None and model is not None:
@@ -769,7 +774,10 @@ async def serve_external(options: Options, harness: Harness) -> int:
         # before it became ready. Only pre-journal daemons inherit a model from the displaced descriptor.
         previous_model = saved.model if saved is not None else daemon.displaced.model if daemon.displaced else None
         model = options.model if options.model is not None else previous_model
-        daemon.broker.model = model
+        # What the daemon was asked to run is the only thing that opens the vendor. An observation belongs to the
+        # request it was made under, so the same request shows it before the next turn instead of reopening on it.
+        observed = model_id(saved.effective_model) if saved is not None and saved.model == model else None
+        daemon.broker.model = observed or model
         effort = options.effort if options.effort is not None else saved.effort if saved is not None else None
         require_effort(harness, effort)
         has_turns = saved is not None and daemon.history.has_turns()
@@ -853,7 +861,9 @@ async def serve_external(options: Options, harness: Harness) -> int:
                 daemon_messaging=messaging,
                 parent_session_id=options.parent_session_id,
             )
-            daemon.broker.model = model_id(conversation.confirmed_model) or model
+            # A model the vendor confirms now is the newest observation; without one the record keeps the saved
+            # observation or the request, so a resume shows what it knows before a turn instead of going blank.
+            daemon.broker.model = model_id(conversation.confirmed_model) or daemon.broker.model
             daemon.confirmed_effort = effort_id(conversation.confirmed_effort)
             await daemon.report("idle")
             if daemon.stopping.is_set():
