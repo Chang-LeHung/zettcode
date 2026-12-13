@@ -24,6 +24,7 @@ CODEX = HarnessDescriptor(
         foreground_approval=ApprovalCapability.ONCE,
         foreground_workspace_write=True,
         foreground_plan=True,
+        foreground_broker=True,
     ),
 )
 

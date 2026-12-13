@@ -85,6 +85,7 @@ if TYPE_CHECKING:
         AssistantText,
         QuestionAnswer,
         QuestionRequest,
+        Tool,
         ToolCall,
         ToolOutcome,
     )
@@ -1650,10 +1651,12 @@ class ZettCodeApp(
                 )
 
             present_preview = on_preview if choice.harness == HARNESS_CLAUDE_CODE else None
-            broker_bound = self._foreground_broker_binding() is session
-            if relayed is not None and not (broker_bound and self._messaging_live):
+            stop = self._foreground_stop
+            if isinstance(stop, ForegroundStop) and self.app.presenting:
+                detach = self.app.on_presentation_end(stop.revoke)
+            if relayed is not None and not (self._foreground_broker_binding() is session and self._messaging_live):
                 raise RuntimeError("This foreground session is no longer accepting broker messages")
-            if broker_bound:
+            if self._foreground_broker_binding(allow_unbound=relayed is None) is session:
                 messenger = self.messenger if self._messaging_live else None
 
                 def messaging_current() -> bool:
@@ -1664,22 +1667,25 @@ class ZettCodeApp(
                         and self._foreground_broker_binding() is session
                     )
 
+                tools: tuple[Tool, ...] = ()
                 if messenger is not None:
                     messenger.answering = relayed
+                    tools = messaging_tools(
+                        messenger, session.id, messaging_current, messaging_only=choice.harness == "codex"
+                    )
                 end = await session.prompt(
                     Prompt(value),
                     on_event=on_event,
-                    stop=self._foreground_stop,
+                    stop=stop,
                     on_approval=approve if self.app.presenting else None,
                     on_question=ask if self.app.presenting else None,
                     is_current=messaging_current if relayed is not None else is_current,
-                    tools=messaging_tools(messenger, session.id, messaging_current) if messenger is not None else (),
+                    tools=tools,
                     relayed=relayed,
                     on_preview=present_preview,
+                    on_ready=self._sync_messaging if choice.harness == "codex" else None,
                 )
-            elif (stop := self._foreground_stop) is not None:
-                if isinstance(stop, ForegroundStop) and self.app.presenting:
-                    detach = self.app.on_presentation_end(stop.revoke)
+            elif stop is not None:
                 end = await session.prompt(
                     Prompt(value),
                     on_event=on_event,

@@ -60,6 +60,7 @@ class _Metadata:
     parent_session_id: str | None = None
     foreground_workspace_write: bool = False
     foreground_collaboration_mode: Literal["default", "plan"] = "default"
+    foreground_messaging: bool = False
 
 
 _CHUNK_SIZE = 64 * 1024
@@ -126,6 +127,8 @@ class ExternalHistory:
                     fields.pop("foreground_workspace_write")
                 if metadata.foreground_collaboration_mode == "default":
                     fields.pop("foreground_collaboration_mode")
+                if not metadata.foreground_messaging:
+                    fields.pop("foreground_messaging")
                 json.dump(fields, target, ensure_ascii=False)
                 target.write("\n")
                 target.close()
@@ -265,10 +268,23 @@ class ExternalHistory:
     def has_daemon_messaging(self) -> bool:
         return self._metadata().daemon_messaging is True
 
-    def set_resume_handle(self, handle: str | None, *, daemon_messaging: bool | None = None) -> None:
+    def has_foreground_messaging(self) -> bool:
+        return self._metadata().foreground_messaging is True
+
+    def set_resume_handle(
+        self, handle: str | None, *, daemon_messaging: bool | None = None, foreground_messaging: bool | None = None
+    ) -> None:
         metadata = self._metadata()
-        enabled = metadata.daemon_messaging if daemon_messaging is None else daemon_messaging
-        self._save_metadata(replace(metadata, handle=handle, daemon_messaging=enabled))
+        self._save_metadata(
+            replace(
+                metadata,
+                handle=handle,
+                daemon_messaging=metadata.daemon_messaging if daemon_messaging is None else daemon_messaging,
+                foreground_messaging=(
+                    metadata.foreground_messaging if foreground_messaging is None else foreground_messaging
+                ),
+            )
+        )
 
     def _latest_turn(self) -> int:
         with self.path.open("rb") as journal:

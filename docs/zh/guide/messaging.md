@@ -105,22 +105,24 @@ curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
 enabled = false
 ```
 
-## 终端里的 Claude Code
+## 终端里的 Claude Code 和 Codex
 
-Claude Code 前台会话默认不接入 broker。在你信任的 ZettCode 配置文件里把 `claude-code` 加到以下列表，
-然后重启 ZettCode，即可收发文本消息：
+Claude Code 和 Codex 的前台会话默认不接入 broker。在你信任的 ZettCode 配置文件里把 `claude-code`、`codex`
+或两者都加到以下列表，然后重启 ZettCode，即可收发文本消息：
 
 ```toml
 # ~/.zettcode/config.toml
 [sessions]
-trusted_foreground_harnesses = ["agy", "claude-code"]
+trusted_foreground_harnesses = ["agy", "claude-code", "codex"]
 ```
 
-只有信任能访问 broker 的发送方时才开启。对方的消息不用等你按键，就能启动一个 Claude Code 回合；
-Claude 原有的权限仍然生效，包括它已经允许调用的工具。仍需确认的工具和 Claude 提出的问题只在本地终端处理。
-首次在终端发出提示词或恢复会话后，会话才可接收消息。排队的消息每条单独运行一个回合，保留各自的发送方和群；不支持直接聊天、图片，
-也不会改变正在进行的回合。`agy` 保留 Antigravity 原有的消息功能；从列表里去掉它即可关闭该功能，
-也可以用 `enabled = false` 关闭整个 broker 连接。
+只有信任能访问 broker 的发送方时才开启。对方的消息不用等你按键，就能在会话现有的权限下启动一个回合；
+审批和提问仍只在本地终端处理。首次在终端发出提示词，或恢复带消息工具的会话后，会话才可接收消息。
+Codex 要在第一次发出提示词前启用消息功能：恢复时不能给已有线程添加工具，所以未启用消息时创建的线程仍不接入 broker。
+Codex 可以列出会话和群、发送消息，但其模型没有查看消息历史和管理群的工具。
+
+排队的消息每条单独运行一个回合，保留各自的发送方和群；不支持直接聊天、图片，也不会改变正在进行的回合。
+`agy` 保留 Antigravity 原有的消息功能；从列表里去掉它即可关闭该功能，也可以用 `enabled = false` 关闭整个 broker 连接。
 
 ## 关系图
 
