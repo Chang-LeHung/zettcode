@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 from collections.abc import Callable, Iterable
 from unicodedata import category
 
@@ -91,6 +93,60 @@ def _literal(text: str) -> str:
     )
 
 
+_AGY_REQUEST = "AGY permission request: "
+_AGY_CONTEXT = ["Effective cwd: not provided by AGY", "Effective sandbox disposition: not provided by AGY"]
+_AGY_MESSAGE_TOOL = re.compile(r"mcp_zettcode-[a-f0-9]{16}_send_message")
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = dict(pairs)
+    if len(pairs) != len(result):
+        raise ValueError("Duplicate AGY request keys")
+    return result
+
+
+def _agy_message_scope(request: ApprovalRequest) -> list[str] | None:
+    """Lay out AGY's broker send scope while preserving every distinct argument."""
+    lines = request.details.split("\n")
+    if len(lines) != 3 or lines[:2] != _AGY_CONTEXT or not lines[2].startswith(_AGY_REQUEST):
+        return None
+    try:
+        payload = json.loads(lines[2][len(_AGY_REQUEST) :], object_pairs_hook=_unique_object)
+    except (ValueError, RecursionError):
+        return None
+    call = payload.get("toolCall") if isinstance(payload, dict) else None
+    if not isinstance(call, dict):
+        return None
+    name, args = call.get("name"), call.get("args")
+    if not isinstance(name, str) or not _AGY_MESSAGE_TOOL.fullmatch(name) or not isinstance(args, dict):
+        return None
+    # Foreground carries the action itself. Daemon Inbox choices prefix the current or legacy AGY title.
+    if request.action not in (name, f"AGY: {name}", f"Antigravity CLI (Auto): {name}"):
+        return None
+
+    def literal(value: object) -> str:
+        # JSON keeps newlines, bidi/control characters and backslashes visible as data.
+        return json.dumps(value, ensure_ascii=True, sort_keys=True)
+
+    if literal(args) != literal(call.get("rawInput")):
+        return None  # Do not fold disagreeing scopes into one.
+    destination = "group" if isinstance(args.get("group"), str) and not args.get("to") else "to"
+    label = "Group" if destination == "group" else "Recipient"
+    if not isinstance(args.get(destination), str) or not isinstance(args.get("message"), str):
+        return None
+    fields = [f"{label}: {literal(args[destination])}", f"Message: {literal(args['message'])}"]
+    # Keep unfamiliar or conflicting arguments visible; never reinterpret or authorize the request.
+    for key, value in args.items():
+        if key not in (destination, "message"):
+            fields.append(f"Mode: {literal(value)}" if key == "mode" else f"Argument {literal(key)}: {literal(value)}")
+    envelope = dict(payload)
+    envelope["toolCall"] = {key: value for key, value in call.items() if key not in {"args", "rawInput"}}
+    fields.extend(lines[:2])
+    fields.append("AGY request metadata (arguments shown above):")
+    fields.extend(f"{literal(key)}: {literal(value)}" for key, value in envelope.items())
+    return fields
+
+
 class HarnessApprovalPage(ListPage):
     """A deny-first picker over the conversation. Every scope row must be painted before approving.
 
@@ -147,12 +203,17 @@ class HarnessApprovalPage(ListPage):
         self.vendor = _literal(harness)
         self.title_review = f"{self.vendor} · Approve escalation?"
         self.fields = [_literal(field) for field in source_fields]
-        self.fields.append(f"Action: {_literal(request.action)}")
+        scope = _agy_message_scope(request)
         lines = request.details.split("\n")
-        if formatted_details and all(not line or (line.isascii() and line.isprintable()) for line in lines):
+        if scope is not None:
+            self.fields[:0] = ["Action: Send a ZettCode message", *scope[:2]]
+            self.fields.extend(scope[2:])
+        elif formatted_details and all(not line or (line.isascii() and line.isprintable()) for line in lines):
+            self.fields.append(f"Action: {_literal(request.action)}")
             # Broker scope already contains its own quoting. Preserve it verbatim only when every row is safe.
             self.fields.extend(["Details:", *lines])
         else:
+            self.fields.append(f"Action: {_literal(request.action)}")
             self.fields.append(f"Details: {_literal(request.details)}")
         if request.work_dir is not None:
             self.fields.append(f"Directory: {_literal(request.work_dir)}")
