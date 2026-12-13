@@ -58,6 +58,22 @@ def config_file(tmp_path: Path) -> Path:
     return path
 
 
+@pytest.mark.parametrize("value", ["not-claude-code", None, ["claude-code", False], ("  ",), {"claude-code": True}])
+def test_malformed_foreground_broker_trust_is_rejected(workspace, value):
+    with pytest.raises(ValueError, match="trusted_foreground_harnesses"):
+        ZettCodeConfig(workspace=workspace, models=(), trusted_foreground_harnesses=value)
+    with pytest.raises(ConfigurationError, match="trusted_foreground_harnesses"):
+        build(workspace, models=[MODEL], trusted_foreground_harnesses=value)
+
+
+def test_foreground_broker_trust_is_normalized_to_an_immutable_allowlist(workspace):
+    value = [" claude-code "]
+    config = build(workspace, models=[MODEL], trusted_foreground_harnesses=value)
+    value.append("agy")
+    assert config.trusted_foreground_harnesses == ("claude-code",)
+    assert build(workspace, config=config, trusted_foreground_harnesses=()).trusted_foreground_harnesses == ()
+
+
 # -- where it comes from --------------------------------------------------------------------------
 
 

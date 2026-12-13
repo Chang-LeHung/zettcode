@@ -650,6 +650,19 @@ def test_tips_are_on_unless_the_table_turns_them_off(tmp_path: Path):
     assert load_config(tmp_path, path=path).tips is False
 
 
+def test_external_foreground_broker_trust_requires_opt_in(tmp_path: Path):
+    path = tmp_path / "config.toml"
+    path.write_text("[sessions]\nenabled = true\n", encoding="utf-8")
+    assert load_config(tmp_path, path=path, require_models=False).trusted_foreground_harnesses == ("agy",)
+
+    path.write_text('[sessions]\ntrusted_foreground_harnesses = ["agy", "claude-code"]\n', encoding="utf-8")
+    assert load_config(tmp_path, path=path, require_models=False).trusted_foreground_harnesses == ("agy", "claude-code")
+
+    path.write_text("[sessions]\ntrusted_foreground_harnesses = true\n", encoding="utf-8")
+    with pytest.raises(ValueError, match=r"sessions\.trusted_foreground_harnesses.*array"):
+        load_config(tmp_path, path=path, require_models=False)
+
+
 def test_the_tips_setting_must_be_a_boolean(tmp_path: Path):
     path = tmp_path / "config.toml"
     path.write_text('[[models]]\nmodel = "m"\ntoken = "t"\n\n[transcript]\ntips = "no"\n', encoding="utf-8")

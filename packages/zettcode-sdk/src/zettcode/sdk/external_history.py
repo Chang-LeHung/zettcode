@@ -287,9 +287,12 @@ class ExternalHistory:
                     unfinished = True
         return None, unfinished
 
-    def begin(self, prompt: Prompt, *, sender: str, via: str, group: str | None) -> int:
+    def begin(self, prompt: Prompt, *, sender: str, via: str, group: str | None, sender_id: str | None = None) -> int:
         turn = self._latest_turn() + 1
-        self._append(turn, USER, {**asdict(prompt), "sender": sender, "via": via, "group": group})
+        payload = {**asdict(prompt), "sender": sender, "via": via, "group": group}
+        if sender_id is not None:
+            payload["sender_id"] = sender_id
+        self._append(turn, USER, payload)
         return turn
 
     def append(self, turn: int, kind: Literal["assistant", "end"], **payload: object) -> None:

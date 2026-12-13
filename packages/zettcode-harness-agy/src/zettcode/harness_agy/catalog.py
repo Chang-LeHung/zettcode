@@ -22,6 +22,7 @@ AGY = HarnessDescriptor(
         foreground_approval=ApprovalCapability.ONCE,
         operator_approval=True,
         user_questions=True,
+        foreground_broker=True,
     ),
     startup_timeout=45.0,
 )

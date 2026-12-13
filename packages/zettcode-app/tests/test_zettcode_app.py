@@ -351,6 +351,8 @@ class FakeConfig:
     plugins_file: Path = Path("/tmp/zettcode-plugins.json")
     plugins_dir: Path = Path("/tmp/zettcode-plugins")
     harness_dir: Path = Path("/tmp/zettcode-harness")
+    sessions_enabled: bool = True
+    trusted_foreground_harnesses: tuple[str, ...] = ("agy",)
     update_enabled: bool = True
     update_file: Path = Path("/tmp/zettcode-update.json")
     themes_dir: Path = Path("/tmp/zettcode-no-themes")
@@ -7592,8 +7594,12 @@ async def test_codex_approval_escape_wins_over_enter_in_the_same_input_burst():
     )
     page = await _vendor_page(app)
     frame = drive.render().text
-    assert "Command: synthetic" in frame and "Access: workspace" in frame
+    assert "Command: synthetic" in frame
     assert "Full access" not in frame
+    if "Access: workspace" not in frame:
+        drive.press("page_down")
+        assert "Access: workspace" in drive.render().text
+    assert page.ready
     page.list.select(1)
     drive.press("enter")
     drive.press("escape")

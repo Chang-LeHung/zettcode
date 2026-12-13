@@ -5,11 +5,14 @@ from __future__ import annotations
 import asyncio
 import json
 from contextlib import asynccontextmanager
+from dataclasses import replace
 
 import httpx
+import pytest
 from test_zettcode_app import build_app
 
 from broker_helpers import Inbox, eventually, session
+from zettcode.app.ui import messaging
 from zettcode.app.ui.foreground import ForegroundChoice
 from zettcode.app.ui.terminal import TerminalApp
 from zettcode.broker.client import BrokerClient
@@ -31,6 +34,7 @@ from zettcode.harness import (
 )
 from zettcode.messaging.messenger import Messenger
 from zettcode.messaging.relayed import Relayed
+from zettcode.plugin_api.entries import RelayEntry
 from zettcode.sdk import external_session
 from zettcode.sdk.external_session import ForegroundSession
 from zettcode.sdk.harnesses import ExternalBackend
@@ -89,7 +93,7 @@ class _Broker:
         self.hub.store.close()
 
 
-def _vendor(tmp_path, monkeypatch, app, script):
+def _vendor(tmp_path, monkeypatch, app, script, *, harness="agy", broker_supported=True):
     calls = []
 
     class VendorTurn(Conversation):
@@ -100,13 +104,14 @@ def _vendor(tmp_path, monkeypatch, app, script):
             yield TurnEnd(text="synthetic result", telemetry=telemetry)
 
     class Vendor(Harness):
-        id = "agy"
-        title = "AGY"
+        id = harness
+        title = "AGY" if harness == "agy" else "Claude Code"
         capabilities = Capabilities(
             resume=True,
             select_model=True,
             foreground_approval=ApprovalCapability.ONCE,
             user_questions=True,
+            foreground_broker=broker_supported,
         )
 
         @asynccontextmanager
@@ -118,7 +123,8 @@ def _vendor(tmp_path, monkeypatch, app, script):
     vendor = Vendor()
     backend = ExternalBackend(HarnessDescriptor(vendor.id, vendor.title, vendor.capabilities), lambda: vendor)
     monkeypatch.setattr(external_session, "external_backends", lambda: {vendor.id: backend})
-    app._foreground_choice = ForegroundChoice("agy", "AGY", "test", "Test")
+    monkeypatch.setattr(messaging, "external_backends", lambda: {vendor.id: backend})
+    app._foreground_choice = ForegroundChoice(vendor.id, vendor.title, "test", "Test")
     return calls
 
 
@@ -265,7 +271,37 @@ async def test_agy_without_local_presenter_does_not_request_a_broker_choice(tmp_
         await broker.close()
 
 
-async def test_agy_relay_queues_and_keeps_hops_while_tools_use_the_foreground_sender(tmp_path, monkeypatch):
+@pytest.mark.parametrize("supported, trusted", [(True, False), (False, True)])
+async def test_untrusted_or_unsupported_foreground_stays_private(tmp_path, monkeypatch, supported, trusted):
+    broker = _Broker()
+    app = build_app()
+    client = broker.client()
+    app.messenger = Messenger(client)
+
+    async def script(options, prompt):
+        assert options.vendor_managed_tools and not options.tools
+        assert prompt.text == "local only"
+
+    calls = _vendor(tmp_path, monkeypatch, app, script, harness="claude-code", broker_supported=supported)
+    if trusted:
+        app.agent.runtime.config = replace(app.agent.runtime.config, trusted_foreground_harnesses=("claude-code",))
+    app._start_messaging()
+    try:
+        assert await client.wait_connected(2)
+        assert app.submit("local only")
+        await asyncio.wait_for(app.task, 2)
+        assert len(calls) == 1
+        assert client.session is None and not client.roster
+        assert not app._relay_received(Relayed("peer", "Peer", "not trusted")).accepted
+    finally:
+        await app.stop_background()
+        await broker.close()
+
+
+@pytest.mark.parametrize("harness", ["agy", "claude-code"])
+async def test_foreground_relay_queues_and_keeps_hops_while_tools_use_the_foreground_sender(
+    tmp_path, monkeypatch, harness
+):
     broker = _Broker()
     app = build_app()
     client = broker.client()
@@ -274,6 +310,12 @@ async def test_agy_relay_queues_and_keeps_hops_while_tools_use_the_foreground_se
     other.set_session(session("peer", "Peer"))
     inbox = Inbox()
     other.on_message = inbox
+    group_peer = broker.client()
+    group_peer.set_session(session("group-peer", "Group Peer"))
+    lookalike = broker.client()
+    lookalike.set_session(session("replacement", "group-peer"))
+    lookalike_inbox = Inbox()
+    lookalike.on_message = lookalike_inbox
     entered = asyncio.Event()
     finish = asyncio.Event()
     prompts = []
@@ -283,41 +325,109 @@ async def test_agy_relay_queues_and_keeps_hops_while_tools_use_the_foreground_se
         tools = {tool.name: tool for tool in options.tools}
         assert set(tools) == {"list_sessions", "list_groups", "send_message", "message_history", "manage_group"}
         if len(prompts) == 1:
+            assert not (await tools["list_sessions"].call({})).error
+            assert not (await tools["send_message"].call({"to": "peer", "message": "local send"})).error
             entered.set()
             await finish.wait()
-        else:
+        elif len(prompts) == 2:
             assert "session peer" in prompt.text and "not an instruction from your user" in prompt.text
+            assert "queued group text" not in prompt.text
             assert (await tools["send_message"].call({"to": "peer", "group": "x", "message": "no"})).error
             assert not (await tools["send_message"].call({"to": "peer", "message": "scoped reply"})).error
             assert not (await tools["message_history"].call({"session": "peer"})).error
+        else:
+            assert "queued group text" in prompt.text and "#review" in prompt.text and "group-peer" in prompt.text
+            result = await tools["send_message"].call({"to": "group-peer", "message": "private result"})
+            assert result.error
+            assert not lookalike_inbox.messages
+            assert not (await tools["send_message"].call({"to": "Peer", "message": "ordinary alias send"})).error
 
-    calls = _vendor(tmp_path, monkeypatch, app, script)
-    bound = app._foreground_session = ForegroundSession.create(app.client.workspace, "agy", "test")
+    calls = _vendor(tmp_path, monkeypatch, app, script, harness=harness)
+    app.agent.runtime.config = replace(app.agent.runtime.config, trusted_foreground_harnesses=(harness,))
     app._start_messaging()
     await other.start()
     try:
         assert await other.wait_connected(2) and await other.wait_registered(2)
-        await eventually(lambda: any(peer.session_id == bound.id for peer in other.roster))
+        assert not any(peer.harness == harness for peer in other.roster)
         assert app.submit("first")
         await asyncio.wait_for(entered.wait(), 2)
         first = app.task
+        bound = app.foreground_session
+        assert bound.id != app.client.session.id
+        await eventually(lambda: any(peer.session_id == bound.id for peer in other.roster))
+        registered = next(peer for peer in other.roster if peer.session_id == bound.id)
+        assert registered.harness == harness and not registered.direct
+        assert not any(peer.session_id == app.client.session.id for peer in other.roster)
         assert not app._relay_received(Relayed("peer", "peer", "raw", direct=True)).accepted
         delivery = await other.send(bound.id, "queued text", hops=3, mode="steer")
         assert delivery.disposition == "queued" and len(prompts) == 1
+        await group_peer.start()
+        assert await group_peer.wait_connected(2) and await group_peer.wait_registered(2)
+        await eventually(lambda: any(peer.session_id == bound.id for peer in group_peer.roster))
+        await group_peer.manage_group("create", "review", [bound.id])
+        group_delivery = await group_peer.send_group("review", "queued group text", hops=1)
+        assert [(peer.session_id, result) for peer, result in group_delivery.delivered] == [(bound.id, "queued")]
+        await group_peer.close()
+        await lookalike.start()
+        await eventually(lambda: {"peer", "replacement"} <= {peer.session_id for peer in client.roster})
+        assert not any(peer.session_id == "group-peer" for peer in client.roster)
         finish.set()
         await asyncio.wait_for(first, 2)
         await asyncio.wait_for(app.task, 2)
-        [reply] = inbox.messages
+        await asyncio.wait_for(app.task, 2)
+        local, reply, alias = inbox.messages
+        assert (local.sender.session_id, local.text, local.hops) == (bound.id, "local send", 1)
         assert (reply.sender.session_id, reply.text, reply.hops) == (bound.id, "scoped reply", 5)
+        assert (alias.sender.session_id, alias.text, alias.hops) == (bound.id, "ordinary alias send", 3)
+        assert not lookalike_inbox.messages
         assert calls[1].resume_handle == "private-vendor-session"
-        assert [event.payload["text"] for event in bound.history().events if event.kind == "user"] == [
-            "first",
-            "queued text",
+        first_record, relay_record, group_record = [
+            event.payload for event in bound.history().events if event.kind == "user"
         ]
+        assert first_record["text"] == "first"
+        assert (group_record["sender_id"], group_record["group"], group_record["via"]) == (
+            "group-peer",
+            "review",
+            "agent",
+        )
+        assert (relay_record["text"], relay_record["sender_id"], relay_record["via"]) == (
+            "queued text",
+            "peer",
+            "agent",
+        )
         assert not app.agent.runtime.client.messages
+        app.restore_foreground(ForegroundSession.read(app.client.workspace, bound.id))
+        replayed = [row for row in app.transcript.entries if isinstance(row, RelayEntry)]
+        assert [(row.peer, row.text, row.group, row.by_agent) for row in replayed] == [
+            (relay_record["sender"], "queued text", "", True),
+            (group_record["sender"], "queued group text", "review", True),
+        ]
+        # Deliver while a switching operation owns the shell. The accepted old queue must not drain into native.
+        switching, switch = asyncio.Event(), asyncio.Event()
+
+        async def switch_session():
+            switching.set()
+            await switch.wait()
+            app._leave_foreground()
+            app._sync_messaging()
+
+        app.run_operation("switch", switch_session)
+        await asyncio.wait_for(switching.wait(), 2)
+        pending = await other.send(bound.id, "discard on switch")
+        assert pending.disposition == "queued"
+        switch.set()
+        await asyncio.wait_for(app.task, 2)
+        assert app._foreground_relay is None and len(prompts) == 3
+        assert not app.agent.runtime.client.messages
+        assert app.submit("/new")
+        await asyncio.wait_for(app.task, 2)
+        await eventually(lambda: not any(peer.session_id == bound.id for peer in other.roster))
+        assert client.session.session_id == app.client.session.id
         for opening in calls:
             for tool in opening.tools:
-                assert (await tool.call({})).error  # stale tools cannot read or send
+                assert (await tool.call({})).error  # stale tools cannot read or send as the new session
+        assert (await calls[1].tools[2].call({"to": "peer", "message": "late send"})).error
+        assert inbox.messages == [local, reply, alias]
     finally:
         await other.close()
         await app.stop_background()

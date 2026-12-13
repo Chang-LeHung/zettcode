@@ -1,4 +1,4 @@
-"""AGY's host-side messaging tools. The adapter gets results, never broker credentials."""
+"""Scoped foreground messaging tools. The adapter gets results, never broker credentials."""
 
 from __future__ import annotations
 
@@ -82,7 +82,11 @@ def messaging_tools(messenger: Messenger, session_id: str, current: Callable[[],
                     }
                 )
             )
-        delivery = await messenger.send(target.strip(), text, mode=mode)
+        target = target.strip()
+        answering = messenger.answering
+        # A reply to the active sender's ID must never fall back to a lookalike alias.
+        exact = answering is not None and target == answering.sender_id
+        delivery = await messenger.send(target, text, mode=mode, exact=exact)
         return ToolResult(f"{delivery.to.handle}: {delivery.disposition}")
 
     async def message_history(args: Mapping[str, object]) -> ToolResult:

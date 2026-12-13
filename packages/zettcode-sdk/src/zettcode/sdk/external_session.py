@@ -14,7 +14,6 @@ from threading import Lock
 from typing import Literal
 from uuid import UUID, uuid4
 
-from zettcode.daemon import HARNESS_AGY as AGY
 from zettcode.daemon.external_usage import ExternalUsage, effort_id, model_id, tokens
 from zettcode.engine.storage.layout import claim_workspace, find_workspace
 from zettcode.harness import (
@@ -540,12 +539,21 @@ class ForegroundSession:
         ``ForegroundStop`` and call its ``revoke()`` (or ``set()`` to also interrupt)
         before giving up ownership. The predicate is only checked on the event loop;
         revocation is serialized with the adapter's actual transport write.
+
+        A caller submitting relayed text must authorize broker-initiated turns with normal vendor permissions.
         """
-        if relayed is not None and (self.harness != AGY or relayed.direct or relayed.images):
-            raise ValueError("Foreground relay requires an ordinary text message to AGY")
         backend = external_backends().get(self.harness)
         if backend is None:
             raise ConfigurationError(f"Unknown external harness: {self.harness}")
+        capabilities = backend.descriptor.capabilities
+        if relayed is not None and (
+            not capabilities.foreground_broker
+            or relayed.direct
+            or relayed.images
+            or relayed.batch
+            or not relayed.text.strip()
+        ):
+            raise ValueError("Foreground relay requires one ordinary text message and a broker-capable harness")
         journal = _journal(self.workspace, self.id)
         if not journal.path.is_file():
             raise SessionNotFoundError(f"No interactive external session {self.id} in this workspace")
@@ -555,7 +563,6 @@ class ForegroundSession:
         try:
             if self.read(self.workspace, self.id) != self:
                 raise ConfigurationError("The requested harness, model or modes do not match the saved session")
-            capabilities = backend.descriptor.capabilities
             if not (capabilities.resume and capabilities.select_model):
                 raise ConfigurationError(f"{backend.title} does not support resumable model-bound sessions")
             _check_modes(capabilities, self.workspace_write, self.collaboration_mode)
@@ -694,6 +701,8 @@ class ForegroundSession:
                         await asyncio.gather(watcher, return_exceptions=True)
                     if stop.is_set():
                         return TurnEnd(interrupted=True)
+                if relayed is not None and is_current is not None and not is_current():
+                    return TurnEnd(interrupted=True)
                 confirm_open_effort(adapter, conversation, effort)
                 if has_turns and conversation.resume_handle != handle:
                     raise ConfigurationError("External harness did not reopen the saved vendor conversation")
@@ -707,7 +716,11 @@ class ForegroundSession:
                     vendor_prompt = prompt
                 else:
                     number = journal.begin(
-                        Prompt(relayed.text), sender=relayed.sender, via=relayed.via, group=relayed.group
+                        Prompt(relayed.text),
+                        sender=relayed.sender,
+                        via=relayed.via,
+                        group=relayed.group,
+                        sender_id=relayed.sender_id,
                     )
                     vendor_prompt = Prompt(relayed.framed())
                 active = True
@@ -720,9 +733,7 @@ class ForegroundSession:
                     await signal.wait()
                     close_interactions()
 
-                revoker = (
-                    asyncio.create_task(revoke_on_stop(stop)) if self.harness == AGY and stop is not None else None
-                )
+                revoker = asyncio.create_task(revoke_on_stop(stop)) if stop is not None else None
                 try:
                     stream = read_external_turn(
                         conversation, vendor_prompt, journal, number, on_event=on_event, on_terminal=close_interactions

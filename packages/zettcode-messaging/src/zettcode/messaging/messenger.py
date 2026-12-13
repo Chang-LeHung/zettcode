@@ -23,6 +23,7 @@ from zettcode.broker.models import GroupDelivered, GroupInfo
 from zettcode.broker.protocol import VIA_AGENT, ImageData
 from zettcode.config import ZettCodeConfig
 from zettcode.modes import MODE_STEER
+from zettcode.wire import HARNESS_ZETTCODE
 
 from .relayed import Relayed
 
@@ -116,6 +117,7 @@ class Messenger:
         cache_hit_rate: float | None = None,
         session_cache: SessionCache | None = None,
         branch_cache: BranchCache | None = None,
+        harness: str = HARNESS_ZETTCODE,
     ) -> None:
         """Say what this session is now. Cheap when nothing changed, so callers need not check.
 
@@ -137,6 +139,7 @@ class Messenger:
             cache_hit_rate=cache_hit_rate,
             session_cache=session_cache,
             branch_cache=branch_cache,
+            harness=harness,
         )
         current = self.client.session
         if (
@@ -154,6 +157,7 @@ class Messenger:
             and current.cache_hit_rate == cache_hit_rate
             and current.session_cache == session_cache
             and current.branch_cache == branch_cache
+            and current.harness == harness
         ):
             return
         self.client.set_session(info)
@@ -272,6 +276,7 @@ class Messenger:
         mode: str = MODE_STEER,
         images: Sequence[ImageData] = (),
         hops: int | None = None,
+        exact: bool = False,
     ) -> Delivered:
         """Send a message and return once the other session has taken it.
 
@@ -289,12 +294,15 @@ class Messenger:
             hops: How many sessions this answer has passed through. ``None`` reads the message the running turn
                 answers (see :attr:`answering`); a tool that knows the request it belongs to passes it explicitly.
                 Only an agent's message carries a count: a reader's starts again at none whatever this says.
+            exact: Require a registered session ID, without falling back to a handle or title.
 
         Raises:
             SendError: Nobody was reached, and why.
         """
         count = self._counted(via, hops)
-        return await self.client.send(to, text, hops=count, via=via, direct=direct, mode=mode, images=images)
+        return await self.client.send(
+            to, text, hops=count, via=via, direct=direct, mode=mode, images=images, exact=exact
+        )
 
     async def send_group(
         self,
