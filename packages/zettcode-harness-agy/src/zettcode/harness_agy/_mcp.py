@@ -97,6 +97,15 @@ class McpBridge:
         self._closed = False
         self._calls = 0
 
+    def is_active_message_tool(self, name: str) -> bool:
+        """Recognize send_message on this turn's own authenticated bridge, never an external MCP server."""
+        return (
+            self._armed
+            and not self._closed
+            and "send_message" in self._tools
+            and name == f"mcp_{self._name}_send_message"
+        )
+
     @property
     def server(self) -> dict[str, object]:
         """ACP stdio descriptor for session/new or session/resume. Do not log it."""
