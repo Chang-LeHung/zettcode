@@ -196,6 +196,7 @@ class ShellState:
     _harness_draft: bool
     _foreground_choice: ForegroundChoice | None
     _foreground_session: ForegroundSession | None
+    _foreground_retry_text: str | None
     _foreground_usage: ExternalUsage
     _foreground_model: str | None
     _foreground_effort: str | None

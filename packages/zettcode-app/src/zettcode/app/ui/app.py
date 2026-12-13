@@ -56,6 +56,7 @@ from zettcode.app.errors import COMMAND_ERRORS
 from zettcode.daemon import HARNESS_AGY as AGY
 from zettcode.daemon.external_usage import ExternalUsage
 from zettcode.error_text import describe_error
+from zettcode.harness import HarnessUnavailable
 from zettcode.mentions import MentionRegistry, SessionMentions
 from zettcode.messaging.relay import Relay
 from zettcode.messaging.relayed import Relayed
@@ -108,7 +109,13 @@ from ..operator_inbox import InboxStore
 from .bars import BarsMixin
 from .commands import ShellCommands
 from .followups import FollowUp, FollowUpsMixin
-from .foreground import ForegroundChoice, discover_foreground_choices, draw_event, foreground_choices
+from .foreground import (
+    ForegroundChoice,
+    codex_workspace_write_supported,
+    discover_foreground_choices,
+    draw_event,
+    foreground_choices,
+)
 from .foreground_tools import messaging_tools
 from .gc_policy import CollectorPolicy, freeze_long_lived
 from .inbox import OperatorInboxMixin
@@ -241,6 +248,7 @@ class ZettCodeApp(
         self._foreground_catalog_fallback = False
         self._foreground_choice = None
         self._foreground_session: ForegroundSession | None = None
+        self._foreground_retry_text = None
         self._foreground_usage = ExternalUsage(complete=True)
         self._foreground_model: str | None = None
         self._foreground_effort: str | None = None
@@ -1186,8 +1194,10 @@ class ZettCodeApp(
         if self.client.busy or self.client.session.locked:
             raise ValueError(f"Cannot choose {choice.title} while the native session is busy or read-only.")
         if self._foreground_choice is None or self._foreground_choice.harness != choice.harness:
-            self._foreground_workspace_write = False
+            self._foreground_workspace_write = choice.harness == "codex" and codex_workspace_write_supported()
             self._foreground_collaboration = "default"
+        if self._foreground_choice != choice:
+            self._foreground_retry_text = None
         self._foreground_choice = choice
         # Native turn hooks are not fired by a picker or a foreground turn: their host client still
         # points at the native placeholder, not the vendor conversation.
@@ -1529,6 +1539,7 @@ class ZettCodeApp(
             self.flash(f"{choice.title} foreground sessions take plain text only (no images).", level="error")
             return False
         self._harness_draft = False
+        self._foreground_retry_text = None
         self._refresh_completions()
         self._start_foreground(value)
         return True
@@ -1611,23 +1622,33 @@ class ZettCodeApp(
         messenger: SessionLink | None = None
         detach: Callable[[], None] | None = None
         session: ForegroundSession | None = None
+        fresh_codex_write = (
+            choice.harness == "codex" and self._foreground_workspace_write and self._foreground_session is None
+        )
         observed = False
+
+        def ready() -> None:
+            nonlocal fresh_codex_write
+            fresh_codex_write = False
+            self._sync_messaging()
+
         try:
             if relayed is None:
                 self.transcript.user_message(value)
             else:
                 self.transcript.relayed_message(relayed)
             self.transcript.wait_for_model(choice.title, tips=False)
-            if self._foreground_session is None:
-                self._foreground_session = ForegroundSession.create(
+            session = self._foreground_session
+            if session is None:
+                session = ForegroundSession.create(
                     self.client.workspace,
                     choice.harness,
                     choice.model,
                     workspace_write=self._foreground_workspace_write,
                     collaboration_mode=self._foreground_collaboration,
                 )
+                self._foreground_session = session
                 self._sync_messaging()
-            session = self._foreground_session
 
             def is_current() -> bool:
                 return self._task is task and self._foreground_session is session and self._foreground_choice is choice
@@ -1683,7 +1704,7 @@ class ZettCodeApp(
                     tools=tools,
                     relayed=relayed,
                     on_preview=present_preview,
-                    on_ready=self._sync_messaging if choice.harness == "codex" else None,
+                    on_ready=ready if choice.harness == "codex" else None,
                 )
             elif stop is not None:
                 end = await session.prompt(
@@ -1693,6 +1714,7 @@ class ZettCodeApp(
                     on_question=ask if self.app.presenting else None,
                     stop=stop,
                     on_preview=present_preview,
+                    on_ready=ready if fresh_codex_write else None,
                 )
             elif self.app.presenting:
                 end = await session.prompt(
@@ -1722,6 +1744,21 @@ class ZettCodeApp(
         except Exception as error:
             logger.exception("foreground_turn.failed")
             self.transcript.error(f"{choice.title}: {describe_error(error)}")
+            if (
+                fresh_codex_write
+                and relayed is None
+                and self._task is task
+                and self._foreground_choice is choice
+                and self._foreground_session is session
+            ):
+                # Before on_ready the SDK has not submitted the prompt. Drop only the active shell
+                # binding; never delete or rewrite a journal another process may already have seen.
+                self._foreground_session = None
+                self._harness_draft = True
+                self._foreground_retry_text = value
+                self.composer._hits = None
+                self._refresh_completions()
+                self.transcript.notice("Your prompt is saved. Run /codex read-only, then press Enter to resubmit.")
         finally:
             on_preview(None)
             if not observed and session is not None and self._foreground_session is session:
@@ -2095,6 +2132,17 @@ class ZettCodeApp(
                 except COMMAND_ERRORS as error:
                     logger.warning("command.refused", extra={"command": name, "reason": str(error)})
                     self.transcript.error(self._refused_line(error))
+                    cause = error.__cause__
+                    if (
+                        name == "/effort"
+                        and self._harness_draft
+                        and self._foreground_choice is not None
+                        and self._foreground_choice.harness == "codex"
+                        and self._foreground_workspace_write
+                        and isinstance(cause, HarnessUnavailable)
+                        and cause.kind == "permission"
+                    ):
+                        self.transcript.notice("To proceed read-only, run /codex read-only and retry /effort.")
                     completed = True
                 except Exception as error:  # noqa: BLE001 - a command's bug must be reported and logged
                     logger.exception("command.failed", extra={"command": name})

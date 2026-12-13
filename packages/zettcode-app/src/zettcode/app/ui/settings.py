@@ -50,6 +50,7 @@ class SettingsMixin(ShellState):
         selected = self.client.use_model(name)
         if self._foreground_choice is not None:
             self._foreground_choice = None
+            self._foreground_retry_text = None
             self._foreground_workspace_write = False
             self._foreground_collaboration = "default"
             self.composer._hits = None
