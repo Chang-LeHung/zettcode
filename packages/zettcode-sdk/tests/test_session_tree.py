@@ -272,6 +272,28 @@ def test_current_foreground_binding_can_use_its_confirmed_effort(tmp_path, monke
         assert tree.active[0].session.telemetry == TreeTelemetry(model=model, effort=effort)
 
 
+def test_a_daemon_row_shows_the_observed_model_and_a_bound_row_keeps_its_own(tmp_path, monkeypatch):
+    registry = Registry(tmp_path / "daemon")
+    workspace = tmp_path / "work"
+    folder = find_workspace(registry.root / "external-history", workspace)
+    claim_workspace(folder, workspace)
+    daemon_id, bound_id = _id(1), _id(2)
+    daemon = ExternalHistory(folder / daemon_id / "events.jsonl")
+    daemon.initialize(daemon_id, "codex", "requested", handle="vendor-handle")
+    daemon.set_effective_model("observed")
+    bound = ExternalHistory(folder / bound_id / "events.jsonl")
+    bound.initialize(bound_id, "codex", "bound", foreground=True, effort="high")
+
+    monkeypatch.setenv("ZETTCODE_BROKER_DIR", str(tmp_path / "no-broker"))
+    tree = read_session_tree(store=tmp_path / "empty", registry=registry)
+    # An observation is what a daemon row shows; the interactive binding still shows the model it opens with.
+    assert {row.session.session_id: row.session.telemetry.model for row in tree.all} == {
+        daemon_id: "observed",
+        bound_id: "bound",
+    }
+    assert daemon.summary(daemon_id).model == "requested", "the request is still what a resume would open"
+
+
 def test_live_telemetry_does_not_borrow_stale_or_different_model_measurements():
     roster = TreeTelemetry(model="live", context_tokens=0)
     other_model = TreeTelemetry(model="old", effort="high", context_tokens=20, context_window=100)

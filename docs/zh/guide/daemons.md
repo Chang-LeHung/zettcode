@@ -100,6 +100,8 @@ ZettCode 的推理级别和压缩设置不适用。
 停止后用 `zettcode daemon spawn --resume <id>` 可以接着运行。daemon 记录会记住 harness 类型和权限模式，
 原先保存的 `deny` 也不会改变。如需更改模式，先停止 daemon，再在 `--resume` 时指定 `--permission auto` 或 `--permission deny`。
 ZettCode 也会在本地保存一份可见的对话历史，与 Claude Code 用于恢复的数据分开。其中包括工具参数和文本结果，可能含有敏感信息。
+它还会记下每轮汇报的模型，并在 daemon 记录和会话树里显示；这个值只用于显示，不用来选择恢复时运行的模型。ZettCode 会传
+`--model` 指定的模型，没有就传 daemon 原先保存的请求；两者都没有时，由厂商自己选。
 没有记录到结果的调用只表示结果未确认，不代表操作已撤销。删除 daemon 记录不会删除这两份历史。
 在 `/hub` 的 **Daemons** 或 **Children** 页选中外部 daemon，按 `h` 可查看本地历史，不会启动或恢复会话。
 用滚轮或方向键浏览，点击工具行可展开或折叠。到顶部后继续向上滚动可加载更早的记录，按 Esc 返回。

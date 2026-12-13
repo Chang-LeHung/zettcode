@@ -295,7 +295,10 @@ def _history(store: Path, registry: Registry, local: TreeSession | None) -> Iter
                 continue
             summary = ExternalHistory(directory / "events.jsonl").summary(sid)
             if summary is not None:
-                model = summary.model if isinstance(summary.model, str) else None
+                bound = summary.model if isinstance(summary.model, str) else None
+                observed = summary.effective_model if not summary.foreground else None
+                # A daemon row shows the model its vendor last reported; the binding itself stays the request.
+                model = observed if isinstance(observed, str) and observed else bound
                 # This index is also the live foreground binding's source of confirmed effort. Only promote the
                 # exact binding backed by the local observation; ordinary saved telemetry stays offline.
                 current_binding = (
@@ -306,8 +309,8 @@ def _history(store: Path, registry: Registry, local: TreeSession | None) -> Iter
                     and workspace is not None
                     and workspace == local.workspace
                     and summary.harness == local.harness
-                    and model is not None
-                    and model == local.telemetry.model
+                    and bound is not None
+                    and bound == local.telemetry.model
                 )
                 yield TreeSession(
                     session_id=sid,
