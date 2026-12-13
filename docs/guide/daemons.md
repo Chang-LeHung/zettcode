@@ -130,7 +130,7 @@ the Claude transcript are removed, resuming may start with no prior context.
 ## Run a Codex daemon
 
 ```sh
-zettcode daemon spawn --harness codex --permission read-only --name codex
+zettcode daemon spawn --harness codex --name codex
 zettcode daemon stop <id>
 zettcode daemon spawn --resume <id>
 ```
@@ -139,13 +139,13 @@ Codex daemons are supported on macOS and Linux. Windows terminal Codex is separa
 cannot yet guarantee that its Codex process is cleaned up.
 
 Use the same Codex credentials as for [terminal Codex](./models#use-codex-in-the-terminal). Omit `--model`
-for Codex's default or pass a Codex model ID with no `codex:` prefix. `read-only` is the default: it allows ordinary
-sandboxed reads, not writes, sandbox network access, or escalation. It is not Claude Code Auto or ZettCode's `deny`.
-The daemon accepts text over the broker and replies in its one-to-one chat. `followup` queues; `steer` interrupts
-an active turn and waits for it to end before starting the next one.
+for Codex's default or pass a Codex model ID with no `codex:` prefix. The daemon accepts text over the broker and
+replies in its one-to-one chat. `followup` queues; `steer` interrupts an active turn and waits for it to end before
+starting the next one.
 
-To allow ordinary workspace edits and review Codex's native command escalations, explicitly opt in to
-`--permission workspace-write`. Codex sends eligible commands to [the Inbox](#daemon-choices) for review. **Allow once**
+New Codex daemons default to `workspace-write` on supported platforms. Use `--permission read-only` to allow
+ordinary sandboxed reads without writes, sandbox network access, or escalation. In `workspace-write`, Codex allows
+ordinary workspace edits and sends eligible command escalations to [the Inbox](#daemon-choices). **Allow once**
 runs the exact displayed command in its displayed directory outside the normal sandbox; ordinary sandboxed actions
 need no approval. Sandbox network access stays off. Requests for extra permissions, persistent rules, network
 access, or file-change approval are not offered as one-time approvals. The daemon refuses to open in `workspace-write`

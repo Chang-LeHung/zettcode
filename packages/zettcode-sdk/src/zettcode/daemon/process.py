@@ -206,7 +206,7 @@ class Daemons:
                         harness,
                         resuming=resume is not None,
                         saved=saved_state,
-                        read_only=backend is not None and backend.descriptor.capabilities.daemon_read_only,
+                        capabilities=backend.descriptor.capabilities if backend is not None else None,
                     )
             if collaboration_mode is not None and (backend is None or not backend.descriptor.capabilities.daemon_plan):
                 raise SpawnFailed("--collaboration-mode requires an external harness that supports it")
@@ -1199,13 +1199,23 @@ def _resume_harness(harness: str | None, resume: str | None, saved: State | None
     return harness if harness is not None else "zettcode"
 
 
-def _default_permission(harness: str, *, resuming: bool, saved: State | None, read_only: bool = False) -> str:
+def _default_permission(
+    harness: str, *, resuming: bool, saved: State | None, capabilities: Capabilities | None = None
+) -> str:
     if harness == HARNESS_ZETTCODE:
         # A legacy record with no level dates from the safe default. Resuming it must not widen access.
         return (saved.permission or "safe") if saved is not None else "full"
     if saved is not None and saved.permission is not None:
         return saved.permission
-    if read_only:
+    if (
+        harness == "codex"
+        and not resuming
+        and os.name == "posix"
+        and capabilities is not None
+        and capabilities.daemon_workspace_write
+    ):
+        return "workspace-write"
+    if capabilities is not None and capabilities.daemon_read_only:
         return "read-only"
     if resuming:
         return "deny"
