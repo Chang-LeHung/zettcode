@@ -249,6 +249,7 @@ _COMMAND_ITEM = "commandExecution"
 _EXEC_COMMAND = "exec_command"
 _STATUS_HEADER = r"(?:Process exited with code|Exit code:)\s*[+-]?(\d+)"
 _EXEC_FAILURE_MARKERS = ("aborted by user", "command timed out after", "exec_command failed:")
+_DIRECT_FAILURE = "exec_command failed:"
 _OUTPUT_MARKERS = ("Output:", "Final output:")
 _HEADER_PREFIXES = ("Chunk ID:", "Wall time:", "Original token count:")
 
@@ -287,9 +288,10 @@ def _codex_header(output: str) -> list[str] | None:
         prefix = line.startswith(_HEADER_PREFIXES)
         status = fullmatch(_STATUS_HEADER, stripped) is not None
         marker = stripped.startswith(_EXEC_FAILURE_MARKERS)
-        if not (prefix or status or marker) or (status and not prefixed):
-            # A status line is only Codex's header after one of its wrapper lines; otherwise it is
-            # indistinguishable from the command's own first output line.
+        if not (prefix or status or marker):
+            break
+        if not prefixed and not prefix and not stripped.startswith(_DIRECT_FAILURE):
+            # Without a wrapper line, a status or marker is indistinguishable from command stdout.
             break
         header.append(line)
         prefixed = prefixed or prefix
