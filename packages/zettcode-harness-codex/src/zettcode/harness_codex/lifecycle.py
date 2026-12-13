@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 from collections.abc import AsyncIterator
 from contextlib import AsyncExitStack, asynccontextmanager
 from dataclasses import replace
@@ -20,8 +21,12 @@ from openai_codex.generated.v2_all import (
     CommandExecutionThreadItem,
     ConfigReadResponse,
     ConfigRequirementsReadResponse,
+    FunctionCallOutputResponseItem,
+    FunctionCallResponseItem,
+    InputTextFunctionCallOutputContentItem,
     ModelReroutedNotification,
     ProjectConfigLayerSource,
+    RawResponseItemCompletedNotification,
     SystemConfigLayerSource,
     ThreadResumeResponse,
     ThreadStartResponse,
@@ -37,6 +42,7 @@ from openai_codex.models import (
     ErrorNotification,
     ItemCompletedNotification,
     ItemStartedNotification,
+    UnknownNotification,
 )
 from openai_codex.types import JsonObject, TurnCompletedNotification, TurnStatus
 from pydantic import ValidationError
@@ -239,28 +245,132 @@ async def _finish(task: asyncio.Task[_T]) -> _T:
     return task.result()
 
 
-class _CommandEvents:
-    """Project native command items for one turn without acting on the command."""
+_COMMAND_ITEM = "commandExecution"
+_EXEC_COMMAND = "exec_command"
+_STATUS_HEADER = r"(?:Process exited with code|Exit code:)\s*[+-]?(\d+)"
+_EXEC_FAILURE_MARKERS = ("aborted by user", "command timed out after", "exec_command failed:")
+_OUTPUT_MARKERS = ("Output:", "Final output:")
+_HEADER_PREFIXES = ("Chunk ID:", "Wall time:", "Original token count:")
 
-    def __init__(self) -> None:
-        self._seen: dict[str, bool] = {}  # item ID -> outcome already emitted
+
+def _exec_command(arguments: str) -> tuple[str, str | None] | None:
+    """Return the unified exec call's command and working directory, if both can be read."""
+    try:
+        parsed = json.loads(arguments)
+    except (ValueError, RecursionError):
+        return None
+    if not isinstance(parsed, dict) or not isinstance(command := parsed.get("cmd"), str):
+        return None
+    workdir = parsed.get("workdir")
+    return command, workdir if isinstance(workdir, str) and workdir else None
+
+
+def _function_output(item: FunctionCallOutputResponseItem) -> str:
+    body = item.output.root
+    if isinstance(body, str):
+        return body
+    parts: list[str] = []
+    for content in body:
+        if isinstance(content.root, InputTextFunctionCallOutputContentItem):
+            parts.append(content.root.text)
+    return "".join(parts)
+
+
+def _codex_header(output: str) -> list[str] | None:
+    """Return the leading Codex status header, never a line from subprocess stdout."""
+    header: list[str] = []
+    prefixed = False
+    for line in output.splitlines():
+        stripped = line.strip()
+        if stripped in _OUTPUT_MARKERS:
+            break
+        prefix = line.startswith(_HEADER_PREFIXES)
+        status = fullmatch(_STATUS_HEADER, stripped) is not None
+        marker = stripped.startswith(_EXEC_FAILURE_MARKERS)
+        if not (prefix or status or marker) or (status and not prefixed):
+            # A status line is only Codex's header after one of its wrapper lines; otherwise it is
+            # indistinguishable from the command's own first output line.
+            break
+        header.append(line)
+        prefixed = prefixed or prefix
+    return header or None
+
+
+def _exec_failed(output: str) -> bool:
+    header = _codex_header(output)
+    if header is None:
+        return False
+    for line in header:
+        if (match := fullmatch(_STATUS_HEADER, line.strip())) is not None:
+            return match.group(1).lstrip("0") != ""
+    return any(line.strip().startswith(marker) for line in header for marker in _EXEC_FAILURE_MARKERS)
+
+
+class _CommandEvents:
+    """Project native command items and raw model-facing exec calls for one turn without acting on them."""
+
+    def __init__(self, workspace: Path) -> None:
+        self._workspace = workspace
+        self._calls: set[str] = set()  # canonical call IDs whose ToolCall was emitted
+        self._outcomes: set[str] = set()  # canonical call IDs whose ToolOutcome was emitted
+        self._pending_outputs: dict[str, tuple[str, bool]] = {}  # exact call ID -> (text, error)
+
+    @staticmethod
+    def _canonical(ident: str) -> str:
+        return NATIVE_CALL_PREFIX + ident
+
+    def _call(self, canonical: str, command: str, cwd: str) -> tuple[ToolCall | ToolOutcome, ...]:
+        if canonical in self._calls:
+            return ()
+        self._calls.add(canonical)
+        events: list[ToolCall | ToolOutcome] = [ToolCall(canonical, _COMMAND_ITEM, {"command": command, "cwd": cwd})]
+        if (pending := self._pending_outputs.pop(canonical, None)) is not None:
+            events.extend(self._outcome(canonical, *pending))
+        return tuple(events)
+
+    def _outcome(self, canonical: str, output: str | None, error: bool) -> tuple[ToolOutcome, ...]:
+        if canonical not in self._calls or canonical in self._outcomes:
+            return ()
+        self._outcomes.add(canonical)
+        return (ToolOutcome(canonical, output, error),)
 
     def observe(self, item: CommandExecutionThreadItem, *, started: bool = False) -> tuple[ToolCall | ToolOutcome, ...]:
-        events: list[ToolCall | ToolOutcome] = []
-        call_id = NATIVE_CALL_PREFIX + item.id
-        if item.id not in self._seen:
-            self._seen[item.id] = False
-            events.append(ToolCall(call_id, item.type, {"command": item.command, "cwd": item.cwd.root}))
-        if not started and not self._seen[item.id] and item.status is not CommandExecutionStatus.in_progress:
-            self._seen[item.id] = True
+        canonical = self._canonical(item.id)
+        events: list[ToolCall | ToolOutcome] = list(self._call(canonical, item.command, item.cwd.root))
+        if not started and item.status is not CommandExecutionStatus.in_progress:
             error = item.status is not CommandExecutionStatus.completed or item.exit_code not in (None, 0)
             output = item.aggregated_output
             if output is None and error:
                 status = f"Codex command {item.status.value}"
                 exit_status = f" (exit code {item.exit_code})" if item.exit_code is not None else ""
                 output = f"{status}{exit_status}."
-            events.append(ToolOutcome(call_id, output, error))
+            events.extend(self._outcome(canonical, output, error))
         return tuple(events)
+
+    def observe_raw(
+        self, item: FunctionCallResponseItem | FunctionCallOutputResponseItem
+    ) -> tuple[ToolCall | ToolOutcome, ...]:
+        # The App Server records a unified exec call in the raw Responses stream and may not also
+        # convert it to a commandExecution item. Exact call IDs are the only pairing authority.
+        if isinstance(item, FunctionCallResponseItem):
+            if item.name != _EXEC_COMMAND:
+                return ()
+            if (parsed := _exec_command(item.arguments)) is None:
+                return ()
+            command, workdir = parsed
+            canonical = self._canonical(item.call_id)
+            cwd = str(self._workspace) if workdir is None else str(self._workspace / workdir)
+            return self._call(canonical, command, cwd)
+        call_id = item.call_id
+        if call_id is None:
+            return ()
+        canonical = self._canonical(call_id)
+        output = _function_output(item)
+        error = _exec_failed(output)
+        if canonical not in self._calls:
+            self._pending_outputs.setdefault(canonical, (output, error))
+            return ()
+        return self._outcome(canonical, output, error)
 
 
 def _accounted(usage: ThreadTokenUsage) -> bool:
@@ -314,6 +424,7 @@ class _Conversation(Conversation):
         )
         self._thread_id = thread_id
         self._turn_params = turn_params
+        self._workspace = Path(str(turn_params["cwd"]))
         self._model = model
         self._effort = effort
         self._starting: asyncio.Task[TurnStartResponse] | None = None
@@ -346,7 +457,7 @@ class _Conversation(Conversation):
         self._interrupting = None
         turn_id = None
         seen_items: set[str] = set()
-        commands = _CommandEvents()
+        commands = _CommandEvents(self._workspace)
         visible: list[str] = []
         failed = False
         overflow = False
@@ -404,6 +515,28 @@ class _Conversation(Conversation):
                             seen_items.add(item.id)
                             visible.append(item.text)
                             yield AssistantText(item.text)
+                elif event.method == "rawResponseItem/completed":
+                    raw = None
+                    if isinstance(payload, RawResponseItemCompletedNotification):
+                        raw = payload
+                    elif isinstance(payload, UnknownNotification):
+                        # Ignore reasoning and message replicas without paying for the full union.
+                        candidate = payload.params.get("item")
+                        if isinstance(candidate, dict) and candidate.get("type") in (
+                            "function_call",
+                            "function_call_output",
+                        ):
+                            try:
+                                raw = RawResponseItemCompletedNotification.model_validate(payload.params)
+                            except ValidationError:
+                                raw = None  # Supplemental display data; a malformed raw item cannot fail the turn.
+                    if raw is not None:
+                        if raw.thread_id != self._thread_id or raw.turn_id != turn_id:
+                            raise HarnessUnavailable("connection", "Codex returned a raw item for another turn")
+                        raw_entry = raw.item.root
+                        if isinstance(raw_entry, (FunctionCallResponseItem, FunctionCallOutputResponseItem)):
+                            for command_event in commands.observe_raw(raw_entry):
+                                yield command_event
                 elif event.method == "error":
                     if not isinstance(payload, ErrorNotification) or (payload.thread_id, payload.turn_id) != (
                         self._thread_id,
@@ -523,7 +656,7 @@ class CodexHarness(Harness):
         overrides = (*_CONFIG, mcp_override)
         return DenyClient(CodexConfig(cwd=str(workspace), config_overrides=overrides, experimental_api=False))
 
-    def _runtime_client(self, workspace: Path, override: str, experimental: bool, write: bool) -> DenyClient:
+    def _runtime_client(self, workspace: Path, override: str, write: bool) -> DenyClient:
         client = self._client(workspace, override)
         config = client.config.config_overrides
         if write:
@@ -534,7 +667,9 @@ class CodexHarness(Harness):
                 'sandbox_mode="workspace-write"',
                 "sandbox_workspace_write={writable_roots=[],network_access=false,exclude_tmpdir_env_var=true,exclude_slash_tmp=true}",
             )
-        client.config = replace(client.config, experimental_api=experimental, config_overrides=config)
+        # Raw Responses items are an experimental field, so the capability must be declared for the
+        # thread/start opt-in to be accepted. This only widens the event stream we already read.
+        client.config = replace(client.config, experimental_api=True, config_overrides=config)
         return client
 
     @asynccontextmanager
@@ -570,15 +705,13 @@ class CodexHarness(Harness):
             client.on_protocol_error = None
 
     @asynccontextmanager
-    async def _restricted_client(
-        self, workspace: Path, *, experimental: bool, write: bool
-    ) -> AsyncIterator[DenyClient]:
+    async def _restricted_client(self, workspace: Path, *, write: bool) -> AsyncIterator[DenyClient]:
         # A separate threadless probe is needed because {} merges with lower layers. The runtime
         # reloads config on thread/start and thread/resume. Explicit flags prevent re-enabling known
         # servers in ordinary layers, but this is not isolation against concurrent config edits.
         async with AsyncExitStack() as stack:
             client = await stack.enter_async_context(
-                self._connection(self._runtime_client(workspace, "mcp_servers={}", experimental, write))
+                self._connection(self._runtime_client(workspace, "mcp_servers={}", write))
             )
             global_servers = await asyncio.to_thread(_read_restrictions, client, None, write=write)
             workspace_servers = await asyncio.to_thread(_read_restrictions, client, workspace, write=write)
@@ -586,7 +719,7 @@ class CodexHarness(Harness):
                 override = _disabled_servers(workspace_servers, global_servers)
                 await stack.aclose()
                 client = await stack.enter_async_context(
-                    self._connection(self._runtime_client(workspace, override, experimental, write))
+                    self._connection(self._runtime_client(workspace, override, write))
                 )
                 names = global_servers.keys() | workspace_servers.keys()
                 for cwd in (None, workspace):
@@ -668,17 +801,17 @@ class CodexHarness(Harness):
             raise HarnessUnavailable("configuration", "Choose an explicit Codex model to set reasoning effort")
         if probe and handle is None:
             params["ephemeral"] = True
+        if handle is None:
+            # The unified exec tool is recorded as raw Responses items; without the opt-in the App
+            # Server sends no item/function_call pair for it and the transcript has no tool row.
+            params["experimentalRawEvents"] = True
         async with AsyncExitStack() as stack:
 
             async def open_thread() -> tuple[
                 DenyClient, ThreadStartResponse | ThreadResumeResponse | None, EffortOptions
             ]:
                 client = await stack.enter_async_context(
-                    self._restricted_client(
-                        workspace,
-                        experimental=bool(specs) or handle is not None or options.collaboration_mode == "plan",
-                        write=options.workspace_write,
-                    )
+                    self._restricted_client(workspace, write=options.workspace_write)
                 )
                 levels = EffortOptions()
                 if options.model is not None and handle is None and (probe or options.effort is not None):
