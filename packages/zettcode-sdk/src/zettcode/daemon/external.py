@@ -231,17 +231,27 @@ class ExternalDaemon:
             return Receipt(False, f"{self.harness.title} accepts text messages only")
         if len(self.priority) + len(self.followups) >= MAX_WAITING:
             return Receipt(False, "this daemon's inbox is full", busy=True)
-        if self._withdraw_choice() is not None and self.active is not None:
+        busy = self.active is not None or self.ready.is_set()
+        # Like the native daemon, publish work under the same lock that a stop uses, before acknowledging it.
+        try:
+            with self.record.editing(wait=0) as current:
+                if (
+                    current is None
+                    or current.token != self.options.token
+                    or current.pid != os.getpid()
+                    or current.status == "stopping"
+                ):
+                    return Receipt(False, "this daemon is stopping or no longer owns its record")
+                if not busy:
+                    self.record.save(replace(current, status="working", work_started_at=time.time()))
+                (self.priority if message.mode == MODE_STEER and busy else self.followups).append(message)
+                self.ready.set()
+        except OSError:
+            return Receipt(False, "this daemon is updating its state; try again", busy=True)
+        withdrawn = self._withdraw_choice() is not None
+        if self.active is not None and (withdrawn or message.mode == MODE_STEER):
             # Even a followup must end a turn whose live request it withdrew.
             self.steer.set()
-        busy = self.active is not None or self.ready.is_set()
-        if message.mode == MODE_STEER and busy:
-            self.priority.append(message)
-            if self.active is not None:
-                self.steer.set()
-        else:
-            self.followups.append(message)
-        self.ready.set()
         return Receipt(True, disposition="queued" if busy else "started")
 
     def tools(self, *, messaging_only: bool = False) -> tuple[Tool, ...]:
@@ -422,8 +432,10 @@ class ExternalDaemon:
                     # Inherit the title at the claim, not the controller's earlier snapshot.
                     state = replace(state, title=current.title)
             else:
-                if current is None or current.token != self.options.token:
+                if current is None or current.token != self.options.token or current.pid != os.getpid():
                     raise RuntimeError(f"the {self.harness.title} daemon record was replaced")
+                if current.status == "stopping":
+                    return current
                 state = current
             self.record.beat()
             return replace(
@@ -449,7 +461,7 @@ class ExternalDaemon:
             await asyncio.sleep(BEAT_SECONDS)
             if not self.stopping.is_set():
                 if self.accepting:
-                    await self.report("working" if self.active is not None else "idle")
+                    await self.report("working" if self.active is not None or self.ready.is_set() else "idle")
                 else:
                     self.refresh("starting")
 
@@ -461,8 +473,15 @@ class ExternalDaemon:
 
     async def report(self, status: str) -> None:
         self.refresh(status)
+        if self.record.state is not None and self.record.state.status == "stopping":
+            self.stopping.set()
+            return
         await self.broker.set_status(
-            status, context_tokens=self.usage.context, context_window=self.usage.window, session_cache=self.usage.cache
+            status,
+            context_tokens=self.usage.context,
+            context_window=self.usage.window,
+            session_cache=self.usage.cache,
+            work_started_at=self.record.state.work_started_at if self.record.state is not None else None,
         )
 
     async def tell(self, message: Incoming, text: str) -> None:
@@ -482,6 +501,9 @@ class ExternalDaemon:
             if not self.priority and not self.followups:
                 self.ready.clear()
             await self.report("working")
+            if self.stopping.is_set():
+                self.active = None
+                return
             self.record.log(f"turn from {message.sender.handle} ({message.via})")
             try:
                 result, interrupted = await self.turn(conversation, message)
@@ -767,6 +789,8 @@ async def serve_external(options: Options, harness: Harness) -> int:
             daemon.broker.model = model_id(conversation.confirmed_model) or model
             daemon.confirmed_effort = effort_id(conversation.confirmed_effort)
             await daemon.report("idle")
+            if daemon.stopping.is_set():
+                return EXIT_OK
             daemon.accepting = True
             worker = asyncio.create_task(daemon.work(conversation))
             stop = asyncio.create_task(daemon.stopping.wait())

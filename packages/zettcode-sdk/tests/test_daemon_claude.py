@@ -92,6 +92,59 @@ async def _expect_query(client: _StreamingClient, text: str) -> None:
     assert await asyncio.wait_for(client.queries.get(), 2) == text
 
 
+async def test_external_daemon_reports_work_from_acceptance_until_queue_drains(daemon, monkeypatch):
+    from zettcode.sdk.daemons import list_daemons
+
+    client = _StreamingClient()
+    statuses: asyncio.Queue[tuple[str, float | None]] = asyncio.Queue()
+
+    def info():
+        return next(row for row in list_daemons() if row.session_id == SESSION_ID)
+
+    async def publish(status, **_usage):
+        current = info()
+        assert current.status == status
+        statuses.put_nowait((status, current.work_started_at))
+
+    monkeypatch.setattr(daemon.broker, "set_status", publish)
+    monkeypatch.setattr(daemon.broker, "reply", AsyncMock())
+    await daemon.report("idle")
+    assert statuses.get_nowait() == ("idle", None)
+    assert daemon.take(_message("first")).disposition == "started"
+    started = info().work_started_at
+    assert info().status == "working" and started is not None
+    assert daemon.take(_message("second")).disposition == "queued"
+    assert info().work_started_at == started
+
+    # The heartbeat must not publish idle if it wakes before the worker takes the first item.
+    monkeypatch.setattr(external, "BEAT_SECONDS", 0)
+    beat = asyncio.create_task(daemon.heartbeat())
+    try:
+        assert await asyncio.wait_for(statuses.get(), 2) == ("working", started)
+    finally:
+        beat.cancel()
+        await asyncio.gather(beat, return_exceptions=True)
+    while not statuses.empty():
+        assert statuses.get_nowait() == ("working", started)
+
+    async with _working(daemon, client):
+        await _expect_query(client, "first")
+        assert statuses.get_nowait() == ("working", started)
+        client.finish("first result")
+        await _expect_query(client, "second")
+        assert statuses.get_nowait() == ("working", started)
+        client.finish("second result")
+        assert await asyncio.wait_for(statuses.get(), 2) == ("idle", None)
+
+
+def test_external_daemon_refuses_work_after_stop_has_claimed_its_record(daemon):
+    daemon.mark("stopping")
+    assert not daemon.take(_message("too late")).accepted
+    assert not daemon.ready.is_set()
+    daemon.refresh("idle")
+    assert State.load(daemon.record.folder).status == "stopping"
+
+
 @pytest.mark.parametrize("first_gate", ["interrupt-ack", "old-result"])
 async def test_steering_waits_for_both_gates_then_runs_fifo_before_followups(daemon, monkeypatch, first_gate):
     client = _StreamingClient()
@@ -646,9 +699,7 @@ async def test_serve_wires_native_questions_and_keeps_only_broker_tools(options,
         assert await asyncio.wait_for(running, 2) == 0
 
 
-async def test_live_choice_is_revoked_by_an_accepted_followup(options, monkeypatch):
-    daemon = external.ExternalDaemon(options, SESSION_ID, ClaudeHarness())
-    daemon.accepting = True
+async def test_live_choice_is_revoked_by_an_accepted_followup(daemon, monkeypatch):
     daemon.active = _message("old")
     asked = asyncio.Event()
     withdrawn = asyncio.Event()
@@ -722,10 +773,21 @@ async def test_auto_approval_round_trip_waits_withdraws_and_reopens(options, mon
     broker = await host.start()
     viewer = await RawPeer.connect(broker.port, token=host.token)
     serving = asyncio.create_task(external.serve_external(replace(options, session=SESSION_ID), ClaudeHarness()))
+
+    def listed(status):
+        return next(
+            (row for row in viewer.listed() if row["session_id"] == SESSION_ID and row["status"] == status), None
+        )
+
     try:
         await eventually(lambda: daemon.accepting)
+        assert "error" not in await viewer.register("viewer", "Viewer")
+        await eventually(lambda: listed("idle"))
         assert daemon.take(_message("old")).accepted
         await _expect_query(client, "old")
+        working = await eventually(lambda: listed("working"))
+        assert working["work_started_at"] == State.load(daemon.record.folder).work_started_at
+        assert working["work_started_at"] > 0
         callback = configured[0].can_use_tool
         args = {"values": [{"sample": "original"}]}
 
@@ -773,6 +835,10 @@ async def test_auto_approval_round_trip_waits_withdraws_and_reopens(options, mon
         assert new_id != stale
         assert (await viewer.call("choice_answer", session_id=SESSION_ID, id=new_id, selection=1))["op"] == "done"
         assert isinstance(await asyncio.wait_for(pending, 2), PermissionResultAllow)
+        assert listed("working")["work_started_at"] == working["work_started_at"]
+        client.finish("next result")
+        idle = await eventually(lambda: listed("idle"))
+        assert idle.get("work_started_at") is None
     finally:
         daemon.stopping.set()
         try:
