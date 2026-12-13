@@ -6,10 +6,13 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime, timezone
 
+from zettcode.app.ui.widgets.chrome import KeyHint, draw_key_footer, draw_rule
 from zettcode.app.ui.widgets.sessions_page import NONE, format_ago
 from zettcode.plugin_api.commands import CommandHost
 from zettcode.sdk.session import NodeCursor, NodePage, Session, TreeNode
-from zettcode.tui import SEPARATOR, AnyEvent, Host, KeyEvent, ListItem, ListPage, Rect
+from zettcode.tui import SEPARATOR, AnyEvent, Canvas, Host, KeyEvent, ListItem, ListPage, Rect, Style, Theme
+from zettcode.tui.render import display_width, truncate
+from zettcode.tui.widgets.list import Part
 
 
 def is_rewind_prompt(node: TreeNode) -> bool:
@@ -81,20 +84,73 @@ class RewindPage(ListPage):
         return f"↑/↓ prompts {SEPARATOR} enter edit {SEPARATOR} esc cancel"
 
     def _items(self, nodes: Sequence[TreeNode]) -> list[ListItem]:
+        prompts = [node for node in nodes if is_rewind_prompt(node)]
+        show_stamp = self.list_width >= 60
+        ages = [NONE if node.created_at is None else format_ago(node.created_at, now=self._now) for node in prompts]
+        age_w = max((display_width(a) for a in ages), default=4)
         items = []
-        for node in nodes:
-            if not is_rewind_prompt(node):
-                continue
+        for node, age in zip(prompts, ages, strict=True):
             assert node.message is not None
             preview = " ".join(node.message.text[:160].split()) or "[no text]"
-            age = NONE if node.created_at is None else format_ago(node.created_at, now=self._now)
-            # Metadata precedes the bounded text, so truncation cannot hide chronology.
-            latest = " · latest" if node.id == self._latest_id else ""
-            stamp = ""
-            if node.created_at is not None and self.list_width >= 60:
-                stamp = " · " + node.created_at.astimezone().strftime("%Y-%m-%d %H:%M")
-            items.append(ListItem(node.id, f"{age}{latest}{stamp} {SEPARATOR} {preview}"))
+            is_latest = node.id == self._latest_id
+            age_padded = " " * (age_w - display_width(age)) + age
+            stamp = node.created_at.astimezone().strftime("%Y-%m-%d %H:%M") if show_stamp and node.created_at else ""
+            meta = f"{stamp}  " if stamp else ""
+            badge = "latest  " if is_latest else ""
+            description = f"{meta}{badge}{preview}"
+
+            def parts(
+                theme: Theme,
+                meta: str = meta,
+                badge: str = badge,
+                preview: str = preview,
+            ) -> tuple[Part, ...]:
+                out: list[Part] = []
+                if meta:
+                    out.append((meta, theme.muted))
+                if badge:
+                    out.append((badge, theme.accent_bright))
+                out.append((preview, theme.text))
+                return tuple(out)
+
+            items.append(ListItem(node.id, age_padded, description, parts=parts, current=is_latest))
         return items
+
+    def _footer_candidates(self) -> list[list[KeyHint]]:
+        if self._load_task is not None:
+            return [[("", "Loading earlier messages\u2026"), ("Esc", "cancel")]]
+        if self.footer and self.footer.startswith("Earlier messages unavailable"):
+            return [[("", self.footer)]]
+        if self.list.selected < 0:
+            if self._cursor is not None:
+                return [[("\u2191", "load older"), ("Esc", "cancel")]]
+            return [[("", "No user prompts"), ("Esc", "cancel")]]
+        return [
+            [("\u2191/\u2193", "prompts"), ("Enter", "edit"), ("Esc", "cancel")],
+            [("Enter", "edit"), ("Esc", "cancel")],
+        ]
+
+    def render(self, canvas: Canvas) -> None:
+        if self.rect.empty:
+            return
+        theme = self.theme
+        rect = self.rect
+        canvas.fill(rect.x, rect.y, rect.width, rect.height, Style(background=theme.surface_alt))
+        x, room = rect.x + 2, max(0, rect.width - 4)
+        title_style = Style(foreground=theme.text, background=theme.surface_alt, bold=True)
+        sub_style = Style(foreground=theme.muted, background=theme.surface_alt)
+        if rect.height > 2:
+            canvas.draw_text(x, rect.y + 1, self.title, title_style, max_width=room)
+            suffix = "+" if self._cursor is not None else ""
+            count = f"{len(self._nodes)}{suffix} {'prompt' if len(self._nodes) == 1 and not suffix else 'prompts'}"
+            if display_width(self.title) + 2 + display_width(count) <= room:
+                canvas.draw_text(x + room - display_width(count), rect.y + 1, count, sub_style)
+        if rect.height > 3 and self.subtitle:
+            canvas.draw_text(x, rect.y + 2, truncate(self.subtitle, room), sub_style, max_width=room)
+        if self.list.rect.height > 0:
+            draw_rule(canvas, theme, x, rect.y + 3, room)
+            self.list.render(canvas)
+        draw_key_footer(canvas, theme, x, rect.bottom - 1, room, self._footer_candidates())
 
     @property
     def list_width(self) -> int:
@@ -128,12 +184,11 @@ class RewindPage(ListPage):
             nodes = [node for node in page.nodes if is_rewind_prompt(node)]
             if self._latest_id is None:
                 self._latest_id = next((node.id for node in reversed(nodes)), None)
-            items = self._items(nodes)
             self._nodes[0:0] = nodes
             selected, top = self.list.selected, self.list.top
-            self.list.set_items([*items, *self.list.items])
-            self.list.selected = selected + len(items) if selected >= 0 else len(items) - 1
-            self.list.top = top + len(items)
+            self.list.set_items(self._items(self._nodes))
+            self.list.selected = selected + len(nodes) if selected >= 0 else len(self._nodes) - 1
+            self.list.top = top + len(nodes)
             if selected < 0 and self.list.selected >= 0:
                 self.list.top = max(0, self.list.selected - max(1, self.list.rect.height) + 1)
             self._cursor = page.cursor
@@ -167,6 +222,7 @@ class RewindPage(ListPage):
     def layout(self, rect: Rect) -> None:
         old_width = self.list.rect.width
         super().layout(rect)
+        self.list.layout(Rect(rect.x + 2, rect.y + 4, max(0, rect.width - 4), max(0, rect.height - 5)))
         if old_width != self.list.rect.width:
             selected, top = self.list.selected, self.list.top
             self.list.set_items(self._items(self._nodes))
