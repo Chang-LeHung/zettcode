@@ -51,11 +51,25 @@ def test_model_and_context_round_trip_in_the_roster():
     assert (parsed.model, parsed.context_tokens, parsed.context_window) == ("provider-model", 16000, None)
 
 
-def test_external_zero_context_and_thread_cache_round_trip():
-    cache = SessionCache(0, 120, scope="thread")
-    wire = _describe(SessionInfo("one", harness="codex", context_tokens=0, context_window=128, session_cache=cache))
-    peer = PeerInfo.from_wire(Roster().set(1, SessionUpdate.parse(wire)).public().to_wire())
-    assert (peer.context_tokens, peer.context_window, peer.session_cache) == (0, 128, cache)
+@pytest.mark.parametrize(
+    ("harness", "cache"),
+    [
+        ("codex", SessionCache(31360, 32664, scope="thread")),
+        ("claude-code", SessionCache(18688, 23514, 2, 2, True, "turn")),
+        ("claude-code", SessionCache(0, 120, 1, 2, False, "turn")),
+        ("agy", None),
+    ],
+)
+def test_external_cache_and_zero_context_round_trip_in_the_graph(harness, cache):
+    hub = Hub()
+    for status, context in (("idle", 0), ("working", 0), ("idle", None)):
+        wire = _describe(
+            SessionInfo("one", harness=harness, status=status, context_tokens=context, session_cache=cache)
+        )
+        hub.roster.set(1, SessionUpdate.parse(wire))
+        [row] = hub.graph(window=1)["sessions"]
+        peer = PeerInfo.from_wire(row)
+        assert (peer.status, peer.context_tokens, peer.session_cache) == (status, context, cache)
 
 
 @pytest.mark.parametrize(

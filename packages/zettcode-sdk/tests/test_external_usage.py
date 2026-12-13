@@ -26,6 +26,11 @@ def test_external_thread_snapshot_replaces_totals_and_never_invents_call_counts(
     assert one == one.observe(update)
     assert SessionCache.from_wire(one.cache.to_wire()) == one.cache
     assert one.cache == SessionCache(200, 900, scope="thread")
+    for report in (None, TurnTelemetry(model="codex-model")):
+        gap = one.observe(report)
+        assert (gap.context, gap.window) == (None, None)
+        assert (gap.sent, gap.made, gap.cache) == (900, 100, one.cache)
+        assert ExternalUsage.from_wire(gap.to_wire()).cache == one.cache
     assert one.observe(TurnTelemetry(thread_totals=True, context_tokens=True)).context is None
     invalid = one.observe(TurnTelemetry(input_tokens=40, cached_input_tokens=41, thread_totals=True))
     assert invalid.cache is None
