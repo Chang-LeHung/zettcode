@@ -90,7 +90,9 @@ _EXPORTS = {
     "PlainCommandContext": "zettcode.engine.plugins.commands",
     "PlainCommandHost": "zettcode.engine.plugins.commands",
     "shell_environment": "zettcode.engine.plugins.environment",
+    "shell_environment_values": "zettcode.engine.plugins.environment",
     "subprocess_environment": "zettcode.engine.plugins.environment",
+    "SESSION_ENV": "zettcode.engine.plugins.environment",
     "CHILD_STATE": "zettcode.engine.plugins.children",
     "CHILD_STATE_ENV": "zettcode.engine.plugins.children",
     "PLUGIN_ARGS_ENV": "zettcode.engine.plugins.children",
@@ -237,7 +239,12 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers, not the runtime
         TextCommandResult,
         TurnCommandResult,
     )
-    from zettcode.engine.plugins.environment import shell_environment, subprocess_environment
+    from zettcode.engine.plugins.environment import (
+        SESSION_ENV,
+        shell_environment,
+        shell_environment_values,
+        subprocess_environment,
+    )
     from zettcode.engine.plugins.groups import AgentGroups
     from zettcode.engine.plugins.services import (
         APPROVAL,
@@ -445,7 +452,9 @@ __all__ = [
     "CHILD_STATE",
     "CHILD_STATE_ENV",
     "PLUGIN_ARGS_ENV",
+    "SESSION_ENV",
     "shell_environment",
+    "shell_environment_values",
     "subprocess_environment",
     "PLUGIN_CLI",
     "PLUGIN_AGENT",

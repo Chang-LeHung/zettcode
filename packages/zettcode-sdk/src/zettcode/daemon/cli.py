@@ -175,7 +175,10 @@ def _build_parser(
     spawn.add_argument(
         "--parent-session-id",
         metavar="SESSION",
-        help="attach to this live broker session by exact id; a resume keeps any saved parent",
+        help=(
+            "attach to this live broker session by exact id, or `self` in a ZettCode shell; a resume keeps any "
+            "saved parent"
+        ),
     )
     spawn.add_argument("--json", action="store_true", help="print the new daemon as JSON, for a program to read")
 
@@ -810,8 +813,15 @@ def _log(session: str, lines: int) -> int:
 def _run(args: argparse.Namespace) -> int:
     """Run the daemon process itself; this is what ``spawn`` starts."""
     import asyncio
+    import os
+
+    from zettcode.engine.plugins.environment import SESSION_ENV
 
     from .run import Options, serve
+
+    # A daemon is a new session boundary. A marker inherited from a manual `run` is not this process's, and its
+    # own shells will supply its own; a vendor CLI or MCP child must not attach a grandchild to the caller.
+    os.environ.pop(SESSION_ENV, None)
 
     options = Options(
         workspace=args.workspace,

@@ -18,25 +18,24 @@ does not take images.
 from __future__ import annotations
 
 import json
-from collections.abc import AsyncGenerator, AsyncIterator
-from contextlib import aclosing
-from dataclasses import replace
 from pathlib import Path
-from typing import cast
+from typing import TYPE_CHECKING
 
 from zett_agent.agent import AgentRunContext
-from zett_agent.extensions.base import AgentExtension, ModelRequestNext
+from zett_agent.extensions.base import AgentExtension
 from zett_agent.messages import SystemMessage
-from zett_agent.model import ModelEvent, ModelRequest
 from zett_agent.tools.base import AgentTool
 
 from zettcode.tools.boundary import Boundary
 from zettcode.tools.files import edit, glob, grep, read, write_file
-from zettcode.tools.shell import shell_tool
+from zettcode.tools.shell import SESSION_ENV, shell_environment, shell_tool
+
+if TYPE_CHECKING:  # pragma: no cover - annotations only
+    from zett_agent.extensions.base import ToolCallNext
+    from zett_agent.messages import ToolCall
+    from zett_agent.tools.base import ToolResult
 
 __all__ = ["CodingBundle", "FileTools", "file_tools"]
-
-_SESSION_IDENTITY = "zettcode_session_identity"
 
 
 def file_tools(*, read_only: bool, search: bool = True) -> tuple[AgentTool, ...]:
@@ -71,6 +70,18 @@ class FileTools(AgentExtension):
         for registered in self.tools:
             context.register_tool(registered)
 
+    async def on_tool_call(self, context: AgentRunContext, call: ToolCall, call_next: ToolCallNext) -> ToolResult:
+        """Hand ``bash``'s subprocess this run's exact ID, without changing the process environment.
+
+        The overlay belongs to this tool task, so a parent and a child working at once each give their own
+        command the right answer. A shell that starts a daemon hands the marker on until that daemon starts,
+        where the marker is cleared so the daemon's own shell supplies the daemon's ID.
+        """
+        if call.name != "bash":
+            return await call_next()
+        with shell_environment({SESSION_ENV: context.session_id}):
+            return await call_next()
+
     def _environment(self, directory: Path) -> str:
         """Describe the directory every relative path is taken from."""
         return (
@@ -80,39 +91,10 @@ class FileTools(AgentExtension):
         )
 
     async def on_state(self, context: AgentRunContext) -> None:
-        """Put the request's working directory and session identity among the system messages."""
+        """Put the request's working directory among the system messages."""
         instructions = [item for item in context.state.messages if isinstance(item, SystemMessage)]
         environment = self._environment(Path.cwd().resolve())
         context.add_message(SystemMessage(content=environment), index=len(instructions))
-        context.add_message(
-            SystemMessage(
-                content=f"Your current session ID: {json.dumps(context.session_id)}.",
-                attributes={_SESSION_IDENTITY: True},
-                persist=False,
-            ),
-            index=len(instructions) + 1,
-        )
-
-    async def on_model_request(
-        self, context: AgentRunContext, request: ModelRequest, call_next: ModelRequestNext
-    ) -> AsyncIterator[ModelEvent]:
-        """Put the session ID after the other system blocks without reordering dialogue or stored context."""
-        identity = [
-            message
-            for message in request.messages
-            if isinstance(message, SystemMessage) and message.attributes.get(_SESSION_IDENTITY) is True
-        ]
-        if identity:
-            remaining = [message for message in request.messages if all(message is not item for item in identity)]
-            last_system = max(
-                (i for i, message in enumerate(remaining) if isinstance(message, SystemMessage)), default=-1
-            )
-            remaining[last_system + 1 : last_system + 1] = identity
-            request = replace(request, messages=tuple(remaining))
-        stream = cast("AsyncGenerator[ModelEvent]", call_next(request))
-        async with aclosing(stream) as events:
-            async for event in events:
-                yield event
 
 
 class CodingBundle(FileTools):
@@ -133,5 +115,9 @@ class CodingBundle(FileTools):
         return (*file_tools(read_only=False, search=False), self._shell)
 
     def _environment(self, directory: Path) -> str:
-        """Add that commands start in the same directory."""
-        return f"{super()._environment(directory)}\nShell commands run from this directory."
+        """Add that commands start in the same directory and where their session ID comes from."""
+        return (
+            f"{super()._environment(directory)}\n"
+            "Shell commands run from this directory. Their environment carries this session's exact ID as "
+            "`ZETTCODE_SESSION_ID`, so `daemon spawn --parent-session-id self` can link to it."
+        )

@@ -76,7 +76,8 @@ It prints the session id. The daemon is reachable as soon as `spawn` returns.
 
 `daemon list` shows the recorded parent. The parent only needs to be online when the link is first recorded;
 resuming the daemon keeps the link even if the parent has gone offline. The link does not route messages or stop
-the daemon when the parent exits.
+the daemon when the parent exits. Inside a ZettCode session's shell, `self` means the exact calling session; it is
+read from `ZETTCODE_SESSION_ID` and is never guessed from the directory or another session.
 
 Choose the native daemon's shell level before starting it:
 

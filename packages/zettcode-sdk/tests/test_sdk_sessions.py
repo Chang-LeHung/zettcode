@@ -736,6 +736,40 @@ async def test_exporting_to_a_place_that_cannot_be_written_is_an_error_not_a_han
             await client.session.export(blocker / "page.html")
 
 
+async def test_native_model_prefix_is_stable_across_sessions(tmp_path, monkeypatch):
+    import json
+
+    from zett_agent.messages import SystemMessage, UserMessage
+
+    config = config_for(tmp_path, agents_md_enabled=True)
+    (config.workspace / "AGENTS.md").write_text("Project instruction for the prefix test.", encoding="utf-8")
+    monkeypatch.chdir(config.workspace)
+    role = "You are the prefix test reviewer."
+    model = wire(monkeypatch, ScriptedModel("first", "second"))
+    async with zc.Client(config=config, system_prompt=role) as client:
+        first = client.session
+        await first.prompt("First question.")
+        second = client.sessions.new()
+        await second.prompt("Second question.")
+
+        assert first.id != second.id
+        a, b = model.requests
+        assert a.messages[:-1] == b.messages[:-1]
+        assert a.messages[:-1] and all(isinstance(m, SystemMessage) for m in a.messages[:-1])
+        instructions = "\n".join(m.content for m in a.messages if isinstance(m, SystemMessage))
+        assert "Project instruction for the prefix test." in instructions and role in instructions
+        cwd = json.dumps(str(config.workspace.resolve()), ensure_ascii=False)
+        assert f"Current working directory: {cwd}." in instructions
+        assert "ZETTCODE_SESSION_ID" in instructions
+        assert isinstance(a.messages[-1], UserMessage) and isinstance(b.messages[-1], UserMessage)
+        assert a.tools == b.tools
+        assert a.cache_key == first.id and b.cache_key == second.id
+        for request in (a, b):
+            assert first.id not in repr((request.messages, request.tools))
+            assert second.id not in repr((request.messages, request.tools))
+            assert "Your current session ID" not in instructions
+
+
 # -- side questions and steering ------------------------------------------------------------------
 
 

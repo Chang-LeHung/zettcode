@@ -159,8 +159,8 @@ Start one with the interpreter running this session:
 
     {python} -m zettcode daemon spawn --name <label> --title <title> --permission safe
 
-For a daemon working on behalf of this session, add `--parent-session-id` with your own full session ID from
-the system prompt. This is optional; a new parent must be online.
+For a daemon working on behalf of this session, add `--parent-session-id self`. This is optional; a new
+parent must be online.
 
 It prints a session id. `{python} -m zettcode daemon list` lists daemons and their parents; `log <id>` shows one;
 `stop <id>` stops it and keeps the record; `kill <id>` stops it and removes the record. Talk to it only with

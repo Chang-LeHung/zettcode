@@ -959,6 +959,10 @@ async def serve(options: Options) -> int:
     from zettcode.sdk.errors import ConfigurationError, SessionLockedError, SessionNotFoundError, WorkspaceConflictError
     from zettcode.sdk.harnesses import external_backends
 
+    if options.parent_session_id == "self":
+        # The literal belongs to `spawn`, which has the caller's shell marker. A process started here has no
+        # caller to resolve, and "self" is a legal session id spelling, so it must not be taken as one.
+        return _failed("--parent-session-id self is resolved by spawn; run needs an exact session id")
     if options.parent_session_id is not None and not SESSION_ID.fullmatch(options.parent_session_id):
         return _failed("--parent-session-id needs an exact session id")
     if backend := external_backends().get(options.harness):

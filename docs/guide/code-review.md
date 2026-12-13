@@ -15,9 +15,9 @@ The transcript shows what you typed, not the brief the model writes.
 
 1. The model collects the change with `git status --short`, `git diff HEAD`, and reads any untracked file that belongs
    to it.
-2. It looks for a live reviewer for this change whose `parent_session_id` matches its own session ID from the
-   system prompt. If there is none, it starts a daemon with `--name` and `--parent-session-id`, giving it a short
-   name such as `review-parser` and passing its own full session ID as the parent. It keeps that name for every round.
+2. It reuses a live reviewer for this change whose `parent_session_id` matches the `ZETTCODE_SESSION_ID` environment
+   variable in its shell. If there is none, it starts a daemon with a short `--name` such as `review-parser` and
+   `--parent-session-id self`. It keeps that name for every round.
 3. It sends the request with `send_message` and yields the turn instead of polling. The reviewer replies in a new turn
    with concrete `file:line` findings or `clean`. Until the reply arrives, the round is still open.
 4. The model makes the fixes and sends the new state to the same reviewer. The review ends when the reviewer replies

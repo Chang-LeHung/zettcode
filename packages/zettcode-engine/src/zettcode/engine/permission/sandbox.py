@@ -129,19 +129,28 @@ class ShellSandbox(Sandboxer):
             RuntimeError: The machine has no sandbox; check :attr:`available` first.
         """
         # Keep permission importable without loading the tool/schema library during plugin discovery.
-        from zettcode.tools.shell import shell_environment_values
+        from zettcode.tools.shell import SESSION_ENV, shell_environment_values
 
         from ..plugins.children import CHILD_STATE_ENV, decode_child_state, encode_child_state
+        from ..storage.records import SAFE_SESSION_ID
 
         self._probe()
         if self._sandbox is None:
             raise RuntimeError(self._reason or "no sandbox")
         # Only this bounded, validated task handoff crosses env -i. Never forward the whole overlay (which a
         # backend may use for credentials), or a stale process-level handoff.
+        values = shell_environment_values()
         extra: dict[str, str] = {}
-        raw = shell_environment_values().get(CHILD_STATE_ENV)
+        raw = values.get(CHILD_STATE_ENV)
         if raw is not None:
             extra[CHILD_STATE_ENV] = encode_child_state(decode_child_state(raw))
+        # A session ID reaches this point only from the bash call's own overlay. Validate it again because env -i
+        # assignments are shell text: a value with a space or a `=` must never become another assignment. The
+        # length and characters are exactly the broker's session-id spelling, so `self` resolves the same value
+        # inside and outside the sandbox.
+        caller = values.get(SESSION_ENV)
+        if caller is not None and len(caller) <= 64 and SAFE_SESSION_ID.fullmatch(caller):
+            extra[SESSION_ENV] = caller
         wrapped = self._sandbox.wrap(command, cwd=cwd if cwd is not None else Path.cwd(), env=extra)
         assignments = [f"{name}={value}" for name, value in wrapped.env.items()]
         return shlex.join(["env", "-i", *assignments, *wrapped.argv])

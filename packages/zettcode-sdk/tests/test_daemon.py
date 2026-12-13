@@ -6,6 +6,8 @@ import asyncio
 import contextlib
 import json
 import os
+import shlex
+import sys
 import time
 from dataclasses import asdict, replace
 from pathlib import Path
@@ -16,6 +18,7 @@ from zettcode.daemon import process
 from zettcode.daemon.cli import daemon_program
 from zettcode.daemon.run import Inbox, Options, _client
 from zettcode.daemon.state import Record, Registry, State
+from zettcode.engine.plugins.environment import SESSION_ENV
 from zettcode.sdk.types import IncomingMessage
 from zettcode.wire import SessionCache
 
@@ -726,6 +729,113 @@ def test_a_parent_must_be_an_exact_live_session_id(home, monkeypatch, not_an_exa
     with pytest.raises(process.SpawnFailed, match="exact session id"):
         process.Daemons().start(home, parent_session_id=not_an_exact_id)
     assert Registry().all() == ()
+
+
+def test_parent_self_uses_only_the_callers_exact_session(home, monkeypatch):
+    parent = "01a1fd6a-c197-74e2-9580-c78e004d1fbc"
+    monkeypatch.setenv(SESSION_ENV, parent)
+    checked: list[str] = []
+    seen: dict[str, object] = {}
+    monkeypatch.setattr(process, "_check_live_parent", checked.append)
+    entry = Registry().record(home, "01child", create=True)
+    entry.save(replace(state_for(home), session_id="01child", parent_session_id=parent))
+
+    def child(argv, workspace, log, *, env):
+        seen["argv"] = argv
+        seen["env"] = env
+        return object()
+
+    monkeypatch.setattr(process, "_Child", child)
+    monkeypatch.setattr(process.Daemons, "_await", lambda *_: entry)
+
+    record = process.Daemons().start(home, parent_session_id="self")
+
+    assert checked == [parent]
+    assert record.state is not None and record.state.parent_session_id == parent
+    argv = seen["argv"]
+    assert isinstance(argv, list) and argv[argv.index("--parent-session-id") + 1] == parent
+    assert SESSION_ENV not in seen["env"], "the daemon is a new boundary, so the caller's marker is removed"
+
+
+@pytest.mark.parametrize("value", [None, "", "self", "not an id", "01a1\n"])
+def test_parent_self_refuses_a_missing_or_malformed_caller_marker(home, monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv(SESSION_ENV, raising=False)
+    else:
+        monkeypatch.setenv(SESSION_ENV, value)
+    monkeypatch.setattr(process, "_Child", lambda *_a, **_k: pytest.fail("launched without an exact parent"))
+
+    with pytest.raises(process.SpawnFailed, match="parent-session-id self"):
+        process.Daemons().start(home, parent_session_id="self")
+    assert Registry().all() == ()
+
+
+def test_a_resume_keeps_its_saved_parent_and_refuses_a_different_self(home, monkeypatch):
+    parent = "01a1fd6a-c197-74e2-9580-c78e004d1fbc"
+    other = "01a1fd6a-c197-74e2-9580-c78e004d1fbd"
+    entry = Registry().record(home, "01child", create=True)
+    entry.save(replace(state_for(home, pid=0), session_id="01child", parent_session_id=parent))
+    monkeypatch.setattr(process, "_Child", lambda *_a, **_k: pytest.fail("launched a parent change"))
+    monkeypatch.setenv(SESSION_ENV, other)
+
+    with pytest.raises(process.SpawnFailed, match="already has parent session"):
+        process.Daemons().start(home, resume="01child", parent_session_id="self")
+
+    def child(argv, workspace, log, *, env):
+        return object()
+
+    monkeypatch.setattr(process, "_Child", child)
+    monkeypatch.setattr(process.Daemons, "_await", lambda *_: entry)
+    monkeypatch.setenv(SESSION_ENV, parent)
+    record = process.Daemons().start(home, resume="01child", parent_session_id="self")
+
+    assert record.state is not None and record.state.parent_session_id == parent
+
+
+def test_private_run_does_not_resolve_the_spawn_literal(home, capsys, monkeypatch):
+    monkeypatch.setenv(SESSION_ENV, "01a1fd6a-c197-74e2-9580-c78e004d1fbc")
+    spawn = ["run", "--token", "t", "--workspace", str(home), "--permission", "deny"]
+    assert daemon_program([*spawn, "--parent-session-id", "self"]) == 2
+    assert "exact session id" in capsys.readouterr().err
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="drives the bash tool with POSIX shell syntax")
+async def test_a_child_shell_resolves_the_child_not_the_inherited_process_marker(home, monkeypatch):
+    from types import SimpleNamespace
+
+    from zett_agent.messages import ToolCall
+
+    from zettcode.engine.extensions.files import CodingBundle
+
+    monkeypatch.setenv(SESSION_ENV, "outside-the-agent")
+    bundle = CodingBundle()
+    script = "from zettcode.daemon.process import _resolve_parent_session_id; print(_resolve_parent_session_id('self'))"
+    command = shlex.join([sys.executable, "-c", script])
+
+    async def run(session_id: str) -> str:
+        context = SimpleNamespace(session_id=session_id)
+        call = ToolCall(id="c", name="bash", arguments={})
+        return await bundle.on_tool_call(context, call, lambda: bundle.tools[-1].handler(command=command))
+
+    assert (await run("parent-session")).strip() == "parent-session"
+    assert (await run("child-session")).strip() == "child-session"
+    assert os.environ[SESSION_ENV] == "outside-the-agent"
+
+
+def test_private_run_scrubs_the_callers_marker_before_starting_anything(home, monkeypatch):
+    from zettcode.daemon import run
+
+    seen: list[str | None] = []
+
+    async def serve(options):
+        seen.append(os.environ.get(SESSION_ENV))
+        return 0
+
+    monkeypatch.setenv(SESSION_ENV, "01a1fd6a-c197-74e2-9580-c78e004d1fbc")
+    monkeypatch.setattr(run, "serve", serve)
+    spawn = ["run", "--token", "t", "--workspace", str(home), "--permission", "deny"]
+    assert daemon_program(spawn) == 0
+    assert seen == [None]
 
 
 def test_a_parent_cannot_be_the_daemon_itself_or_use_a_broker_that_is_not_running(home, capsys):

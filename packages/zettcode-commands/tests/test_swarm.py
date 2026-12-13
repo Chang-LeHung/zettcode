@@ -15,7 +15,8 @@ def test_swarm_preserves_task_and_coordinates_through_existing_tools():
     assert "at most four assignments" in result.prompt
     assert 'manage_group(action="create", group=NAME)' in result.prompt
     assert 'manage_group(action="add", group=NAME, members=WORKER_ID)' in result.prompt
-    assert "--permission safe --parent-session-id YOUR_SESSION_ID --json" in result.prompt
+    assert "--permission safe --parent-session-id self --json" in result.prompt
+    assert "`ZETTCODE_SESSION_ID`" in result.prompt
     assert "--permission full" not in result.prompt
     assert 'send_message(to=WORKER_ID, mode="followup"' in result.prompt
     assert "Delivery is not completion" in result.prompt

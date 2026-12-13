@@ -14,8 +14,8 @@
 ## 命令要求智能体怎么做 {#会发生什么}
 
 1. 模型用 `git status --short` 和 `git diff HEAD` 收集改动，并读属于这次改动的未跟踪文件。
-2. 它从系统提示词里取自己的完整会话 ID，查找这次改动的在线评审者，只复用 `parent_session_id` 与自己一致的那个。
-   没有就用 `daemon spawn` 新建：`--name` 给一个短名字，比如 `review-parser`，`--parent-session-id` 填自己的完整会话 ID。
+2. 它用 shell 里的 `ZETTCODE_SESSION_ID` 环境变量查找这次改动的在线评审者，只复用 `parent_session_id` 与自己一致的那个。
+   没有就用 `daemon spawn` 新建：`--name` 给一个短名字，比如 `review-parser`，`--parent-session-id self`。
    之后每轮都用同一个名字。
 3. 模型用 `send_message` 发出请求后结束当前轮次，不轮询。评审者的回复会开启新一轮，按 `file:line` 报告具体问题，
    没有问题就回 `clean`。收到回复前，这一轮评审还没结束。
