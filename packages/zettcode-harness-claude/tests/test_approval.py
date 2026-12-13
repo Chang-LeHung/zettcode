@@ -40,13 +40,22 @@ def capture_client(monkeypatch):
 
 
 @pytest.mark.parametrize("resume", [False, True])
+@pytest.mark.parametrize("broker", [False, True])
 async def test_foreground_preserves_vendor_tools_and_reviews_only_supported_escalations(
-    tmp_path, capture_client, resume
+    tmp_path, capture_client, resume, broker
 ):
     client, configs = capture_client
     present = AsyncMock(return_value=ApprovalDecision.ALLOW_ONCE)
+    ask = AsyncMock(return_value=((0,),))
     opening = OpenOptions(
-        HOST_ID, tmp_path, resuming=resume, resume_handle=VENDOR_ID, request_approval=present, vendor_managed_tools=True
+        HOST_ID,
+        tmp_path,
+        resuming=resume,
+        resume_handle=VENDOR_ID,
+        tools=(Tool("send_message", "Host broker tool", {}, AsyncMock()),) if broker else (),
+        request_approval=present,
+        request_question=ask if broker else None,
+        vendor_managed_tools=True,
     )
     candidate = {"file_path": str(tmp_path / "notes.txt"), "old_string": "before", "new_string": "after"}
     context = ToolPermissionContext(
@@ -61,16 +70,17 @@ async def test_foreground_preserves_vendor_tools_and_reviews_only_supported_esca
         (config,) = configs
         assert config.permission_mode == "default"
         assert config.tools is config.setting_sources is config.skills is config.hooks is None
-        assert config.allowed_tools == config.plugins == []
-        assert config.mcp_servers == {} and not config.strict_mcp_config
+        assert config.allowed_tools == (["mcp__zettcode__send_message"] if broker else [])
+        assert list(config.mcp_servers) == (["zettcode"] if broker else [])
+        assert config.plugins == [] and not config.strict_mcp_config
         # Use the vendor SDK's actual flag builder, without starting Claude or sending a turn.
         config.cli_path = "unused-claude"
         flags = SubprocessCLITransport("", config)._build_command()[1:]
         assert "--permission-mode=default" in flags
+        assert ("--allowedTools=mcp__zettcode__send_message" in flags) is broker
         assert {arg.split("=")[0] for arg in flags}.isdisjoint(
             {
                 "--tools",
-                "--allowedTools",
                 "--setting-sources",
                 "--strict-mcp-config",
                 "--system-prompt",
@@ -91,6 +101,15 @@ async def test_foreground_preserves_vendor_tools_and_reviews_only_supported_esca
             assert result.updated_input == candidate and result.updated_input is not candidate
             assert result.updated_permissions is None
             assert isinstance(await callback("Edit", candidate, context), PermissionResultDeny)
+            if broker:
+                questions = {
+                    "questions": [
+                        {"header": "Pick", "question": "Which?", "options": [{"label": "One"}, {"label": "Two"}]}
+                    ]
+                }
+                result = await callback("AskUserQuestion", questions, ToolPermissionContext(tool_use_id="toolu_ask"))
+                assert result == PermissionResultAllow(updated_input={**questions, "answers": {"Which?": "One"}})
+                ask.assert_awaited_once()
             yield ResultMessage("success", 1, 1, False, 1, VENDOR_ID)
 
         client.receive_messages = messages

@@ -105,6 +105,23 @@ curl -s -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
 enabled = false
 ```
 
+## 终端里的 Claude Code
+
+Claude Code 前台会话默认不接入 broker。在你信任的 ZettCode 配置文件里把 `claude-code` 加到以下列表，
+然后重启 ZettCode，即可收发文本消息：
+
+```toml
+# ~/.zettcode/config.toml
+[sessions]
+trusted_foreground_harnesses = ["agy", "claude-code"]
+```
+
+只有信任能访问 broker 的发送方时才开启。对方的消息不用等你按键，就能启动一个 Claude Code 回合；
+Claude 原有的权限仍然生效，包括它已经允许调用的工具。仍需确认的工具和 Claude 提出的问题只在本地终端处理。
+首次在终端发出提示词或恢复会话后，会话才可接收消息。排队的消息每条单独运行一个回合，保留各自的发送方和群；不支持直接聊天、图片，
+也不会改变正在进行的回合。`agy` 保留 Antigravity 原有的消息功能；从列表里去掉它即可关闭该功能，
+也可以用 `enabled = false` 关闭整个 broker 连接。
+
 ## 关系图
 
 网关的 **Graph** 页面把会话之间的消息画成一张图，**Replay** 按存下来的历史重画过去的一段时间。

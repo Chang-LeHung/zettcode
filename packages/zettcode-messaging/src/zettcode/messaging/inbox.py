@@ -43,11 +43,13 @@ class Inbox(InboxContract):
         delivery: The runtime's delivery: whether a request runs, and how a message reaches it.
         cap: How many may wait. The rest are refused with :data:`FULL`, which the broker turns into "busy, offer it
             again", so a front end never holds an unbounded list.
+        batch_relays: Combine waiting broker messages into one turn when the consumer can preserve each sender.
     """
 
-    def __init__(self, delivery: Delivery, *, cap: int = MAX_WAITING) -> None:
+    def __init__(self, delivery: Delivery, *, cap: int = MAX_WAITING, batch_relays: bool = True) -> None:
         self._delivery = delivery
         self._cap = cap
+        self._batch_relays = batch_relays
         self._waiting: list[Waiting] = []
         self._starter: Callable[[Waiting], bool] | None = None
         self._forget: Callable[[], None] | None = None
@@ -152,9 +154,8 @@ class Inbox(InboxContract):
         it (the SDK's creates a task) returns before the runtime is busy, so the loop must not look at ``busy`` again —
         the next start waits for the next request to end, as the queue's ``waiting`` order promises.
 
-        Two messages another session sent, waiting one after the other, start as one turn: a window that was busy
-        answers them together instead of once per message (see :func:`~zettcode.messaging.relayed.batch_size`). A plain event is
-        always a turn of its own.
+        With batching enabled, consecutive broker messages that waited start as one turn
+        (see :func:`~zettcode.messaging.relayed.batch_size`). A plain event is always a turn of its own.
         """
         while self._waiting and self._starter is not None and not self._delivery.busy:
             item, taken = self._next()
@@ -169,7 +170,7 @@ class Inbox(InboxContract):
     def _next(self) -> tuple[Waiting, int]:
         """Return the waiting item to start next, and how many of the queue's head it stands for."""
         head = self._waiting[0]
-        if not isinstance(head.payload, Relayed):
+        if not self._batch_relays or not isinstance(head.payload, Relayed):
             return head, 1
         run: list[Relayed] = []
         for item in self._waiting:

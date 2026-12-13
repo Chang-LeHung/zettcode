@@ -290,6 +290,9 @@ class Capabilities:
     # Foreground opt-ins, independent of daemon permissions. Workspace-write requires ONCE review.
     foreground_workspace_write: bool = False
     foreground_plan: bool = False
+    # A foreground turn can host scoped broker tools and receive ordinary relayed text.
+    # This advertises support, not permission to run a broker-initiated turn.
+    foreground_broker: bool = False
 
 
 HARNESS_ID_MAX = 40

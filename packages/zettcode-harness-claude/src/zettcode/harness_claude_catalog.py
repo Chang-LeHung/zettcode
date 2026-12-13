@@ -23,6 +23,7 @@ CLAUDE_CODE = HarnessDescriptor(
         foreground_approval=ApprovalCapability.ONCE,
         operator_approval=True,
         user_questions=True,
+        foreground_broker=True,
     ),
     models=(
         HarnessModel("sonnet", "Claude Sonnet (fallback alias)"),
