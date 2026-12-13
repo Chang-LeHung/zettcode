@@ -255,7 +255,7 @@ class ExternalSession:
         return await self.inbox.get()
 
     async def send(
-        self, to: str, text: str, *, mode: str = MODE_FOLLOWUP, raw: bool = False, hops: int = 0
+        self, to: str, text: str, *, mode: str = MODE_FOLLOWUP, raw: bool = False, hops: int = 0, exact: bool = False
     ) -> Delivered:
         """Send one message to a session, by handle, id, or a prefix of its id.
 
@@ -266,6 +266,7 @@ class ExternalSession:
             raw: Give the text to the recipient untouched, as its own prompt (no "message from …" frame). It only
                 takes effect for a recipient that runs direct prompts; ``Delivered.direct`` says whether it did.
             hops: How many sessions this message has already passed through; zero starts a new chain.
+            exact: Treat ``to`` only as a registered session ID, not a handle or prefix.
 
         Raises:
             ExternalNotConnected: This session is not connected.
@@ -278,6 +279,8 @@ class ExternalSession:
         if not self._client.connected:
             raise ExternalNotConnected("the external session is not connected")
         via = VIA_EXTERNAL if self.kind == KIND_EXTERNAL else VIA_AGENT
+        if exact:
+            return await self._client.send(to, text, via=via, mode=mode, raw=raw, hops=hops, exact=True)
         return await self._client.send(to, text, via=via, mode=mode, raw=raw, hops=hops)
 
     async def reply(self, message: Incoming, text: str, *, mode: str = MODE_FOLLOWUP) -> Delivered:

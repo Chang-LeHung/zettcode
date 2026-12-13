@@ -7,7 +7,7 @@ import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, PropertyMock
 
 import pytest
 from claude_agent_sdk import AssistantMessage, ResultMessage, SystemMessage, TextBlock, ToolUseBlock
@@ -535,6 +535,8 @@ async def test_serve_wires_native_questions_and_keeps_only_broker_tools(options,
     monkeypatch.setattr(daemon.broker, "connect", AsyncMock())
     monkeypatch.setattr(daemon.broker, "close", AsyncMock())
     monkeypatch.setattr(daemon.broker, "request_choice", request)
+    monkeypatch.setattr(daemon.broker, "reply", AsyncMock())
+    monkeypatch.setattr(external.ExternalSession, "connected", PropertyMock(return_value=True))
     monkeypatch.setattr(daemon, "report", report)
     client.connect = client.disconnect = AsyncMock()
     monkeypatch.setattr(harness_claude, "get_session_info", lambda *_, **__: None)
@@ -594,6 +596,22 @@ async def test_serve_wires_native_questions_and_keeps_only_broker_tools(options,
         assert asked[1].options == ("Blue", "Green") and asked[1].allow_text and asked[1].multiple
         assert "1. Blue — A cool color" in asked[1].body
         assert asked[2].multiple and asked[2].allow_text
+
+        client.finish("answer")
+        delegated = Incoming(
+            PeerInfo("original-sender", "renamed-peer", "Sender", "", "idle"),
+            "Compute 1 + 2 and send the result back.",
+            1,
+            VIA_AGENT,
+            mode=MODE_FOLLOWUP,
+        )
+        assert daemon.take(delegated).accepted
+        prompt = await asyncio.wait_for(client.queries.get(), 2)
+        assert 'send_message(to="original-sender", message=..., mode="followup")' in prompt
+        assert "Delegation alone is not a request for a reply" in prompt
+        assert prompt.endswith(delegated.text)
+        assert "Direct chat prompts get your final answer automatically" in configured.system_prompt["append"]
+        client.finish("3")
     finally:
         daemon.stopping.set()
         assert await asyncio.wait_for(running, 2) == 0
