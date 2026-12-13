@@ -424,8 +424,10 @@ class Hub:
             self._announce()
 
     # -- a message --------------------------------------------------------------------------------
-    async def send(self, key: str | None, body: dict[str, Any]) -> dict[str, Any]:
+    async def send(self, key: str | None, body: dict[str, Any], *, exact: bool = False) -> dict[str, Any]:
         """Check a message, hand it to its recipient, and wait for the recipient's answer.
+
+        An exact send addresses only a registered session ID, never a group, alias or prefix.
 
         Raises:
             Refused: For every reason in :mod:`.protocol` a message can fail.
@@ -439,6 +441,8 @@ class Hub:
         # Looked at, not yet decoded: a message that may not carry pictures is turned away before they cost anything.
         offered = body.get("images")
         if group is not None:
+            if exact:
+                raise Refused("invalid", "an exact send needs a session ID, not a group")
             if offered:
                 raise Refused("invalid", "pictures go to one session, not to a group")
             if body.get("to") not in (None, ""):
@@ -455,7 +459,15 @@ class Hub:
         )
         if via == VIA_EXTERNAL and not sender.external:
             raise Refused("invalid", "via is 'user' or 'agent'")
-        target = self.roster.resolve(to, asker=sender.connection)
+        if exact:
+            owner = self.roster.owner_of(to)
+            target = self.roster.of(owner) if owner is not None else None
+            if target is None:
+                raise Refused("gone", "the addressed session ID is no longer registered")
+            if owner == sender.connection:
+                raise Refused("self", "a session cannot send a message to itself")
+        else:
+            target = self.roster.resolve(to, asker=sender.connection)
         recipient = self.sessions.get(target.owner)
         if recipient is None:
             raise Refused("gone", f"@{target.handle} is no longer connected")

@@ -460,6 +460,7 @@ class BrokerClient:
         mode: str = MODE_STEER,
         images: Sequence[ImageData] = (),
         raw: bool = False,
+        exact: bool = False,
     ) -> Delivered:
         """Send a message to another session and return once it has taken it.
 
@@ -476,6 +477,7 @@ class BrokerClient:
             raw: Hand the text over untouched as the recipient's own prompt, answered by its final message. Only
                 a registered session may ask, and only of a recipient that takes direct prompts; otherwise the
                 message arrives the ordinary way and the returned ``direct`` is ``False``.
+            exact: Treat ``to`` only as a registered session ID. Never fall back to ordinary sends.
 
         Raises:
             SendError: There is no broker, or the broker or the recipient refused, or nobody answered in time, or
@@ -491,7 +493,9 @@ class BrokerClient:
             body["raw"] = True
         if images:
             body["images"] = [picture.to_wire() for picture in images]
-        return self._delivered(await self._request("POST", "/messages", json=body, send=True))
+        # An older HTTP broker must reject the route, not ignore a body flag and resolve an alias.
+        path = "/messages/exact" if exact else "/messages"
+        return self._delivered(await self._request("POST", path, json=body, send=True))
 
     async def send_group(
         self, group: str, text: str, *, hops: int = 0, via: str = VIA_AGENT, mode: str = MODE_STEER
@@ -565,6 +569,8 @@ class BrokerClient:
             body = response.json()
         except ValueError:
             body = None
+        if response.status_code == 404 and path == "/messages/exact" and not isinstance(body, dict):
+            raise SendError("protocol", "this broker does not support exact-ID sends; no message was sent")
         if response.status_code != 200 or not isinstance(body, dict):
             refused = Refused.from_wire(body.get("error") if isinstance(body, dict) else None)
             raise SendError(refused.reason, str(refused))

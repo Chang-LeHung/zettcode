@@ -5,10 +5,13 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
+import httpx
 import pytest
 
+from zettcode.broker.client import BrokerClient, SendError
 from zettcode.broker.hub import MAX_QUEUED, Hub, Session
 from zettcode.broker.protocol import PROTOCOL_VERSION, Refused
+from zettcode.broker.web import Web
 
 A = "01a10b75-aaaa-7000-8000-000000000001"
 B = "02b20c86-bbbb-7000-8000-000000000002"
@@ -133,6 +136,67 @@ async def test_a_message_is_handed_over_and_the_sender_is_told_only_after_the_ac
     recipient.ack(disposition="queued")
 
     assert (await pending)["disposition"] == "queued"
+
+
+async def test_exact_sends_refuse_lookalikes_and_follow_the_original_session_on_reregistration(hub):
+    sender, original, lookalike = Line(hub), Line(hub), Line(hub)
+    sender.register(A, "sender")
+    original.register(B, "original")
+    hub.release(original.session)
+    lookalike.register("replacement", B)
+    key = sender.session.key
+    private = {"to": B, "text": "private result", "hops": 2, "mode": "followup"}
+
+    with pytest.raises(Refused) as refused:
+        await hub.send(key, private, exact=True)
+    assert refused.value.reason == "gone" and not lookalike.pushed("deliver")
+
+    # Aliases still work for ordinary sends, even if they look like a former ID.
+    pending = asyncio.create_task(hub.send(key, {"to": B, "text": "ordinary alias send"}))
+    await asyncio.sleep(0)
+    assert lookalike.pushed("deliver")[-1]["recipient_session_id"] == "replacement"
+    lookalike.ack()
+    assert (await pending)["to"]["session_id"] == "replacement"
+
+    resumed = Line(hub)
+    resumed.register(B, "new title")
+    pending = asyncio.create_task(hub.send(key, private, exact=True))
+    await asyncio.sleep(0)
+    (delivery,) = resumed.pushed("deliver")
+    assert (delivery["recipient_session_id"], delivery["mode"], delivery["hops"]) == (B, "followup", 3)
+    resumed.ack(disposition="queued")
+    assert (await pending)["to"]["session_id"] == B
+    assert len(lookalike.pushed("deliver")) == 1
+
+    with pytest.raises(Refused) as refused:
+        await hub.send(key, {"group": "team", "text": "private result"}, exact=True)
+    assert refused.value.reason == "invalid"
+
+
+async def test_client_exact_send_uses_a_separate_route_and_an_old_router_cannot_deliver_it(hub):
+    sender, recipient = Line(hub), Line(hub)
+    sender.register(A, "sender")
+    recipient.register(B, "recipient")
+    web = Web(hub, "token")
+    client = BrokerClient()
+    client._connected = True
+    headers = {"Authorization": "Bearer token", "X-Session-Key": sender.session.key}
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=web.app), base_url="http://broker", headers=headers
+    ) as http:
+        client._http = http
+        pending = asyncio.create_task(client.send(B, "send to B", exact=True))
+        await asyncio.sleep(0)
+        assert recipient.pushed("deliver")[-1]["recipient_session_id"] == B
+        recipient.ack()
+        assert (await pending).to.session_id == B
+
+        # An older HTTP router can have a valid token and session key while lacking the exact route.
+        web.app.routes[:] = [route for route in web.app.routes if route.path != "/messages/exact"]
+        with pytest.raises(SendError, match="does not support exact-ID sends") as refused:
+            await client.send(B, "do not downgrade", exact=True)
+        assert refused.value.reason == "protocol"
+        assert len(recipient.pushed("deliver")) == 1
 
 
 async def test_a_recipient_that_never_acks_times_out(hub):

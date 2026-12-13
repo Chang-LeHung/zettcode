@@ -90,6 +90,7 @@ class Web:
                 Route("/health", self._health),
                 Route("/sessions", self._sessions),
                 Route("/messages", self._messages, methods=["POST"]),
+                Route("/messages/exact", self._messages_exact, methods=["POST"]),
                 Route("/groups", self._groups, methods=["GET", "POST"]),
                 Route("/history", self._history),
                 Route("/graph", self._graph),
@@ -131,13 +132,16 @@ class Web:
 
         return await self._guarded(request, work)
 
-    async def _messages(self, request: Request) -> JSONResponse:
+    async def _messages(self, request: Request, *, exact: bool = False) -> JSONResponse:
         async def work(asked: Request) -> dict[str, Any]:
-            return await self.hub.send(
-                asked.headers.get("x-session-key"), await self._json_object(asked, MAX_MESSAGE_BODY)
-            )
+            key = asked.headers.get("x-session-key")
+            body = await self._json_object(asked, MAX_MESSAGE_BODY)
+            return await self.hub.send(key, body, exact=True) if exact else await self.hub.send(key, body)
 
         return await self._guarded(request, work)
+
+    async def _messages_exact(self, request: Request) -> JSONResponse:
+        return await self._messages(request, exact=True)
 
     async def _groups(self, request: Request) -> JSONResponse:
         async def work(asked: Request) -> dict[str, Any]:

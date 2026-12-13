@@ -336,11 +336,14 @@ class ClaudeConversation(Conversation):
                             or code
                             or (event.subtype if event.subtype != "success" else fallback)
                         )
-                        # The SDK's CLI can exit nonzero after an error result. Do not reuse that connection.
+                        kind = _failure_kind(code, event.api_error_status)
+                        # An error result does not prove the CLI exited. A refused tool or permission
+                        # stays turn-scoped; only an API or transport failure makes the connection unsafe
+                        # to reuse. The next query re-raises a dead CLI's stream error as a connection loss.
                         yield TurnEnd(
                             error=detail,
-                            error_kind=_failure_kind(code, event.api_error_status),
-                            conversation_closed=True,
+                            error_kind=kind,
+                            conversation_closed=event.api_error_status is not None or kind == "connection",
                         )
                     else:
                         telemetry = None

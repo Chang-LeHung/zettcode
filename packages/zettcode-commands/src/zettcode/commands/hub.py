@@ -889,7 +889,18 @@ _TABLES: tuple[Callable[[HubData], Table], ...] = (
 
 
 _DETAIL_GROUPS = (
-    ("Identity", (("NAME", "Name"), ("TITLE", "Title"), ("WORKSPACE", "Workspace"), ("ID", "Session ID"))),
+    (
+        "Identity",
+        (
+            ("NAME", "Name"),
+            ("TITLE", "Title"),
+            ("WORKSPACE", "Workspace"),
+            ("ID", "Session ID"),
+            # Only a daemon record reports the permission it was started at; a session and a stored conversation have
+            # no such line, because neither the broker nor the stored history says one.
+            ("PERMISSION", "Permission"),
+        ),
+    ),
     ("Activity", (("STATE", "State"), ("UPTIME", "Uptime"), ("LAST", "Last active"))),
     (
         "Model & usage",
@@ -1645,6 +1656,10 @@ class HubPage(ListPage):
             # MODEL keeps the name the table shows (or its "no model") without one.
             fields["MODEL"] = daemon.model or "no model"
             fields["EFFORT"] = daemon.effort or ""
+            # What the record says the daemon may run, in its own words — ``deny``, ``ask``, ``safe``, ``full``, a
+            # Claude Code mode, AGY's ``auto``, Codex's ``read-only`` or ``workspace-write`` — never a mapped or
+            # guessed level, and never a line for a tab whose source does not report one.
+            fields["PERMISSION"] = daemon.permission or NOT_REPORTED
         self.app.push_screen(Screen(_RowDetails(TABS[self.tab], fields), name=PAGE_SCREEN, modal=True))
 
     def _show_history(self) -> None:

@@ -7,6 +7,7 @@ import sys
 from contextlib import asynccontextmanager
 from importlib.metadata import EntryPoint
 from types import ModuleType
+from unittest.mock import AsyncMock, PropertyMock
 from uuid import uuid4
 
 import pytest
@@ -139,8 +140,9 @@ def test_duplicate_reserved_and_unusable_entries_do_not_hide_other_catalogs(monk
 @pytest.mark.parametrize(("permission", "mode"), [("read-only", "default"), ("workspace-write", "plan")])
 async def test_codex_daemon_restores_effort_on_exact_resume_with_local_history(tmp_path, monkeypatch, permission, mode):
     from zettcode.broker.models import Incoming
-    from zettcode.broker.protocol import VIA_USER, PeerInfo
+    from zettcode.broker.protocol import VIA_AGENT, VIA_USER, PeerInfo
     from zettcode.harness import AssistantText, Conversation, TurnEnd
+    from zettcode.harness_codex._tools import tool_specs
 
     if sys.platform == "win32":
         pytest.skip("Codex daemon process cleanup is not supported on Windows")
@@ -156,6 +158,7 @@ async def test_codex_daemon_restores_effort_on_exact_resume_with_local_history(t
         parent_session_id="some-parent",
     )
     opened = []
+    prompts: asyncio.Queue[Prompt] = asyncio.Queue()
     replies: asyncio.Queue[str] = asyncio.Queue()
     online: asyncio.Queue[external.ExternalDaemon] = asyncio.Queue()
     descriptor = harnesses.external_backends()["codex"].descriptor
@@ -171,6 +174,7 @@ async def test_codex_daemon_restores_effort_on_exact_resume_with_local_history(t
             return self._effort
 
         async def turn(self, prompt):
+            prompts.put_nowait(prompt)
             yield AssistantText("reply to " + prompt.text)
             yield TurnEnd("reply to " + prompt.text)
 
@@ -181,10 +185,13 @@ async def test_codex_daemon_restores_effort_on_exact_resume_with_local_history(t
         async def open(self, opts):
             opened.append(opts)
             assert opts.vendor_managed_tools
-            assert tuple(tool.name for tool in opts.tools) == ("list_sessions", "list_groups", "send_message")
+            specs = tool_specs(opts.tools)
+            assert [spec["name"] for spec in specs] == ["list_sessions", "list_groups", "send_message"]
+            assert "exact session ID with mode=followup" in specs[-1]["description"]
+            assert specs[-1]["inputSchema"]["properties"]["mode"]["enum"] == ["steer", "followup"]
             assert (opts.request_approval is not None) is (permission == "workspace-write")
             assert (opts.request_question is not None) is (mode == "plan")
-            assert (opts.commit_interaction is not None) is (mode == "plan")
+            assert (opts.commit_interaction is not None) is (mode == "plan" or permission == "workspace-write")
             assert not opts.operator_approval and opts.collaboration_mode == mode
             yield Thread(opts.effort)
 
@@ -224,6 +231,13 @@ async def test_codex_daemon_restores_effort_on_exact_resume_with_local_history(t
             message = Incoming(PeerInfo("synthetic", "User", "User", "", "idle"), text, 1, VIA_USER, direct=True)
             assert daemon.take(message).accepted
             assert await asyncio.wait_for(replies.get(), 2) == "reply to " + text
+            assert await asyncio.wait_for(prompts.get(), 2) == Prompt(text)
+            delegated = replace(message, via=VIA_AGENT, direct=False, text="Calculate the total and send it back.")
+            assert daemon.take(delegated).accepted
+            relayed = await asyncio.wait_for(prompts.get(), 2)
+            assert 'send_message(to="synthetic", message=..., mode="followup")' in relayed.text
+            assert "Delegation alone is not a request for a reply" in relayed.text
+            assert relayed.text.endswith(delegated.text)
             daemon.stopping.set()
             assert await asyncio.wait_for(task, 2) == run.EXIT_OK
             return daemon.initial.session_id
@@ -236,7 +250,7 @@ async def test_codex_daemon_restores_effort_on_exact_resume_with_local_history(t
 
     session_id = await exercise(options, "first")
     page = await daemon_history_page(tmp_path, session_id, "codex")
-    assert page.events[-1].payload["text"] == "reply to first"
+    assert any(event.kind == "end" and event.payload["text"] == "reply to first" for event in page.events)
     assert session_id != Thread.resume_handle
     resumed = replace(options, session=session_id, model=None, effort="high")
     assert await exercise(resumed, "second") == session_id
@@ -252,6 +266,63 @@ async def test_codex_daemon_restores_effort_on_exact_resume_with_local_history(t
     journal.path.unlink()
     assert await run.serve(replace(options, session=session_id)) == run.EXIT_UNUSABLE
     assert len(opened) == 3 and not journal.path.exists()
+
+
+async def test_legacy_codex_resume_does_not_advertise_an_unregistered_reply_tool(tmp_path, monkeypatch):
+    from zettcode.broker.models import Incoming
+    from zettcode.broker.protocol import VIA_AGENT, PeerInfo
+    from zettcode.harness import Conversation, TurnEnd
+
+    if sys.platform == "win32":
+        pytest.skip("Codex daemon process cleanup is not supported on Windows")
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    session_id = str(uuid4())
+    descriptor = harnesses.external_backends()["codex"].descriptor
+    options = run.Options(tmp_path, "token", session=session_id, harness=descriptor.id, permission="read-only")
+    received = asyncio.Queue()
+
+    class Thread(Conversation):
+        resume_handle = "old-codex-thread"
+
+        async def turn(self, prompt):
+            received.put_nowait(prompt)
+            yield TurnEnd("kept locally")
+
+    class Adapter(Harness):
+        id, title, capabilities = descriptor.id, descriptor.title, descriptor.capabilities
+
+        @asynccontextmanager
+        async def open(self, opening):
+            assert opening.resuming and opening.resume_handle == Thread.resume_handle
+            assert not opening.tools and "broker tools" not in opening.instructions
+            yield Thread()
+
+    adapter = Adapter()
+    daemon = external.ExternalDaemon(options, session_id, adapter)
+    daemon.history.initialize(session_id, adapter.id, None, handle=Thread.resume_handle)
+    daemon.history.begin(Prompt("earlier turn"), sender="User", via="user", group=None)
+    monkeypatch.setattr(external, "ExternalDaemon", lambda *_: daemon)
+    monkeypatch.setattr(external, "_stop_on_signals", lambda _: None)
+    monkeypatch.setattr(external.ExternalSession, "connected", PropertyMock(return_value=True))
+    for name in ("connect", "close", "set_status"):
+        monkeypatch.setattr(daemon.broker, name, AsyncMock())
+
+    async def exercise():
+        while not daemon.accepting and not worker.done():
+            await asyncio.sleep(0.001)
+        assert daemon.accepting
+        peer = PeerInfo(str(uuid4()), "sender", "Sender", "", "idle")
+        assert daemon.take(Incoming(peer, "Find the total and report it.", 1, VIA_AGENT)).accepted
+        return await received.get()
+
+    worker = asyncio.create_task(external.serve_external(options, adapter))
+    try:
+        prompt = await asyncio.wait_for(exercise(), 2)
+        assert "No broker messaging tool is available" in prompt.text
+        assert "send_message" not in prompt.text
+    finally:
+        daemon.stopping.set()
+        assert await asyncio.wait_for(worker, 2) == run.EXIT_OK
 
 
 async def test_uninstalled_harness_stays_listed_and_readable_but_cannot_resume(tmp_path, monkeypatch, installed):

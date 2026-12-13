@@ -7,7 +7,7 @@ import json
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from dataclasses import replace
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, PropertyMock
 
 import pytest
 from claude_agent_sdk import AssistantMessage, ResultMessage, SystemMessage, TextBlock, ToolUseBlock
@@ -216,6 +216,35 @@ async def test_vendor_failure_closes_conversation_before_the_next_query(daemon, 
         (waiting, f"{DIRECT_FAILED}Message not run: API Error: quota exhausted"),
     ]
     assert list(daemon.history.events())[-1].payload["error_kind"] == "quota"
+
+
+async def test_turn_scoped_failure_keeps_the_stream_and_daemon_usable(daemon, monkeypatch):
+    client = _StreamingClient()
+    replies: asyncio.Queue[tuple[Incoming, str]] = asyncio.Queue()
+
+    async def reply(message, text):
+        replies.put_nowait((message, text))
+
+    monkeypatch.setattr(daemon.broker, "reply", reply)
+    refusal = "Auto mode is unavailable: its safety check does not run for this session, so Write was not run"
+    first, second = _message("first"), _message("second")
+
+    async with _working(daemon, client) as worker:
+        daemon.take(first)
+        await _expect_query(client, "first")
+        assert daemon.take(second).disposition == "queued"
+        client.events.put_nowait(ResultMessage("error_during_execution", 1, 1, True, 1, SESSION_ID, result=refusal))
+        assert await asyncio.wait_for(replies.get(), 2) == (first, f"{DIRECT_FAILED}{refusal}")
+        await _expect_query(client, "second")
+        client.finish("recovered")
+        assert await asyncio.wait_for(replies.get(), 2) == (second, "recovered")
+        assert not worker.done()
+
+    assert not daemon.stream_failed
+    assert daemon.take(_message("later")).accepted
+    ends = [event for event in daemon.history.events() if event.kind == "end"]
+    assert [end.payload["error"] for end in ends] == [refusal, None]
+    assert ends[-1].payload["text"] == "recovered"
 
 
 async def test_vendor_reported_interruption_is_not_a_success_or_a_failure(daemon, monkeypatch):
@@ -535,6 +564,8 @@ async def test_serve_wires_native_questions_and_keeps_only_broker_tools(options,
     monkeypatch.setattr(daemon.broker, "connect", AsyncMock())
     monkeypatch.setattr(daemon.broker, "close", AsyncMock())
     monkeypatch.setattr(daemon.broker, "request_choice", request)
+    monkeypatch.setattr(daemon.broker, "reply", AsyncMock())
+    monkeypatch.setattr(external.ExternalSession, "connected", PropertyMock(return_value=True))
     monkeypatch.setattr(daemon, "report", report)
     client.connect = client.disconnect = AsyncMock()
     monkeypatch.setattr(harness_claude, "get_session_info", lambda *_, **__: None)
@@ -594,6 +625,22 @@ async def test_serve_wires_native_questions_and_keeps_only_broker_tools(options,
         assert asked[1].options == ("Blue", "Green") and asked[1].allow_text and asked[1].multiple
         assert "1. Blue — A cool color" in asked[1].body
         assert asked[2].multiple and asked[2].allow_text
+
+        client.finish("answer")
+        delegated = Incoming(
+            PeerInfo("original-sender", "renamed-peer", "Sender", "", "idle"),
+            "Compute 1 + 2 and send the result back.",
+            1,
+            VIA_AGENT,
+            mode=MODE_FOLLOWUP,
+        )
+        assert daemon.take(delegated).accepted
+        prompt = await asyncio.wait_for(client.queries.get(), 2)
+        assert 'send_message(to="original-sender", message=..., mode="followup")' in prompt
+        assert "Delegation alone is not a request for a reply" in prompt
+        assert prompt.endswith(delegated.text)
+        assert "Direct chat prompts get your final answer automatically" in configured.system_prompt["append"]
+        client.finish("3")
     finally:
         daemon.stopping.set()
         assert await asyncio.wait_for(running, 2) == 0

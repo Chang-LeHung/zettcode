@@ -17,7 +17,7 @@ from uuid import UUID, uuid4
 from zettcode.broker.choices import APPROVAL_OPTIONS, Choice, ChoiceAnswer
 from zettcode.broker.external import ExternalError, ExternalSession
 from zettcode.broker.models import Incoming, Receipt, SendError
-from zettcode.broker.protocol import KIND_ZETTCODE, MAX_TEXT
+from zettcode.broker.protocol import KIND_ZETTCODE, MAX_TEXT, VIA_AGENT, VIA_USER
 from zettcode.engine.storage.layout import claim_workspace, find_workspace
 from zettcode.harness import (
     ApprovalDecision,
@@ -35,8 +35,8 @@ from zettcode.harness import (
     TurnEnd,
 )
 from zettcode.messaging.history import format_history
-from zettcode.messaging.relayed import Relayed
-from zettcode.modes import MODE_STEER, MODES
+from zettcode.messaging.relayed import REPLY_TOOL, Relayed
+from zettcode.modes import MODE_FOLLOWUP, MODE_STEER, MODES
 from zettcode.sdk.external_effort import confirm_open_effort, require_effort
 from zettcode.sdk.external_history import ExternalHistory
 from zettcode.sdk.external_turn import read_external_turn
@@ -119,6 +119,7 @@ class ExternalDaemon:
         self.priority: deque[Incoming] = deque()
         self.followups: deque[Incoming] = deque()
         self.active: Incoming | None = None
+        self.reply_tool_registered = False
         # The inbox remains busy while publishing status and sending replies. Only the vendor stream can call tools.
         self._tool_turn: Incoming | None = None
         self.choice_task: asyncio.Task[ChoiceAnswer | None] | None = None
@@ -331,7 +332,13 @@ class ExternalDaemon:
                             }
                         )
                     )
-                delivery = await self.broker.send(target.strip(), text, mode=mode, hops=active.hops)
+                target = target.strip()
+                # Reply guidance's targets are the sender's exact ID: a departed sender must never resolve as another
+                # peer's alias, whether the turn came privately or from a group.
+                if not active.direct and target == active.sender.session_id:
+                    delivery = await self.broker.send(target, text, mode=mode, hops=active.hops, exact=True)
+                else:
+                    delivery = await self.broker.send(target, text, mode=mode, hops=active.hops)
                 return ToolResult(f"{delivery.to.handle}: {delivery.disposition}")
             except (ExternalError, SendError) as error:
                 return ToolResult(str(error), True)
@@ -375,15 +382,18 @@ class ExternalDaemon:
             Tool("list_sessions", "List the sessions reachable through the local ZettCode broker.", {}, list_sessions),
             Tool("list_groups", "List the broker group chats you belong to.", {}, list_groups),
             Tool(
-                "send_message",
-                "Send to one session or group. Steer (default) changes a busy recipient's task; followup waits.",
+                REPLY_TOOL,
+                "Deliver a broker message to exactly one session or one group. When a private task calls for a "
+                "reply, send it once to the original sender's exact session ID with mode=followup. Do not send "
+                "courtesy replies or reply when asked not to. A direct chat gets its final answer automatically; "
+                "do not send another copy. Steer (default) changes a busy recipient's task; followup waits.",
                 {
                     "type": "object",
                     "properties": {
-                        "to": {"type": "string"},
-                        "group": {"type": "string"},
+                        "to": {"type": "string", "description": "Exact original session ID when replying privately."},
+                        "group": {"type": "string", "description": "Group name for an intentional group send only."},
                         "message": {"type": "string"},
-                        "mode": {"enum": list(MODES), "default": MODE_STEER},
+                        "mode": {"type": "string", "enum": list(MODES), "default": MODE_STEER},
                     },
                     "required": ["message"],
                     "additionalProperties": False,
@@ -558,6 +568,53 @@ class ExternalDaemon:
         for pending in (*self.priority, *self.followups):
             await self.tell(pending, f"{DIRECT_FAILED}Message not run: {reason}"[:500])
 
+    def _reply_guidance(self, message: Incoming) -> str:
+        local = "Your final answer is recorded locally; the sender does not receive it."
+        if not self.reply_tool_registered or not self.broker.connected:
+            return f"{local} No broker messaging tool is available for this turn."
+        if message.group:
+            # A group is where chatter compounds: every member reads every send, and an acknowledgment invites another.
+            # The rules are the same whoever wrote it, a ZettCode session or an external harness in the group.
+            target = json.dumps(message.sender.session_id)
+            everyone = f'{REPLY_TOOL}(group="{message.group}", message=..., mode="{MODE_FOLLOWUP}")'
+            sender = f'{REPLY_TOOL}(to={target}, message=..., mode="{MODE_FOLLOWUP}")'
+            # Only the current message can redirect this reply; a rule for the model, not a string match on the text.
+            where = (
+                "this sender may direct this one reply to the group: use the group when the message explicitly "
+                "directs this reply to this group, not a past action, a quote, a negation, or a bare or passing "
+                f"mention ({everyone}); if it rules out the group while still expecting a reply, send that one reply "
+                f"privately to that exact sender only ({sender}); otherwise use the audience fallback: the group only "
+                f"when every member needs it, otherwise privately to that exact sender ({sender}); never send both "
+                "routes"
+            )
+            return (
+                f"{local} In this group, reply only if the message explicitly asks you for a substantive answer or "
+                "result, or the sender must act on a blocker or clarification before the work can continue. Never "
+                "reply just to acknowledge, thank, confirm or close, and never answer a result or status report that "
+                "asks nothing new. Respect any instruction not to reply or to keep the answer here. If a reply is "
+                f"needed, make exactly one actual broker tool call before ending the turn: {where}. Do not "
+                "just describe the call in your final text. If the tool fails or is unavailable, leave the result "
+                "locally; do not retry or use another route, and do not claim delivery unless the tool confirms it."
+            )
+        if message.sender.kind != KIND_ZETTCODE or message.via not in (VIA_AGENT, VIA_USER):
+            return local
+        target = json.dumps(message.sender.session_id)
+        call = f'{REPLY_TOOL}(to={target}, message=..., mode="{MODE_FOLLOWUP}")'
+        # Agent provenance identifies a route, not a request for a reply. Only the message supplies that intent.
+        need = (
+            "Reply only if the sender requests a substantive answer or result, or must act on a blocker or "
+            "clarification to continue the delegated work. Delegation alone is not a request for a reply."
+            if message.via == VIA_AGENT
+            else "Reply only if the sender explicitly asks for a substantive answer."
+        )
+        return (
+            f"{local} {need} Respect any instruction not to reply or to keep the answer here. Do not reply just to "
+            "acknowledge, thank, confirm or close, or to a result or status report with no new request. "
+            f"If a reply is needed, use the actual broker tool before ending the turn: call {call} once. Do not just "
+            "describe the call in your final text. If the tool fails or is unavailable, leave the result locally; "
+            "do not retry or use another route, and do not claim delivery unless the tool confirms it."
+        )
+
     async def turn(self, conversation: Conversation, message: Incoming) -> tuple[TurnEnd, bool]:
         visible = Prompt(message.text, tuple(Image(**image.to_wire()) for image in message.images))
         prompt = visible
@@ -570,7 +627,7 @@ class ExternalDaemon:
                 message.hops,
                 group=message.group,
             )
-            prompt = Prompt(relayed.framed())
+            prompt = Prompt(relayed.framed(reply_guidance=self._reply_guidance(message)))
         number = self.history.begin(visible, sender=message.sender.handle, via=message.via, group=message.group)
         handle = conversation.resume_handle
         end, interrupted = await self._read_turn(conversation, prompt, number, message)
@@ -704,10 +761,13 @@ async def serve_external(options: Options, harness: Harness) -> int:
             tools = daemon.tools(messaging_only=True) if messaging else ()
         else:
             tools = daemon.tools()
+        daemon.reply_tool_registered = any(tool.name == REPLY_TOOL for tool in tools)
         instructions = (
-            "Use the ZettCode broker tools for messages to other sessions. Do not send unsolicited acknowledgments."
-            if tools
-            else "Reply to the incoming message without sending unsolicited acknowledgments."
+            "Use the ZettCode broker tools for messages to other sessions. Printing a reply or a tool call in your "
+            "final answer does not deliver a broker message. Follow the incoming message's reply guidance; do not "
+            "send unsolicited acknowledgments. Direct chat prompts get your final answer automatically."
+            if daemon.reply_tool_registered
+            else "Answer the incoming message without sending unsolicited acknowledgments."
         )
         if questions:
             instructions += " Use the built-in question tool for structured user questions, not for tool authorization."
