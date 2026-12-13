@@ -26,12 +26,12 @@ import time
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 from zettcode.filelock import SingletonLock
 from zettcode.wire import HARNESS_CLAUDE_CODE, HARNESS_ZETTCODE, BranchCache, SessionCache, cache_hit_fraction
 
-from . import HARNESS_AGY, PERMISSIONS
+from . import COLLABORATION_MODES, HARNESS_AGY, PERMISSIONS
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from collections.abc import Callable, Iterator
@@ -144,7 +144,8 @@ class State:
         effort: The reasoning level it was started on, or ``None`` for the model's own default.
         title: The session's name, once it has one: what a reader recognises it by.
         name: The label the reader gave this daemon when starting it, if any: what it is *for*.
-        permission: Native shell level (``deny``, ``ask``, ``safe``, or ``full``) or Claude Code mode (``auto`` or ``deny``).
+        permission: Native shell level or external harness permission mode.
+        collaboration_mode: Independent mode passed to an external adapter; defaults to ``default`` for old records.
         system_prompt: The role it was started with, or ``None`` when it was given none. Kept so a restart (a new
             shell level, a companion coming back) is the same agent, and shown so a reader can tell which daemon is
             which.
@@ -206,6 +207,7 @@ class State:
     compaction_max_tokens: int | None = None
     session_cache: SessionCache | None = None
     branch_cache: BranchCache | None = None
+    collaboration_mode: Literal["default", "plan"] = "default"
 
     def same_owner(self, other: State) -> bool:
         """Check the identity of a daemon launch, not the status or fields it last wrote."""
@@ -271,7 +273,13 @@ class State:
             # The adapter might not be installed anymore; a stored ID still identifies local history.
             if not isinstance(state.harness, str) or not state.harness.strip():
                 return None
-            levels = PERMISSIONS if state.harness == HARNESS_ZETTCODE else ("deny", "safe", "full", "read-only")
+            if state.collaboration_mode not in COLLABORATION_MODES:
+                return None
+            levels = (
+                PERMISSIONS
+                if state.harness == HARNESS_ZETTCODE
+                else ("deny", "safe", "full", "read-only", "workspace-write")
+            )
             if state.permission not in (None, *levels) and not (
                 state.harness in (HARNESS_CLAUDE_CODE, HARNESS_AGY) and state.permission == "auto"
             ):

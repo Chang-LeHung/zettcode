@@ -11,9 +11,16 @@ CODEX = HarnessDescriptor(
         resume=True,
         select_model=True,
         interrupt_timeout=5.0,
-        daemon_read_only=True,
-        daemon_messaging=True,
         select_effort=True,
+        user_questions=True,
+        daemon_read_only=True,
+        daemon_workspace_write=True,
+        daemon_plan=True,
+        daemon_messaging=True,
+        text_only=True,
+        daemon_posix_only=True,
+        resume_after_first_turn=True,
+        foreground_interrupt=True,
     ),
 )
 

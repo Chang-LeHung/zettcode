@@ -26,6 +26,7 @@ FEATURES = (
     "remote_plugin",
     "skill_mcp_dependency_install",
     "agent_message_board_mcp",
+    "default_mode_request_user_input",
 )
 REFUSALS = {
     "item/commandExecution/requestApproval": {"decision": "decline"},

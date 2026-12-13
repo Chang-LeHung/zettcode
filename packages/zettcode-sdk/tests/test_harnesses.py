@@ -137,7 +137,8 @@ def test_duplicate_reserved_and_unusable_entries_do_not_hide_other_catalogs(monk
         assert repr(rejected) in caplog.text
 
 
-async def test_codex_daemon_uses_read_only_and_exact_resume_with_local_history(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("permission", "mode"), [("read-only", "default"), ("workspace-write", "plan")])
+async def test_codex_daemon_restores_effort_on_exact_resume_with_local_history(tmp_path, monkeypatch, permission, mode):
     from zettcode.broker.models import Incoming
     from zettcode.broker.protocol import VIA_AGENT, VIA_USER, PeerInfo
     from zettcode.harness import AssistantText, Conversation, TurnEnd
@@ -146,7 +147,16 @@ async def test_codex_daemon_uses_read_only_and_exact_resume_with_local_history(t
     if sys.platform == "win32":
         pytest.skip("Codex daemon process cleanup is not supported on Windows")
     monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
-    options = run.Options(tmp_path, "token", harness="codex", model="test-model", effort="low", permission="read-only")
+    options = run.Options(
+        tmp_path,
+        "token",
+        harness="codex",
+        model="test-model",
+        effort="low",
+        permission=permission,
+        collaboration_mode=mode,
+        parent_session_id="some-parent",
+    )
     opened = []
     prompts: asyncio.Queue[Prompt] = asyncio.Queue()
     replies: asyncio.Queue[str] = asyncio.Queue()
@@ -179,7 +189,10 @@ async def test_codex_daemon_uses_read_only_and_exact_resume_with_local_history(t
             assert [spec["name"] for spec in specs] == ["list_sessions", "list_groups", "send_message"]
             assert "exact session ID with mode=followup" in specs[-1]["description"]
             assert specs[-1]["inputSchema"]["properties"]["mode"]["enum"] == ["steer", "followup"]
-            assert opts.request_approval is None and opts.request_question is None and not opts.operator_approval
+            assert (opts.request_approval is not None) is (permission == "workspace-write")
+            assert (opts.request_question is not None) is (mode == "plan")
+            assert (opts.commit_interaction is not None) is (mode == "plan" or permission == "workspace-write")
+            assert not opts.operator_approval and opts.collaboration_mode == mode
             yield Thread(opts.effort)
 
     class Broker:
@@ -250,6 +263,7 @@ async def test_codex_daemon_uses_read_only_and_exact_resume_with_local_history(t
     ]
     journal = external.history_for(Registry(), str(tmp_path), session_id)
     assert journal.has_daemon_messaging() and journal.effort() == "high"
+    assert journal.summary(session_id).parent_session_id == "some-parent"
     journal.path.unlink()
     assert await run.serve(replace(options, session=session_id)) == run.EXIT_UNUSABLE
     assert len(opened) == 3 and not journal.path.exists()
