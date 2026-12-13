@@ -104,6 +104,7 @@ class ExternalDaemon:
         self.priority: deque[Incoming] = deque()
         self.followups: deque[Incoming] = deque()
         self.active: Incoming | None = None
+        self.work_started_at: float | None = None
         self.reply_tool_registered = False
         # The inbox remains busy while publishing status and sending replies. Only the vendor stream can call tools.
         self._tool_turn: Incoming | None = None
@@ -449,7 +450,9 @@ class ExternalDaemon:
                 context_tokens=self.usage.context,
                 context_window=self.usage.window,
                 session_cache=self.usage.cache,
-                work_started_at=(state.work_started_at or time.time()) if status == "working" else None,
+                work_started_at=(self.work_started_at or state.work_started_at or time.time())
+                if status == "working"
+                else None,
             )
 
         self.record.change(update, wait=0)
@@ -500,6 +503,7 @@ class ExternalDaemon:
             self.choice_revoked.clear()
             if not self.priority and not self.followups:
                 self.ready.clear()
+            self.work_started_at = time.time()
             await self.report("working")
             if self.stopping.is_set():
                 self.active = None
@@ -539,6 +543,7 @@ class ExternalDaemon:
             finally:
                 self.active = None
             if not self.ready.is_set():
+                self.work_started_at = None
                 await self.report("idle")
 
     async def fail_pending(self, reason: str) -> None:

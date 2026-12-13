@@ -129,10 +129,12 @@ async def test_external_daemon_reports_work_from_acceptance_until_queue_drains(d
 
     async with _working(daemon, client):
         await _expect_query(client, "first")
-        assert statuses.get_nowait() == ("working", started)
+        status, first_started = statuses.get_nowait()
+        assert status == "working" and first_started is not None and first_started >= started
         client.finish("first result")
         await _expect_query(client, "second")
-        assert statuses.get_nowait() == ("working", started)
+        status, second_started = statuses.get_nowait()
+        assert status == "working" and second_started is not None and second_started > first_started
         client.finish("second result")
         assert await asyncio.wait_for(statuses.get(), 2) == ("idle", None)
 
@@ -835,7 +837,9 @@ async def test_auto_approval_round_trip_waits_withdraws_and_reopens(options, mon
         assert new_id != stale
         assert (await viewer.call("choice_answer", session_id=SESSION_ID, id=new_id, selection=1))["op"] == "done"
         assert isinstance(await asyncio.wait_for(pending, 2), PermissionResultAllow)
-        assert listed("working")["work_started_at"] == working["work_started_at"]
+        next_started = State.load(daemon.record.folder).work_started_at
+        assert next_started > working["work_started_at"]
+        await eventually(lambda: (listed("working") or {}).get("work_started_at") == next_started)
         client.finish("next result")
         idle = await eventually(lambda: listed("idle"))
         assert idle.get("work_started_at") is None
