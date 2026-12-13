@@ -313,7 +313,17 @@ class State:
         if self.session_cache is not None:
             data["session_cache"] = self.session_cache.to_wire()
         temporary.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
-        os.replace(temporary, folder / STATE_FILE)
+        target = folder / STATE_FILE
+        for attempt in range(10):
+            try:
+                os.replace(temporary, target)
+                return
+            except PermissionError:
+                # On Windows a concurrent reader or antivirus scan can hold the target open briefly.
+                if os.name != "nt" or attempt == 9:
+                    temporary.unlink(missing_ok=True)
+                    raise
+                time.sleep(0.01 * (attempt + 1))
 
 
 class Record:
