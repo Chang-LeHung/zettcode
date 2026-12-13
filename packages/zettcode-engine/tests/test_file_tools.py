@@ -110,7 +110,7 @@ def test_the_environment_names_the_session_variable_rather_than_a_value(tmp_path
     text = CodingBundle()._environment(tmp_path)
 
     assert "ZETTCODE_SESSION_ID" in text and "--parent-session-id self" in text
-    assert str(tmp_path) in text
+    assert json.dumps(str(tmp_path), ensure_ascii=False) in text
 
 
 @posix
