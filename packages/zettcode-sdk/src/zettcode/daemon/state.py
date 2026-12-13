@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from zettcode.filelock import SingletonLock
-from zettcode.wire import HARNESS_CLAUDE_CODE, HARNESS_ZETTCODE, SessionCache, cache_hit_fraction
+from zettcode.wire import HARNESS_CLAUDE_CODE, HARNESS_ZETTCODE, BranchCache, SessionCache, cache_hit_fraction
 
 from . import HARNESS_AGY, PERMISSIONS
 
@@ -205,6 +205,7 @@ class State:
     #: Native runtime's last reported automatic compaction threshold, in tokens. Absent in older records.
     compaction_max_tokens: int | None = None
     session_cache: SessionCache | None = None
+    branch_cache: BranchCache | None = None
 
     def same_owner(self, other: State) -> bool:
         """Check the identity of a daemon launch, not the status or fields it last wrote."""
@@ -232,6 +233,7 @@ class State:
             cache = SessionCache.from_wire(data.get("session_cache"))
             native = data.get("harness", HARNESS_ZETTCODE) == HARNESS_ZETTCODE
             data["session_cache"] = cache if cache is not None and (cache.scope == "call") == native else None
+            data["branch_cache"] = BranchCache.from_wire(data.get("branch_cache")) if native else None
             state = cls(**{key: value for key, value in data.items() if key in known})
             if type(state.live_title) is not bool or not isinstance(state.permission_revision, str):
                 return None

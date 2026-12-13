@@ -27,7 +27,7 @@ from zettcode.messaging.relayed import Relayed
 from zettcode.plugin_api.entries import RelayEntry, TextEntry
 from zettcode.relay import RELAY
 from zettcode.sdk.events import Steered
-from zettcode.wire import SessionCache
+from zettcode.wire import BranchCache
 
 ME = "session-0001"
 BOB = "02b20c86-bbbb-7000-8000-000000000002"
@@ -136,24 +136,25 @@ async def see_each_other(shell: Shell, other: BrokerClient) -> None:
     await eventually(lambda: any(e.session_id == ME for e in other.others()), 3)
 
 
-async def test_the_shell_publishes_session_cache_updates_to_other_peers(make, monkeypatch):
+async def test_the_shell_publishes_branch_cache_updates_to_other_peers(make):
     shell = await make()
     bob, _ = await make.other()
     await see_each_other(shell, bob)
-    cache = None
-    runtime = shell.app.client._agent.runtime
-    monkeypatch.setattr(runtime.persistence, "session_cache", lambda _: cache)
+    from zett_agent.model import ModelUsage
+
+    usage = shell.app.client._agent.runtime.usage
 
     def current_cache():
-        return next(peer.session_cache for peer in bob.others() if peer.session_id == ME)
+        return next(peer.branch_cache for peer in bob.others() if peer.session_id == ME)
 
-    assert current_cache() is None
-    cache = SessionCache(100, 200, 1, 1, True)
+    assert current_cache() == BranchCache()
+    snapshot = usage.snapshot(ME).with_usage(ModelUsage(input_tokens=200, cache_read_tokens=100), 0)
+    usage.seed(ME, snapshot)
     shell.app._usage_updated(shell.app.client.usage, ME)
-    await eventually(lambda: current_cache() == cache, 3)
-    cache = SessionCache(100, 200, 1, 2, True)
+    await eventually(lambda: current_cache() == BranchCache(100, 200, 1), 3)
+    usage.seed(ME, snapshot.with_usage(ModelUsage(cache_reported=False), 0))
     shell.app._usage_updated(shell.app.client.usage, ME)
-    await eventually(lambda: current_cache() == cache, 3)
+    await eventually(lambda: current_cache() == BranchCache(100, 200, 2, False), 3)
 
 
 # -- receiving ----------------------------------------------------------------------------------------

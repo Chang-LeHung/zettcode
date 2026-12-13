@@ -559,12 +559,19 @@ async def test_hub_cache_counts_each_model_call_in_a_tool_loop_but_not_compactio
     async with client_for(tmp_path) as client:
         await client.prompt("read n.txt")
         assert client.session_cache == SessionCache(150, 1000, 2, 2, True)
+        assert client.branch_cache.requests == 2 and client.branch_cache.rate == 0.15
         for number in range(6):
             await client.prompt(f"question {number} " + "padding " * 30)
         before = client.session_cache
+        branch = client.branch_cache
         provider.usage = ModelUsage(input_tokens=1000, cache_read_tokens=1000)
         assert await client.session.compact() is not None
-        assert client.session_cache == before
+        assert client.session_cache == before and client.branch_cache == branch
+        fork = await client.session.fork()
+        await client.sessions.open(fork.id)
+        assert client.branch_cache.requests < branch.requests, "the checkpoint only copies the tail"
+        stored, _ = await client.sessions.saved_branch_cache([fork.id], ())
+        assert stored[fork.id] == client.branch_cache
 
 
 async def test_hub_cache_records_a_response_before_later_model_hooks_run(tmp_path, monkeypatch):

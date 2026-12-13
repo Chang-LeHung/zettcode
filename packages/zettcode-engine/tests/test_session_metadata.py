@@ -808,6 +808,28 @@ async def test_a_complete_file_in_a_layout_this_version_does_not_know_is_rebuilt
     assert read_session_metadata(_file(store, "s1"), "s1") is not None
 
 
+async def test_read_only_listing_caps_legacy_header_and_metadata_reads(tmp_path: Path, monkeypatch):
+    from zettcode.engine.storage import store as storage
+
+    monkeypatch.setattr(storage, "_LISTING_HEADER_PROBES", 1)
+    monkeypatch.setattr(storage, "_LISTING_METADATA_BYTES", 16)
+    store = _store(tmp_path)
+    await _old_session(store, "old-a", title="old title a", messages=1)
+    await _old_session(store, "old-b", title="old title b", messages=1)
+    await store.append("indexed", "req", UserMessage(content="hello"))
+    _age(store, "old-a", LONG_AGO)
+    _age(store, "old-b", RECENTLY)
+
+    first = await store.list_sessions(repair=False)
+    assert first.legacy_limited
+    assert {row.session_id for row in first} == {"indexed", "old-b"}
+    assert all(row.title is None for row in first), "the oversized legacy index was not read"
+    second = await store.list_sessions(repair=False)
+    assert {row.session_id for row in second} == {"indexed", "old-a", "old-b"}, "cache hits cost no header probes"
+    assert not any(_file(store, sid).exists() for sid in ("old-a", "old-b"))
+    assert {row.title for row in await store.list_sessions()} == {None, "old title a", "old title b"}
+
+
 async def test_the_listing_runs_off_the_event_loop(tmp_path: Path, monkeypatch):
     """It reads a file per session — a fifth of a second for five thousand — and is awaited from the
     interface, so it must not hold the loop while it does."""
@@ -817,7 +839,12 @@ async def test_the_listing_runs_off_the_event_loop(tmp_path: Path, monkeypatch):
     await store.append("s1", "req", UserMessage(content="hello"))
     seen: list[int] = []
     real = store._metadata
-    monkeypatch.setattr(store, "_metadata", lambda session_id: seen.append(threading.get_ident()) or real(session_id))
+
+    def read_metadata(session_id, **kwargs):
+        seen.append(threading.get_ident())
+        return real(session_id, **kwargs)
+
+    monkeypatch.setattr(store, "_metadata", read_metadata)
 
     await store.list_sessions()
 

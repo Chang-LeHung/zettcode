@@ -2672,7 +2672,7 @@ def test_counters_that_cannot_be_read_do_not_erase_the_record(home, monkeypatch)
     daemon.record.save(replace(state_for(home), **stored))
     daemon.inbox = Inbox(lambda waiting: None)
     daemon.inbox.offer(message())
-    monkeypatch.setattr(daemon, "_spend", lambda: (None, None, None, None, None))
+    monkeypatch.setattr(daemon, "_spend", lambda: (None, None, None, None, None, None))
 
     def must_not_write(*args: object, **options: object) -> None:
         raise AssertionError("counters that could not be read rewrote the record")

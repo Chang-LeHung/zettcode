@@ -35,7 +35,8 @@ PYTHON_ONLY: dict[str, dict[str, str]] = {
         "report_work": "a daemon driver's enclosing turn in this process, not an HTTP client's state to set",
         "measured_context_tokens": "used by native broker descriptions and daemon records in this process",
         "last_cache_hit_rate": "a legacy per-call observation on native broker descriptions and daemon records, not an HTTP field",
-        "session_cache": "indexed cache accounting for the native Hub, not an HTTP field",
+        "session_cache": "legacy lifetime cache accounting for native clients, not an HTTP field",
+        "branch_cache": "status-line cache counters for the native Hub, not an HTTP field",
         "config": "the server's configuration; `settings()` and `plugins()` report what a client may see",
         "workspace": "the server serves one workspace; `health()` names it",
         "watch_traffic": "the broker's whole-machine view is for the gateway page, which has its own server",
@@ -105,6 +106,7 @@ PYTHON_ONLY: dict[str, dict[str, str]] = {
         "read_blocking": "the same, for a thread of the caller's own",
         "install": "switching a conversation in place is `open(id)` over HTTP; the two halves exist so a terminal can "
         "prepare rows between them",
+        "saved_branch_cache": "the native Hub recovers selected-branch cache counters in process, including local daemon rows",
         "saved_usage": "the native Hub fills a daemon row from saved session metadata in process; the server serves one "
         "workspace and reads no other project's index",
     },

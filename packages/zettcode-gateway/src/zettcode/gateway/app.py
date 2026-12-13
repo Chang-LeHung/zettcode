@@ -501,7 +501,7 @@ def create_app(settings: Settings, backend: Backend | None = None, *, static: Pa
             return {
                 **result,
                 "sessions": [
-                    {key: value for key, value in entry.items() if key != "session_cache"}
+                    {key: value for key, value in entry.items() if key not in ("session_cache", "branch_cache")}
                     for entry in result["sessions"]
                 ],
             }

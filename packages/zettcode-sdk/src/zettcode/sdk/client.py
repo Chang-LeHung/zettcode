@@ -28,7 +28,7 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Any, TypeVar, cast
 
 from zettcode.modes import MODE_FOLLOWUP, MODE_STEER
-from zettcode.wire import HARNESS_ZETTCODE, SessionCache
+from zettcode.wire import HARNESS_ZETTCODE, BranchCache, SessionCache
 
 from .errors import (
     ClientClosedError,
@@ -80,6 +80,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.messaging.messenger import Messenger
     from zettcode.messaging.relayed import Relayed
 
+    from .branch_cache import BranchCacheReader
     from .history import HistoryRead, HistorySource
     from .types import DaemonInfo
 
@@ -899,6 +900,7 @@ class Client:
                 entry.context_window,
                 entry.cache_hit_rate,
                 entry.session_cache,
+                entry.branch_cache,
             )
             for entry in messenger.peers()
         )
@@ -1190,6 +1192,7 @@ class Client:
             context_window=model.context_window if model is not None else None,
             cache_hit_rate=self.last_cache_hit_rate,
             session_cache=self.session_cache,
+            branch_cache=self.branch_cache,
         )
 
     def _handle(self, session_id: str) -> Session:
@@ -1637,6 +1640,11 @@ class Client:
             return None
 
     @property
+    def branch_cache(self) -> BranchCache:
+        """Return the cache counters for the same usage snapshot that feeds the status line."""
+        return self._agent.usage.branch_cache
+
+    @property
     def measured_context_tokens(self) -> int | None:
         """Return the last context count only if it describes the currently selected model and window."""
         runtime = self._agent.runtime
@@ -1956,6 +1964,23 @@ class Sessions:
         self._client = client
         #: A store per other workspace, kept so a conversation read again is parsed only when its file changed.
         self._stores: dict[Path, Any] = {}
+        self._branch_cache_reader: BranchCacheReader | None = None
+
+    async def saved_branch_cache(
+        self, history: Sequence[str], daemons: Sequence[tuple[str, str]]
+    ) -> tuple[dict[str, BranchCache], dict[tuple[str, str], BranchCache]]:
+        """Read a bounded batch of selected-branch counters without updating the native store.
+
+        History IDs are local to this client. Daemon keys are exact (workspace, ID) pairs from the local registry.
+        Returned data describes the saved conversation, not a daemon's process. Do not pass broker peer identities.
+        """
+        from .branch_cache import BranchCacheReader
+
+        self._client._check_open()
+        own = self._client._agent.runtime.persistence
+        if self._branch_cache_reader is None:
+            self._branch_cache_reader = BranchCacheReader()
+        return await asyncio.to_thread(self._branch_cache_reader.read, own.root, own.workspace, history, daemons)
 
     def _store(self, workspace: str | Path | None) -> Any:
         """Return the store of a workspace: this client's own, or one opened to read another project's sessions."""
@@ -2061,7 +2086,7 @@ class Sessions:
     async def list(self, *, limit: int = 20, repair: bool = True) -> list[SessionInfo]:
         """Return the stored sessions, most recently active first.
 
-        With ``repair=False``, list only existing session metadata without opening conversations or migrating metadata.
+        With ``repair=False``, read existing metadata or a bounded legacy header without writing metadata.
 
         Raises:
             ValueError: ``limit`` is not a positive number.
@@ -2069,21 +2094,26 @@ class Sessions:
         if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1:
             raise ValueError("limit must be a positive integer")
         self._client._check_open()
+        from zettcode.engine.storage.metadata import SessionListing
+
         stored = await self._client._agent.list_sessions(limit=limit, repair=repair)
-        return [
-            SessionInfo(
-                item.session_id,
-                item.title,
-                item.created_at,
-                item.updated_at,
-                item.model,
-                item.context_tokens,
-                item.context_window,
-                item.cache_hit_rate,
-                item.session_cache,
-            )
-            for item in stored
-        ]
+        return SessionListing(
+            (
+                SessionInfo(
+                    item.session_id,
+                    item.title,
+                    item.created_at,
+                    item.updated_at,
+                    item.model,
+                    item.context_tokens,
+                    item.context_window,
+                    item.cache_hit_rate,
+                    item.session_cache,
+                )
+                for item in stored
+            ),
+            legacy_limited=isinstance(stored, SessionListing) and stored.legacy_limited,
+        )
 
     def new(self) -> Session:
         """Start an empty conversation and make it current.

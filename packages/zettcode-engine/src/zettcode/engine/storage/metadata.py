@@ -47,7 +47,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Annotated, Any, Literal, TypeAlias, cast
+from typing import Annotated, Any, Literal, TypeAlias, TypeVar, cast
 
 from pydantic import BaseModel, Field, TypeAdapter, ValidationError, field_validator
 
@@ -167,6 +167,17 @@ class SessionInfo:
     context_window: int | None = None
     cache_hit_rate: float | None = None
     session_cache: SessionCache | None = None
+
+
+_Row = TypeVar("_Row")
+
+
+class SessionListing(list[_Row]):
+    """A list that also says whether bounded legacy discovery left out rows."""
+
+    def __init__(self, rows: Iterator[_Row] | list[_Row], *, legacy_limited: bool = False) -> None:
+        super().__init__(rows)
+        self.legacy_limited = legacy_limited
 
 
 def info_of(metadata: SessionMetadata, conversation: Path | None = None) -> SessionInfo:
@@ -391,11 +402,12 @@ MetadataRecord: TypeAlias = Annotated[SessionStarted | SessionActivity | Session
 METADATA: TypeAdapter[SessionStarted | SessionActivity | SessionTitle] = TypeAdapter(cast(Any, MetadataRecord))
 
 
-def read_metadata(path: Path) -> list[SessionInfo]:
+def read_metadata(path: Path, *, max_bytes: int | None = None) -> list[SessionInfo]:
     """Fold the old log into one row per session, newest activity first.
 
     Args:
         path: The log; a missing file is an empty log, not an error.
+        max_bytes: If set, read only a regular log no larger than this bound.
 
     Returns:
         Every session the log describes. Activity and title lines whose session
@@ -406,9 +418,16 @@ def read_metadata(path: Path) -> list[SessionInfo]:
         ValueError: A line other than the last is damaged.
     """
     rows: dict[str, SessionInfo] = {}
-    if not path.is_file():
-        return []
-    lines = path.read_text(encoding="utf-8").splitlines()
+    if max_bytes is None:
+        if not path.is_file():
+            return []
+        lines = path.read_text(encoding="utf-8").splitlines()
+    else:
+        try:
+            text, _ = read_small_file(path, max_bytes)
+        except FileNotFoundError:
+            return []
+        lines = text.decode("utf-8").splitlines()
     for index, line in enumerate(lines):
         if not line.strip():
             continue

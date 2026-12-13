@@ -252,7 +252,7 @@ class ExternalDaemon:
         async def list_sessions(_args: Mapping[str, object]) -> ToolResult:
             if active_turn() is None:
                 return ToolResult("No active turn.", True)
-            return ToolResult(json.dumps([peer.to_wire() for peer in self.broker.roster]))
+            return ToolResult(json.dumps([peer.to_wire(include_branch_cache=False) for peer in self.broker.roster]))
 
         async def list_groups(_args: Mapping[str, object]) -> ToolResult:
             if active_turn() is None:

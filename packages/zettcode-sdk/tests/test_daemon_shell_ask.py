@@ -111,6 +111,9 @@ async def test_native_client_reports_model_and_context_through_the_broker(world,
     cache = SessionCache(1200, 1600, 1, 1, True)
     assert after.session_cache == daemon.record.state.session_cache == cache
     assert row["session_cache"] == cache.to_wire()
+    assert after.branch_cache == daemon.record.state.branch_cache == client.branch_cache
+    assert row["branch_cache"] == client.branch_cache.to_wire()
+    assert after.branch_cache.rate == client.usage.cache_hit_rate
     assert daemon.record.state.context_tokens == 1600
     daemon.record.change(lambda state: replace(state, requested_model="other"))
     await daemon._apply_requests()

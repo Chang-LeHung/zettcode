@@ -5,7 +5,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 
 from zettcode.modes import MODE_STEER
-from zettcode.wire import HARNESS_ZETTCODE, SessionCache
+from zettcode.wire import HARNESS_ZETTCODE, BranchCache, SessionCache
 
 from .protocol import KIND_ZETTCODE, ImageData, PeerInfo
 
@@ -31,6 +31,7 @@ class SessionInfo:
     context_window: int | None = None
     cache_hit_rate: float | None = None
     session_cache: SessionCache | None = None
+    branch_cache: BranchCache | None = None
 
 
 @dataclass(frozen=True, slots=True)

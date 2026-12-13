@@ -30,7 +30,7 @@ class SessionStoreService(ABC):
     NAME: ClassVar[str] = SESSION_STORE
 
     @abstractmethod
-    async def list_sessions(self, *, limit: int = 100, offset: int = 0) -> list[SessionInfo]:
+    async def list_sessions(self, *, limit: int = 100, offset: int = 0, repair: bool = True) -> list[SessionInfo]:
         """Return the workspace's sessions, newest first."""
 
     @abstractmethod

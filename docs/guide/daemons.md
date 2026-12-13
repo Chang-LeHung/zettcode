@@ -313,31 +313,30 @@ a default from the configuration, so a record that never reported one is shown b
 rows have no record at all and show only the model. A narrow window drops the level whole rather than cutting it into
 another level's name, and keeps the model and the columns beside it. Press `i` for **Effort** on a line of its own.
 
-On **Sessions**, **Daemons**, **Children**, and **History**, `CACHE` is the session’s cumulative cache-hit rate:
-total cache-read tokens divided by total input tokens (including cache reads and writes) for completed
-main-conversation model calls whose provider adapter reported both counters. Each call in a tool loop counts
-separately, including across model switches. Side questions and compaction summaries do not count. A call with
-missing counters is not a miss and does not enter the denominator. `0.00%` is a measured miss; `—` means no
-measured input is available. Press `i` to see the token counts and how many tracked calls were measured. The details
-flag known gaps in tracking. If the store cannot save even the gap marker, a stopped process cannot report that
-loss later. Old history is not reconstructed from transcripts or from the old single-call percentage.
-An older broker or a harness that does not report a value shows `—`. External daemons show the model and context
-that the vendor reports. Codex supplies thread-wide cache totals without a call count; Claude Code supplies main-loop
-usage for individually tracked turns. The details identify the scope. Antigravity uses the model, effort, and context
-reported over ACP; its cache rate stays `—` when there is no verified cache measurement.
+For native ZettCode rows on **Sessions**, **Daemons**, **Children**, and **History**, `CACHE` uses the terminal status
+line's cache-hit rate: cache-read tokens divided by total input tokens, including reads and writes. The two displays
+round differently. The tally follows the selected conversation branch, not every branch ever written. It includes
+recorded side questions and individual calls in tool loops, across model switches. Compaction keeps earlier calls on
+the branch; the summary call itself is not counted. Rewind leaves out the abandoned branch, and a fork counts usage
+only for replies it copied. `0.00%` is a measured miss; `—` means there is no input to measure or at least one counted
+call lacks a recorded cache measurement. The status line omits its cache figure in those cases. Press `i` for details.
 
-Resuming a session keeps its tally. Rewinding changes the conversation the model sees, not the calls already made.
-A new session or fork starts a new tally. A stopped daemon keeps the snapshot it last reported, even if you continue
-the session separately.
+Hub can recover the selected branch's counters from older native conversations without changing them. Recovery is
+bounded: very large histories may show `—`, and some values may appear on a later refresh. Hub never guesses from
+message text, the old single-call percentage, or the older lifetime tally. Native broker peers without a branch
+report show `—`. A stopped daemon keeps its own last branch snapshot. For an older daemon with no snapshot, Hub can
+show the matching local conversation's current saved branch instead; its details say this is not a daemon report.
+
+For external harnesses, `CACHE` uses only vendor-reported counters and never recovers them from transcripts. Codex
+reports thread totals without a call count. Claude Code reports main-loop usage for individually tracked turns.
+Press `i` to see the scope. Antigravity shows the model, effort, and context reported over ACP; its cache stays `—`.
 
 On **Daemons** and **Children**, a `*` beside `CTX` means the value came from saved native session metadata, not from
 the daemon. Hub uses it only when the daemon has not reported its context and the workspace and full session ID match.
-It needs both the count and window for the same model, and is not the daemon's current context. `CACHE` is never filled
-this way: it stays the daemon's own cumulative tally. An older saved reading whose conversation cannot be checked
-against it is still shown unless that conversation is known to have moved since; the details say its freshness cannot
-be verified. One whose conversation is known to have moved, or whose model or window disagrees, is left empty. Press
-`i` to see the source or why a value is missing. Hub does not scan transcripts or backfill missing measurements.
-Press `i` to see the source or why a value is missing. Hub does not scan transcripts or backfill missing measurements.
+It needs both the count and window for the same model, and is not the daemon's current context. This metadata fallback
+is only for `CTX`. An older saved context reading is still shown unless the conversation is known to have moved since;
+the details say when freshness cannot be verified. One whose conversation is known to have moved, or whose model or
+window disagrees, is left empty. Press `i` to see the source or why a value is missing.
 
 If the columns do not fit, use `[` / `]` or `Shift` + mouse wheel over the table to reveal
 more columns without moving the selection. `Alt+←` / `Alt+→` also work when the terminal reports them. The name stays

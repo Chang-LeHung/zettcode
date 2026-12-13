@@ -169,6 +169,10 @@ class TranscriptProjector(AgentEventDispatcher):
             if not self._reported_side:
                 self._reported_side = True
                 logger.debug("projector.side_not_drawn", extra={"session": event.session_id})
+            # Hidden transcript, not hidden spend: the cumulative snapshot still feeds the status line and Hub.
+            for translated in translate(event, self.bridge):
+                if isinstance(translated, UsageUpdated):
+                    self.project(translated, event)
             return
         for translated in translate(event, self.bridge, self._hosted):
             self.project(translated, event)

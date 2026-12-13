@@ -29,7 +29,7 @@ from .relayed import Relayed
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from pathlib import Path
 
-    from zettcode.wire import SessionCache
+    from zettcode.wire import BranchCache, SessionCache
 
 
 #: The service name the line to the other sessions is provided under. A front end that wants its own hands it over
@@ -115,6 +115,7 @@ class Messenger:
         context_window: int | None = None,
         cache_hit_rate: float | None = None,
         session_cache: SessionCache | None = None,
+        branch_cache: BranchCache | None = None,
     ) -> None:
         """Say what this session is now. Cheap when nothing changed, so callers need not check.
 
@@ -135,6 +136,7 @@ class Messenger:
             context_window=context_window,
             cache_hit_rate=cache_hit_rate,
             session_cache=session_cache,
+            branch_cache=branch_cache,
         )
         current = self.client.session
         if (
@@ -151,6 +153,7 @@ class Messenger:
             == (model, context_tokens, context_window)
             and current.cache_hit_rate == cache_hit_rate
             and current.session_cache == session_cache
+            and current.branch_cache == branch_cache
         ):
             return
         self.client.set_session(info)

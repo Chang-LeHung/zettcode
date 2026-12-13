@@ -952,6 +952,7 @@ def _describe(info: SessionInfo) -> dict[str, Any]:
         **({"context_window": info.context_window} if info.context_window is not None else {}),
         **({"cache_hit_rate": info.cache_hit_rate} if info.cache_hit_rate is not None else {}),
         **({"session_cache": info.session_cache.to_wire()} if info.session_cache is not None else {}),
+        **({"branch_cache": info.branch_cache.to_wire()} if info.branch_cache is not None else {}),
     }
 
 

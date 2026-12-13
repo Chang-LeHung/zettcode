@@ -27,7 +27,7 @@ from zettcode.commands.hub import (
 )
 from zettcode.commands.hub_graph import Link, Node
 from zettcode.tui import EXPANDED, KeyEvent, MouseAction, MouseEvent, Rect, Theme, TuiApp
-from zettcode.wire import SessionCache
+from zettcode.wire import BranchCache, SessionCache
 
 #: The clock a page is read at in a test, so an age is a number and not whatever today is.
 NOW = 1_800_000_000.0
@@ -180,6 +180,8 @@ def test_actions_are_refused_while_two_records_share_a_session_id():
     opened._show(DAEMONS)
     opened.list.selected = 1
     assert opened._daemon().workspace == "/work/two"
+    assert opened.set_data(opened.data)
+    assert opened._daemon().workspace == "/work/two", "refresh keeps the exact source, not the first matching ID"
 
     for key in ("s", "t", "d", "d", "enter"):
         opened.capture_event(_key(key), None)
@@ -1034,7 +1036,9 @@ def test_an_offline_session_is_started_end_to_end_from_the_reading_through_enter
         command = HubCommand()
         reading = await command._read(client)
         opened = HubPage(reading, on_close=lambda: None)
-        opened.on_start = lambda session_id: command._start(command._resume(opened, client, session_id), opened)
+        opened.on_start = lambda session_id: command._start(
+            command._resume(opened, client, session_id, from_history=opened.tab == HISTORY), opened
+        )
         opened._show(HISTORY)
         row = next(i for i, item in enumerate(opened.list.items) if item.value == "old-9")
         opened.list.selected = row
@@ -1050,7 +1054,7 @@ def test_an_offline_session_is_started_end_to_end_from_the_reading_through_enter
 
     opened = asyncio.run(scenario())
 
-    assert calls == [(str(tmp_path), {"model": None, "resume": "old-9"})], calls
+    assert calls == [(str(tmp_path), {"model": None, "resume": "old-9", "harness": "zettcode"})], calls
     assert opened.subtitle is not None and opened.subtitle.startswith("started abcdef12")
 
 
@@ -1077,6 +1081,10 @@ def test_a_table_cut_at_the_limit_says_so_and_the_saying_is_not_a_row_anything_a
 
     whole = _read(_FakeClient(tmp_path))
     assert not whole.offline_cut, "nothing is said when nothing was left out"
+    limited = dataclasses.replace(reading, offline_legacy_limited=True)
+    nearly_full_page = HubPage(limited, on_close=lambda: None)
+    nearly_full_page._show(HISTORY)
+    assert "legacy history lookup limit reached" in _rendered(nearly_full_page, 100, 10)[2]
 
 
 def test_a_stored_session_that_a_daemon_record_has_is_listed_once_not_as_offline_too(tmp_path, daemons_on_disk):
@@ -1132,9 +1140,9 @@ def test_starting_an_offline_session_resumes_it_in_the_readers_workspace_on_the_
     opened = page(stored=(Daemon("off", "an old conversation", "offline", workspace=str(tmp_path / "project")),))
     opened._show(HISTORY)
 
-    asyncio.run(HubCommand()._resume(opened, client, "off"))
+    asyncio.run(HubCommand()._resume(opened, client, "off", from_history=True))
 
-    assert calls == [(str(tmp_path / "project"), {"model": None, "resume": "off"})]
+    assert calls == [(str(tmp_path / "project"), {"model": None, "resume": "off", "harness": "zettcode"})]
     assert opened.subtitle == "started abcdef12; it is on the Daemons tab now"
 
 
@@ -1943,7 +1951,7 @@ def test_live_values_keep_hub_column_positions_as_digits_change(tab, width):
             started_at=NOW,
             activity=NOW - age,
             context_tokens=tokens,
-            session_cache=SessionCache(round(rate * 100), 100, 1, 1) if rate is not None else None,
+            branch_cache=BranchCache(round(rate * 100), 100, 1) if rate is not None else None,
         )
         peer = Peer("worker", "test title", "working", "/work", model="test-model", context_window=1_000_000, **clock)
         daemon = Daemon(
@@ -2118,7 +2126,8 @@ def test_hub_context_reads_the_roster_and_history_metadata(tmp_path, daemons_on_
                     "model": "online-model",
                     "context_tokens": 16000,
                     "cache_hit_rate": 0.50,
-                    "session_cache": SessionCache(13, 16, 2, 3).to_wire(),
+                    "session_cache": SessionCache(0, 16, 2, 3).to_wire(),
+                    "branch_cache": BranchCache(13, 16, 3).to_wire(),
                 },
                 {"session_id": "unknown", "handle": "legacy", "cache_hit_rate": 0.75},
                 {"session_id": "external", "handle": "external", "harness": "claude-code"},
@@ -2146,10 +2155,15 @@ def test_hub_context_reads_the_roster_and_history_metadata(tmp_path, daemons_on_
                 SessionInfo("older", None, at(120), at(120), cache_hit_rate=1.0),
             ]
 
+        async def saved_branch_cache(self, history, daemons):
+            assert history == ("old", "older")
+            assert (str(tmp_path), "run-1") not in daemons, "a native branch report wins even when it is a miss"
+            return {"old": BranchCache(100, 100, 1)}, {}
+
     client.sessions = Listed()
     daemons_on_disk[0].parent_session_id = "self-1"
     daemons_on_disk[0].cache_hit_rate = 0.99
-    daemons_on_disk[0].session_cache = SessionCache(0, 500, 1, 1, True)
+    daemons_on_disk[0].branch_cache = BranchCache(0, 500, 1)
     daemons_on_disk[0].context_window = 100_000
     daemons_on_disk[0].compaction_max_tokens = 45_500
     reading = _read(client)
@@ -2175,6 +2189,44 @@ def test_hub_context_reads_the_roster_and_history_metadata(tmp_path, daemons_on_
         model_col, ctx_col = (table.titles.index(title) - 1 for title in ("MODEL", "CTX"))
         assert (table.cells[0][model_col], table.cells[0][ctx_col]) == (model, ctx)
         assert (table.cells[1][model_col], table.cells[1][ctx_col]) == (NEVER, NEVER)
+
+
+def test_hub_routes_cache_by_harness_for_broker_and_daemon_reports(tmp_path, monkeypatch):
+    from zettcode.commands import hub
+    from zettcode.sdk import daemons
+
+    sources = (
+        ("native", "zettcode", SessionCache(100, 100, 1, 1), BranchCache(25, 100, 1), "25.00%"),
+        ("codex", "codex", SessionCache(50, 100, scope="thread"), BranchCache(100, 100, 1), "50.00%"),
+        ("claude", "claude-code", SessionCache(0, 100, 1, 2, scope="turn"), BranchCache(100, 100, 1), "0.00%"),
+        ("agy", "agy", SessionCache(50, 100, scope="thread"), BranchCache(100, 100, 1), NEVER),
+        ("wrong-scope", "codex", SessionCache(100, 100, 1, 1, scope="turn"), None, NEVER),
+    )
+    records, roster = [], []
+    for sid, harness, tally, branch, _ in sources:
+        record = _daemon_info(sid, "idle", str(tmp_path), sid, parent_session_id="self-1")
+        record.harness, record.session_cache, record.branch_cache = harness, tally, branch
+        records.append(record)
+        roster.append(
+            {
+                "session_id": sid,
+                "handle": sid,
+                "harness": harness,
+                "session_cache": tally.to_wire(),
+                "branch_cache": branch.to_wire() if branch is not None else None,
+            }
+        )
+    monkeypatch.setattr(daemons, "list_daemons", lambda: records)
+    reading = _read(_FakeClient(tmp_path, {"sessions": roster, "edges": []}))
+    expected = {sid: shown for sid, _, _, _, shown in sources}
+    for table in (hub._session_table(reading), hub._daemon_table(reading), hub._children_table(reading)):
+        column = table.titles.index("CACHE") - 1
+        assert {item.value: cells[column] for item, cells in zip(table.items, table.cells, strict=True)} == expected
+    for rows in (reading.peers, reading.daemons):
+        coverage = {row.session_id: hub._row_cache_coverage(row) for row in rows}
+        assert "Vendor thread totals" in coverage["codex"]
+        assert "1 of 2 tracked turns measured" in coverage["claude"]
+        assert "No vendor cache measurement" in coverage["agy"]
 
 
 @pytest.mark.parametrize("tab", [DAEMONS, CHILDREN])
@@ -2207,7 +2259,7 @@ def test_daemon_usage_marks_a_saved_context_and_explains_the_source(tmp_path, mo
     text = drive.text()
     assert "Last saved context snapshot (not a live reading)" in text
     assert "Freshness cannot be verified" not in text
-    assert "Not tracked or not reported" in text
+    assert "No status-line cache counters reported" in text
     assert "Saved session cache tally" not in text
     assert "80% (80,000 tokens)" in text
 
@@ -2297,7 +2349,7 @@ def test_a_real_saved_index_reaches_a_daemon_row_and_its_details(tmp_path, monke
     client.sessions.saved_usage = saved_usage
     reading = _read(client)
     assert reading.daemons[0].saved_context == (25_000, 100_000)
-    assert reading.daemons[0].session_cache is None, "the saved integer tally is not the CACHE column"
+    assert reading.daemons[0].branch_cache is None, "the saved lifetime tally is not the CACHE column"
     opened = HubPage(reading, on_close=lambda: None)
     opened._show(DAEMONS)
     drive = Harness(opened, width=120, height=32)
@@ -2307,7 +2359,7 @@ def test_a_real_saved_index_reaches_a_daemon_row_and_its_details(tmp_path, monke
     assert drive.write("i")
     text = drive.text()
     assert "Last saved context snapshot (not a live reading)" in text
-    assert "Not tracked or not reported" in text
+    assert "No status-line cache counters reported" in text
     assert "40 of 200" not in text
 
 
@@ -2339,7 +2391,7 @@ def test_saved_context_requires_a_compatible_fresh_pair_and_never_fills_cache(
     client.sessions.saved_usage = saved_usage
     (row,) = asyncio.run(_with_saved_usage(client, (daemon,)))
     assert row.saved_context is None and reason in row.context_source
-    assert row.session_cache is None, "nothing about CACHE is taken from the saved index"
+    assert row.branch_cache is None, "nothing about CACHE is taken from the saved index"
 
 
 def test_an_older_saved_context_is_shown_with_its_freshness_called_unproven(tmp_path):
@@ -2372,7 +2424,7 @@ def test_daemon_usage_prefers_reports_and_skips_external_short_and_excess_lookup
         baseline,
         session_id=baseline.session_id[:-1] + "2",
         context_tokens=7000,
-        session_cache=SessionCache(0, 100, 1, 1),
+        branch_cache=BranchCache(0, 100, 1),
     )
     external = dataclasses.replace(baseline, session_id=baseline.session_id[:-1] + "3", harness="codex")
     short = dataclasses.replace(baseline, session_id=baseline.session_id[:8])
@@ -2380,7 +2432,7 @@ def test_daemon_usage_prefers_reports_and_skips_external_short_and_excess_lookup
     legacy = dataclasses.replace(baseline, session_id=baseline.session_id[:-1] + "5")
     # A reported count is the record's own reading: the saved pair is not consulted for it.
     reported_count = dataclasses.replace(baseline, context_tokens=7000)
-    tally_only = dataclasses.replace(baseline, session_cache=SessionCache(0, 100, 1, 1))
+    tally_only = dataclasses.replace(baseline, branch_cache=BranchCache(0, 100, 1))
     monkeypatch.setattr(hub, "SAVED_USAGE_LIMIT", 2)
 
     async def saved_usage(targets):
@@ -2399,10 +2451,91 @@ def test_daemon_usage_prefers_reports_and_skips_external_short_and_excess_lookup
     assert complete_row is complete
     assert "external harness" in external_row.context_source
     assert "full session ID" in short_row.context_source
-    assert tally_row.session_cache == SessionCache(0, 100, 1, 1), "a reported tally is untouched"
+    assert tally_row.branch_cache == BranchCache(0, 100, 1), "a reported branch snapshot is untouched"
     assert tally_row.saved_context == (25000, 100000)
     assert "No complete context reading" in legacy_row.context_source
     assert "lookup limit" in excess_row.context_source
+
+
+@pytest.mark.parametrize("external_in_same_workspace", [False, True])
+async def test_legacy_branch_cache_matches_the_statusline_after_resume_and_rewind(
+    tmp_path, monkeypatch, external_in_same_workspace
+):
+    from zett_agent.messages import AssistantMessage, UserMessage
+    from zett_agent.model import ModelUsage
+
+    from sdk_helpers import ScriptedModel, config_for, wire
+    from zettcode.commands import hub
+    from zettcode.engine.storage import SessionStore
+    from zettcode.engine.storage.metadata import SESSION_METADATA_FILE
+    from zettcode.presenters.statusline import usage_parts
+    from zettcode.sdk import Client, daemons
+
+    config = config_for(tmp_path)
+    store = SessionStore(config.store, config.workspace)
+    session_id = "legacy-test"
+    await store.append(session_id, "old", UserMessage(content="before the tally existed"))
+    first = await store.append(
+        session_id,
+        "old",
+        AssistantMessage(content="old reply"),
+        usage=ModelUsage(input_tokens=100, cache_read_tokens=50),
+    )
+    metadata = store.session_dir(session_id) / SESSION_METADATA_FILE
+    metadata.unlink()  # A pre-index native conversation, not a #453 tally.
+    transcript = store.session_path(session_id)
+    original = transcript.read_bytes()
+    unrelated_workspace = config.workspace if external_in_same_workspace else tmp_path / "other-workspace"
+    foreign = _daemon_info(session_id, "dead", str(unrelated_workspace), "unrelated")
+    foreign.branch_cache = BranchCache(100, 100, 1)
+    if external_in_same_workspace:
+        foreign.harness = "agy"
+    monkeypatch.setattr(daemons, "list_daemons", lambda: [foreign])
+    provider = wire(
+        monkeypatch, ScriptedModel("modern reply", usage=ModelUsage(input_tokens=300, cache_read_tokens=50))
+    )
+    parsed = []
+    read = SessionStore.parse_branch_cache
+
+    def parse(*args):
+        parsed.append(args[0])
+        return read(*args)
+
+    monkeypatch.setattr(SessionStore, "parse_branch_cache", staticmethod(parse))
+    async with Client(config=config) as client:
+        command = HubCommand()
+        history = await command._read(client)
+        started = []
+        page = HubPage(history, on_close=lambda: None, on_start=started.append)
+        page._show(HISTORY)
+        assert "50.00%" in _rendered(page, 140, 12)[4]
+        assert page._daemon().workspace == str(config.workspace)
+        assert history.daemons[0].activity == foreign.updated_at
+        page.capture_event(_key("enter"), None)
+        assert not started and "another daemon record uses this session ID" in page.data.note
+        assert (await command._read(client)).stored[0].branch_cache == BranchCache(50, 100, 1)
+        assert parsed == [transcript]
+        assert transcript.read_bytes() == original and not metadata.exists()
+
+        await client.sessions.open(session_id)
+
+        def check(rate):
+            assert usage_parts(client.usage)["cache"] == f"{rate:.1%} cached"
+            peer = Peer("resumed", "", "idle", str(config.workspace), branch_cache=client.branch_cache)
+            opened = HubPage(data(peers=(peer,)), on_close=lambda: None)
+            opened._show(SESSIONS)
+            assert f"{rate:.2%}" in _rendered(opened, 140, 12)[4]
+
+        check(0.5)
+        await client.prompt("continue the same branch")
+        check(0.25)
+        assert client.session_cache.rate == 1 / 6  # The older lifetime reading is deliberately different.
+        assert await client.session.rewind(first)
+        check(0.5)
+        provider.usage = ModelUsage(input_tokens=500, cache_reported=False)
+        await client.session.ask("side question with unreported cache")
+        assert "cache" not in usage_parts(client.usage)
+        assert hub._cache_cell(client.branch_cache) == NEVER
 
 
 def test_history_fallback_ids_use_shortest_visible_unique_prefix_or_tail():
@@ -2478,7 +2611,7 @@ def test_narrow_hub_scrolls_columns_without_moving_the_mark_or_switching_tabs():
                     "idle",
                     workspace="/work/末尾",
                     model="test-model",
-                    session_cache=SessionCache(100, 100, 1, 1),
+                    branch_cache=BranchCache(100, 100, 1),
                 ),
             )
         ),
@@ -2527,10 +2660,10 @@ def test_marked_row_details_wrap_full_fields_and_return_to_the_same_row(tab):
     from zettcode.tui.testing import Harness
 
     name, title, workspace = "名称" * 25, "*literal-title*" * 8, "/work/" + "long-directory/" * 10 + "末尾"
-    cache = SessionCache(0, 500, 1, 2)
-    peer = Peer(name, title, "idle", workspace, session_id="marked", session_cache=cache)
+    cache = BranchCache(0, 500, 2)
+    peer = Peer(name, title, "idle", workspace, session_id="marked", branch_cache=cache)
     daemon = Daemon(
-        "marked", name, "dead", workspace=workspace, title=title, parent_session_id="me", session_cache=cache
+        "marked", name, "dead", workspace=workspace, title=title, parent_session_id="me", branch_cache=cache
     )
     actions = []
     opened = HubPage(
@@ -2566,7 +2699,7 @@ def test_marked_row_details_wrap_full_fields_and_return_to_the_same_row(tab):
     assert any("Cache-read tokens" in line for line in seen)
     assert "  Cache coverage" in seen
     assert any("0 of 500 input" in line for line in seen)
-    assert any("Incomplete history" in line for line in seen)
+    assert any("2 recorded model" in line for line in seen)
     drive.press("enter")
     assert not actions
     assert drive.press("escape")
@@ -2694,11 +2827,17 @@ def test_daemon_compaction_point_renders_in_place_and_survives_horizontal_scroll
         context_tokens=270_900,
         context_window=1_000_000,
         compaction_max_tokens=800_000,
-        session_cache=SessionCache(13, 16, 1, 1),
+        branch_cache=BranchCache(13, 16, 1),
     )
     override = dataclasses.replace(daemon, session_id="override", label="review", compaction_max_tokens=455_000)
     legacy = dataclasses.replace(daemon, session_id="legacy", label="legacy", compaction_max_tokens=None)
-    external = dataclasses.replace(daemon, session_id="codex", label="external", harness="codex")
+    external = dataclasses.replace(
+        daemon,
+        session_id="codex",
+        label="external",
+        harness="codex",
+        session_cache=SessionCache(13, 16, scope="thread"),
+    )
     reading = data(daemons=(daemon, override, legacy, external), me_id="me")
     opened = HubPage(reading, on_close=lambda: None)
     opened._show(tab)
@@ -2766,7 +2905,7 @@ def test_daemon_compaction_point_renders_in_place_and_survives_horizontal_scroll
 
 
 def test_reported_threshold_does_not_hide_columns_before_first_usage():
-    daemon = Daemon("id", "builder", "idle", context_window=1_000_000, session_cache=SessionCache(13, 16, 1, 1))
+    daemon = Daemon("id", "builder", "idle", context_window=1_000_000, branch_cache=BranchCache(13, 16, 1))
     opened = HubPage(data(daemons=(daemon,)), on_close=lambda: None)
     opened._show(DAEMONS)
     for width, columns in ((34, ["NAME", "STATE", "CTX"]), (42, ["NAME", "STATE", "CTX", "CACHE"])):
@@ -2791,10 +2930,16 @@ def test_a_threshold_without_a_measurement_is_a_hint_and_not_an_arrow(tab):
         parent_session_id="me",
         context_window=1_000_000,
         compaction_max_tokens=400_000,
-        session_cache=SessionCache(50, 100, 1, 1),
+        branch_cache=BranchCache(50, 100, 1),
     )
     legacy = dataclasses.replace(daemon, session_id="legacy", label="legacy", compaction_max_tokens=None)
-    external = dataclasses.replace(daemon, session_id="codex", label="external", harness="codex")
+    external = dataclasses.replace(
+        daemon,
+        session_id="codex",
+        label="external",
+        harness="codex",
+        session_cache=SessionCache(50, 100, scope="thread"),
+    )
     reading = data(daemons=(daemon, legacy, external), me_id="me")
     opened = HubPage(reading, on_close=lambda: None)
     opened._show(tab)
@@ -2840,7 +2985,7 @@ def test_titles_stay_centered_over_their_columns_when_narrow_or_scrolled(tab):
         context_tokens=270_900,
         context_window=1_000_000,
         compaction_max_tokens=800_000,
-        session_cache=SessionCache(13, 16, 1, 1),
+        branch_cache=BranchCache(13, 16, 1),
     )
     opened = HubPage(data(daemons=(daemon,), me_id="me"), on_close=lambda: None)
     opened._show(tab)
@@ -3481,10 +3626,13 @@ def test_a_stored_session_with_no_record_starts_on_the_sdks_defaults(monkeypatch
     _fake_spawn(monkeypatch, calls)
     client = type("Client", (), {"workspace": tmp_path})()
     opened = page(stored=(Daemon("off", "an old conversation", "offline", workspace=str(tmp_path)),))
+    opened._show(HISTORY)
 
-    asyncio.run(HubCommand()._resume(opened, client, "off"))
+    asyncio.run(HubCommand()._resume(opened, client, "off", from_history=True))
 
-    assert calls == [(str(tmp_path), {"model": None, "resume": "off"})], "no shell level, level or label invented"
+    assert calls == [(str(tmp_path), {"model": None, "resume": "off", "harness": "zettcode"})], (
+        "no shell level, level or label invented"
+    )
 
 
 def test_a_session_another_process_has_open_is_not_started_and_the_page_says_why(monkeypatch, tmp_path):
@@ -3505,7 +3653,8 @@ def test_a_session_another_process_has_open_is_not_started_and_the_page_says_why
         )
     )
 
-    asyncio.run(HubCommand()._resume(opened, client, "held"))
+    opened._show(HISTORY)
+    asyncio.run(HubCommand()._resume(opened, client, "held", from_history=True))
     assert calls == [] and "open in another ZettCode process" in (opened.subtitle or ""), (
         "said, and nothing was spawned"
     )
@@ -3715,6 +3864,35 @@ def test_restarting_a_running_daemon_stops_it_then_starts_it_and_a_working_one_i
     stale = page(daemons=(Daemon("up", "up", "dead"),))
     asyncio.run(command._restart(stale, object(), "up"))
     assert calls == ["stop force=False keep=True", "start up"], "a row that reads dead is stopped too: it may run now"
+
+
+async def test_switching_to_history_during_restart_still_resumes_the_daemon(monkeypatch, tmp_path):
+    from zettcode.sdk import daemons
+
+    live = Daemon("up", "up", "idle", workspace=str(tmp_path))
+    opened = page(daemons=(live,))
+    opened._show(DAEMONS)
+    stopped = asyncio.Event()
+    release = asyncio.Event()
+    calls = []
+
+    async def stop(session_id, *, force, keep):
+        stopped.set()
+        await release.wait()
+
+    async def refresh(self, page, client):
+        page.set_data(data(daemons=(dataclasses.replace(live, status="dead"),)))
+
+    monkeypatch.setattr(daemons, "stop_daemon", stop)
+    monkeypatch.setattr(HubCommand, "_refresh", refresh)
+    _fake_spawn(monkeypatch, calls)
+    task = asyncio.create_task(HubCommand()._restart(opened, _FakeClient(tmp_path), "up"))
+    await asyncio.wait_for(stopped.wait(), timeout=1)
+    opened._show(HISTORY)
+    release.set()
+    await task
+
+    assert calls == [(str(tmp_path), {"model": None, "resume": "up"})]
 
 
 def test_a_second_t_while_the_first_is_restarting_does_not_stop_what_the_first_started(monkeypatch):

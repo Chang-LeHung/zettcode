@@ -24,6 +24,8 @@ from zett_agent.events import AgentEvent, AgentEventType
 from zett_agent.extensions.base import AgentExtension
 from zett_agent.model import AgentModel, ModelEvent, ModelEventType, ModelRequest, ModelResponse, ModelUsage
 
+from zettcode.wire import BranchCache, branch_cache_rate
+
 from ..dialogue.side import is_side_run
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
@@ -85,9 +87,12 @@ class UsageSnapshot:
         it read from the cache. A provider that reports a zero read has still measured a miss, and that
         is 0.0 rather than None.
         """
-        if not self.cache_reported or not self.input_tokens:
-            return None
-        return self.cache_read_tokens / self.input_tokens
+        return branch_cache_rate(self.cache_read_tokens, self.input_tokens, self.cache_reported)
+
+    @property
+    def branch_cache(self) -> BranchCache:
+        """Project these exact counters for the Hub's live and saved views."""
+        return BranchCache(self.cache_read_tokens, self.input_tokens, self.requests, self.cache_reported)
 
     @property
     def output_rate(self) -> float | None:
@@ -148,7 +153,11 @@ class UsageSnapshot:
 
     @classmethod
     def from_payload(cls, payload: Mapping[str, object]) -> UsageSnapshot:
-        """Rebuild a snapshot from a custom event payload, ignoring junk."""
+        """Rebuild a snapshot from a custom event; only an explicit flag confirms cache coverage.
+
+        Modern producers always send the flag. A legacy or malformed payload can still provide token
+        counts, but those counts alone cannot say whether every counted call reported cache usage.
+        """
 
         def count(key: str) -> int:
             value = payload.get(key)
@@ -163,9 +172,7 @@ class UsageSnapshot:
             output_tokens=count("output_tokens"),
             cache_read_tokens=count("cache_read_tokens"),
             cache_write_tokens=count("cache_write_tokens"),
-            # A payload written before this flag existed said what the provider said, so it keeps
-            # the old meaning rather than turning every replayed session's share into unknown.
-            cache_reported=payload.get("cache_reported") is not False,
+            cache_reported=payload.get("cache_reported") is True,
             reasoning_tokens=count("reasoning_tokens"),
             seconds=seconds("seconds"),
             requests=count("requests"),

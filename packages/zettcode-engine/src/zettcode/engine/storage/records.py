@@ -238,6 +238,14 @@ class MessageLine(BaseModel):
     tags: dict[str, JsonValue] = Field(default_factory=dict)
     created_at: datetime
 
+    @field_validator("usage", mode="before")
+    @classmethod
+    def _stored_cache_reporting(cls, value: object) -> object:
+        """Do not turn a missing historical flag into the runtime's default measured miss."""
+        if isinstance(value, dict) and type(value.get("cache_reported")) is not bool:
+            return {**value, "cache_reported": False}
+        return value
+
 
 class CompactionLine(BaseModel):
     """One checkpoint summarizing the branch up to ``parent``."""
@@ -329,8 +337,12 @@ class Session:
         """
         by_id = {line.id: line for line in self.messages}
         branch: list[MessageLine] = []
+        visited: set[str] = set()
         current = self.head_id
         while current is not None:
+            if current in visited:
+                raise ValueError("Cycle in stored session branch")
+            visited.add(current)
             line = by_id.get(current)
             if line is None:
                 break
