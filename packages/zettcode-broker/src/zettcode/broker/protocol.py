@@ -7,6 +7,8 @@ HTTP, for anyone who holds the token — a session, a script, a hook, ``curl``::
 
     GET  /sessions     ->  {"sessions": [...], "limits": {...}}
     POST /messages     {"to", "text", "via"?, "hops"?, "mode"?, "from"?: {"name"}}  ->  {"to": {...}, "disposition"}
+    POST /messages/exact   same as a private POST /messages, but "to" must be the exact registered session ID.
+                           Never falls back to aliases or to POST /messages on an older broker.
     GET  /health       ->  {"ok": true}
     POST /messages     also takes {"group": "<name>"} instead of "to": every other connected member of that group
                        is handed it  ->  {"group", "delivered": [{"to", "disposition"}], "failed": [...]}
@@ -85,8 +87,8 @@ For temporary publishers, an owner ``POST /groups`` with ``action: "remove"`` an
 
 Compatibility. :data:`PROTOCOL_VERSION` changes whenever anything here changes meaning; a broker speaks one version,
 and a session that finds another one ends an older broker or waits for a newer one (see :mod:`.client`). Within a
-version a peer ignores fields it does not know. Optional roster model and context fields do not change the meaning of
-existing fields; if absent, they are unknown. Delivery is *at most once*: a request lost with its connection may
+version a peer ignores fields it does not know. Optional roster fields and the additive ``/messages/exact`` route
+leave existing routes and fields unchanged. Delivery is *at most once*: a request lost with its connection may
 or may not have been carried out, and nothing retries it. The one exception is a message the broker *held* for a full
 inbox: it is offered until the recipient acks it, so a broker that stops between handing it over and hearing the ack
 offers it again after a restart (at least once, for that message only).

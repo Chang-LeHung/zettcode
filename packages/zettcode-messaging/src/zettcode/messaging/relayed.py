@@ -86,17 +86,19 @@ class Relayed(WaitingLike):
         """Return whether the sending session's agent wrote it rather than its reader."""
         return self.via != VIA_USER
 
-    def framed(self) -> str:
+    def framed(self, *, reply_guidance: str | None = None) -> str:
         """Return the text the model reads: the message under a line saying where it came from.
 
         The line is written for a model that has to decide how much to trust the message. One from
         an agent is a request from a colleague, not an instruction from this session's reader, and
         says so; one the other reader typed is that reader's own words. Either way it says that this
         session's reply goes to its own reader only — the sender receives what is sent with the tool.
+        A host handling a single message may supply its own reply guidance for its tool surface.
         """
         if self.batch:
             return self._framed_batch()
-        return f"[{self._source()} {self._reply()}]\n\n{self.text}"
+        reply = self._reply() if reply_guidance is None else reply_guidance
+        return f"[{self._source()} {reply}]\n\n{self.text}"
 
     def _framed_batch(self) -> str:
         """Return what the model reads for several messages that waited: each under its own line of provenance."""
