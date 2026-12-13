@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import os
+import sys
 from collections.abc import Awaitable, Callable
 from concurrent.futures import Future
 from dataclasses import dataclass
@@ -22,6 +23,25 @@ from zettcode.harness import OpenOptions, ToolCall, ToolOutcome
 from ._interactions import COMMAND, QUESTION, RequestId, interaction, request_id
 from ._requests import refusal
 from ._tools import TOOL_METHOD, TurnTools, refused
+
+
+def _set_pipe_blocking(fd: int, blocking: bool) -> None:
+    if sys.platform == "win32" and sys.version_info < (3, 12):
+        # CPython added os.set_blocking for Windows pipes in 3.12. Use the same pipe
+        # wait-mode switch here; never fall back to a blocking write under the review gate.
+        import ctypes
+        import msvcrt
+        from ctypes import wintypes
+
+        set_state = ctypes.WinDLL("kernel32", use_last_error=True).SetNamedPipeHandleState
+        set_state.argtypes = (wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID, wintypes.LPVOID)
+        set_state.restype = wintypes.BOOL
+        pipe_wait, pipe_nowait = 0, 1
+        mode = wintypes.DWORD(pipe_wait if blocking else pipe_nowait)
+        if not set_state(msvcrt.get_osfhandle(fd), ctypes.byref(mode), None, None):
+            raise ctypes.WinError(ctypes.get_last_error())
+        return
+    os.set_blocking(fd, blocking)
 
 
 @dataclass(slots=True)
@@ -190,12 +210,12 @@ class DenyClient(CodexClient):
             if self._reader_stopped.is_set() or self._proc is None or self._proc.stdin is None:
                 raise CodexError("Codex App Server is closing")
             fd = self._proc.stdin.fileno()
-            os.set_blocking(fd, False)
+            _set_pipe_blocking(fd, False)
             try:
                 if os.write(fd, frame) != len(frame):
                     raise self._reject("Codex interaction reply filled the App Server pipe")
             finally:
-                os.set_blocking(fd, True)
+                _set_pipe_blocking(fd, True)
         except (OSError, ValueError) as error:
             raise self._reject("Could not write the Codex interaction reply without blocking") from error
         finally:

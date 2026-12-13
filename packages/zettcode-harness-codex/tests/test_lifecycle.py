@@ -471,10 +471,21 @@ async def test_effort_uses_selected_model_catalog_and_exact_same_thread_ack(open
 
     question = AsyncMock(return_value=((0,),))
     plan = replace(resumed, collaboration_mode="plan", request_question=question)
-    async with _FakeServerHarness("plan-effort-resume").open(plan) as conversation:
+    adapter = _FakeServerHarness("plan-effort-resume")
+    async with adapter.open(plan) as conversation:
         assert conversation.resume_handle == handle and conversation.confirmed_effort == "high"
         assert conversation.confirmed_model == "opening-model"
-        end = [event async for event in conversation.turn(Prompt("mock prompt"))][-1]
+
+        async def read_turn():
+            return [event async for event in conversation.turn(Prompt("mock prompt"))]
+
+        try:
+            end = (await asyncio.wait_for(read_turn(), 10))[-1]
+        except asyncio.TimeoutError:
+            pytest.fail(
+                "Resumed Plan turn did not finish after the question: "
+                f"callback awaits={question.await_count}, protocol error={adapter.client.protocol_error.is_set()}"
+            )
         assert end == TurnEnd(
             "mock answer",
             # The first resumed snapshot includes spend but does not establish fresh context occupancy.
