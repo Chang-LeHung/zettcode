@@ -1431,23 +1431,26 @@ def test_daemon_compact_round_trips_from_spawn_to_run(home, monkeypatch, capsys,
 
 
 @pytest.mark.parametrize(
-    "harness, flags, permission, collaboration_mode",
+    "harness, flags, permission, collaboration_mode, legacy",
     [
-        ("claude-code", [], "auto", "default"),
-        ("claude-code", ["--permission", "deny"], "deny", "default"),
-        ("codex", [], "read-only", "default"),
-        ("codex", ["--collaboration-mode", "plan"], "read-only", "plan"),
-        ("codex", ["--permission", "workspace-write"], "workspace-write", "default"),
+        ("claude-code", [], "auto", "default", False),
+        ("claude-code", ["--permission", "deny"], "deny", "default", False),
+        ("codex", [], "workspace-write", "default", False),
+        ("codex", ["--collaboration-mode", "plan"], "workspace-write", "plan", False),
+        ("codex", ["--permission", "read-only"], "read-only", "default", False),
+        ("codex", ["--permission", "read-only"], "read-only", "default", True),
+        ("codex", ["--permission", "workspace-write"], "workspace-write", "default", False),
         (
             "codex",
             ["--permission", "workspace-write", "--collaboration-mode", "plan"],
             "workspace-write",
             "plan",
+            False,
         ),
     ],
 )
 def test_external_spawn_and_resume_keep_the_harness_and_mode(
-    home, monkeypatch, capsys, harness, flags, permission, collaboration_mode
+    home, monkeypatch, capsys, harness, flags, permission, collaboration_mode, legacy
 ):
     from uuid import uuid4
 
@@ -1494,7 +1497,7 @@ def test_external_spawn_and_resume_keep_the_harness_and_mode(
     assert started["harness"] == harness
     assert started["collaboration_mode"] == collaboration_mode
     assert started["permission"] == permission
-    if harness == "codex" and not flags:
+    if legacy:
         old_path = Registry().find(session).folder / "state.json"
         old = json.loads(old_path.read_text())
         del old["collaboration_mode"], old["permission"]

@@ -614,8 +614,9 @@ traverses the validated All subtree even from Active without affecting unrelated
 The default Codex harness registration loads only metadata. Its catalog uses the pinned bundled App Server and
 only requests `model/list`; an unsolicited server request aborts the probe. The terminal selects a discovered
 `codex:<model>` and saves its vendor handle separately. Foreground Codex remains text-only and read-only with no
-host tools or interactions. The daemon defaults to `read-only` and Default mode; `workspace-write` and Plan are
-independent opt-ins preserved on resume. Both sandboxes use vendor-managed tools and disable sandbox network access.
+host tools or interactions. New Codex daemons default to `workspace-write` on supported platforms and Default
+collaboration. Resumes keep both saved settings; a legacy record without them resumes as `read-only` and Default.
+Both sandboxes use vendor-managed tools and disable sandbox network access.
 That is **not** no-tools, workspace-only reads, or a sandbox for the App Server process itself.
 
 Only a new daemon thread registers `list_sessions`, `list_groups`, and `send_message` through App Server stdio.
