@@ -319,8 +319,9 @@ class ExternalSession:
         context_tokens: int | None = None,
         context_window: int | None = None,
         session_cache: SessionCache | None = None,
+        work_started_at: float | None = None,
     ) -> None:
-        """Publish status and an optional same-session usage snapshot."""
+        """Publish status with an optional work clock and same-session usage snapshot."""
         if self._closed:
             raise ExternalNotConnected("this external session was closed; make a new one")
         if status not in ("idle", "working"):
@@ -338,6 +339,7 @@ class ExternalSession:
                 context_tokens=context_tokens,
                 context_window=context_window,
                 session_cache=session_cache,
+                work_started_at=work_started_at,
             )
         )
 
