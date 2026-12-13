@@ -32,8 +32,10 @@ def make(tmp_path: Path, **changes) -> zc.Client:
     return zc.Client(config=config_for(tmp_path, **changes))
 
 
-async def hold_until(gate: asyncio.Event, then: str = "released"):
+async def hold_until(gate: asyncio.Event, then: str = "released", *, entered: asyncio.Event | None = None):
     async def step(request):
+        if entered is not None:
+            entered.set()
         await gate.wait()
         return then
 
@@ -381,11 +383,11 @@ async def test_the_result_is_none_until_the_run_has_ended(tmp_path, monkeypatch)
 async def test_a_second_prompt_while_one_is_running_is_refused_at_once_and_does_not_disturb_the_first(
     tmp_path, monkeypatch
 ):
-    gate = asyncio.Event()
-    wire(monkeypatch, ScriptedModel(await hold_until(gate, "the first")))
+    gate, entered = asyncio.Event(), asyncio.Event()
+    wire(monkeypatch, ScriptedModel(await hold_until(gate, "the first", entered=entered)))
     async with make(tmp_path) as client:
         first = asyncio.create_task(client.run("slow"))
-        await asyncio.sleep(0.05)
+        await asyncio.wait_for(entered.wait(), 5)
 
         with pytest.raises(SessionBusyError, match="already in progress"):
             client.prompt("second")
@@ -408,12 +410,12 @@ async def test_two_prompts_made_before_either_starts_are_refused_when_the_second
 
 
 async def test_concurrent_awaits_of_two_prepared_runs_let_one_win_and_refuse_the_other(tmp_path, monkeypatch):
-    gate = asyncio.Event()
-    wire(monkeypatch, ScriptedModel(await hold_until(gate, "winner")))
+    gate, entered = asyncio.Event(), asyncio.Event()
+    wire(monkeypatch, ScriptedModel(await hold_until(gate, "winner", entered=entered)))
     async with make(tmp_path) as client:
         first, second = client.prompt("a"), client.prompt("b")
         one = asyncio.create_task(_wait(first))
-        await asyncio.sleep(0.05)
+        await asyncio.wait_for(entered.wait(), 5)
 
         with pytest.raises(SessionBusyError):
             await second
@@ -521,11 +523,11 @@ async def test_the_deadline_covers_the_whole_run_and_not_each_event(tmp_path, mo
 
 
 async def test_cancelling_the_task_that_awaits_a_run_frees_the_client_and_propagates(tmp_path, monkeypatch):
-    never = asyncio.Event()
-    wire(monkeypatch, ScriptedModel(await hold_until(never), "after"))
+    never, entered = asyncio.Event(), asyncio.Event()
+    wire(monkeypatch, ScriptedModel(await hold_until(never, entered=entered), "after"))
     async with make(tmp_path) as client:
         task = asyncio.create_task(client.run("slow"))
-        await asyncio.sleep(0.05)
+        await asyncio.wait_for(entered.wait(), 5)
         task.cancel()
 
         with pytest.raises(asyncio.CancelledError):
@@ -536,12 +538,12 @@ async def test_cancelling_the_task_that_awaits_a_run_frees_the_client_and_propag
 
 
 async def test_closing_a_run_under_a_task_that_is_reading_it_ends_that_task_cleanly(tmp_path, monkeypatch):
-    never = asyncio.Event()
-    wire(monkeypatch, ScriptedModel(await hold_until(never)))
+    never, entered = asyncio.Event(), asyncio.Event()
+    wire(monkeypatch, ScriptedModel(await hold_until(never, entered=entered)))
     async with make(tmp_path) as client:
         run = client.prompt("slow")
         reader = asyncio.create_task(_collect(run))
-        await asyncio.sleep(0.05)
+        await asyncio.wait_for(entered.wait(), 5)
 
         await run.aclose()
 
