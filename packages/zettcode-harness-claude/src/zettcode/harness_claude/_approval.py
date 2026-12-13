@@ -18,8 +18,9 @@ from claude_agent_sdk.types import (
 
 from zettcode.harness import ApprovalDecision, ApprovalHandler, ApprovalRequest
 
-# Foreground reviews supported built-in requests only; daemon Auto accepts more vendor tool types.
-_REVIEWABLE_TOOLS = ("Read", "Edit", "Write", "Bash")
+# Keep specialized scope checks for foreground file and shell tools. Other tools use literal review.
+_SCOPED_TOOLS = frozenset({"Read", "Edit", "Write", "Bash"})
+_PROMPT_METADATA = ("blocked_path", "title", "display_name", "description", "decision_reason")
 _TIMEOUT = 60.0
 _DETAILS_LIMIT = 4096
 
@@ -97,6 +98,21 @@ def _bash_input(arguments: dict[str, Any]) -> bool:
     )
 
 
+def _literal_scope(arguments: dict[str, Any], context: ToolPermissionContext) -> str | None:
+    if type(arguments) is not dict or not _json_value(arguments, [_DETAILS_LIMIT]):
+        return None
+    scope: dict[str, Any] = {"input": arguments}
+    for key in (*_PROMPT_METADATA, "agent_id"):
+        value = getattr(context, key)
+        if value is not None:
+            if not _text(value, _DETAILS_LIMIT):
+                return None
+            scope[key] = value
+    # Keep every field visible as data, including newlines and terminal control characters.
+    details = json.dumps(scope, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
+    return details if len(details) <= _DETAILS_LIMIT else None
+
+
 def _consume_failure(task: asyncio.Future[ApprovalDecision]) -> None:
     if not task.cancelled():
         task.exception()
@@ -126,15 +142,14 @@ class ClaudeApprovals:
         turn = self.turn
         if turn is None or not isinstance(context, ToolPermissionContext):
             return denial
-        if self.operator:
-            if (
-                not isinstance(name, str)
-                or not 1 <= len(name) <= 100
-                or not all(char.isascii() and (char.isalnum() or char in "_-.:") for char in name)
-                or name in {"AskUserQuestion", "EnterPlanMode", "ExitPlanMode"}
-            ):
-                return denial
-        elif name not in _REVIEWABLE_TOOLS:
+        name_limit = 100 if self.operator else 256  # Foreground uses the host's action label limit.
+        if (
+            not isinstance(name, str)
+            or not 1 <= len(name) <= name_limit
+            or not all(char.isascii() and (char.isalnum() or char in "_-.:") for char in name)
+            or name == "AskUserQuestion"  # Answers are handled by the separate question callback.
+            or (self.operator and name in {"EnterPlanMode", "ExitPlanMode"})
+        ):
             return denial
         request_id = context.tool_use_id
         if (
@@ -158,34 +173,22 @@ class ClaudeApprovals:
         try:
             file_scope: list[tuple[str, Path]] = []
             blocked_path = context.blocked_path
-            for field in (
-                blocked_path,
-                context.decision_reason,
-                context.title,
-                context.display_name,
-                context.description,
-            ):
-                if field is not None and not _text(field, _DETAILS_LIMIT):
+            generic = self.operator or name not in _SCOPED_TOOLS
+            if generic:
+                literal = _literal_scope(arguments, context)
+                if literal is None:
                     return denial
-            if self.operator:
-                if type(arguments) is not dict or not _json_value(arguments, [_DETAILS_LIMIT]):
-                    return denial
-                scope: dict[str, Any] = {"input": arguments}
-                for key in ("blocked_path", "agent_id", "title", "display_name", "description", "decision_reason"):
-                    value = getattr(context, key)
-                    if value is not None:
-                        if not _text(value, _DETAILS_LIMIT):
-                            return denial
-                        scope[key] = value
-                # Keep the document literal and terminal-safe without dropping information. Return the exact
-                # input represented in the document, not the caller's mutable object after the await.
-                details = json.dumps(scope, ensure_ascii=True, allow_nan=False, separators=(",", ":"))
-                if len(details) > _DETAILS_LIMIT:
-                    return denial
+                details = literal
+                # Use the exact input shown, never the caller's mutable object after the await.
                 reviewed = json.loads(details)["input"]
             else:
                 if type(arguments) is not dict or not _json_value(arguments, [_DETAILS_LIMIT]):
                     return denial
+                for key in _PROMPT_METADATA:
+                    value = getattr(context, key)
+                    if value is not None and not _text(value, _DETAILS_LIMIT):
+                        return denial
+                scope: dict[str, Any]
                 # The supported inputs contain only scalars. Snapshot before presenting, so a later
                 # mutation cannot change the action that a positive answer authorizes.
                 reviewed = dict(arguments)
@@ -217,8 +220,8 @@ class ClaudeApprovals:
                         if blocked_path is not None:
                             scope["blocked_path"] = blocked_path
                 details = json.dumps(scope, ensure_ascii=True, sort_keys=True)
-            # Claude's shell can change its cwd. The configured workspace is not the effective cwd of Bash.
-            work_dir = None if name == "Bash" and not self.operator else str(self.workspace)
+            # Only the checked file paths establish a foreground directory scope.
+            work_dir = str(self.workspace) if self.operator or file_scope else None
             if len(details) > _DETAILS_LIMIT or (work_dir is not None and not _text(work_dir, _DETAILS_LIMIT)):
                 return denial
             request = ApprovalRequest(self.session_id, request_id, name, details, work_dir, context.decision_reason)
@@ -235,6 +238,15 @@ class ClaudeApprovals:
                     and self.turn is turn
                     and (deadline is None or loop.time() < deadline)
                     and task.result() is ApprovalDecision.ALLOW_ONCE
+                    and (
+                        self.operator
+                        or (
+                            context.tool_use_id == request_id
+                            and context.agent_id is None
+                            and context.signal is None
+                            and (not generic or _literal_scope(arguments, context) == details)
+                        )
+                    )
                     # Detect retargeting while the panel was open. The vendor still owns execution;
                     # this does not make the later filesystem operation atomic with review.
                     and all(_workspace_file(path, self.workspace) == resolved for path, resolved in file_scope)

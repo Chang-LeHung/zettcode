@@ -71,9 +71,7 @@ def capture_client(monkeypatch):
 
 @pytest.mark.parametrize("resume", [False, True])
 @pytest.mark.parametrize("broker", [False, True])
-async def test_foreground_preserves_vendor_tools_and_reviews_only_supported_escalations(
-    tmp_path, capture_client, resume, broker
-):
+async def test_foreground_preserves_vendor_settings_and_reviews_escalations(tmp_path, capture_client, resume, broker):
     client, configs = capture_client
     present = AsyncMock(return_value=ApprovalDecision.ALLOW_ONCE)
     ask = AsyncMock(return_value=((0,),))
@@ -247,7 +245,7 @@ async def test_unsupported_permission_combinations_do_not_open(tmp_path, capture
     assert configs == []
 
 
-async def test_unknown_and_malformed_vendor_requests_do_not_reach_the_presenter(tmp_path):
+async def test_malformed_or_unsupported_scoped_requests_do_not_reach_the_presenter(tmp_path):
     present = AsyncMock(return_value=ApprovalDecision.ALLOW_ONCE)
     approvals = _approval.ClaudeApprovals(HOST_ID, tmp_path, present)
     approvals.turn = object()
@@ -260,8 +258,6 @@ async def test_unknown_and_malformed_vendor_requests_do_not_reach_the_presenter(
             ("Bash", {"command": "mkdir fixture", "dangerouslyDisableSandbox": True}),
             ("Bash", {"command": "mkdir fixture", "run_in_background": True}),
             ("Bash", {"command": "echo " + "x" * 4096}),
-            ("Agent", args),
-            ("mcp__server__read", args),
             ("Write", args),
             ("Write", {"file_path": str(tmp_path.parent / "outside.txt"), "content": "fixture"}),
             ("Write", {**args, "content": "fixture", "unexpected": "field"}),
@@ -289,6 +285,89 @@ async def test_unknown_and_malformed_vendor_requests_do_not_reach_the_presenter(
     ):
         assert isinstance(await approvals.can_use_tool("Read", args, context), PermissionResultDeny)
     present.assert_not_awaited()
+
+
+@pytest.mark.parametrize(
+    "name, arguments",
+    [
+        ("Skill", {"skill": "fixture:example", "args": "café\nsecond line"}),
+        ("mcp__fixtures__lookup", {"filters": [{"enabled": True}, {"count": 2}]}),
+        ("Agent", {"prompt": "Summarize the fixture", "subagent_type": "Explore"}),
+        ("EnterPlanMode", {}),
+        ("ExitPlanMode", {"allowedPrompts": [{"tool": "Bash", "prompt": "run unit tests"}]}),
+    ],
+)
+async def test_foreground_reviews_exact_top_level_vendor_requests(tmp_path, name, arguments):
+    reason = "Fixture hook asks for permission"
+    path = str(tmp_path.parent / "outside.txt")
+    context = ToolPermissionContext(
+        tool_use_id="toolu_exact",
+        blocked_path=path,
+        decision_reason=reason,
+        title="Review fixture",
+        suggestions=[PermissionUpdate(type="setMode", mode="acceptEdits", destination="projectSettings")],
+    )
+    present = AsyncMock(return_value=ApprovalDecision.ALLOW_ONCE)
+    approvals = _approval.ClaudeApprovals(HOST_ID, tmp_path, present)
+    approvals.turn = object()
+    result = await approvals.can_use_tool(name, arguments, context)
+    assert result == PermissionResultAllow(updated_input=arguments)
+    assert result.updated_input is not arguments
+    assert isinstance(await approvals.can_use_tool(name, arguments, context), PermissionResultDeny)
+    present.assert_awaited_once()
+    (request,) = present.call_args.args
+    assert (request.session_id, request.request_id, request.action) == (HOST_ID, "toolu_exact", name)
+    assert request.work_dir is None and request.reason == reason
+    assert request.details.isascii() and request.details.isprintable()
+    assert json.loads(request.details) == {
+        "input": arguments,
+        "blocked_path": path,
+        "decision_reason": reason,
+        "title": "Review fixture",
+    }
+
+
+@pytest.mark.parametrize(
+    "name, arguments, context_fields",
+    [
+        ("Skill", {}, {"agent_id": "child"}),
+        ("Agent", {}, {"agent_id": ""}),
+        ("ExitPlanMode", {}, {"tool_use_id": "confirm_1"}),
+        ("Skill\n", {}, {}),
+        ("Skill", [], {}),
+        ("Skill", {"bad": (1,)}, {}),
+        ("Skill", {"bad": {0: "no coercion"}}, {}),
+        ("Skill", {"bad": float("nan")}, {}),
+        ("Skill", {"long": "é" * 800}, {}),
+        ("Skill", {}, {"blocked_path": "x" * 4097}),
+        ("Skill", {}, {"decision_reason": {"bad": "expected text"}}),
+    ],
+)
+async def test_unattributed_or_unrenderable_requests_deny_without_presenting(tmp_path, name, arguments, context_fields):
+    present = AsyncMock(return_value=ApprovalDecision.ALLOW_ONCE)
+    approvals = _approval.ClaudeApprovals(HOST_ID, tmp_path, present)
+    approvals.turn = object()
+    context = ToolPermissionContext(**{"tool_use_id": "toolu_generic", **context_fields})
+    assert isinstance(await approvals.can_use_tool(name, arguments, context), PermissionResultDeny)
+    present.assert_not_awaited()
+
+
+@pytest.mark.parametrize("changed", ["input", "blocked_path", "decision_reason", "agent_id", "tool_use_id", "signal"])
+async def test_foreground_rechecks_generic_request_after_review(tmp_path, changed):
+    arguments = {"filters": [{"enabled": True}]}
+    context = ToolPermissionContext(tool_use_id="toolu_generic", decision_reason="ask", blocked_path="fixture")
+
+    async def present(request):
+        assert json.loads(request.details)["input"] == arguments
+        if changed == "input":
+            arguments["filters"][0]["enabled"] = 1  # Equal in Python but different JSON.
+        else:
+            setattr(context, changed, "changed during review")
+        return ApprovalDecision.ALLOW_ONCE
+
+    approvals = _approval.ClaudeApprovals(HOST_ID, tmp_path, present)
+    approvals.turn = object()
+    assert isinstance(await approvals.can_use_tool("mcp__fixtures__lookup", arguments, context), PermissionResultDeny)
 
 
 @pytest.mark.parametrize("action", ["Bash", "Write"])
@@ -396,12 +475,12 @@ async def test_pending_request_denies_despite_late_yes(tmp_path, monkeypatch, wi
         monkeypatch.setattr(_approval, "_TIMEOUT", 0.01)
     approvals = _approval.ClaudeApprovals(HOST_ID, tmp_path, present)
     approvals.turn = object()
-    args = {"command": "mkdir fixture"}
-    waiting = asyncio.create_task(approvals.can_use_tool("Bash", args, ToolPermissionContext(tool_use_id="waiting")))
+    args = {"skill": "fixture"}
+    waiting = asyncio.create_task(approvals.can_use_tool("Skill", args, ToolPermissionContext(tool_use_id="waiting")))
     await started.wait()
     presenter = approvals.pending
     assert isinstance(
-        await approvals.can_use_tool("Bash", args, ToolPermissionContext(tool_use_id="parallel")), PermissionResultDeny
+        await approvals.can_use_tool("Skill", args, ToolPermissionContext(tool_use_id="parallel")), PermissionResultDeny
     )
     if withdraw != "timeout":
         if withdraw == "interrupt":
