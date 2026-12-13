@@ -271,6 +271,7 @@ class Messenger:
         direct: bool = False,
         mode: str = MODE_STEER,
         images: Sequence[ImageData] = (),
+        hops: int | None = None,
     ) -> Delivered:
         """Send a message and return once the other session has taken it.
 
@@ -285,23 +286,42 @@ class Messenger:
             mode: What a busy recipient does with it: ``"steer"`` (the default) hands it to the running request,
                 ``"followup"`` waits until that request ends.
             images: Pictures to send with a ``direct`` message.
+            hops: How many sessions this answer has passed through. ``None`` reads the message the running turn
+                answers (see :attr:`answering`); a tool that knows the request it belongs to passes it explicitly.
+                Only an agent's message carries a count: a reader's starts again at none whatever this says.
 
         Raises:
             SendError: Nobody was reached, and why.
         """
-        hops = self.answering.hops if self.answering is not None and via == VIA_AGENT else 0
-        return await self.client.send(to, text, hops=hops, via=via, direct=direct, mode=mode, images=images)
+        count = self._counted(via, hops)
+        return await self.client.send(to, text, hops=count, via=via, direct=direct, mode=mode, images=images)
 
     async def send_group(
-        self, group: str, text: str, *, via: str = VIA_AGENT, mode: str = MODE_STEER
+        self,
+        group: str,
+        text: str,
+        *,
+        via: str = VIA_AGENT,
+        mode: str = MODE_STEER,
+        hops: int | None = None,
     ) -> GroupDelivered:
         """Write to a group chat this session is in; the hop count is carried on as for :meth:`send`.
 
         Raises:
             SendError: Nobody was reached, and why (``denied`` when this session is not in the group).
         """
-        hops = self.answering.hops if self.answering is not None and via == VIA_AGENT else 0
-        return await self.client.send_group(group, text, hops=hops, via=via, mode=mode)
+        count = self._counted(via, hops)
+        return await self.client.send_group(group, text, hops=count, via=via, mode=mode)
+
+    def _counted(self, via: str, hops: int | None) -> int:
+        """Return the hops this send carries: the answer's count for an agent, and none for a reader."""
+        if via != VIA_AGENT:
+            return 0
+        return hops if hops is not None else self._carried(via)
+
+    def _carried(self, via: str) -> int:
+        """Return the hops a message sent by this turn carries: the answered message's, or none."""
+        return self.answering.hops if self.answering is not None and via == VIA_AGENT else 0
 
     # -- what the client reports ------------------------------------------------------------------
     def _received(self, incoming: Incoming) -> Receipt:
