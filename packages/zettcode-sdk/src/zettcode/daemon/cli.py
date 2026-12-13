@@ -393,7 +393,10 @@ def _tree(include_history: bool, as_json: bool, current_id: str | None) -> int:
     tree = read_session_tree(current_id=current_id)
     rows = tree.all if include_history else tree.active
     if as_json:
-        print(json.dumps({"broker_error": tree.broker_error, "rows": [asdict(row) for row in rows]}, indent=2))
+        entries = [asdict(row) for row in rows]
+        for entry in entries:
+            del entry["session"]["telemetry"]  # Display metadata is not part of the existing JSON format.
+        print(json.dumps({"broker_error": tree.broker_error, "rows": entries}, indent=2))
         return EXIT_OK
     if tree.broker_error:
         print(f"{tree.broker_error}; showing local records only.", file=sys.stderr)

@@ -305,7 +305,7 @@ class ShellCommands(CommandProvider):
         """Open a read-only ancestry snapshot for the visible conversation."""
         import asyncio
 
-        from zettcode.sdk.session_tree import TreeSession, read_session_tree
+        from zettcode.sdk.session_tree import TreeSession, TreeTelemetry, read_session_tree
 
         from .widgets.session_tree import SessionTreePage
 
@@ -317,16 +317,30 @@ class ShellCommands(CommandProvider):
         if shell.native_session_visible:
             session = shell.client.session
             current_id = session.id
+            model = shell.model
             local = TreeSession(
                 session_id=current_id,
                 workspace=str(config.workspace),
                 harness=HARNESS_ZETTCODE,
                 active=not session.locked,
+                telemetry=TreeTelemetry(
+                    model=model.name if model is not None else None,
+                    effort=(shell.client.effort or None) if model is not None else None,
+                    context_tokens=shell.client.measured_context_tokens,
+                    context_window=model.context_window if model is not None else None,
+                    session_cache=shell.client.session_cache,
+                )
+                if not session.locked
+                else TreeTelemetry(),
             )
         elif (foreground := shell.foreground_session) is not None:
             current_id = foreground.id
             local = TreeSession(
-                session_id=current_id, workspace=str(foreground.workspace), harness=foreground.harness, active=True
+                session_id=current_id,
+                workspace=str(foreground.workspace),
+                harness=foreground.harness,
+                active=True,
+                telemetry=TreeTelemetry(model=foreground.model),
             )
         else:
             current_id = None  # An external draft does not yet have its own session ID.

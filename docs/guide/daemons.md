@@ -31,14 +31,21 @@ Open `/tree` in the terminal, or run `zettcode daemon tree` from the shell. **Ac
 connected sessions and this machine's running daemons across workspaces, with any offline ancestors needed to
 show how they are connected. A parent the tree cannot find is marked unknown, not inferred from a title or name.
 
-Press Tab for **All**, which adds locally indexed history, and Tab again to return to **Active**. Use ↑/↓ to move,
-←/→ or Enter to fold and unfold a branch, and Esc to close. Shift+← folds the entire selected subtree; Shift+→
-unfolds it, including historical descendants that only appear in **All**. `*` marks the current session independently
-of the cursor. `HARNESS` shows the recorded harness, or `—` when it is unknown. On narrow screens the workspace
-column can disappear, and `…` in the branch prefix means some ancestor steps were omitted.
+Use Tab or Shift+Tab to switch between **Active** and **All**, which adds locally indexed history. The summary counts
+sessions and shows how many a fold hides. Use ↑/↓ to move, ←/→ or Enter to fold and unfold a branch, and Esc to close.
+Shift+← folds the entire selected subtree; Shift+→ unfolds it, including historical descendants that only appear in
+**All**. `*` marks the current session independently of the cursor, and `…` in a branch means some ancestor steps were
+omitted.
 
-Reopen `/tree` for a new snapshot. From the shell, pass `--all` for history, `--json` for flat rows with depths and
-parent IDs, or `--current SESSION` to mark an exact ID. The shell does not guess which session is yours.
+Wider terminals have room for `STATE`, the reported `MODEL` (with effort when it fits), and `WORKSPACE`. Press `i`
+for the selected row's full session and parent IDs, workspace, harness, and any reported model and usage details.
+Esc returns to the same row. Missing values are not inferred from session names or conversation text.
+
+Reopen `/tree` for a new snapshot. If the broker roster cannot be read, the tree still shows local records and tells
+you why. Press `b` for the full broker notice if it does not fit. History without reliable liveness information is
+marked **unseen** in this view, not **offline**. From
+the shell, pass `--all` for history, `--json` for flat rows with depths and parent IDs, or `--current SESSION` to mark
+an exact ID. The shell does not guess which session is yours.
 
 An online daemon can attach a child using the same `spawn --parent-session-id` option as any other live session.
 The tree is read-only: it does not start daemons, change permissions, or show message traffic like `/hub`'s Graph.

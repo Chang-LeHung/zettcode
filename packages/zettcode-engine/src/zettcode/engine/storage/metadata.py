@@ -430,8 +430,8 @@ def read_metadata(path: Path) -> list[SessionInfo]:
     return sessions
 
 
-def indexed_sessions(root: Path) -> Iterator[tuple[str | None, str, str | None, str | None, str | None]]:
-    """Yield workspace, ID, title, conversation parent and daemon parent without opening transcripts.
+def indexed_sessions(root: Path) -> Iterator[tuple[str | None, str, str | None, SessionMetadata | None]]:
+    """Yield workspace, ID, title and any current-format metadata without opening transcripts.
 
     The old workspace log can supply a title but never a parent. Do not use the regular session
     listing here: it repairs missing metadata as a side effect.
@@ -450,13 +450,7 @@ def indexed_sessions(root: Path) -> Iterator[tuple[str | None, str, str | None, 
                 continue
             metadata = read_session_metadata(session / SESSION_METADATA_FILE, session_id)
             if metadata is not None:
-                yield (
-                    workspace,
-                    session_id,
-                    metadata.title,
-                    metadata.parent_session_id,
-                    metadata.daemon_parent_session_id,
-                )
+                yield workspace, session_id, metadata.title, metadata
                 continue
             if legacy is None:
                 try:
@@ -464,4 +458,4 @@ def indexed_sessions(root: Path) -> Iterator[tuple[str | None, str, str | None, 
                 except (OSError, ValueError):
                     legacy = {}
             if session_id in legacy:
-                yield workspace, session_id, legacy[session_id], None, None
+                yield workspace, session_id, legacy[session_id], None

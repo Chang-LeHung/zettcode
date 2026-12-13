@@ -21,9 +21,12 @@ def live_roster() -> tuple[PeerInfo, ...]:
     if note is None:
         raise RosterUnavailable("no session broker is running")
     if note.version != PROTOCOL_VERSION:
-        raise RosterUnavailable(
-            f"The session broker speaks protocol {note.version}, not {PROTOCOL_VERSION}; restart it"
+        advice = (
+            "run `zettcode broker restart` when safe"
+            if note.version < PROTOCOL_VERSION
+            else "update this ZettCode client"
         )
+        raise RosterUnavailable(f"Broker protocol {note.version} ≠ client {PROTOCOL_VERSION}; {advice}")
     try:
         response = httpx.get(
             f"http://127.0.0.1:{note.port}/sessions",

@@ -1,15 +1,18 @@
 """Exercise the tree through painted terminal frames and real keyboard input."""
 
 from zettcode.app.ui.widgets.session_tree import SessionTreePage
-from zettcode.sdk.session_tree import TreeSession, project_tree
+from zettcode.sdk.session_tree import TreeSession, TreeTelemetry, project_tree
+from zettcode.tui.core.theme import DARK, LIGHT
 from zettcode.tui.input import InputDecoder, translate
-from zettcode.tui.render import display_width
+from zettcode.tui.render import contrast, display_width
 from zettcode.tui.testing import Harness
+from zettcode.wire import SessionCache
 
 
-def _panel(sessions, *, current=None, width=80, height=15):
-    page = SessionTreePage(project_tree(sessions, current_id=current), on_cancel=lambda: None)
-    return page, Harness(page, width=width, height=height)
+def _panel(sessions, *, current=None, broker_error=None, width=80, height=15, theme=None):
+    tree = project_tree(sessions, current_id=current, broker_error=broker_error)
+    page = SessionTreePage(tree, on_cancel=lambda: None)
+    return page, Harness(page, width=width, height=height, theme=theme)
 
 
 def _session(sid, *, parent=None, active=True, **fields):
@@ -177,3 +180,134 @@ def test_tree_recursive_keys_use_validated_history_and_keep_cursor_and_viewports
     terminal.press("right")
     terminal.press("right")
     assert "Old leaf" in terminal.text()
+
+
+def test_hub_style_tabs_summary_and_selection_remain_distinct_in_both_palettes():
+    for theme in (DARK, LIGHT):
+        page, terminal = _panel(
+            [
+                _session("root", title="Parent"),
+                _session("child", parent="root", status="working", title="Marked child"),
+                _session("old", title="Earlier run", active=False),
+            ],
+            width=100,
+            current="root",
+            theme=theme,
+        )
+        frame = terminal.render()
+        assert "Session tree    Active   All" in frame.text
+        active = next(span for span in frame.styled[1] if span.text.strip() == "Active")
+        assert active.style.background == theme.accent
+        assert contrast(active.style.foreground, active.style.background) >= 4.5
+        assert "2 sessions" in frame.lines[2] and "* current" in frame.lines[2]
+        terminal.press("down")
+        frame = terminal.render()
+        index = next(i for i, line in enumerate(frame.lines) if "Marked child" in line)
+        assert any(
+            "Marked child" in span.text and span.style.background == theme.selection for span in frame.styled[index]
+        )
+        assert any(
+            "working" in span.text and span.style.foreground == theme.accent_bright for span in frame.styled[index]
+        )
+        assert "*●▾" in frame.text and "i details" in frame.lines[-1]
+        [back_tab] = InputDecoder().feed(b"\x1b[Z")
+        assert terminal.dispatch(translate(back_tab))
+        frame = terminal.render()
+        assert "3 sessions" in frame.lines[2] and "Earlier run" in frame.text
+        all_tab = next(span for span in frame.styled[1] if span.text.strip() == "All")
+        assert all_tab.style.background == theme.accent
+        terminal.press("left")  # The selected child returns to its parent.
+        terminal.press("enter")
+        assert "2 of 3 shown · 1 folded" in terminal.text()
+        assert page.list.current.current
+
+
+def test_columns_and_details_show_only_available_metadata_and_keep_cursor():
+    identity = "0194be61-95d8-7e80-9c1b-000000123456"
+    parent = "0194be61-95d8-7e80-9c1b-000000000001"
+    page, terminal = _panel(
+        [
+            _session(parent, title="Parent", harness="zettcode"),
+            _session(
+                identity,
+                parent=parent,
+                active=False,
+                title="**Literal child**",
+                name="worker",
+                workspace="/full/path/工作區",
+                kind="daemon",
+                harness="codex",
+                telemetry=TreeTelemetry(
+                    model="GPT-6.2-sol",
+                    effort="high",
+                    context_tokens=0,
+                    context_window=80_000,
+                    session_cache=SessionCache(1, 4, 1, 2),
+                ),
+            ),
+        ],
+        width=90,
+        height=23,
+    )
+    assert "MODEL" not in terminal.text()  # Only the history row reports one.
+    terminal.press("tab")
+    terminal.press("down")
+    frame = terminal.render()
+    header = next(line for line in frame.lines if "MODEL" in line)
+    child = next(line for line in frame.lines if "Literal child" in line)
+    for column, value in (("STATE", "offline"), ("MODEL", "GPT-6.2-sol · high"), ("WORKSPACE", "工作區")):
+        assert _column(header, column) == _column(child, value)
+    assert terminal.write("i")
+    details = terminal.text()
+    for value in (
+        f"Session ID: {identity}",
+        f"Parent ID: {parent}",
+        "Title: **Literal child**",
+        "Name: worker",
+        "Parent link: daemon attachment",
+        "Workspace: /full/path/工作區",
+        "Harness: codex",
+        "Effort: high",
+        "Context: 0 / 80,000 tokens",
+        "Session cache hit: 25.0% (1/2 calls measured)",
+    ):
+        assert value in details
+    terminal.resize(25, 10)
+    assert "scroll" in terminal.text()
+    terminal.press("end")
+    assert "(1/2 calls measured)" in "".join(line.strip() for line in terminal.render().lines)
+    terminal.press("escape")
+    narrow = terminal.render()
+    assert "MODEL" not in narrow.text and "WORKSPACE" not in narrow.text
+    assert all(display_width(line) == 25 for line in narrow.lines)
+    assert page.include_history and page.list.current.value.session.session_id == identity
+    terminal.press("up")
+    assert terminal.write("i")
+    assert "Model:" not in terminal.text() and "Context:" not in terminal.text()
+
+
+def test_local_only_view_explains_roster_failure_without_claiming_history_is_offline():
+    _, terminal = _panel(
+        [_session("old", active=False, title="Saved history")],
+        width=49,
+        height=12,
+        broker_error="Broker protocol 13 ≠ client 14; run `zettcode broker restart` when safe",
+    )
+    empty = terminal.text()
+    assert "Local records only" in empty and "No active sessions" in empty
+    assert "Broker protocol 13 ≠ client 14" in empty
+    assert "zettcode broker restart" in " ".join(line.strip() for line in empty.splitlines())
+    assert "i details" not in empty and not terminal.write("i")
+    terminal.press("tab")
+    all_rows = terminal.text()
+    assert "?·" in all_rows and "unseen" in all_rows and "Saved history" in all_rows
+    terminal.resize(23, 6)
+    short = terminal.text()
+    assert "Local records only" in short and "?·" in short and "b" in short.splitlines()[-1]
+    terminal.resize(80, 5)
+    assert "b broker" in terminal.render().lines[-1]
+    assert terminal.write("b")
+    assert "Broker protocol 13 ≠ client 14; run `zettcode broker restart` when safe" in terminal.text()
+    terminal.press("escape")
+    terminal.resize(80, 6)
+    assert "Saved history" in terminal.text()

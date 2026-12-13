@@ -13,9 +13,34 @@ from zettcode.daemon.state import Registry
 from zettcode.engine.storage.layout import read_workspace_owner, workspace_folders
 from zettcode.engine.storage.metadata import indexed_sessions
 from zettcode.paths import DEFAULT_STORE
+from zettcode.wire import SessionCache
 
 from .external_history import ExternalHistory
 from .live_roster import RosterUnavailable, live_roster
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class TreeTelemetry:
+    """Optional display metadata, as reported or saved by a source, not inferred from the tree."""
+
+    model: str | None = None
+    effort: str | None = None
+    context_tokens: int | None = None
+    context_window: int | None = None
+    session_cache: SessionCache | None = None
+
+    def fill(self, other: TreeTelemetry) -> TreeTelemetry:
+        """Prefer the first source; don't pair its model with another model's level or context."""
+        if self.model and other.model and self.model != other.model:
+            return self
+        context = self if self.context_tokens is not None or self.context_window is not None else other
+        return TreeTelemetry(
+            model=self.model or other.model,
+            effort=self.effort or other.effort,
+            context_tokens=context.context_tokens,
+            context_window=context.context_window,
+            session_cache=self.session_cache if self.session_cache is not None else other.session_cache,
+        )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -34,6 +59,7 @@ class TreeSession:
     daemon_parent_session_id: str | None = None
     # Roster workspaces are sanitized display strings rather than exact paths.
     workspace_is_display: bool = False
+    telemetry: TreeTelemetry = TreeTelemetry()
 
 
 @dataclass(frozen=True, slots=True)
@@ -126,6 +152,9 @@ def project_tree(
                 if previous.active == session.active
                 else (previous.status if previous.active else session.status),
                 active=previous.active or session.active,
+                telemetry=previous.telemetry.fill(session.telemetry)
+                if previous.active == session.active
+                else (previous.telemetry if previous.active else session.telemetry),
             )
 
     parents: dict[str, str] = {}
@@ -207,6 +236,12 @@ def _peers(roster: Iterable[PeerInfo]) -> Iterator[TreeSession]:
             kind=peer.kind,
             status=peer.status,
             active=True,
+            telemetry=TreeTelemetry(
+                model=peer.model,
+                context_tokens=peer.context_tokens,
+                context_window=peer.context_window,
+                session_cache=peer.session_cache,
+            ),
         )
 
 
@@ -225,18 +260,32 @@ def _daemons(registry: Registry) -> Iterator[TreeSession]:
             status=record.status,
             active=record.alive,
             daemon_parent_session_id=state.parent_session_id if state else None,
+            telemetry=TreeTelemetry(
+                model=state.model,
+                effort=state.effort,
+                context_tokens=state.context_tokens,
+                context_window=state.context_window,
+                session_cache=state.session_cache,
+            )
+            if state
+            else TreeTelemetry(),
         )
 
 
-def _history(store: Path, registry: Registry) -> Iterator[TreeSession]:
-    for workspace, sid, title, parent, attachment in indexed_sessions(store):
+def _history(store: Path, registry: Registry, local: TreeSession | None) -> Iterator[TreeSession]:
+    for workspace, sid, title, metadata in indexed_sessions(store):
+        attachment = metadata.daemon_parent_session_id if metadata is not None else None
         yield TreeSession(
             session_id=sid,
             title=title,
             workspace=workspace,
-            parent_session_id=parent,
+            parent_session_id=metadata.parent_session_id if metadata is not None else None,
             daemon_parent_session_id=attachment,
             kind="daemon" if attachment is not None else None,
+            # Saved context is revision-sensitive; don't read the transcript to verify it for this tree.
+            telemetry=TreeTelemetry(model=metadata.model, effort=metadata.effort, session_cache=metadata.session_cache)
+            if metadata is not None
+            else TreeTelemetry(),
         )
     for folder in workspace_folders(registry.root / "external-history"):
         workspace = read_workspace_owner(folder)
@@ -246,12 +295,31 @@ def _history(store: Path, registry: Registry) -> Iterator[TreeSession]:
                 continue
             summary = ExternalHistory(directory / "events.jsonl").summary(sid)
             if summary is not None:
+                model = summary.model if isinstance(summary.model, str) else None
+                # This index is also the live foreground binding's source of confirmed effort. Only promote the
+                # exact binding backed by the local observation; ordinary saved telemetry stays offline.
+                current_binding = (
+                    summary.foreground
+                    and local is not None
+                    and local.active
+                    and sid == local.session_id
+                    and workspace is not None
+                    and workspace == local.workspace
+                    and summary.harness == local.harness
+                    and model is not None
+                    and model == local.telemetry.model
+                )
                 yield TreeSession(
                     session_id=sid,
                     workspace=workspace,
                     harness=summary.harness,
                     kind=None if summary.foreground else "daemon",
+                    active=current_binding,
                     daemon_parent_session_id=summary.parent_session_id,
+                    telemetry=TreeTelemetry(
+                        model=model,
+                        effort=summary.effort if isinstance(summary.effort, str) else None,
+                    ),
                 )
 
 
@@ -271,7 +339,7 @@ def read_session_tree(
         roster = ()
         broker_error = str(error)
     return project_tree(
-        (*_peers(roster), *_daemons(registry), *(() if local is None else (local,)), *_history(store, registry)),
+        (*_peers(roster), *_daemons(registry), *(() if local is None else (local,)), *_history(store, registry, local)),
         current_id=current_id,
         broker_error=broker_error,
     )
