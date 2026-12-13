@@ -9,6 +9,7 @@ from collections.abc import Sequence
 from pathlib import Path
 from threading import Lock
 
+from zettcode.engine.storage.index_io import BINARY_READ_FLAGS, file_stamp, same_open_file
 from zettcode.wire import BranchCache
 
 # This is an optional Hub reading, not a reason to load an unbounded conversation into memory.
@@ -18,10 +19,6 @@ MAX_ROWS = 512
 _Stamp = tuple[int, int, int, int, int]
 _Target = tuple[str, str]  # (workspace, exact session ID)
 _Folder = tuple[Path, os.stat_result]
-
-
-def _stamp(info: os.stat_result) -> _Stamp:
-    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns, info.st_size
 
 
 class BranchCacheReader:
@@ -87,16 +84,16 @@ class BranchCacheReader:
             if location is None:
                 return None, remaining
             folder, verified = location
-            if _stamp(folder.lstat()) != _stamp(verified):
+            if file_stamp(folder.lstat()) != file_stamp(verified):
                 return None, remaining
             directory = folder / session_id
             if directory.is_symlink():
                 return None, remaining
             path = directory / STORE_FILE
             info = path.lstat()
-            if not stat.S_ISREG(info.st_mode) or _stamp(folder.lstat()) != _stamp(verified):
+            if not stat.S_ISREG(info.st_mode) or file_stamp(folder.lstat()) != file_stamp(verified):
                 return None, remaining
-            stamp = _stamp(info)
+            stamp = file_stamp(info)
             cached = self._found.get(path)
             if cached is not None and cached[0] == stamp:
                 self._found.move_to_end(path)
@@ -104,14 +101,18 @@ class BranchCacheReader:
             size = info.st_size
             if size > MAX_FILE_BYTES or size > remaining:
                 return None, remaining
-            # Non-blocking prevents a file replaced with a named pipe racing the lstat from hanging the Hub.
-            flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
-            with os.fdopen(os.open(path, flags), "rb") as handle:
-                if _stamp(os.fstat(handle.fileno())) != stamp:
+            with os.fdopen(os.open(path, BINARY_READ_FLAGS), "rb") as handle:
+                opened = os.fstat(handle.fileno())
+                if not same_open_file(info, opened):
                     return None, remaining
                 remaining -= size
                 data = handle.read(size)
-                if len(data) != size or _stamp(path.lstat()) != stamp or _stamp(folder.lstat()) != _stamp(verified):
+                if (
+                    len(data) != size
+                    or file_stamp(os.fstat(handle.fileno())) != file_stamp(opened)
+                    or file_stamp(path.lstat()) != stamp
+                    or file_stamp(folder.lstat()) != file_stamp(verified)
+                ):
                     return None, remaining
         except (OSError, ValueError, RuntimeError):
             return None, remaining

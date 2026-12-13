@@ -2458,8 +2458,9 @@ def test_daemon_usage_prefers_reports_and_skips_external_short_and_excess_lookup
 
 
 @pytest.mark.parametrize("external_in_same_workspace", [False, True])
+@pytest.mark.parametrize("windows_stat", [False, True], ids=["native-stat", "windows-stat"])
 async def test_legacy_branch_cache_matches_the_statusline_after_resume_and_rewind(
-    tmp_path, monkeypatch, external_in_same_workspace
+    tmp_path, monkeypatch, external_in_same_workspace, windows_stat
 ):
     from zett_agent.messages import AssistantMessage, UserMessage
     from zett_agent.model import ModelUsage
@@ -2484,6 +2485,29 @@ async def test_legacy_branch_cache_matches_the_statusline_after_resume_and_rewin
     metadata = store.session_dir(session_id) / SESSION_METADATA_FILE
     metadata.unlink()  # A pre-index native conversation, not a #453 tally.
     transcript = store.session_path(session_id)
+    if windows_stat:
+        import os
+
+        from zettcode.engine.storage import index_io
+
+        original_fstat = os.fstat
+        identity = os.stat(transcript)
+
+        def windows_fstat(fd):
+            result = original_fstat(fd)
+            if not os.path.samestat(identity, result):
+                return result
+            # CPython 3.14+ returns change time on the fd but creation time by path on Windows.
+            fields = list(result)
+            fields[9] += 1
+            return os.stat_result(
+                fields, {"st_mtime_ns": result.st_mtime_ns, "st_ctime_ns": result.st_ctime_ns + 1_000_000_000}
+            )
+
+        monkeypatch.setattr(index_io, "_WINDOWS", True)
+        monkeypatch.setattr(os, "fstat", windows_fstat)
+        crlf = transcript.read_bytes().replace(b"\r\n", b"\n").replace(b"\n", b"\r\n")
+        transcript.write_bytes(crlf)
     original = transcript.read_bytes()
     unrelated_workspace = config.workspace if external_in_same_workspace else tmp_path / "other-workspace"
     foreign = _daemon_info(session_id, "dead", str(unrelated_workspace), "unrelated")

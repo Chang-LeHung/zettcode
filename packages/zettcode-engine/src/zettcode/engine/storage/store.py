@@ -61,6 +61,7 @@ from zettcode.engine.service_contracts import SessionStoreService, UsageLedgerSe
 from zettcode.wire import BranchCache, SessionCache
 
 from ..dialogue.side import ORIGIN, READER, SIDE, WATCHED, is_side, is_watched_side
+from .index_io import BINARY_READ_FLAGS, file_stamp, same_open_file
 from .layout import claim_workspace, open_workspace
 from .ledger import Ledger, LedgerReader, SessionStats
 from .locks import prune_empty
@@ -1248,7 +1249,7 @@ class SessionPersistenceMixin:
             info = path.lstat()
             if not stat.S_ISREG(info.st_mode):
                 return None
-            stamp = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+            stamp = file_stamp(info)
             with self._cache_lock:
                 cached = self._listing_headers.get(session_id)
             if cached is not None and cached[0] == stamp:
@@ -1257,11 +1258,13 @@ class SessionPersistenceMixin:
                 budget.limited = True
                 return None
             budget.headers -= 1
-            flags = os.O_RDONLY | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOFOLLOW", 0)
-            with os.fdopen(os.open(path, flags), "rb") as handle:
-                if os.fstat(handle.fileno()) != info:
+            with os.fdopen(os.open(path, BINARY_READ_FLAGS), "rb") as handle:
+                opened = os.fstat(handle.fileno())
+                if not same_open_file(info, opened):
                     return None
                 line = handle.readline(_LISTING_HEADER_BYTES)
+                if file_stamp(os.fstat(handle.fileno())) != file_stamp(opened) or file_stamp(path.lstat()) != stamp:
+                    return None
             record = LINES.validate_json(line) if len(line) < _LISTING_HEADER_BYTES else None
             header = record if isinstance(record, SessionLine) and record.session_id == session_id else None
         except OSError:
