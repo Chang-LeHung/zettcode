@@ -40,8 +40,8 @@ ENGINE = ROOT / "packages" / "zettcode-engine" / "src" / "zettcode"
 #: One piece of evidence in ``docs/internal/invariants.md``: a test file and,
 #: within the same row, the bare names that follow it.
 CITATION = re.compile(r"`([^`]+)`")
-PREFIXED = re.compile(r"(test_[a-z_]+)\.py::([A-Za-z_][A-Za-z0-9_]*)")
-BARE = re.compile(r"test_[a-z_]+")
+PREFIXED = re.compile(r"(test_[a-z0-9_]+)\.py::([A-Za-z_][A-Za-z0-9_]*)")
+BARE = re.compile(r"test_[a-z0-9_]+")
 
 
 def test_every_invariant_has_one_id_of_its_own():
