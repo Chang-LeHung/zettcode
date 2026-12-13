@@ -268,7 +268,7 @@ def test_columns_and_details_show_only_available_metadata_and_keep_cursor():
         "worker",
         "daemon attachment",
         "/full/path/工作區",
-        "Codex (read-only)",
+        "Codex",
         "high",
         "0 / 80,000 tokens",
         "25.0% (1/2 calls measured)",
