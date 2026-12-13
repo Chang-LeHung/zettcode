@@ -116,6 +116,132 @@ def command_items():
     return [succeeded, failed, declined, {**late, "status": "failed"}, no_output, nonzero, running]
 
 
+def command_item(item_id, command, status, *, exit_code=None, output=None):
+    item = {"type": "commandExecution", "id": item_id, "command": command,
+            "cwd": str(Path(cwd) / "subdir"), "commandActions": []}
+    if status is not None:
+        item["status"] = status
+    if exit_code is not None:
+        item["exitCode"] = exit_code
+    if output is not None:
+        item["aggregatedOutput"] = output
+    return item
+
+
+def notify_item(phase, item):
+    emit({"method": "item/" + phase, "params": {"threadId": thread_id, "turnId": turn_id,
+          phase + "AtMs": 0, "item": item}})
+
+
+def raw_item(item):
+    emit({"method": "rawResponseItem/completed", "params": {"threadId": thread_id, "turnId": turn_id, "item": item}})
+
+
+def raw_exec(call_id, command, output, *, item_id=None, workdir=None):
+    arguments = {"cmd": command}
+    if workdir is not None:
+        arguments["workdir"] = workdir
+    raw_item({"type": "function_call", "call_id": call_id, "name": "exec_command",
+              "arguments": json.dumps(arguments)})
+    if item_id is not None:
+        started = command_item(item_id, command, "inProgress")
+        succeeded = {**started, "status": "completed", "exitCode": 0, "aggregatedOutput": "sample\\n"}
+        notify_item("started", started)
+        notify_item("completed", succeeded)
+    raw_item({"type": "function_call_output", "call_id": call_id, "output": output})
+
+
+def reviewer_pairing_case():
+    # raw A, then a distinct native B with the same command, then raw B. Exact IDs must win.
+    raw_item({"type": "function_call", "call_id": "call-A", "name": "exec_command",
+              "arguments": json.dumps({"cmd": "cat sample.txt"})})
+    b_started = command_item("call-B", "cat sample.txt", "inProgress")
+    b_failed = {**b_started, "status": "failed", "exitCode": 1, "aggregatedOutput": "B failed\\n"}
+    notify_item("started", b_started)
+    notify_item("completed", b_failed)
+    raw_item({"type": "function_call", "call_id": "call-B", "name": "exec_command",
+              "arguments": json.dumps({"cmd": "cat sample.txt"})})
+    raw_item({"type": "function_call_output", "call_id": "call-B",
+              "output": "Chunk ID: b\\nWall time: 0.0 seconds\\nProcess exited with code 1\\n"
+                        "Original token count: 2\\nOutput:\\nB failed\\n"})
+    raw_item({"type": "function_call_output", "call_id": "call-A",
+              "output": "Chunk ID: a\\nWall time: 0.0 seconds\\nProcess exited with code 0\\n"
+                        "Original token count: 2\\nOutput:\\nA ok\\n"})
+
+
+def exec_command_items():
+    if mode == "exec-command":
+        raw_exec("call-1", "cat sample.txt", "Chunk ID: 1\\nWall time: 0.0 seconds\\n"
+                 "Process exited with code 0\\nOriginal token count: 1\\nOutput:\\nsample\\n")
+    elif mode == "exec-command-output":
+        raw_exec("call-1", "printf sample", "Chunk ID: abc\\nWall time: 0.05 seconds\\n"
+                 "Process exited with code 7\\nFinal output:\\nsample\\n", workdir=str(Path(cwd) / "subdir"))
+    elif mode == "exec-command-dedupe":
+        raw_exec("call-1", "cat sample.txt", "Chunk ID: 1\\nWall time: 0.0 seconds\\n"
+                 "Process exited with code 0\\nOriginal token count: 1\\nOutput:\\nsample\\n", item_id="call-1")
+    elif mode == "exec-command-dedupe-native-first":
+        started = command_item("call-1", "cat sample.txt", "inProgress")
+        succeeded = {**started, "status": "completed", "exitCode": 0, "aggregatedOutput": "sample\\n"}
+        notify_item("started", started)
+        notify_item("completed", succeeded)
+        raw_item({"type": "function_call", "call_id": "call-1", "name": "exec_command",
+                  "arguments": json.dumps({"cmd": "cat sample.txt"})})
+        raw_item({"type": "function_call_output", "call_id": "call-1",
+                  "output": "Chunk ID: 1\\nWall time: 0.0 seconds\\nProcess exited with code 0\\n"
+                            "Original token count: 1\\nOutput:\\nsample\\n"})
+    elif mode == "exec-command-dedupe-alias":
+        raw_exec("model-call-1", "cat sample.txt", "Chunk ID: 1\\nWall time: 0.0 seconds\\n"
+                 "Process exited with code 0\\nOriginal token count: 1\\nOutput:\\nsample\\n",
+                 item_id="vendor-call-1")
+    elif mode == "exec-command-refused":
+        raw_exec("call-1", "cat /root/secret", "Chunk ID: abc\\nWall time: 0.0 seconds\\n"
+                 "Process exited with code 1\\nOriginal token count: 9\\nOutput:\\n"
+                 "cat: /root/secret: Operation not permitted\\n")
+    elif mode == "exec-command-aborted":
+        raw_exec("call-1", "sleep 30", "Wall time: 5.5 seconds\\naborted by user")
+    elif mode == "exec-command-repeated":
+        raw_exec("call-1", "cat sample.txt", "Chunk ID: 1\\nWall time: 0.0 seconds\\n"
+                 "Process exited with code 0\\nOutput:\\nsample\\n")
+        raw_exec("call-2", "cat sample.txt", "Chunk ID: 2\\nWall time: 0.0 seconds\\n"
+                 "Process exited with code 0\\nOutput:\\nsample\\n")
+    elif mode == "exec-command-long-number":
+        raw_exec("call-1", "cat sample.txt", "Chunk ID: abc\\nWall time: 0.0 seconds\\n"
+                 "Process exited with code 0\\nOriginal token count: 1\\nOutput:\\n"
+                 "Exit code: " + "9" * 5000 + "\\n")
+        raw_exec("call-2", "cat sample.txt", "Chunk ID: def\\nWall time: 0.0 seconds\\n"
+                 "Process exited with code " + "9" * 5000 + "\\nOutput:\\nok\\n")
+    elif mode == "exec-command-windows-exit":
+        raw_exec("call-1", "crash", "Chunk ID: win\\nWall time: 0.0 seconds\\n"
+                 "Process exited with code -1073741819\\nOriginal token count: 1\\nOutput:\\ncrash\\n")
+    elif mode == "exec-command-negative-zero":
+        raw_exec("call-1", "true", "Chunk ID: zero\\nWall time: 0.0 seconds\\n"
+                 "Process exited with code -0\\nOutput:\\n")
+    elif mode == "exec-command-stdout-lookalike":
+        raw_exec("call-1", "poll", "Chunk ID: abc\\nWall time: 0.1 seconds\\n"
+                 "Process running with session ID 7\\nOutput:\\nExit code: 1\\n")
+    elif mode == "exec-command-bare-stdout":
+        raw_exec("call-1", "cat sample.txt", "Process exited with code 1\\nthis is stdout\\n")
+    elif mode == "exec-command-output-before-call":
+        raw_item({"type": "function_call_output", "call_id": "call-1",
+                  "output": "Chunk ID: abc\\nWall time: 0.0 seconds\\nProcess exited with code 0\\n"
+                            "Output:\\nsample\\n"})
+        raw_item({"type": "function_call", "call_id": "call-1", "name": "exec_command",
+                  "arguments": json.dumps({"cmd": "cat sample.txt"})})
+    elif mode == "exec-command-reviewer":
+        reviewer_pairing_case()
+    elif mode == "exec-command-ordered":
+        raw_exec("call-1", "cat sample.txt", "Chunk ID: 1\\nWall time: 0.0 seconds\\n"
+                 "Process exited with code 0\\nOutput:\\nsample\\n")
+        emit({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id,
+              "completedAtMs": 0, "item": {"id": "message-2", "type": "agentMessage", "text": "after"}}})
+    elif mode == "exec-command-failed-turn":
+        raw_exec("call-1", "cat sample.txt", "Chunk ID: abc\\nWall time: 0.0 seconds\\n"
+                 "Process exited with code 1\\nOriginal token count: 1\\nOutput:\\noops\\n")
+    elif mode == "exec-command-interrupt":
+        raw_item({"type": "function_call", "call_id": "call-1", "name": "exec_command",
+                  "arguments": json.dumps({"cmd": "cat sample.txt"})})
+
+
 def check_interaction():
     interaction_id = 100 + turn_number
     params = {"threadId": thread_id, "turnId": turn_id, "itemId": "interaction-item"}
@@ -210,7 +336,7 @@ for line in sys.stdin:
     params = request.get("params", {})
     method = request["method"]
     if method == "initialize":
-        assert params["capabilities"] == {"experimentalApi": mode.startswith("tools-") or plan or resuming}
+        assert params["capabilities"] == {"experimentalApi": True}
         reply({"userAgent": "codex/0.174.0"})
     elif method == "initialized":
         pass
@@ -272,7 +398,9 @@ for line in sys.stdin:
                     "model": "opening-model", "developerInstructions": "extra instructions"}
         if resuming:
             expected["threadId"] = thread_id
-        elif mode.startswith("tools-"):
+        else:
+            expected["experimentalRawEvents"] = True
+        if mode.startswith("tools-") and not resuming:
             expected["dynamicTools"] = [{"type": "function", "name": name, "description": "test",
                 "inputSchema": {"type": "object", "additionalProperties": False}}
                 for name in ("list_sessions", "list_groups", "send_message")]
@@ -368,6 +496,17 @@ for line in sys.stdin:
             emit({"method": "error", "params": {"threadId": thread_id, "turnId": turn_id, "willRetry": False,
                  "error": {"message": "synthetic failure"}}})
             completed("completed")
+        elif mode in ("exec-command", "exec-command-output", "exec-command-dedupe", "exec-command-dedupe-alias",
+                      "exec-command-dedupe-native-first", "exec-command-refused", "exec-command-aborted",
+                      "exec-command-repeated", "exec-command-long-number", "exec-command-windows-exit",
+                      "exec-command-negative-zero", "exec-command-stdout-lookalike",
+                      "exec-command-bare-stdout", "exec-command-output-before-call", "exec-command-reviewer",
+                      "exec-command-ordered", "exec-command-failed-turn", "exec-command-interrupt"):
+            exec_command_items()
+            if mode == "exec-command-failed-turn":
+                completed("failed")
+            elif mode != "exec-command-interrupt":
+                completed("completed")
         elif mode in ("command-items", "command-failed-turn", "tools-commands"):
             completed("failed" if mode == "command-failed-turn" else "completed", items=command_items())
         elif mode in ("telemetry", "telemetry-overflow", "telemetry-resume", "plan-effort-resume"):
@@ -405,7 +544,7 @@ for line in sys.stdin:
         elif mode != "resume":
             completed("completed")
     elif method == "turn/interrupt":
-        assert mode in ("resume", "review-interrupt") and params == {"threadId": thread_id, "turnId": turn_id}, request
+        assert mode in ("resume", "review-interrupt", "exec-command-interrupt") and params == {"threadId": thread_id, "turnId": turn_id}, request
         completed("interrupted")
         reply({})
     else:
@@ -754,6 +893,262 @@ async def test_native_command_items_are_observed_once_without_dispatch(opening, 
     else:
         expected.append(TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model")))
     assert events == expected
+
+
+async def _turn_events(mode, opening):
+    async def exercise():
+        async with _FakeServerHarness(mode).open(opening) as conversation:
+            return [event async for event in conversation.turn(Prompt("mock prompt"))]
+
+    return await asyncio.wait_for(exercise(), 10)
+
+
+async def test_raw_exec_command_only_projects_one_call_and_outcome(opening):
+    events = await _turn_events("exec-command", opening)
+    call_id = "codex:commandExecution:call-1"
+    assert events == [
+        AssistantText("mock answer"),
+        ToolCall(call_id, "commandExecution", {"command": "cat sample.txt", "cwd": str(opening.workspace.resolve())}),
+        ToolOutcome(
+            call_id,
+            "Chunk ID: 1\nWall time: 0.0 seconds\nProcess exited with code 0\n"
+            "Original token count: 1\nOutput:\nsample\n",
+        ),
+        TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model")),
+    ]
+
+
+async def test_raw_exec_command_preserves_output_and_exit_status(opening):
+    events = await _turn_events("exec-command-output", opening)
+    call_id = "codex:commandExecution:call-1"
+    assert events[1] == ToolCall(
+        call_id,
+        "commandExecution",
+        {"command": "printf sample", "cwd": str(opening.workspace.resolve() / "subdir")},
+    )
+    assert events[2] == ToolOutcome(
+        call_id,
+        "Chunk ID: abc\nWall time: 0.05 seconds\nProcess exited with code 7\nFinal output:\nsample\n",
+        error=True,
+    )
+    assert events[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
+
+
+async def test_raw_exec_sandbox_refusal_is_a_failed_row(opening):
+    events = await _turn_events("exec-command-refused", opening)
+    call_id = "codex:commandExecution:call-1"
+    assert events[1] == ToolCall(
+        call_id, "commandExecution", {"command": "cat /root/secret", "cwd": str(opening.workspace.resolve())}
+    )
+    assert events[2] == ToolOutcome(
+        call_id,
+        "Chunk ID: abc\nWall time: 0.0 seconds\nProcess exited with code 1\n"
+        "Original token count: 9\nOutput:\ncat: /root/secret: Operation not permitted\n",
+        error=True,
+    )
+    assert events[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
+
+
+async def test_raw_exec_abort_without_exit_code_is_a_failed_row(opening):
+    events = await _turn_events("exec-command-aborted", opening)
+    call_id = "codex:commandExecution:call-1"
+    assert events[2] == ToolOutcome(call_id, "Wall time: 5.5 seconds\naborted by user", error=True)
+    assert events[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
+
+
+async def test_raw_exec_exit_lookalikes_never_raise(opening):
+    events = await _turn_events("exec-command-long-number", opening)
+    outcomes = [event for event in events if isinstance(event, ToolOutcome)]
+    assert [outcome.call_id for outcome in outcomes] == [
+        "codex:commandExecution:call-1",
+        "codex:commandExecution:call-2",
+    ]
+    assert outcomes[0].error is False  # The header says 0; the long lookalike is stdout.
+    assert outcomes[1].error is True  # A long nonzero header still classifies without int().
+    assert "Exit code: " + "9" * 5000 in (outcomes[0].text or "")
+    assert "Process exited with code " + "9" * 5000 in (outcomes[1].text or "")
+    assert events[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
+
+
+async def test_raw_exec_windows_exit_code_is_a_failed_row(opening):
+    events = await _turn_events("exec-command-windows-exit", opening)
+    outcome = events[2]
+    assert isinstance(outcome, ToolOutcome)
+    assert outcome.error is True
+    assert "Process exited with code -1073741819" in (outcome.text or "")
+    assert events[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
+
+
+async def test_raw_exec_negative_zero_exit_is_success(opening):
+    events = await _turn_events("exec-command-negative-zero", opening)
+    outcome = events[2]
+    assert isinstance(outcome, ToolOutcome)
+    assert outcome.error is False
+    assert events[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
+
+
+async def test_raw_exec_stdout_exit_lookalike_is_not_a_failure(opening):
+    events = await _turn_events("exec-command-stdout-lookalike", opening)
+    outcome = events[2]
+    assert isinstance(outcome, ToolOutcome)
+    assert outcome.error is False
+    assert "Exit code: 1" in (outcome.text or "")
+    assert events[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
+
+
+async def test_raw_exec_bare_stdout_is_not_a_status_header(opening):
+    events = await _turn_events("exec-command-bare-stdout", opening)
+    outcome = events[2]
+    assert isinstance(outcome, ToolOutcome)
+    assert outcome.error is False
+    assert (outcome.text or "").startswith("Process exited with code 1\nthis is stdout")
+    assert events[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
+
+
+async def test_raw_exec_output_before_call_is_buffered_by_exact_id(opening):
+    events = await _turn_events("exec-command-output-before-call", opening)
+    call_id = "codex:commandExecution:call-1"
+    assert [type(event) for event in events] == [AssistantText, ToolCall, ToolOutcome, TurnEnd]
+    assert events[1] == ToolCall(
+        call_id, "commandExecution", {"command": "cat sample.txt", "cwd": str(opening.workspace.resolve())}
+    )
+    assert events[2] == ToolOutcome(
+        call_id,
+        "Chunk ID: abc\nWall time: 0.0 seconds\nProcess exited with code 0\nOutput:\nsample\n",
+    )
+
+
+async def test_raw_and_native_exact_ids_are_deduped(opening):
+    events = await _turn_events("exec-command-dedupe", opening)
+    call_id = "codex:commandExecution:call-1"
+    assert events == [
+        AssistantText("mock answer"),
+        ToolCall(call_id, "commandExecution", {"command": "cat sample.txt", "cwd": str(opening.workspace.resolve())}),
+        ToolOutcome(call_id, "sample\n"),
+        TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model")),
+    ]
+
+
+async def test_native_then_raw_exact_id_does_not_duplicate(opening):
+    events = await _turn_events("exec-command-dedupe-native-first", opening)
+    call_id = "codex:commandExecution:call-1"
+    assert events == [
+        AssistantText("mock answer"),
+        ToolCall(
+            call_id,
+            "commandExecution",
+            {"command": "cat sample.txt", "cwd": str(opening.workspace.resolve() / "subdir")},
+        ),
+        ToolOutcome(call_id, "sample\n"),
+        TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model")),
+    ]
+
+
+async def test_distinct_command_ids_keep_distinct_rows(opening):
+    events = await _turn_events("exec-command-dedupe-alias", opening)
+    model_id = "codex:commandExecution:model-call-1"
+    vendor_id = "codex:commandExecution:vendor-call-1"
+    assert events == [
+        AssistantText("mock answer"),
+        ToolCall(
+            model_id,
+            "commandExecution",
+            {"command": "cat sample.txt", "cwd": str(opening.workspace.resolve())},
+        ),
+        ToolCall(
+            vendor_id,
+            "commandExecution",
+            {"command": "cat sample.txt", "cwd": str(opening.workspace.resolve() / "subdir")},
+        ),
+        ToolOutcome(vendor_id, "sample\n"),
+        ToolOutcome(
+            model_id,
+            "Chunk ID: 1\nWall time: 0.0 seconds\nProcess exited with code 0\n"
+            "Original token count: 1\nOutput:\nsample\n",
+        ),
+        TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model")),
+    ]
+
+
+async def test_exact_ids_never_cross_between_same_command_calls(opening):
+    # Reviewer regression: raw A, native B, raw B must never attach B's failure to A.
+    events = await _turn_events("exec-command-reviewer", opening)
+    a_id = "codex:commandExecution:call-A"
+    b_id = "codex:commandExecution:call-B"
+    calls = [event for event in events if isinstance(event, ToolCall)]
+    outcomes = {event.call_id: event for event in events if isinstance(event, ToolOutcome)}
+    assert [call.call_id for call in calls] == [a_id, b_id]
+    assert outcomes[a_id] == ToolOutcome(
+        a_id,
+        "Chunk ID: a\nWall time: 0.0 seconds\nProcess exited with code 0\nOriginal token count: 2\nOutput:\nA ok\n",
+    )
+    assert outcomes[b_id] == ToolOutcome(b_id, "B failed\n", error=True)
+    assert events[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
+
+
+async def test_raw_exec_repeats_keep_distinct_rows(opening):
+    events = await _turn_events("exec-command-repeated", opening)
+    calls = [event for event in events if isinstance(event, ToolCall)]
+    outcomes = [event for event in events if isinstance(event, ToolOutcome)]
+    assert [call.call_id for call in calls] == [
+        "codex:commandExecution:call-1",
+        "codex:commandExecution:call-2",
+    ]
+    assert [outcome.call_id for outcome in outcomes] == [
+        "codex:commandExecution:call-1",
+        "codex:commandExecution:call-2",
+    ]
+    assert events[-1] == TurnEnd("mock answer", telemetry=TurnTelemetry("opening-model"))
+
+
+async def test_raw_exec_rows_keep_assistant_text_order(opening):
+    events = await _turn_events("exec-command-ordered", opening)
+    call_id = "codex:commandExecution:call-1"
+    assert [type(event) for event in events] == [AssistantText, ToolCall, ToolOutcome, AssistantText, TurnEnd]
+    assert events[0] == AssistantText("mock answer")
+    assert events[2] == ToolOutcome(
+        call_id,
+        "Chunk ID: 1\nWall time: 0.0 seconds\nProcess exited with code 0\nOutput:\nsample\n",
+    )
+    assert events[3] == AssistantText("after")
+    assert events[-1] == TurnEnd("mock answerafter", telemetry=TurnTelemetry("opening-model"))
+
+
+async def test_raw_exec_call_before_interrupt_has_no_outcome(opening):
+    async def exercise():
+        async with _FakeServerHarness("exec-command-interrupt").open(opening) as conversation:
+            events = []
+            async for event in conversation.turn(Prompt("mock prompt")):
+                events.append(event)
+                if isinstance(event, AssistantText):
+                    await conversation.interrupt()
+            return events
+
+    events = await asyncio.wait_for(exercise(), 10)
+    assert events == [
+        AssistantText("mock answer"),
+        ToolCall(
+            "codex:commandExecution:call-1",
+            "commandExecution",
+            {"command": "cat sample.txt", "cwd": str(opening.workspace.resolve())},
+        ),
+        TurnEnd("mock answer", interrupted=True),
+    ]
+
+
+async def test_raw_exec_rows_precede_a_failed_terminal(opening):
+    events = await _turn_events("exec-command-failed-turn", opening)
+    call_id = "codex:commandExecution:call-1"
+    assert events[1:3] == [
+        ToolCall(call_id, "commandExecution", {"command": "cat sample.txt", "cwd": str(opening.workspace.resolve())}),
+        ToolOutcome(
+            call_id,
+            "Chunk ID: abc\nWall time: 0.0 seconds\nProcess exited with code 1\n"
+            "Original token count: 1\nOutput:\noops\n",
+            error=True,
+        ),
+    ]
+    assert events[-1] == TurnEnd(error="Codex reported a failed turn", error_kind="unknown", conversation_closed=True)
 
 
 @pytest.mark.parametrize(
