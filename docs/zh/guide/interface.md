@@ -178,9 +178,9 @@ zettcode inbox post '评审时间' '**哪个时段合适？**' --markdown --opti
 ### 外部 harness 审批 {#external-harness-approvals}
 
 `/permission` 只控制 ZettCode 自己的 shell 工具，不控制这个面板。交互式 Claude Code 沿用自己的工具集和默认权限模式。
-Claude 已经许可的操作（包括其自身设置允许的操作）可以直接执行，ZettCode 不会再问。Claude 为顶层工具调用请求审批时，面板会显示工具名和完整入参；
+Claude 已经许可的操作（包括其自身设置允许的操作）可以直接执行，ZettCode 不会再问。Claude 为工具调用请求审批时，面板会显示工具名和完整入参；
 这也适用于技能、MCP 工具和启动子代理的请求。如果 Claude 提供了审批原因或受阻路径，面板也会显示。批准启动子代理不等于批准它之后的工具调用；
-子代理内部仍需审批的工具请求会被拒绝。
+子代理内部的审批请求会单独显示为 `Subagent: <tool>` 并在范围中标明 `agent_id`，需要逐项批准。
 
 `Read`、`Edit` 和 `Write` 的审批仍限于工作区。`Bash` 面板会显示完整命令，但不显示实际工作目录或沙箱状态；要求在后台运行或显式禁用沙箱的请求会被拒绝。
 如果请求无法完整展示，或没有可用的审批面板，ZettCode 会拒绝请求，不会转交给 Claude 的原生审批提示。

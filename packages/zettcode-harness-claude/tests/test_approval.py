@@ -278,7 +278,9 @@ async def test_malformed_or_unsupported_scoped_requests_do_not_reach_the_present
         None,
         ToolPermissionContext(),
         ToolPermissionContext(tool_use_id="\x00"),
-        ToolPermissionContext(tool_use_id="subagent", agent_id="child"),
+        ToolPermissionContext(tool_use_id="subagent-empty", agent_id=""),
+        ToolPermissionContext(tool_use_id="subagent-blank", agent_id="   "),
+        ToolPermissionContext(tool_use_id="subagent-nul", agent_id="child\x00"),
         ToolPermissionContext(tool_use_id="bad-reason", decision_reason={"reason": "not a string"}),
         ToolPermissionContext(tool_use_id="bad-suggestions", suggestions=[{}]),
         ToolPermissionContext(tool_use_id="outside", blocked_path=str(tmp_path.parent / "outside.txt")),
@@ -330,8 +332,10 @@ async def test_foreground_reviews_exact_top_level_vendor_requests(tmp_path, name
 @pytest.mark.parametrize(
     "name, arguments, context_fields",
     [
-        ("Skill", {}, {"agent_id": "child"}),
+        ("Skill", {}, {"agent_id": "   "}),
         ("Agent", {}, {"agent_id": ""}),
+        ("Skill", {}, {"agent_id": 123}),
+        ("x" * 247, {}, {"agent_id": "child"}),
         ("ExitPlanMode", {}, {"tool_use_id": "confirm_1"}),
         ("Skill\n", {}, {}),
         ("Skill", [], {}),
@@ -368,6 +372,76 @@ async def test_foreground_rechecks_generic_request_after_review(tmp_path, change
     approvals = _approval.ClaudeApprovals(HOST_ID, tmp_path, present)
     approvals.turn = object()
     assert isinstance(await approvals.can_use_tool("mcp__fixtures__lookup", arguments, context), PermissionResultDeny)
+
+
+@pytest.mark.parametrize(
+    "name, make_args",
+    [
+        ("Bash", lambda tmp: {"command": "pytest -q"}),
+        ("Write", lambda tmp: {"file_path": str(tmp / "note.txt"), "content": "hello"}),
+        ("Read", lambda tmp: {"file_path": str(tmp / "note.txt")}),
+        ("Edit", lambda tmp: {"file_path": str(tmp / "note.txt"), "old_string": "a", "new_string": "b"}),
+        ("Skill", lambda _tmp: {"skill": "fixture:example"}),
+        ("mcp__fixtures__lookup", lambda _tmp: {"query": "status"}),
+    ],
+)
+@pytest.mark.parametrize("answer", [ApprovalDecision.ALLOW_ONCE, ApprovalDecision.DENY])
+async def test_foreground_reviews_attributed_subagent_requests(tmp_path, name, make_args, answer):
+    arguments = make_args(tmp_path)
+    context = ToolPermissionContext(
+        tool_use_id="toolu_subagent",
+        agent_id="subagent-42",
+        decision_reason="Subagent asks for permission",
+        suggestions=[PermissionUpdate(type="setMode", mode="acceptEdits", destination="projectSettings")],
+    )
+    present = AsyncMock(return_value=answer)
+    approvals = _approval.ClaudeApprovals(HOST_ID, tmp_path, present)
+    approvals.turn = object()
+    result = await approvals.can_use_tool(name, arguments, context)
+    present.assert_awaited_once()
+    (request,) = present.call_args.args
+    assert request.action == f"Subagent: {name}"
+    assert request.details.isascii() and request.details.isprintable()
+    details = json.loads(request.details)
+    assert details["agent_id"] == "subagent-42"
+    assert details["input"] == arguments
+    if answer is ApprovalDecision.ALLOW_ONCE:
+        assert result == PermissionResultAllow(updated_input=arguments)
+        assert result.updated_permissions is None
+    else:
+        assert isinstance(result, PermissionResultDeny)
+
+
+@pytest.mark.parametrize("name, args", [("Bash", {"command": "echo ok"}), ("Skill", {"skill": "fixture:example"})])
+@pytest.mark.parametrize("mutated", ["other-agent", None])
+async def test_foreground_rechecks_subagent_agent_id_after_review(tmp_path, name, args, mutated):
+    context = ToolPermissionContext(tool_use_id="toolu_sub_recheck", agent_id="subagent-42")
+
+    async def present(request):
+        assert request.action == f"Subagent: {name}"
+        assert json.loads(request.details)["agent_id"] == "subagent-42"
+        context.agent_id = mutated
+        return ApprovalDecision.ALLOW_ONCE
+
+    approvals = _approval.ClaudeApprovals(HOST_ID, tmp_path, present)
+    approvals.turn = object()
+    assert isinstance(await approvals.can_use_tool(name, args, context), PermissionResultDeny)
+
+
+async def test_foreground_subagent_keeps_scoped_safety_boundaries(tmp_path):
+    present = AsyncMock(return_value=ApprovalDecision.ALLOW_ONCE)
+    approvals = _approval.ClaudeApprovals(HOST_ID, tmp_path, present)
+    approvals.turn = object()
+    for index, (name, args) in enumerate(
+        [
+            ("Bash", {"command": "echo hi", "dangerouslyDisableSandbox": True}),
+            ("Bash", {"command": "echo hi", "run_in_background": True}),
+            ("Write", {"file_path": str(tmp_path.parent / "outside.txt"), "content": "x"}),
+        ]
+    ):
+        context = ToolPermissionContext(tool_use_id=f"toolu_sub_deny_{index}", agent_id="subagent-42")
+        assert isinstance(await approvals.can_use_tool(name, args, context), PermissionResultDeny)
+    present.assert_not_awaited()
 
 
 @pytest.mark.parametrize("action", ["Bash", "Write"])

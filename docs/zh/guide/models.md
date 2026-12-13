@@ -29,7 +29,7 @@ ZettCode 保存的是选中的 ID（可能是别名），不是查询时看到�
 发出第一条消息后，harness 就固定了。Claude Code 会话里，两个菜单都只显示当前模型，再选一次也不会改变会话。
 Claude Code 只接收文本。要换模型或 harness，用 `/new` 开一个新会话；要切到另一个已保存的会话，用 `/resume`。
 在交互式终端里，Claude Code 沿用自己的工具集和权限。ZettCode 可以在各自的面板里展示
-[`AskUserQuestion` 提问](./interface#claude-code-questions)和受支持的 [shell 命令或工作区文件审批请求](./interface#external-harness-approvals)。
+[`AskUserQuestion` 提问](./interface#claude-code-questions)和受支持的[工具、shell 命令或工作区文件审批请求](./interface#external-harness-approvals)（包括带有 `Subagent: <tool>` 归属标识的子代理内部请求）。
 
 ### 在终端中使用 Codex {#use-codex-in-the-terminal}
 
@@ -44,13 +44,13 @@ Codex 只接收文本。在受支持的 POSIX 主机上，新终端会话默认�
 在 workspace-write 模式下，正常写入工作区不需要审批。只读模式也可以读取沙箱允许访问的工作区外文件。
 发送第一条消息之前，可以分别设置沙箱和协作模式：
 
-- `/codex workspace-write` 只在受支持的 POSIX 主机上可用，允许写入工作区。遇到支持审批的命令，终端会在当前会话里显示完整命令和工作目录。
+- `/codex workspace-write` 只在受支持的 POSIX 主机上可用（Windows 保持只读，因为 Codex 的 Windows 沙箱需要额外的平台配置），允许写入工作区。遇到支持审批的命令，终端会在当前会话里显示完整命令和工作目录。
   可以选择 **Deny** 拒绝，也可以选择 **Allow once**，让这条命令在常规沙箱之外运行一次；这不会授予 Full 权限，也不会保存审批规则。
 - `/codex plan` 进入 Plan 模式。Codex 的问题出现在当前会话的面板里：要么答完所有问题，要么按 Esc 拒绝整组。Plan 不改变沙箱权限。
 
 首轮之前，可以用 `/codex read-only` 切换到只读，或用 `/codex default` 退出 Plan 模式。`/codex` 显示当前设置。恢复会话时会保留这两项；要改设置，用 `/new`。
-前台审批和提问不经过 `/inbox`，原生 shell 权限和守护进程设置也不适用。沙箱内禁止联网。ZettCode 会停用已有的 MCP 服务，
-但不修改 Codex 配置；无法确认服务已停用就拒绝开启会话。如果无法安全开启 workspace-write（例如发现了已有的 Codex 命令执行规则），
+前台审批和提问不经过 `/inbox`，原生 shell 权限和守护进程设置也不适用。沙箱内禁止联网。ZettCode 会停用已有的 MCP 服务以及缺少单次审批回调的 Codex 原生扩展（hooks、plugins、apps、browser/computer use、multi-agent 与 Default 模式提问），
+但不修改 Codex 配置；无法确认这些限制已生效就拒绝开启会话。如果无法安全开启 workspace-write（例如发现了已有的 Codex 命令执行规则），
 ZettCode 会说明原因，不会发送消息，也不会自动切换到只读。首次开启失败后，直接运行 `/codex read-only`，原消息就会回到输入框，再按回车发送。
 请勿在会话开启时修改 Codex 配置。
 面板打开时，Esc 或 Ctrl-C 会拒绝当前请求；没有面板时会请求中断轮次，但不会撤销已经完成的动作。

@@ -200,10 +200,11 @@ At `ask` the panel shows the command and its directory.
 
 This panel is separate from `/permission`, which controls ZettCode's own shell tool. Interactive Claude Code uses
 its native tool set and default permission mode. Operations Claude already allows, including through its own
-settings, can run without a ZettCode prompt. When Claude asks for approval for a top-level tool call, the panel
+settings, can run without a ZettCode prompt. When Claude asks for approval for a tool call, the panel
 shows the tool name and its exact input, including for skills, MCP tools, and requests to launch a subagent. It
 also shows the reason and blocked path if Claude supplies them. An approval to launch a subagent does not approve
-its later tool requests; unresolved requests from inside a subagent are denied.
+its later tool requests; requests from inside a subagent appear separately as `Subagent: <tool>` with the subagent's
+`agent_id` in the displayed scope and must be approved individually.
 
 `Read`, `Edit`, and `Write` approvals remain limited to the workspace. A `Bash` approval shows the complete command,
 but not its effective working directory or sandbox status. Requests to run Bash in the background or explicitly

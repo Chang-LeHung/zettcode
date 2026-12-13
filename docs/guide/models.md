@@ -40,7 +40,8 @@ current model; selecting it leaves the conversation unchanged. Claude Code accep
 to choose a different model or harness, or `/resume` to switch to another saved conversation. In a live
 terminal, Claude Code uses its native tool set and permissions. ZettCode can show
 [`AskUserQuestion` prompts](./interface#claude-code-questions) and supported
-[shell or workspace file approvals](./interface#external-harness-approvals) in separate panels.
+[tool, shell, or workspace file approvals](./interface#external-harness-approvals) (including attributed subagent
+requests marked `Subagent: <tool>`) in separate panels.
 
 ### Use Codex in the terminal
 
@@ -57,7 +58,8 @@ Codex accepts text. New terminal conversations default to **workspace-write** on
 need approval in workspace-write mode. Read-only can still read files outside the workspace where the sandbox
 allows it. Before sending your first message, you can choose the sandbox and collaboration mode independently:
 
-- `/codex workspace-write` (supported POSIX hosts only) allows workspace writes. A supported command escalation
+- `/codex workspace-write` (supported POSIX hosts only; Windows stays read-only because Codex's Windows sandbox
+  requires separate platform setup) allows workspace writes. A supported command escalation
   shows the full command and working directory in a local panel. Choose **Deny** or **Allow once**. The latter
   runs that specific command outside its normal sandbox; it does not grant Full access or save a rule.
 - `/codex plan` enables Plan mode with local question panels. Answer every question or press Esc to decline
@@ -66,8 +68,9 @@ allows it. Before sending your first message, you can choose the sandbox and col
 Use `/codex read-only` to opt out of writes, `/codex default` to leave Plan mode, or `/codex` to check the
 current modes. Resuming a session keeps both selections; use `/new` to change them. These panels never go
 through `/inbox`, and native shell permissions and daemon settings do not apply. Sandbox network access is off.
-ZettCode disables configured MCP servers without editing Codex's configuration and refuses to open a session if
-it cannot verify the disables. If Codex cannot safely open workspace-write (for example, because it finds
+ZettCode disables configured MCP servers and native Codex extensions that lack once-only approval callbacks (hooks,
+plugins, apps, browser/computer use, multi-agent, and Default-mode questions) without editing Codex's configuration,
+and refuses to open a session if it cannot verify the disables. If Codex cannot safely open workspace-write (for example, because it finds
 inherited execution rules), ZettCode reports the reason without sending your message or falling back. To proceed
 read-only after a refused first open, run `/codex read-only` in the same draft. This restores your saved message
 in the composer; press Enter to resubmit it.
