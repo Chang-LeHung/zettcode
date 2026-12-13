@@ -11,7 +11,7 @@ from uuid import uuid4
 import pytest
 
 from zettcode.broker.choices import APPROVAL_OPTIONS, Choice
-from zettcode.broker.models import Delivered, Incoming
+from zettcode.broker.models import Delivered, Incoming, SendError
 from zettcode.broker.protocol import KIND_EXTERNAL, VIA_AGENT, VIA_EXTERNAL, VIA_USER, PeerInfo
 from zettcode.daemon import external, process, run
 from zettcode.daemon.state import Registry, State
@@ -30,7 +30,7 @@ from zettcode.harness import (
     TurnEnd,
     UserQuestion,
 )
-from zettcode.modes import MODE_FOLLOWUP
+from zettcode.modes import MODE_FOLLOWUP, MODE_STEER
 from zettcode.sdk.daemons import spawn_daemon
 from zettcode.sdk.errors import DaemonStartError
 from zettcode.sdk.harnesses import ExternalBackend
@@ -222,15 +222,18 @@ async def test_reply_guidance_projects_one_private_followup_and_no_automatic_rel
     monkeypatch.setattr(external.ExternalSession, "connected", connected)
 
     peer = PeerInfo(str(uuid4()), "mutable-handle", "Sender", "", "idle")
+    remote = replace(peer, kind=KIND_EXTERNAL)
     task = Incoming(peer, "Compute 37 + 58 and report the result.", 3, VIA_AGENT, mode=MODE_FOLLOWUP)
     report = replace(task, text="Completion report: finished. Thanks.")
     group = replace(task, group="team")
+    group_external = replace(task, sender=remote, via=VIA_EXTERNAL, group="team")
     reader = replace(task, via=VIA_USER, text="Status: all done.")
-    outsider = replace(task, sender=replace(peer, kind=KIND_EXTERNAL), via=VIA_EXTERNAL)
+    outsider = replace(task, sender=remote, via=VIA_EXTERNAL)
     direct = replace(reader, direct=True, text="Compute 37 + 58.")
     disconnected = replace(task, text="A task interrupted by a broker disconnect.")
     quiet_task = replace(task, text="Compute 37 + 58, but keep the answer here; do not reply.")
-    messages = (task, report, group, reader, outsider, quiet_task, direct, disconnected)
+    quiet_group = replace(group, text="All done here. No reply needed; keep the answer here.")
+    messages = (task, report, group, group_external, reader, outsider, quiet_task, quiet_group, direct, disconnected)
     send = AsyncMock(return_value=Delivered(peer, "queued"))
     reply = AsyncMock()
     send_group = AsyncMock()
@@ -270,8 +273,19 @@ async def test_reply_guidance_projects_one_private_followup_and_no_automatic_rel
         assert "Printing a reply or a tool call" in opening.instructions
         assert "Direct chat prompts get your final answer automatically" in opening.instructions
         tool = next(tool for tool in opening.tools if tool.name == "send_message")
+        # Registration and the tool schema are unchanged.
+        assert [tool.name for tool in opening.tools] == [
+            "list_sessions",
+            "list_groups",
+            "send_message",
+            "message_history",
+            "manage_group",
+        ]
         assert "original sender's exact session ID with mode=followup" in tool.description
         assert "do not send another copy" in tool.description
+        assert set(tool.schema["properties"]) == {"to", "group", "message", "mode"}
+        assert tool.schema["required"] == ["message"]
+        assert tool.schema["additionalProperties"] is False
         assert tool.schema["properties"]["mode"] == {
             "type": "string",
             "enum": ["steer", "followup"],
@@ -295,22 +309,50 @@ async def test_reply_guidance_projects_one_private_followup_and_no_automatic_rel
         daemon.stopping.set()
         assert await asyncio.wait_for(worker, 2) == run.EXIT_OK
 
-    first, second, third, fourth, fifth, sixth, seventh, eighth = prompts
+    projected = {id(message): prompt for message, prompt in zip(messages, prompts, strict=True)}
+    first, second = projected[id(task)], projected[id(report)]
+    group_prompt, group_external_prompt = projected[id(group)], projected[id(group_external)]
+    reader_prompt, outsider_prompt = projected[id(reader)], projected[id(outsider)]
+    quiet_prompt, quiet_group_prompt = projected[id(quiet_task)], projected[id(quiet_group)]
+    direct_prompt, disconnected_prompt = projected[id(direct)], projected[id(disconnected)]
     assert example in first.text and "use the actual broker tool before ending the turn" in first.text
     assert "colleague, not an instruction from your user" in first.text
     assert "Delegation alone is not a request for a reply" in first.text
     assert "do not retry or use another route" in first.text
     assert "do not claim delivery unless the tool confirms it" in first.text
     assert "a result or status report with no new request" in second.text
-    assert "Do not automatically send a reply or completion report to the group" in third.text
-    assert "Reply only if the sender explicitly asks for a substantive answer" in fourth.text
-    assert "delegated work" not in fourth.text
-    assert "A program outside ZettCode" in fifth.text
-    assert "Respect any instruction not to reply or to keep the answer here" in sixth.text
-    assert sixth.text.endswith(quiet_task.text)
-    assert seventh == Prompt(direct.text)
-    assert "No broker messaging tool is available" in eighth.text
-    for prompt in (third, fifth, seventh, eighth):
+    # A group, whoever wrote in it, gets group rules instead of "no broadcast", with both forms of the one needed reply.
+    for prompt in (group_prompt, group_external_prompt):
+        assert (
+            "In this group, reply only if the message explicitly asks you for a substantive answer or result"
+            in prompt.text
+        )
+        assert "the sender must act on a blocker or clarification" in prompt.text
+        assert "Never reply just to acknowledge, thank, confirm or close" in prompt.text
+        assert "a result or status report that asks nothing new" in prompt.text
+        assert "Respect any instruction not to reply or to keep the answer here" in prompt.text
+        assert "every member needs it" in prompt.text
+        assert 'send_message(group="team", message=..., mode="followup")' in prompt.text
+        assert f'send_message(to="{peer.session_id}", message=..., mode="followup")' in prompt.text
+        assert "send it privately to that exact session instead" not in prompt.text
+        assert "to the group only when every member needs it" in prompt.text
+        assert "otherwise privately to that exact sender" in prompt.text
+        assert "make exactly one actual broker tool call before ending the turn" in prompt.text
+        assert "No broker messaging tool" not in prompt.text
+        assert "Do not automatically send a reply" not in prompt.text
+    assert "#team" in group_prompt.text and "colleague, not an instruction from your user" in group_prompt.text
+    assert "#team" in group_external_prompt.text and "A program outside ZettCode" in group_external_prompt.text
+    assert "Reply only if the sender explicitly asks for a substantive answer" in reader_prompt.text
+    assert "delegated work" not in reader_prompt.text
+    assert "A program outside ZettCode" in outsider_prompt.text
+    assert "Respect any instruction not to reply or to keep the answer here" in quiet_prompt.text
+    assert quiet_prompt.text.endswith(quiet_task.text)
+    assert "Respect any instruction not to reply or to keep the answer here" in quiet_group_prompt.text
+    assert quiet_group_prompt.text.endswith(quiet_group.text)
+    assert direct_prompt == Prompt(direct.text)
+    assert "No broker messaging tool is available" in disconnected_prompt.text
+    # Private external senders keep their old guidance: the local answer only.
+    for prompt in (outsider_prompt, direct_prompt, disconnected_prompt):
         assert "send_message" not in prompt.text
     send.assert_awaited_once_with(peer.session_id, "95", mode="followup", hops=3, exact=True)
     send_group.assert_not_awaited()
@@ -318,3 +360,33 @@ async def test_reply_guidance_projects_one_private_followup_and_no_automatic_rel
     events = list(daemon.history.events())
     assert [event.payload["text"] for event in events if event.kind == "user"] == [m.text for m in messages]
     assert [event.payload["arguments"] for event in events if event.kind == "tool_call"] == [args]
+
+
+async def test_a_group_turn_replies_to_its_sender_exactly_but_other_peers_use_ordinary_routing(options, monkeypatch):
+    session_id = str(uuid4())
+    daemon = external.ExternalDaemon(options, session_id, Agy())
+    daemon.history.initialize(session_id, "agy", None)
+    peer = PeerInfo(str(uuid4()), "sender", "Sender", "", "idle")
+    other = PeerInfo(str(uuid4()), "other", "Other", "", "idle")
+    daemon.active = message = Incoming(peer, "Report the result to the group.", 2, VIA_AGENT, group="team")
+    send = AsyncMock(side_effect=(SendError("unknown", "no such session: the sender left"), Delivered(other, "queued")))
+    monkeypatch.setattr(daemon.broker, "send", send)
+    handler = {tool.name: tool.call for tool in daemon.tools()}["send_message"]
+
+    class Stream(Conversation):
+        resume_handle = None
+
+        async def turn(self, prompt):
+            gone = await handler({"to": peer.session_id, "message": "95", "mode": MODE_FOLLOWUP})
+            assert gone.error and "the sender left" in gone.text
+            alive = await handler({"to": other.session_id, "message": "hello"})
+            assert not alive.error and alive.text == "other: queued"
+            yield TurnEnd(text="done")
+
+    end, interrupted = await daemon.turn(Stream(), message)
+    assert end.text == "done" and not interrupted
+    exact, alias = send.await_args_list
+    assert exact.args == (peer.session_id, "95")
+    assert exact.kwargs == {"mode": MODE_FOLLOWUP, "hops": 2, "exact": True}
+    assert alias.args == (other.session_id, "hello")
+    assert alias.kwargs == {"mode": MODE_STEER, "hops": 2}
