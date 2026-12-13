@@ -218,6 +218,35 @@ async def test_vendor_failure_closes_conversation_before_the_next_query(daemon, 
     assert list(daemon.history.events())[-1].payload["error_kind"] == "quota"
 
 
+async def test_turn_scoped_failure_keeps_the_stream_and_daemon_usable(daemon, monkeypatch):
+    client = _StreamingClient()
+    replies: asyncio.Queue[tuple[Incoming, str]] = asyncio.Queue()
+
+    async def reply(message, text):
+        replies.put_nowait((message, text))
+
+    monkeypatch.setattr(daemon.broker, "reply", reply)
+    refusal = "Auto mode is unavailable: its safety check does not run for this session, so Write was not run"
+    first, second = _message("first"), _message("second")
+
+    async with _working(daemon, client) as worker:
+        daemon.take(first)
+        await _expect_query(client, "first")
+        assert daemon.take(second).disposition == "queued"
+        client.events.put_nowait(ResultMessage("error_during_execution", 1, 1, True, 1, SESSION_ID, result=refusal))
+        assert await asyncio.wait_for(replies.get(), 2) == (first, f"{DIRECT_FAILED}{refusal}")
+        await _expect_query(client, "second")
+        client.finish("recovered")
+        assert await asyncio.wait_for(replies.get(), 2) == (second, "recovered")
+        assert not worker.done()
+
+    assert not daemon.stream_failed
+    assert daemon.take(_message("later")).accepted
+    ends = [event for event in daemon.history.events() if event.kind == "end"]
+    assert [end.payload["error"] for end in ends] == [refusal, None]
+    assert ends[-1].payload["text"] == "recovered"
+
+
 async def test_vendor_reported_interruption_is_not_a_success_or_a_failure(daemon, monkeypatch):
     client = _StreamingClient()
     replies = asyncio.Queue()

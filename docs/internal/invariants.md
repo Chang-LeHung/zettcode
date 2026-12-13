@@ -93,6 +93,12 @@ invariant breaks, not merely that the code is exercised.
 | EE2 | Codex validates the selected model and the opened thread's provider catalog, and requires exact configuration readback. First-selection probes are ephemeral and subsequent turns send the exact effort. Claude does not offer effort or inject a hidden command into model context. | done | Codex `test_lifecycle.py::test_effort_uses_selected_model_catalog_and_exact_same_thread_ack`; Claude `test_adapter.py::test_explicit_effort_is_not_sent_as_a_hidden_claude_command` |
 | EE3 | A daemon's explicit external effort, or the saved one on restart, is confirmed before it takes messages. Failure retains the previous choice and handle. External live updates are not supported. | done | SDK `test_daemon_claude.py::test_external_daemon_restores_effort_before_accepting_messages`; `test_daemon.py::test_external_spawn_and_resume_keep_the_harness_and_mode` |
 
+## External conversation lifecycle
+
+| # | Invariant (what breaks) | Status | Test |
+| --- | --- | --- | --- |
+| ECL1 | An error result does not prove the vendor CLI exited. Claude closes the conversation only when the CLI reports an API status or the failure is connection-level; a turn-scoped tool or permission refusal keeps the same client, reports the vendor's exact text with `conversation_closed=False`, and the daemon accepts the next message instead of failing the stream and demanding a resume. The ended turn still withdraws its pending approvals and questions, so a kept-open connection cannot approve a stale call. | done | Claude `test_adapter.py::test_turn_scoped_refusal_keeps_the_conversation_open_with_the_exact_text`, `test_api_failure_keeps_the_conversation_closed`, `test_aborted_error_result_is_still_an_interruption`, `test_refusal_turn_leaves_the_same_client_usable_for_the_next_turn`, `test_approval.py::test_pending_request_denies_on_timeout_or_close_despite_late_yes`; SDK `test_daemon_claude.py::test_turn_scoped_failure_keeps_the_stream_and_daemon_usable` |
+
 ## Operator inbox
 
 | # | Invariant (what breaks) | Status | Test |

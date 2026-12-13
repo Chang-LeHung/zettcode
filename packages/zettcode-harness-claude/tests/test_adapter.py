@@ -141,17 +141,17 @@ async def test_open_maps_start_failures_and_disconnects(tmp_path, monkeypatch, r
 
 
 @pytest.mark.parametrize(
-    ("code", "status", "kind"),
+    ("code", "status", "kind", "closed"),
     [
-        ("authentication_failed", None, "authentication"),
-        (None, 403, "permission"),
-        ("billing_error", None, "quota"),
-        (None, 429, "rate_limit"),
-        ("invalid_request", None, "configuration"),
-        (None, 503, "connection"),
+        ("authentication_failed", None, "authentication", False),
+        (None, 403, "permission", True),
+        ("billing_error", None, "quota", False),
+        (None, 429, "rate_limit", True),
+        ("invalid_request", None, "configuration", False),
+        (None, 503, "connection", True),
     ],
 )
-async def test_terminal_model_failure_keeps_its_category_and_details(code, status, kind):
+async def test_model_failure_keeps_its_category_and_details(code, status, kind, closed):
     client = AsyncMock()
 
     async def events():
@@ -163,8 +163,85 @@ async def test_terminal_model_failure_keeps_its_category_and_details(code, statu
     client.receive_messages = events
     conversation = harness_claude.ClaudeConversation(client, VENDOR_ID)
     assert [event async for event in conversation.turn(Prompt("hello"))] == [
-        TurnEnd(error="provider explanation", error_kind=kind, conversation_closed=True)
+        TurnEnd(error="provider explanation", error_kind=kind, conversation_closed=closed)
     ]
+
+
+async def test_turn_scoped_refusal_keeps_the_conversation_open_with_the_exact_text():
+    client = AsyncMock()
+    refusal = (
+        "Auto mode is unavailable: its safety check does not run for this session, so Write was not run; "
+        "retrying won't help"
+    )
+
+    async def events():
+        yield ResultMessage("error_during_execution", 1, 1, True, 1, VENDOR_ID, result=refusal)
+
+    client.receive_messages = events
+    conversation = harness_claude.ClaudeConversation(client, VENDOR_ID)
+    assert [event async for event in conversation.turn(Prompt("write it"))] == [
+        TurnEnd(error=refusal, error_kind="unknown", conversation_closed=False)
+    ]
+
+
+@pytest.mark.parametrize(("status", "kind"), [(500, "connection"), (429, "rate_limit")])
+async def test_api_failure_keeps_the_conversation_closed(status, kind):
+    client = AsyncMock()
+
+    async def events():
+        yield ResultMessage(
+            "success", 1, 1, True, 1, VENDOR_ID, result="API Error: overloaded", api_error_status=status
+        )
+
+    client.receive_messages = events
+    conversation = harness_claude.ClaudeConversation(client, VENDOR_ID)
+    assert [event async for event in conversation.turn(Prompt("hello"))] == [
+        TurnEnd(error="API Error: overloaded", error_kind=kind, conversation_closed=True)
+    ]
+
+
+@pytest.mark.parametrize("reason", ["aborted_streaming", "aborted_tools"])
+async def test_aborted_error_result_is_still_an_interruption(reason):
+    client = AsyncMock()
+
+    async def events():
+        yield ResultMessage("success", 1, 1, True, 1, VENDOR_ID, result="cancelled", terminal_reason=reason)
+
+    client.receive_messages = events
+    conversation = harness_claude.ClaudeConversation(client, VENDOR_ID)
+    assert [event async for event in conversation.turn(Prompt("hello"))] == [TurnEnd("cancelled", interrupted=True)]
+
+
+class _TwoTurnClient:
+    """A fake SDK client that stays connected; each receive_messages call serves one turn."""
+
+    def __init__(self, turns):
+        self._turns = [tuple(events) for events in turns]
+        self.prompts = []
+
+    async def query(self, prompt):
+        async for frame in prompt:
+            self.prompts.append(frame["message"]["content"])
+
+    async def receive_messages(self):
+        for event in self._turns.pop(0):
+            yield event
+
+
+async def test_refusal_turn_leaves_the_same_client_usable_for_the_next_turn():
+    refusal = "Auto mode is unavailable: its safety check does not run for this session, so Write was not run"
+    client = _TwoTurnClient(
+        [
+            [ResultMessage("error_during_execution", 1, 1, True, 1, VENDOR_ID, result=refusal)],
+            [ResultMessage("success", 1, 1, False, 1, VENDOR_ID, result="written")],
+        ]
+    )
+    conversation = harness_claude.ClaudeConversation(client, VENDOR_ID)
+    assert [event async for event in conversation.turn(Prompt("write"))] == [
+        TurnEnd(error=refusal, error_kind="unknown", conversation_closed=False)
+    ]
+    assert [event async for event in conversation.turn(Prompt("continue"))] == [TurnEnd("written")]
+    assert client.prompts == ["write", "continue"]
 
 
 async def test_tool_events_pair_by_id_and_keep_only_visible_results():
