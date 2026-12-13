@@ -18,8 +18,8 @@ from claude_agent_sdk.types import (
 
 from zettcode.harness import ApprovalDecision, ApprovalHandler, ApprovalRequest
 
-# Foreground retains its original review policy and deadline; Auto uses the vendor's tool policy.
-_REVIEWABLE_TOOLS = ("Read", "Edit")
+# Foreground reviews supported built-in requests only; daemon Auto accepts more vendor tool types.
+_REVIEWABLE_TOOLS = ("Read", "Edit", "Write", "Bash")
 _TIMEOUT = 60.0
 _DETAILS_LIMIT = 4096
 
@@ -50,19 +50,27 @@ def _text(value: object, limit: int) -> bool:
     return isinstance(value, str) and len(value) <= limit and bool(value.strip()) and "\0" not in value
 
 
-def _workspace_file(path: object, workspace: Path) -> bool:
+def _workspace_file(path: object, workspace: Path) -> Path | None:
     if not isinstance(path, str) or not _text(path, _DETAILS_LIMIT):
-        return False
+        return None
     target = Path(path)
-    return target.is_absolute() and target.resolve().is_relative_to(workspace)
+    if not target.is_absolute():
+        return None
+    resolved = target.resolve()
+    return resolved if resolved.is_relative_to(workspace) else None
 
 
-def _file_input(name: str, arguments: dict[str, Any], workspace: Path) -> bool:
-    if not isinstance(arguments, dict) or not _workspace_file(arguments.get("file_path"), workspace):
-        return False
+def _file_input(name: str, arguments: dict[str, Any]) -> bool:
     if name == "Read":
         return arguments.keys() <= {"file_path", "offset", "limit"} and all(
             type(arguments[key]) is int and arguments[key] > 0 for key in ("offset", "limit") if key in arguments
+        )
+    if name == "Write":
+        return (
+            arguments.keys() == {"file_path", "content"}
+            and isinstance(content := arguments["content"], str)
+            and len(content) <= _DETAILS_LIMIT
+            and "\0" not in content
         )
     if name == "Edit":
         return (
@@ -74,6 +82,19 @@ def _file_input(name: str, arguments: dict[str, Any], workspace: Path) -> bool:
             and type(arguments.get("replace_all", False)) is bool
         )
     return False
+
+
+def _bash_input(arguments: dict[str, Any]) -> bool:
+    # Review the command as supplied by Claude, not a parsed subset. Do not approve explicit
+    # sandbox overrides or detached tool runs in this turn-scoped foreground review.
+    return (
+        arguments.keys() <= {"command", "description", "timeout", "run_in_background", "dangerouslyDisableSandbox"}
+        and _text(arguments.get("command"), _DETAILS_LIMIT)
+        and ("description" not in arguments or _text(arguments["description"], _DETAILS_LIMIT))
+        and ("timeout" not in arguments or type(arguments["timeout"]) is int and arguments["timeout"] > 0)
+        and arguments.get("run_in_background", False) is False
+        and arguments.get("dangerouslyDisableSandbox", False) is False
+    )
 
 
 def _consume_failure(task: asyncio.Future[ApprovalDecision]) -> None:
@@ -135,8 +156,10 @@ class ClaudeApprovals:
             return denial
 
         try:
+            file_scope: list[tuple[str, Path]] = []
+            blocked_path = context.blocked_path
             for field in (
-                context.blocked_path,
+                blocked_path,
                 context.decision_reason,
                 context.title,
                 context.display_name,
@@ -161,15 +184,42 @@ class ClaudeApprovals:
                     return denial
                 reviewed = json.loads(details)["input"]
             else:
-                if not _file_input(name, arguments, self.workspace) or (
-                    context.blocked_path is not None and not _workspace_file(context.blocked_path, self.workspace)
-                ):
+                if type(arguments) is not dict or not _json_value(arguments, [_DETAILS_LIMIT]):
                     return denial
+                # The supported inputs contain only scalars. Snapshot before presenting, so a later
+                # mutation cannot change the action that a positive answer authorizes.
                 reviewed = dict(arguments)
-                scope = {"input": reviewed, "blocked_path": context.blocked_path} if context.blocked_path else reviewed
-                details = json.dumps(scope, ensure_ascii=False, sort_keys=True)
-            work_dir = str(self.workspace)
-            if len(details) > _DETAILS_LIMIT or not _text(work_dir, _DETAILS_LIMIT):
+                if name == "Bash":
+                    if not _bash_input(reviewed):
+                        return denial
+                    scope = {
+                        "input": reviewed,
+                        "effective_cwd": "not reported by Claude Code",
+                        "effective_sandbox": "not reported by Claude Code",
+                    }
+                    if blocked_path is not None:
+                        scope["blocked_path"] = blocked_path
+                else:
+                    if not _file_input(name, reviewed):
+                        return denial
+                    file_path = reviewed.get("file_path")
+                    if not isinstance(file_path, str):
+                        return denial
+                    for path in (file_path,) if blocked_path is None else (file_path, blocked_path):
+                        resolved = _workspace_file(path, self.workspace)
+                        if resolved is None:
+                            return denial
+                        file_scope.append((path, resolved))
+                    scope = {"input": reviewed, "blocked_path": blocked_path} if blocked_path else reviewed
+                    aliases = {path: str(resolved) for path, resolved in file_scope if Path(path) != resolved}
+                    if aliases:
+                        scope = {"input": reviewed, "resolved_paths": aliases}
+                        if blocked_path is not None:
+                            scope["blocked_path"] = blocked_path
+                details = json.dumps(scope, ensure_ascii=True, sort_keys=True)
+            # Claude's shell can change its cwd. The configured workspace is not the effective cwd of Bash.
+            work_dir = None if name == "Bash" and not self.operator else str(self.workspace)
+            if len(details) > _DETAILS_LIMIT or (work_dir is not None and not _text(work_dir, _DETAILS_LIMIT)):
                 return denial
             request = ApprovalRequest(self.session_id, request_id, name, details, work_dir, context.decision_reason)
 
@@ -185,6 +235,9 @@ class ClaudeApprovals:
                     and self.turn is turn
                     and (deadline is None or loop.time() < deadline)
                     and task.result() is ApprovalDecision.ALLOW_ONCE
+                    # Detect retargeting while the panel was open. The vendor still owns execution;
+                    # this does not make the later filesystem operation atomic with review.
+                    and all(_workspace_file(path, self.workspace) == resolved for path, resolved in file_scope)
                 ):
                     return PermissionResultAllow(updated_input=reviewed)
             finally:

@@ -25,6 +25,36 @@ HOST_ID = "f10fbf61-3895-480d-90ad-663a0bedaa30"
 VENDOR_ID = "1df081fc-c334-420e-ada9-98ad844ce553"
 
 
+def assert_vendor_capabilities_are_delegated(config, *, host_mcp):
+    # Leaving these unset lets the CLI load the user's MCP servers, hooks, plugins, skills,
+    # helper/subagent definitions and permission/sandbox rules through its normal sources.
+    assert config.tools is config.setting_sources is config.skills is config.hooks is None
+    assert config.agents is config.settings is config.sandbox is None
+    assert config.disallowed_tools == config.plugins == []
+    assert config.env == {} and not config.strict_mcp_config
+    assert list(config.mcp_servers) == (["zettcode"] if host_mcp else [])
+    config.cli_path = "unused-claude"
+    flags = SubprocessCLITransport("", config)._build_command()[1:]
+    flag_names = {flag.split("=")[0] for flag in flags}
+    assert flag_names.isdisjoint(
+        {
+            "--agents",
+            "--allow-dangerously-skip-permissions",
+            "--dangerously-skip-permissions",
+            "--disallowedTools",
+            "--permission-prompts",
+            "--plugin-dir",
+            "--settings",
+            "--setting-sources",
+            "--strict-mcp-config",
+            "--system-prompt",
+            "--tools",
+        }
+    )
+    assert ("--mcp-config" in flag_names) is host_mcp
+    return flags
+
+
 @pytest.fixture
 def capture_client(monkeypatch):
     client = AsyncMock()
@@ -69,26 +99,11 @@ async def test_foreground_preserves_vendor_tools_and_reviews_only_supported_esca
         assert conversation.resume_handle == VENDOR_ID
         (config,) = configs
         assert config.permission_mode == "default"
-        assert config.tools is config.setting_sources is config.skills is config.hooks is None
         assert config.allowed_tools == (["mcp__zettcode__send_message"] if broker else [])
-        assert list(config.mcp_servers) == (["zettcode"] if broker else [])
-        assert config.plugins == [] and not config.strict_mcp_config
-        # Use the vendor SDK's actual flag builder, without starting Claude or sending a turn.
-        config.cli_path = "unused-claude"
-        flags = SubprocessCLITransport("", config)._build_command()[1:]
+        flags = assert_vendor_capabilities_are_delegated(config, host_mcp=broker)
         assert "--permission-mode=default" in flags
         assert ("--allowedTools=mcp__zettcode__send_message" in flags) is broker
-        assert {arg.split("=")[0] for arg in flags}.isdisjoint(
-            {
-                "--tools",
-                "--setting-sources",
-                "--strict-mcp-config",
-                "--system-prompt",
-                "--append-system-prompt",
-                "--dangerously-skip-permissions",
-                "--allow-dangerously-skip-permissions",
-            }
-        )
+        assert not any(flag.startswith("--append-system-prompt") for flag in flags)
         assert config.extra_args == {"replay-user-messages": None}
         assert (config.session_id, config.resume) == ((None, VENDOR_ID) if resume else (VENDOR_ID, None))
         callback = config.can_use_tool
@@ -141,16 +156,14 @@ async def test_vendor_managed_without_presenter_denies_unresolved_requests_and_a
     async with harness_claude.ClaudeHarness().open(opening):
         (config,) = configs
         assert config.permission_mode == "default"
-        assert config.tools is config.setting_sources is config.skills is None
+        flags = assert_vendor_capabilities_are_delegated(config, host_mcp=False)
+        assert config.allowed_tools == []
         for name in ("Read", "Bash"):
             assert isinstance(await config.can_use_tool(name, {}, ToolPermissionContext()), PermissionResultDeny)
         question = await config.can_use_tool("AskUserQuestion", {}, ToolPermissionContext())
         assert isinstance(question, PermissionResultDeny)
         assert question.message == "AskUserQuestion is not supported in this ZettCode session."
-        config.cli_path = "unused-claude"
-        flags = SubprocessCLITransport("", config)._build_command()[1:]
         assert "--append-system-prompt=Host instructions." in flags
-        assert not any(flag.startswith("--system-prompt") for flag in flags)
 
 
 @pytest.mark.parametrize("mode", ["auto", "default", None])
@@ -176,16 +189,11 @@ async def test_daemon_auto_uses_vendor_defaults_and_requires_vendor_confirmation
                 pytest.fail("Auto silently fell back to another mode")
     (config,) = configs
     assert config.permission_mode == "auto" and config.can_use_tool is not None
-    assert config.tools is config.setting_sources is config.skills is config.hooks is None
-    assert not config.strict_mcp_config and config.allowed_tools == config.plugins == []
-    assert list(config.mcp_servers) == ["zettcode"]
-    config.cli_path = "unused-claude"
-    flags = SubprocessCLITransport("", config)._build_command()[1:]
+    assert config.allowed_tools == []
+    flags = assert_vendor_capabilities_are_delegated(config, host_mcp=True)
     assert "--permission-mode=auto" in flags
     assert "--append-system-prompt=Additive instructions." in flags
-    assert {flag.split("=")[0] for flag in flags}.isdisjoint(
-        {"--tools", "--allowedTools", "--setting-sources", "--strict-mcp-config", "--system-prompt"}
-    )
+    assert not any(flag.startswith("--allowedTools") for flag in flags)
     client.set_permission_mode.assert_not_called()
     client.disconnect.assert_awaited_once()
 
@@ -246,10 +254,18 @@ async def test_unknown_and_malformed_vendor_requests_do_not_reach_the_presenter(
     args = {"file_path": str(tmp_path / "notes.txt")}
     for index, (name, arguments) in enumerate(
         [
-            ("Bash", {"command": "fixture only"}),
+            ("Bash", {"command": " "}),
+            ("Bash", {"command": "mkdir fixture", "timeout": True}),
+            ("Bash", {"command": "mkdir fixture", "cwd": str(tmp_path)}),
+            ("Bash", {"command": "mkdir fixture", "dangerouslyDisableSandbox": True}),
+            ("Bash", {"command": "mkdir fixture", "run_in_background": True}),
+            ("Bash", {"command": "echo " + "x" * 4096}),
             ("Agent", args),
             ("mcp__server__read", args),
             ("Write", args),
+            ("Write", {"file_path": str(tmp_path.parent / "outside.txt"), "content": "fixture"}),
+            ("Write", {**args, "content": "fixture", "unexpected": "field"}),
+            ("Write", {**args, "content": "x" * 4096}),
             ("Read", {"file_path": "relative.txt"}),
             ("Read", {"file_path": str(tmp_path.parent / "outside.txt")}),
             ("Read", {**args, "offset": True}),
@@ -275,6 +291,79 @@ async def test_unknown_and_malformed_vendor_requests_do_not_reach_the_presenter(
     present.assert_not_awaited()
 
 
+@pytest.mark.parametrize("action", ["Bash", "Write"])
+@pytest.mark.parametrize("answer", [ApprovalDecision.DENY, ApprovalDecision.ALLOW_ONCE])
+async def test_foreground_reviews_exact_bash_and_write_escalations(tmp_path, action, answer):
+    if action == "Bash":
+        original = {"command": "mktemp -d &&\nmkdir 'fixture dir'", "description": "Create fixtures", "timeout": 1000}
+    else:
+        original = {"file_path": str(tmp_path / "notes.txt"), "content": "first\nthen literal \\n and café\n"}
+    supplied = original.copy()
+    context = ToolPermissionContext(tool_use_id="toolu_ask", blocked_path=original.get("file_path"))
+
+    async def present(request):
+        assert request.action == action and request.request_id == "toolu_ask"
+        assert request.details.isascii() and request.details.isprintable()
+        scope = json.loads(request.details)
+        assert scope["input"] == original
+        if action == "Bash":
+            assert request.work_dir is None
+            assert scope["effective_cwd"] == scope["effective_sandbox"] == "not reported by Claude Code"
+        else:
+            assert request.work_dir == str(tmp_path.resolve())
+            assert scope["blocked_path"] == original["file_path"]
+        supplied.clear()
+        return answer
+
+    presenter = AsyncMock(side_effect=present)
+    approvals = _approval.ClaudeApprovals(HOST_ID, tmp_path, presenter)
+    approvals.turn = object()
+    result = await approvals.can_use_tool(action, supplied, context)
+    if answer is ApprovalDecision.ALLOW_ONCE:
+        assert result == PermissionResultAllow(updated_input=original)
+    else:
+        assert isinstance(result, PermissionResultDeny)
+    assert isinstance(await approvals.can_use_tool(action, original, context), PermissionResultDeny)
+    presenter.assert_awaited_once()
+
+
+@pytest.mark.parametrize("alias_field", ["file_path", "blocked_path"])
+@pytest.mark.parametrize("retarget", ["none", "before", "inside", "outside"])
+async def test_foreground_file_approval_checks_resolved_paths(tmp_path, alias_field, retarget):
+    workspace = (tmp_path / "workspace").resolve()
+    workspace.mkdir()
+    original = workspace / "original.txt"
+    outside = workspace.parent / "outside.txt"
+    alias = workspace / "alias.txt"
+    try:
+        alias.symlink_to(outside if retarget == "before" else original)
+    except (NotImplementedError, OSError):
+        pytest.skip("file symlinks are unavailable")
+    args = {"file_path": str(alias if alias_field == "file_path" else original), "content": "fixture"}
+    context = ToolPermissionContext(
+        tool_use_id="write", blocked_path=str(alias) if alias_field == "blocked_path" else None
+    )
+
+    async def present(request):
+        details = json.loads(request.details)
+        assert details["input"] == args
+        assert details["resolved_paths"] == {str(alias): str(original)}
+        if retarget in {"inside", "outside"}:
+            alias.unlink()
+            alias.symlink_to(workspace / "another.txt" if retarget == "inside" else outside)
+        return ApprovalDecision.ALLOW_ONCE
+
+    presenter = AsyncMock(side_effect=present)
+    approvals = _approval.ClaudeApprovals(HOST_ID, workspace, presenter)
+    approvals.turn = object()
+    result = await approvals.can_use_tool("Write", args, context)
+    if retarget == "none":
+        assert result == PermissionResultAllow(updated_input=args)
+    else:
+        assert isinstance(result, PermissionResultDeny)
+    assert presenter.await_count == (0 if retarget == "before" else 1)
+
+
 @pytest.mark.parametrize("answer", [ApprovalDecision.DENY, ApprovalDecision.FULL, "allow_once", None, ValueError()])
 async def test_only_allow_once_is_a_valid_positive_answer(tmp_path, answer):
     present = AsyncMock(return_value=answer, side_effect=answer if isinstance(answer, Exception) else None)
@@ -289,8 +378,8 @@ async def test_only_allow_once_is_a_valid_positive_answer(tmp_path, answer):
     present.assert_awaited_once()
 
 
-@pytest.mark.parametrize("end_turn", [False, True])
-async def test_pending_request_denies_on_timeout_or_close_despite_late_yes(tmp_path, monkeypatch, end_turn):
+@pytest.mark.parametrize("withdraw", ["timeout", "close", "interrupt"])
+async def test_pending_request_denies_despite_late_yes(tmp_path, monkeypatch, withdraw):
     started, cancelled = asyncio.Event(), asyncio.Event()
     release = asyncio.Event()
 
@@ -303,19 +392,24 @@ async def test_pending_request_denies_on_timeout_or_close_despite_late_yes(tmp_p
             await release.wait()
             return ApprovalDecision.ALLOW_ONCE
 
-    if not end_turn:
+    if withdraw == "timeout":
         monkeypatch.setattr(_approval, "_TIMEOUT", 0.01)
     approvals = _approval.ClaudeApprovals(HOST_ID, tmp_path, present)
     approvals.turn = object()
-    args = {"file_path": str(tmp_path / "notes.txt")}
-    waiting = asyncio.create_task(approvals.can_use_tool("Read", args, ToolPermissionContext(tool_use_id="waiting")))
+    args = {"command": "mkdir fixture"}
+    waiting = asyncio.create_task(approvals.can_use_tool("Bash", args, ToolPermissionContext(tool_use_id="waiting")))
     await started.wait()
     presenter = approvals.pending
     assert isinstance(
-        await approvals.can_use_tool("Read", args, ToolPermissionContext(tool_use_id="parallel")), PermissionResultDeny
+        await approvals.can_use_tool("Bash", args, ToolPermissionContext(tool_use_id="parallel")), PermissionResultDeny
     )
-    if end_turn:
-        approvals.end_turn()
+    if withdraw != "timeout":
+        if withdraw == "interrupt":
+            client = AsyncMock()
+            await harness_claude.ClaudeConversation(client, VENDOR_ID, approvals).interrupt()
+            client.interrupt.assert_awaited_once()
+        else:
+            approvals.end_turn()
         await cancelled.wait()
         release.set()
     assert isinstance(await waiting, PermissionResultDeny)

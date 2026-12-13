@@ -178,8 +178,10 @@ zettcode inbox post '评审时间' '**哪个时段合适？**' --markdown --opti
 ### 外部 harness 审批 {#external-harness-approvals}
 
 `/permission` 只控制 ZettCode 自己的 shell 工具，不控制这个面板。交互式 Claude Code 沿用自己的工具集和默认权限模式。
-Claude 已经许可的操作（包括其自身设置允许的操作）可以直接执行，ZettCode 不会再问。ZettCode 只展示受支持的工作区内
-`Read` 和 `Edit` 审批请求。SDK 要求回调当场给出决定，不能转交给 Claude 原生提示，所以其他审批请求或没有审批界面时的请求都会被拒绝。
+Claude 已经许可的操作（包括其自身设置允许的操作）可以直接执行，ZettCode 不会再问。Claude 要求审批时，ZettCode 可以展示受支持的
+`Bash` 命令，以及工作区内的 `Read`、`Edit` 和 `Write` 请求。面板会显示完整命令，但 Claude 不会在 `Bash` 审批请求中报告实际工作目录或沙箱状态。
+要求在后台运行或显式禁用沙箱的请求不受支持。其他不受支持的请求（包括无法完整展示范围的请求），以及没有审批界面时的请求，
+都会被拒绝，不会转交给 Claude 原生提示。
 
 面板停在屏幕底部，覆盖在对话之上，显示操作及其范围；默认选中 **Deny**（拒绝），按 `Esc` 或 `Ctrl+C` 也会拒绝。**Allow once**（仅批准本次）
 只批准屏幕上显示的这项操作，不改变权限规则。请求较长时，用 `PgUp` 和 `PgDn` 翻页。只有完整范围都显示过之后才能批准。

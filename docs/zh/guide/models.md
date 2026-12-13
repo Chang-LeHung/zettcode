@@ -29,7 +29,7 @@ ZettCode 保存的是选中的 ID（可能是别名），不是查询时看到�
 发出第一条消息后，harness 就固定了。Claude Code 会话里，两个菜单都只显示当前模型，再选一次也不会改变会话。
 Claude Code 只接收文本。要换模型或 harness，用 `/new` 开一个新会话；要切到另一个已保存的会话，用 `/resume`。
 在交互式终端里，Claude Code 沿用自己的工具集和权限。ZettCode 可以在各自的面板里展示
-[`AskUserQuestion` 提问](./interface#claude-code-questions)和部分[读取或编辑文件的审批请求](./interface#external-harness-approvals)。
+[`AskUserQuestion` 提问](./interface#claude-code-questions)和受支持的 [shell 命令或工作区文件审批请求](./interface#external-harness-approvals)。
 
 ### 在终端中使用 Codex {#use-codex-in-the-terminal}
 
