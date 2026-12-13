@@ -2791,6 +2791,99 @@ def test_a_session_row_details_has_no_effort_line(tab):
     assert not any(row[:1] == ["Effort"] for row in rows), "no record, no level"
 
 
+#: One literal level per harness that reports one, paired with that harness: the details never map one harness's words
+#: onto another's, so a mapping regression would change the pair and fail here. ZettCode's four levels, a Claude Code
+#: mode, AGY's ``auto``, and Codex's two sandbox modes.
+_REPORTED_PERMISSIONS = (
+    ("zettcode", "deny"),
+    ("zettcode", "ask"),
+    ("zettcode", "safe"),
+    ("zettcode", "full"),
+    ("claude-code", "acceptEdits"),
+    ("agy", "auto"),
+    ("codex", "read-only"),
+    ("codex", "workspace-write"),
+)
+
+
+@pytest.mark.parametrize("tab", [DAEMONS, CHILDREN])
+@pytest.mark.parametrize(("harness", "permission"), _REPORTED_PERMISSIONS)
+def test_daemon_row_details_show_the_permission_the_record_reports(tab, harness, permission):
+    """The value is written as the record says it, in its harness's own words: never mapped, never capitalised."""
+    from zettcode.tui.testing import Harness
+
+    daemon = Daemon(
+        "marked",
+        "builder",
+        "idle",
+        workspace="/work",
+        title="t",
+        parent_session_id="me",
+        harness=harness,
+        permission=permission,
+    )
+    opened = HubPage(data(daemons=(daemon,), me_id="me"), on_close=lambda: None)
+    opened._show(tab)
+    drive = Harness(opened, width=80, height=24)
+
+    assert drive.write("i")
+    lines = drive.text().splitlines()
+    rows = [line.split() for line in lines]
+    assert ["Permission", permission] in rows, "the reported level stands on its own line, in the record's own words"
+    # It is the last line of Identity: after Session ID, and before the Activity group it does not belong to.
+    starts = {
+        name: next(index for index, line in enumerate(lines) if line.strip().startswith(name))
+        for name in ("Session ID", "Permission", "Activity")
+    }
+    assert starts["Session ID"] < starts["Permission"] < starts["Activity"]
+    # A two-column row keeps its value in the one column every other label's value starts in.
+    column = next(line for line in lines if line.strip().startswith("Session ID")).index("marked")
+    assert next(line for line in lines if line.strip().startswith("Permission")).index(permission) == column
+
+    drive.resize(23, 24)  # the labels stack above their values on a narrow terminal
+    stacked = drive.text().splitlines()
+    label = next(index for index, line in enumerate(stacked) if line.strip() == "Permission")
+    assert stacked[label + 1].strip() == permission, "stacked, the level is the line under its label"
+
+
+@pytest.mark.parametrize("tab", [DAEMONS, CHILDREN])
+def test_daemon_row_details_say_not_reported_when_the_record_has_no_permission(tab):
+    from zettcode.tui.testing import Harness
+
+    daemon = Daemon("marked", "builder", "idle", workspace="/work", title="t", parent_session_id="me")
+    opened = HubPage(data(daemons=(daemon,), me_id="me"), on_close=lambda: None)
+    opened._show(tab)
+    drive = Harness(opened, width=80, height=24)
+
+    assert drive.write("i")
+    rows = [line.split() for line in drive.text().splitlines()]
+    assert ["Permission", "Not", "reported"] in rows, "a record that never reported one says so, and guesses nothing"
+    assert ["Permission", NEVER] not in rows, "an unreported level is said in words, not left as the missing-value mark"
+
+
+@pytest.mark.parametrize("tab", [SESSIONS, HISTORY])
+def test_session_and_history_row_details_have_no_permission_line(tab):
+    """The broker and the stored history report no permission, so neither tab grows a line for one."""
+    from zettcode.tui.testing import Harness
+
+    peer = Peer("marked", "t", "idle", "/work", session_id="marked", model="m")
+    # Even a stored record that carries a level says nothing here: the History tab reads a conversation, not a daemon.
+    stored = Daemon("marked", "old", "offline", model="m", workspace="/work", title="t", permission="safe")
+    opened = HubPage(data(peers=(peer,), stored=(stored,)), on_close=lambda: None)
+    opened._show(tab)
+    drive = Harness(opened, width=80, height=24)
+
+    assert drive.write("i")
+    rows = [line.split() for line in drive.text().splitlines()]
+    assert ["Model", "m"] in rows
+    assert not any(row[:1] == ["Permission"] for row in rows), "no report, no line"
+    assert "safe" not in drive.text()
+
+    drive.resize(23, 24)  # nor does a stacked label appear where the terminal is narrow
+    assert "Permission" not in (line.strip() for line in drive.text().splitlines())
+    assert "safe" not in drive.text()
+
+
 @pytest.mark.parametrize("window", [None, 0, -1, 64_000, 32_000])
 def test_daemon_context_with_no_larger_window_shows_only_the_count(window):
     opened = HubPage(
