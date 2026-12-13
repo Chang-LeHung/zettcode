@@ -6,7 +6,7 @@ import asyncio
 from collections.abc import Callable, Coroutine
 from typing import Any
 
-from zettcode.harness import AssistantText, Conversation, Prompt, ToolCall, ToolOutcome, TurnEnd
+from zettcode.harness import AssistantPreview, AssistantText, Conversation, Prompt, ToolCall, ToolOutcome, TurnEnd
 
 from .external_history import ExternalHistory
 
@@ -46,6 +46,7 @@ async def read_external_turn(
     turn: int,
     *,
     on_event: Callable[[AssistantText | ToolCall | ToolOutcome], None] | None = None,
+    on_preview: Callable[[str | None], None] | None = None,
     on_terminal: Callable[[], None] | None = None,
 ) -> TurnEnd:
     """Record visible events and return the terminal event only after validating the stream has ended.
@@ -61,6 +62,10 @@ async def read_external_turn(
             end = event
             if on_terminal is not None:
                 on_terminal()
+            continue
+        if isinstance(event, AssistantPreview):
+            if on_preview is not None:
+                on_preview(event.delta)
             continue
         if isinstance(event, AssistantText):
             history.append(turn, "assistant", text=event.text)

@@ -256,7 +256,7 @@ async def test_model_enter_distinguishes_native_and_claude_and_keeps_the_bound_a
     created = []
 
     class External:
-        async def prompt(self, prompt, *, on_event):
+        async def prompt(self, prompt, *, on_event, on_preview=None):
             return TurnEnd("external answer")
 
     def create(workspace, backend, model, *, workspace_write, collaboration_mode):
@@ -360,7 +360,7 @@ async def test_model_catalog_updates_once_without_changing_bound_sessions(
         return live, False
 
     class External:
-        async def prompt(self, prompt, *, on_event):
+        async def prompt(self, prompt, *, on_event, on_preview=None):
             return TurnEnd("external answer")
 
     opened = []

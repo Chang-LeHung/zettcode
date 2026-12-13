@@ -3684,7 +3684,8 @@ async def test_foreground_picker_binds_only_on_first_text_and_new_resets(monkeyp
     release = asyncio.Event()
 
     class External:
-        async def prompt(self, prompt, *, on_event):
+        async def prompt(self, prompt, *, on_event, on_preview):
+            assert on_preview is not None
             prompts.append(prompt.text)
             on_event(AssistantText("external answer"))
             seen.set()
@@ -7860,7 +7861,7 @@ async def test_foreground_page_in_flight_keeps_live_turn_or_is_discarded(tmp_pat
             assert release.wait(2)
         return original(self, **kwargs)
 
-    async def prompt(self, prompt, *, on_event):
+    async def prompt(self, prompt, *, on_event, on_preview=None):
         on_event(AssistantText(f"answer to {prompt.text}"))
         return TurnEnd()
 

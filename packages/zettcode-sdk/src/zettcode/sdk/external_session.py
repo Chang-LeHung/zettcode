@@ -526,6 +526,7 @@ class ForegroundSession:
         prompt: Prompt,
         *,
         on_event: Callable[[AssistantText | ToolCall | ToolOutcome], None] | None = None,
+        on_preview: Callable[[str | None], None] | None = None,
         on_approval: ForegroundApproval | None = None,
         on_question: QuestionHandler | None = None,
         stop: asyncio.Event | None = None,
@@ -534,6 +535,9 @@ class ForegroundSession:
         relayed: Relayed | None = None,
     ) -> TurnEnd:
         """Run a bound turn with optional local presenters and turn-scoped host tools.
+
+        ``on_preview`` receives transient text deltas (or None to discard them), not journal events.
+        The presenter must also discard its preview when a visible event commits or this call exits.
 
         For workspace-write or Plan, a caller providing ``is_current`` must pass a
         ``ForegroundStop`` and call its ``revoke()`` (or ``set()`` to also interrupt)
@@ -674,6 +678,7 @@ class ForegroundSession:
                 workspace_write=self.workspace_write,
                 collaboration_mode=self.collaboration_mode,
                 commit_interaction=commit.commit if commit is not None else None,
+                preview_text=on_preview is not None,
             )
             async with AsyncExitStack() as stack:
                 if stop is None:
@@ -736,7 +741,13 @@ class ForegroundSession:
                 revoker = asyncio.create_task(revoke_on_stop(stop)) if stop is not None else None
                 try:
                     stream = read_external_turn(
-                        conversation, vendor_prompt, journal, number, on_event=on_event, on_terminal=close_interactions
+                        conversation,
+                        vendor_prompt,
+                        journal,
+                        number,
+                        on_event=on_event,
+                        on_preview=on_preview,
+                        on_terminal=close_interactions,
                     )
                     if stop is None or capabilities.interrupt_timeout is None:
                         end = await stream

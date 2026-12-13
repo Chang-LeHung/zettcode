@@ -18,6 +18,7 @@ from claude_agent_sdk import (
     ResultError,
     ResultMessage,
     SdkMcpTool,
+    StreamEvent,
     SystemMessage,
     TextBlock,
     ToolResultBlock,
@@ -48,6 +49,7 @@ from zettcode.harness import (
 from zettcode.harness_claude_catalog import CLAUDE_CODE
 
 from ._approval import ClaudeApprovals
+from ._preview import ClaudePreview
 from ._questions import QUESTION_TOOL, ClaudeQuestions
 
 
@@ -107,6 +109,7 @@ def _options(
             mcp_servers=mcp_servers,
             # Allow only the host's scoped MCP tools, without replacing the vendor tool set or its rules.
             allowed_tools=[] if options.operator_approval else broker_tools,
+            include_partial_messages=options.preview_text,
             extra_args={"replay-user-messages": None},
             # The SDK emits --system-prompt= for None. The bare preset leaves the CLI prompt in place.
             system_prompt=system,
@@ -245,8 +248,11 @@ class ClaudeConversation(Conversation):
         session_id: str,
         approvals: ClaudeApprovals | None = None,
         questions: ClaudeQuestions | None = None,
+        *,
+        preview_text: bool = False,
     ) -> None:
         self.client = client
+        self._preview_text = preview_text
         self._resume_handle = session_id
         self._approvals = approvals
         self._questions = questions
@@ -266,16 +272,37 @@ class ClaudeConversation(Conversation):
         context: int | None = None
         bound = False
         unrelated = False
+        # The first attributed frame may be raw or typed. Raw provenance gates only the preview;
+        # it must not change the typed stream's history or telemetry decisions.
+        preview_bound = False
         calls: set[str] = set()
         pending: set[str] = set()
         if self._approvals is not None:
             self._approvals.turn = object()
         if self._questions is not None:
             self._questions.turn = object()
+        preview = ClaudePreview() if self._preview_text else None
         try:
             await self.client.query(_prompt_message(prompt, prompt_id))
             async for event in self.client.receive_messages():
-                if isinstance(event, SystemMessage) and event.subtype == "init":
+                if isinstance(event, StreamEvent):
+                    if (
+                        preview is None
+                        or event.session_id != self._resume_handle
+                        or event.parent_tool_use_id is not None
+                    ):
+                        continue
+                    if event.user_message_uuid or event.user_message_uuids:
+                        preview_bound = event.user_message_uuid == prompt_id or prompt_id in (
+                            event.user_message_uuids or ()
+                        )
+                    update = preview.see(event.event, bound=preview_bound)
+                    # Preserve the raw block framing even when attribution changes mid-block.
+                    if not preview_bound and update is None:
+                        update = preview.clear()
+                    if update is not None:
+                        yield update
+                elif isinstance(event, SystemMessage) and event.subtype == "init":
                     if event.data.get("session_id") == self._resume_handle and model is None:
                         model = _catalog_text(event.data.get("model"))
                 elif isinstance(event, (AssistantMessage, UserMessage)):
@@ -288,6 +315,9 @@ class ClaudeConversation(Conversation):
                                 event.user_message_uuids or ()
                             )
                             unrelated = not bound
+                            preview_bound = bound
+                            if not preview_bound and preview is not None and (update := preview.clear()) is not None:
+                                yield update
                         if unrelated:
                             continue
                         code = event.error or code
@@ -303,25 +333,33 @@ class ClaudeConversation(Conversation):
                     if isinstance(event.content, str):
                         continue
                     for block in event.content:
+                        visible: AssistantText | ToolCall | ToolOutcome
                         if assistant and isinstance(block, TextBlock):
-                            yield AssistantText(block.text)
+                            visible = AssistantText(block.text)
                         elif assistant and isinstance(block, ToolUseBlock) and block.id not in calls:
                             calls.add(block.id)
                             pending.add(block.id)
-                            yield ToolCall(block.id, block.name.removeprefix("mcp__zettcode__"), block.input)
+                            visible = ToolCall(block.id, block.name.removeprefix("mcp__zettcode__"), block.input)
                         elif isinstance(block, ToolResultBlock) and block.tool_use_id in pending:
                             pending.remove(block.tool_use_id)
-                            yield ToolOutcome(block.tool_use_id, _result_text(block), bool(block.is_error))
+                            visible = ToolOutcome(block.tool_use_id, _result_text(block), bool(block.is_error))
+                        else:
+                            continue
+                        if preview is not None:
+                            preview.committed()
+                        yield visible
                 elif isinstance(event, ResultMessage):
                     if event.session_id != self._resume_handle:
                         raise HarnessUnavailable("connection", "Claude Code returned another conversation's result")
+                    if preview is not None and (update := preview.reset()) is not None:
+                        yield update
                     prompt_ids = set(event.user_message_uuids or ())
                     if event.user_message_uuid is not None:
                         prompt_ids.add(event.user_message_uuid)
                     matches = prompt_id in prompt_ids
                     injected = bool(event.origin and event.origin.get("kind") != "human")
                     if not matches and (prompt_ids or injected):
-                        bound = unrelated = False
+                        bound = unrelated = preview_bound = False
                         continue
                     self._end_questions()
                     if self._approvals is not None:
@@ -451,4 +489,4 @@ class ClaudeHarness(Harness):
                 ) from error
             except (ClaudeSDKError, OSError) as error:
                 raise HarnessUnavailable("connection", f"Could not start Claude Code: {error}") from error
-            yield ClaudeConversation(client, session_id, approvals, questions)
+            yield ClaudeConversation(client, session_id, approvals, questions, preview_text=options.preview_text)
