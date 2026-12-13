@@ -62,6 +62,7 @@ class ForegroundHistory:
     older: int | None
     rows: list[Entry]
     anchors: dict[int | str, Entry]
+    tasks: tuple[tuple[str, str], ...] = ()
 
 
 class SessionMixin(ShellState):
@@ -254,14 +255,21 @@ class SessionMixin(ShellState):
         if page.older is not None:
             rows.notice("Scroll up at the top to load older events.")
         anchors: dict[int | str, Entry] = {}
+        latest_tasks: tuple[tuple[str, str], ...] = ()
+
+        def capture_plan(items: tuple[tuple[str, str], ...]) -> None:
+            nonlocal latest_tasks
+            latest_tasks = items
+
         replay_external(
             rows,
             events,
             harness=session.harness,
             has_older=page.older is not None,
             anchors=anchors,
+            on_plan=capture_plan,
         )
-        return ForegroundHistory(events, page.older, rows.entries, anchors)
+        return ForegroundHistory(events, page.older, rows.entries, anchors, latest_tasks)
 
     def _load_older_foreground(self) -> None:
         session, history = self._foreground_session, self._foreground_history
@@ -281,6 +289,7 @@ class SessionMixin(ShellState):
         self._foreground_session = None
         self._foreground_retry_text = None
         self._foreground_usage = ExternalUsage(complete=True)
+        self._foreground_tasks = ()
         self._foreground_model = self._foreground_effort = None
         self._foreground_choice = None
         self._foreground_workspace_write = False
@@ -344,6 +353,7 @@ class SessionMixin(ShellState):
         self._foreground_session = session
         self._foreground_retry_text = None
         self._foreground_usage, self._foreground_model, self._foreground_effort = status
+        self._foreground_tasks = history.tasks
         self._foreground_history = history
         self._foreground_choice = choice
         self._foreground_workspace_write = session.workspace_write

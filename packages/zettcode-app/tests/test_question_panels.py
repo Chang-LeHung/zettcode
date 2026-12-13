@@ -59,12 +59,12 @@ async def test_inbox_question_panel_keeps_context_controls_and_owner(tmp_path, m
     for _ in labels[1:]:
         drive.press("down")
     drive.press("space")
-    assert "[x] Choice 09" in drive.text()
+    assert "✓ 10. Choice 09" in drive.text()
     for _ in range(25):
         if " END" in drive.text():
             break
         drive.press("page_down")
-    assert " END" in drive.text() and "[x] Choice 09" in drive.text()
+    assert " END" in drive.text() and "✓ 10. Choice 09" in drive.text()
     assert drive.scroll(panel.prompt.rect.x, panel.prompt.rect.y, up=False)
     drive.press("tab")
     assert drive.focused_widget() is panel.answer and panel.answer.text == "  unsent draft  "
@@ -104,3 +104,34 @@ async def test_inbox_question_panel_keeps_context_controls_and_owner(tmp_path, m
     drive.press("ctrl_c")
     assert app.app.screens.top is inbox
     app._choice_client = client
+
+
+def test_live_question_page_send_row_and_empty_labels():
+    sent: list[tuple[int, ...]] = []
+    page = LiveQuestionPage(
+        "Pick items",
+        ("Alpha", "Beta"),
+        on_option=lambda _i: None,
+        on_answer=None,
+        on_cancel=lambda: None,
+        on_multiple=sent.append,
+    )
+    drive = Harness(page.panel(), width=50, height=10)
+    drive.render()
+    drive.press("space")
+    drive.press("down")
+    drive.press("down")  # Land on "➤ send" row.
+    drive.press("space")  # Space on send row must never add out-of-bounds index.
+    assert page.checked == {0}
+    drive.press("enter")
+    assert sent == [(0,)]
+
+    empty = LiveQuestionPage(
+        "Type only",
+        (),
+        on_option=lambda _i: None,
+        on_answer=lambda _text: None,
+        on_cancel=lambda: None,
+        on_multiple=lambda _items: None,
+    )
+    assert empty._rows() == []

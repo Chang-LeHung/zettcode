@@ -21,6 +21,7 @@ from claude_agent_sdk import (
     StreamEvent,
     SystemMessage,
     TextBlock,
+    ThinkingBlock,
     ToolResultBlock,
     ToolUseBlock,
     UserMessage,
@@ -39,12 +40,14 @@ from zettcode.harness import (
     HarnessUnavailable,
     OpenOptions,
     Prompt,
+    ReasoningText,
     Tool,
     ToolCall,
     ToolOutcome,
     TurnEnd,
     TurnEvent,
     TurnTelemetry,
+    VisibleEvent,
 )
 from zettcode.harness_claude_catalog import CLAUDE_CODE
 
@@ -333,9 +336,11 @@ class ClaudeConversation(Conversation):
                     if isinstance(event.content, str):
                         continue
                     for block in event.content:
-                        visible: AssistantText | ToolCall | ToolOutcome
+                        visible: VisibleEvent
                         if assistant and isinstance(block, TextBlock):
                             visible = AssistantText(block.text)
+                        elif assistant and isinstance(block, ThinkingBlock) and block.thinking.strip():
+                            visible = ReasoningText(block.thinking)
                         elif assistant and isinstance(block, ToolUseBlock) and block.id not in calls:
                             calls.add(block.id)
                             pending.add(block.id)

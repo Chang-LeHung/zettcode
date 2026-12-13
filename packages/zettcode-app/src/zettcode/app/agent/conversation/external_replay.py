@@ -2,12 +2,23 @@
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from zettcode.messaging.relayed import Relayed
-from zettcode.plugin_api.entries import Entry, EntryStatus
-from zettcode.sdk.external_history import ASSISTANT, LEGACY_TOOL, TOOL_CALL, TOOL_RESULT, TURN_END, USER, HistoryEvent
+from zettcode.plugin_api.entries import Entry, EntryStatus, ThinkingEntry
+from zettcode.sdk.external_history import (
+    ASSISTANT,
+    LEGACY_TOOL,
+    PLAN,
+    REASONING,
+    TOOL_CALL,
+    TOOL_RESULT,
+    TURN_END,
+    USER,
+    HistoryEvent,
+)
 
+from .external_tools import extract_external_plan
 from .transcript import Transcript
 
 
@@ -18,6 +29,7 @@ def replay_external(
     harness: str,
     has_older: bool,
     anchors: dict[int | str, Entry] | None = None,
+    on_plan: Callable[[tuple[tuple[str, str], ...]], None] | None = None,
 ) -> None:
     """Draw the visible events, optionally indexing rows by a key stable across prepends."""
 
@@ -27,11 +39,14 @@ def replay_external(
     calls = {call_key(event) for event in events if event.kind == TOOL_CALL}
     assistant_turns = {event.turn for event in events if event.kind == ASSISTANT}
     pending: dict[str, None] = {}
+    last_reasoning_turn: int | None = None
     for event in events:
         data = event.payload
         call = call_key(event)
         version = transcript.version
         anchor: int | str = id(event)
+        if event.kind != REASONING:
+            last_reasoning_turn = None
         if event.kind == USER:
             text = str(data.get("text", "")) + ("\n[Image attachments]" if data.get("images") else "")
             sender, via, group = data.get("sender"), data.get("via"), data.get("group")
@@ -55,15 +70,45 @@ def replay_external(
                 transcript.user_message(text)
         elif event.kind == ASSISTANT:
             transcript.append_answer(str(data.get("text", "")))
+        elif event.kind == REASONING:
+            if reasoning := str(data.get("text", "")):
+                if (
+                    last_reasoning_turn == event.turn
+                    and transcript.entries
+                    and isinstance(previous := transcript.entries[-1], ThinkingEntry)
+                ):
+                    previous.text += reasoning
+                    transcript._changed(previous)
+                else:
+                    transcript.restore_thinking(reasoning, None)
+                    last_reasoning_turn = event.turn
+        elif event.kind == PLAN:
+            if on_plan is not None and isinstance(raw_items := data.get("items"), list):
+                plan = tuple(
+                    (str(item[0]), str(item[1]))
+                    for item in raw_items
+                    if isinstance(item, list) and len(item) == 2 and str(item[1]).strip()
+                )
+                on_plan(plan)
         elif event.kind == TOOL_CALL:
             pending[call] = None
             name = data.get("name")
-            transcript.start_external_tool(
-                harness, call, name if isinstance(name, str) else "Tool", data.get("arguments")
-            )
+            tool_name = name if isinstance(name, str) else "Tool"
+            transcript.start_external_tool(harness, call, tool_name, data.get("arguments"))
+            if (
+                on_plan is not None
+                and (extracted := extract_external_plan(harness, tool_name, data.get("arguments"))) is not None
+            ):
+                on_plan(extracted)
             anchor = call
         elif event.kind == TOOL_RESULT:
-            status = EntryStatus.FAILED if data.get("error") else EntryStatus.COMPLETED
+            status = (
+                EntryStatus.FAILED
+                if data.get("error")
+                else EntryStatus.SKIPPED
+                if data.get("cancelled")
+                else EntryStatus.COMPLETED
+            )
             output = data.get("text")
             if call not in calls:
                 transcript.start_external_tool(harness, call, "Tool result", None)  # call may be on an older page

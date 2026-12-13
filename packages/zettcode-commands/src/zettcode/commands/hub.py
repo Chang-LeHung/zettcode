@@ -25,8 +25,8 @@ message graph through the SDK, the sessions stored for this workspace, and the d
   session id, reads one small index file, and never repairs it, opens a transcript, or writes. It only fills a value
   the daemon did not report, and takes CTX as the count and window of one known model — a saved snapshot, not what
   the process is working with now. CACHE uses the separate selected-branch report or bounded transcript recovery.
-* **Children**: the Daemons table and keys, limited to records whose explicit parent is the reader's session.
-  Stopped children stay listed; sharing a workspace or exchanging messages does not make a daemon a child.
+* **Subagents**: the Daemons table and keys, limited to records whose explicit parent is the reader's session.
+  Stopped subagents stay listed; sharing a workspace or exchanging messages does not make a daemon a subagent.
 * **History**: the sessions of this workspace that are only stored, with no process and no daemon record. ``Enter``
   starts a daemon on one, resuming its session.
 
@@ -108,9 +108,10 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
 __all__ = ["HubCommand", "HubData", "HubPage"]
 
 #: The tabs, in navigation order, and the tabs where a row is a daemon record.
-TABS = ("Graph", "Sessions", "Daemons", "Children", "History")
-GRAPH, SESSIONS, DAEMONS, CHILDREN, HISTORY = range(len(TABS))
-DAEMON_TABS = (DAEMONS, CHILDREN)
+TABS = ("Graph", "Sessions", "Daemons", "Subagents", "History")
+GRAPH, SESSIONS, DAEMONS, SUBAGENTS, HISTORY = range(len(TABS))
+CHILDREN = SUBAGENTS
+DAEMON_TABS = (DAEMONS, SUBAGENTS)
 START_TABS = (*DAEMON_TABS, HISTORY)
 
 #: What a daemon's status says when its process is gone, or when nothing says it is running.
@@ -1095,7 +1096,7 @@ class HubPage(ListPage):
             TabItem("Graph"),
             TabItem("Sessions", len(self.data.peers)),
             TabItem("Daemons", len(self.data.daemons)),
-            TabItem("Children", children),
+            TabItem("Subagents", children),
             TabItem("History", len(self.data.stored)),
         )
 
@@ -1905,7 +1906,7 @@ class HubPage(ListPage):
         self._external_history = HistoryView(source.harness, label, self._repaint, read)
 
     def _ask_to_delete(self) -> None:
-        """``d`` on Daemons or Children: ask, and delete on the second press of the same row.
+        """``d`` on Daemons or Subagents: ask, and delete on the second press of the same row.
 
         Deleting removes the record and the conversation, which cannot be brought back, so one key press only asks. A
         daemon whose process is running is not asked about: it is stopped first. The confirmation is kept by the row,
@@ -2004,7 +2005,7 @@ class HubPage(ListPage):
         return True
 
     def _chosen(self) -> None:
-        """Enter on Daemons, Children or History starts what is under the mark when nothing is running it: a daemon
+        """Enter on Daemons, Subagents or History starts what is under the mark when nothing is running it: a daemon
         whose process is gone, or a stored session.
 
         It says so on the page either way: that it is starting, or why nothing was started.

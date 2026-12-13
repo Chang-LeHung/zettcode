@@ -11,7 +11,7 @@ from zettcode.plugin_api.plugin import TuiPlugin
 from zettcode.plugin_api.state import ShellContext, TurnBuilder
 from zettcode.presenters import labels
 from zettcode.presenters.pulse import activity_glyph
-from zettcode.presenters.statusline import TURN_PARTS, Row, context_share, context_size, usage_parts
+from zettcode.presenters.statusline import TURN_PARTS, Row, compact_tokens, context_share, context_size, usage_parts
 from zettcode.presenters.text import (
     cache_text,
     calls_text,
@@ -20,7 +20,7 @@ from zettcode.presenters.text import (
     tokens_text,
     tools_text,
 )
-from zettcode.tui import OPTION, STATUS
+from zettcode.tui import ARROW_DOWN, ARROW_UP, OPTION, STATUS
 
 
 class ShellRows(TuiPlugin):
@@ -44,7 +44,12 @@ class ShellRows(TuiPlugin):
 
     def render_header_left(self, context: ShellContext) -> Row:
         """Label the app, the session (its title and the name others reach it by), and the workspace."""
-        return labels.header_left(context.session.workspace, context.session.name, context.session.handle)
+        return labels.header_left(
+            context.session.workspace,
+            context.session.name,
+            context.session.handle,
+            harness=context.session.harness,
+        )
 
     def render_header_right(self, context: ShellContext) -> Row:
         """Show the model and the reasoning effort the next request will use."""
@@ -57,11 +62,21 @@ class ShellRows(TuiPlugin):
         if activity.external_usage is not None:
             tokens, window, rate = activity.external_usage
             size = context_size(tokens, window)
+            token_parts = ""
+            if activity.external_tokens is not None:
+                sent, made = activity.external_tokens
+                pieces = [
+                    *(f"{ARROW_UP}{compact_tokens(sent)}" for _ in (0,) if sent is not None),
+                    *(f"{ARROW_DOWN}{compact_tokens(made)}" for _ in (0,) if made is not None),
+                ]
+                token_parts = " ".join(pieces)
             return labels.status_left(
                 activity.label,
                 icon=icon,
-                ctx=f"ctx {size or '—'}",
-                cache="cache —" if rate is None else f"{rate:.1%} cached",
+                permission=activity.external_mode or "ask",
+                tokens=token_parts,
+                ctx=f"ctx {size}" if size else "",
+                cache="" if rate is None else f"{rate:.1%} cached",
             )
         counters = usage_parts(activity.usage)
         model = context.model.config

@@ -40,8 +40,13 @@ class BarsMixin(ShellState):
     """Paint each row side from the segments the plugins registered."""
 
     def _terminal_title(self) -> str:
-        """Keep the brand marker and app name when the active session changes."""
-        return f"{HEADER} zettcode {SEPARATOR} {self._session_title or UNTITLED_SESSION}"
+        """Keep the brand marker, active harness slug, and app name when the active session changes."""
+        brand = (
+            f"{HEADER} zettcode {SEPARATOR} {self._foreground_choice.harness}"
+            if self._foreground_choice is not None
+            else f"{HEADER} zettcode"
+        )
+        return f"{brand} {SEPARATOR} {self._session_title or UNTITLED_SESSION}"
 
     def _header_left(self) -> TextLine:
         """Return the header's left side, whatever the plugins put there.
@@ -91,6 +96,13 @@ class BarsMixin(ShellState):
             )
         )
 
+    def _external_mode(self) -> str:
+        """Format external harness sandbox mode for the status line ``mode`` slot."""
+        choice = self._foreground_choice
+        if choice is None or choice.harness != "codex":
+            return ""
+        return "workspace-write" if self._foreground_workspace_write else "read-only"
+
     def _model_header_right(self) -> TextLine:
         """Return the header's right side: the plugins' segments, or the gauge.
 
@@ -99,16 +111,18 @@ class BarsMixin(ShellState):
         registered, which is a trade worth making for one second and the one
         moment a reader changed something here.
         """
-        if (choice := self._foreground_choice) is not None:
-            state = " (draft)" if self._harness_draft else ""
-            modes = ""
-            if choice.harness == "codex":
-                sandbox = "workspace-write" if self._foreground_workspace_write else "read-only"
-                modes = f" {SEPARATOR} {sandbox} {SEPARATOR} {self._foreground_collaboration.title()}"
-            row = labels.header_right(self._foreground_model or choice.model, self._foreground_effort or "")
-            rendered = row.text(self.agent.runtime.config.statusline_hidden).rstrip()
-            return TextLine((Span(f"{rendered}{modes}{state}  "),))
         gauge = self._effort_gauge()
+        if (choice := self._foreground_choice) is not None:
+            model_label = self._foreground_model or choice.model
+            if isinstance(gauge, ShimmerFrame):
+                return self._shimmer_row(gauge, model_label)
+            if gauge is not None:
+                return self._gauge_row(gauge, model_label)
+            collab = f" {SEPARATOR} {self._foreground_collaboration.title()}" if choice.harness == "codex" else ""
+            state = " (draft)" if self._harness_draft else ""
+            row = labels.header_right(model_label, self._foreground_effort or "")
+            rendered = row.text(self.agent.runtime.config.statusline_hidden).rstrip()
+            return TextLine((Span(f"{rendered}{collab}{state}  "),))
         model = self.model
         if gauge is None or model is None:
             # Nothing to animate the model and the gauge around: a machine with no model has no levels to switch
@@ -116,13 +130,20 @@ class BarsMixin(ShellState):
             return self._side("header", "right")
         if isinstance(gauge, ShimmerFrame):
             return self._shimmer_row(gauge, model.name)
+        return self._gauge_row(gauge, model.name)
+
+    def _gauge_row(self, gauge: object, model_name: str) -> TextLine:
+        """Render the effort transition gauge beside ``model_name``."""
+        from ..agent.conversation.effort_gauge import EffortFrame
+
+        assert isinstance(gauge, EffortFrame)
         theme = self.app.theme
         muted = Style(foreground=theme.muted)
         # The rail is the border colour brought toward the background, so an
         # unreached cell reads as a groove rather than as a dim line of text.
         groove = blend(theme.muted, theme.surface, 0.55)
         spans: list[Span] = [
-            Span(model.name, muted),
+            Span(model_name, muted),
             Span(f" {SEPARATOR} ", muted),
         ]
         away = 1.0 - gauge.presence
@@ -306,7 +327,8 @@ class BarsMixin(ShellState):
     def _shell_context(self) -> ShellContext:
         """Snapshot what a plugin's segment builder reads, rebuilt for one paint."""
         model = self.model
-        external = self._foreground_usage if self._foreground_choice is not None else None
+        choice = self._foreground_choice
+        external = self._foreground_usage if choice is not None else None
         return ShellContext(
             config=self.agent.runtime.config,
             session=SessionState(
@@ -315,6 +337,7 @@ class BarsMixin(ShellState):
                 name=self._session_title or UNTITLED_SESSION,
                 workspace=self.client.workspace,
                 handle=self.messenger.handle if self.messenger is not None else "",
+                harness=choice.harness if choice is not None else "",
             ),
             model=ModelState(
                 config=model,
@@ -330,13 +353,15 @@ class BarsMixin(ShellState):
                 permission=self.client.permission,
                 self_compact=self.client.self_compaction,
                 usage=self._usage,
-                tasks=plan_rows(self.client.session.tasks()),
+                tasks=self._foreground_tasks if choice is not None else plan_rows(self.client.session.tasks()),
                 frame=self.transcript.frame,
                 external_usage=(
                     (external.context, external.window, external.cache.rate if external.cache is not None else None)
                     if external is not None
                     else None
                 ),
+                external_mode=self._external_mode(),
+                external_tokens=(external.sent, external.made) if external is not None else None,
             ),
             display=DisplayState(
                 theme=self.app.theme,

@@ -20,7 +20,6 @@ from zettcode.harness import (
     ApprovalCapability,
     ApprovalDecision,
     ApprovalRequest,
-    AssistantText,
     Capabilities,
     EffortOptions,
     HarnessUnavailable,
@@ -30,11 +29,10 @@ from zettcode.harness import (
     QuestionHandler,
     QuestionRequest,
     Tool,
-    ToolCall,
-    ToolOutcome,
     ToolResult,
     TurnEnd,
     TurnTelemetry,
+    VisibleEvent,
 )
 from zettcode.messaging.relayed import REPLY_TOOL, Relayed
 
@@ -588,7 +586,7 @@ class ForegroundSession:
         self,
         prompt: Prompt,
         *,
-        on_event: Callable[[AssistantText | ToolCall | ToolOutcome], None] | None = None,
+        on_event: Callable[[VisibleEvent], None] | None = None,
         on_preview: Callable[[str | None], None] | None = None,
         on_ready: Callable[[], None] | None = None,
         on_approval: ForegroundApproval | None = None,

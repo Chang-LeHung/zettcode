@@ -65,7 +65,7 @@ def _render(entry: ToolEntry) -> str:
             '"WaitMsBeforeAsync"',
         ),
         ("claude-code", "Bash", {"command": "pwd", "description": "Print cwd"}, "Bash pwd", ToolEntry, '"description"'),
-        ("claude-code", "Read", {"file_path": "a.py", "offset": 4}, "Read a.py", ReadEntry, '"offset"'),
+        ("claude-code", "Read", {"file_path": "a.py", "offset": 4}, "Read a.py · from line 4", ReadEntry, '"offset"'),
         (
             "claude-code",
             "Edit",
@@ -231,3 +231,193 @@ async def test_foreground_live_and_resumed_rows_use_the_session_harness(
         live.external_arguments,
         live.text,
     )
+
+
+@pytest.mark.parametrize(
+    "harness, name, args, expected_title, expected_family",
+    [
+        ("claude-code", "Glob", {"pattern": "**/*.py"}, "Listed **/*.py", "glob"),
+        ("claude-code", "Grep", {"pattern": "TODO", "path": "src"}, "Searched TODO in src", "grep"),
+        ("claude-code", "WebSearch", {"query": "python 3.14"}, 'Searched the web for "python 3.14"', "web_search"),
+        ("claude-code", "WebFetch", {"url": "https://example.com"}, "Fetched https://example.com", "web_search"),
+        (
+            "claude-code",
+            "Agent",
+            {"subagent_type": "research", "description": "Inspect presenters"},
+            "Subagent research · Inspect presenters",
+            "task",
+        ),
+        (
+            "claude-code",
+            "TodoWrite",
+            {"todos": [{"content": "Ship it", "status": "in_progress"}]},
+            "Updated 1 todo",
+            "todo_write",
+        ),
+        ("claude-code", "Skill", {"skill": "find-skills"}, "Read skill find-skills", "read_skill"),
+        ("claude-code", "mcp__github__list_prs", {"repo": "zettcode"}, "MCP github/list_prs repo=zettcode", None),
+        ("agy", "write_file", {"Path": "new.py", "Content": "x = 1\n"}, "Write new.py", "write_file"),
+        (
+            "agy",
+            "edit_file",
+            {"Path": "app.py", "Target": "old", "Replacement": "new"},
+            "Edit app.py",
+            "edit",
+        ),
+        ("agy", "grep_search", {"Query": "needle", "SearchPath": "pkg"}, "Searched needle in pkg", "grep"),
+        ("agy", "find_by_name", {"Pattern": "*.toml"}, "Listed *.toml", "glob"),
+        ("agy", "search_web", {"query": "acp spec"}, 'Searched the web for "acp spec"', "web_search"),
+        (
+            "agy",
+            "invoke_subagent",
+            {"Role": "Code Reviewer", "Prompt": "Check diff"},
+            "Subagent Code Reviewer · Check diff",
+            "task",
+        ),
+        (
+            "agy",
+            "update_steps",
+            {"steps": [{"title": "Run tests", "status": "in_progress"}]},
+            "Updated 1 todo",
+            "todo_write",
+        ),
+        (
+            "agy",
+            "mcp_zettcode-0123456789abcdef_send_message",
+            {"to": "worker", "message": "hello"},
+            "Message to worker",
+            "send_message",
+        ),
+        ("codex", "webSearch", {"query": "ruff config"}, 'Searched the web for "ruff config"', "web_search"),
+    ],
+)
+def test_extended_external_tool_mappings(harness, name, args, expected_title, expected_family):
+    transcript = Transcript(clock=lambda: 0.0)
+    draw_event(transcript, ToolCall("c1", name, args), harness=harness)
+    draw_event(transcript, ToolOutcome("c1", "ok"), harness=harness)
+    (entry,) = transcript.entries
+    assert isinstance(entry, ToolEntry)
+    assert entry.title == expected_title
+    assert entry.external_family == expected_family
+    assert entry.tool == name
+
+
+def test_codex_file_change_renders_diff_and_cancelled_status():
+    from zettcode.plugin_api.entries import DeleteEntry, EntryStatus
+
+    transcript = Transcript(clock=lambda: 0.0)
+    diff = "@@ -1,2 +1,2 @@\n-old line\n+new line\n kept\n"
+    draw_event(
+        transcript,
+        ToolCall("fc1", "fileChange", {"changes": [{"path": "src/a.py", "kind": "update", "diff": diff}]}),
+        harness="codex",
+    )
+    draw_event(transcript, ToolOutcome("fc1", "Updated 1 file"), harness="codex")
+    (entry,) = transcript.entries
+    assert isinstance(entry, EditEntry) and entry.added == 1 and entry.removed == 1
+    rendered = _render(entry)
+    assert "Edit src/a.py" in rendered and "- old line" in rendered and "+ new line" in rendered
+
+    draw_event(
+        transcript,
+        ToolCall("fc2", "fileChange", {"changes": [{"path": "old.py", "kind": "delete", "diff": ""}]}),
+        harness="codex",
+    )
+    draw_event(transcript, ToolOutcome("fc2", "Codex file change declined.", cancelled=True), harness="codex")
+    deleted = transcript.entries[-1]
+    assert isinstance(deleted, DeleteEntry) and deleted.status is EntryStatus.SKIPPED
+
+
+def test_external_reasoning_and_plan_events_project_to_transcript_and_tasks():
+    from zettcode.harness import AssistantText, PlanUpdate, ReasoningText
+    from zettcode.plugin_api.entries import EntryStatus, ThinkingEntry
+
+    transcript = Transcript(clock=lambda: 0.0)
+    plans: list[tuple[tuple[str, str], ...]] = []
+    draw_event(transcript, ReasoningText("Checking files..."), harness="claude-code", on_plan=plans.append)
+    draw_event(
+        transcript,
+        PlanUpdate((("in_progress", "Inspect presenters"), ("pending", "Run tests"))),
+        harness="claude-code",
+        on_plan=plans.append,
+    )
+    draw_event(transcript, AssistantText("Done."), harness="claude-code", on_plan=plans.append)
+    thinking = next(entry for entry in transcript.entries if isinstance(entry, ThinkingEntry))
+    assert thinking.text == "Checking files..." and thinking.status is EntryStatus.COMPLETED
+    assert plans == [(("in_progress", "Inspect presenters"), ("pending", "Run tests"))]
+
+
+def test_replay_merges_consecutive_reasoning_chunks_per_turn():
+    from zettcode.plugin_api.entries import ThinkingEntry
+    from zettcode.sdk.external_history import REASONING
+
+    transcript = Transcript(clock=lambda: 0.0)
+    replay_external(
+        transcript,
+        [
+            HistoryEvent(1, REASONING, {"text": "Step 1 "}),
+            HistoryEvent(1, REASONING, {"text": "details."}),
+            HistoryEvent(2, REASONING, {"text": "Next turn."}),
+        ],
+        harness="agy",
+        has_older=False,
+    )
+    thoughts = [entry for entry in transcript.entries if isinstance(entry, ThinkingEntry)]
+    assert [entry.text for entry in thoughts] == ["Step 1 details.", "Next turn."]
+
+
+def test_live_reasoning_closes_before_tool_call_and_opens_fresh_block_after():
+    from zettcode.harness import ReasoningText
+    from zettcode.plugin_api.entries import EntryStatus, ThinkingEntry
+
+    transcript = Transcript(clock=lambda: 0.0)
+    draw_event(transcript, ReasoningText("Before tool."), harness="agy")
+    draw_event(transcript, ToolCall("c1", "run_command", {"CommandLine": "ls"}), harness="agy")
+    draw_event(transcript, ToolOutcome("c1", "ok"), harness="agy")
+    draw_event(transcript, ReasoningText("After tool."), harness="agy")
+    thoughts = [entry for entry in transcript.entries if isinstance(entry, ThinkingEntry)]
+    assert [entry.text for entry in thoughts] == ["Before tool.", "After tool."]
+    assert thoughts[0].status is EntryStatus.COMPLETED and thoughts[1].running
+
+
+def test_parse_unified_diff_truncates_on_context_limit_and_multi_file_codex_clears_path():
+    from zettcode.app.agent.conversation.external_tools import _parse_unified_diff, extract_external_plan
+
+    diff = "\n".join([" context"] * 5)
+    added, removed, rows = _parse_unified_diff(diff, limit=3)
+    assert (added, removed) == (0, 0) and rows[-1][0] == "@" and "truncated" in rows[-1][1]
+
+    transcript = Transcript(clock=lambda: 0.0)
+    draw_event(
+        transcript,
+        ToolCall(
+            "fc-multi",
+            "fileChange",
+            {
+                "changes": [
+                    {"path": "a.py", "kind": "update", "diff": "+a\n"},
+                    {"path": "b.py", "kind": "update", "diff": "+b\n"},
+                ]
+            },
+        ),
+        harness="codex",
+    )
+    draw_event(transcript, ToolOutcome("fc-multi", "Updated 2 files"), harness="codex")
+    (entry,) = transcript.entries
+    assert isinstance(entry, EditEntry) and entry.title == "Edit 2 files" and entry.path == ""
+    assert extract_external_plan("claude-code", "TodoWrite", {"todos": b"not-a-list"}) is None
+
+
+def test_external_turn_usage_guards_overflow_and_invalid_counters():
+    from zettcode.app.ui.app import ZettCodeApp
+    from zettcode.daemon.external_usage import ExternalUsage
+    from zettcode.harness import TurnTelemetry
+
+    before = ExternalUsage(sent=1000, made=100, cache=None)
+    telemetry = TurnTelemetry(input_tokens=1100, cached_input_tokens=800, output_tokens=120, thread_totals=True)
+    usage = ZettCodeApp._external_turn_usage(before, telemetry)
+    assert usage.input_tokens == 100 and usage.output_tokens == 20 and not usage.cache_reported
+    assert usage.cache_read_tokens == 0
+
+    bogus = TurnTelemetry(input_tokens=-5, cached_input_tokens=10, output_tokens=None)
+    assert ZettCodeApp._external_turn_usage(ExternalUsage(), bogus).requests == 0

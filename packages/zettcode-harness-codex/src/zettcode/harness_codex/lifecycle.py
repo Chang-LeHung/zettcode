@@ -21,20 +21,25 @@ from openai_codex.generated.v2_all import (
     CommandExecutionThreadItem,
     ConfigReadResponse,
     ConfigRequirementsReadResponse,
+    FileChangeThreadItem,
     FunctionCallOutputResponseItem,
     FunctionCallResponseItem,
     InputTextFunctionCallOutputContentItem,
     ModelReroutedNotification,
+    PatchApplyStatus,
     ProjectConfigLayerSource,
     RawResponseItemCompletedNotification,
+    ReasoningThreadItem,
     SystemConfigLayerSource,
     ThreadResumeResponse,
     ThreadStartResponse,
     ThreadTokenUsage,
     ThreadTokenUsageUpdatedNotification,
     TokenUsageBreakdown,
+    TurnPlanUpdatedNotification,
     TurnStartResponse,
     UserConfigLayerSource,
+    WebSearchThreadItem,
     WorkspaceWriteSandboxPolicy,
 )
 from openai_codex.models import (
@@ -55,7 +60,9 @@ from zettcode.harness import (
     Harness,
     HarnessUnavailable,
     OpenOptions,
+    PlanUpdate,
     Prompt,
+    ReasoningText,
     ToolCall,
     ToolOutcome,
     TurnEnd,
@@ -349,6 +356,48 @@ class _CommandEvents:
             events.extend(self._outcome(canonical, output, error))
         return tuple(events)
 
+    def observe_file_change(
+        self, item: FileChangeThreadItem, *, started: bool = False
+    ) -> tuple[ToolCall | ToolOutcome, ...]:
+        canonical = self._canonical(f"fileChange:{item.id}")
+        events: list[ToolCall | ToolOutcome] = []
+        if canonical not in self._calls:
+            self._calls.add(canonical)
+            changes: list[dict[str, object]] = []
+            for change in item.changes:
+                kind = change.kind.root
+                entry: dict[str, object] = {"path": change.path, "kind": kind.type, "diff": change.diff}
+                move_path = getattr(kind, "move_path", None)
+                if isinstance(move_path, str) and move_path:
+                    entry["move_path"] = move_path
+                changes.append(entry)
+            events.append(ToolCall(canonical, "fileChange", {"changes": changes}))
+        if not started and item.status is not PatchApplyStatus.in_progress and canonical not in self._outcomes:
+            self._outcomes.add(canonical)
+            cancelled = item.status is PatchApplyStatus.declined
+            error = item.status is PatchApplyStatus.failed
+            if error:
+                text: str | None = "Codex file change failed."
+            elif cancelled:
+                text = "Codex file change declined."
+            else:
+                text = f"Updated {len(item.changes)} file" + ("" if len(item.changes) == 1 else "s")
+            events.append(ToolOutcome(canonical, text, error=error, cancelled=cancelled))
+        return tuple(events)
+
+    def observe_web_search(
+        self, item: WebSearchThreadItem, *, started: bool = False
+    ) -> tuple[ToolCall | ToolOutcome, ...]:
+        canonical = self._canonical(f"webSearch:{item.id}")
+        events: list[ToolCall | ToolOutcome] = []
+        if canonical not in self._calls:
+            self._calls.add(canonical)
+            events.append(ToolCall(canonical, "webSearch", {"query": item.query}))
+        if not started and canonical not in self._outcomes:
+            self._outcomes.add(canonical)
+            events.append(ToolOutcome(canonical, None, error=False))
+        return tuple(events)
+
     def observe_raw(
         self, item: FunctionCallResponseItem | FunctionCallOutputResponseItem
     ) -> tuple[ToolCall | ToolOutcome, ...]:
@@ -501,6 +550,17 @@ class _Conversation(Conversation):
                         seen_items.add(payload.item_id)
                         visible.append(payload.delta)
                         yield AssistantText(payload.delta)
+                elif isinstance(payload, TurnPlanUpdatedNotification):
+                    if (payload.thread_id, payload.turn_id) == (self._thread_id, turn_id):
+                        items = tuple(
+                            (
+                                "in_progress" if step.status.value == "inProgress" else step.status.value,
+                                step.step,
+                            )
+                            for step in payload.plan
+                            if step.step.strip()
+                        )
+                        yield PlanUpdate(items)
                 elif isinstance(payload, (ItemStartedNotification, ItemCompletedNotification)):
                     item = payload.item.root
                     if isinstance(item, CommandExecutionThreadItem):
@@ -510,6 +570,28 @@ class _Conversation(Conversation):
                             item, started=isinstance(payload, ItemStartedNotification)
                         ):
                             yield command_event
+                    elif isinstance(item, FileChangeThreadItem):
+                        if payload.thread_id != self._thread_id or payload.turn_id != turn_id:
+                            raise HarnessUnavailable("connection", "Codex returned a file change item for another turn")
+                        for change_event in commands.observe_file_change(
+                            item, started=isinstance(payload, ItemStartedNotification)
+                        ):
+                            yield change_event
+                    elif isinstance(item, WebSearchThreadItem):
+                        if payload.thread_id != self._thread_id or payload.turn_id != turn_id:
+                            raise HarnessUnavailable("connection", "Codex returned a web search item for another turn")
+                        for search_event in commands.observe_web_search(
+                            item, started=isinstance(payload, ItemStartedNotification)
+                        ):
+                            yield search_event
+                    elif isinstance(payload, ItemCompletedNotification) and isinstance(item, ReasoningThreadItem):
+                        if payload.thread_id != self._thread_id or payload.turn_id != turn_id:
+                            raise HarnessUnavailable("connection", "Codex returned a reasoning item for another turn")
+                        if item.id not in seen_items:
+                            seen_items.add(item.id)
+                            parts = [p for p in (*(item.summary or ()), *(item.content or ())) if p.strip()]
+                            if parts:
+                                yield ReasoningText("\n".join(parts))
                     elif isinstance(payload, ItemCompletedNotification) and isinstance(item, AgentMessageThreadItem):
                         if payload.thread_id != self._thread_id or payload.turn_id != turn_id:
                             raise HarnessUnavailable("connection", "Codex returned a completed item for another turn")
@@ -579,6 +661,17 @@ class _Conversation(Conversation):
                         if isinstance(item, CommandExecutionThreadItem):
                             for command_event in commands.observe(item):
                                 yield command_event
+                        elif isinstance(item, FileChangeThreadItem):
+                            for change_event in commands.observe_file_change(item):
+                                yield change_event
+                        elif isinstance(item, WebSearchThreadItem):
+                            for search_event in commands.observe_web_search(item):
+                                yield search_event
+                        elif isinstance(item, ReasoningThreadItem) and item.id not in seen_items:
+                            seen_items.add(item.id)
+                            parts = [p for p in (*(item.summary or ()), *(item.content or ())) if p.strip()]
+                            if parts:
+                                yield ReasoningText("\n".join(parts))
                         elif (
                             not failed
                             and isinstance(item, AgentMessageThreadItem)

@@ -17,10 +17,13 @@ from zettcode.tui import (
     KeyEvent,
     ListItem,
     ListPage,
+    MouseAction,
+    MouseEvent,
     Overlay,
     OverlaySlot,
     Rect,
     Screen,
+    Span,
     walk,
 )
 from zettcode.tui.core.geometry import Constraints, Size
@@ -96,6 +99,24 @@ def _literal(text: str) -> str:
 _AGY_REQUEST = "AGY permission request: "
 _AGY_CONTEXT = ["Effective cwd: not provided by AGY", "Effective sandbox disposition: not provided by AGY"]
 _AGY_MESSAGE_TOOL = re.compile(r"mcp_zettcode-[a-f0-9]{16}_send_message")
+_FIELD_LABELS = (
+    "Action: ",
+    "Details: ",
+    "Directory: ",
+    "Reason: ",
+    "Recipient: ",
+    "Group: ",
+    "Message: ",
+    "Mode: ",
+    "Source: ",
+    "Session: ",
+    "Effective cwd: ",
+    "Effective sandbox disposition: ",
+)
+_FULL_WARNINGS = (
+    "Full access for this and all future actions on this connection.",
+    "No sandbox or further approvals. Never carried on resume.",
+)
 
 
 def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -224,6 +245,10 @@ class HarnessApprovalPage(ListPage):
         self.ready = False
         self._painted_choices = False
         self.rows: list[str] = []
+        # Per-wrapped-row styling metadata: (is_full_warning, field_label_prefix_len).
+        # Computed before wrapping so wrapped warning lines keep warning style and wrapped
+        # untrusted values can never masquerade as trusted field labels.
+        self._row_meta: list[tuple[bool, int]] = []
         self._offset = 0
         self._visible = 0
         self._reviewed = 0
@@ -276,6 +301,14 @@ class HarnessApprovalPage(ListPage):
                     self._offset = max(0, self._offset - self._visible)
                 host.invalidate()
             return True
+        if isinstance(event, MouseEvent) and event.action in (MouseAction.SCROLL_UP, MouseAction.SCROLL_DOWN):
+            if self._visible:
+                if event.action is MouseAction.SCROLL_DOWN:
+                    self._offset = min(self._offset + 3, self._reviewed, len(self.rows) - self._visible)
+                else:
+                    self._offset = max(0, self._offset - 3)
+                host.invalidate()
+            return True
         if self.confirming and pressed(event) == "F":
             if self.ready and self.list.current is _CONFIRM and not event.meta and not self._covered():
                 self.on_answer(ApprovalDecision.FULL)
@@ -307,18 +340,27 @@ class HarnessApprovalPage(ListPage):
         self.ready = False
         self._offset = self._reviewed = self._width = 0
 
+    def _scope_rows_with_meta(self, width: int) -> tuple[list[str], list[tuple[bool, int]]]:
+        """Return wrapped scope rows and per-row styling metadata."""
+        room = max(1, width - 4)
+        rows: list[str] = []
+        meta: list[tuple[bool, int]] = []
+        if self.confirming:
+            for line in _FULL_WARNINGS:
+                for wrapped in wrap_columns(line, room):
+                    rows.append(wrapped)
+                    meta.append((True, 0))
+        for line in self.fields:
+            prefix_len = next((len(prefix) for prefix in _FIELD_LABELS if line.startswith(prefix)), 0)
+            for index, wrapped in enumerate(wrap_columns(line, room)):
+                rows.append(wrapped)
+                meta.append((False, min(prefix_len, len(wrapped)) if index == 0 else 0))
+        return rows, meta
+
     def _scope_rows(self, width: int) -> list[str]:
         """Return the scope wrapped to a panel ``width`` columns wide."""
-        room = max(1, width - 4)
-        warning = (
-            [
-                "Full access for this and all future actions on this connection.",
-                "No sandbox or further approvals. Never carried on resume.",
-            ]
-            if self.confirming
-            else []
-        )
-        return [row for line in (*warning, *self.fields) for row in wrap_columns(line, room)]
+        rows, _ = self._scope_rows_with_meta(width)
+        return rows
 
     def _footer_rows(self, *, scrolling: bool) -> tuple[str, str]:
         """Return the hint on the bottom row, and the short form for a narrow panel.
@@ -402,7 +444,7 @@ class HarnessApprovalPage(ListPage):
         if self.list.items and room != self._width:
             self._reset_review()
             self._width = room
-            self.rows = self._scope_rows(rect.width)
+            self.rows, self._row_meta = self._scope_rows_with_meta(rect.width)
         scrolling = bool(self.list.items) and 1 <= available < len(self.rows)
         full, compact = self._footer_rows(scrolling=scrolling)
         self.title = self._title(room)
@@ -416,15 +458,30 @@ class HarnessApprovalPage(ListPage):
         self._offset = min(self._offset, len(self.rows) - self._visible)
         self.list.layout(Rect(rect.x + 2, rect.y + 3 + self._visible, room, len(self.list.items)))
 
+    def _scope_spans(self, row: str, meta: tuple[bool, int], *, background: str) -> tuple[Span, ...]:
+        """Style one wrapped scope row while keeping every character verbatim."""
+        is_warning, prefix_len = meta
+        if is_warning:
+            return (Span(row, Style(foreground=self.theme.warning, background=background, bold=True)),)
+        if prefix_len > 0:
+            return (
+                Span(row[:prefix_len], Style(foreground=self.theme.accent, background=background)),
+                Span(row[prefix_len:], Style(foreground=self.theme.text, background=background)),
+            )
+        return (Span(row, Style(foreground=self.theme.text, background=background)),)
+
     def render(self, canvas: Canvas) -> None:
         super().render(canvas)
         room = max(0, self.rect.width - 4)
-        style = Style(foreground=self.theme.text, background=self.theme.surface_alt)
+        background = self.theme.surface_alt
+        style = Style(foreground=self.theme.text, background=background)
         x, y = self.rect.x + 2, self.rect.y + 2
         end = self._offset + self._visible
         if self._visible:
             for index, row in enumerate(self.rows[self._offset : end]):
-                canvas.draw_text(x, y + index, row, style, max_width=room)
+                row_index = self._offset + index
+                meta = self._row_meta[row_index] if row_index < len(self._row_meta) else (False, 0)
+                canvas.draw_spans(x, y + index, self._scope_spans(row, meta, background=background), max_width=room)
             # Rows painted under something else were not shown to anyone, so they
             # are not reviewed: a scope a toast covers stays unread, whatever the
             # window did while it was there.
@@ -432,8 +489,14 @@ class HarnessApprovalPage(ListPage):
             if not covered and self._offset <= self._reviewed:
                 self._reviewed = max(self._reviewed, end)
             if self._visible < len(self.rows):
+                unread = self._reviewed < len(self.rows)
+                status_style = Style(
+                    foreground=self.theme.warning if unread else self.theme.muted,
+                    background=background,
+                    bold=unread,
+                )
                 canvas.draw_text(
-                    x, y + self._visible, self._status_row(self._offset + 1, end, room), style, max_width=room
+                    x, y + self._visible, self._status_row(self._offset + 1, end, room), status_style, max_width=room
                 )
             self._painted_choices = True
             self.ready = not covered and self._reviewed == len(self.rows)

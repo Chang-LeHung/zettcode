@@ -162,6 +162,20 @@ class AssistantText:
 
 
 @dataclass(frozen=True, slots=True)
+class ReasoningText:
+    """Committed model reasoning or thinking text emitted during a turn."""
+
+    text: str
+
+
+@dataclass(frozen=True, slots=True)
+class PlanUpdate:
+    """Current task plan as ``(status, content)`` pairs, where status is pending/in_progress/completed."""
+
+    items: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True, slots=True)
 class ToolCall:
     call_id: str
     name: str
@@ -173,6 +187,7 @@ class ToolOutcome:
     call_id: str
     text: str | None
     error: bool = False
+    cancelled: bool = False
 
 
 FailureKind = Literal[
@@ -230,7 +245,8 @@ class AssistantPreview:
     delta: str | None
 
 
-TurnEvent = AssistantText | ToolCall | ToolOutcome | AssistantPreview | TurnEnd
+VisibleEvent = AssistantText | ReasoningText | PlanUpdate | ToolCall | ToolOutcome
+TurnEvent = VisibleEvent | AssistantPreview | TurnEnd
 
 
 class Conversation(ABC):

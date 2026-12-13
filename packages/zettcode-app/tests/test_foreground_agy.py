@@ -158,7 +158,8 @@ async def test_external_foreground_status_uses_vendor_measurement_and_native_com
     try:
         assert app.submit("context only")
         await eventually(lambda: "ctx 12.0%" in app._status_left().text)
-        assert "cache —" in app._status_left().text
+        assert "cache" not in app._status_left().text
+        assert "◈ zettcode · agy" in app._header_left().text
         assert "Processed for" in drive.text()
         assert app.submit("measured zero")
         await eventually(lambda: "0.0% cached" in app._status_left().text)
@@ -173,7 +174,7 @@ async def test_external_foreground_status_uses_vendor_measurement_and_native_com
         assert "vendor-model · medium" in app._model_header_right().text
         assert "User: measured zero" not in drive.text()
         assert app.submit("broken stream")
-        await eventually(lambda: "ctx —" in app._status_left().text)
+        await eventually(lambda: "ctx" not in app._status_left().text)
     finally:
         await app.stop_background()
 

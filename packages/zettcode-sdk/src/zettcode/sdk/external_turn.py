@@ -6,7 +6,18 @@ import asyncio
 from collections.abc import Callable, Coroutine
 from typing import Any
 
-from zettcode.harness import AssistantPreview, AssistantText, Conversation, Prompt, ToolCall, ToolOutcome, TurnEnd
+from zettcode.harness import (
+    AssistantPreview,
+    AssistantText,
+    Conversation,
+    PlanUpdate,
+    Prompt,
+    ReasoningText,
+    ToolCall,
+    ToolOutcome,
+    TurnEnd,
+    VisibleEvent,
+)
 
 from .external_history import ExternalHistory
 
@@ -45,7 +56,7 @@ async def read_external_turn(
     history: ExternalHistory,
     turn: int,
     *,
-    on_event: Callable[[AssistantText | ToolCall | ToolOutcome], None] | None = None,
+    on_event: Callable[[VisibleEvent], None] | None = None,
     on_preview: Callable[[str | None], None] | None = None,
     on_terminal: Callable[[], None] | None = None,
 ) -> TurnEnd:
@@ -69,6 +80,10 @@ async def read_external_turn(
             continue
         if isinstance(event, AssistantText):
             history.append(turn, "assistant", text=event.text)
+        elif isinstance(event, ReasoningText):
+            history.append(turn, "reasoning", text=event.text)
+        elif isinstance(event, PlanUpdate):
+            history.append(turn, "plan", items=[list(pair) for pair in event.items])
         elif isinstance(event, (ToolCall, ToolOutcome)):
             history.append_tool(turn, event)
         else:

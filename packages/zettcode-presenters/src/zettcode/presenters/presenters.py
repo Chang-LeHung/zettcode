@@ -498,14 +498,17 @@ class ToolPresenter(Presenter[T]):
             if isinstance(entry, FileChangeEntry) and entry.shows_diff and entry.text:
                 lines.append(TextLine((Span(f"{' ' * (CONTENT_INDENT * 2)}Result:", muted),)))
                 lines.extend(self.output_lines(entry, width, theme, muted, language=None))
+            arg_text = entry.external_arguments
+            arg_lang = "json" if arg_text.lstrip().startswith(("{", "[")) else None
+            lines.append(TextLine((Span(f"{' ' * (CONTENT_INDENT * 2)}Arguments:", muted),)))
             lines.extend(
                 self.detail_lines(
-                    f"Arguments: {entry.external_arguments}",
+                    arg_text,
                     width,
                     theme,
                     muted,
                     limit=TOOL_EXPANDED_ROWS,
-                    language=None,
+                    language=arg_lang,
                 )
             )
         return [layout_rich_lines((line,), width, wrap=False)[0] if line.spans else line for line in lines]
