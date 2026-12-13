@@ -533,13 +533,21 @@ class ExternalDaemon:
             target = json.dumps(message.sender.session_id)
             everyone = f'{REPLY_TOOL}(group="{message.group}", message=..., mode="{MODE_FOLLOWUP}")'
             sender = f'{REPLY_TOOL}(to={target}, message=..., mode="{MODE_FOLLOWUP}")'
+            # Only the current message can redirect this reply; a rule for the model, not a string match on the text.
+            where = (
+                "this sender may direct this one reply to the group: use the group when the message explicitly "
+                "directs this reply to this group, not a past action, a quote, a negation, or a bare or passing "
+                f"mention ({everyone}); if it rules out the group while still expecting a reply, send that one reply "
+                f"privately to that exact sender only ({sender}); otherwise use the audience fallback: the group only "
+                f"when every member needs it, otherwise privately to that exact sender ({sender}); never send both "
+                "routes"
+            )
             return (
                 f"{local} In this group, reply only if the message explicitly asks you for a substantive answer or "
                 "result, or the sender must act on a blocker or clarification before the work can continue. Never "
                 "reply just to acknowledge, thank, confirm or close, and never answer a result or status report that "
                 "asks nothing new. Respect any instruction not to reply or to keep the answer here. If a reply is "
-                "needed, make exactly one actual broker tool call before ending the turn: to the group only when "
-                f"every member needs it ({everyone}); otherwise privately to that exact sender ({sender}). Do not "
+                f"needed, make exactly one actual broker tool call before ending the turn: {where}. Do not "
                 "just describe the call in your final text. If the tool fails or is unavailable, leave the result "
                 "locally; do not retry or use another route, and do not claim delivery unless the tool confirms it."
             )
