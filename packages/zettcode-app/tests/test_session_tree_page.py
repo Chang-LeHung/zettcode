@@ -35,27 +35,27 @@ def test_tree_renders_connectors_and_cell_aligned_fields_across_views():
         current="nested",
     )
     active = terminal.text()
-    assert "└─ ●▾" in active and "├─ ●▾" not in active  # No phantom sibling from All.
-    assert "?▾" in active and "unknown parent" in active
+    assert "└─ ▾ ○" in active and "├─ ▾ ○" not in active  # No phantom sibling from All.
+    assert "▾ ?" in active and "unknown parent" in active
 
     terminal.press("tab")
     frame = terminal.render()
     lines = frame.lines
     header = next(line for line in lines if "HARNESS" in line)
-    root = next(line for line in lines if "root01" in line)
+    root = next(line for line in lines if "根會話" in line)
     child = next(line for line in lines if "Claude child" in line)
-    nested = next(line for line in lines if "nested" in line)
+    nested = next(line for line in lines if "子會話" in line)
     history = next(line for line in lines if "Historical" in line)
-    assert "├─ ●▾" in child
-    assert "│ └─*●·" in nested
-    assert "└─ ○·" in history
+    assert "├─ ▾ ○" in child
+    assert "│ └─ · ○" in nested and "*" in nested
+    assert "└─ · ◌" in history
     assert "▸" in nested and "▸" not in root
-    columns = [_column(header, label) for label in ("ID", "HARNESS", "TITLE", "WORKSPACE")]
+    columns = [_column(header, label) for label in ("STATE", "HARNESS", "WORKSPACE")]
     for row, fields in (
-        (root, ("root01", "zettcode", "根會話", "工作區")),
-        (child, ("a", "claude-code", "Claude child", "claude")),
-        (nested, ("nested", "外部", "子會話", "跨語系")),
-        (history, ("b", "—", "Historical", "—")),
+        (root, ("live", "ZettCode", "工作區")),
+        (child, ("live", "Claude Code", "claude")),
+        (nested, ("live", "外部", "跨語系")),
+        (history, ("offline", "—", "—")),
     ):
         offset = 0
         for expected, value in zip(columns, fields, strict=True):
@@ -65,7 +65,7 @@ def test_tree_renders_connectors_and_cell_aligned_fields_across_views():
     assert next(line for line in active.splitlines() if "HARNESS" in line) == header.rstrip()
     assert page.list.current.current
     terminal.press("up")
-    assert "│ └─*●·" in terminal.text() and not page.list.current.current
+    assert "│ └─ · ○" in terminal.text() and not page.list.current.current
 
 
 def test_tree_shrinks_id_to_leave_room_for_both_core_labels():
@@ -77,8 +77,8 @@ def test_tree_shrinks_id_to_leave_room_for_both_core_labels():
         width=23,
     )
     frame = terminal.render()
-    assert "t01 ze… 根…" in frame.text
-    assert "└─ ●· ted cl… 子…" in frame.text
+    assert "▾ ○ 根會話" in frame.text
+    assert "└─ · ○ 子會話" in frame.text
     assert "工作區" not in frame.text
     assert all(display_width(line) == 23 for line in frame.lines)
 
@@ -87,7 +87,7 @@ def test_tree_shows_rejected_parent_link_before_a_truncated_title():
     _, terminal = _panel(
         [_session("root01", parent="not a valid ID", title="Build tool refactor: " + "notes " * 20, harness="codex")],
     )
-    row = next(line for line in terminal.render().lines if "root01" in line)
+    row = next(line for line in terminal.render().lines if "invalid parent link" in line)
     assert "invalid parent link · Build tool refactor:" in row
     assert "…" in row
 
@@ -105,16 +105,16 @@ def test_tree_compresses_a_deep_narrow_prefix_before_title_or_harness():
     ]
     page, terminal = _panel(sessions, current="n01099", width=35, height=10)
     narrow = terminal.render()
-    assert "…└─*●· n01099 codex   跨語系…" in narrow.text
+    assert "…" in narrow.text and "└─ · ○ 跨語系標題" in narrow.text
     assert "WORKSPACE" not in narrow.text and "工作區" not in narrow.text
     assert all(display_width(line) == 35 for line in narrow.lines)
 
-    terminal.resize(105, 10)
+    terminal.resize(110, 10)
     wide = terminal.render()
     row = next(line for line in wide.lines if "n01099" in line)
-    assert "…" in row and "└─*●·" in row and "codex" in row
-    assert "這是一個很長的工作區名稱" in row and "WORKSPACE" in wide.text
-    assert all(display_width(line) == 105 for line in wide.lines)
+    assert "…" in row and "└─ · ○" in row and "Codex" in row
+    assert "這是一個很長的工作區名稱"[:8] in row and "WORKSPACE" in wide.text
+    assert all(display_width(line) == 110 for line in wide.lines)
     assert page.list.current.current
 
     terminal.press("home")
@@ -153,7 +153,7 @@ def test_tree_recursive_keys_use_validated_history_and_keep_cursor_and_viewports
     send(b"\x1b[1;2D")
     assert page.collapsed == {"root", "live", "old"}
     folded = terminal.render()
-    assert "●▸" in folded.lines[before] and "Selected root" in folded.lines[before]
+    assert "▸ ○ Selected root" in folded.lines[before]
     assert "Current child" not in folded.text
     assert not page.list.current.current
 
@@ -161,7 +161,7 @@ def test_tree_recursive_keys_use_validated_history_and_keep_cursor_and_viewports
     terminal.press("enter")  # Plain Enter opens only the root.
     terminal.press("right")  # Plain Right enters the open branch's first child.
     text = terminal.text()
-    assert "*●▸" in text and "Current child" in text and "Old branch" not in text
+    assert "▸ ○ Current child *" in text and "Old branch" not in text
     assert page.list.current.current
     terminal.press("right")  # Open Current child, then enter Old branch.
     terminal.press("right")
@@ -195,11 +195,11 @@ def test_hub_style_tabs_summary_and_selection_remain_distinct_in_both_palettes()
             theme=theme,
         )
         frame = terminal.render()
-        assert "Session tree    Active   All" in frame.text
-        active = next(span for span in frame.styled[1] if span.text.strip() == "Active")
+        assert "Session tree" in frame.lines[1] and "Active 2" in frame.lines[1] and "All 3" in frame.lines[1]
+        active = next(span for span in frame.styled[1] if "Active" in span.text)
         assert active.style.background == theme.accent
         assert contrast(active.style.foreground, active.style.background) >= 4.5
-        assert "2 sessions" in frame.lines[2] and "* current" in frame.lines[2]
+        assert "2 sessions" in frame.lines[1] and "* current" in frame.lines[2]
         terminal.press("down")
         frame = terminal.render()
         index = next(i for i, line in enumerate(frame.lines) if "Marked child" in line)
@@ -209,16 +209,16 @@ def test_hub_style_tabs_summary_and_selection_remain_distinct_in_both_palettes()
         assert any(
             "working" in span.text and span.style.foreground == theme.accent_bright for span in frame.styled[index]
         )
-        assert "*●▾" in frame.text and "i details" in frame.lines[-1]
+        assert "▾ ○ Parent *" in frame.text and "i details" in frame.lines[-1]
         [back_tab] = InputDecoder().feed(b"\x1b[Z")
         assert terminal.dispatch(translate(back_tab))
         frame = terminal.render()
-        assert "3 sessions" in frame.lines[2] and "Earlier run" in frame.text
-        all_tab = next(span for span in frame.styled[1] if span.text.strip() == "All")
+        assert "3 sessions" in frame.lines[1] and "Earlier run" in frame.text
+        all_tab = next(span for span in frame.styled[1] if "All" in span.text)
         assert all_tab.style.background == theme.accent
         terminal.press("left")  # The selected child returns to its parent.
         terminal.press("enter")
-        assert "2 of 3 shown · 1 folded" in terminal.text()
+        assert "1 folded" in terminal.text()
         assert page.list.current.current
 
 
@@ -259,17 +259,19 @@ def test_columns_and_details_show_only_available_metadata_and_keep_cursor():
         assert _column(header, column) == _column(child, value)
     assert terminal.write("i")
     details = terminal.text()
+    terminal.press("end")
+    details += "\n" + terminal.text()
     for value in (
-        f"Session ID: {identity}",
-        f"Parent ID: {parent}",
-        "Title: **Literal child**",
-        "Name: worker",
-        "Parent link: daemon attachment",
-        "Workspace: /full/path/工作區",
-        "Harness: codex",
-        "Effort: high",
-        "Context: 0 / 80,000 tokens",
-        "Session cache hit: 25.0% (1/2 calls measured)",
+        identity,
+        parent,
+        "**Literal child**",
+        "worker",
+        "daemon attachment",
+        "/full/path/工作區",
+        "Codex (read-only)",
+        "high",
+        "0 / 80,000 tokens",
+        "25.0% (1/2 calls measured)",
     ):
         assert value in details
     terminal.resize(25, 10)
@@ -283,7 +285,8 @@ def test_columns_and_details_show_only_available_metadata_and_keep_cursor():
     assert page.include_history and page.list.current.value.session.session_id == identity
     terminal.press("up")
     assert terminal.write("i")
-    assert "Model:" not in terminal.text() and "Context:" not in terminal.text()
+    assert "Model" not in terminal.text() or "GPT-6.2-sol" not in terminal.text()
+    assert "Context" not in terminal.text()
 
 
 def test_tree_details_label_vendor_cache_scope_without_inventing_call_coverage():
@@ -304,7 +307,7 @@ def test_tree_details_label_vendor_cache_scope_without_inventing_call_coverage()
         )
         assert terminal.write("i")
         details = terminal.text()
-        assert f"Session cache hit: {coverage}" in details
+        assert "Session cache hit" in details and coverage in details
         assert "calls measured" not in details
 
 
@@ -322,10 +325,10 @@ def test_local_only_view_explains_roster_failure_without_claiming_history_is_off
     assert "i details" not in empty and not terminal.write("i")
     terminal.press("tab")
     all_rows = terminal.text()
-    assert "?·" in all_rows and "unseen" in all_rows and "Saved history" in all_rows
+    assert "· ?" in all_rows and "unseen" in all_rows and "Saved history" in all_rows
     terminal.resize(23, 6)
     short = terminal.text()
-    assert "Local records only" in short and "?·" in short and "b" in short.splitlines()[-1]
+    assert "Local records only" in short and "b" in short.splitlines()[-1]
     terminal.resize(80, 5)
     assert "b broker" in terminal.render().lines[-1]
     assert terminal.write("b")
@@ -333,3 +336,61 @@ def test_local_only_view_explains_roster_failure_without_claiming_history_is_off
     terminal.press("escape")
     terminal.resize(80, 6)
     assert "Saved history" in terminal.text()
+
+
+def test_tree_search_filters_while_keeping_ancestors():
+    page, terminal = _panel(
+        [
+            _session("root", title="Coordinator"),
+            _session("mid", parent="root", title="Reviewer"),
+            _session("leaf", parent="mid", title="Needle task"),
+            _session("other", parent="root", title="Unrelated"),
+        ],
+        width=100,
+        height=14,
+    )
+    assert terminal.write("/")
+    assert terminal.write("needle")
+    filtered = terminal.text()
+    assert "Coordinator" in filtered and "Reviewer" in filtered and "Needle task" in filtered
+    assert "Unrelated" not in filtered
+    terminal.press("escape")
+    assert not page.searching and not page.query and "Unrelated" in terminal.text()
+
+
+def test_tree_search_handles_space_collapsed_branches_and_broker_error():
+    page, terminal = _panel(
+        [
+            _session("root", title="Coordinator"),
+            _session("child", parent="root", title="Hidden needle task"),
+        ],
+        width=80,
+        height=14,
+        broker_error="Broker offline",
+    )
+    page.collapsed.add("root")
+    page._rebuild()
+    assert "Hidden needle task" not in terminal.text()
+
+    assert terminal.write("/")
+    assert terminal.write("needle")
+    terminal.press("space")
+    assert terminal.write("task")
+    text = terminal.text()
+    assert "Hidden needle task" in text
+    assert "Broker offline" in text
+
+
+def test_chrome_detail_page_pads_cjk_labels_by_display_width():
+    from zettcode.app.ui.widgets.chrome import DetailPage, accent_ink, tail_text
+
+    for theme in (DARK, LIGHT):
+        assert contrast(accent_ink(theme), theme.accent) >= 4.5
+    assert tail_text("abcdef", 4) == "…def"
+    assert tail_text("中文測試", 4) == "…試" and display_width(tail_text("中文測試", 4)) <= 4
+
+    detail = DetailPage([("資訊", [("名稱", "alpha"), ("ID", "beta")])], title="Details")
+    frame = Harness(detail, width=40, height=10).render()
+    row_a = next(line for line in frame.lines if "alpha" in line)
+    row_b = next(line for line in frame.lines if "beta" in line)
+    assert display_width(row_a[: row_a.index("alpha")]) == display_width(row_b[: row_b.index("beta")])

@@ -181,15 +181,21 @@ def state_of(status: str, kind: str) -> State:
 
 
 def glyph(state: str) -> str:
-    """Return the mark in front of a state: a diamond for an outsider, a dot for the rest."""
-    return "\u25c7" if state == "external" else "\u25cf"
+    """Return a shape-distinct mark for each state so the graph stays legible even without colour."""
+    if state == "working":
+        return "\u25cf"  # ●
+    if state == "idle":
+        return "\u25cb"  # ○
+    if state == "external":
+        return "\u25c7"  # ◇
+    return "\u25cc"  # ◌ offline
 
 
 def colours(theme: Theme) -> dict[str, str]:
-    """Return the colour of each state, from the theme: working is the accent, one with no process the muted colour."""
+    """Return the colour of each state, from the theme: working is bright accent, idle is accent, offline muted."""
     return {
-        "working": theme.accent,
-        "idle": theme.subtle,
+        "working": theme.accent_bright,
+        "idle": theme.accent,
         "external": theme.warning,
         "offline": theme.muted,
     }

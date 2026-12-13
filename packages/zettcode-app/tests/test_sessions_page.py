@@ -85,10 +85,11 @@ def test_rewind_user_rows_prefix_relative_message_age_for_every_branch(active, a
     panel = RewindPage([node], on_select=lambda _: None, on_cancel=lambda: None, now=NOW)
 
     item = panel.list.items[0]
-    assert item.label == f"{age} · latest · some text"
+    assert item.label.strip() == age and item.description == "latest  some text"
     panel.layout(Rect(0, 0, 100, 10))
-    stamp = "" if node.created_at is None else " · " + node.created_at.astimezone().strftime("%Y-%m-%d %H:%M")
-    assert panel.list.items[0].label == f"{age} · latest{stamp} · some text"
+    stamp = "" if node.created_at is None else node.created_at.astimezone().strftime("%Y-%m-%d %H:%M") + "  "
+    assert panel.list.items[0].label.strip() == age
+    assert panel.list.items[0].description == f"{stamp}latest  some text"
     assert not item.disabled
 
 
@@ -96,7 +97,8 @@ def test_rewind_missing_timestamp_from_legacy_constructor_is_not_just_now():
     node = TreeNode("legacy", None, Message("user", "hello"), True)
     panel = RewindPage([node], on_select=lambda _: None, on_cancel=lambda: None, now=NOW)
 
-    assert panel.list.items[0].label == f"{NONE} · latest · hello"
+    assert panel.list.items[0].label.strip() == NONE
+    assert panel.list.items[0].description == "latest  hello"
 
 
 def test_rewind_relative_times_survive_long_previews_in_a_narrow_terminal():
@@ -155,7 +157,7 @@ async def test_rewind_open_fills_viewport_then_waits_for_navigation():
     before = len(calls)
     panel.layout(rect)
     assert panel._load_task is None and len(calls) == before
-    assert "latest" in panel.list.items[-1].label
+    assert "latest" in panel.list.items[-1].description
     assert "Older ↑" in panel.subtitle
 
 

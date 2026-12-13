@@ -1527,7 +1527,7 @@ async def test_tree_opens_a_read_only_page_at_the_exact_current_session(monkeypa
     assert page.list.current.value == all_cursor
     harness.resize(17, 9)
     narrow = harness.render().text
-    assert "○" in narrow and "*●" in narrow
+    assert "◌" in narrow and "○" in narrow and "*" in narrow
     assert "├─" in narrow and "└─" in narrow  # Branches survive even when a full-width label would not fit.
     assert page.list.current.value == all_cursor
     harness.press("escape")
@@ -8165,7 +8165,7 @@ async def test_rewind_panel_starts_at_latest_prompt_and_enter_replays_ancestors_
     page = next(widget for widget in walk(app.app.screens.top.widget) if isinstance(widget, RewindPage))
     harness.render()
     assert page.list.current.value == users[-1].id
-    assert "question 2" in page.list.items[-1].label
+    assert "question 2" in page.list.items[-1].description
     assert [item.value for item in page.list.items] == [node.id for node in users]
     assert all(not item.disabled for item in page.list.items)
     assert "assistant:" not in harness.render().text
@@ -8393,7 +8393,7 @@ async def test_rewind_initial_picker_does_not_call_full_read_and_up_loads_earlie
     await asyncio.wait_for(app.task, 2.0)
     page = next(widget for widget in walk(app.app.screens.top.widget) if isinstance(widget, RewindPage))
     harness.render()
-    assert len(page.list.items) == 25 and "question 59" in page.list.current.label
+    assert len(page.list.items) == 25 and "question 59" in page.list.current.description
     first = page.list.items[0].value
     page.list.select(0)
     harness.render()
@@ -8405,10 +8405,11 @@ async def test_rewind_initial_picker_does_not_call_full_read_and_up_loads_earlie
     assert page.list.top == top + 25
     assert len({item.value for item in page.list.items}) == 50
     assert all(
-        "question " in item.label and "user:" not in item.label and not item.disabled for item in page.list.items
+        "question " in item.description and "user:" not in item.description and not item.disabled
+        for item in page.list.items
     )
     harness.press("up")
-    assert "question 34" in page.list.current.label
+    assert "question 34" in page.list.current.description
     harness.press("escape")
 
 
@@ -8433,7 +8434,7 @@ async def test_rewind_initial_load_crosses_tool_only_pages_without_full_read(tmp
     await asyncio.wait_for(app.task, 2.0)
     page = next(widget for widget in walk(app.app.screens.top.widget) if isinstance(widget, RewindPage))
     assert len(page.list.items) == 1
-    assert "question 0" in page.list.current.label
+    assert "question 0" in page.list.current.description
     assert "assistant:" not in harness.render().text
     harness.render()
     assert page.list.top <= page.list.selected < page.list.top + page.list.rect.height
@@ -8518,7 +8519,7 @@ async def test_rewind_compacted_prompt_is_still_actionable(tmp_path):
     await asyncio.wait_for(app.task, 2.0)
     page = next(widget for widget in walk(app.app.screens.top.widget) if isinstance(widget, RewindPage))
     page.list.select(0)
-    assert not page.list.current.disabled and "question 0" in page.list.current.label
+    assert not page.list.current.disabled and "question 0" in page.list.current.description
     harness.press("enter")
     await asyncio.wait_for(app.task, 2.0)
     assert app.composer.text == "question 0"
@@ -8610,7 +8611,7 @@ async def test_rewind_long_history_keeps_selection_and_latest_prompt_visible(tmp
         harness.press("up")
         harness.render()
         assert page.list.top <= page.list.selected < page.list.top + page.list.rect.height
-    assert "question 27" in page.list.current.label
+    assert "question 27" in page.list.current.description
 
 
 async def test_fork_carries_the_conversation_into_a_new_session_and_continues_there(tmp_path):

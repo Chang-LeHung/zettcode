@@ -99,7 +99,7 @@ def test_every_state_has_its_own_colour_and_they_come_from_the_theme():
 
     assert set(colours) == set(graph.STATES)
     assert len(set(colours.values())) == len(graph.STATES), "no two states share a colour"
-    assert colours["working"] == theme.accent and colours["offline"] == theme.muted
+    assert colours["working"] == theme.accent_bright and colours["offline"] == theme.muted
     assert "stopped" not in graph.STATES, "a daemon that was stopped is offline, the same as a stored session"
 
 
@@ -666,7 +666,9 @@ def test_the_legend_names_every_state_with_its_own_colour_and_starts_with_what_a
     assert text.startswith("n = messages")
     for state in graph.STATES:
         assert state in text
-    colours = [style.foreground for piece, style in pieces if piece.startswith(("\u25cf", "\u25c7"))]
+    colours = [
+        style.foreground for piece, style in pieces if piece.startswith(("\u25cf", "\u25cb", "\u25c7", "\u25cc"))
+    ]
     assert len(set(colours)) == len(graph.STATES)
 
 

@@ -60,7 +60,16 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
 from zettcode.app.ui.shell import PAGE_SCREEN
-from zettcode.app.ui.widgets.document_page import DocumentPage
+from zettcode.app.ui.widgets.chrome import (
+    DetailPage,
+    KeyHint,
+    TabItem,
+    cache_colour,
+    context_colour,
+    draw_key_footer,
+    draw_rule,
+    draw_tab_bar,
+)
 from zettcode.commands import hub_graph
 from zettcode.commands.external_history import HistoryView
 from zettcode.commands.hub_graph import Link, Node, Picture
@@ -68,7 +77,6 @@ from zettcode.daemon import HARNESS_AGY
 from zettcode.plugin_api.commands import CommandContext, CommandHost, CommandResult
 from zettcode.plugin_api.plugin import TuiPlugin
 from zettcode.presenters.statusline import context_size
-from zettcode.presenters.text import terminal_safe
 from zettcode.sdk.harnesses import external_harness_title
 from zettcode.sdk.history import HistorySource
 from zettcode.sdk.saved_usage import full_session_id
@@ -87,7 +95,7 @@ from zettcode.tui import (
     Widget,
     event_key,
 )
-from zettcode.tui.render import Span, Style, TextLine, display_width, truncate, wrap_columns, wrap_words
+from zettcode.tui.render import Span, Style, display_width, truncate
 from zettcode.wire import HARNESS_CLAUDE_CODE, HARNESS_ZETTCODE, BranchCache, SessionCache
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
@@ -480,11 +488,33 @@ def _cell_width(title: str, cell: str) -> int:
     return width
 
 
-def _centered(text: str, width: int) -> str:
-    """Pad ``text`` to ``width`` cells with the spare room split either side, an odd cell going right."""
+#: Numeric/age columns that right-align both header and cell values for crisp vertical scanning.
+#: CTX self-aligns its percentage, token count, and optional compaction arrow internally.
+_RIGHT_COLUMNS = frozenset({"CACHE", "UPTIME", "LAST"})
+
+
+def _align(title: str, text: str, width: int) -> str:
+    """Pad ``text`` to ``width`` cells using the column's alignment (right for figures/ages, left for text)."""
     text = truncate(text, width)
-    left = max(0, width - display_width(text)) // 2
-    return " " * left + text + " " * (width - left - display_width(text))
+    pad = " " * max(0, width - display_width(text))
+    return pad + text if title in _RIGHT_COLUMNS else text + pad
+
+
+def _parse_percent(cell: str) -> float | None:
+    """Extract the leading fill percentage from a CTX cell, e.g. ``'49.0% (98.0k)' -> 49.0``."""
+    head = cell.strip().split(" ", 1)[0].rstrip("*")
+    if not head.endswith("%"):
+        return None
+    try:
+        return float(head[:-1])
+    except ValueError:
+        return None
+
+
+def _parse_rate(cell: str) -> float | None:
+    """Extract a 0..1 ratio from a CACHE cell, e.g. ``'85.00%' -> 0.85``."""
+    pct = _parse_percent(cell)
+    return None if pct is None else pct / 100.0
 
 
 def _grown_into_spare(
@@ -617,10 +647,10 @@ def _session_table(data: HubData) -> Table:
                     data.now,
                     working=peer.status == "working",
                 ),
-                _duration(peer.started_at, data.now),
-                _ago(peer.activity, data.now),
                 context or NEVER,
                 cache,
+                _duration(peer.started_at, data.now),
+                _ago(peer.activity, data.now),
                 peer.model or NEVER,
                 truncate(peer.title or "untitled", TABLE_TITLE_WIDTH),
                 runtime,
@@ -633,7 +663,7 @@ def _session_table(data: HubData) -> Table:
             (_peer_type(peer), context_size(peer.context_tokens, peer.context_window), _cache_cell(_row_cache(peer)))
         ]
     ]
-    return _table(("NAME", "STATE", "UPTIME", "LAST", "CTX", "CACHE", "MODEL", "TITLE", "HARNESS", "WORKSPACE"), rows)
+    return _table(("NAME", "STATE", "CTX", "CACHE", "UPTIME", "LAST", "MODEL", "TITLE", "HARNESS", "WORKSPACE"), rows)
 
 
 def _peer_type(peer: Peer) -> str:
@@ -919,44 +949,18 @@ _DETAIL_GROUPS = (
 )
 
 
-class _RowDetails(DocumentPage):
-    """Lay out literal row values in the document reader, with room to wrap even on a narrow terminal."""
+_CACHE_DEFINITION = (
+    "Cache-read tokens \u00f7 total input tokens. Native rows use the status line's selected branch; "
+    "external rows use vendor measurements only. \u2014 means the ratio is unavailable."
+)
 
-    def __init__(self, tab: str, fields: Mapping[str, str]) -> None:
-        super().__init__("", title=f"{tab} · Row details", plain=True)
-        self.fields = fields
 
-    def _lines(self, width: int) -> Sequence[TextLine]:
-        theme = self.theme
-        heading = Style(foreground=theme.text, bold=True)
-        label_style = Style(foreground=theme.muted)
-        value_style = Style(foreground=theme.text)
-        label_width = max(len(label) for _, group in _DETAIL_GROUPS for key, label in group if key in self.fields) + 2
-        stacked = width < label_width + 16
-        lines: list[TextLine] = []
-        for title, group in _DETAIL_GROUPS:
-            if lines:
-                lines.append(TextLine(()))
-            lines.extend(TextLine((Span(row, heading),)) for row in wrap_columns(title, width))
-            for key, label in group:
-                if key not in self.fields:
-                    continue
-                value = terminal_safe(self.fields[key]) or NEVER
-                if stacked:
-                    lines.extend(TextLine((Span(row, label_style),)) for row in wrap_columns(label, width))
-                room = width if stacked else width - label_width
-                rows = [row for part in value.split("\n") for row in wrap_columns(part, room)]
-                for index, row in enumerate(rows):
-                    label_text = (label if index == 0 else "").ljust(label_width)
-                    prefix = () if stacked else (Span(label_text, label_style),)
-                    lines.append(TextLine((*prefix, Span(row, value_style))))
-        definition = (
-            "Cache-read tokens ÷ total input tokens. Native rows use the status line's selected branch; "
-            "external rows use vendor measurements only. — means the ratio is unavailable."
-        )
-        lines.append(TextLine(()))
-        lines.extend(TextLine((Span(row, label_style),)) for row in wrap_words(definition, width))
-        return lines
+def _row_details_page(tab: str, fields: Mapping[str, str]) -> DetailPage:
+    """Build the grouped key-value detail page for one Hub row or graph node."""
+    sections = [
+        (title, [(label, fields[key]) for key, label in group if key in fields]) for title, group in _DETAIL_GROUPS
+    ]
+    return DetailPage(sections, title=f"{tab} \u00b7 Row details", note=_CACHE_DEFINITION)
 
 
 class HubPage(ListPage):
@@ -1073,9 +1077,9 @@ class HubPage(ListPage):
         return common
 
     def layout(self, rect: Rect) -> None:
-        """Lay the list one row lower than a plain list page does, to make room for the titles of its columns."""
+        """Lay the list under the column titles and their subtle rule."""
         super().layout(rect)
-        self.list.layout(Rect(rect.x + 2, rect.y + 4, max(0, rect.width - 4), max(0, rect.height - 5)))
+        self.list.layout(Rect(rect.x + 2, rect.y + 5, max(0, rect.width - 4), max(0, rect.height - 6)))
         if self._external_history is not None:
             self._external_history.layout(rect)
 
@@ -1085,8 +1089,97 @@ class HubPage(ListPage):
             return (self._external_history,)
         return (self.list,)
 
+    def _tab_items(self) -> tuple[TabItem, ...]:
+        children = sum(1 for d in self.data.daemons if self.data.me_id and d.parent_session_id == self.data.me_id)
+        return (
+            TabItem("Graph"),
+            TabItem("Sessions", len(self.data.peers)),
+            TabItem("Daemons", len(self.data.daemons)),
+            TabItem("Children", children),
+            TabItem("History", len(self.data.stored)),
+        )
+
+    def _working_badge(self, theme: Theme) -> tuple[Span, ...]:
+        working = sum(1 for peer in self.data.peers if peer.status == "working")
+        if not working:
+            working = sum(1 for daemon in self.data.daemons if daemon.status == "working")
+        if not working:
+            return ()
+        fill = theme.surface_alt
+        return (
+            Span(f"{hub_graph.glyph('working')} ", Style(foreground=theme.accent_bright, background=fill, bold=True)),
+            Span(f"{working} working", Style(foreground=theme.text, background=fill, bold=True)),
+        )
+
+    def _footer_candidates(self, *, compact_tabs: bool, view: _TableView | None) -> list[list[KeyHint]]:
+        if self.tab == GRAPH:
+            if self.selected is not None:
+                return [
+                    [
+                        ("i", "details"),
+                        ("Enter", "open"),
+                        ("\u2190\u2191\u2193\u2192", "move"),
+                        ("Tab", "tabs"),
+                        ("r", "refresh"),
+                        ("Esc", "deselect"),
+                    ],
+                    [("i", "details"), ("Enter", "open"), ("Tab", "tabs"), ("Esc", "deselect")],
+                    [("i", ""), ("Enter", ""), ("Tab", ""), ("Esc", "")],
+                ]
+            return [
+                [
+                    ("\u2191\u2193", "select node"),
+                    ("Tab/\u2190\u2192", "tabs"),
+                    ("r", "refresh"),
+                    ("Esc", "close"),
+                ],
+                [("\u2191\u2193", "select"), ("Tab", "tabs"), ("r", "refresh"), ("Esc", "close")],
+                [("Tab", "tabs"), ("Esc", "close")],
+            ]
+        if self.searching:
+            return [
+                [("type", "filter"), ("Enter", "keep"), ("Esc", "clear")],
+                [("Enter", "keep"), ("Esc", "clear")],
+            ]
+        has_row = self.list.current is not None and not self.list.current.disabled
+        filtered = bool(self.queries[self.tab])
+        esc = ("Esc", "clear" if filtered else "close")
+        cols: list[KeyHint] = []
+        if view is not None:
+            total = len(self.table.widths)
+            if view.first or view.last < total:
+                cols = [("[/]", f"cols {view.first + 1}\u2013{view.last}/{total}")]
+        details: list[KeyHint] = [("i", "details")] if has_row else []
+        history: list[KeyHint] = [("h", "history")] if self._read_history is not None and has_row else []
+        tabs_hint: KeyHint = ("Tab", "tabs") if compact_tabs else ("Tab/\u2190\u2192", "tabs")
+        if self.tab in DAEMON_TABS:
+            actions: list[KeyHint] = [("Enter", "start"), ("t", "restart"), ("s", "stop"), ("d", "delete")]
+            return [
+                [*details, *history, *actions, *cols, ("/", "search"), ("r", "refresh"), tabs_hint, esc],
+                [*details, *actions, *cols, ("/", "search"), ("Tab", "tabs"), esc],
+                [*details, ("Enter", "start"), ("s", "stop"), ("d", "del"), *cols, ("Tab", "tabs"), esc],
+                [*details, *cols, ("Tab", "tabs"), esc],
+                [*details, *cols, ("Tab", ""), ("Esc", "")],
+                [*details, *cols, ("Esc", "")],
+                [*details, ("Tab", "tabs"), esc],
+            ]
+        if self.tab == HISTORY:
+            return [
+                [*details, *history, ("Enter", "resume"), *cols, ("/", "search"), ("r", "refresh"), tabs_hint, esc],
+                [*details, ("Enter", "resume"), *cols, ("/", "search"), ("Tab", "tabs"), esc],
+                [*details, ("Enter", "resume"), *cols, ("Tab", "tabs"), esc],
+                [*details, *cols, ("Tab", ""), ("Esc", "")],
+                [*details, ("Tab", "tabs"), esc],
+            ]
+        return [
+            [*details, *cols, ("/", "search"), ("r", "refresh"), tabs_hint, esc],
+            [*details, *cols, ("/", "search"), ("Tab", "tabs"), esc],
+            [*details, *cols, ("Tab", ""), ("Esc", "")],
+            [*details, ("Tab", "tabs"), esc],
+        ]
+
     def render(self, canvas: Canvas) -> None:
-        """Fill the page, then the tabs (the open one in the accent colour), the tab's body, and the keys."""
+        """Fill the page, then draw the header, tabs, body, and responsive key footer."""
         if self.rect.empty:
             return
         theme = self.theme
@@ -1094,69 +1187,59 @@ class HubPage(ListPage):
             self._external_history.render(canvas)
             return
         canvas.fill(self.rect.x, self.rect.y, self.rect.width, self.rect.height, Style(background=theme.surface_alt))
-        heading = Style(foreground=theme.text, background=theme.surface_alt, bold=True)
-        open_tab = Style(foreground=theme.surface_alt, background=theme.accent, bold=True)
         hint = Style(foreground=theme.muted, background=theme.surface_alt)
         x, y = self.rect.x + 2, self.rect.y + 1
         room = max(0, self.rect.width - 4)
-        # Keep all the tabs visible on narrow terminals by reducing the space between them before clipping labels.
-        labels_width = len("Hub") + sum(map(display_width, TABS)) + 2  # two cells of active-tab padding
-        gap = max(1, min(3, (room - 2 - labels_width) // len(TABS)))
         who = self._who(room)
-        if who:
-            canvas.draw_text(x, self.rect.y, who, hint, max_width=room)
-        canvas.draw_text(x, y, "Hub", heading, max_width=room)
-        x += len("Hub") + gap
-        compact_tabs = labels_width + len(TABS) > room
-        tabs = ((self.tab, TABS[self.tab]),) if compact_tabs else enumerate(TABS)
-        for index, name in tabs:
-            drawn = f" {name} " if index == self.tab else name
-            style = open_tab if index == self.tab else heading
-            canvas.draw_text(x, y, drawn, style, max_width=max(0, self.rect.right - 2 - x))
-            x += display_width(drawn) + gap
-        # When the page was read and how long it took, at the right end of the tab line and only where it fits.
-        stamp = "" if compact_tabs else self._stamp(room - (x - self.rect.x))
-        if stamp:
-            canvas.draw_text(self.rect.right - 2 - display_width(stamp), y, stamp, hint)
-        footer = self.footer
-        footer_x = self.rect.x + 2
+        who_width = 0
+        if who and self.rect.height > 1:
+            who_width = canvas.draw_text(x, self.rect.y, who, hint, max_width=room)
+        if self.rect.height > 1:
+            stamp = self._stamp(max(0, room - who_width))
+            if stamp:
+                canvas.draw_text(self.rect.right - 2 - display_width(stamp), self.rect.y, stamp, hint)
+        full_tabs = False
+        if self.rect.height > 2:
+            full_tabs = draw_tab_bar(
+                canvas,
+                theme,
+                x,
+                y,
+                room,
+                title="Hub",
+                tabs=self._tab_items(),
+                active=self.tab,
+                right_spans=self._working_badge(theme),
+            )
+        view: _TableView | None = None
         if self.tab == GRAPH:
-            self._draw_graph(canvas, hint, room)
-            footer = self.footer  # drawing the graph can clear its selection
+            if self.rect.height > 3:
+                self._draw_graph(canvas, hint, room)
         else:
             view = self._column_view()
-            self._draw_search_and_note(canvas, theme, room)
-            if view.items and self.table.titles:
-                self.list.render_rows(canvas, view.items, column=view.name)
-                self._draw_titles(canvas, theme, view)
-            if self.queries[self.tab] and not self.list.items:
-                canvas.draw_text(
-                    self.rect.x + 4,
-                    self.rect.y + 5,
-                    truncate(f"nothing matches \u201c{self.queries[self.tab]}\u201d", max(0, room - 2)),
-                    hint,
-                )
-            if not self.searching:
-                total = len(self.table.widths)
-                columns = f"[ / ] cols {view.first + 1}–{view.last}/{total}" if view.first or view.last < total else ""
-                if compact_tabs:
-                    footer = f"Tab tabs {SEPARATOR} {columns or footer}"
-                elif columns:
-                    footer = f"{columns} {SEPARATOR} {footer}"
-                if self.list.current is not None and not self.list.current.disabled:
-                    key_style = Style(foreground=theme.accent, background=theme.surface_alt, bold=True)
-                    used = canvas.draw_spans(
-                        footer_x,
-                        self.rect.bottom - 1,
-                        (
-                            Span("i", key_style),
-                            Span(f" {'details' if compact_tabs else 'row details'} {SEPARATOR} ", hint),
-                        ),
-                        max_width=room,
+            if self.rect.height > 3:
+                self._draw_search_and_note(canvas, theme, room)
+            if self.list.rect.height > 0:
+                if view.items and self.table.titles:
+                    self._draw_titles(canvas, theme, view)
+                    draw_rule(canvas, theme, x, self.rect.y + 4, room)
+                    self.list.render_rows(canvas, view.items, column=view.name)
+                elif self.queries[self.tab] and not self.list.items:
+                    draw_rule(canvas, theme, x, self.rect.y + 4, room)
+                    canvas.draw_text(
+                        self.rect.x + 4,
+                        self.list.rect.y,
+                        truncate(f"nothing matches \u201c{self.queries[self.tab]}\u201d", max(0, room - 2)),
+                        hint,
                     )
-                    footer_x += used
-                    room -= used
-        canvas.draw_text(footer_x, self.rect.bottom - 1, footer, hint, max_width=room)
+        draw_key_footer(
+            canvas,
+            theme,
+            x,
+            self.rect.bottom - 1,
+            room,
+            self._footer_candidates(compact_tabs=not full_tabs, view=view),
+        )
 
     def _draw_search_and_note(self, canvas: Canvas, theme: Theme, room: int) -> None:
         """Draw the one row under the tabs of a table: the search (what is typed, and how many rows it keeps) and the
@@ -1236,7 +1319,7 @@ class HubPage(ListPage):
         self, first: int, last: int, name: int, room: int, short: dict[str, str], widths: tuple[int, ...]
     ) -> list[ListItem]:
         projected = []
-        ctx_index = self.table.titles.index("CTX") - 1 - first
+        visible_titles = tuple(self.table.titles[index + 1] for index in range(first, last))
         for item, cells, state in zip(self.table.items, self.table.cells, self.table.states, strict=True):
             label = truncate(short.get(str(item.value), item.label), name)
             if item.disabled:
@@ -1245,17 +1328,38 @@ class HubPage(ListPage):
             pieces = self._column_pieces(cells, first, last, room, widths) if room > 3 else ()
 
             def parts(
-                theme: Theme, pieces: tuple[str, ...] = pieces, state: str = state
+                theme: Theme,
+                pieces: tuple[str, ...] = pieces,
+                state: str = state,
+                titles: tuple[str, ...] = visible_titles,
             ) -> list[tuple[str, str | None]]:
                 painted: list[tuple[str, str | None]] = []
-                for index, piece in enumerate(pieces):
-                    if first == index == 0:
+                for piece, col_title in zip(pieces, titles, strict=True):
+                    if col_title == "STATE":
                         painted.append((piece, hub_graph.colours(theme)[state]))
-                    elif index == ctx_index and ("→" in piece or _COMPACTION_HINT in piece):
-                        usage, mark, limit = _context_parts(piece)
-                        painted.extend(((usage, theme.text), (mark + limit, theme.accent_bright)))
+                    elif col_title == "CTX":
+                        if "\u2192" in piece or _COMPACTION_HINT in piece:
+                            usage, mark, limit = _context_parts(piece)
+                            painted.extend(
+                                (
+                                    (usage, context_colour(theme, _parse_percent(usage))),
+                                    (mark + limit, theme.accent_bright),
+                                )
+                            )
+                        else:
+                            painted.append((piece, context_colour(theme, _parse_percent(piece))))
+                    elif col_title == "CACHE":
+                        painted.append((piece, cache_colour(theme, _parse_rate(piece))))
+                    elif col_title == "MODEL":
+                        model, mark, effort = _model_parts(piece)
+                        if mark:
+                            painted.extend(((model, theme.text), (mark + effort, theme.subtle)))
+                        else:
+                            painted.append((piece, theme.muted if piece.strip() == NEVER else theme.text))
+                    elif col_title == "TITLE":
+                        painted.append((piece, theme.text))
                     else:
-                        painted.append((piece, theme.muted))
+                        painted.append((piece, theme.subtle if piece.strip() != NEVER else theme.muted))
                 return painted
 
             projected.append(dataclasses.replace(item, label=label, description="".join(pieces), parts=parts))
@@ -1273,35 +1377,46 @@ class HubPage(ListPage):
                 cell = _fitted_context(cell, budget)
             elif title == "MODEL" and display_width(cell) > budget:
                 cell = _fitted_model(cell, budget)
+            aligned = _align(title, cell, budget)
             if index == last - 1:
-                pieces.append(truncate(cell, budget))
+                pieces.append(aligned)
             else:
-                pieces.append(cell + " " * (budget - display_width(cell) + COLUMN_GAP))
+                pieces.append(aligned + " " * COLUMN_GAP)
         return tuple(pieces)
 
     def _title_pieces(self, view: _TableView) -> tuple[str, ...]:
-        """Center each visible title over its whole column, so a clipped window never moves it.
-
-        A title is centered on the column's own width, not on what is left of it on screen: one centered in a
-        half-shown column would slide as the reader scrolls, while one that is cut is still over the cells it heads.
-        """
+        """Align each visible column title to match its cells (right for numbers/ages, left for text)."""
         titles = view.table.titles
         pieces = []
         for index in range(view.first, view.last):
-            piece = _centered(titles[index + 1], view.widths[index])
+            title = titles[index + 1]
+            budget = min(view.widths[index], view.room) if view.first == view.last - 1 else view.widths[index]
+            piece = _align(title, title, budget)
             pieces.append(piece if index == view.last - 1 else piece + " " * COLUMN_GAP)
         return tuple(pieces)
 
     def _draw_titles(self, canvas: Canvas, theme: Theme, view: _TableView) -> None:
-        """Draw each title centered in its column, the NAME one frozen over the names."""
+        """Draw aligned column titles and subtle horizontal overflow indicators."""
         style = Style(foreground=theme.subtle, background=theme.surface_alt, bold=True)
+        accent = Style(foreground=theme.accent, background=theme.surface_alt, bold=True)
         x, y = self.list.rect.x + self.list.MARKER_WIDTH, self.rect.y + 3
         name_room = max(0, min(view.name, self.list.rect.right - x))
         titles = view.table.titles
-        canvas.draw_text(x, y, _centered(titles[0], view.name), style, max_width=name_room)
+        canvas.draw_text(x, y, _align(titles[0], titles[0], view.name), style, max_width=name_room)
         if view.room > 3:
+            detail_x = x + view.name + self.list.COLUMN_GAP
             pieces = self._title_pieces(view)
-            canvas.draw_text(x + view.name + self.list.COLUMN_GAP, y, "".join(pieces), style, max_width=view.room)
+            rendered = "".join(pieces)
+            total_cols = len(view.table.widths)
+            hidden_right = total_cols - view.last
+            overflow_right = f" \u25b8 +{hidden_right}" if hidden_right > 0 else ""
+            right_w = display_width(overflow_right)
+            left_mark = "\u25c2 " if view.first > 0 else ""
+            if left_mark and detail_x >= 2:
+                canvas.draw_text(detail_x - 2, y, left_mark, accent, max_width=2)
+            canvas.draw_text(detail_x, y, rendered, style, max_width=view.room)
+            if overflow_right and display_width(rendered.rstrip()) + right_w <= view.room:
+                canvas.draw_text(detail_x + view.room - right_w, y, overflow_right, accent, max_width=right_w)
 
     def _stamp(self, room: int) -> str:
         """Return the fullest account of the last reading that fits in ``room`` columns, or nothing.
@@ -1367,7 +1482,7 @@ class HubPage(ListPage):
         top = self.rect.y + TOP_ROWS
         height = self.rect.bottom - BOTTOM_ROWS - top
         data = self.data
-        if data.note:
+        if data.note and self.rect.height > 4:
             notice = Style(foreground=theme.accent_bright, background=theme.surface_alt, bold=True)
             canvas.draw_text(left, self.rect.y + 3, data.note, notice, max_width=room)
         picture = Picture()
@@ -1563,8 +1678,16 @@ class HubPage(ListPage):
         if key == "escape" and self.tab != GRAPH and self.queries[self.tab]:
             self._set_query("")  # a filter is cleared before the page is closed
             return True
-        if key == "i" and self.tab != GRAPH:
-            self._show_details()
+        if key == "i":
+            if self.tab == GRAPH:
+                if self.selected is not None:
+                    self._show_graph_node_details(self.selected)
+                    return True
+            else:
+                self._show_details()
+                return True
+        if self.tab == GRAPH and key == "enter" and self.selected is not None:
+            self._open_graph_node(self.selected)
             return True
         if key == "r" and self.on_refresh is not None:
             self.note("refreshing\u2026")
@@ -1660,7 +1783,110 @@ class HubPage(ListPage):
             # AGY has a fixed vendor mode, not a selectable daemon permission level. Leave that row out.
             if daemon.harness != HARNESS_AGY:
                 fields["PERMISSION"] = daemon.permission or NOT_REPORTED
-        self.app.push_screen(Screen(_RowDetails(TABS[self.tab], fields), name=PAGE_SCREEN, modal=True))
+        self.app.push_screen(Screen(_row_details_page(TABS[self.tab], fields), name=PAGE_SCREEN, modal=True))
+
+    def _find_graph_target(self, key: str) -> tuple[int, Daemon | Peer, str | tuple[str, str, str]] | None:
+        """Resolve a Graph node key, matching exact session IDs before labels/handles (Daemons -> Sessions -> History)."""
+        for exact in (True, False):
+            for daemon in self.data.daemons:
+                if daemon.session_id == key if exact else (daemon.label == key or daemon.name == key):
+                    return DAEMONS, daemon, (daemon.workspace, daemon.harness, daemon.session_id)
+            for peer in self.data.peers:
+                if peer.session_id == key if exact else peer.handle == key:
+                    return SESSIONS, peer, peer.session_id or peer.handle
+            for stored in self.data.stored:
+                if stored.session_id == key if exact else (stored.label == key or stored.name == key):
+                    return HISTORY, stored, (stored.workspace, stored.harness, stored.session_id)
+        return None
+
+    def _open_graph_node(self, key: str) -> None:
+        """Jump from a selected Graph node to its matching row in Daemons, Sessions, or History."""
+        found = self._find_graph_target(key)
+        if found is None:
+            self._show_graph_node_details(key)
+            return
+        target_tab, _, match = found
+        self.marked[target_tab] = match
+        self._show(target_tab)
+        if self.queries[target_tab] and (self.list.selected < 0 or self._mark_at(self.list.selected) != match):
+            self.queries[target_tab] = ""
+            self.marked[target_tab] = match
+            self._show(target_tab)
+
+    def _show_graph_node_details(self, key: str) -> None:
+        """Open structured details for a selected Graph node."""
+        if self.app is None:
+            return
+        found = self._find_graph_target(key)
+        if found is not None:
+            target_tab, record, _ = found
+            if isinstance(record, Daemon):
+                state = OFFLINE if record.status in STARTABLE else hub_graph.state_of(record.status, "")
+                said = state if record.status in (state, "dead") else f"{state} ({record.status})"
+                fields: dict[str, str] = {
+                    "NAME": record.label or record.session_id,
+                    "TITLE": record.title or "untitled",
+                    "WORKSPACE": record.workspace or NEVER,
+                    "ID": record.session_id,
+                    "STATE": f"{hub_graph.glyph(state)} {_working(said, record.work_started_at, self.data.now)}",
+                    "LAST": _ago(record.activity, self.data.now),
+                    "MODEL": record.model or (NEVER if target_tab == HISTORY else "no model"),
+                    "HARNESS": (
+                        "ZettCode"
+                        if record.harness == HARNESS_ZETTCODE
+                        else external_harness_title(record.harness) or record.harness
+                    ),
+                    "CTX": context_size(*(record.saved_context or (record.context_tokens, record.context_window)))
+                    or NEVER,
+                    "CACHE": _cache_cell(_row_cache(record)),
+                    "CACHE_COVERAGE": _row_cache_coverage(record),
+                }
+                if target_tab != HISTORY:
+                    fields["UPTIME"] = _duration(record.started_at, self.data.now) if state != OFFLINE else NEVER
+                    fields["EFFORT"] = record.effort or ""
+                    fields["CTX_SOURCE"] = record.context_source or (
+                        "Daemon report" if record.context_tokens is not None else "Not reported by the daemon"
+                    )
+                    fields["AUTO_COMPACT"] = _auto_compact(record)[1]
+                    if record.harness != HARNESS_AGY:
+                        fields["PERMISSION"] = record.permission or NOT_REPORTED
+            else:
+                state = hub_graph.state_of(record.status, record.kind)
+                fields = {
+                    "NAME": record.handle,
+                    "TITLE": record.title or "untitled",
+                    "WORKSPACE": record.workspace or NEVER,
+                    "ID": record.session_id or NEVER,
+                    "STATE": (
+                        f"{hub_graph.glyph(state)} "
+                        f"{_working(state, record.work_started_at, self.data.now, working=record.status == 'working')}"
+                    ),
+                    "UPTIME": _duration(record.started_at, self.data.now),
+                    "LAST": _ago(record.activity, self.data.now),
+                    "MODEL": record.model or NEVER,
+                    "HARNESS": _peer_type(record),
+                    "CTX": context_size(record.context_tokens, record.context_window) or NEVER,
+                    "CACHE": _cache_cell(_row_cache(record)),
+                    "CACHE_COVERAGE": _row_cache_coverage(record),
+                }
+            self.app.push_screen(Screen(_row_details_page("Graph", fields), name=PAGE_SCREEN, modal=True))
+            return
+        node = next((n for n in self.data.nodes if n.key == key), None)
+        if node is None:
+            return
+        sections = [
+            (
+                "Identity",
+                [
+                    ("Name", node.label),
+                    ("Session ID", node.key),
+                    ("State", f"{hub_graph.glyph(node.state)} {node.state}"),
+                ],
+            )
+        ]
+        self.app.push_screen(
+            Screen(DetailPage(sections, title="Graph \u00b7 Row details"), name=PAGE_SCREEN, modal=True)
+        )
 
     def _show_history(self) -> None:
         chosen = self._daemon()
