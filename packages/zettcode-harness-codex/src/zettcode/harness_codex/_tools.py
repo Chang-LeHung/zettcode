@@ -13,6 +13,8 @@ from openai_codex.models import JsonObject, JsonValue
 from zettcode.harness import HarnessUnavailable, Tool, ToolCall, ToolOutcome, ToolResult
 
 TOOL_METHOD = "item/tool/call"
+NATIVE_CALL_PREFIX = "codex:commandExecution:"
+_HOST_ESCAPE_PREFIX = "codex:host:"
 _NAMES = frozenset({"list_sessions", "list_groups", "send_message"})
 _ARG_KEYS = frozenset({"to", "group", "message", "mode"})
 _MAX_CALLS = 256  # bound the per-turn replay guard
@@ -34,6 +36,12 @@ def tool_specs(tools: tuple[Tool, ...]) -> list[JsonValue]:
 
 def refused(text: str) -> JsonObject:
     return {"success": False, "contentItems": [{"type": "inputText", "text": text}]}
+
+
+def _host_event_id(call_id: str) -> str:
+    # App Server host callIds are opaque printable strings, so escape both reserved prefixes.
+    # This affects transcript events only; RPC handling and the replay guard use the wire ID.
+    return _HOST_ESCAPE_PREFIX + call_id if call_id.startswith((NATIVE_CALL_PREFIX, _HOST_ESCAPE_PREFIX)) else call_id
 
 
 class TurnTools:
@@ -78,7 +86,7 @@ class TurnTools:
         if any(isinstance(value, str) and len(value) > 32_000 for value in arguments.values()):
             return None
         self.seen.add(call_id)
-        self.events.append(ToolCall(call_id, name, arguments))
+        self.events.append(ToolCall(_host_event_id(call_id), name, arguments))
         future = self.pending = asyncio.run_coroutine_threadsafe(self.invoke(tool, arguments), self._loop)
         return call_id, future
 
@@ -93,7 +101,7 @@ class TurnTools:
         if future is not self.pending:
             return refused("The turn was stopped; delivery was not confirmed.")
         self.pending = None
-        self.events.append(ToolOutcome(call_id, result.text, result.error))
+        self.events.append(ToolOutcome(_host_event_id(call_id), result.text, result.error))
         return {"success": not result.error, "contentItems": [{"type": "inputText", "text": result.text}]}
 
     @staticmethod

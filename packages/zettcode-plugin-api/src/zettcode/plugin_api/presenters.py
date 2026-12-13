@@ -267,7 +267,7 @@ class Presenters:
 
     def _rendering_entry(self, entry: Entry) -> Entry:
         """Give presenters a rendering-only copy when a plugin supplied an alias."""
-        if isinstance(entry, ToolEntry):
+        if isinstance(entry, ToolEntry) and entry.external_arguments is None:
             alias = self.tool_rendering_alias(entry.tool)
             if alias is not None:
                 shown = copy(entry)

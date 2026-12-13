@@ -233,11 +233,20 @@ class ToolEntry(TimedEntry):
     title: str
     text: str = ""
     expanded: bool = False
+    #: Bounded raw arguments for an external call; ``None`` for a native call.
+    external_arguments: str | None = None
+    #: The native presentation family an external call can reuse, if any. ``tool`` stays the actual name.
+    external_family: str | None = None
+
+    @property
+    def presentation_tool(self) -> str:
+        """Return the name that selects a built-in presentation, not the tool's identity."""
+        return self.tool if self.external_arguments is None else self.external_family or ""
 
     @property
     def foldable(self) -> bool:
         """Return whether there is a body to expand and collapse."""
-        return not self.running and bool(self.text)
+        return not self.running and (bool(self.text) or self.external_arguments is not None)
 
 
 @dataclass(slots=True, kw_only=True)
@@ -282,7 +291,7 @@ class FileChangeEntry(ToolEntry):
     @property
     def foldable(self) -> bool:
         """Return whether there is a body to expand: the tool's answer, or the diff."""
-        return not self.running and (bool(self.text) or self.shows_diff)
+        return not self.running and (bool(self.text) or self.shows_diff or self.external_arguments is not None)
 
 
 @dataclass(slots=True, kw_only=True)

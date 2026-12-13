@@ -253,7 +253,12 @@ class SessionMixin(ShellState):
             rows.notice("Scroll up at the top to load older events.")
         anchors: dict[int | str, Entry] = {}
         replay_external(
-            rows, events, has_older=page.older is not None, show_sender=session.harness == AGY, anchors=anchors
+            rows,
+            events,
+            harness=session.harness,
+            has_older=page.older is not None,
+            show_sender=session.harness == AGY,
+            anchors=anchors,
         )
         return ForegroundHistory(events, page.older, rows.entries, anchors)
 

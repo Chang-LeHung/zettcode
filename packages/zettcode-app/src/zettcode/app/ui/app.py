@@ -1537,7 +1537,7 @@ class ZettCodeApp(
         def on_event(event: AssistantText | ToolCall | ToolOutcome) -> None:
             nonlocal streamed
             streamed |= isinstance(event, AssistantText) and bool(event.text)
-            draw_event(self.transcript, event)
+            draw_event(self.transcript, event, harness=choice.harness)
             self.app.invalidate()
 
         messenger = self.messenger if choice.harness == AGY and self._messaging_live else None

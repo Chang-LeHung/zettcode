@@ -72,7 +72,7 @@ def saved_choice(harness: str, model: str) -> ForegroundChoice:
     return ForegroundChoice(harness, backend.title, model, label)
 
 
-def draw_event(transcript: Transcript, event: AssistantText | ToolCall | ToolOutcome) -> None:
+def draw_event(transcript: Transcript, event: AssistantText | ToolCall | ToolOutcome, *, harness: str) -> None:
     """Draw visible harness events without projecting them as native provider events."""
     from zettcode.harness import AssistantText, ToolCall
     from zettcode.plugin_api.entries import EntryStatus
@@ -81,7 +81,7 @@ def draw_event(transcript: Transcript, event: AssistantText | ToolCall | ToolOut
     if isinstance(event, AssistantText):
         transcript.append_answer(event.text)
     elif isinstance(event, ToolCall):
-        transcript.start_tool(event.call_id, event.name, event.arguments)
+        transcript.start_external_tool(harness, event.call_id, event.name, event.arguments)
     else:
         status = EntryStatus.FAILED if event.error else EntryStatus.COMPLETED
         transcript.complete_tool(event.call_id, event.text or "", status=status, wait=False)

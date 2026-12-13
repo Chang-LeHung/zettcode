@@ -13,6 +13,7 @@ from collections.abc import Callable, Mapping
 from zettcode.plugin_api.entries import EntryKind, EntryStatus, MarkdownEntry, ThinkingEntry, ToolEntry
 from zettcode.presenters.text import COMPACTING_LABEL, limit_output
 
+from ..external_tools import open_external_tool
 from ..rendering import ANSWER, THINKING, Renderers
 from .turn import TurnMixin
 
@@ -138,6 +139,11 @@ class StreamMixin(TurnMixin):
         # tool's business and this opens every one the same way.
         self._add(self.renderers.open_tool(name, arguments, id=self._next_id, call_id=call_id, started_at=self.clock()))
 
+    def start_external_tool(self, harness: str, call_id: str, name: str, arguments: object) -> None:
+        """Open a display-only row from a vendor call or its locally journaled payload."""
+        self.complete_thinking()
+        self._add(open_external_tool(harness, name, arguments, id=self._next_id, call_id=call_id, now=self.clock()))
+
     def restate_tool(self, call_id: str, arguments: Mapping[str, object]) -> None:
         """Phrase a row again with arguments that arrived after it opened.
 
@@ -174,11 +180,14 @@ class StreamMixin(TurnMixin):
             return
         # An unknown status is refused before the row is touched at all.
         outcome = EntryStatus(status)
-        body = self.renderers.body(entry.tool, output)
-        entry.text = limit_output(body)
-        # The result, unbounded: a count is of what came back, not of the preview the row keeps, and what it says about
-        # the body depends on whether the call worked.
-        self.renderers.finished(entry, body, outcome)
+        if entry.external_arguments is not None:
+            # Native result handlers expect our own protocol (e.g. a read's continuation hint or line count).
+            entry.text = limit_output(output)
+        else:
+            body = self.renderers.body(entry.tool, output)
+            entry.text = limit_output(body)
+            # The count is of the whole result, not the preview, and depends on whether the call worked.
+            self.renderers.finished(entry, body, outcome)
         entry.finish(outcome, self.clock())
         self._changed(entry)
         # The loop calls the model again once the batch has produced its

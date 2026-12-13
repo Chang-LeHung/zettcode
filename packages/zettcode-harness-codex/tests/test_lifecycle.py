@@ -42,15 +42,16 @@ def reply(result):
     emit({"id": request["id"], "result": result})
 
 
-def completed(status, *, wrong_thread=False):
-    turn = {"id": turn_id, "items": [], "status": status}
+def completed(status, *, wrong_thread=False, items=()):
+    turn = {"id": turn_id, "items": items, "status": status}
     if status == "interrupted":
         turn["error"] = {"message": "synthetic interrupted-turn diagnostic"}
     emit({"method": "turn/completed", "params": {"threadId": "other" if wrong_thread else thread_id, "turn": turn}})
 
 
 def check_host_tools():
-    params = {"threadId": thread_id, "turnId": turn_id, "tool": "send_message", "callId": "call-1",
+    call_id = "codex:commandExecution:call-1" if mode == "tools-commands" else "call-1"
+    params = {"threadId": thread_id, "turnId": turn_id, "tool": "send_message", "callId": call_id,
               "arguments": {"to": "@peer", "message": "nonce"}}
     if mode == "tools-malformed":
         emit({"id": None, "method": "item/tool/call", "params": params})
@@ -77,6 +78,30 @@ def check_host_tools():
         assert result["id"] == ident and result["result"]["success"] is success, result
         assert result["result"]["contentItems"] == [{"type": "inputText", "text": "accepted" if success else
             "Unknown, duplicate, invalid, or inactive host tool call."}], result
+
+
+def command_items():
+    command = "cat sample.txt"
+    base = {"type": "commandExecution", "command": command, "cwd": str(Path(cwd) / "subdir"),
+            "commandActions": [{"type": "read", "command": command, "name": "sample.txt", "path": "sample.txt"}]}
+    started = {**base, "id": "call-1", "status": "inProgress"}
+    succeeded = {**started, "status": "completed", "exitCode": 0, "aggregatedOutput": "  sample\\n"}
+    failed = {**base, "id": "failed", "status": "failed", "exitCode": 2, "aggregatedOutput": "oops\\n"}
+    declined = {**base, "id": "declined", "status": "declined"}
+    no_output = {**base, "id": "quiet", "status": "completed", "exitCode": 0}
+    nonzero = {**base, "id": "nonzero", "status": "completed", "exitCode": 9}
+    running = {**base, "id": "running", "status": "inProgress", "aggregatedOutput": "partial"}
+    late = {**base, "id": "late", "status": "inProgress"}
+
+    def notify(phase, item):
+        emit({"method": "item/" + phase, "params": {"threadId": thread_id, "turnId": turn_id,
+              phase + "AtMs": 0, "item": item}})
+
+    for item in (started, started, late):
+        notify("started", item)
+    for item in (succeeded, succeeded, failed, declined, running):
+        notify("completed", item)
+    return [succeeded, failed, declined, {**late, "status": "failed"}, no_output, nonzero, running]
 
 
 def check_refusals():
@@ -240,6 +265,8 @@ for line in sys.stdin:
             emit({"method": "error", "params": {"threadId": thread_id, "turnId": turn_id, "willRetry": False,
                  "error": {"message": "synthetic failure"}}})
             completed("completed")
+        elif mode in ("command-items", "command-failed-turn", "tools-commands"):
+            completed("failed" if mode == "command-failed-turn" else "completed", items=command_items())
         elif mode == "item-text":
             for item_id, text in (("message", "mock answer"), ("extra", "second message")):
                 emit({"method": "item/completed", "params": {"threadId": thread_id, "turnId": turn_id,
@@ -465,6 +492,61 @@ async def test_completed_items_supply_missing_text_without_repeating_deltas(open
             ]
 
     await asyncio.wait_for(exercise(), 10)
+
+
+@pytest.mark.parametrize("mode", ["command-items", "command-failed-turn", "tools-commands"])
+async def test_native_command_items_are_observed_once_without_dispatch(opening, mode):
+    callback = AsyncMock(return_value=ToolResult("accepted"))
+    if mode == "tools-commands":
+        tools = tuple(Tool(name, "test", {}, callback) for name in ("list_sessions", "list_groups", "send_message"))
+        opening = replace(opening, tools=tools)
+
+    async def exercise():
+        async with _FakeServerHarness(mode).open(opening) as conversation:
+            return [event async for event in conversation.turn(Prompt("mock prompt"))]
+
+    events = await asyncio.wait_for(exercise(), 10)
+    prefix = "codex:commandExecution:"
+    args = {"command": "cat sample.txt", "cwd": str(opening.workspace.resolve() / "subdir")}
+
+    def call(item_id):
+        return ToolCall(prefix + item_id, "commandExecution", args)
+
+    expected = [AssistantText("mock answer")]
+    if mode == "tools-commands":
+        host_args = {"to": "@peer", "message": "nonce"}
+        callback.assert_awaited_once_with(host_args)
+        host_id = "codex:host:" + prefix + "call-1"
+        # Host events are drained independently of the queued notifications.
+        host_events = [
+            event for event in events if isinstance(event, (ToolCall, ToolOutcome)) and event.call_id == host_id
+        ]
+        assert host_events == [ToolCall(host_id, "send_message", host_args), ToolOutcome(host_id, "accepted")]
+        events = [event for event in events if event not in host_events]
+    else:
+        callback.assert_not_awaited()
+    expected.extend(
+        [
+            call("call-1"),
+            call("late"),
+            ToolOutcome(prefix + "call-1", "  sample\n"),
+            call("failed"),
+            ToolOutcome(prefix + "failed", "oops\n", error=True),
+            call("declined"),
+            ToolOutcome(prefix + "declined", "Codex command declined.", error=True),
+            call("running"),
+            ToolOutcome(prefix + "late", "Codex command failed.", error=True),
+            call("quiet"),
+            ToolOutcome(prefix + "quiet", None),
+            call("nonzero"),
+            ToolOutcome(prefix + "nonzero", "Codex command completed (exit code 9).", error=True),
+        ]
+    )
+    if mode == "command-failed-turn":
+        expected.append(TurnEnd(error="Codex reported a failed turn", error_kind="unknown", conversation_closed=True))
+    else:
+        expected.append(TurnEnd("mock answer"))
+    assert events == expected
 
 
 @pytest.mark.parametrize(
