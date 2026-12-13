@@ -1380,7 +1380,7 @@ class ZettCodeApp(
                         from .widgets.live_question_page import LiveQuestionPage
 
                         widget = next(screen.widget for screen in reversed(self.app.screens) if screen.interactive)
-                        if not (isinstance(widget, LiveQuestionPage) and widget.foreground):
+                        if not any(isinstance(child, LiveQuestionPage) and child.foreground for child in walk(widget)):
                             self._run_command_now(chosen, argument)
                             return True
                 self._refuse_busy()

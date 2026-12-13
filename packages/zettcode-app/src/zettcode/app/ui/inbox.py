@@ -7,7 +7,7 @@ import sqlite3
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING
 
-from zettcode.broker.choices import MAX_ANSWER_LENGTH, Choice, ChoiceAnswer, valid_answer_text
+from zettcode.broker.choices import Choice, ChoiceAnswer
 from zettcode.broker.client import REQUEST_TIMEOUT
 from zettcode.harness import ApprovalCapability, ApprovalDecision, ApprovalRequest
 from zettcode.presenters.text import terminal_safe
@@ -15,7 +15,7 @@ from zettcode.sdk.daemons import list_daemons
 from zettcode.tui import Host, KeyEvent, ListItem, ListPage, MouseAction, MouseEvent, Screen
 
 from ..operator_inbox import APPROVAL_HISTORY_LIMIT, ApprovalReceipt, InboxItem
-from .shell import PAGE_SCREEN, ShellState
+from .shell import PAGE_SCREEN, TOAST_SCREEN, ShellState
 from .widgets.document_page import DocumentPage
 from .widgets.harness_approval_page import HarnessApprovalPage
 from .widgets.live_question_page import LiveQuestionPage
@@ -375,16 +375,25 @@ class OperatorInboxMixin(ShellState):
         if client is None or not self.app.presenting or item not in self._choices:
             return
 
+        tui = self.app
+
+        def is_reviewing() -> bool:
+            if self.app is not tui:
+                return False
+            if item.approval:
+                return tui.screens.top is screen
+            return next(layer for layer in reversed(tui.screens) if layer.name != TOAST_SCREEN) is screen
+
         def back() -> None:
-            if self.app.screens.top.widget is review:
+            if is_reviewing():
                 self._choice_review = None
                 self.close_page()
 
         def submit(answer: ChoiceAnswer) -> None:
             if (
-                self.app.presenting
+                tui.presenting
                 and self._choice_client is client
-                and self.app.screens.top.widget is review
+                and is_reviewing()
                 and item in self._choices
                 and self._choice_send is None
             ):
@@ -412,31 +421,23 @@ class OperatorInboxMixin(ShellState):
                 formatted_details=True,
             )
         else:
-
-            def submit_text(text: str) -> None:
-                if valid_answer_text(text):
-                    submit(text)
-                else:
-                    question.notice = f"Enter 1–{MAX_ANSWER_LENGTH} characters of nonblank text (no control codes)."
-                    self.app.invalidate()
-
             options = tuple(map(_one_line, item.options))
             # Long labels may be shortened in the picker; leave their full text in the scrollable prompt.
-            prompt = [_one_line(item.title), _one_line(source[0]), terminal_safe(item.body), ""]
-            prompt.extend(map(_one_line, source[1:]))
+            prompt = [_one_line(item.title), *map(_one_line, source), terminal_safe(item.body)]
             if options:
                 prompt.extend(("", "Options:", *(f"{i}. {label}" for i, label in enumerate(options, 1))))
-            question = LiveQuestionPage(
+            review = LiveQuestionPage(
                 "\n".join(prompt),
                 options,
                 on_option=submit,
-                on_answer=submit_text if item.allow_text else None,
+                on_answer=submit if item.allow_text else None,
                 on_cancel=back,
                 on_multiple=submit if item.multiple else None,
             )
-            review = question
+        panel = review.panel() if isinstance(review, LiveQuestionPage) else review
+        screen = Screen(panel, name=PAGE_SCREEN, modal=True)
         self._choice_review = item, review
-        self.app.push_screen(Screen(review, name=PAGE_SCREEN, modal=True))
+        tui.push_screen(screen)
 
     def _open_inbox_item(self, item: InboxItem, inbox: _InboxPage) -> None:
         def choose() -> None:

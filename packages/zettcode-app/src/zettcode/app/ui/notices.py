@@ -12,7 +12,6 @@ import asyncio
 from collections.abc import Callable
 from dataclasses import replace
 from typing import TYPE_CHECKING
-from unicodedata import category
 
 from zettcode.harness import ApprovalCapability, ApprovalDecision, ApprovalRequest, QuestionAnswer, QuestionRequest
 from zettcode.plugin_api.commands import CommandUi
@@ -169,25 +168,14 @@ class NoticesMixin(CommandUi, ShellState):
                 if not answer.done():
                     answer.set_result(value if live() and top_interactive() is screen else None)
 
-            def submit_text(text: str) -> None:
-                if (
-                    1 <= len(text) <= 4096
-                    and text.strip()
-                    and all(char in "\n\t" or category(char) not in {"Cc", "Cs"} for char in text)
-                ):
-                    respond(text)
-                else:
-                    page.notice = "Enter 1–4096 characters of nonblank text (no control codes)."
-                    tui.invalidate()
-
             labels = tuple(terminal_safe(option.label).replace("\n", "�") for option in question.options)
             prompt = [
                 f"{terminal_safe(harness)} · Question {index + 1}/{len(request.questions)}",
                 terminal_safe(question.title),
                 terminal_safe(question.text),
-                "",
-                "Options:",
             ]
+            if labels:
+                prompt.extend(("", "Options:"))
             for number, (label, option) in enumerate(zip(labels, question.options, strict=True), 1):
                 description = terminal_safe(option.description)
                 prompt.append(f"{number}. {label}" + (f" — {description}" if description else ""))
@@ -195,12 +183,12 @@ class NoticesMixin(CommandUi, ShellState):
                 "\n".join(prompt),
                 labels,
                 on_option=lambda option: respond((option,)),
-                on_answer=submit_text if question.allow_text else None,
+                on_answer=respond if question.allow_text else None,
                 on_cancel=lambda: respond(None),
                 on_multiple=respond if question.multi_select else None,
                 foreground=True,
             )
-            screen = Screen(page, name=PAGE_SCREEN, modal=True)
+            screen = Screen(page.panel(), name=PAGE_SCREEN, modal=True)
             try:
                 tui.push_screen(screen)
                 value = await answer
