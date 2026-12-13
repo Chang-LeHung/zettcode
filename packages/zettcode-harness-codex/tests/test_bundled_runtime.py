@@ -14,7 +14,7 @@ from importlib.metadata import entry_points
 import pytest
 from codex_cli_bin import bundled_codex_path
 
-from zettcode.harness import AssistantText, OpenOptions, Prompt, TurnEnd
+from zettcode.harness import AssistantText, OpenOptions, Prompt, TurnEnd, TurnTelemetry
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="needs the POSIX bundled Codex runtime")
 
@@ -142,9 +142,11 @@ async def test_pinned_runtime_custom_provider_turn_interrupt_and_exact_resume(co
         options = OpenOptions("host-session", workspace, vendor_managed_tools=True)
 
         async def answer(conversation):
+            assert conversation.confirmed_model == "gpt-5.4"
             events = [event async for event in conversation.turn(Prompt("Reply only PONG."))]
             assert "".join(event.text for event in events if isinstance(event, AssistantText)) == "PONG"
-            assert events[-1] == TurnEnd("PONG")
+            # The provider emits no token usage. Keep the model without inventing usage for either turn.
+            assert events[-1] == TurnEnd("PONG", telemetry=TurnTelemetry(model="gpt-5.4"))
 
         async def exercise():
             async with _registered_adapter().open(options) as conversation:

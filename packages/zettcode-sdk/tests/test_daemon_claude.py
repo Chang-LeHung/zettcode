@@ -61,8 +61,9 @@ class _StreamingClient:
         self.acknowledge_interrupt = asyncio.Event()
         self.interrupt_count = 0
 
-    async def query(self, prompt: str) -> None:
-        self.queries.put_nowait(prompt)
+    async def query(self, prompt: AsyncIterator[dict]) -> None:
+        async for frame in prompt:
+            self.queries.put_nowait(frame["message"]["content"])
 
     async def interrupt(self) -> None:
         self.interrupt_count += 1
@@ -154,7 +155,11 @@ async def test_no_terminal_result_fails_closed_and_never_runs_pending_turns(daem
     client = _StreamingClient()
     reply = AsyncMock()
     monkeypatch.setattr(daemon.broker, "reply", reply)
-    monkeypatch.setattr(daemon.harness, "capabilities", replace(daemon.harness.capabilities, interrupt_timeout=0.05))
+    if not stream_ends:
+        monkeypatch.setattr(
+            daemon.harness, "capabilities", replace(daemon.harness.capabilities, interrupt_timeout=0.05)
+        )
+    # EOF must exercise the stream error, not race a shortened interrupt deadline on busy workers.
     old, steer, followup = _message("old"), _message("steer", mode=MODE_STEER), _message("followup")
 
     async with _working(daemon, client) as worker:

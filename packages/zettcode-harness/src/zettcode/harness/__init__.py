@@ -178,6 +178,26 @@ class HarnessUnavailable(RuntimeError):
 
 
 @dataclass(frozen=True, slots=True)
+class TurnTelemetry:
+    """Optional observations from this conversation's just-ended vendor turn.
+
+    Context is the latest reported occupancy, never aggregate usage; its model window must describe the
+    same observation. Input includes cache reads and writes; cached input is the read subset. Supply both
+    counters for the same scope or leave cache unreported. A thread-total snapshot replaces earlier totals;
+    a turn delta is counted at most once. ``None`` is unreported, unlike an explicit zero.
+    """
+
+    model: str | None = None
+    effort: str | None = None
+    context_tokens: int | None = None
+    context_window: int | None = None
+    input_tokens: int | None = None
+    cached_input_tokens: int | None = None
+    output_tokens: int | None = None
+    thread_totals: bool = False
+
+
+@dataclass(frozen=True, slots=True)
 class TurnEnd:
     text: str | None = None
     error: str | None = None
@@ -185,6 +205,7 @@ class TurnEnd:
     interrupted: bool = False
     # This result is complete, but the vendor connection cannot accept another turn.
     conversation_closed: bool = False
+    telemetry: TurnTelemetry | None = None
 
 
 TurnEvent = AssistantText | ToolCall | ToolOutcome | TurnEnd
@@ -205,6 +226,11 @@ class Conversation(ABC):
     @abstractmethod
     def resume_handle(self) -> str | None:
         """Opaque vendor state reference, independent of the host session id."""
+
+    @property
+    def confirmed_model(self) -> str | None:
+        """Vendor-reported effective model after opening, or None if unreported."""
+        return None
 
     @property
     def confirmed_effort(self) -> str | None:

@@ -25,6 +25,7 @@ from zettcode.harness import (
     ToolCall,
     ToolOutcome,
     TurnEnd,
+    TurnTelemetry,
 )
 
 
@@ -201,4 +202,58 @@ async def test_tool_events_pair_by_id_and_keep_only_visible_results():
         ToolOutcome("1", "one\ntwo"),
         AssistantText("done"),
         TurnEnd("done"),
+    ]
+
+
+@pytest.mark.parametrize("scope", ["single", "merged", "injected"])
+async def test_telemetry_uses_bound_main_agent_step_and_result_not_cumulative_model_totals(scope):
+    client = AsyncMock()
+    prompt_id = None
+    step = {"input_tokens": 50, "cache_creation_input_tokens": 30, "cache_read_input_tokens": 20}
+    total = {"input_tokens": 100, "cache_creation_input_tokens": 50, "cache_read_input_tokens": 0, "output_tokens": 42}
+
+    async def submit(prompt):
+        nonlocal prompt_id
+        async for frame in prompt:
+            assert frame["message"]["content"] == "hello"
+            prompt_id = frame["uuid"]
+
+    async def events():
+        yield AssistantMessage(
+            [TextBlock("unrelated")], "old", usage=step, message_id="old", session_id=VENDOR_ID, user_message_uuid="old"
+        )
+        yield ResultMessage("success", 1, 1, False, 1, VENDOR_ID, result="unrelated", user_message_uuid="old")
+        yield AssistantMessage(
+            [], "active", usage=step, message_id="new", session_id=VENDOR_ID, user_message_uuid=prompt_id
+        )
+        yield AssistantMessage([], "subagent", parent_tool_use_id="task", session_id=VENDOR_ID)
+        yield ResultMessage(
+            "success",
+            1,
+            1,
+            False,
+            1,
+            VENDOR_ID,
+            result="done",
+            usage=total,
+            model_usage={"active": {"contextWindow": 200, "inputTokens": 100_000}, "old": {"contextWindow": 500}},
+            origin={"kind": "task-notification"} if scope == "injected" else None,
+            user_message_uuids=["old", prompt_id] if scope == "merged" else [prompt_id],
+        )
+
+    client.query = submit
+    client.receive_messages = events
+    conversation = harness_claude.ClaudeConversation(client, VENDOR_ID)
+    assert [event async for event in conversation.turn(Prompt("hello"))] == [
+        TurnEnd(
+            "done",
+            telemetry=TurnTelemetry(
+                "active",
+                context_tokens=100,
+                context_window=200,
+                input_tokens=150 if scope == "single" else None,
+                cached_input_tokens=0 if scope == "single" else None,
+                output_tokens=42 if scope == "single" else None,
+            ),
+        )
     ]

@@ -24,6 +24,7 @@ from zettcode.harness import (
     ToolOutcome,
     TurnEnd,
     TurnEvent,
+    TurnTelemetry,
 )
 from zettcode.modes import MODE_FOLLOWUP, MODE_STEER
 from zettcode.sdk.daemons import daemon_history_page
@@ -202,3 +203,66 @@ async def test_external_daemon_queues_without_interrupt_and_reopens_history(tmp_
     journal.begin(Prompt("newer"), sender="peer", via=VIA_USER, group=None)
     older = await daemon_history_page(workspace, SESSION_ID, harness.id, before=latest.older, limit=200)
     assert older.events + latest.events == tuple(visible) and older.older is None
+
+
+async def test_context_needs_the_turns_own_confirmed_model_but_cache_does_not(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    monkeypatch.setenv("ZETTCODE_BROKER_DIR", str(tmp_path / "broker"))
+    harness = _Harness()
+    options = Options(tmp_path, "token", model="requested", permission="deny", harness=harness.id)
+    daemon = external.ExternalDaemon(options, SESSION_ID, harness)
+    daemon.history.initialize(SESSION_ID, harness.id, options.model, handle=HANDLE)
+
+    class UnidentifiedReading(_Conversation):
+        async def turn(self, prompt):
+            yield TurnEnd(
+                telemetry=TurnTelemetry(context_tokens=20, context_window=100, input_tokens=20, cached_input_tokens=5)
+            )
+
+    await daemon.turn(UnidentifiedReading(HANDLE), _message("prompt"))
+    assert daemon.broker.model == "requested"
+    assert daemon.usage.context is None and daemon.usage.window is None
+    assert daemon.usage.cache.rate == 0.25
+
+
+async def test_failed_thread_overflow_clears_usage_from_descriptor_and_resume(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    monkeypatch.setenv("ZETTCODE_BROKER_DIR", str(tmp_path / "broker"))
+    harness = _Harness()
+    options = Options(tmp_path, "token", model="requested", permission="deny", harness=harness.id)
+    daemon = external.ExternalDaemon(options, SESSION_ID, harness)
+    daemon.history.initialize(SESSION_ID, harness.id, options.model, handle=HANDLE)
+    daemon.mark("starting", starting=True)
+    daemon.accepting = True
+    monkeypatch.setattr(daemon.broker, "reply", AsyncMock())
+
+    class Overflow(_Conversation):
+        async def turn(self, prompt):
+            if prompt.text == "measured":
+                yield TurnEnd(telemetry=TurnTelemetry(input_tokens=100, cached_input_tokens=50, thread_totals=True))
+            else:
+                yield TurnEnd(error="overflow", conversation_closed=True, telemetry=TurnTelemetry(thread_totals=True))
+
+    conversation = Overflow(HANDLE)
+    await daemon.turn(conversation, _message("measured"))
+    daemon.mark("idle")
+    assert state.State.load(daemon.record.folder).session_cache.rate == 0.5
+    assert daemon.take(_message("overflow")).accepted
+    await asyncio.wait_for(daemon.work(conversation), 2)
+    assert state.State.load(daemon.record.folder).session_cache is None
+    snapshot, gap = daemon.history.latest_daemon_usage()
+    assert not gap and snapshot["cache"] is None
+
+
+def test_resume_reads_the_latest_usage_snapshot_across_legacy_and_unfinished_turns(tmp_path):
+    history = ExternalHistory(tmp_path / "events.jsonl")
+    history.initialize(SESSION_ID, "agy", None, handle=HANDLE)
+    turn = history.begin(Prompt("measured"), sender="peer", via=VIA_USER, group=None)
+    snapshot = {"sent": 120, "made": 20}
+    history.append(turn, "end", usage=snapshot)
+    assert history.latest_daemon_usage() == (snapshot, False)
+    turn = history.begin(Prompt("legacy"), sender="peer", via=VIA_USER, group=None)
+    history.append(turn, "end", text="no usage")
+    history.initialize(SESSION_ID, "agy", None, handle=HANDLE)
+    history.begin(Prompt("interrupted before acknowledgement"), sender="peer", via=VIA_USER, group=None)
+    assert history.latest_daemon_usage() == (snapshot, True)

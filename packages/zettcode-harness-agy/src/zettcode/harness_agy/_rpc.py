@@ -25,7 +25,8 @@ class Answer:
 
 
 Handler = Callable[[str, Json, int | str | None], Json | Answer | None]
-Settlement = Callable[[], None]
+# The reader invokes settlement before it can consume another frame. None means no successful result.
+Settlement = Callable[[Json | None], None]
 _LIMIT = 8 * 1024 * 1024
 
 
@@ -160,7 +161,7 @@ class Rpc:
         for future, settled in self._outgoing.values():
             if not future.done():
                 if settled is not None:
-                    settled()
+                    settled(None)
                 future.set_exception(HarnessUnavailable("connection", "AGY's ACP stream closed or was malformed"))
         for incoming in self._incoming.values():
             incoming.withdraw()
@@ -200,11 +201,11 @@ class Rpc:
                     break
                 if isinstance(error := row.get("error"), dict) and "result" not in row:
                     if settled is not None:
-                        settled()
+                        settled(None)
                     future.set_exception(RpcError(error.get("code")))
                 elif isinstance(result := row.get("result"), dict) and "error" not in row:
                     if settled is not None:
-                        settled()
+                        settled(result)
                     future.set_result(result)
                 else:
                     break

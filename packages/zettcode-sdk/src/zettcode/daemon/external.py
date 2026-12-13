@@ -42,6 +42,7 @@ from zettcode.sdk.external_turn import read_external_turn
 from zettcode.sdk.types import DIRECT_EMPTY, DIRECT_FAILED, DIRECT_UNFINISHED
 
 from . import HARNESS_AGY
+from .external_usage import ExternalUsage, effort_id, model_id
 from .run import BEAT_SECONDS, EXIT_OK, MAX_WAITING, _failed, _stop_on_signals
 from .state import Registry, State
 
@@ -94,6 +95,7 @@ class ExternalDaemon:
         )
         self.displaced: State | None = None
         self.confirmed_effort: str | None = None
+        self.usage = ExternalUsage()
         self.stopping = asyncio.Event()
         self.stream_failed = False
         self.accepting = False
@@ -420,6 +422,11 @@ class ExternalDaemon:
                 broker=self.broker.connected,
                 model=self.broker.model,
                 effort=self.confirmed_effort,
+                input_tokens=self.usage.sent,
+                output_tokens=self.usage.made,
+                context_tokens=self.usage.context,
+                context_window=self.usage.window,
+                session_cache=self.usage.cache,
                 work_started_at=(state.work_started_at or time.time()) if status == "working" else None,
             )
 
@@ -444,7 +451,9 @@ class ExternalDaemon:
 
     async def report(self, status: str) -> None:
         self.refresh(status)
-        await self.broker.set_status(status)
+        await self.broker.set_status(
+            status, context_tokens=self.usage.context, context_window=self.usage.window, session_cache=self.usage.cache
+        )
 
     async def tell(self, message: Incoming, text: str) -> None:
         try:
@@ -478,10 +487,13 @@ class ExternalDaemon:
                 elif message.direct:
                     await self.tell(message, result.text or DIRECT_EMPTY)
                 if result.conversation_closed:
+                    self.refresh("working")
                     await self.fail_pending(result.error or f"{title} closed the conversation")
                     return
             except Exception as error:  # noqa: BLE001 - unsafe to continue after a stream or history failure
                 self.stream_failed = True
+                self.usage = self.usage.observe(None)
+                self.refresh("working")
                 self.record.log(f"{title} stream failed: {type(error).__name__}: {error}")
                 reason = str(error) if isinstance(error, HarnessUnavailable) else f"{title} connection lost"
                 advice = (
@@ -515,10 +527,31 @@ class ExternalDaemon:
             )
             prompt = Prompt(relayed.framed())
         number = self.history.begin(visible, sender=message.sender.handle, via=message.via, group=message.group)
+        handle = conversation.resume_handle
         end, interrupted = await self._read_turn(conversation, prompt, number, message)
+        if handle is not None and conversation.resume_handle != handle:
+            raise HarnessUnavailable("connection", f"{self.harness.title} changed the open conversation")
         self.history.set_resume_handle(conversation.resume_handle)
-        detail = {"error_kind": end.error_kind} if end.error_kind is not None else {}
+        detail: dict[str, object] = {"error_kind": end.error_kind} if end.error_kind is not None else {}
+        report = end.telemetry
+        model = model_id(report.model) if report is not None else None
+        if report is not None and model is None:
+            # A turn without a known model cannot put a reading under the previous or requested model.
+            report = replace(report, context_tokens=None, context_window=None)
+        usage = self.usage.observe(report)
+        if (
+            usage.cache is not None
+            or usage.sent is not None
+            or usage.made is not None
+            or (report is not None and report.thread_totals)
+        ):
+            # An invalid thread replacement must not resurrect the old tally on resume.
+            detail["usage"] = usage.to_wire()
         self.history.append(number, "end", text=end.text, error=end.error, interrupted=interrupted, **detail)
+        self.usage = usage
+        if report is not None and model is not None:
+            self.broker.model = model
+            self.confirmed_effort = effort_id(report.effort)
         return end, interrupted
 
     async def _read_turn(
@@ -653,6 +686,13 @@ async def serve_external(options: Options, harness: Harness) -> int:
             confirm_open_effort(harness, conversation, effort)
             if resume and handle is not None and conversation.resume_handle != handle:
                 raise HarnessUnavailable("connection", f"{harness.title} did not reopen the saved conversation")
+            if has_turns and resume and handle is not None:
+                previous, unfinished = daemon.history.latest_daemon_usage()
+                daemon.usage = ExternalUsage.from_wire(previous)
+                if unfinished:
+                    daemon.usage = daemon.usage.observe(None)
+            else:
+                daemon.usage = ExternalUsage(complete=not has_turns)
             daemon.history.initialize(
                 session_id,
                 harness.id,
@@ -663,8 +703,9 @@ async def serve_external(options: Options, harness: Harness) -> int:
                 daemon_messaging=messaging,
                 parent_session_id=options.parent_session_id,
             )
-            daemon.confirmed_effort = effort
-            daemon.mark("idle")
+            daemon.broker.model = model_id(conversation.confirmed_model) or model
+            daemon.confirmed_effort = effort_id(conversation.confirmed_effort)
+            await daemon.report("idle")
             daemon.accepting = True
             worker = asyncio.create_task(daemon.work(conversation))
             stop = asyncio.create_task(daemon.stopping.wait())

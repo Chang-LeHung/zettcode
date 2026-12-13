@@ -251,6 +251,18 @@ class ExternalHistory:
             # The owner serializes turns; reopen events (turn zero) can occur between them.
             return next((event.turn for _, event in _reverse_events(journal, end) if event.turn > 0), 0)
 
+    def latest_daemon_usage(self) -> tuple[object, bool]:
+        """Read the last committed usage snapshot and whether newer unmeasured turns follow it."""
+        unfinished = False
+        with self.path.open("rb") as journal:
+            end = journal.seek(0, os.SEEK_END)
+            for _, event in _reverse_events(journal, end):
+                if event.kind == TURN_END and isinstance(usage := event.payload.get("usage"), dict):
+                    return usage, unfinished
+                if event.kind in (USER, TURN_END):
+                    unfinished = True
+        return None, unfinished
+
     def begin(self, prompt: Prompt, *, sender: str, via: str, group: str | None) -> int:
         turn = self._latest_turn() + 1
         self._append(turn, USER, {**asdict(prompt), "sender": sender, "via": via, "group": group})

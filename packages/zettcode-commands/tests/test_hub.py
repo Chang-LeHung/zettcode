@@ -1434,6 +1434,17 @@ def test_starting_a_dead_daemon_resumes_its_session_on_the_workspace_and_model_i
     assert opened.subtitle == "started abcdef12", "already on the Daemons tab: nothing to say about where it went"
 
 
+def test_starting_an_external_daemon_does_not_reapply_reported_model_or_effort(monkeypatch, tmp_path):
+    calls = []
+    _fake_spawn(monkeypatch, calls)
+    client = type("Client", (), {"workspace": tmp_path / "project"})()
+    opened = page(daemons=(Daemon("d-2", "agy", "dead", "vendor-default", "/work", effort="high", harness="agy"),))
+
+    asyncio.run(HubCommand()._resume(opened, client, "d-2"))
+
+    assert calls == [("/work", {"model": None, "resume": "d-2"})]
+
+
 def test_starting_a_daemon_again_keeps_the_role_and_the_level_it_was_started_with(monkeypatch, tmp_path):
     """A restart from the page is the same agent coming back: its part and its shell are what its record says."""
     calls: list[tuple[object, dict[str, object]]] = []

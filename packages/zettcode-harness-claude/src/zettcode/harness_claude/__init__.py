@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 from typing import Any
 from unicodedata import category
-from uuid import UUID
+from uuid import UUID, uuid4
 
 from claude_agent_sdk import (
     AssistantMessage,
@@ -18,6 +18,7 @@ from claude_agent_sdk import (
     ResultError,
     ResultMessage,
     SdkMcpTool,
+    SystemMessage,
     TextBlock,
     ToolResultBlock,
     ToolUseBlock,
@@ -42,6 +43,7 @@ from zettcode.harness import (
     ToolOutcome,
     TurnEnd,
     TurnEvent,
+    TurnTelemetry,
 )
 from zettcode.harness_claude_catalog import CLAUDE_CODE
 
@@ -178,14 +180,18 @@ async def discover_models(workspace: Path) -> tuple[HarnessModel, ...]:
     return tuple(models.values())
 
 
-async def _image_prompt(prompt: Prompt) -> AsyncIterator[dict[str, Any]]:
+async def _prompt_message(prompt: Prompt, prompt_id: str) -> AsyncIterator[dict[str, Any]]:
     content = [
         {"type": "image", "source": {"type": "base64", "media_type": image.media_type, "data": image.data}}
         for image in prompt.images
     ]
     yield {
         "type": "user",
-        "message": {"role": "user", "content": [*content, {"type": "text", "text": prompt.text}]},
+        "uuid": prompt_id,
+        "message": {
+            "role": "user",
+            "content": [*content, {"type": "text", "text": prompt.text}] if content else prompt.text,
+        },
         "parent_tool_use_id": None,
     }
 
@@ -214,6 +220,21 @@ def _result_text(block: ToolResultBlock) -> str | None:
     return "\n".join(texts) if texts else None
 
 
+def _tokens(usage: Mapping[str, Any] | None, key: str) -> int | None:
+    value = usage.get(key) if isinstance(usage, Mapping) else None
+    return value if type(value) is int and 0 <= value < 2**53 else None
+
+
+def _input(usage: dict[str, Any] | None) -> tuple[int | None, int | None]:
+    # Anthropic's input_tokens excludes both cache reads and writes.
+    fresh = _tokens(usage, "input_tokens")
+    read = _tokens(usage, "cache_read_input_tokens")
+    written = _tokens(usage, "cache_creation_input_tokens")
+    if fresh is None or read is None or written is None:
+        return None, None
+    return fresh + read + written, read
+
+
 class ClaudeConversation(Conversation):
     def __init__(
         self,
@@ -237,6 +258,11 @@ class ClaudeConversation(Conversation):
 
     async def turn(self, prompt: Prompt) -> AsyncIterator[TurnEvent]:
         code = None
+        prompt_id = str(uuid4())
+        model: str | None = None
+        context: int | None = None
+        bound = False
+        unrelated = False
         calls: set[str] = set()
         pending: set[str] = set()
         if self._approvals is not None:
@@ -244,12 +270,33 @@ class ClaudeConversation(Conversation):
         if self._questions is not None:
             self._questions.turn = object()
         try:
-            await self.client.query(_image_prompt(prompt) if prompt.images else prompt.text)
+            await self.client.query(_prompt_message(prompt, prompt_id))
             async for event in self.client.receive_messages():
-                if isinstance(event, (AssistantMessage, UserMessage)):
+                if isinstance(event, SystemMessage) and event.subtype == "init":
+                    if event.data.get("session_id") == self._resume_handle and model is None:
+                        model = _catalog_text(event.data.get("model"))
+                elif isinstance(event, (AssistantMessage, UserMessage)):
                     assistant = isinstance(event, AssistantMessage)
                     if isinstance(event, AssistantMessage):
+                        if event.session_id not in (None, self._resume_handle):
+                            continue
+                        if event.parent_tool_use_id is None and (event.user_message_uuid or event.user_message_uuids):
+                            bound = event.user_message_uuid == prompt_id or prompt_id in (
+                                event.user_message_uuids or ()
+                            )
+                            unrelated = not bound
+                        if unrelated:
+                            continue
                         code = event.error or code
+                        if (
+                            bound
+                            and event.session_id == self._resume_handle
+                            and event.parent_tool_use_id is None
+                            and event.error is None
+                            and event.message_id
+                        ):
+                            model = _catalog_text(event.model)
+                            context = _input(event.usage)[0]
                     if isinstance(event.content, str):
                         continue
                     for block in event.content:
@@ -263,11 +310,19 @@ class ClaudeConversation(Conversation):
                             pending.remove(block.tool_use_id)
                             yield ToolOutcome(block.tool_use_id, _result_text(block), bool(block.is_error))
                 elif isinstance(event, ResultMessage):
+                    if event.session_id != self._resume_handle:
+                        raise HarnessUnavailable("connection", "Claude Code returned another conversation's result")
+                    prompt_ids = set(event.user_message_uuids or ())
+                    if event.user_message_uuid is not None:
+                        prompt_ids.add(event.user_message_uuid)
+                    matches = prompt_id in prompt_ids
+                    injected = bool(event.origin and event.origin.get("kind") != "human")
+                    if not matches and (prompt_ids or injected):
+                        bound = unrelated = False
+                        continue
                     self._end_questions()
                     if self._approvals is not None:
                         self._approvals.end_turn()
-                    if event.session_id != self._resume_handle:
-                        raise HarnessUnavailable("connection", "Claude Code returned another conversation's result")
                     interrupted = event.terminal_reason in ("aborted_streaming", "aborted_tools")
                     if event.is_error and not interrupted:
                         fallback = (
@@ -288,7 +343,25 @@ class ClaudeConversation(Conversation):
                             conversation_closed=True,
                         )
                     else:
-                        yield TurnEnd(event.result, interrupted=interrupted)
+                        telemetry = None
+                        if not interrupted and matches:
+                            # Result usage covers the whole vendor turn, including work before an injected turn
+                            # absorbed our prompt or work for another merged prompt.
+                            usage = event.usage if not injected and prompt_ids == {prompt_id} else None
+                            sent, read = _input(usage)
+                            # model_usage carries cross-turn spend, possibly including subagents. Only use
+                            # its window for the exact model of this turn's last bound assistant reading.
+                            usage_by_model = event.model_usage or {}
+                            row = usage_by_model.get(model) if model is not None else None
+                            telemetry = TurnTelemetry(
+                                model=model,
+                                context_tokens=context,
+                                context_window=_tokens(row, "contextWindow") if context is not None else None,
+                                input_tokens=sent,
+                                cached_input_tokens=read,
+                                output_tokens=_tokens(usage, "output_tokens"),
+                            )
+                        yield TurnEnd(event.result, interrupted=interrupted, telemetry=telemetry)
                     return
         except ClaudeSDKError as error:
             raise HarnessUnavailable(

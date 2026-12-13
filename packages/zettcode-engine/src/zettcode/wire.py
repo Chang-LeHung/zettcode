@@ -45,15 +45,20 @@ class SessionCache:
     measured_calls: int = 0
     observed_calls: int = 0
     from_start: bool = False
+    # External protocols may report coverage per prompt turn or only an aggregate thread snapshot.
+    scope: str = "call"
 
     @property
     def rate(self) -> float | None:
         """The weighted cache-hit rate, or None when there was no measured input."""
         return self.read_tokens / self.input_tokens if self.input_tokens else None
 
-    def to_wire(self) -> dict[str, int | bool]:
+    def to_wire(self) -> dict[str, int | bool | str]:
         """Return the bounded summary, not the old single-call ratio."""
-        return asdict(self)
+        data = asdict(self)
+        if self.scope == "call":
+            data.pop("scope")
+        return data
 
     @classmethod
     def from_wire(cls, raw: object) -> SessionCache | None:
@@ -66,15 +71,19 @@ class SessionCache:
         if not (type(read) is type(sent) is type(measured) is type(observed) is int):
             return None
         from_start = raw.get("from_start")
+        scope = raw.get("scope", "call")
         if (
             type(from_start) is not bool
+            or not isinstance(scope, str)
+            or scope not in ("call", "turn", "thread")
             or not 0 <= read <= sent <= 2**53 - 1
             or not 0 <= measured <= min(observed, sent)
             or observed > 2**53 - 1
-            or bool(measured) != bool(sent)
+            or (scope == "thread" and (measured or observed))
+            or (scope != "thread" and bool(measured) != bool(sent))
         ):
             return None
-        return cls(read, sent, measured, observed, from_start)
+        return cls(read, sent, measured, observed, from_start, scope)
 
 
 class RosterPeer(ABC):

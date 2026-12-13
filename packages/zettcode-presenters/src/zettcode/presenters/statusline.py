@@ -94,7 +94,7 @@ def context_share(snapshot: Usage, window: int) -> str:
 
 def context_size(tokens: int | None, window: int | None) -> str:
     """Show a daemon's count and its share only when its recorded window is larger than the count."""
-    if tokens is None or tokens < 1:
+    if tokens is None or tokens < 0:
         return ""
     length = compact_tokens(tokens)
     # Like `daemon ls`: a stale or provider-inaccurate window does not imply a measured 100% share.

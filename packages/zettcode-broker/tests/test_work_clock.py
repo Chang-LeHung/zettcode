@@ -51,6 +51,13 @@ def test_model_and_context_round_trip_in_the_roster():
     assert (parsed.model, parsed.context_tokens, parsed.context_window) == ("provider-model", 16000, None)
 
 
+def test_external_zero_context_and_thread_cache_round_trip():
+    cache = SessionCache(0, 120, scope="thread")
+    wire = _describe(SessionInfo("one", harness="codex", context_tokens=0, context_window=128, session_cache=cache))
+    peer = PeerInfo.from_wire(Roster().set(1, SessionUpdate.parse(wire)).public().to_wire())
+    assert (peer.context_tokens, peer.context_window, peer.session_cache) == (0, 128, cache)
+
+
 @pytest.mark.parametrize(
     ("field", "bad", "model", "tokens", "window"),
     [

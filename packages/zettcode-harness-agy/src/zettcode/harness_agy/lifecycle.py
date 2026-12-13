@@ -26,6 +26,7 @@ from zettcode.harness import (
     ToolOutcome,
     TurnEnd,
     TurnEvent,
+    TurnTelemetry,
 )
 
 from ._interactions import approval, question
@@ -221,6 +222,8 @@ class _Turn:
         self.pending: _Interaction | None = None
         self.fragments: list[str] = []
         self.text_size = 0
+        self.context_tokens: int | None = None
+        self.context_window: int | None = None
 
     def revoke(self) -> None:
         self.active = False
@@ -235,6 +238,11 @@ class _Turn:
 
     def update(self, update: Json) -> None:
         kind = update.get("sessionUpdate")
+        if kind == "usage_update":
+            used, size = update.get("used"), update.get("size")
+            if type(used) is type(size) is int and 0 <= used < 2**53 and 0 < size < 2**53:
+                self.context_tokens, self.context_window = used, size
+            return
         if kind == "agent_message_chunk":
             content = update.get("content")
             if (
@@ -319,6 +327,7 @@ class AgyConversation(Conversation):
         self.current: _Turn | None = None
         self._poisoned = False
         self._configured = False
+        self._confirmed_model: str | None = None
         self._confirmed_effort: str | None = None
         self._connection_seen: set[int | str] = set()
         self._interaction_serial = 0
@@ -326,6 +335,10 @@ class AgyConversation(Conversation):
     @property
     def resume_handle(self) -> str | None:
         return self.vendor_id
+
+    @property
+    def confirmed_model(self) -> str | None:
+        return self._confirmed_model
 
     @property
     def confirmed_effort(self) -> str | None:
@@ -341,9 +354,14 @@ class AgyConversation(Conversation):
                         case "current_mode_update" if update.get("currentModeId") != "auto":
                             self._poisoned = True
                             raise ValueError("AGY left Auto")
-                        case "config_option_update" if not self._settings_match(update):
-                            self._poisoned = True
-                            raise ValueError("AGY changed the configured settings")
+                        case "config_option_update":
+                            if not self._settings_match(update):
+                                self._poisoned = True
+                                raise ValueError("AGY changed the configured settings")
+                            before = self._confirmed_model
+                            self._read_selection(update)
+                            if turn is not None and before != self._confirmed_model:
+                                turn.context_tokens = turn.context_window = None
                 if turn is not None and turn.active:
                     turn.update(update)
             return None
@@ -461,6 +479,10 @@ class AgyConversation(Conversation):
     def _settings(self) -> dict[str, str | None]:
         return {"model": self.options.model, "thought_level": self.options.effort, "mode": "auto"}
 
+    def _read_selection(self, value: Json) -> None:
+        self._confirmed_model = _controls(value, "model")[0]
+        self._confirmed_effort = _controls(value, "thought_level")[0]
+
     async def start(self) -> None:
         stack = AsyncExitStack()
         self._connection_seen.clear()
@@ -502,14 +524,15 @@ class AgyConversation(Conversation):
                 if (requested := settings[field]) is not None:
                     opening = await _set(rpc, self.vendor_id, opening, field, requested)
 
-            def watch_settings() -> None:
-                # Arm the drift guard before the reader can consume the next frame, not in the waiting task.
-                self._configured = True
+            def watch_settings(result: Json | None) -> None:
+                # Install the baseline before the reader can consume a subsequent configuration update.
+                if result is not None and self._settings_match(result):
+                    self._read_selection(result)
+                    self._configured = True
 
-            opening = await _set(rpc, self.vendor_id, opening, "mode", "auto", settled=watch_settings)
-            if not self._settings_match(opening) or self._poisoned:
+            await _set(rpc, self.vendor_id, opening, "mode", "auto", settled=watch_settings)
+            if not self._configured or self._poisoned:
                 raise HarnessUnavailable("configuration", "AGY did not preserve the requested settings")
-            self._confirmed_effort = _controls(opening, "thought_level")[0]
         except BaseException:
             await stack.aclose()
             raise
@@ -573,7 +596,7 @@ class AgyConversation(Conversation):
                 if self.bridge is not None:
                     self.bridge.arm()
 
-            def settled() -> None:
+            def settled(_result: Json | None) -> None:
                 turn.settle()
                 if self.bridge is not None:
                     self.bridge.disarm()
@@ -581,7 +604,7 @@ class AgyConversation(Conversation):
             async def submit() -> Json:
                 # A stop arriving before this task is scheduled must not send a prompt or cancel another RPC.
                 if turn.interrupted:
-                    settled()
+                    settled(None)
                     return {}
                 parts = [{"type": "text", "text": prompt.text}]
                 parts.extend({"type": "image", "mimeType": i.media_type, "data": i.data} for i in prompt.images)
@@ -612,7 +635,16 @@ class AgyConversation(Conversation):
                     raise HarnessUnavailable("connection", "AGY returned an unknown turn termination")
                 while not turn.events.empty():
                     yield turn.events.get_nowait()
-                end = TurnEnd(text="".join(turn.fragments) or None, interrupted=reason == "cancelled")
+                end = TurnEnd(
+                    text="".join(turn.fragments) or None,
+                    interrupted=reason == "cancelled",
+                    telemetry=TurnTelemetry(
+                        model=self.confirmed_model,
+                        effort=self.confirmed_effort,
+                        context_tokens=turn.context_tokens,
+                        context_window=turn.context_window,
+                    ),
+                )
         except RpcError as exc:
             self._poisoned = True
             raise HarnessUnavailable("connection", "AGY rejected the prompt") from exc
