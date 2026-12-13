@@ -34,7 +34,8 @@ def replay_external(
         anchor: int | str = id(event)
         if event.kind == USER:
             text = str(data.get("text", "")) + ("\n[Image attachments]" if data.get("images") else "")
-            transcript.user_message(f"{data.get('sender') or 'User'}: {text}" if show_sender else text)
+            sender = data.get("sender")
+            transcript.user_message(f"{sender}: {text}" if show_sender and sender and sender != "User" else text)
         elif event.kind == ASSISTANT:
             transcript.append_answer(str(data.get("text", "")))
         elif event.kind == TOOL_CALL:

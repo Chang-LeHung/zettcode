@@ -11,7 +11,7 @@ from zettcode.plugin_api.plugin import TuiPlugin
 from zettcode.plugin_api.state import ShellContext, TurnBuilder
 from zettcode.presenters import labels
 from zettcode.presenters.pulse import activity_glyph
-from zettcode.presenters.statusline import TURN_PARTS, Row, context_share, usage_parts
+from zettcode.presenters.statusline import TURN_PARTS, Row, context_share, context_size, usage_parts
 from zettcode.presenters.text import (
     cache_text,
     calls_text,
@@ -53,6 +53,16 @@ class ShellRows(TuiPlugin):
     def render_status_left(self, context: ShellContext) -> Row:
         """Show the activity glyph, status word, mode, and token use; the session is in the header."""
         activity = context.activity
+        icon = activity_glyph(activity.frame) if activity.busy else STATUS
+        if activity.external_usage is not None:
+            tokens, window, rate = activity.external_usage
+            size = context_size(tokens, window)
+            return labels.status_left(
+                activity.label,
+                icon=icon,
+                ctx=f"ctx {size or '—'}",
+                cache="cache —" if rate is None else f"{rate:.1%} cached",
+            )
         counters = usage_parts(activity.usage)
         model = context.model.config
         return labels.status_left(

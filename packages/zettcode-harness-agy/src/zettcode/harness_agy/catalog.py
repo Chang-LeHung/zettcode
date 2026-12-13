@@ -13,7 +13,7 @@ from zettcode.harness import (
 
 AGY = HarnessDescriptor(
     "agy",
-    "Antigravity CLI (Auto)",
+    "AGY",
     Capabilities(
         resume=True,
         select_model=True,

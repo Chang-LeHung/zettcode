@@ -18,6 +18,7 @@ from zettcode.plugin_api.state import (
     UiRegion,
     UiSide,
 )
+from zettcode.presenters import labels
 from zettcode.presenters.labels import shortcut_slot
 from zettcode.presenters.statusline import Row, StatusRow
 from zettcode.tui import HEADER, SEPARATOR, Span, Style, TextLine
@@ -104,7 +105,9 @@ class BarsMixin(ShellState):
             if choice.harness == "codex":
                 sandbox = "workspace-write" if self._foreground_workspace_write else "read-only"
                 modes = f" {SEPARATOR} {sandbox} {SEPARATOR} {self._foreground_collaboration.title()}"
-            return TextLine((Span(f"{choice.title} {SEPARATOR} {choice.model}{modes}{state}  "),))
+            row = labels.header_right(self._foreground_model or choice.model, self._foreground_effort or "")
+            rendered = row.text(self.agent.runtime.config.statusline_hidden).rstrip()
+            return TextLine((Span(f"{rendered}{modes}{state}  "),))
         gauge = self._effort_gauge()
         model = self.model
         if gauge is None or model is None:
@@ -303,6 +306,7 @@ class BarsMixin(ShellState):
     def _shell_context(self) -> ShellContext:
         """Snapshot what a plugin's segment builder reads, rebuilt for one paint."""
         model = self.model
+        external = self._foreground_usage if self._foreground_choice is not None else None
         return ShellContext(
             config=self.agent.runtime.config,
             session=SessionState(
@@ -328,6 +332,11 @@ class BarsMixin(ShellState):
                 usage=self._usage,
                 tasks=plan_rows(self.client.session.tasks()),
                 frame=self.transcript.frame,
+                external_usage=(
+                    (external.context, external.window, external.cache.rate if external.cache is not None else None)
+                    if external is not None
+                    else None
+                ),
             ),
             display=DisplayState(
                 theme=self.app.theme,

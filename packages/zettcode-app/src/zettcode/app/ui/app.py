@@ -54,6 +54,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.sdk.client import Client
 from zettcode.app.errors import COMMAND_ERRORS
 from zettcode.daemon import HARNESS_AGY as AGY
+from zettcode.daemon.external_usage import ExternalUsage
 from zettcode.error_text import describe_error
 from zettcode.mentions import MentionRegistry, SessionMentions
 from zettcode.messaging.relay import Relay
@@ -237,6 +238,9 @@ class ZettCodeApp(
         self._foreground_catalog_fallback = False
         self._foreground_choice = None
         self._foreground_session: ForegroundSession | None = None
+        self._foreground_usage = ExternalUsage(complete=True)
+        self._foreground_model: str | None = None
+        self._foreground_effort: str | None = None
         self._foreground_workspace_write = False
         self._foreground_collaboration = "default"
         self._foreground_stop = None
@@ -1217,6 +1221,7 @@ class ZettCodeApp(
                 self._refresh_completions()
             else:
                 await session.use_effort(argument)
+            self._foreground_effort = argument
             self.transcript.notice(f"{choice.title} confirmed reasoning effort {argument} for the next turn.")
             return CommandResult(relayout=True)
 
@@ -1563,6 +1568,7 @@ class ZettCodeApp(
         task = asyncio.current_task()
         choice = self._foreground_choice
         assert choice is not None
+        started = monotonic()
         outcome = f"{choice.title} failed"
         streamed = False
 
@@ -1574,6 +1580,8 @@ class ZettCodeApp(
 
         messenger = self.messenger if choice.harness == AGY and self._messaging_live else None
         detach: Callable[[], None] | None = None
+        session: ForegroundSession | None = None
+        observed = False
         try:
             if relayed is None:
                 self.transcript.user_message(value)
@@ -1643,12 +1651,18 @@ class ZettCodeApp(
                 end = await session.prompt(Prompt(value), on_event=on_event, on_approval=approve, on_question=ask)
             else:
                 end = await session.prompt(Prompt(value), on_event=on_event)
+            if self._foreground_session is session:
+                self._foreground_usage = self._foreground_usage.observe(end.telemetry)
+                if end.telemetry is not None:
+                    self._foreground_model = end.telemetry.model or self._foreground_model
+                    self._foreground_effort = end.telemetry.effort or self._foreground_effort
+                observed = True
             if end.interrupted:
                 outcome = f"{choice.title} stopped"
             elif end.error:
                 self.transcript.error(end.error)
             else:
-                outcome = f"{choice.title} finished"
+                outcome = f"Processed for {elapsed_text(monotonic() - started)} {SEPARATOR} {clock_text()}"
                 if end.text and not streamed:
                     self.transcript.append_answer(end.text)
                 if self.transcript.turn_said_nothing():
@@ -1659,6 +1673,8 @@ class ZettCodeApp(
             logger.exception("foreground_turn.failed")
             self.transcript.error(f"{choice.title}: {describe_error(error)}")
         finally:
+            if not observed and session is not None and self._foreground_session is session:
+                self._foreground_usage = self._foreground_usage.observe(None)
             if detach is not None:
                 detach()
             if messenger is not None:
