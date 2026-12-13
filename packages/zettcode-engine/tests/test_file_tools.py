@@ -6,50 +6,23 @@ Here are the bundle composition, the two readers a side question may use, and th
 
 from __future__ import annotations
 
+import asyncio
 import json
+import os
+import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
-from zett_agent.agent import AgentRunConfig, AgentRunContext, AgentState
-from zett_agent.messages import SystemMessage, UserMessage
-from zett_agent.model import ModelRequest
+from zett_agent.messages import ToolCall
 from zett_agent.tools.base import AgentTool
 
 from zettcode.engine.dialogue.side import READ_ONLY_TOOLS
 from zettcode.engine.extensions.files import CodingBundle, FileTools, file_tools
 from zettcode.tools.files import edit, glob, grep, read, read_file, write_file
+from zettcode.tools.shell import SESSION_ENV, run_command
 
-
-async def test_the_system_message_names_the_current_request_session():
-    bundle = CodingBundle()
-    sent = []
-
-    async def provider(request):
-        sent.append(request.messages)
-        for event in ():
-            yield event
-
-    for session_id in ("first-session", "resumed-session"):
-        context = AgentRunContext(AgentRunConfig(session_id=session_id), AgentState(), {})
-        base = SystemMessage(content="Stable instructions")
-        context.add_message(base)
-        await bundle.on_state(context)
-        _, filesystem, identity = context.state.messages
-        guidance = SystemMessage(content="Tool guidance inserted after the filesystem hook")
-        user = UserMessage(content="Hello")
-        context.add_message(guidance)
-        context.add_message(user)
-        stored = tuple(context.state.messages)
-
-        async for _ in bundle.on_model_request(context, ModelRequest(messages=stored), provider):
-            pass
-
-        assert tuple(context.state.messages) == stored
-        assert sent[-1] == (base, filesystem, guidance, identity, user)
-        assert identity.content == f'Your current session ID: "{session_id}".'
-        assert not identity.persist
-    assert sent[0][:3] == sent[1][:3]
-
+posix = pytest.mark.skipif(sys.platform == "win32", reason="drives the bash tool with POSIX shell syntax")
 
 # -- what is offered ---------------------------------------------------------------------------------------------
 
@@ -131,6 +104,37 @@ def test_the_limits_in_a_schema_are_the_ones_the_tools_enforce():
     assert (
         shell["timeout_seconds"]["maximum"] == 600 and shell["timeout_seconds"]["default"] == 60 and "work_dir" in shell
     )
+
+
+def test_the_environment_names_the_session_variable_rather_than_a_value(tmp_path: Path):
+    text = CodingBundle()._environment(tmp_path)
+
+    assert "ZETTCODE_SESSION_ID" in text and "--parent-session-id self" in text
+    assert str(tmp_path) in text
+
+
+@posix
+async def test_a_bash_call_hands_its_own_session_to_shell_children_and_nothing_else(tmp_path: Path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv(SESSION_ENV, "outside-the-agent")
+    bundle = CodingBundle()
+    command = (
+        'printf %s "$ZETTCODE_SESSION_ID"; '
+        'sh -c \'printf " %s" "$ZETTCODE_SESSION_ID"\'; '
+        'printf " %s" "$ZETTCODE_SESSION_ID" | cat'
+    )
+
+    async def run(session_id: str) -> str:
+        context = SimpleNamespace(session_id=session_id)
+        call = ToolCall(id="c", name="bash", arguments={})
+        return await bundle.on_tool_call(context, call, lambda: bundle.tools[-1].handler(command=command))
+
+    assert await asyncio.gather(run("parent-session"), run("child-session")) == [
+        "parent-session parent-session parent-session",
+        "child-session child-session child-session",
+    ]
+    assert (await run_command('printf %s "$ZETTCODE_SESSION_ID"', 10)).strip() == ""
+    assert os.environ[SESSION_ENV] == "outside-the-agent", "the process environment was never touched"
 
 
 async def test_a_file_is_removed_by_the_shell_like_any_command_and_the_prompt_says_so(tmp_path: Path):

@@ -34,21 +34,20 @@ class CodeReview:
     #: The reviewer is a session of its own, at the shell level of the reader who asked — never above it, since
     #: nobody here approved anything. The name is chosen for this review rather than fixed in the text: every
     #: review naming its daemon the same thing made the machine's daemon list unreadable. `{spawn}` is the line with
-    #: `REVIEW_NAME` and `PARENT_SESSION_ID` in it; the model fills them in rather than reassembling the command.
+    #: `REVIEW_NAME` and `self` in it; the model fills the name in rather than reassembling the command.
     DAEMON = (
-        "Have it read by a reviewer of its own, so this conversation keeps its context. Get your own full session ID "
-        "from the system prompt. Use `{command} list --json` to find a live reviewer in this workspace for this "
-        "change whose `parent_session_id` is your session ID, and reuse it rather than starting another: it has read "
-        "the earlier rounds and already knows this change, which makes it the better reviewer. Send it what you "
-        'need with `send_message(to="<session id>", message=...)` — the request as you would put it, and that the '
-        "change is the uncommitted diff this workspace holds, which it can collect itself. Only when there is none, "
-        "choose a short name for this reviewer — hyphens are fine, and it should say what it reviews, such as "
-        "`review-api`, `review-parser`, `review-auth`, or a word from the change — and run\n"
+        "Have it read by a reviewer of its own, so this conversation keeps its context. Use `{command} list "
+        "--json` to find a live reviewer in this workspace for this change whose `parent_session_id` matches the "
+        "`ZETTCODE_SESSION_ID` environment variable in your shell, and reuse it rather than starting another: it "
+        "has read the earlier rounds and already knows this change, which makes it the better reviewer. Send it "
+        'what you need with `send_message(to="<session id>", message=...)` — the request as you would put it, and '
+        "that the change is the uncommitted diff this workspace holds, which it can collect itself. Only when "
+        "there is none, choose a short name for this reviewer — hyphens are fine, and it should say what it "
+        "reviews, such as `review-api`, `review-parser`, `review-auth`, or a word from the change — and run\n"
         "\n"
         "    {spawn}\n"
         "\n"
-        "with `REVIEW_NAME` replaced by that name and `PARENT_SESSION_ID` by your own full session ID. "
-        "Take the new session ID it prints. Give it a name that "
+        "with `REVIEW_NAME` replaced by that name. Take the new session ID it prints. Give it a name that "
         "tells it apart from the other reviewers on this machine, rather than the same name for every review. Keep the "
         "same name for every round of this review, so `{command} list` finds it again, and do not give two "
         "reviewers the same name.\n"
@@ -120,10 +119,7 @@ class CodeReview:
         command = self.command()
         parts = [self.INTRO, self.COLLECT]
         if level in self.LEVELS:
-            spawn = (
-                f"{command} spawn --name REVIEW_NAME --permission {self.LEVELS[level]}"
-                " --parent-session-id PARENT_SESSION_ID"
-            )
+            spawn = f"{command} spawn --name REVIEW_NAME --permission {self.LEVELS[level]} --parent-session-id self"
             parts.append(self.DAEMON.format(command=command, spawn=spawn))
             parts.append(self.NOT_YOURS)
         else:

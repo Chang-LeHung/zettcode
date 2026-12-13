@@ -117,8 +117,9 @@ class Daemons:
             expected_permission_revision: Require the same permission write at the child's claim.
             system_prompt: A role for the daemon, appended to the system prompt of every request it makes.
             plugin_arguments: Values the plugin options parsed, handed to the child as JSON.
-            parent_session_id: Attach to this live broker session. A saved attachment survives resuming, even if
-                its parent has gone offline, and cannot be changed.
+            parent_session_id: Attach to this live broker session. ``self`` resolves the exact caller from the
+                shell marker ``spawn`` was run in; a saved attachment survives resuming, even if its parent has
+                gone offline, and cannot be changed.
             compact_percent: Override the automatic compaction threshold for this process only.
 
         Raises:
@@ -135,6 +136,7 @@ class Daemons:
         if not workspace.is_dir():
             # Popen's own refusal for a missing cwd is a FileNotFoundError that says nothing about the argument.
             raise SpawnFailed(f"{workspace} is not a directory, so a daemon has nowhere to work")
+        parent_session_id = _resolve_parent_session_id(parent_session_id)
         if title is not None and not title.strip():
             # The daemon would be started and then fail to name itself; refusing here says which argument it was.
             raise SpawnFailed("a session's title needs at least one character")
@@ -283,6 +285,10 @@ class Daemons:
                     **os.environ,
                     CHILD_STATE_ENV: state_json,
                 }
+                # A daemon is a new session boundary: its own shells inject its own ID, never the caller's.
+                from zettcode.engine.plugins.environment import SESSION_ENV
+
+                env.pop(SESSION_ENV, None)
                 # Never forward a stale argument handoff from the process that launched us.
                 env.pop(PLUGIN_ARGS_ENV, None)
                 if arguments:
@@ -1189,6 +1195,25 @@ def _check_external_options(
         raise SpawnFailed(f"{title} daemons do not support --compact")
     if plugin_arguments or plugin_state:
         raise SpawnFailed(f"{title} daemons do not support ZettCode plugin arguments or inherited plugin state")
+
+
+def _resolve_parent_session_id(session_id: str | None) -> str | None:
+    """Resolve the one literal ``self``, or leave an exact ID for the checks below.
+
+    ``self`` is read only from the marker a native shell puts in its subprocess environment. A missing or
+    malformed value is refused rather than guessed from the working directory, the broker, or another session.
+    """
+    if session_id != "self":
+        return session_id
+    from zettcode.broker.protocol import SESSION_ID
+    from zettcode.engine.plugins.environment import SESSION_ENV
+
+    candidate = os.environ.get(SESSION_ENV)
+    if candidate is None:
+        raise SpawnFailed("--parent-session-id self needs a session ID from a ZettCode shell")
+    if candidate == "self" or not SESSION_ID.fullmatch(candidate):
+        raise SpawnFailed("--parent-session-id self got an invalid session ID from its shell")
+    return candidate
 
 
 def _check_live_parent(session_id: str) -> None:

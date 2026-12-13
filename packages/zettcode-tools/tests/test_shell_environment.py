@@ -10,7 +10,20 @@ import sys
 
 import pytest
 
-from zettcode.tools.shell import run_command, shell_environment, subprocess_environment
+from zettcode.tools.shell import SESSION_ENV, run_command, shell_environment, subprocess_environment
+
+
+def test_a_process_level_session_marker_is_scrubbed_unless_the_call_sets_one(monkeypatch):
+    monkeypatch.setenv(SESSION_ENV, "from-the-launcher")
+
+    env = subprocess_environment()
+
+    assert env is not None and SESSION_ENV not in env
+    with shell_environment({SESSION_ENV: "from-this-run"}):
+        assert subprocess_environment()[SESSION_ENV] == "from-this-run"
+    with shell_environment({SESSION_ENV: None}):
+        assert SESSION_ENV not in subprocess_environment()
+    assert os.environ[SESSION_ENV] == "from-the-launcher"
 
 
 def test_nested_environment_overlays_restore_even_on_error(monkeypatch):

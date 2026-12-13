@@ -15,7 +15,7 @@ from zettcode.engine.permission import Permission, ShellPolicy
 from zettcode.engine.permission.sandbox import ShellSandbox, temporary_roots
 from zettcode.sdk.builtins import load_agent_plugins
 from zettcode.tools.boundary import Boundary, Sandboxer
-from zettcode.tools.shell import shell_tool
+from zettcode.tools.shell import SESSION_ENV, shell_environment, shell_tool
 
 #: Real probes need the platform's sandbox. They are skipped, not faked, where there is none (Windows, or a Linux
 #: machine without bubblewrap): what the fallback does there is tested separately, with a stand-in.
@@ -328,6 +328,35 @@ def test_the_wrapper_hands_the_library_the_directory_the_command_runs_in(monkeyp
     sandbox.wrap("echo y")
 
     assert seen == [elsewhere, Path.cwd().resolve()]
+
+
+def test_the_sandbox_carries_only_a_valid_caller_session(tmp_path: Path):
+    seen: list[dict[str, str]] = []
+
+    class _Library:
+        def wrap(self, command: str, *, cwd: Path, env=None):
+            seen.append(dict(env or {}))
+            return SimpleNamespace(argv=["true"], env=env or {})
+
+    sandbox = ShellSandbox(tmp_path)
+    sandbox._sandbox = _Library()  # type: ignore[assignment]
+    sandbox._probed = True
+    parent = "01a1fd6a-c197-74e2-9580-c78e004d1fbc"
+
+    with shell_environment({SESSION_ENV: parent}):
+        line = sandbox.wrap("echo x")
+    assert seen[-1][SESSION_ENV] == parent
+    assert f"{SESSION_ENV}={parent}" in line
+
+    # The broker accepts dots in an ID, and `shlex.join` quotes the assignment; the sandbox must not narrow
+    # the spelling, or `self` resolves at full/ask and fails only under safe.
+    with shell_environment({SESSION_ENV: "a..b"}):
+        line = sandbox.wrap("echo z")
+    assert seen[-1][SESSION_ENV] == "a..b" and f"{SESSION_ENV}=a..b" in line
+
+    with shell_environment({SESSION_ENV: "not a session id"}):
+        line = sandbox.wrap("echo y")
+    assert SESSION_ENV not in seen[-1] and SESSION_ENV not in line
 
 
 def test_a_platform_with_no_sandbox_says_why(monkeypatch, tmp_path: Path):

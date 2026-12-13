@@ -65,7 +65,8 @@ zettcode daemon spawn --name builder --title "tool builder" --permission safe
 | `--json` | 把同样的信息打成 JSON。 |
 
 `daemon list` 会显示记录的父会话。只有首次关联时才要求父会话在线；恢复 daemon 时，即使父会话已离线也会保留关联。
-这个关联不影响消息投递，父会话退出也不会自动停止 daemon。
+这个关联不影响消息投递，父会话退出也不会自动停止 daemon。在 ZettCode 会话的 shell 里，`self` 表示当前这次调用的精确会话；
+它从 `ZETTCODE_SESSION_ID` 读取，不会根据目录或别的会话来猜。
 
 启动原生 daemon 前，先选好 shell 级别：
 

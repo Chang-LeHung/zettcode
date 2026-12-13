@@ -36,6 +36,10 @@ MAX_TIMEOUT_SECONDS = 600
 _ENVIRONMENT: ContextVar[Mapping[str, str | None] | None] = ContextVar("zettcode_shell_environment", default=None)
 _OUTPUT_DIRECTORY: ContextVar[Path | None] = ContextVar("zettcode_shell_output_directory", default=None)
 
+#: The exact native run this shell belongs to, for ``daemon spawn --parent-session-id self``. It is handed only to
+#: subprocesses of one tool call; a process-level copy is what an outside launcher left behind and is not inherited.
+SESSION_ENV = "ZETTCODE_SESSION_ID"
+
 
 @contextmanager
 def shell_output_directory(directory: Path | None) -> Iterator[None]:
@@ -85,12 +89,17 @@ def shell_environment_values() -> dict[str, str | None]:
 
 
 def subprocess_environment() -> dict[str, str] | None:
-    """Return a fresh process environment with the current task's overlay, or ``None`` to inherit normally."""
+    """Return a fresh process environment with the current task's overlay, or ``None`` to inherit normally.
+
+    An inherited :data:`SESSION_ENV` is removed unless this call's overlay sets it: a generic shell must not
+    borrow the identity of whatever process launched ZettCode.
+    """
     values = _ENVIRONMENT.get()
-    if not values:
+    if not values and SESSION_ENV not in os.environ:
         return None
     env = dict(os.environ)
-    for key, value in values.items():
+    env.pop(SESSION_ENV, None)
+    for key, value in (values or {}).items():
         if value is None:
             env.pop(key, None)
         else:
@@ -244,9 +253,11 @@ def shell_tool(boundary: Boundary | None = None) -> AgentTool:
 __all__ = [
     "DEFAULT_TIMEOUT_SECONDS",
     "MAX_TIMEOUT_SECONDS",
+    "SESSION_ENV",
     "CommandFailed",
     "run_command",
     "shell_environment",
+    "shell_environment_values",
     "shell_output_directory",
     "subprocess_environment",
     "shell_tool",

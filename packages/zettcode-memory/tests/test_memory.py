@@ -166,6 +166,7 @@ async def test_the_daemon_guide_is_offered_only_when_the_request_can_start_and_r
 
     message = _system(with_shell)[-1]
     assert "-m zettcode daemon spawn" in message and "send_message" in message
+    assert "--parent-session-id self" in message
     assert _system(without_send) == ["the project instructions"]
     assert _system(without_shell) == ["the project instructions"]
 
