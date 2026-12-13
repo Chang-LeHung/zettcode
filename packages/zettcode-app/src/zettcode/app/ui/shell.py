@@ -11,7 +11,7 @@ on its own and the runtime class stays the only implementation.
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 #: The animation token the effort gauge registers: one token, held for its second
 #: and released when the gauge is over, so the frame loop goes back to sleep.
@@ -195,6 +195,8 @@ class ShellState:
     _harness_draft: bool
     _foreground_choice: ForegroundChoice | None
     _foreground_session: ForegroundSession | None
+    _foreground_workspace_write: bool
+    _foreground_collaboration: Literal["default", "plan"]
     _foreground_stop: asyncio.Event | None
     #: Cached total of pending personal inbox notes and authenticated live requests.
     _operator_pending: int

@@ -25,6 +25,7 @@ def test_optional_capabilities_are_not_enabled_by_default():
     capabilities = Capabilities()
     assert not capabilities.resume and not capabilities.select_model and capabilities.interrupt_timeout is None
     assert capabilities.foreground_approval is None and not capabilities.operator_approval
+    assert not capabilities.foreground_workspace_write and not capabilities.foreground_plan
     assert not capabilities.select_effort
     options = OpenOptions("session", Path("."))
     assert options.effort is None

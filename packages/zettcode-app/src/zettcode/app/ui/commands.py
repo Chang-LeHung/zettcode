@@ -15,6 +15,7 @@ and ``/statusline`` open panels that edit state the shell owns; self-compaction 
 from __future__ import annotations
 
 from collections.abc import Sequence
+from os import name as os_name
 from typing import TYPE_CHECKING
 
 from zettcode.config_edit import ConfigEditError
@@ -120,6 +121,13 @@ class ShellCommands(CommandProvider):
                 self.pet,
                 when_busy="now",
             ),
+            Command(
+                "/codex",
+                "show or set the sandbox and collaboration mode before binding a Codex session",
+                "app",
+                self.codex,
+                subcommands=self.codex_words,
+            ),
             Command("/inbox", "read and handle items in your local inbox", "app", self.inbox, when_busy="now"),
             Command("/tree", "browse active and historical sessions by parent", "app", self.tree, when_busy="now"),
             Command(
@@ -130,6 +138,39 @@ class ShellCommands(CommandProvider):
                 when_busy="now",
             ),
         )
+
+    def codex_words(self) -> tuple[Subcommand, ...]:
+        """Offer sandbox and collaboration choices only for an unbound Codex draft."""
+        shell = self.shell
+        if shell._foreground_choice is None or shell._foreground_choice.harness != "codex" or not shell._harness_draft:
+            return ()
+        words = [Subcommand("read-only", "use the read-only sandbox (default)")]
+        if os_name == "posix":
+            words.append(Subcommand("workspace-write", "allow workspace writes; review escalations once"))
+        words.append(Subcommand("default", "use Default collaboration (no native questions)"))
+        words.append(Subcommand("plan", "use Plan collaboration with local questions"))
+        return tuple(words)
+
+    async def codex(self, context: CommandContext) -> CommandResult:
+        """Inspect the Codex binding, or change modes before it is created."""
+        shell = self.shell
+        choice = shell._foreground_choice
+        if choice is None or choice.harness != "codex":
+            raise ValueError("Select a Codex model with /model first.")
+        word = context.argument
+        if word:
+            if not shell._harness_draft:
+                raise ValueError("The Codex sandbox and collaboration mode are fixed for this session. Use /new.")
+            if word in ("read-only", "workspace-write"):
+                if word == "workspace-write" and os_name != "posix":
+                    raise ValueError("Codex workspace-write requires a supported POSIX sandbox.")
+                shell._foreground_workspace_write = word == "workspace-write"
+            elif word in ("default", "plan"):
+                shell._foreground_collaboration = "plan" if word == "plan" else "default"
+            else:
+                raise ValueError("Usage: /codex [read-only|workspace-write|default|plan]")
+        sandbox = "workspace-write" if shell._foreground_workspace_write else "read-only"
+        return CommandResult(message=f"Codex: {sandbox} · {shell._foreground_collaboration.title()}", relayout=True)
 
     def _offer(self, command: str) -> CommandResult:
         """Put the command and a space in the draft, which opens the menu of the words it takes.

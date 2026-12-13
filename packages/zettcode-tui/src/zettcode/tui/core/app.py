@@ -101,6 +101,7 @@ class TuiApp(Host):
         #: Callers waiting for the next frame to reach the terminal. The runner
         #: resolves them after it writes the frame, not when it starts drawing it.
         self._frame_waiters: list[asyncio.Future[None]] = []
+        self._presentation_end: list[Callable[[], None]] = []
         #: Watchers of every event that arrives, before any widget sees it. A resize or a focus report has no widget
         #: target of its own, so this is where an application learns about it.
         self._listeners: list[Callable[[AnyEvent], None]] = []
@@ -144,6 +145,7 @@ class TuiApp(Host):
         """Detach every screen, running the unmount hooks once."""
         if not self._mounted:
             return
+        self._end_presentation()
         for screen in self.screens:
             screen.widget.unmount()
         self._mounted = False
@@ -213,8 +215,24 @@ class TuiApp(Host):
         """
         self._painting = True
 
+    def on_presentation_end(self, callback: Callable[[], None]) -> Callable[[], None]:
+        """Register a one-shot callback before the current interactive presentation closes."""
+        self._presentation_end.append(callback)
+
+        def detach() -> None:
+            if callback in self._presentation_end:
+                self._presentation_end.remove(callback)
+
+        return detach
+
+    def _end_presentation(self) -> None:
+        callbacks, self._presentation_end = self._presentation_end, []
+        for callback in callbacks:
+            callback()
+
     def end_painting(self) -> None:
         """Stop waiting for a runner and release callers that were waiting on one."""
+        self._end_presentation()
         self._painting = False
         waiters, self._frame_waiters = self._frame_waiters, []
         for waiter in waiters:
@@ -306,6 +324,7 @@ class TuiApp(Host):
 
     def exit(self) -> None:
         """Ask the terminal loop to stop after the current frame."""
+        self._end_presentation()
         self.running = False
         self.invalidate()
 

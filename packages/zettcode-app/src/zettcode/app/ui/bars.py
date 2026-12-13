@@ -100,7 +100,11 @@ class BarsMixin(ShellState):
         """
         if (choice := self._foreground_choice) is not None:
             state = " (draft)" if self._harness_draft else ""
-            return TextLine((Span(f"{choice.title} {SEPARATOR} {choice.model}{state}  "),))
+            modes = ""
+            if choice.harness == "codex":
+                sandbox = "workspace-write" if self._foreground_workspace_write else "read-only"
+                modes = f" {SEPARATOR} {sandbox} {SEPARATOR} {self._foreground_collaboration.title()}"
+            return TextLine((Span(f"{choice.title} {SEPARATOR} {choice.model}{modes}{state}  "),))
         gauge = self._effort_gauge()
         model = self.model
         if gauge is None or model is None:

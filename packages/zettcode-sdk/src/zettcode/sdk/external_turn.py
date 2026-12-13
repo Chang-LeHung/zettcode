@@ -12,7 +12,12 @@ from .external_history import ExternalHistory
 
 
 async def interruptible_external_turn(
-    conversation: Conversation, stream: Coroutine[Any, Any, TurnEnd], stop: asyncio.Event, timeout: float
+    conversation: Conversation,
+    stream: Coroutine[Any, Any, TurnEnd],
+    stop: asyncio.Event,
+    timeout: float,
+    *,
+    revoke: Callable[[], None] | None = None,
 ) -> TurnEnd:
     """Do not release the connection until interrupt is acknowledged and the stream terminates."""
     result = asyncio.create_task(stream)
@@ -20,10 +25,14 @@ async def interruptible_external_turn(
     try:
         await asyncio.wait((result, requested), return_when=asyncio.FIRST_COMPLETED)
         if not result.done():
+            if revoke is not None:
+                revoke()
             await asyncio.wait_for(conversation.interrupt(), timeout)
             return await asyncio.wait_for(asyncio.shield(result), timeout)
         return await result
     finally:
+        if revoke is not None:
+            revoke()
         requested.cancel()
         if not result.done():
             result.cancel()

@@ -287,6 +287,9 @@ class Capabilities:
     resume_after_first_turn: bool = False
     # Foreground host must interrupt and drain instead of only cancelling the stream.
     foreground_interrupt: bool = False
+    # Foreground opt-ins, independent of daemon permissions. Workspace-write requires ONCE review.
+    foreground_workspace_write: bool = False
+    foreground_plan: bool = False
 
 
 HARNESS_ID_MAX = 40

@@ -9,6 +9,7 @@ import pytest
 
 from zettcode.harness import (
     ApprovalCapability,
+    ApprovalDecision,
     AssistantText,
     Capabilities,
     Conversation,
@@ -27,7 +28,7 @@ from zettcode.harness import (
 )
 from zettcode.sdk import external_session
 from zettcode.sdk.errors import ConfigurationError, SessionLockedError, SessionNotFoundError
-from zettcode.sdk.external_session import ForegroundSession, list_foreground_sessions
+from zettcode.sdk.external_session import ForegroundSession, ForegroundStop, list_foreground_sessions
 from zettcode.sdk.harnesses import ExternalBackend, external_backends
 
 
@@ -79,7 +80,7 @@ async def test_saved_binding_is_used_for_every_turn_and_cannot_be_replaced(setup
     assert not adapter.opened
     restored = ForegroundSession.read(workspace, session.id)
     assert restored == session
-    with pytest.raises(ConfigurationError, match="does not match"):
+    with pytest.raises(ConfigurationError, match="do not match"):
         await replace(restored, model="model-b").prompt(Prompt("wrong model"))
     adapter.release.set()
     visible = []
@@ -102,15 +103,26 @@ async def test_saved_binding_is_used_for_every_turn_and_cannot_be_replaced(setup
         journal.initialize(session.id, session.harness, "model-b")
 
 
-async def test_effort_is_confirmed_before_and_between_turns_on_the_exact_handle(setup, monkeypatch):
+@pytest.mark.parametrize("workspace_write,collaboration_mode", [(False, "default"), (True, "plan")])
+async def test_effort_is_confirmed_before_and_between_turns_on_the_exact_handle(
+    setup, monkeypatch, workspace_write, collaboration_mode
+):
     workspace, adapter = setup
-    adapter.capabilities = replace(adapter.capabilities, select_effort=True)
+    _with_foreground_modes(adapter, monkeypatch, select_effort=True)
+    monkeypatch.setattr(external_session, "os_name", "posix")
+    modes = dict(workspace_write=workspace_write, collaboration_mode=collaboration_mode)
     changes = []
     offered = {"model-a": ("low", "max"), "model-b": ("regular",)}
     confirm = True
 
     async def effort_options(options):
         changes.append(options)
+        assert (options.workspace_write, options.collaboration_mode) == (workspace_write, collaboration_mode)
+        assert options.request_question is None and not options.operator_approval
+        if workspace_write:
+            assert await options.request_approval(None) is ApprovalDecision.DENY
+        else:
+            assert options.request_approval is None
         levels = offered[options.model]
         if options.effort is not None and options.effort not in levels:
             raise HarnessUnavailable("configuration", "model does not offer this level")
@@ -130,23 +142,23 @@ async def test_effort_is_confirmed_before_and_between_turns_on_the_exact_handle(
     monkeypatch.setattr(
         ScriptedConversation, "confirmed_effort", property(lambda self: getattr(self, "effective", None))
     )
-    descriptor = HarnessDescriptor(adapter.id, adapter.title, adapter.capabilities)
-    monkeypatch.setattr(
-        external_session, "external_backends", lambda: {adapter.id: ExternalBackend(descriptor, lambda: adapter)}
-    )
-    assert await ForegroundSession.draft_efforts(workspace, adapter.id, "model-b") == EffortOptions(
+    assert await ForegroundSession.draft_efforts(workspace, adapter.id, "model-b", **modes) == EffortOptions(
         (EffortOption("regular"),)
     )
     confirm = False
     with pytest.raises(ConfigurationError, match="did not confirm"):
-        await ForegroundSession.create_with_effort(workspace, adapter.id, "model-a", "low")
+        await ForegroundSession.create_with_effort(workspace, adapter.id, "model-a", "low", **modes)
     assert not list_foreground_sessions(workspace)
     confirm = True
-    session = await ForegroundSession.create_with_effort(workspace, adapter.id, "model-a", "low")
+    session = await ForegroundSession.create_with_effort(workspace, adapter.id, "model-a", "low", **modes)
     assert changes[-1].resume_handle is None and session.saved_effort() == "low"
     assert not adapter.opened and not session.history().events
+    assert (session.workspace_write, session.collaboration_mode) == (workspace_write, collaboration_mode)
 
-    running = asyncio.create_task(session.prompt(Prompt("first")))
+    async def approve(_request, _capability):
+        return ApprovalDecision.DENY
+
+    running = asyncio.create_task(session.prompt(Prompt("first"), on_approval=approve))
     await asyncio.wait_for(adapter.started.wait(), 2)
     with pytest.raises(SessionLockedError, match="busy"):
         await session.use_effort("max")
@@ -169,10 +181,10 @@ async def test_effort_is_confirmed_before_and_between_turns_on_the_exact_handle(
 
     offered["model-a"] = ("low",)
     with pytest.raises(ConfigurationError, match="did not confirm"):
-        await restored.prompt(Prompt("do not send"))
+        await restored.prompt(Prompt("do not send"), on_approval=approve)
     assert restored.history() == original_history and restored.saved_effort() == "max"
     offered["model-a"] = ("low", "max")
-    await restored.prompt(Prompt("second"))
+    await restored.prompt(Prompt("second"), on_approval=approve)
     assert adapter.opened[-1].resume_handle == ScriptedConversation.resume_handle
     assert adapter.opened[-1].effort == "max"
     assert [event.payload["text"] for event in restored.history().events if event.kind == "user"] == ["first", "second"]
@@ -194,6 +206,172 @@ async def test_old_external_metadata_and_an_adapter_without_effort_keep_default(
     adapter.release.set()
     await restored.prompt(Prompt("old session"))
     assert adapter.opened[-1].effort is None
+
+
+def _with_foreground_modes(adapter, monkeypatch, **overrides):
+    adapter.capabilities = replace(
+        adapter.capabilities,
+        foreground_approval=ApprovalCapability.ONCE,
+        foreground_workspace_write=True,
+        foreground_plan=True,
+        user_questions=True,
+        **overrides,
+    )
+    descriptor = HarnessDescriptor(adapter.id, adapter.title, adapter.capabilities)
+    monkeypatch.setattr(
+        external_session, "external_backends", lambda: {adapter.id: ExternalBackend(descriptor, lambda: adapter)}
+    )
+
+
+def test_foreground_plan_is_available_on_windows_but_workspace_write_is_not(setup, monkeypatch):
+    workspace, adapter = setup
+    _with_foreground_modes(adapter, monkeypatch)
+    monkeypatch.setattr(external_session, "os_name", "nt")
+    session = ForegroundSession.create(workspace, adapter.id, "model-a", collaboration_mode="plan")
+    assert ForegroundSession.read(workspace, session.id).collaboration_mode == "plan"
+    with pytest.raises(ConfigurationError, match="supported POSIX sandbox"):
+        ForegroundSession.create(workspace, adapter.id, "model-a", workspace_write=True)
+
+
+@pytest.mark.parametrize("workspace_write", [False, True])
+@pytest.mark.parametrize("collaboration_mode", ["default", "plan"])
+async def test_explicit_foreground_modes_are_independent_and_resumed(
+    setup, monkeypatch, workspace_write, collaboration_mode
+):
+    workspace, adapter = setup
+    _with_foreground_modes(adapter, monkeypatch)
+    monkeypatch.setattr(external_session, "os_name", "posix")
+    session = ForegroundSession.create(
+        workspace, adapter.id, "model-a", workspace_write=workspace_write, collaboration_mode=collaboration_mode
+    )
+    adapter.release.set()
+
+    async def approve(_request, capability):
+        assert capability is ApprovalCapability.ONCE
+        return ApprovalDecision.ALLOW_ONCE
+
+    async def ask(_request):
+        return ((1,),)
+
+    if workspace_write:
+        with pytest.raises(ConfigurationError, match="once-only approval presenter"):
+            await session.prompt(Prompt("headless"))
+    if workspace_write or collaboration_mode == "plan":
+        with pytest.raises(ConfigurationError, match="requires ForegroundStop"):
+            await session.prompt(Prompt("unsafe stop"), stop=asyncio.Event(), on_approval=approve, on_question=ask)
+    with pytest.raises(ConfigurationError, match="do not match"):
+        await replace(session, workspace_write=not workspace_write).prompt(Prompt("sandbox override"))
+    with pytest.raises(ConfigurationError, match="do not match"):
+        await replace(session, collaboration_mode="default" if collaboration_mode == "plan" else "plan").prompt(
+            Prompt("mode override")
+        )
+    assert not adapter.opened
+
+    restored = ForegroundSession.read(workspace, session.id)
+    assert restored == session
+    await restored.prompt(Prompt("first"), on_approval=approve, on_question=ask)
+    await ForegroundSession.read(workspace, session.id).prompt(Prompt("second"), on_approval=approve, on_question=ask)
+    first, second = adapter.opened
+    assert not first.resuming and first.resume_handle is None
+    assert second.resuming and second.resume_handle == ScriptedConversation.resume_handle
+    for opening in (first, second):
+        assert (opening.workspace_write, opening.collaboration_mode) == (workspace_write, collaboration_mode)
+        assert not opening.operator_approval and not opening.tools
+        assert (opening.request_approval is not None) is workspace_write
+        assert (opening.request_question is not None) is (collaboration_mode == "plan")
+        assert (opening.commit_interaction is not None) is (workspace_write or collaboration_mode == "plan")
+
+
+async def test_foreground_stop_revokes_before_interrupt_and_drains(setup, monkeypatch):
+    workspace, adapter = setup
+    _with_foreground_modes(adapter, monkeypatch, interrupt_timeout=2.0)
+    stop = ForegroundStop()
+    interrupt_started, interrupt_ack = asyncio.Event(), asyncio.Event()
+    writes = []
+
+    async def interrupt(self):
+        commit = adapter.opened[-1].commit_interaction
+        assert not await asyncio.to_thread(commit, lambda: writes.append("stale"))
+        interrupt_started.set()
+        self.release.set()
+        await interrupt_ack.wait()
+
+    monkeypatch.setattr(ScriptedConversation, "interrupt", interrupt)
+    session = ForegroundSession.create(workspace, adapter.id, "model-a", collaboration_mode="plan")
+    running = asyncio.create_task(session.prompt(Prompt("test"), stop=stop))
+    try:
+        await asyncio.wait_for(adapter.started.wait(), 2.0)
+        stop.set()
+        await asyncio.wait_for(interrupt_started.wait(), 2.0)
+        with pytest.raises(SessionLockedError):
+            await session.prompt(Prompt("another turn"))
+        assert not writes
+    finally:
+        interrupt_ack.set()
+        await running
+
+
+@pytest.mark.parametrize("revoke", ["stop", "closed-presenter", "terminal"])
+async def test_foreground_commit_refuses_answers_after_revocation(setup, monkeypatch, revoke):
+    workspace, adapter = setup
+    _with_foreground_modes(adapter, monkeypatch)
+    stop = ForegroundStop()
+    writes = []
+
+    async def turn(self, prompt):
+        commit = adapter.opened[-1].commit_interaction
+        assert await asyncio.to_thread(commit, lambda: writes.append("live"))
+        if revoke == "stop":
+            stop.set()
+        elif revoke == "closed-presenter":
+            stop.revoke()
+        else:
+            yield TurnEnd()
+        assert not await asyncio.to_thread(commit, lambda: writes.append("stale"))
+        if revoke != "terminal":
+            yield TurnEnd()
+
+    monkeypatch.setattr(ScriptedConversation, "turn", turn)
+    session = ForegroundSession.create(workspace, adapter.id, "model-a", collaboration_mode="plan")
+    await session.prompt(Prompt("test"), stop=stop)
+    assert writes == ["live"]
+
+
+async def test_foreground_ownership_loss_revokes_a_positive_reply_before_commit(setup, monkeypatch):
+    workspace, adapter = setup
+    _with_foreground_modes(adapter, monkeypatch)
+    stop = ForegroundStop()
+    owns_turn = True
+    writes = []
+
+    def is_current():
+        asyncio.get_running_loop()  # A loop-affine predicate must not run on the transport worker.
+        return owns_turn
+
+    async def ask(_request):
+        return ((0,),)
+
+    async def turn(self, prompt):
+        nonlocal owns_turn
+        opening = adapter.opened[-1]
+        request = QuestionRequest(
+            opening.session_id, "review", (UserQuestion("Pick", "Which?", (QuestionOption("Alpha"),)),)
+        )
+        answer = await opening.request_question(request)
+        assert answer == ((0,),)
+        stop.revoke()
+        owns_turn = False
+        assert not await asyncio.to_thread(opening.commit_interaction, lambda: writes.append(answer))
+        assert not stop.is_set()  # Relinquishing review ownership does not interrupt the vendor turn.
+        yield TurnEnd()
+
+    monkeypatch.setattr(ScriptedConversation, "turn", turn)
+    session = ForegroundSession.create(workspace, adapter.id, "model-a", collaboration_mode="plan")
+    with pytest.raises(ConfigurationError, match="ownership requires ForegroundStop"):
+        await session.prompt(Prompt("unsafe owner"), on_question=ask, is_current=is_current)
+    assert not adapter.opened
+    await session.prompt(Prompt("test"), on_question=ask, is_current=is_current, stop=stop)
+    assert not writes
 
 
 @pytest.mark.parametrize("capability, presenter", [(None, True), (ApprovalCapability.FULL, False)])
