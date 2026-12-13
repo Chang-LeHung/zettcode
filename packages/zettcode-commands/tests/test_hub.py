@@ -62,7 +62,7 @@ def _key(name: str) -> object:
 
 
 def test_the_tabs_are_named_once_and_the_constants_agree_with_them():
-    assert TABS == ("Graph", "Sessions", "Daemons", "Children", "History")
+    assert TABS == ("Graph", "Sessions", "Daemons", "Subagents", "History")
     assert (GRAPH, SESSIONS, DAEMONS, CHILDREN, HISTORY) == (0, 1, 2, 3, 4)
     assert page().tab == GRAPH
 

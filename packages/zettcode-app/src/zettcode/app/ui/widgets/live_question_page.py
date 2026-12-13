@@ -6,6 +6,7 @@ from collections.abc import Callable
 
 from zettcode.broker.choices import MAX_ANSWER_LENGTH, valid_answer_text
 from zettcode.tui import (
+    DONE,
     Anchor,
     AnyEvent,
     Canvas,
@@ -68,7 +69,12 @@ class _QuestionText(Widget):
             return
         self.scroll(0)
         for y, line in enumerate(self._lines[self._offset : self._offset + self.rect.height], self.rect.y):
-            style = Style(foreground=self.theme.text, bold=(self._offset == 0 and y == self.rect.y))
+            heading = self._offset == 0 and y == self.rect.y
+            style = Style(
+                foreground=self.theme.accent_bright if heading else self.theme.text,
+                background=self.theme.surface_alt,
+                bold=heading,
+            )
             canvas.draw_text(self.rect.x, y, line.text, style, max_width=self.rect.width)
 
 
@@ -120,10 +126,14 @@ class LiveQuestionPage(Widget):
         return Overlay([OverlaySlot(self, Anchor(horizontal="stretch", vertical="end"))])
 
     def _rows(self) -> list[ListItem]:
-        return [
-            ListItem(i, f"[{'x' if i in self.checked else ' '}] {label}" if self.on_multiple else label)
-            for i, label in enumerate(self.labels)
-        ]
+        if self.on_multiple is not None and self.labels:
+            rows = [
+                ListItem(i, f"{DONE if i in self.checked else ' '} {i + 1}. {label}")
+                for i, label in enumerate(self.labels)
+            ]
+            rows.append(ListItem("send", "➤ send"))
+            return rows
+        return [ListItem(i, f"{i + 1}. {label}") for i, label in enumerate(self.labels)]
 
     @property
     def children(self) -> tuple[Widget, ...]:
@@ -171,7 +181,8 @@ class LiveQuestionPage(Widget):
 
     def _preferred_rows(self, width: int) -> tuple[int, int, int, int]:
         prompt = min(PROMPT_ROWS, self.prompt.line_count(width))
-        options = min(OPTION_ROWS, len(self.labels)) if not self.expired else 0
+        option_count = len(self.labels) + (1 if self.on_multiple is not None and self.labels else 0)
+        options = min(OPTION_ROWS, option_count) if not self.expired else 0
         answer = self.answer.preferred_height(width) if not self.expired and self.on_answer is not None else 0
         return prompt, options, answer, len(self._hint_lines(width, prompt))
 
@@ -265,7 +276,7 @@ class LiveQuestionPage(Widget):
             )
             if self.on_multiple is not None and space and has_options:
                 selected, top = self.options.selected, self.options.top
-                if selected >= 0:
+                if 0 <= selected < len(self.labels):
                     self.checked.symmetric_difference_update((selected,))
                     self.options.set_items(self._rows())
                     self.options.select(selected, notify=False)

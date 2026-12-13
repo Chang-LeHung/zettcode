@@ -76,3 +76,31 @@ def test_unrecognized_agy_scope_keeps_literal_review(mismatch):
     )
     assert page.fields[0] == f"Action: {action}"
     assert all("\x1b" not in field for field in page.fields)
+
+
+def test_harness_approval_wrapped_styling_and_mouse_scroll_respects_review_gate():
+    from zettcode.app.ui.widgets.harness_approval_page import HarnessApprovalPage
+    from zettcode.harness import ApprovalCapability, ApprovalRequest
+    from zettcode.tui.testing import Harness as Drive
+
+    # Force a wrapped continuation line that begins with a known field prefix ("Directory: ").
+    padded = "x" * 27 + "Directory: fake"
+    request = ApprovalRequest("s1", "r1", "run", padded + " " + " ".join(f"line{i}" for i in range(40)))
+    page = HarnessApprovalPage("codex", request, ApprovalCapability.FULL, on_answer=lambda _d: None)
+    drive = Drive(page.panel(), width=40, height=12)
+    drive.render()
+    # First row of Details field has prefix_len == len("Details: "), continuation lines have 0.
+    details_indices = [i for i, row in enumerate(page.rows) if row.startswith("Directory: fake")]
+    assert details_indices and all(page._row_meta[i] == (False, 0) for i in details_indices)
+    # Burst mouse scroll down cannot jump past _reviewed.
+    before_reviewed = page._reviewed
+    assert before_reviewed < len(page.rows)
+    for _ in range(20):
+        drive.scroll(page.rect.x + 2, page.rect.y + 2, up=False)
+    assert page._offset <= before_reviewed and not page.ready
+
+    # Confirming Full access wraps warning lines; every wrapped warning row keeps warning metadata.
+    page.confirming = True
+    rows, meta = page._scope_rows_with_meta(32)
+    warning_rows = [row for row, (is_warn, _) in zip(rows, meta, strict=True) if is_warn]
+    assert len(warning_rows) > 2 and all(m[0] for m in meta[: len(warning_rows)])

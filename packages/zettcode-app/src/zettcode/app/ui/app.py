@@ -83,12 +83,9 @@ if TYPE_CHECKING:
         ApprovalCapability,
         ApprovalDecision,
         ApprovalRequest,
-        AssistantText,
         QuestionAnswer,
         QuestionRequest,
         Tool,
-        ToolCall,
-        ToolOutcome,
     )
     from zettcode.plugin_api.entries import MarkdownEntry
     from zettcode.sdk.external_session import ForegroundSession
@@ -250,6 +247,7 @@ class ZettCodeApp(
         self._foreground_session: ForegroundSession | None = None
         self._foreground_retry_text = None
         self._foreground_usage = ExternalUsage(complete=True)
+        self._foreground_tasks: tuple[tuple[str, str], ...] = ()
         self._foreground_model: str | None = None
         self._foreground_effort: str | None = None
         self._foreground_workspace_write = False
@@ -1595,7 +1593,7 @@ class ZettCodeApp(
 
     async def _run_foreground(self, value: str, *, relayed: Relayed | None = None) -> None:
         """Open the bound harness and stream into the transcript without calling the native client."""
-        from zettcode.harness import ApprovalDecision, AssistantText, Prompt
+        from zettcode.harness import ApprovalDecision, AssistantText, Prompt, ToolCall, ToolOutcome, VisibleEvent
         from zettcode.sdk.external_session import ForegroundSession, ForegroundStop
 
         task = asyncio.current_task()
@@ -1605,6 +1603,10 @@ class ZettCodeApp(
         outcome = f"{choice.title} failed"
         streamed = False
         preview: MarkdownEntry | None = None
+        tool_calls = 0
+        failed_tools = 0
+        before_usage = self._foreground_usage
+        turn_summary: TurnContext | None = None
 
         def on_preview(delta: str | None) -> None:
             nonlocal preview
@@ -1612,11 +1614,20 @@ class ZettCodeApp(
                 preview = self.transcript.preview_answer(preview, delta)
                 self.app.invalidate()
 
-        def on_event(event: AssistantText | ToolCall | ToolOutcome) -> None:
-            nonlocal streamed
+        def on_plan(items: tuple[tuple[str, str], ...]) -> None:
+            if self._foreground_choice is choice:
+                self._foreground_tasks = items
+                self._refresh_tasks()
+
+        def on_event(event: VisibleEvent) -> None:
+            nonlocal streamed, tool_calls, failed_tools
             on_preview(None)
             streamed |= isinstance(event, AssistantText) and bool(event.text)
-            draw_event(self.transcript, event, harness=choice.harness)
+            if isinstance(event, ToolCall):
+                tool_calls += 1
+            elif isinstance(event, ToolOutcome) and event.error:
+                failed_tools += 1
+            draw_event(self.transcript, event, harness=choice.harness, on_plan=on_plan)
             self.app.invalidate()
 
         messenger: SessionLink | None = None
@@ -1734,11 +1745,17 @@ class ZettCodeApp(
             elif end.error:
                 self.transcript.error(end.error)
             else:
-                outcome = f"Processed for {elapsed_text(monotonic() - started)} {SEPARATOR} {clock_text()}"
+                elapsed = monotonic() - started
+                clock = clock_text()
+                outcome = f"Processed for {elapsed_text(elapsed)} {SEPARATOR} {clock}"
+                self.transcript.complete_thinking()
                 if end.text and not streamed:
                     self.transcript.append_answer(end.text)
                 if self.transcript.turn_said_nothing():
                     self.transcript.notice(f"{choice.title} returned no reply.")
+                self.transcript.summarize_changes(self.client.workspace)
+                turn_usage = self._external_turn_usage(before_usage, end.telemetry)
+                turn_summary = TurnContext("Processed", elapsed, clock, turn_usage, tool_calls, failed_tools)
         except asyncio.CancelledError:
             outcome = f"{choice.title} stopped"
         except Exception as error:
@@ -1768,8 +1785,39 @@ class ZettCodeApp(
             if messenger is not None:
                 messenger.answering = None
             self._close_run()
-            self._settle_wait(outcome)
+            self._settle_wait(outcome, turn=turn_summary)
             self._finish_foreground()
+
+    @staticmethod
+    def _external_turn_usage(before: ExternalUsage, telemetry: object) -> Usage:
+        """Build a per-turn Usage snapshot from external TurnTelemetry for the settled turn line."""
+        from zettcode.daemon.external_usage import tokens
+        from zettcode.harness import TurnTelemetry
+
+        if not isinstance(telemetry, TurnTelemetry):
+            return Usage()
+        inp = tokens(telemetry.input_tokens)
+        out = tokens(telemetry.output_tokens)
+        cached = tokens(telemetry.cached_input_tokens)
+        if telemetry.thread_totals:
+            inp = max(0, inp - (before.sent or 0)) if inp is not None else None
+            out = max(0, out - (before.made or 0)) if out is not None else None
+            if before.cache is None and (before.sent or 0) > 0:
+                cached = None
+            elif cached is not None:
+                prev_cached = before.cache.read_tokens if before.cache is not None else 0
+                cached = max(0, cached - prev_cached)
+        if inp is None and out is None:
+            return Usage()
+        input_total = inp or 0
+        cache_ok = cached is not None and input_total > 0 and cached <= input_total
+        return Usage(
+            input_tokens=input_total,
+            output_tokens=out or 0,
+            cache_read_tokens=cached if cache_ok and cached is not None else 0,
+            requests=1,
+            cache_reported=cache_ok,
+        )
 
     def _steer_command(self, value: str) -> bool:
         """Expand an opted-in command without starting a turn or running a UI handler."""
@@ -2078,7 +2126,10 @@ class ZettCodeApp(
 
     def _refresh_tasks(self) -> None:
         """Mirror the agent's current plan into the panel above the composer."""
-        tasks = plan_rows(self.client.session.tasks()) if self.native_session_visible else ()
+        if self._foreground_choice is not None:
+            tasks = self._foreground_tasks
+        else:
+            tasks = plan_rows(self.client.session.tasks()) if self.native_session_visible else ()
         if self.panel.set_tasks(tasks):
             self.app.request_layout()
 

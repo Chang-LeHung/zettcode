@@ -11,7 +11,9 @@ from typing import TYPE_CHECKING
 from zettcode.sdk.harnesses import ExternalBackend, external_backends
 
 if TYPE_CHECKING:
-    from zettcode.harness import AssistantText, ToolCall, ToolOutcome
+    from collections.abc import Callable
+
+    from zettcode.harness import VisibleEvent
 
     from ..agent.conversation.transcript import Transcript
 
@@ -78,16 +80,35 @@ def saved_choice(harness: str, model: str) -> ForegroundChoice:
     return ForegroundChoice(harness, backend.title, model, label)
 
 
-def draw_event(transcript: Transcript, event: AssistantText | ToolCall | ToolOutcome, *, harness: str) -> None:
+def draw_event(
+    transcript: Transcript,
+    event: VisibleEvent,
+    *,
+    harness: str,
+    on_plan: Callable[[tuple[tuple[str, str], ...]], None] | None = None,
+) -> None:
     """Draw visible harness events without projecting them as native provider events."""
-    from zettcode.harness import AssistantText, ToolCall
+    from zettcode.harness import AssistantText, PlanUpdate, ReasoningText, ToolCall
     from zettcode.plugin_api.entries import EntryStatus
+
+    from ..agent.conversation.external_tools import extract_external_plan
 
     transcript.heard()
     if isinstance(event, AssistantText):
+        transcript.complete_thinking()
         transcript.append_answer(event.text)
+    elif isinstance(event, ReasoningText):
+        transcript.append_thinking(event.text)
+    elif isinstance(event, PlanUpdate):
+        if on_plan is not None:
+            on_plan(event.items)
     elif isinstance(event, ToolCall):
+        transcript.complete_thinking()
         transcript.start_external_tool(harness, event.call_id, event.name, event.arguments)
+        if on_plan is not None and (plan := extract_external_plan(harness, event.name, event.arguments)) is not None:
+            on_plan(plan)
     else:
-        status = EntryStatus.FAILED if event.error else EntryStatus.COMPLETED
+        status = (
+            EntryStatus.FAILED if event.error else EntryStatus.SKIPPED if event.cancelled else EntryStatus.COMPLETED
+        )
         transcript.complete_tool(event.call_id, event.text or "", status=status, wait=False)
