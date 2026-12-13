@@ -306,6 +306,48 @@ async def test_a_reply_to_a_message_carries_its_hops_so_a_conversation_between_a
     assert "stop replying" in str(failure.value)
 
 
+async def test_the_tools_read_the_relay_of_the_request_they_were_registered_for(world):
+    _, inbox = await world.other(BOB, "bob")
+    ctx = context()
+    ctx.input_message = Relayed(BOB, "bob", "question", hops=1).message()
+    await SessionMessagingExtension(world).on_tool(ctx)
+    world.answering = None  # a daemon never sets it; the request itself says what it answers
+
+    await call(ctx, SEND_MESSAGE_TOOL_NAME, to="bob", message="reply")
+
+    assert inbox.messages[-1].hops == 2
+
+
+async def test_a_resumed_request_answers_the_message_it_was_resuming(world):
+    _, inbox = await world.other(BOB, "bob")
+    ctx = context()
+    await SessionMessagingExtension(world).on_tool(ctx)
+    # A resume restores the conversation after the tools are registered.
+    ctx.state._messages.append(Relayed(BOB, "bob", "question", hops=1).message())
+    world.answering = None
+
+    await call(ctx, SEND_MESSAGE_TOOL_NAME, to="bob", message="reply")
+
+    assert inbox.messages[-1].hops == 2
+
+
+async def test_a_reader_send_cannot_claim_hops_even_when_it_asks(world, monkeypatch):
+    _, inbox = await world.other(BOB, "bob")
+    sent: dict[str, object] = {}
+    broker_send = world.client.send
+
+    async def spy(to, text, **arguments):
+        sent.update(arguments)
+        return await broker_send(to, text, **arguments)
+
+    monkeypatch.setattr(world.client, "send", spy)
+
+    await world.send(BOB, "typed by the reader", via="user", hops=5)
+
+    assert sent["hops"] == 0, "the messenger never lets a reader's message claim a count"
+    assert inbox.messages[-1].hops == 1 and inbox.messages[-1].via == "user"
+
+
 async def test_a_message_sent_with_nothing_being_answered_starts_the_count_over(world):
     _, inbox = await world.other(BOB, "bob")
     ctx = await tools_of(world)
