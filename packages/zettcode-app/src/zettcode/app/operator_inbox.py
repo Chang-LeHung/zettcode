@@ -79,7 +79,7 @@ class InboxStore:
         except FileNotFoundError:
             yield None
             return
-        with closing(sqlite3.connect(f"{self.path.as_uri()}?mode=ro", uri=True, timeout=1)) as db:
+        with closing(sqlite3.connect(f"{self.path.as_uri()}?mode=ro", uri=True, timeout=5)) as db:
             # A concurrent first write can have created the file but not committed the schema yet.
             exists = db.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?", (table,)).fetchone()
             yield db if exists else None
@@ -93,8 +93,17 @@ class InboxStore:
             pass
         else:
             os.close(fd)
-        with closing(sqlite3.connect(self.path, timeout=1)) as db, db:
-            yield db
+        with closing(sqlite3.connect(self.path, timeout=5, isolation_level=None)) as db:
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                yield db
+            except BaseException:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+                raise
+            else:
+                if db.in_transaction:
+                    db.execute("COMMIT")
 
     def pending_count(self) -> int:
         """Count pending items without creating an inbox."""
@@ -168,7 +177,7 @@ class InboxStore:
     def handle(self, item_id: int, selection: int | None = None) -> bool:
         """Record a choice (or mark a note handled) once. False means no pending item was changed."""
         # mode=rw refuses a missing file instead of making an empty database during an answer.
-        with closing(sqlite3.connect(f"{self.path.as_uri()}?mode=rw", uri=True, timeout=1)) as db, db:
+        with closing(sqlite3.connect(f"{self.path.as_uri()}?mode=rw", uri=True, timeout=5)) as db, db:
             row = db.execute("SELECT options FROM inbox WHERE id = ? AND status = 'pending'", (item_id,)).fetchone()
             if row is None:
                 return False

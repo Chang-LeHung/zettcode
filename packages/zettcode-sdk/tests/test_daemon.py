@@ -472,6 +472,29 @@ def test_a_state_from_another_protocol_or_nonsense_is_not_believed(tmp_path):
     assert State.load(folder) is None
 
 
+def test_state_save_retries_transient_windows_permission_error(tmp_path, monkeypatch):
+    from zettcode.daemon import state as state_mod
+
+    state = state_for(tmp_path)
+    real_replace = os.replace
+    calls = 0
+
+    def flaky_replace(src, dst):
+        nonlocal calls
+        calls += 1
+        if calls < 3:
+            raise PermissionError("sharing violation")
+        return real_replace(src, dst)
+
+    monkeypatch.setattr(state_mod.os, "name", "nt")
+    monkeypatch.setattr(state_mod.os, "replace", flaky_replace)
+    monkeypatch.setattr(state_mod.time, "sleep", lambda _s: None)
+
+    state.save(tmp_path)
+    assert calls == 3
+    assert State.load(tmp_path) == state
+
+
 def test_a_record_is_alive_only_while_its_process_and_its_heartbeat_are(home):
     record = Registry().record(home, "01a1", create=True)
     record.save(state_for(home))
