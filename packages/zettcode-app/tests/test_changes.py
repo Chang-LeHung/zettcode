@@ -241,7 +241,7 @@ def test_the_counts_wear_the_diff_colours_and_the_rest_is_quiet():
     colours = {s.text.strip(): s.style.foreground for s in spans}
 
     assert colours["+2"] == DARK.addition and colours["-1"] == DARK.deletion
-    assert colours["Changed"] == DARK.muted and colours["a.py"] == DARK.text
+    assert colours["Changed a.py"] == DARK.muted
 
 
 def test_the_summary_is_drawn_by_its_own_presenter_and_is_its_own_kind():
