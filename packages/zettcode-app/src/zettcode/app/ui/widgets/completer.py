@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Sequence
+from typing import TYPE_CHECKING
 
 from zettcode.mentions import MentionRegistry
 from zettcode.plugin_api.commands import Command
 from zettcode.tui import Completer, CompletionItem
+
+if TYPE_CHECKING:
+    from ..input_surface import InputSurface
 
 #: A draft's text before the word under the cursor, when that word is the one right after a command.
 COMMAND_PREFIX = re.compile(r"(/\S+)[ \t]+")
@@ -26,17 +30,19 @@ class CommandCompleter(Completer):
 
     def __init__(
         self,
-        commands: Sequence[Command],
+        commands: Sequence[Command] = (),
         mentions: MentionRegistry | None = None,
         *,
         offer_mentions: Callable[[], bool] | None = None,
         subcommand_items: Callable[[Command, tuple[CompletionItem, ...]], tuple[CompletionItem, ...]] | None = None,
+        surface: Callable[[], InputSurface] | None = None,
     ) -> None:
-        """Let the host adjust subcommand items without changing the registered command."""
+        """Let the host adjust subcommand items or delegate completion to an active ``InputSurface``."""
         self.commands = tuple(commands)
         self.mentions = mentions
         self.offer_mentions = offer_mentions
         self.subcommand_items = subcommand_items
+        self._surface = surface
 
     def __call__(self, text: str, position: int) -> tuple[CompletionItem, ...]:
         """Return the matching commands for the token ending at ``position``.
@@ -51,6 +57,16 @@ class CommandCompleter(Completer):
         while start > 0 and not text[start - 1].isspace():
             start -= 1
         token = text[start:position]
+        if self._surface is not None:
+            surface = self._surface()
+            if token.startswith("@"):
+                return surface.mention_items(token[1:])
+            if token.startswith("/") and not any(character.isspace() for character in token):
+                return surface.slash_items(token)
+            match = COMMAND_PREFIX.fullmatch(text[:start])
+            if match is None or any(character.isspace() for character in token):
+                return ()
+            return surface.subcommand_items(match.group(1), token)
         if token.startswith("@"):
             if self.mentions is None or (self.offer_mentions is not None and not self.offer_mentions()):
                 return ()

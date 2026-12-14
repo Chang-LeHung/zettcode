@@ -21,9 +21,9 @@ from zettcode.tui.render import display_width
 
 from ..clipboard import image_from_paste
 
-#: A slash command as typed: a leading ``/`` at a word boundary, then a name.
-#: The lookbehind keeps a path such as ``src/foo`` from matching.
-COMMAND = re.compile(r"(?<![\w/])/[a-z][a-z0-9_-]*")
+#: A slash command as typed: a leading ``/`` at a word boundary, then any non-whitespace token.
+#: The lookbehind keeps a path such as ``src/foo`` from matching, and ``is_command`` decides validity.
+COMMAND = re.compile(r"(?<![\w/])/\S+")
 #: The same tokens, anchored to the end of the text before the cursor.
 MENTION_END = re.compile(MENTION.pattern + r"\Z")
 COMMAND_END = re.compile(COMMAND.pattern + r"\Z")

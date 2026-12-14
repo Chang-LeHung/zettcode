@@ -7,7 +7,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 from unicodedata import category
 
-from zettcode.harness import HarnessModel
+from zettcode.harness import HarnessCommand, HarnessInputCatalog, HarnessMention, HarnessModel
 
 if TYPE_CHECKING:
     from openai_codex.client import CodexClient
@@ -82,6 +82,71 @@ async def discover_models(workspace: Path) -> tuple[HarnessModel, ...]:
         return tuple(models.values())
     finally:
         # If cancelled during startup, reap the launched runtime rather than racing start().
+        try:
+            await start
+        finally:
+            await asyncio.to_thread(client.close)
+
+
+def _clean_text(value: str | None) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if not text or any(category(char).startswith("C") for char in text):
+        return ""
+    return text
+
+
+async def discover_input(workspace: Path) -> HarnessInputCatalog:
+    """Query Codex's workspace skills via ``skills/list`` in read-only mode."""
+    from openai_codex import CodexConfig, CodexError
+    from openai_codex.client import CodexClient
+    from openai_codex.generated.v2_all import SkillsListResponse
+    from openai_codex.types import JsonObject
+
+    def refuse_request(_method: str, _params: JsonObject | None) -> JsonObject:
+        raise CodexError("Unexpected server request during Codex input discovery")
+
+    client = CodexClient(
+        CodexConfig(
+            cwd=str(workspace),
+            config_overrides=(
+                'approval_policy="never"',
+                'sandbox_mode="read-only"',
+                "features.hooks=false",
+                "features.plugins=false",
+                "mcp_servers={}",
+            ),
+        ),
+        approval_handler=refuse_request,
+    )
+    start = asyncio.create_task(asyncio.to_thread(client.start))
+    try:
+        await asyncio.shield(start)
+        await asyncio.to_thread(client.initialize)
+        params: JsonObject = {"cwds": [str(workspace)]}
+        response = await asyncio.to_thread(
+            client.request,
+            "skills/list",
+            params,
+            response_model=SkillsListResponse,
+        )
+        mentions: dict[str, HarnessMention] = {}
+        for entry in response.data:
+            for skill in entry.skills:
+                if not skill.enabled:
+                    continue
+                name = _clean_text(skill.name)
+                if not name or any(char.isspace() for char in name):
+                    continue
+                description = _clean_text(skill.short_description) or _clean_text(skill.description)
+                token = f"@{name}"
+                mentions.setdefault(token, HarnessMention(token, description, kind="skill"))
+        return HarnessInputCatalog(
+            commands=(HarnessCommand("/compact", "compact the Codex thread context"),),
+            mentions=tuple(mentions.values()),
+        )
+    finally:
         try:
             await start
         finally:

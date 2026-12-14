@@ -1,8 +1,15 @@
 """Codex harness registration; loading the descriptor does not import the vendor SDK."""
 
-from zettcode.harness import ApprovalCapability, Capabilities, Harness, HarnessDescriptor, HarnessRegistration
+from zettcode.harness import (
+    ApprovalCapability,
+    Capabilities,
+    Harness,
+    HarnessCommand,
+    HarnessDescriptor,
+    HarnessRegistration,
+)
 
-from . import discover_models
+from . import discover_input, discover_models
 
 CODEX = HarnessDescriptor(
     "codex",
@@ -26,6 +33,7 @@ CODEX = HarnessDescriptor(
         foreground_plan=True,
         foreground_broker=True,
     ),
+    commands=(HarnessCommand("/compact", "compact the Codex thread context"),),
 )
 
 
@@ -35,4 +43,4 @@ def _create_adapter() -> Harness:
     return CodexHarness()
 
 
-registration = HarnessRegistration(CODEX, _create_adapter, discover_models)
+registration = HarnessRegistration(CODEX, _create_adapter, discover_models, discover_input)

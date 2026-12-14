@@ -22,6 +22,7 @@ from zettcode.harness import (
     ApprovalRequest,
     Capabilities,
     EffortOptions,
+    HarnessCommand,
     HarnessUnavailable,
     OpenOptions,
     Prompt,
@@ -40,7 +41,7 @@ from .errors import ConfigurationError, SessionLockedError, SessionNotFoundError
 from .external_effort import confirm_open_effort, discover_effort, open_bound_effort, require_effort
 from .external_history import ExternalHistory, HistoryPage
 from .external_turn import interruptible_external_turn, read_external_turn
-from .harnesses import ExternalBackend, external_backends
+from .harnesses import ExternalBackend, external_backends, sanitize_commands
 from .types import SessionInfo
 
 ForegroundApproval = Callable[[ApprovalRequest, ApprovalCapability], Awaitable[ApprovalDecision]]
@@ -589,6 +590,7 @@ class ForegroundSession:
         on_event: Callable[[VisibleEvent], None] | None = None,
         on_preview: Callable[[str | None], None] | None = None,
         on_ready: Callable[[], None] | None = None,
+        on_commands: Callable[[tuple[HarnessCommand, ...]], None] | None = None,
         on_approval: ForegroundApproval | None = None,
         on_question: QuestionHandler | None = None,
         stop: asyncio.Event | None = None,
@@ -804,6 +806,10 @@ class ForegroundSession:
                     vendor_prompt = Prompt(relayed.framed())
                 if on_ready is not None:
                     on_ready()
+                if on_commands is not None:
+                    available = sanitize_commands(conversation.available_commands)
+                    if available:
+                        on_commands(available)
                 active = True
                 if approvals is not None:
                     approvals.active = True
@@ -842,6 +848,10 @@ class ForegroundSession:
                     if questions is not None:
                         await questions.dismiss()
                 journal.set_resume_handle(conversation.resume_handle)
+                if on_commands is not None:
+                    available = sanitize_commands(conversation.available_commands)
+                    if available:
+                        on_commands(available)
                 telemetry = end.telemetry or TurnTelemetry()
                 measured_model = model_id(telemetry.model) or model_id(conversation.confirmed_model)
                 measured_effort = effort_id(telemetry.effort) or effort_id(conversation.confirmed_effort)

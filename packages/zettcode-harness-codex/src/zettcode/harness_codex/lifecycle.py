@@ -13,7 +13,7 @@ from pathlib import Path
 from re import fullmatch
 from typing import TypeVar
 
-from openai_codex import CodexConfig, CodexError, CodexRpcError
+from openai_codex import CodexConfig, CodexError, CodexRpcError, TransportClosedError
 from openai_codex.generated.v2_all import (
     AgentMessageThreadItem,
     CodexErrorInfoValue,
@@ -503,6 +503,42 @@ class _Conversation(Conversation):
             raise HarnessUnavailable("connection", "The previous Codex turn is still active")
         if prompt.images:
             raise HarnessUnavailable("configuration", "This Codex adapter supports text prompts only")
+        if prompt.text.strip() == "/compact":
+            self._active = True
+            self._finished = False
+            self._interrupting = None
+            try:
+                await asyncio.wait_for(
+                    asyncio.to_thread(self._client.thread_compact, self._thread_id),
+                    CODEX.startup_timeout,
+                )
+            except (TimeoutError, asyncio.TimeoutError):
+                self._closed = True
+                yield TurnEnd(error="Codex compaction timed out", error_kind="connection", conversation_closed=True)
+                return
+            except (TransportClosedError, OSError, ValidationError) as exc:
+                self._closed = True
+                yield TurnEnd(
+                    error=f"Codex compaction failed: {exc}",
+                    error_kind="connection",
+                    conversation_closed=True,
+                )
+                return
+            except CodexError as exc:
+                self._finished = True
+                yield TurnEnd(error=f"Codex compaction failed: {exc}", error_kind="connection")
+                return
+            else:
+                self._finished = True
+                self._usage_baseline = None
+            finally:
+                self._active = False
+                if not self._finished:
+                    self._closed = True
+            message = "Compacted Codex thread context."
+            yield AssistantText(message)
+            yield TurnEnd(text=message)
+            return
         self._active = True
         self._finished = False
         self._interrupting = None

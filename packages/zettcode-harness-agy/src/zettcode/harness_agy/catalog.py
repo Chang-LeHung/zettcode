@@ -7,6 +7,7 @@ from zettcode.harness import (
     Capabilities,
     Harness,
     HarnessDescriptor,
+    HarnessInputCatalog,
     HarnessModel,
     HarnessRegistration,
 )
@@ -41,4 +42,10 @@ async def _discover(workspace: Path) -> tuple[HarnessModel, ...]:
     return await discover_models(workspace)
 
 
-registration = HarnessRegistration(AGY, _create, _discover)
+async def _discover_input(workspace: Path) -> HarnessInputCatalog:
+    from .lifecycle import discover_input
+
+    return await discover_input(workspace)
+
+
+registration = HarnessRegistration(AGY, _create, _discover, _discover_input)

@@ -36,6 +36,8 @@ from zettcode.harness import (
     Conversation,
     FailureKind,
     Harness,
+    HarnessCommand,
+    HarnessInputCatalog,
     HarnessModel,
     HarnessUnavailable,
     OpenOptions,
@@ -189,6 +191,82 @@ async def discover_models(workspace: Path) -> tuple[HarnessModel, ...]:
     return tuple(models.values())
 
 
+def _clean_text(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if not text or any(category(char).startswith("C") for char in text):
+        return ""
+    return text
+
+
+def _command_name(value: object) -> str | None:
+    text = _clean_text(value)
+    if not text:
+        return None
+    name = text if text.startswith("/") else f"/{text}"
+    if len(name) < 2 or any(char.isspace() for char in name):
+        return None
+    return name
+
+
+def _parse_server_commands(info: object) -> tuple[HarnessCommand, ...]:
+    if not isinstance(info, dict):
+        return ()
+    rows = info.get("commands")
+    if not isinstance(rows, list):
+        return ()
+    found: dict[str, HarnessCommand] = {}
+    for row in rows:
+        if isinstance(row, str):
+            name = _command_name(row)
+            if name is not None:
+                found.setdefault(name, HarnessCommand(name))
+        elif isinstance(row, dict):
+            name = _command_name(row.get("name"))
+            if name is None:
+                continue
+            description = _clean_text(row.get("description"))
+            hint = _clean_text(row.get("argumentHint"))
+            found.setdefault(name, HarnessCommand(name, description, hint))
+    return tuple(found.values())
+
+
+def _parse_init_commands(data: Mapping[str, Any]) -> tuple[HarnessCommand, ...]:
+    found: dict[str, HarnessCommand] = {}
+    for key in ("slash_commands", "skills"):
+        rows = data.get(key)
+        if not isinstance(rows, list):
+            continue
+        for row in rows:
+            name = _command_name(row)
+            if name is not None:
+                found.setdefault(name, HarnessCommand(name))
+    return tuple(found.values())
+
+
+async def discover_input(workspace: Path) -> HarnessInputCatalog:
+    """Read Claude Code's built-in slash commands without loading workspace hooks or persisting a session."""
+    client = ClaudeSDKClient(
+        options=ClaudeAgentOptions(
+            cwd=workspace,
+            setting_sources=[],
+            tools=[],
+            allowed_tools=[],
+            permission_mode="dontAsk",
+            strict_mcp_config=True,
+            extra_args={"no-session-persistence": None},
+            mcp_servers={},
+        )
+    )
+    try:
+        await client.connect()
+        info = await client.get_server_info()
+    finally:
+        await client.disconnect()
+    return HarnessInputCatalog(commands=_parse_server_commands(info))
+
+
 async def _prompt_message(prompt: Prompt, prompt_id: str) -> AsyncIterator[dict[str, Any]]:
     content = [
         {"type": "image", "source": {"type": "base64", "media_type": image.media_type, "data": image.data}}
@@ -253,12 +331,14 @@ class ClaudeConversation(Conversation):
         questions: ClaudeQuestions | None = None,
         *,
         preview_text: bool = False,
+        available_commands: tuple[HarnessCommand, ...] = (),
     ) -> None:
         self.client = client
         self._preview_text = preview_text
         self._resume_handle = session_id
         self._approvals = approvals
         self._questions = questions
+        self._available_commands = available_commands
 
     def _end_questions(self) -> None:
         if self._questions is not None:
@@ -267,6 +347,18 @@ class ClaudeConversation(Conversation):
     @property
     def resume_handle(self) -> str:
         return self._resume_handle
+
+    @property
+    def available_commands(self) -> tuple[HarnessCommand, ...]:
+        return self._available_commands
+
+    def _merge_commands(self, extra: tuple[HarnessCommand, ...]) -> None:
+        if not extra:
+            return
+        merged = {command.name: command for command in self._available_commands}
+        for command in extra:
+            merged.setdefault(command.name, command)
+        self._available_commands = tuple(merged.values())
 
     async def turn(self, prompt: Prompt) -> AsyncIterator[TurnEvent]:
         code = None
@@ -306,8 +398,10 @@ class ClaudeConversation(Conversation):
                     if update is not None:
                         yield update
                 elif isinstance(event, SystemMessage) and event.subtype == "init":
-                    if event.data.get("session_id") == self._resume_handle and model is None:
-                        model = _catalog_text(event.data.get("model"))
+                    if event.data.get("session_id") == self._resume_handle:
+                        if model is None:
+                            model = _catalog_text(event.data.get("model"))
+                        self._merge_commands(_parse_init_commands(event.data))
                 elif isinstance(event, (AssistantMessage, UserMessage)):
                     assistant = isinstance(event, AssistantMessage)
                     if isinstance(event, AssistantMessage):
@@ -475,6 +569,7 @@ class ClaudeHarness(Harness):
                 if questions is not None:
                     stack.callback(questions.end_turn)
                 await client.connect()
+                info: object = None
                 if options.operator_approval:
                     info = await client.get_server_info()
                     if not isinstance(info, dict) or info.get("current_permission_mode") != "auto":
@@ -482,6 +577,11 @@ class ClaudeHarness(Harness):
                             "configuration",
                             "Claude Code did not confirm Auto mode; use --permission deny or check Claude Code's Auto availability",
                         )
+                elif options.vendor_managed_tools:
+                    get_info = getattr(client, "get_server_info", None)
+                    if callable(get_info):
+                        info = await get_info()
+                available_commands = _parse_server_commands(info) if options.vendor_managed_tools else ()
             except (CLINotFoundError, FileNotFoundError) as error:
                 raise HarnessUnavailable(
                     "unavailable", "Claude Code executable not found; reinstall the adapter or install Claude Code"
@@ -494,4 +594,11 @@ class ClaudeHarness(Harness):
                 ) from error
             except (ClaudeSDKError, OSError) as error:
                 raise HarnessUnavailable("connection", f"Could not start Claude Code: {error}") from error
-            yield ClaudeConversation(client, session_id, approvals, questions, preview_text=options.preview_text)
+            yield ClaudeConversation(
+                client,
+                session_id,
+                approvals,
+                questions,
+                preview_text=options.preview_text,
+                available_commands=available_commands,
+            )
