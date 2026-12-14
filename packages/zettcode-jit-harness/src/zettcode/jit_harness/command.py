@@ -17,6 +17,7 @@ workspace's own files are never touched, and the repositories live under ``confi
 from __future__ import annotations
 
 import asyncio
+import os
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -166,41 +167,82 @@ class HarnessCommand(TuiPlugin):
         root = config.harness_dir
         choice = self.choices.effective(current) if self.choices is not None else None
         effective_directory = choice.directory if choice is not None else current_directory
-        current_title = await asyncio.to_thread(lambda: getattr(host.client.session, "title", None))
-        rows = await asyncio.to_thread(
-            self._session_rows,
-            current,
-            current_title,
-            current_directory,
-            root,
-            choice,
-            config.store,
+        current_title, rows, tools, files = await asyncio.gather(
+            asyncio.to_thread(lambda: getattr(host.client.session, "title", None)),
+            asyncio.to_thread(
+                self._session_rows,
+                current,
+                None,
+                current_directory,
+                root,
+                choice,
+                config.store,
+            ),
+            asyncio.to_thread(self._tool_rows, host, current, effective_directory),
+            asyncio.to_thread(self._file_rows, effective_directory),
         )
-        tools = await asyncio.to_thread(self._tool_rows, host, current, effective_directory)
-        files = await asyncio.to_thread(self._file_rows, effective_directory)
+        if current_title:
+            rows = self._apply_current_title(rows, current, current_title)
         state = "on" if host.client.harness else "off"
         page = HarnessPage(
             state=state,
             directory=root,
+            active_label=choice.label if choice is not None else "",
             views=(
                 TableView(
                     "Harnesses",
                     ("SESSION", "TITLE", "REPOSITORY", "DESCRIPTION"),
                     rows,
                     "accent = current session · enter borrow · esc close",
+                    kind="harnesses",
+                    empty_message="No session harnesses found yet.",
                 ),
                 TableView(
                     "Tools",
                     ("TOOL", "SOURCE", "STATUS", "DESCRIPTION"),
                     tools,
                     "accent = active · error colour = banned · esc close",
+                    kind="tools",
+                    empty_message="No tools available in this harness yet.",
                 ),
-                TableView("Files", ("FILE", "DESCRIPTION", "SIZE", "PATH"), files),
+                TableView(
+                    "Files",
+                    ("FILE", "DESCRIPTION", "SIZE", "PATH"),
+                    files,
+                    kind="files",
+                    empty_message="No Markdown files in this harness folder yet.",
+                ),
             ),
             on_switch=lambda target: host.run_operation("switch harness", lambda: self._switch(host, current, target)),
             on_close=host.close_page,
         )
         return CommandResult(widget=page)
+
+    @staticmethod
+    def _apply_current_title(rows: list[TableRow], current: str, title: str) -> list[TableRow]:
+        """Fill in the live session's title on current-session rows when it was fetched in parallel."""
+        updated: list[TableRow] = []
+        for row in rows:
+            if row.current and row.cells[0] == current and not row.cells[1]:
+                target = (
+                    HarnessTarget(HarnessCommand._session_label(current, title), row.target.directory)
+                    if row.target is not None
+                    else None
+                )
+                details = tuple(("Title", title) if k == "Title" and not v else (k, v) for k, v in row.details)
+                updated.append(
+                    TableRow(
+                        target,
+                        (row.cells[0], title, row.cells[2], row.cells[3]),
+                        current=row.current,
+                        danger=row.danger,
+                        file_path=row.file_path,
+                        details=details,
+                    )
+                )
+            else:
+                updated.append(row)
+        return updated
 
     @classmethod
     def _session_rows(
@@ -214,7 +256,8 @@ class HarnessCommand(TuiPlugin):
     ) -> list[TableRow]:
         """Scan the harness tree off the event loop, one row per repository."""
         harnesses = cls._all_harnesses(root)
-        titles = cls._titles(store, {current, *(directory.name for directory, _ in harnesses)})
+        hints = {directory.name: workspace for directory, workspace in harnesses if workspace}
+        titles = cls._titles(store, {current, *(directory.name for directory, _ in harnesses)}, hints=hints)
         current_label = cls._session_label(current, current_title)
         current_target = HarnessTarget(current_label, current_directory)
         current_title = current_title or ""
@@ -224,12 +267,30 @@ class HarnessCommand(TuiPlugin):
                     current_target,
                     (current, current_title, "", f"using {choice.label}"),
                     True,
+                    details=(
+                        ("Session", current),
+                        ("Title", current_title),
+                        ("Status", f"Borrowing {choice.label}"),
+                        ("Directory", str(current_directory)),
+                    ),
                 )
             ]
         else:
             rows = cls._repo_rows(current_directory, current_target, current, current_title, current=True)
             if not rows:
-                rows = [TableRow(current_target, (current, current_title, "", "No harness yet"), True)]
+                rows = [
+                    TableRow(
+                        current_target,
+                        (current, current_title, "", "No harness yet"),
+                        True,
+                        details=(
+                            ("Session", current),
+                            ("Title", current_title),
+                            ("Directory", str(current_directory)),
+                            ("Status", "No harness yet"),
+                        ),
+                    )
+                ]
         seen = {current_directory.resolve()}
         for directory, workspace in harnesses:
             try:
@@ -245,9 +306,29 @@ class HarnessCommand(TuiPlugin):
             detail_prefix = "" if choice is None or choice.directory != directory else " · in use"
             found = cls._repo_rows(directory, target, directory.name, title)
             if not found:
-                found = [TableRow(target, (directory.name, title, "", f"No repositories yet{detail_prefix}"))]
+                found = [
+                    TableRow(
+                        target,
+                        (directory.name, title, "", f"No repositories yet{detail_prefix}"),
+                        details=(
+                            ("Session", directory.name),
+                            ("Title", title),
+                            ("Directory", str(directory)),
+                            ("Status", f"No repositories yet{detail_prefix}"),
+                        ),
+                    )
+                ]
             elif detail_prefix:
-                found = [TableRow(row.target, (*row.cells[:3], f"{row.cells[3]}{detail_prefix}")) for row in found]
+                found = [
+                    TableRow(
+                        row.target,
+                        (*row.cells[:3], f"{row.cells[3]}{detail_prefix}"),
+                        current=row.current,
+                        danger=row.danger,
+                        details=(*row.details, ("Borrowed", "In use by current session")),
+                    )
+                    for row in found
+                ]
             rows.extend(found)
         return rows
 
@@ -266,16 +347,33 @@ class HarnessCommand(TuiPlugin):
             return [TableRow(target, (session, title, "", f"cannot be read: {error}"), current)]
         rows: list[TableRow] = []
         for repository in repositories:
+            danger = False
             try:
                 policy = inspect_repository(repository)
             except OSError as error:
                 description = f"cannot be read: {error}"
+                danger = True
             else:
                 if policy.ok and policy.manifest is not None:
                     description = policy.manifest.description or "(no description)"
                 else:
                     description = "cannot load: " + "; ".join(policy.problems)
-            rows.append(TableRow(target, (session, title, repository.name, description), current))
+                    danger = True
+            rows.append(
+                TableRow(
+                    target,
+                    (session, title, repository.name, description),
+                    current=current,
+                    danger=danger,
+                    details=(
+                        ("Session", session),
+                        ("Title", title),
+                        ("Repository", repository.name),
+                        ("Directory", str(repository)),
+                        ("Description", description),
+                    ),
+                )
+            )
         return rows
 
     @classmethod
@@ -304,31 +402,56 @@ class HarnessCommand(TuiPlugin):
                 jit.append((name, repository, policy.manifest.description, banned))
         jit_names = {name for name, _repository, _description, _banned in jit}
         rows = [
-            TableRow(None, (name, "request", "active", getattr(tool, "description", "")), current=True)
+            TableRow(
+                None,
+                (name, "request", "active", getattr(tool, "description", "")),
+                current=True,
+                details=(
+                    ("Tool", name),
+                    ("Source", "request"),
+                    ("Status", "active"),
+                    ("Description", getattr(tool, "description", "")),
+                ),
+            )
             for name, tool in sorted(active.items())
             if name not in jit_names
         ]
         for name, repository, description, banned in jit:
             status = "banned" if name in banned else "active" if name in active else "available"
+            source = f"jit/{repository.name}"
             rows.append(
                 TableRow(
                     None,
-                    (name, f"jit/{repository.name}", status, description),
+                    (name, source, status, description),
                     current=status == "active",
                     danger=status == "banned",
+                    details=(
+                        ("Tool", name),
+                        ("Source", source),
+                        ("Status", status),
+                        ("Repository", str(repository)),
+                        ("Description", description),
+                    ),
                 )
             )
-        if not rows:
-            rows = [TableRow(None, ("No tools yet", "", "", ""))]
         return rows
 
-    @staticmethod
-    def _file_rows(directory: Path) -> list[TableRow]:
+    _SKIP_DIRS = frozenset({".git", ".venv", "venv", "__pycache__", "node_modules", ".mypy_cache", ".pytest_cache"})
+
+    @classmethod
+    def _file_rows(cls, directory: Path) -> list[TableRow]:
         """List the Markdown files under the effective harness folder."""
+        if not directory.is_dir():
+            return []
+        files: list[Path] = []
         try:
-            files = sorted(path for path in directory.rglob("*.md") if path.is_file())
+            for root_str, dirs, filenames in os.walk(directory):
+                dirs[:] = sorted(d for d in dirs if d not in cls._SKIP_DIRS)
+                for name in sorted(filenames):
+                    if name.endswith(".md"):
+                        files.append(Path(root_str) / name)
         except OSError:
-            return [TableRow(None, ("No Markdown files yet", "", "", ""))]
+            return []
         rows: list[TableRow] = []
         for path in files:
             try:
@@ -336,13 +459,22 @@ class HarnessCommand(TuiPlugin):
                 size = path.stat().st_size
             except OSError:
                 continue
+            summary = HarnessCommand._markdown_description(path)
+            size_text = f"{size:,} B"
             rows.append(
                 TableRow(
                     None,
-                    (relative.name, HarnessCommand._markdown_description(path), f"{size:,} B", str(relative.parent)),
+                    (relative.name, summary, size_text, str(relative.parent)),
+                    file_path=path,
+                    details=(
+                        ("File", relative.name),
+                        ("Path", str(path)),
+                        ("Size", size_text),
+                        ("Summary", summary),
+                    ),
                 )
             )
-        return rows or [TableRow(None, ("No Markdown files yet", "", "", ""))]
+        return rows
 
     @staticmethod
     def _markdown_description(path: Path) -> str:
@@ -368,26 +500,38 @@ class HarnessCommand(TuiPlugin):
         return title or "(no description)"
 
     @staticmethod
-    def _titles(store: Path, names: set[str]) -> dict[str, str]:
-        """Read titles only for listed sessions, using the store's own metadata reader."""
+    def _titles(store: Path, names: set[str], *, hints: dict[str, str] | None = None) -> dict[str, str]:
+        """Read titles only for listed sessions, preferring direct workspace hits before scanning."""
         from zettcode.engine.storage.metadata import SESSION_METADATA_FILE, read_session_metadata
 
         titles: dict[str, str] = {}
+        remaining = set(names)
+        if hints:
+            for session_id, workspace in hints.items():
+                if session_id not in remaining:
+                    continue
+                meta_path = store / workspace / session_id / SESSION_METADATA_FILE
+                if meta_path.is_file():
+                    metadata = read_session_metadata(meta_path, session_id)
+                    if metadata is not None and metadata.title:
+                        titles[session_id] = metadata.title
+                    remaining.discard(session_id)
+        if not remaining:
+            return titles
         try:
-            workspaces = [path for path in store.iterdir() if path.is_dir()]
+            workspaces = [entry for entry in os.scandir(store) if entry.is_dir()]
         except OSError:
             return titles
-        for workspace in workspaces:
-            try:
-                sessions = [path for path in workspace.iterdir() if path.is_dir()]
-            except OSError:
-                continue
-            for session in sessions:
-                if session.name not in names:
-                    continue
-                metadata = read_session_metadata(session / SESSION_METADATA_FILE, session.name)
-                if metadata is not None and metadata.title:
-                    titles[session.name] = metadata.title
+        for ws_entry in workspaces:
+            if not remaining:
+                break
+            for session_id in tuple(remaining):
+                meta_path = Path(ws_entry.path) / session_id / SESSION_METADATA_FILE
+                if meta_path.is_file():
+                    metadata = read_session_metadata(meta_path, session_id)
+                    if metadata is not None and metadata.title:
+                        titles[session_id] = metadata.title
+                    remaining.discard(session_id)
         return titles
 
     @staticmethod

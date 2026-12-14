@@ -56,6 +56,8 @@ class ListItem:
             is what sizes the column; ``None`` draws ``description`` in the muted colour.
         current: Draw the row in the accent colour, for a row that is the one in effect.
         danger: Draw the row in the error colour, for a row that names something banned.
+        label_parts: The label in colours, which must read as ``label`` when joined; ``None`` draws ``label`` in the
+            row's default style.
     """
 
     value: object = None
@@ -65,6 +67,7 @@ class ListItem:
     parts: Parts | None = field(default=None, compare=False)
     current: bool = False
     danger: bool = False
+    label_parts: Parts | None = field(default=None, compare=False)
 
 
 class ListView(Widget):
@@ -245,8 +248,20 @@ class ListView(Widget):
             # one space after the label, as it did before the column existed.
             start = aligned if self.rect.width - aligned > 3 else display_width(marker + item.label) + 1
             limit = self.rect.width if not item.description else max(0, start - 1)
-            label = truncate(marker + item.label, limit)
-            canvas.draw_text(self.rect.x, self.rect.y + row, label, style, max_width=self.rect.width)
+            if item.label_parts is None or item.disabled:
+                label = truncate(marker + item.label, limit)
+                canvas.draw_text(self.rect.x, self.rect.y + row, label, style, max_width=self.rect.width)
+            else:
+                marker_w = canvas.draw_text(self.rect.x, self.rect.y + row, marker, style, max_width=limit)
+                if limit > marker_w:
+                    draw_parts(
+                        canvas,
+                        self.rect.x + marker_w,
+                        self.rect.y + row,
+                        item.label_parts(theme),
+                        style,
+                        max_width=limit - marker_w,
+                    )
             if item.description:
                 # Columns, not code points: a label of CJK characters is twice
                 # as wide as it is long, and counting its length would pull the

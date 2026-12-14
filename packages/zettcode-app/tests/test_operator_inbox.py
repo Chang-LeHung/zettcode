@@ -108,11 +108,16 @@ async def test_operator_inbox_is_a_local_page_with_inert_text_and_choices(tmp_pa
     assert "Handled · Review" not in harness.text()
     assert "Pending · Literal" in harness.text()
     harness.press("tab")
-    assert "[History]" in harness.text() and "Handled · Review" in harness.text()
+    assert "History" in harness.text() and "Handled · Review" in harness.text()
     assert "Pending · Literal" not in harness.text()
-    tab_row = next(i for i, line in enumerate(harness.text().splitlines()) if "[History]" in line)
-    harness.click(4, tab_row)  # Click Pending from History.
-    assert "[Pending]" in harness.text()
+    tab_row = next(i for i, line in enumerate(harness.text().splitlines()) if "Operator inbox" in line)
+    pending_col = harness.text().splitlines()[tab_row].index("Pending")
+    harness.click(pending_col + 1, tab_row)  # Click Pending from History.
+    assert "Pending · Literal" in harness.text() and "Handled · Review" not in harness.text()
+    harness.press("right")
+    assert "Handled · Review" in harness.text()
+    harness.press("left")
+    assert "Pending · Literal" in harness.text()
     harness.press("enter")
     assert "**Not bold**" in harness.text() and "/permission full" in harness.text()
     assert "[2J" not in harness.text()
@@ -207,3 +212,29 @@ async def test_the_badge_observes_external_posts_off_the_ui_thread(tmp_path, mon
         assert len(reads) >= 2 and ui_thread not in reads
     finally:
         await app._stop_operator_inbox()
+
+
+@pytest.mark.asyncio
+async def test_inbox_restores_selection_per_tab_across_non_empty_tabs(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZETTCODE_INBOX_DB", str(tmp_path / "inbox.sqlite3"))
+    store = InboxStore()
+    first_done = store.post("Done one", "a")
+    second_done = store.post("Done two", "b")
+    store.handle(first_done)
+    store.handle(second_done)
+    store.post("Pending one", "c")
+    store.post("Pending two", "d")
+    app = build_app()
+    drive = Harness(app=app.app, width=80, height=14)
+    app.submit("/inbox")
+    await app.task
+    page = app.app.screens.top.widget
+    drive.press("down")
+    assert page.list.selected == 1
+    drive.press("right")
+    drive.press("down")
+    assert page.list.selected == 1
+    drive.press("left")
+    assert page.list.selected == 1
+    drive.press("right")
+    assert page.list.selected == 1

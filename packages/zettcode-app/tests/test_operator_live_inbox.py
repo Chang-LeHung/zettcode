@@ -373,11 +373,13 @@ async def test_live_choices_share_one_broker_and_only_acknowledged_approvals_lea
             drive.press("tab")
             await eventually(lambda drive=drive: f"Tool approval · {decision}" in drive.text(), timeout=4)
             badge(drive, 1)
-            assert "[History]" in drive.text() and "Tool approval · Allowed once" in drive.text()
+            assert "History" in drive.text() and "Tool approval · Allowed once" in drive.text()
             assert "Exact input" not in drive.text() and "My literal answer" not in drive.text()
             drive.press("enter")
-            assert f"Decision: {decision}" in drive.text() and "Session: daemon" in drive.text()
-            assert "Time:" in drive.text() and "UTC" in drive.text()
+            receipt_text = drive.text()
+            assert "Decision" in receipt_text and decision in receipt_text
+            assert "Session" in receipt_text and "daemon" in receipt_text
+            assert "Time" in receipt_text and "UTC" in receipt_text
             drive.press("enter")  # Read-only receipt, never an authority to act.
             assert "Tool approval receipt" in drive.text()
             drive.press("escape")

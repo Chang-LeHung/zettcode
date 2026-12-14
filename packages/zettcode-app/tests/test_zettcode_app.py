@@ -3251,7 +3251,7 @@ async def test_the_harness_command_opens_the_panel_and_changes_nothing():
 
     assert app.agent.harness is False, "the panel changes nothing"
     said = harness.render().text
-    assert "Harnesses" in said and "No harness yet" in said and "harness is off" in said and "esc close" in said
+    assert "Harnesses" in said and "No harness yet" in said and "\u25cb off" in said and "Esc close" in said
 
     harness.press("escape")
     assert "Harnesses" not in harness.render().text
