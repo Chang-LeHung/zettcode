@@ -20,6 +20,8 @@ from zettcode.harness import (
     EffortOption,
     EffortOptions,
     Harness,
+    HarnessCommand,
+    HarnessInputCatalog,
     HarnessModel,
     HarnessUnavailable,
     OpenOptions,
@@ -375,6 +377,7 @@ class AgyConversation(Conversation):
         self._configured = False
         self._confirmed_model: str | None = None
         self._efforts = EffortOptions()
+        self._available_commands: tuple[HarnessCommand, ...] = ()
         self._connection_seen: set[int | str] = set()
         self._interaction_serial = 0
 
@@ -394,11 +397,17 @@ class AgyConversation(Conversation):
     def efforts(self) -> EffortOptions:
         return self._efforts
 
+    @property
+    def available_commands(self) -> tuple[HarnessCommand, ...]:
+        return self._available_commands
+
     def _handle(self, method: str, params: Json, rid: int | str | None) -> Json | Answer | None:
         turn = self.current
         same_session = self.vendor_id is not None and params.get("sessionId") == self.vendor_id
         if rid is None:
             if method == "session/update" and same_session and isinstance(update := params.get("update"), dict):
+                if update.get("sessionUpdate") == "available_commands_update":
+                    self._available_commands = _parse_acp_commands(update.get("availableCommands"))
                 if self._configured and (turn is None or not turn.settled):
                     match update.get("sessionUpdate"):
                         case "current_mode_update" if update.get("currentModeId") != "auto":
@@ -757,6 +766,74 @@ class AgyConversation(Conversation):
             finally:
                 self.current = None
         yield end
+
+
+def _clean_text(value: object) -> str:
+    if not isinstance(value, str):
+        return ""
+    text = value.strip()
+    if not text or any(category(char).startswith("C") for char in text):
+        return ""
+    return text
+
+
+def _parse_acp_commands(raw: object) -> tuple[HarnessCommand, ...]:
+    if not isinstance(raw, list):
+        return ()
+    found: dict[str, HarnessCommand] = {}
+    for row in raw:
+        if not isinstance(row, dict):
+            continue
+        raw_name = _clean_text(row.get("name"))
+        if not raw_name:
+            continue
+        name = raw_name if raw_name.startswith("/") else f"/{raw_name}"
+        if len(name) < 2 or any(char.isspace() for char in name):
+            continue
+        description = _clean_text(row.get("description"))
+        hint = _clean_text(_object(row.get("input")).get("hint"))
+        found.setdefault(name, HarnessCommand(name, description, hint))
+    return tuple(found.values())
+
+
+async def discover_input(workspace: Path) -> HarnessInputCatalog:
+    """Read AGY's ACP ``available_commands_update`` for a workspace without running a prompt."""
+    binary, env = _launch()
+    by_session: dict[str, tuple[HarnessCommand, ...]] = {}
+    target_sid: str | None = None
+    ready = asyncio.Event()
+
+    def handle(method: str, params: Json, rid: str | int | None) -> Json | None:
+        if rid is None and method == "session/update" and isinstance(update := params.get("update"), dict):
+            if update.get("sessionUpdate") == "available_commands_update":
+                event_sid = params.get("sessionId")
+                if _text(event_sid):
+                    by_session[event_sid] = _parse_acp_commands(update.get("availableCommands"))
+                    if target_sid is not None and event_sid == target_sid:
+                        ready.set()
+            return None
+        if method == "session/request_permission":
+            return _CANCELLED
+        return _DECLINE if method == "elicitation/create" else None
+
+    async with connect(binary, workspace, env, handle) as rpc:
+        await _initialize(rpc, questions=False)
+        result = await _setup_request(rpc, "session/new", {"cwd": str(workspace), "mcpServers": []})
+        sid = result.get("sessionId")
+        if not _text(sid):
+            return HarnessInputCatalog()
+        target_sid = sid
+        if sid in by_session:
+            ready.set()
+        try:
+            if not ready.is_set():
+                try:
+                    await asyncio.wait_for(ready.wait(), timeout=0.5)
+                except asyncio.TimeoutError:
+                    pass
+            return HarnessInputCatalog(commands=by_session.get(sid, ()))
+        finally:
+            await _setup_request(rpc, "session/close", {"sessionId": sid})
 
 
 async def discover_models(workspace: Path) -> tuple[HarnessModel, ...]:

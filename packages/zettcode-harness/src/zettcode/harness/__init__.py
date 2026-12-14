@@ -280,6 +280,11 @@ class Conversation(ABC):
         """Options confirmed by this opened conversation, for adapters with bound_effort."""
         return EffortOptions()
 
+    @property
+    def available_commands(self) -> tuple[HarnessCommand, ...]:
+        """Slash commands confirmed by this opened conversation, if any."""
+        return ()
+
     @abstractmethod
     def turn(self, prompt: Prompt) -> AsyncIterator[TurnEvent]:
         """Send a prompt and read visible events until the terminal event."""
@@ -344,6 +349,32 @@ class HarnessModel:
 
 
 @dataclass(frozen=True, slots=True)
+class HarnessCommand:
+    """A slash command offered by a harness; ``name`` starts with ``/`` and has no whitespace."""
+
+    name: str
+    description: str = ""
+    hint: str = ""
+
+
+@dataclass(frozen=True, slots=True)
+class HarnessMention:
+    """An ``@`` resource offered by a harness; ``token`` starts with ``@`` and has no whitespace."""
+
+    token: str
+    description: str = ""
+    kind: str = "file"
+
+
+@dataclass(frozen=True, slots=True)
+class HarnessInputCatalog:
+    """Workspace-scoped slash commands and ``@`` resources discovered for a harness."""
+
+    commands: tuple[HarnessCommand, ...] = ()
+    mentions: tuple[HarnessMention, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
 class HarnessDescriptor:
     """Catalog for a harness, usable without importing or constructing its adapter.
 
@@ -357,6 +388,7 @@ class HarnessDescriptor:
     capabilities: Capabilities
     models: tuple[HarnessModel, ...] = ()
     startup_timeout: float = 30.0
+    commands: tuple[HarnessCommand, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -364,14 +396,16 @@ class HarnessRegistration:
     """Value published under the descriptor ID in the ``zettcode.harnesses`` entry-point group.
 
     The entry-point module must not import the vendor runtime. The host calls the factory
-    only when it needs an adapter to open a conversation. The optional discovery hook reads
-    the selectable models for a workspace without starting a conversation or sending a prompt.
-    Returning no models or failing leaves the descriptor's fallback catalog in place.
+    only when it needs an adapter to open a conversation. The optional discovery hooks read
+    the selectable models and input catalog for a workspace without starting a conversation or
+    sending a prompt. Returning empty results or failing leaves the descriptor's fallback catalog
+    in place.
     """
 
     descriptor: HarnessDescriptor
     factory: Callable[[], Harness]
     discover_models: Callable[[Path], Awaitable[tuple[HarnessModel, ...]]] | None = None
+    discover_input: Callable[[Path], Awaitable[HarnessInputCatalog]] | None = None
 
 
 class Harness(ABC):

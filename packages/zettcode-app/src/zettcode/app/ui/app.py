@@ -56,7 +56,8 @@ from zettcode.app.errors import COMMAND_ERRORS
 from zettcode.daemon import HARNESS_AGY as AGY
 from zettcode.daemon.external_usage import ExternalUsage
 from zettcode.error_text import describe_error
-from zettcode.harness import HarnessUnavailable
+from zettcode.harness import HarnessCommand, HarnessInputCatalog, HarnessUnavailable
+from zettcode.mention import MentionProvider
 from zettcode.mentions import MentionRegistry, SessionMentions
 from zettcode.messaging.relay import Relay
 from zettcode.messaging.relayed import Relayed
@@ -73,7 +74,7 @@ from zettcode.prompt import PromptPart, carries_image, mention_parts
 from zettcode.registry import Registry
 from zettcode.sdk.errors import SessionBusyError
 from zettcode.sdk.events import QuestionAsked
-from zettcode.sdk.harnesses import external_backends
+from zettcode.sdk.harnesses import external_backends, sanitize_commands
 from zettcode.sdk.relay import incoming_of
 from zettcode.sdk.types import CacheMode, Usage
 from zettcode.wire import HARNESS_CLAUDE_CODE
@@ -116,6 +117,16 @@ from .foreground import (
 from .foreground_tools import messaging_tools
 from .gc_policy import CollectorPolicy, freeze_long_lived
 from .inbox import OperatorInboxMixin
+from .input_surface import (
+    HOST_RESERVED_COMMANDS,
+    BlockedCommandRoute,
+    ExternalInputSurface,
+    HarnessCommandRoute,
+    HostCommandRoute,
+    InputSurface,
+    NativeInputSurface,
+    PromptRoute,
+)
 from .keys import KeysMixin
 from .messaging import MessagingMixin
 from .notices import NoticesMixin
@@ -156,7 +167,7 @@ from .widgets.completer import COMMAND_PREFIX
 logger = logging.getLogger("zettcode.terminal")
 
 # Do not run native prompt commands through an external conversation.
-FOREGROUND_COMMANDS = frozenset({"/codex", "/effort", "/help", "/hub", "/inbox", "/model", "/new", "/resume", "/tree"})
+FOREGROUND_COMMANDS = HOST_RESERVED_COMMANDS
 
 
 # The contract is last on purpose: the mixins above implement its methods and must be found first.
@@ -178,6 +189,9 @@ class ZettCodeApp(
     #: The concrete types, narrower than the ``CommandHost`` contract: a view of this shell uses the terminal's
     #: agent and transcript, not the few members a plugin's command is allowed to see.
     _agent: TerminalAgent
+    _foreground_inputs: dict[str, HarnessInputCatalog]
+    _foreground_input_discovered: set[str]
+    _foreground_input_tasks: dict[str, asyncio.Task[None]]
     _client: Client
     _transcript: Transcript
     _commands: tuple[Command, ...]
@@ -208,7 +222,9 @@ class ZettCodeApp(
 
     @property
     def commands(self) -> tuple[Command, ...]:
-        """Return every command the shell knows."""
+        """Return the slash commands available on the active input surface."""
+        if self._foreground_choice is not None:
+            return self._input_surface().help_commands()
         return self._commands
 
     @commands.setter
@@ -243,6 +259,9 @@ class ZettCodeApp(
         self._foreground_catalog: tuple[ForegroundChoice, ...] | None = foreground_choices() if fresh_session else None
         self._foreground_catalog_task: asyncio.Task[None] | None = None
         self._foreground_catalog_fallback = False
+        self._foreground_inputs: dict[str, HarnessInputCatalog] = {}
+        self._foreground_input_discovered: set[str] = set()
+        self._foreground_input_tasks: dict[str, asyncio.Task[None]] = {}
         self._foreground_choice = None
         self._foreground_session: ForegroundSession | None = None
         self._foreground_retry_text = None
@@ -303,25 +322,23 @@ class ZettCodeApp(
             wheel_speed=agent.runtime.config.mouse_scroll_speed,
             on_scroll_above=self._load_older_foreground,
         )
+        self._native_surface = NativeInputSurface(
+            lambda: self._commands,
+            lambda: self.mentions,
+            subcommand_items=self._subcommand_items,
+        )
         self.composer = Composer(
             prompt=f"{PROMPT} ",
             placeholder="Ask ZettCode to do anything",
-            completer=CommandCompleter(
-                self.commands,
-                self.mentions,
-                offer_mentions=lambda: self._foreground_choice is None,
-                subcommand_items=self._subcommand_items,
-            ),
+            completer=CommandCompleter(surface=self._input_surface),
             max_height=8,
             on_submit=self.submit,
             on_change=self._composer_changed,
             surface=True,
         )
         # What is painted and taken whole as a command or a reference is only what exists.
-        self.composer.is_command = lambda name: self._lookup(name)[0] is not None
-        self.composer.is_mention = lambda token: (
-            self._foreground_choice is None and self.mentions.expand_token(token) is not None
-        )
+        self.composer.is_command = lambda name: self._input_surface().is_command(name)
+        self.composer.is_mention = lambda token: self._input_surface().is_mention(token)
         self.composer.on_locked_enter = self._retry_lock
         #: The row between the conversation and the composer: blank until something
         #: the reader just did needs saying, then a centred line that expires.
@@ -730,6 +747,13 @@ class ZettCodeApp(
         if catalog is not None and not catalog.done():
             catalog.cancel()
             await asyncio.gather(catalog, return_exceptions=True)
+        input_tasks = list(self._foreground_input_tasks.values())
+        self._foreground_input_tasks.clear()
+        for task in input_tasks:
+            if not task.done():
+                task.cancel()
+        if input_tasks:
+            await asyncio.gather(*input_tasks, return_exceptions=True)
         self.collector.close()
         self._effort_animation = None
         self.app.scheduler.animate(EFFORT_TOKEN, active=False)
@@ -1203,6 +1227,91 @@ class ZettCodeApp(
         self.composer._hits = None
         self._refresh_completions()
 
+    def _input_surface(self) -> InputSurface:
+        """Return the slash-command and ``@``-mention surface for the active harness."""
+        choice = self._foreground_choice
+        if choice is None:
+            return self._native_surface
+        catalog = self._foreground_inputs.get(choice.harness)
+        if catalog is None:
+            backend = external_backends().get(choice.harness)
+            catalog = (
+                HarnessInputCatalog(commands=backend.descriptor.commands)
+                if backend is not None
+                else HarnessInputCatalog()
+            )
+        file_mentions = next(
+            (
+                provider
+                for provider in self.mentions.providers
+                if isinstance(provider, MentionProvider) and provider.kind == "file"
+            ),
+            None,
+        )
+        return ExternalInputSurface(
+            choice.harness,
+            choice.title,
+            self._commands,
+            catalog,
+            file_mentions=file_mentions,
+            subcommand_items=self._subcommand_items,
+            on_discover=lambda: self._start_input_discovery(choice.harness),
+        )
+
+    def _start_input_discovery(self, harness_id: str) -> None:
+        """Probe an external harness's workspace commands and mentions in the background."""
+        if harness_id in self._foreground_input_discovered:
+            return
+        task = self._foreground_input_tasks.get(harness_id)
+        if task is not None and not task.done():
+            return
+        backend = external_backends().get(harness_id)
+        if backend is None or getattr(backend, "input_discovery", None) is None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._foreground_input_tasks[harness_id] = loop.create_task(self._discover_harness_input(harness_id))
+
+    async def _discover_harness_input(self, harness_id: str) -> None:
+        backend = external_backends().get(harness_id)
+        discover = getattr(backend, "discover_input", None) if backend is not None else None
+        if not callable(discover):
+            return
+        discovered = await discover(self.client.workspace)
+        self._foreground_input_discovered.add(harness_id)
+        existing = self._foreground_inputs.get(harness_id)
+        if existing is not None:
+            merged_commands = sanitize_commands((*discovered.commands, *existing.commands))
+            merged_mentions = discovered.mentions or existing.mentions
+            catalog = HarnessInputCatalog(commands=merged_commands, mentions=merged_mentions)
+        else:
+            catalog = discovered
+        self._foreground_inputs[harness_id] = catalog
+        if self._foreground_choice is not None and self._foreground_choice.harness == harness_id:
+            self.composer._hits = None
+            self._refresh_completions(keep_selection=True)
+            self.app.invalidate()
+
+    def _update_foreground_commands(self, harness_id: str, commands: tuple[HarnessCommand, ...]) -> None:
+        """Merge commands announced by a live external conversation into its cached catalog."""
+        if not commands:
+            return
+        backend = external_backends().get(harness_id)
+        static = backend.descriptor.commands if backend is not None else ()
+        existing = self._foreground_inputs.get(harness_id)
+        merged = sanitize_commands((*static, *(existing.commands if existing is not None else ()), *commands))
+        mentions = existing.mentions if existing is not None else ()
+        if existing is not None and existing.commands == merged:
+            return
+        self._foreground_inputs[harness_id] = HarnessInputCatalog(commands=merged, mentions=mentions)
+        if self._foreground_choice is not None and self._foreground_choice.harness == harness_id:
+            self.composer._hits = None
+            if self.completions.visible:
+                self._refresh_completions(keep_selection=True)
+            self.app.invalidate()
+
     async def _harness_effort(self, argument: str) -> CommandResult:
         """Use the vendor's choices and confirm while the ordinary command slot is held."""
         from zettcode.sdk.external_session import ForegroundSession
@@ -1286,22 +1395,24 @@ class ZettCodeApp(
         self._refresh_completions()
 
     def _lookup(self, value: str) -> tuple[Command | None, str]:
-        """Split a typed line into the command it names and its argument.
+        """Split a typed line into the host command it names and its argument.
 
         The one place a draft is cut apart, so the composer, the router, and the
         queue all agree on what ``/name argument`` means. An unknown name answers
         ``None`` and the whole tail as the argument.
         """
         name, argument = (value.split(None, 1) + [""])[:2] if value.strip() else ("", "")
-        return next((item for item in self.commands if item.name == name), None), argument.strip()
+        return next((item for item in self._commands if item.name == name), None), argument.strip()
 
     def _is_command(self, value: str) -> bool:
-        """Return whether a draft is a command: it opens with the name of one the shell really has.
+        """Return whether a draft is a command: it opens with the name of one the active surface has.
 
         ``/usr/bin`` or ``/tmp is full`` or a typo is not one. It is text, and goes to the model like any other.
         This is the same test the composer paints a command by, so what is drawn as a command is what runs as one.
         """
-        return value.startswith("/") and self._lookup(value)[0] is not None
+        if not value.startswith("/") or not value.strip():
+            return False
+        return self._input_surface().is_command(value.split(None, 1)[0])
 
     def stop_working_command(self) -> bool:
         """Stop a command that handed over work, as Escape does; report whether one was working.
@@ -1408,6 +1519,7 @@ class ZettCodeApp(
             False when the draft was refused; returning a true value also
             clears the composer.
         """
+        explicit_command = command
         if command is None:
             command = self._is_command(value)
         if self._updating:
@@ -1441,15 +1553,15 @@ class ZettCodeApp(
                             return True
                 self._refuse_busy()
                 return False
-            if command:
-                chosen, _ = self._lookup(value)
-                if chosen is None or chosen.name not in FOREGROUND_COMMANDS:
-                    self.flash(
-                        f"This command is not available with {choice.title}. Use /new or /resume to leave.",
-                        level="error",
-                    )
-                    return False
-            else:
+            if explicit_command is False:
+                return self._submit_foreground(value)
+            route = self._input_surface().route_submit(value)
+            if isinstance(route, HostCommandRoute):
+                command = True
+            elif isinstance(route, BlockedCommandRoute):
+                self.flash(route.reason, level="error")
+                return False
+            elif isinstance(route, (HarnessCommandRoute, PromptRoute)):
                 return self._submit_foreground(value)
         if self.client.session.locked and not command:
             # Only commands are taken, which is how a reader leaves: the composer does not let anything else be
@@ -1643,6 +1755,9 @@ class ZettCodeApp(
             fresh_codex_write = False
             self._sync_messaging()
 
+        def on_commands(commands: tuple[HarnessCommand, ...]) -> None:
+            self._update_foreground_commands(choice.harness, commands)
+
         try:
             if relayed is None:
                 self.transcript.user_message(value)
@@ -1716,6 +1831,7 @@ class ZettCodeApp(
                     relayed=relayed,
                     on_preview=present_preview,
                     on_ready=ready if choice.harness == "codex" else None,
+                    on_commands=on_commands,
                 )
             elif stop is not None:
                 end = await session.prompt(
@@ -1726,13 +1842,21 @@ class ZettCodeApp(
                     stop=stop,
                     on_preview=present_preview,
                     on_ready=ready if fresh_codex_write else None,
+                    on_commands=on_commands,
                 )
             elif self.app.presenting:
                 end = await session.prompt(
-                    Prompt(value), on_event=on_event, on_approval=approve, on_question=ask, on_preview=present_preview
+                    Prompt(value),
+                    on_event=on_event,
+                    on_approval=approve,
+                    on_question=ask,
+                    on_preview=present_preview,
+                    on_commands=on_commands,
                 )
             else:
-                end = await session.prompt(Prompt(value), on_event=on_event, on_preview=present_preview)
+                end = await session.prompt(
+                    Prompt(value), on_event=on_event, on_preview=present_preview, on_commands=on_commands
+                )
             on_preview(None)
             if self._foreground_session is session:
                 self._foreground_usage = self._foreground_usage.observe(end.telemetry)

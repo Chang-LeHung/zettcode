@@ -19,7 +19,10 @@ from zettcode.harness import (
     ApprovalCapability,
     Capabilities,
     Harness,
+    HarnessCommand,
     HarnessDescriptor,
+    HarnessInputCatalog,
+    HarnessMention,
     HarnessModel,
     HarnessRegistration,
     HarnessUnavailable,
@@ -30,6 +33,7 @@ ENTRY_POINT_GROUP = "zettcode.harnesses"
 _ID = re.compile(r"[a-z0-9]+(?:[-_][a-z0-9]+)*")
 _LOG = logging.getLogger(__name__)
 _MODEL_DISCOVERY_TIMEOUT = 8.0
+_INPUT_DISCOVERY_TIMEOUT = 8.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -37,6 +41,7 @@ class ExternalBackend:
     descriptor: HarnessDescriptor
     factory: Callable[[], Harness]
     model_discovery: Callable[[Path], Awaitable[tuple[HarnessModel, ...]]] | None = None
+    input_discovery: Callable[[Path], Awaitable[HarnessInputCatalog]] | None = None
 
     async def discover_models(self, workspace: Path) -> tuple[tuple[HarnessModel, ...], bool]:
         """Return the catalog and whether an optional probe fell back to static models."""
@@ -50,6 +55,22 @@ class ExternalBackend:
         except Exception:  # noqa: BLE001 - discovery is optional; never log vendor metadata or errors
             _LOG.debug("Model discovery failed for harness %s", self.descriptor.id)
         return self.descriptor.models, True
+
+    async def discover_input(self, workspace: Path) -> HarnessInputCatalog:
+        """Return slash commands and ``@`` mentions for this harness, falling back to static commands."""
+        static = HarnessInputCatalog(commands=self.descriptor.commands)
+        if self.input_discovery is None:
+            return static
+        try:
+            discovered = await asyncio.wait_for(self.input_discovery(workspace), _INPUT_DISCOVERY_TIMEOUT)
+            if isinstance(discovered, HarnessInputCatalog):
+                commands = sanitize_commands((*self.descriptor.commands, *discovered.commands))
+                mentions = sanitize_mentions(discovered.mentions)
+                return HarnessInputCatalog(commands=commands, mentions=mentions)
+            _LOG.debug("Input discovery returned unusable catalog for harness %s", self.descriptor.id)
+        except Exception:  # noqa: BLE001 - discovery is optional; never log vendor metadata or errors
+            _LOG.debug("Input discovery failed for harness %s", self.descriptor.id)
+        return static
 
     @property
     def title(self) -> str:
@@ -117,7 +138,71 @@ def _descriptor_matches(descriptor: HarnessDescriptor, name: str) -> bool:
         or (descriptor.models and not capabilities.select_model)
     ):
         return False
-    return _valid_models(descriptor.models)
+    return _valid_models(descriptor.models) and _valid_commands(descriptor.commands)
+
+
+def _has_control(text: str) -> bool:
+    return any(category(character).startswith("C") for character in text)
+
+
+def _valid_command(command: object) -> bool:
+    return (
+        isinstance(command, HarnessCommand)
+        and isinstance(command.name, str)
+        and len(command.name) >= 2
+        and command.name.startswith("/")
+        and not any(character.isspace() or category(character).startswith("C") for character in command.name)
+        and isinstance(command.description, str)
+        and not _has_control(command.description)
+        and isinstance(command.hint, str)
+        and not _has_control(command.hint)
+    )
+
+
+def _valid_commands(commands: object) -> bool:
+    if not isinstance(commands, tuple):
+        return False
+    seen: set[str] = set()
+    for command in commands:
+        if not _valid_command(command) or command.name in seen:
+            return False
+        seen.add(command.name)
+    return True
+
+
+def sanitize_commands(commands: Iterable[object]) -> tuple[HarnessCommand, ...]:
+    """Keep valid, deduplicated harness commands safe to render in a terminal."""
+    found: dict[str, HarnessCommand] = {}
+    for command in commands:
+        if _valid_command(command):
+            assert isinstance(command, HarnessCommand)
+            found.setdefault(command.name, command)
+    return tuple(found.values())
+
+
+def _valid_mention(mention: object) -> bool:
+    return (
+        isinstance(mention, HarnessMention)
+        and isinstance(mention.token, str)
+        and len(mention.token) >= 2
+        and mention.token.startswith("@")
+        and not any(character.isspace() or category(character).startswith("C") for character in mention.token)
+        and isinstance(mention.description, str)
+        and not _has_control(mention.description)
+        and isinstance(mention.kind, str)
+        and bool(mention.kind.strip())
+        and not _has_control(mention.kind)
+    )
+
+
+def sanitize_mentions(mentions: Iterable[object]) -> tuple[HarnessMention, ...]:
+    """Keep valid, deduplicated harness mentions safe to render in a terminal."""
+    found: dict[str, HarnessMention] = {}
+    for mention in mentions:
+        if _valid_mention(mention):
+            assert isinstance(mention, HarnessMention)
+            found.setdefault(mention.token, mention)
+    return tuple(found.values())
 
 
 def _valid_models(models: object) -> bool:
@@ -166,9 +251,15 @@ def discover_harnesses(points: Iterable[EntryPoint]) -> dict[str, ExternalBacken
                         or not registration.descriptor.capabilities.select_model
                     )
                 )
+                or (registration.discover_input is not None and not callable(registration.discover_input))
             ):
                 raise TypeError("invalid harness registration")
-            found[name] = ExternalBackend(registration.descriptor, registration.factory, registration.discover_models)
+            found[name] = ExternalBackend(
+                registration.descriptor,
+                registration.factory,
+                registration.discover_models,
+                registration.discover_input,
+            )
         except Exception as error:  # noqa: BLE001 - one broken package must not hide the other catalogs
             _LOG.warning("Ignoring unusable harness entry point %r: %s", name, error)
     return found
