@@ -346,7 +346,7 @@ class ZettCodeApp(
         self.completions = CompletionPopup(max_height=6)
         self.steering = SteeringQueue()
         self.follow_ups = FollowUpQueue()
-        self.header = StatusBar(self._header_left, self._header_right)
+        self.header = StatusBar(self._header_left, self._header_right, gap_fill=self._header_gap)
         self.status = StatusBar(self._status_left, self._status_right, fit_left=self._fit_status_left)
         self.panel = TaskPanel()
         #: The companion over the conversation and the composer, which the reader can drag, choose with ``/pet`` and
@@ -591,9 +591,11 @@ class ZettCodeApp(
         """
         if self.app.reduced_motion or self._busy:
             self._effort_animation = None
+            self.root.sync_ultra_breathe()
             return
         self._effort_animation = (previous, current, monotonic())
         self.app.scheduler.animate(EFFORT_TOKEN, active=True)
+        self.root.sync_ultra_breathe()
         self.app.request_layout()
 
     def _effort_gauge(self) -> EffortFrame | ShimmerFrame | None:
@@ -630,6 +632,7 @@ class ZettCodeApp(
             # registered, and the token goes with the animation.
             self._effort_animation = None
             self.app.scheduler.animate(EFFORT_TOKEN, active=False)
+            self.root.sync_ultra_breathe()
             self.app.request_layout()
             return
         self.app.invalidate()
@@ -1339,6 +1342,7 @@ class ZettCodeApp(
             else:
                 await session.use_effort(argument)
             self._foreground_effort = argument
+            self.root.sync_ultra_breathe()
             self.transcript.notice(f"{choice.title} confirmed reasoning effort {argument} for the next turn.")
             return CommandResult(relayout=True)
 
@@ -2243,6 +2247,7 @@ class ZettCodeApp(
         else:
             self.collector.work_ended()
         self.app.scheduler.animate("activity", active=busy)
+        self.root.sync_ultra_breathe()
         if self._follow_ups:
             # The list's keys line says what it is waiting for, which is a different thing
             # while a request runs and while none does.

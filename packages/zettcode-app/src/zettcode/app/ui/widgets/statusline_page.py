@@ -10,15 +10,16 @@ from zettcode.plugin_api.panels import pressed
 from zettcode.plugin_api.switch import SWITCH_WIDTH, Rail, draw_switch
 from zettcode.presenters import labels
 from zettcode.presenters.statusline import GAP, PET, Part, Row
-from zettcode.tui import ARROW_DOWN, ARROW_UP, SEPARATOR, Canvas, Host, MouseAction, MouseEvent, Widget
+from zettcode.tui import ARROW_DOWN, ARROW_UP, SEPARATOR, Canvas, Host, MouseAction, MouseEvent, Span, Widget
 from zettcode.tui.render import Style, blend, display_width, truncate
+from zettcode.tui.widgets.chrome import KeyHint, accent_ink, draw_key_footer, draw_rule
 
-#: Rows the panel needs besides the list: a blank, the title, a blank, the two preview rows, a blank above the
-#: list, then below it a blank, the selected part's description and the keys.
-CHROME = 9
+#: Rows the panel needs besides the list: top pad, title, rule, three preview rows, gap, then below the list
+#: the selected part's description and the key footer.
+CHROME = 10
 
 #: The first row of the list, counted from the top of the panel.
-LIST_TOP = 6
+LIST_TOP = 7
 
 #: The least rows the list may be left with on a short screen, and the rows of the screen the panel leaves to
 #: the conversation above it.
@@ -109,6 +110,18 @@ class StatuslinePage(Widget):
     """
 
     HINT = f"{ARROW_UP} {ARROW_DOWN} part {SEPARATOR} \u2190 \u2192 hide or show {SEPARATOR} enter apply {SEPARATOR} esc cancel"
+    _FOOTER_CANDIDATES: tuple[tuple[KeyHint, ...], ...] = (
+        (
+            (f"{ARROW_UP} {ARROW_DOWN}", "part"),
+            ("\u2190 \u2192", "hide/show"),
+            ("Space", "toggle"),
+            ("Enter", "apply"),
+            ("Esc", "cancel"),
+        ),
+        ((f"{ARROW_UP} {ARROW_DOWN}", "part"), ("\u2190 \u2192", "toggle"), ("Enter", "apply"), ("Esc", "cancel")),
+        (("Space", "toggle"), ("Enter", "apply"), ("Esc", "cancel")),
+        (("Enter", "apply"), ("Esc", "cancel")),
+    )
 
     def __init__(
         self,
@@ -203,9 +216,9 @@ class StatuslinePage(Widget):
                 self.mark = (self.mark - 1) % len(self.parts)
             case "down" | "tab":
                 self.mark = (self.mark + 1) % len(self.parts)
-            case "pageup":
+            case "pageup" | "page_up":
                 self.mark = max(0, self.mark - max(1, self._view() - 1))
-            case "pagedown":
+            case "pagedown" | "page_down":
                 self.mark = min(len(self.parts) - 1, self.mark + max(1, self._view() - 1))
             case "home":
                 self.mark = 0
@@ -276,36 +289,40 @@ class StatuslinePage(Widget):
         canvas.fill(self.rect.x, self.rect.y, self.rect.width, self.rect.height, Style(background=surface))
         x = self.rect.x + 2
         room = max(0, self.rect.width - 4)
-        muted = Style(foreground=theme.muted, background=surface)
         bold = Style(foreground=theme.text, background=surface, bold=True)
         canvas.draw_text(x, self.rect.y + 1, STATUS_TITLE, bold, max_width=room)
         count = sum(self.shown.values())
         gap = room - display_width(STATUS_TITLE) - 2
-        suffix = " (not applied)" if self.changed else ""
-        state = next(
-            (
-                text
-                for text in (
-                    f"{count} of {len(self.parts)} shown{suffix}",
-                    f"{count} of {len(self.parts)} shown",
-                    f"{count}/{len(self.parts)}",
-                )
-                if display_width(text) <= gap
-            ),
-            "",
-        )
-        canvas.draw_text(
-            self.rect.right - 2 - display_width(state),
-            self.rect.y + 1,
-            state,
-            Style(foreground=theme.accent if self.changed else theme.muted, background=surface, bold=self.changed),
-            max_width=room,
-        )
+        right_spans: tuple[Span, ...] = ()
+        if self.changed:
+            pill = Span(
+                " not applied ", Style(foreground=accent_ink(theme, theme.warning), background=theme.warning, bold=True)
+            )
+            full = (
+                Span(f"{count} of {len(self.parts)} shown ", Style(foreground=theme.subtle, background=surface)),
+                pill,
+            )
+            compact = (Span(f"{count}/{len(self.parts)} ", Style(foreground=theme.subtle, background=surface)), pill)
+            for candidate in (full, compact, (pill,)):
+                if sum(display_width(span.text) for span in candidate) <= gap:
+                    right_spans = candidate
+                    break
+        else:
+            for text in (f"{count} of {len(self.parts)} shown", f"{count}/{len(self.parts)}"):
+                if display_width(text) <= gap:
+                    right_spans = (Span(text, Style(foreground=theme.muted, background=surface)),)
+                    break
+        if right_spans:
+            rw = sum(display_width(span.text) for span in right_spans)
+            canvas.draw_spans(self.rect.right - 2 - rw, self.rect.y + 1, right_spans, max_width=rw)
+
+        draw_rule(canvas, theme, x, self.rect.y + 2, room, background=surface)
+        marked_row = self.row_of[self.parts[self.mark].name]
         for offset, (title, (left, right)) in enumerate(SAMPLE.items()):
             # Compute the shortcut at paint time so the guide can select a platform-independent example.
             if title == STATUS_TITLE:
                 right = labels.status_right()
-            self._draw_preview(canvas, (left, right), self.rect.y + 3 + offset)
+            self._draw_preview(canvas, (left, right), self.rect.y + 3 + offset, active=title == marked_row)
         self._reveal()
         self._draw_list(canvas)
         part = self.parts[self.mark]
@@ -313,17 +330,25 @@ class StatuslinePage(Widget):
             f"{part.name}: {part.summary}" if self.shown[part.name] else f"{part.name} is hidden: {part.summary}"
         )
         head = f"{part.name}:" if self.shown[part.name] else f"{part.name} is hidden:"
-        canvas.draw_text(x, self.rect.bottom - 2, truncate(description, room), muted, max_width=room)
+        canvas.draw_text(
+            x,
+            self.rect.bottom - 2,
+            truncate(description, room),
+            Style(foreground=theme.subtle, background=surface),
+            max_width=room,
+        )
         canvas.draw_text(x, self.rect.bottom - 2, head, bold, max_width=min(room, display_width(head)))
-        canvas.draw_text(x, self.rect.bottom - 1, truncate(self.HINT, room), muted, max_width=room)
+        draw_key_footer(canvas, theme, x, self.rect.bottom - 1, room, self._FOOTER_CANDIDATES, background=surface)
 
-    def _draw_preview(self, canvas: Canvas, sides: tuple[Row, Row], y: int) -> None:
+    def _draw_preview(self, canvas: Canvas, sides: tuple[Row, Row], y: int, *, active: bool = False) -> None:
         """Draw one row of the screen as it would read with the switches as they stand, in a strip of its own."""
         theme = self.theme
-        strip = blend(theme.surface_alt, theme.muted, 0.14)
+        strip = blend(theme.surface_alt, theme.accent if active else theme.muted, 0.14 if active else 0.10)
         left = self.rect.x
         width = self.rect.width
         canvas.fill(left, y, width, 1, Style(background=strip))
+        gutter_colour = theme.accent_bright if active else theme.border
+        canvas.draw_text(left, y, "\u258e", Style(foreground=gutter_colour, background=strip, bold=active))
         hidden = {name for name, shown in self.shown.items() if not shown}
         runs = [self._runs(side, hidden) for side in sides]
         lengths = [sum(display_width(text) for text, _ in side) for side in runs]
@@ -333,9 +358,11 @@ class StatuslinePage(Widget):
             )
             return
         # The right side keeps its width and the left gives way, as the real bar does.
-        right_at = max(left, left + width - lengths[1])
-        room = max(0, right_at - left - (display_width(GAP) if lengths[1] else 0))
-        self._draw_runs(canvas, runs[0], left, y, min(room, width), strip)
+        content_left = left + 1
+        content_width = max(0, width - 1)
+        right_at = max(content_left, content_left + content_width - lengths[1])
+        room = max(0, right_at - content_left - (display_width(GAP) if lengths[1] else 0))
+        self._draw_runs(canvas, runs[0], content_left, y, min(room, content_width), strip)
         self._draw_runs(canvas, runs[1], right_at, y, lengths[1], strip)
 
     @staticmethod
@@ -383,10 +410,11 @@ class StatuslinePage(Widget):
             kind, at = self._lines[index]
             if kind == "heading":
                 title = self.row_of[self.parts[at].name]
-                canvas.draw_text(x, y, title, Style(foreground=theme.muted, background=surface, bold=True))
-                start = x + display_width(title) + 1
+                canvas.draw_text(x, y, "\u25c8 ", Style(foreground=theme.accent_bright, background=surface, bold=True))
+                canvas.draw_text(x + 2, y, title, Style(foreground=theme.text, background=surface, bold=True))
+                start = x + 2 + display_width(title) + 1
                 if start < right:
-                    canvas.draw_text(start, y, "\u2500" * (right - start), Style(foreground=groove, background=surface))
+                    draw_rule(canvas, theme, start, y, right - start, background=surface)
                 continue
             part = self.parts[at]
             rail = self.switches[part.name]

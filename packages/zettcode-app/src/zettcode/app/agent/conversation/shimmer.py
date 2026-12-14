@@ -56,10 +56,14 @@ SHIMMER_RUNWAY = 8
 
 #: Twinkles either side of the word, by level, stepped this many times a second.
 SHIMMER_SPARKS: dict[str, tuple[str, ...]] = {
-    "max": ("\u2726", " ", "\u00b7", " "),
-    "ultra": ("\u2726", "\u2727", "\u00b7", "\u2727"),
+    "max": ("\u2726", "\u2727", "\u00b7", "\u22c6"),
+    "ultra": ("\u2726", "\u2734", "\u2727", "\u22c6", "\u2726", "\u00b7"),
 }
-SHIMMER_SPARK_RATE = 14
+SHIMMER_SPARK_RATE = 18
+
+#: Trail stardust glyphs scattered through the blank gap across the header when a wave passes.
+_GAP_SPARKS_MAX = ("\u00b7", "\u2727", "\u2726", "\u22c6")
+_GAP_SPARKS_ULTRA = ("\u00b7", "\u2727", "\u22c6", "\u2726", "\u2734")
 
 #: Columns between the last gauge cell and the word's first letter (a gap, a sparkle, a gap), and after the word.
 SHIMMER_BEFORE_WORD = 3
@@ -129,6 +133,9 @@ class ShimmerFrame:
     presence: float
     reach: int
     bands: tuple[float, ...]
+    elapsed: float = 0.0
+    counter_bands: tuple[float, ...] = ()
+    flash: float = 0.0
 
     @property
     def width(self) -> int:
@@ -144,6 +151,29 @@ class ShimmerFrame:
         halo = max((_profile(abs(distance - centre), SHIMMER_HALO) for centre in self.bands), default=0.0)
         core = max((_profile(abs(distance - centre), SHIMMER_CORE) for centre in self.bands), default=0.0)
         return halo, core
+
+    def counter_light(self, distance: float) -> tuple[float, float]:
+        """Return the halo and core of ``ultra``'s counter-propagating plasma wave at ``distance``."""
+        if not self.counter_bands:
+            return 0.0, 0.0
+        halo = max(
+            (_profile(abs(distance - centre), SHIMMER_HALO * 1.15) for centre in self.counter_bands), default=0.0
+        )
+        core = max((_profile(abs(distance - centre), SHIMMER_CORE * 1.1) for centre in self.counter_bands), default=0.0)
+        return halo, core
+
+    def gap_spark(self, column: int, intensity: float) -> str:
+        """Return an ephemeral stardust/spark character for a blank header gap cell, or a space."""
+        if intensity < 0.22:
+            return " "
+        ultra = self.word == "ultra"
+        wave = 0.5 + 0.5 * math.sin(self.elapsed * (29.0 if ultra else 21.0) + column * 3.7)
+        threshold = 0.72 if ultra else 0.84
+        if wave < threshold:
+            return " "
+        glyphs = _GAP_SPARKS_ULTRA if ultra else _GAP_SPARKS_MAX
+        bucket = int(self.elapsed * (20 if ultra else 14) + column * 5) % len(glyphs)
+        return glyphs[bucket]
 
     @property
     def word_start(self) -> int:
@@ -216,6 +246,17 @@ def shimmer_frame(
     target = levels.index(current)
     last = max(1, count - 1)
     bands = tuple(centre for window in schedule if (centre := _centre(window, elapsed, reach)) is not None)
+    # ``ultra`` fires counter-propagating plasma shockwaves from left to right on passes 2+ so the waves collide.
+    counter_bands: tuple[float, ...] = ()
+    if current == "ultra":
+        counters: list[float] = []
+        for window in schedule[1:]:
+            centre = _centre(window, elapsed, reach)
+            if centre is not None:
+                counters.append(reach - centre)
+        counter_bands = tuple(counters)
+    # Brief white-hot ignition surge right as the first pass enters from the right.
+    flash = _profile(abs(elapsed - 0.12), 0.16) if current == "ultra" else _profile(abs(elapsed - 0.10), 0.12) * 0.65
     first = schedule[0]
     # The columns the first pass has gone over are the ones nearer the right edge than it is.
     first_centre = _centre(first, elapsed, reach)
@@ -229,8 +270,8 @@ def shimmer_frame(
         core.append(max((_profile(abs(distance - centre), SHIMMER_CORE) for centre in bands), default=0.0))
         ignited.append(distance < first_centre)
         if current == "ultra" and distance < first_centre:
-            twinkle = 0.5 + 0.5 * math.sin(elapsed * 31 + column * 2.3)
-            glitter.append(max(0.0, twinkle - 0.62) / 0.38)
+            twinkle = 0.5 + 0.5 * math.sin(elapsed * 34 + column * 2.3)
+            glitter.append(max(0.0, twinkle - 0.56) / 0.44)
         else:
             glitter.append(0.0)
     sparks = SHIMMER_SPARKS[current]
@@ -253,4 +294,7 @@ def shimmer_frame(
         max(0.0, presence),
         reach,
         bands,
+        elapsed,
+        counter_bands,
+        flash,
     )

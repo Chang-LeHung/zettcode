@@ -379,7 +379,7 @@ async def test_the_panel_lists_every_part_with_its_description_and_a_switch_each
     assert text.count("\u2501" * 9 + "\u25cf shown") == len(PARTS), "a lit line to the knob on every switch"
     assert f"{len(PARTS)} of {len(PARTS)} shown" in text
     assert "Header" in text and "Status line" in text
-    assert "esc cancel" in text
+    assert "Esc cancel" in text
 
 
 async def test_the_panel_starts_where_the_config_is(config_file):
@@ -436,7 +436,7 @@ async def test_moving_a_switch_changes_nothing_until_enter(config_file):
     app, harness = await open_panel()
     harness.press("left")
 
-    assert "(not applied)" in harness.render().text
+    assert "not applied" in harness.render().text
     assert app.agent.statusline_hidden == frozenset()
     assert hidden_in(config_file) == {}
     assert not notices(app)
@@ -547,7 +547,9 @@ async def test_the_switch_is_a_short_rail_with_a_round_knob_that_slides_instead_
     page = _page(app)
     harness.render()
     harness.press("left")  # the first part is shown, so this slides it to hidden
-    row = page.rect.y + 7
+    from zettcode.app.ui.widgets.statusline_page import LIST_TOP
+
+    row = page.rect.y + LIST_TOP + 1
     start = page._switch_column()
     knobs = []
     for step in range(0, 29):
@@ -616,17 +618,18 @@ async def test_the_list_scrolls_to_keep_the_marked_part_and_its_heading_in_view(
 
 
 async def test_a_click_marks_a_part_and_a_click_on_its_switch_flips_it(config_file):
+    from zettcode.app.ui.widgets.statusline_page import LIST_TOP
     from zettcode.tui import MouseAction, MouseEvent
 
     app, harness = await open_panel(size=(120, 40))
     harness.render()
     page = _page(app)
-    first = page.rect.y + 6 + 2  # the second part, below the heading
+    first = page.rect.y + LIST_TOP + 2  # the second part, below the heading
     harness.dispatch(MouseEvent(x=page.rect.x + 6, y=first, action=MouseAction.DOWN))
     assert PARTS[page.mark].name == "session" and page.shown["session"] is True
     harness.dispatch(MouseEvent(x=page._switch_column() + 1, y=first, action=MouseAction.DOWN))
     assert page.shown["session"] is False
-    heading = MouseEvent(x=page.rect.x + 6, y=page.rect.y + 6, action=MouseAction.DOWN)
+    heading = MouseEvent(x=page.rect.x + 6, y=page.rect.y + LIST_TOP, action=MouseAction.DOWN)
     assert not harness.dispatch(heading) or PARTS[page.mark].name == "session"
 
 

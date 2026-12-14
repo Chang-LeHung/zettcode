@@ -115,16 +115,17 @@ def window_lines(report: ContextReport, trigger: int | None, width: int) -> list
             width,
             [
                 [
+                    ("\u25c6 ", "accent"),
                     ("Window", "heading"),
-                    (f"   {used:,} / {report.window:,} tokens", "text"),
+                    (f"   {used:,} / {report.window:,} tokens", "value"),
                     (f"   {percent(used, report.window)} full", role),
                 ],
                 [
                     ("Window", "heading"),
-                    (f"   {used:,} / {report.window:,}", "text"),
+                    (f"   {used:,} / {report.window:,}", "value"),
                     (f"   {percent(used, report.window)}", role),
                 ],
-                [(f"{used:,} / {report.window:,}", "text"), (f"  {percent(used, report.window)}", role)],
+                [(f"{used:,} / {report.window:,}", "value"), (f"  {percent(used, report.window)}", role)],
             ],
         ),
         meter(used, report.window, cells, role),
@@ -135,26 +136,27 @@ def window_lines(report: ContextReport, trigger: int | None, width: int) -> list
         for label in (f"compacts at {limit:,} tokens ({share})", f"compacts at {limit:,}", share):
             reach = display_width(label)
             if position + 2 + reach <= cells:
-                lines.append([(" " * position + MARK + " ", "muted"), (label, "muted")])
+                lines.append([(" " * position, "muted"), (MARK + " ", "mark"), (label, "subtle")])
                 break
             if reach + 2 <= position + 1:
-                lines.append([(" " * (position + 1 - reach - 2), "muted"), (label + " ", "muted"), (MARK, "muted")])
+                lines.append([(" " * (position + 1 - reach - 2), "muted"), (label + " ", "subtle"), (MARK, "mark")])
                 break
         else:
-            lines.append([(" " * position + MARK, "muted")])
+            lines.append([(" " * position, "muted"), (MARK, "mark")])
     lines.append([])
-    numbers = [("Used", used, role)]
+    numbers: list[tuple[str, str, int, str]] = [("\u25cf ", "Used", used, role)]
     if trigger:
-        numbers.append(("Until compaction", max(0, limit - used), "text"))
-    numbers.append(("Free in window", max(0, report.window - used), "text"))
+        numbers.append(("\u25d0 ", "Until compaction", max(0, limit - used), "mark"))
+    numbers.append(("\u25cb ", "Free in window", max(0, report.window - used), "gauge_calm"))
     digits = len(f"{report.window:,}")
-    names = max(4, min(17, width - digits - 2 - SHARE - 1))
-    for label, tokens, colour in numbers:
+    names = max(4, min(17, width - 2 - digits - 2 - SHARE - 1))
+    for glyph, label, tokens, colour in numbers:
         lines.append(
             [
-                (fit(label, names) + " ", "muted"),
-                (f"{tokens:>{digits},}", "text"),
-                (f"  {percent(tokens, report.window):>{SHARE}}", colour if label == "Used" else "muted"),
+                (glyph, colour),
+                (fit(label, names) + " ", "subtle"),
+                (f"{tokens:>{digits},}", "value" if label == "Used" else "text"),
+                (f"  {percent(tokens, report.window):>{SHARE}}", colour if label == "Used" else "subtle"),
             ]
         )
     return lines
@@ -196,8 +198,12 @@ def makeup_lines(report: ContextReport, width: int) -> list[Line]:
         _fitted(
             width,
             [
-                [("Where it goes", "heading"), (f"   how the {total:,} tokens divide between sources", "muted")],
-                [("Where it goes", "heading"), (f"   {total:,} tokens", "muted")],
+                [
+                    ("\u25c6 ", "accent"),
+                    ("Where it goes", "heading"),
+                    (f"   how the {total:,} tokens divide between sources", "subtle"),
+                ],
+                [("\u25c6 ", "accent"), ("Where it goes", "heading"), (f"   {total:,} tokens", "subtle")],
                 [("Where it goes", "heading")],
             ],
         ),
@@ -239,7 +245,7 @@ def makeup_lines(report: ContextReport, width: int) -> list[Line]:
                 line.extend(meter(share.tokens, measured, track, role))
                 line.append(("  ", "text"))
             line.append((f"{tokens[name]:>{TOKENS},}", "text"))
-            line.append((f"  {percent(share.tokens, measured):>{SHARE}}", "muted"))
+            line.append((f"  {percent(share.tokens, measured):>{SHARE}}", f"{role}_share"))
             if items_shown:
                 line.append((f"  {share.items:>{ITEMS}}", "muted"))
         lines.append(line)

@@ -7,7 +7,10 @@ which is what leaves the shell with one renderer rather than one per row.
 
 from __future__ import annotations
 
+import math
+import re
 from dataclasses import replace
+from time import monotonic
 
 from zettcode.plugin_api.state import (
     ActivityState,
@@ -23,12 +26,13 @@ from zettcode.presenters.labels import shortcut_slot
 from zettcode.presenters.statusline import Row, StatusRow
 from zettcode.tui import HEADER, SEPARATOR, Span, Style, TextLine
 from zettcode.tui.render import blend, display_width
+from zettcode.tui.widgets.chrome import accent_ink
 from zettcode.wording import UNTITLED_SESSION
 
 from ..agent.conversation.shimmer import ShimmerFrame
 from .shell import ShellState
 from .turns import plan_rows
-from .widgets.effort_page import heat_colour
+from .widgets.effort_page import bloom_background, heat_colour, overdrive_colour, plasma_colour
 
 #: The columns the status line keeps empty between its two sides, and the parts it gives up first, in order, when
 #: the left side does not fit beside the keys.
@@ -59,22 +63,123 @@ class BarsMixin(ShellState):
         return self._glint(line, frame) if isinstance(frame, ShimmerFrame) else line
 
     def _glint(self, line: TextLine, frame: ShimmerFrame) -> TextLine:
-        """Lay the light of the show over a line drawn from the left edge, character by character."""
+        """Lay the overdrive / plasma wave over the left header segment, character by character."""
         theme = self.app.theme
-        halo = blend(blend(theme.warning, theme.text, 0.18), theme.text, 0.4)
+        ultra = frame.word == "ultra"
+        presence = frame.presence
         spans: list[Span] = []
         column = 0
         for span in line.spans:
             for character in span.text:
-                glow, core = frame.light(frame.reach - 1 - column)
+                distance = frame.reach - 1 - column
+                glow, core = frame.light(distance)
+                c_glow, c_core = frame.counter_light(distance)
+                total_glow = min(1.0, max(glow, c_glow) + glow * c_glow * 0.5)
+                collision = min(1.0, glow * c_glow * 2.2)
+                total_core = min(1.0, max(core, c_core) + collision * 0.85)
                 colour = span.style.foreground or theme.muted
-                if glow > 0.0:
-                    colour = blend(colour, halo, glow * 0.9 * frame.presence)
-                    colour = blend(colour, theme.text, core * frame.presence)
-                bold = span.style.bold or core * frame.presence > 0.5
-                spans.append(Span(character, replace(span.style, foreground=colour, bold=bold)))
+                bg = span.style.background
+                if total_glow > 0.0:
+                    wave_colour = (
+                        plasma_colour(theme, frame.elapsed * 0.85 + column * 0.028)
+                        if ultra
+                        else overdrive_colour(theme, 0.85, frame.elapsed * 0.7 - column * 0.02)
+                    )
+                    halo = blend(wave_colour, theme.text, 0.25 if ultra else 0.35)
+                    colour = blend(colour, halo, total_glow * 0.95 * presence)
+                    colour = blend(colour, theme.text, total_core * presence)
+                    bloom = bloom_background(theme, wave_colour, (total_glow * 0.65 + total_core * 0.5) * presence)
+                    if bloom is not None:
+                        bg = bloom
+                bold = span.style.bold or total_core * presence > 0.42
+                spans.append(Span(character, replace(span.style, foreground=colour, background=bg, bold=bold)))
                 column += max(1, display_width(character))
         return TextLine(tuple(spans), metadata=line.metadata)
+
+    def _header_gap(self, start: int, gap_width: int, total_width: int) -> TextLine:
+        """Bridge the empty space between left and right header segments with light and stardust during shimmer."""
+        frame = self._effort_gauge()
+        if not isinstance(frame, ShimmerFrame) or gap_width <= 0:
+            return TextLine(())
+        theme = self.app.theme
+        ultra = frame.word == "ultra"
+        presence = frame.presence
+        spans: list[Span] = []
+        for offset in range(gap_width):
+            column = start + offset
+            distance = total_width - 1 - column
+            glow, core = frame.light(distance)
+            c_glow, c_core = frame.counter_light(distance)
+            total_glow = min(1.0, max(glow, c_glow) + glow * c_glow * 0.5)
+            collision = min(1.0, glow * c_glow * 2.4)
+            total_core = min(1.0, max(core, c_core) + collision * 0.9)
+            intensity = min(1.0, (total_glow * 0.75 + total_core * 0.55) * presence)
+            if intensity <= 0.04:
+                spans.append(Span(" ", Style()))
+                continue
+            wave_colour = (
+                plasma_colour(theme, frame.elapsed * 0.9 + column * 0.032)
+                if ultra
+                else overdrive_colour(theme, 0.8, frame.elapsed * 0.7 - column * 0.022)
+            )
+            bg = bloom_background(theme, wave_colour, intensity * (1.1 if ultra else 0.85))
+            spark = frame.gap_spark(column, intensity)
+            if spark != " ":
+                fg = blend(wave_colour, theme.text, min(1.0, total_core * 0.85 + collision * 0.5))
+                spans.append(
+                    Span(spark, Style(foreground=fg, background=bg, bold=total_core > 0.35 or collision > 0.2))
+                )
+            else:
+                spans.append(Span(" ", Style(background=bg)))
+        return TextLine(tuple(spans))
+
+    def _active_effort(self) -> str:
+        """Return the effective effort name for the active conversation (native or foreground harness)."""
+        if self._foreground_choice is not None:
+            return self._foreground_effort or ""
+        return self.client.effort or ""
+
+    def _breathe_ultra(self, line: TextLine) -> TextLine:
+        """Apply a calm, slow plasma breathing shimmer to the resting ``ultra`` effort label in the header."""
+        if (
+            self._active_effort() != "ultra"
+            or self.app.reduced_motion
+            or "effort" in self.agent.runtime.config.statusline_hidden
+        ):
+            return line
+        theme = self.app.theme
+        now = self.app.clock() if self.app is not None else monotonic()
+        # Smooth ~4.5-second breathing cycle so the badge feels alive without being distracting.
+        pulse = 0.5 + 0.5 * math.sin(now * 1.4)
+        strength = 0.42 + 0.48 * pulse
+        # Match standalone ``ultra`` from the end so a model name like ``gemini-ultra`` is never tinted.
+        pattern = re.compile(r"(?:^|[\s\u00b7])(ultra)(?=$|[\s\u00b7])")
+        spans = list(line.spans)
+        for index in range(len(spans) - 1, -1, -1):
+            span = spans[index]
+            matches = list(pattern.finditer(span.text))
+            if not matches:
+                continue
+            match = matches[-1]
+            start, end = match.span(1)
+            before = span.text[:start]
+            word = span.text[start:end]
+            after = span.text[end:]
+            replaced: list[Span] = []
+            if before:
+                replaced.append(Span(before, span.style))
+            base_fg = span.style.foreground or theme.muted
+            for idx, ch in enumerate(word):
+                hue = plasma_colour(theme, now * 0.22 + idx * 0.09)
+                fg = blend(base_fg, hue, strength)
+                if pulse > 0.72:
+                    fg = blend(fg, theme.text, (pulse - 0.72) * 0.65)
+                replaced.append(Span(ch, replace(span.style, foreground=fg, bold=pulse > 0.35)))
+            if after:
+                replaced.append(Span(after, span.style))
+            spans[index : index + 1] = replaced
+            return TextLine(tuple(spans), metadata=line.metadata)
+        return line
 
     def _header_right(self) -> TextLine:
         """Put the pending inbox hint first so it survives a narrow header."""
@@ -122,12 +227,12 @@ class BarsMixin(ShellState):
             state = " (draft)" if self._harness_draft else ""
             row = labels.header_right(model_label, self._foreground_effort or "")
             rendered = row.text(self.agent.runtime.config.statusline_hidden).rstrip()
-            return TextLine((Span(f"{rendered}{collab}{state}  "),))
+            return self._breathe_ultra(TextLine((Span(f"{rendered}{collab}{state}  "),)))
         model = self.model
         if gauge is None or model is None:
             # Nothing to animate the model and the gauge around: a machine with no model has no levels to switch
             # between, so the segments a plugin registered stand.
-            return self._side("header", "right")
+            return self._breathe_ultra(self._side("header", "right"))
         if isinstance(gauge, ShimmerFrame):
             return self._shimmer_row(gauge, model.name)
         return self._gauge_row(gauge, model.name)
@@ -169,64 +274,117 @@ class BarsMixin(ShellState):
         return TextLine(tuple(spans))
 
     def _shimmer_row(self, frame: ShimmerFrame, name: str) -> TextLine:
-        """Paint the show a switch to the top of the scale plays: light crossing the row, right to left.
-
-        The frame says where the light is and what it has lit; the colours are chosen here, from the theme
-        like every other colour in the header. A lit column is gold, and at ``ultra`` the gauge runs on from
-        gold into the error colour toward its dear end. The halo is a pale gold and the core inside it takes
-        the text colour, which is the brightest the palette has (on a light theme that is the darkest ink,
-        so the glint reads as a glint there too). Everything returns to the resting header by what is
-        missing of the frame's presence, as the ordinary gauge does.
-        """
+        """Paint the high-energy overdrive (``max``) or hypernova plasma (``ultra``) show on the header's right."""
         theme = self.app.theme
         muted = theme.muted
         groove = blend(theme.muted, theme.surface, 0.55)
         away = 1.0 - frame.presence
         ultra = frame.word == "ultra"
-        gold = blend(theme.warning, theme.text, 0.18)
-        halo = blend(gold, theme.text, 0.4)
         last = max(1, frame.cells - 1)
 
-        def lit(steady: str, column: int, rest: str, *, ignited: bool | None = None) -> str:
-            colour = steady if (frame.ignited[column] if ignited is None else ignited) else rest
-            colour = blend(colour, halo, frame.glow[column] * 0.9)
-            colour = blend(colour, theme.text, frame.core[column])
+        def wave_at(column: int) -> tuple[float, float, float, str]:
+            distance = frame.width - 1 - column
+            glow = frame.glow[column]
+            core = frame.core[column]
+            c_glow, c_core = frame.counter_light(distance)
+            collision = min(1.0, glow * c_glow * 2.2)
+            total_glow = min(1.0, max(glow, c_glow) + glow * c_glow * 0.45)
+            total_core = min(1.0, max(core, c_core) + collision * 0.85 + frame.flash * 0.45)
+            hue = (
+                plasma_colour(theme, frame.elapsed * 0.9 - column * 0.045)
+                if ultra
+                else overdrive_colour(theme, 0.88, frame.elapsed * 0.75 - column * 0.03)
+            )
+            return total_glow, total_core, collision, hue
+
+        def lit(steady: str, column: int, rest: str, *, ignited: bool | None = None) -> tuple[str, str | None, bool]:
+            is_lit = frame.ignited[column] if ignited is None else ignited
+            total_glow, total_core, collision, hue = wave_at(column)
+            halo = blend(hue, theme.text, 0.28 if ultra else 0.35)
+            colour = steady if is_lit else rest
+            colour = blend(colour, halo, total_glow * 0.92)
+            colour = blend(colour, theme.text, total_core)
             if frame.ignited[column]:
-                colour = blend(colour, theme.text, frame.glitter[column] * 0.8)
-            return blend(colour, rest, away)
+                colour = blend(colour, theme.text, frame.glitter[column] * 0.88)
+            fg = blend(colour, rest, away)
+            bloom_strength = (
+                total_glow * 0.72 + total_core * 0.55 + collision * 0.5 + frame.flash * 0.4
+            ) * frame.presence
+            bg = bloom_background(theme, hue, bloom_strength)
+            bold = total_core * frame.presence > 0.35 or collision > 0.25 or frame.glitter[column] > 0.65
+            return fg, bg, bold
 
         spans: list[Span] = []
         column = 0
         for character in f"{name} {SEPARATOR} ":
             if column >= frame.lead:
                 break
-            steady = blend(muted, gold, 0.3)
-            spans.append(Span(character, Style(foreground=lit(steady, column, muted))))
+            _, _, _, hue = wave_at(column)
+            steady = blend(muted, hue, 0.42 if ultra else 0.35)
+            fg, bg, bold = lit(steady, column, muted)
+            spans.append(Span(character, Style(foreground=fg, background=bg, bold=bold)))
             column += max(1, display_width(character))
+
         for index in range(frame.cells):
             column = frame.lead + index
             if index < frame.lit_cells and frame.ignited[column]:
-                steady = heat_colour(theme, index / last)
-                steady = blend(steady, gold, 0.45)
+                frac = index / last
                 if ultra:
-                    steady = blend(steady, theme.error, 0.5 * index / last)
-                spans.append(Span("\u2501", Style(foreground=lit(steady, column, groove))))
+                    steady = plasma_colour(theme, frame.elapsed * 0.85 + frac * 0.8)
+                else:
+                    steady = blend(heat_colour(theme, frac), overdrive_colour(theme, frac, frame.elapsed * 0.7), 0.65)
+                fg, bg, bold = lit(steady, column, groove)
+                spans.append(Span("\u2501", Style(foreground=fg, background=bg, bold=bold or ultra)))
             else:
-                spans.append(Span("\u2500", Style(foreground=lit(groove, column, groove, ignited=False))))
-        word_colour = blend(heat_colour(theme, frame.heat), gold, 0.5)
-        if ultra:
-            word_colour = blend(word_colour, theme.error, 0.35)
+                fg, bg, _ = lit(groove, column, groove, ignited=False)
+                spans.append(Span("\u2500", Style(foreground=fg, background=bg)))
+
         word_start = frame.word_start
-        spans.append(Span(" ", Style(foreground=muted)))
         spark_left = word_start - 2
-        spans.append(Span(frame.sparks[0], Style(foreground=lit(word_colour, spark_left, muted), bold=True)))
-        spans.append(Span(" ", Style(foreground=muted)))
+        spark_right = frame.width - 1
+
+        # Space before left sparkle
+        _, bg_pre, _ = lit(muted, word_start - 3, muted, ignited=False)
+        spans.append(Span(" ", Style(foreground=muted, background=bg_pre)))
+
+        # Left sparkle
+        _, _, _, left_hue = wave_at(spark_left)
+        fg_l, bg_l, _ = lit(blend(left_hue, theme.text, 0.35), spark_left, muted)
+        spans.append(Span(frame.sparks[0], Style(foreground=fg_l, background=bg_l, bold=True)))
+
+        # Space between left sparkle and word (becomes glowing badge pad when ignited)
+        badge_strength = frame.presence * (0.92 if ultra else 0.62)
+        word_hue = (
+            plasma_colour(theme, frame.elapsed * 0.95) if ultra else overdrive_colour(theme, 0.95, frame.elapsed * 0.8)
+        )
+        word_ignited = all(frame.ignited[word_start + i] for i in range(len(frame.word)))
+        pill_bg = blend(theme.surface, word_hue, badge_strength) if word_ignited and badge_strength > 0.18 else None
+        spans.append(Span(" ", Style(foreground=muted, background=pill_bg)))
+
+        # The word itself: dynamic neon/molten badge when ignited, fading cleanly back to resting header.
         for offset, character in enumerate(frame.word):
             at = word_start + offset
-            spans.append(Span(character, Style(foreground=lit(word_colour, at, muted), bold=frame.ignited[at])))
-        spans.append(Span(" ", Style(foreground=muted)))
-        spark_right = frame.width - 1
-        spans.append(Span(frame.sparks[1], Style(foreground=lit(word_colour, spark_right, muted), bold=True)))
+            total_glow, total_core, collision, col_hue = wave_at(at)
+            if word_ignited and pill_bg is not None:
+                cell_bg = blend(
+                    theme.surface, col_hue if ultra else word_hue, min(1.0, badge_strength + total_core * 0.25)
+                )
+                ink = accent_ink(theme, cell_bg)
+                if total_core > 0.55 or collision > 0.3:
+                    ink = blend(ink, theme.text, 0.35)
+                fg = blend(ink, muted, away)
+                spans.append(Span(character, Style(foreground=fg, background=cell_bg, bold=True)))
+            else:
+                steady = col_hue if ultra else overdrive_colour(theme, 0.9, frame.elapsed * 0.7)
+                fg, bg, _ = lit(steady, at, muted)
+                spans.append(Span(character, Style(foreground=fg, background=bg, bold=frame.ignited[at])))
+
+        spans.append(Span(" ", Style(foreground=muted, background=pill_bg)))
+
+        # Right sparkle
+        _, _, _, right_hue = wave_at(spark_right)
+        fg_r, bg_r, _ = lit(blend(right_hue, theme.text, 0.35), spark_right, muted)
+        spans.append(Span(frame.sparks[1], Style(foreground=fg_r, background=bg_r, bold=True)))
         return TextLine(tuple(spans))
 
     def _heat(self, heat: float) -> str:

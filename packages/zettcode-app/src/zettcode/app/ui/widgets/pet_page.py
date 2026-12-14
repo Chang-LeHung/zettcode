@@ -7,8 +7,9 @@ from time import monotonic
 
 from zettcode.plugin_api.panels import pressed
 from zettcode.plugin_api.pets import GLAD, IDLE, WORKING, Pet, PetCatalog
-from zettcode.tui import ARROW_DOWN, ARROW_UP, SEPARATOR, Canvas, Host, MouseAction, MouseEvent, Widget
+from zettcode.tui import ARROW_DOWN, ARROW_UP, SEPARATOR, Canvas, Host, MouseAction, MouseEvent, Span, Widget
 from zettcode.tui.render import Style, blend, display_width, truncate
+from zettcode.tui.widgets.chrome import KeyHint, draw_key_footer, draw_rule
 
 from .pet import paint_sprite
 
@@ -89,6 +90,11 @@ class PetPage(Widget):
     """
 
     HINT = f"{ARROW_UP} {ARROW_DOWN} pet {SEPARATOR} enter choose {SEPARATOR} esc cancel"
+    _FOOTER_CANDIDATES: tuple[tuple[KeyHint, ...], ...] = (
+        ((f"{ARROW_UP} {ARROW_DOWN}", "pet"), ("Enter", "choose"), ("Esc", "cancel")),
+        (("Enter", "choose"), ("Esc", "cancel")),
+        (("Esc", "cancel"),),
+    )
 
     def __init__(
         self,
@@ -175,9 +181,9 @@ class PetPage(Widget):
                 self._wrap(-1)
             case "down" | "tab":
                 self._wrap(1)
-            case "pageup":
+            case "pageup" | "page_up":
                 self._move(self.mark - max(1, self._view() - 1))
-            case "pagedown":
+            case "pagedown" | "page_down":
                 self._move(self.mark + max(1, self._view() - 1))
             case "home":
                 self._move(0)
@@ -234,7 +240,7 @@ class PetPage(Widget):
         self.top = max(0, min(self.top, len(self.names) - view))
 
     def render(self, canvas: Canvas) -> None:
-        """Fill the panel, then draw the title, the list, the stage and the keys."""
+        """Fill the panel, then draw the title, rule, list, stage, and key footer."""
         if self.rect.empty:
             return
         theme = self.theme
@@ -242,22 +248,43 @@ class PetPage(Widget):
         canvas.fill(self.rect.x, self.rect.y, self.rect.width, self.rect.height, Style(background=surface))
         x = self.rect.x + 2
         room = max(0, self.rect.width - 4)
-        muted = Style(foreground=theme.muted, background=surface)
-        canvas.draw_text(x, self.rect.y + 1, "Pet", Style(foreground=theme.text, background=surface, bold=True))
+        title_spans = (
+            Span("\u25c8 ", Style(foreground=theme.accent_bright, background=surface, bold=True)),
+            Span("Pet", Style(foreground=theme.text, background=surface, bold=True)),
+        )
+        title_w = canvas.draw_spans(x, self.rect.y + 1, title_spans, max_width=room)
         count = f"{len(self.names)} pets"
-        canvas.draw_text(self.rect.right - 2 - display_width(count), self.rect.y + 1, count, muted)
+        right_spans: tuple[Span, ...] = (
+            Span("\u25cf ", Style(foreground=theme.accent_bright, background=surface, bold=True)),
+            Span(self.current, Style(foreground=theme.subtle, background=surface)),
+            Span(f" {SEPARATOR} ", Style(foreground=theme.muted, background=surface)),
+            Span(count, Style(foreground=theme.muted, background=surface)),
+        )
+        right_w = sum(display_width(span.text) for span in right_spans)
+        if title_w + 2 + right_w <= room:
+            canvas.draw_spans(self.rect.right - 2 - right_w, self.rect.y + 1, right_spans, max_width=right_w)
+        elif title_w + 2 + display_width(count) <= room:
+            canvas.draw_text(
+                self.rect.right - 2 - display_width(count),
+                self.rect.y + 1,
+                count,
+                Style(foreground=theme.muted, background=surface),
+            )
+        if self.rect.height >= 4:
+            draw_rule(canvas, theme, x, self.rect.y + 2, room, background=surface)
         boxed = self.rect.width >= MIN_WIDTH_FOR_BOX and self._view() >= BOX_HEIGHT
         list_right = self.rect.right - 2 - (BOX_WIDTH + 2 if boxed else 0)
         self._reveal()
         self._draw_list(canvas, x, list_right)
         if boxed:
             self._draw_stage(canvas, self.rect.right - 2 - BOX_WIDTH, self.rect.y + LIST_TOP)
-        canvas.draw_text(x, self.rect.bottom - 1, truncate(self.HINT, room), muted, max_width=room)
+        draw_key_footer(canvas, theme, x, self.rect.bottom - 1, room, self._FOOTER_CANDIDATES, background=surface)
 
     def _draw_list(self, canvas: Canvas, x: int, right: int) -> None:
         """Draw the visible rows: a marker, the colour chip, the name, a dot for the one out now, and its note."""
         theme = self.theme
         surface = theme.surface_alt
+        row_width = max(0, right - x)
         for offset in range(self._view()):
             index = self.top + offset
             if index >= len(self.names):
@@ -265,25 +292,36 @@ class PetPage(Widget):
             y = self.rect.y + LIST_TOP + offset
             name = self.names[index]
             marked = index == self.mark
-            style = Style(foreground=theme.text if marked else theme.muted, background=surface, bold=marked)
-            if marked:
-                canvas.draw_text(x, y, "\u25b8", Style(foreground=theme.accent, background=surface, bold=True))
             pet = self._pet(name)
             colours = pet.swatch(CHIP) if pet is not None else ()
+            tint = colours[0] if colours else theme.accent
+            row_bg = blend(surface, tint, 0.14) if marked else surface
+            if marked and row_width > 0:
+                canvas.fill(x, y, row_width, 1, Style(background=row_bg))
+            style = Style(foreground=theme.text if marked else theme.subtle, background=row_bg, bold=marked)
+            if marked:
+                canvas.draw_text(x, y, "\u25b8", Style(foreground=tint, background=row_bg, bold=True))
             for slot in range(CHIP):
                 # An unmarked row's chip is toned down towards the panel, so the marked one is the one in colour.
+                col = x + 2 + slot
+                if col >= right:
+                    break
                 colour = colours[slot] if slot < len(colours) else theme.muted
-                shown = colour if marked else blend(colour, surface, 0.45)
-                canvas.draw_text(x + 2 + slot, y, "\u25a0", Style(foreground=shown, background=surface))
+                shown = colour if marked else blend(colour, surface, 0.35)
+                canvas.draw_text(col, y, "\u25a0", Style(foreground=shown, background=row_bg))
             label = x + 2 + CHIP + 1
-            canvas.draw_text(label, y, truncate(name, NAME_WIDTH - 2), style, max_width=NAME_WIDTH - 2)
+            name_room = max(0, min(NAME_WIDTH - 2, right - label))
+            if name_room > 0:
+                canvas.draw_text(label, y, truncate(name, name_room), style, max_width=name_room)
             if name == self.current:
-                canvas.draw_text(
-                    label + min(display_width(name), NAME_WIDTH - 2) + 1,
-                    y,
-                    "\u25cf",
-                    Style(foreground=theme.accent, background=surface),
-                )
+                dot_x = label + min(display_width(name), name_room) + 1
+                if dot_x < right:
+                    canvas.draw_text(
+                        dot_x,
+                        y,
+                        "\u25cf",
+                        Style(foreground=theme.accent_bright, background=row_bg, bold=True),
+                    )
             start = label + NAME_WIDTH
             room = right - start
             if room >= 12:
@@ -291,7 +329,10 @@ class PetPage(Widget):
                     start,
                     y,
                     truncate(self.notes.get(name, ""), room),
-                    Style(foreground=blend(theme.muted, surface, 0.15), background=surface),
+                    Style(
+                        foreground=theme.subtle if marked else blend(theme.muted, surface, 0.15),
+                        background=row_bg,
+                    ),
                     max_width=room,
                 )
         edge = Style(foreground=theme.muted, background=surface)
@@ -306,13 +347,24 @@ class PetPage(Widget):
         return {IDLE: theme.muted, WORKING: theme.accent, GLAD: theme.warning}[pose]
 
     def _draw_stage(self, canvas: Canvas, x: int, y: int) -> None:
-        """Draw the marked pet on a stage tinted with its own colour, its name, and the mood it is in."""
+        """Draw the marked pet on a framed showcase stage tinted with its own colour."""
         theme = self.theme
         pet = self._pet(self.marked)
         tint = pet.swatch(1)[0] if pet is not None and pet.swatch(1) else theme.accent
         stage = blend(theme.surface_alt, tint, 0.16)
         floor = blend(theme.surface_alt, tint, 0.38)
+        frame_colour = blend(theme.border, tint, 0.55)
+        frame_style = Style(foreground=frame_colour, background=stage)
         canvas.fill(x, y, BOX_WIDTH, BOX_HEIGHT, Style(background=stage))
+        # Subtle rounded showcase frame painted over the tinted stage background.
+        inner_w = max(0, BOX_WIDTH - 2)
+        canvas.draw_text(x, y, "\u256d" + "\u2500" * inner_w + "\u256e", frame_style, max_width=BOX_WIDTH)
+        canvas.draw_text(
+            x, y + BOX_HEIGHT - 1, "\u2570" + "\u2500" * inner_w + "\u256f", frame_style, max_width=BOX_WIDTH
+        )
+        for row in range(y + 1, y + BOX_HEIGHT - 1):
+            canvas.draw_text(x, row, "\u2502", frame_style)
+            canvas.draw_text(x + BOX_WIDTH - 1, row, "\u2502", frame_style)
         step = self._step()
         self._drawn = step
         if pet is None:
@@ -327,14 +379,23 @@ class PetPage(Widget):
         pose, frame, word = SEQUENCE[step]
         floor_y = y + 1 + SPRITE_ROWS
         paint_sprite(canvas, pet.lines(pose, frame), x + (BOX_WIDTH - pet.width) // 2, floor_y - pet.height)
-        # The floor the pet stands on: one row of a deeper tint, as wide as the stage.
-        canvas.fill(x, floor_y, BOX_WIDTH, 1, Style(background=floor))
-        name_y = floor_y + 2
+        # The floor pedestal the pet stands on: a deeper tinted strip inside the showcase frame.
         canvas.draw_text(
-            x + (BOX_WIDTH - display_width(pet.name)) // 2,
+            x + 1,
+            floor_y,
+            "\u2581" * inner_w,
+            Style(foreground=blend(tint, theme.text, 0.25), background=floor),
+            max_width=inner_w,
+        )
+        name_y = floor_y + 1
+        title = truncate(f"\u00b7 {pet.name} \u00b7", inner_w)
+        title_x = max(x + 1, x + (BOX_WIDTH - display_width(title)) // 2)
+        canvas.draw_text(
+            title_x,
             name_y,
-            pet.name,
+            title,
             Style(foreground=theme.text, background=stage, bold=True),
+            max_width=inner_w,
         )
         # The three moods as a row of lit and unlit dots; the one the pet is in carries its colour and its word.
         parts = [(f"\u25cf {word}" if mood == pose else "\u25cb", mood) for mood, _ in MOODS]

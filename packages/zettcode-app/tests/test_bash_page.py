@@ -68,7 +68,7 @@ async def test_bash_opens_a_full_screen_page_over_the_conversation():
     text = harness.render().text
 
     assert page.rect.width == harness.width and page.rect.height == harness.height
-    assert "Shell (python)" in text and "enter run" in text
+    assert "Shell (python)" in text and "Enter run" in text
     assert harness.focused_widget() is page.input
 
 

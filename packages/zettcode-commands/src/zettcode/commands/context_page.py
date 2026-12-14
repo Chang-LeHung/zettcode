@@ -10,13 +10,14 @@ from time import monotonic
 from zettcode.app.ui.widgets.effort_page import heat_colour
 from zettcode.presenters.labels import compact_path
 from zettcode.sdk.types import ContextReport
-from zettcode.tui import SEPARATOR, KeyEvent, MouseAction, MouseEvent, Style, Widget
-from zettcode.tui.render import blend, display_width
+from zettcode.tui import KeyEvent, MouseAction, MouseEvent, Style, Widget
+from zettcode.tui.render import blend, display_width, relative_luminance
+from zettcode.tui.widgets.chrome import KeyHint, accent_ink, draw_key_footer, draw_rule
 
 from . import context_charts as charts
 
-#: Rows above the blank line that separates the header from the body: a blank, the title, the directory the
-#: session works in, and the file it is stored in.
+#: Rows above the horizontal rule that separates the header from the body: a blank, the title, the directory
+#: the session works in, and the file it is stored in.
 HEAD_ROWS = 4
 
 #: Columns a path's label takes before the path, so the two paths line up.
@@ -302,58 +303,143 @@ class ContextPage(Widget):
     def style_of(self, role: str) -> Style:
         """Return how a role is painted in the active theme.
 
-        Each source has a colour of its own, taken from the hues the theme already gives the tool
-        families, so every palette has seven that are told apart without this page asking for any.
+        Each source receives a distinct, vibrant, surface-adapted colour so the stacked bar and
+        breakdown table read clearly on both dark and light palettes.
         """
         theme = self.theme
         page = theme.surface_alt
-        tools = theme.tools
+        lum = relative_luminance(page)
+        dark = lum is None or lum < 0.5
+        palette = (
+            ("#a78bfa", "#22d3ee", "#fbbf24", "#34d399", "#fb923c", "#f472b6", "#60a5fa")
+            if dark
+            else ("#7c3aed", "#0891b2", "#d97706", "#059669", "#ea580c", "#db2777", "#2563eb")
+        )
         colours = {
             "text": theme.text,
             "heading": theme.text,
+            "value": theme.text,
+            "subtle": theme.subtle,
             "muted": theme.muted,
+            "accent": theme.accent_bright,
+            "mark": theme.warning,
             "track": blend(page, theme.text, 0.18),
             "gauge_calm": theme.accent,
             "gauge_warm": theme.warning,
             "gauge_hot": theme.error,
-            "source0": tools.read,
-            "source1": tools.subagent,
-            "source2": tools.message,
-            "source3": theme.accent,
-            "source4": tools.write,
-            "source5": theme.warning,
-            "source6": theme.subtle,
+            "source0": palette[0],
+            "source1": palette[1],
+            "source2": palette[2],
+            "source3": palette[3],
+            "source4": palette[4],
+            "source5": palette[5],
+            "source6": palette[6],
         }
-        return Style(foreground=colours.get(role, theme.text), background=page, bold=role == "heading")
+        if role.endswith("_share") and role[:-6] in colours:
+            return Style(foreground=colours[role[:-6]], background=page)
+        return Style(foreground=colours.get(role, theme.text), background=page, bold=role in ("heading", "value"))
 
     def render(self, canvas) -> None:
-        """Fill the page, then draw the title, the two paths, the body, and the footer."""
+        """Fill the page, then draw the title, paths, rule, body, control slider, and key footer."""
         if self.rect.empty:
             return
         theme = self.theme
+        surface = theme.surface_alt
         rect = self.rect
-        canvas.fill(rect.x, rect.y, rect.width, rect.height, Style(background=theme.surface_alt))
+        canvas.fill(rect.x, rect.y, rect.width, rect.height, Style(background=surface))
+        x = rect.x + 2
         room = max(0, rect.width - 4)
-        used = canvas.draw_text(rect.x + 2, rect.y + 1, "Context", self.style_of("heading"), max_width=room)
+
+        # Header row: Context + model name on the left, semantic usage-percentage pill on the right.
+        used = canvas.draw_text(x, rect.y + 1, "Context", self.style_of("heading"), max_width=room)
+        pill_width = 0
+        if self.report.window > 0:
+            pct = 100.0 * self.report.used / self.report.window
+            pill_bg = theme.error if pct >= 85 else theme.warning if pct >= 65 else theme.accent
+            pill_text = f" {pct:.1f}% full "
+            pill_width = display_width(pill_text)
+            if used + 2 + pill_width <= room:
+                canvas.draw_text(
+                    x + room - pill_width,
+                    rect.y + 1,
+                    pill_text,
+                    Style(foreground=accent_ink(theme, pill_bg), background=pill_bg, bold=True),
+                    max_width=pill_width,
+                )
+            else:
+                pill_width = 0
         if self.model:
-            canvas.draw_text(
-                rect.x + 2 + used + 2, rect.y + 1, self.model, self.style_of("muted"), max_width=max(0, room - used - 2)
-            )
-        self._draw_path(canvas, rect.x + 2, rect.y + 2, "Workspace", self.workspace, room)
-        self._draw_path(canvas, rect.x + 2, rect.y + 3, "Session", self.path, room)
+            model_room = max(0, room - used - 2 - (pill_width + 2 if pill_width else 0))
+            if model_room > 0:
+                canvas.draw_text(
+                    x + used + 2,
+                    rect.y + 1,
+                    self.model,
+                    Style(foreground=theme.subtle, background=surface),
+                    max_width=model_room,
+                )
+
+        self._draw_path(canvas, x, rect.y + 2, "Workspace", self.workspace, room)
+        self._draw_path(canvas, x, rect.y + 3, "Session", self.path, room)
+        rule_y = rect.y + HEAD_ROWS
+        if rule_y < rect.bottom - 1:
+            draw_rule(canvas, theme, x, rule_y, room, background=surface)
+
         body = self.lines(room)
-        top = rect.y + HEAD_ROWS + 1
+        top = rule_y + 1
         control = self.adjustable
-        self._body_rows = max(0, rect.bottom - 2 - top - (1 if control else 0))
+        footer_y = rect.bottom - 1
+        control_y = footer_y - 1 if control else footer_y
+        bottom_rule_y = control_y - 1
+        has_bottom_rule = bottom_rule_y > top + 2
+        body_end = bottom_rule_y if has_bottom_rule else control_y
+        self._body_rows = max(0, body_end - top)
         self.offset = min(self.offset, max(0, len(body) - self._body_rows))
         for row, line in enumerate(body[self.offset : self.offset + self._body_rows]):
-            self._draw(canvas, rect.x + 2, top + row, line, room)
-        keys = "\u2191\u2193 scroll" if len(body) > self._body_rows else ""
+            self._draw(canvas, x, top + row, line, room)
+        if has_bottom_rule:
+            draw_rule(canvas, theme, x, bottom_rule_y, room, background=surface)
+            if len(body) > self._body_rows:
+                shown_end = min(len(body), self.offset + self._body_rows)
+                pos_tag = f" {self.offset + 1}-{shown_end}/{len(body)} "
+                tag_w = display_width(pos_tag)
+                if tag_w < room:
+                    canvas.draw_text(
+                        x + room - tag_w,
+                        bottom_rule_y,
+                        pos_tag,
+                        Style(foreground=theme.muted, background=surface),
+                        max_width=tag_w,
+                    )
         if control:
-            self._draw_control(canvas, rect.x + 2, rect.bottom - 2, room)
-            keys = f" {SEPARATOR} ".join(part for part in (keys, "\u2190 \u2192 compress at", "enter apply") if part)
-        hint = f" {SEPARATOR} ".join(part for part in (keys, "esc back") if part)
-        canvas.draw_text(rect.x + 2, rect.bottom - 1, hint, self.style_of("muted"), max_width=room)
+            self._draw_control(canvas, x, control_y, room)
+        draw_key_footer(
+            canvas,
+            theme,
+            x,
+            footer_y,
+            room,
+            self._footer_candidates(scrollable=len(body) > self._body_rows, control=control),
+            background=surface,
+        )
+
+    @staticmethod
+    def _footer_candidates(*, scrollable: bool, control: bool) -> tuple[tuple[KeyHint, ...], ...]:
+        full: list[KeyHint] = []
+        if scrollable:
+            full.append(("\u2191\u2193", "scroll"))
+        if control:
+            full.append(("\u2190 \u2192", "compress at"))
+            full.append(("Enter", "apply"))
+        full.append(("Esc", "back"))
+        medium: list[KeyHint] = []
+        if control:
+            medium.append(("\u2190 \u2192", "compress"))
+            medium.append(("Enter", "apply"))
+        elif scrollable:
+            medium.append(("\u2191\u2193", "scroll"))
+        medium.append(("Esc", "back"))
+        return (tuple(full), tuple(medium), (("Esc", "back"),))
 
     def _draw_path(self, canvas, x: int, y: int, label: str, path: PurePath | None, room: int) -> None:
         """Draw one labelled path, keeping its end, which is the part that names the directory or the file.
@@ -363,15 +449,25 @@ class ContextPage(Widget):
         """
         if path is None:
             return
+        surface = self.theme.surface_alt
         if room < PATH_LABEL + PATH_LEAST:
             canvas.draw_text(x, y, compact_path(path, limit=max(1, room)), self.style_of("muted"), max_width=room)
             return
-        canvas.draw_text(x, y, label, self.style_of("heading"), max_width=PATH_LABEL - 1)
+        canvas.draw_text(
+            x,
+            y,
+            label,
+            Style(
+                foreground=self.theme.accent_bright if label == "Workspace" else self.theme.tools.read,
+                background=surface,
+            ),
+            max_width=PATH_LABEL - 1,
+        )
         canvas.draw_text(
             x + PATH_LABEL,
             y,
             compact_path(path, limit=room - PATH_LABEL),
-            self.style_of("muted"),
+            Style(foreground=self.theme.subtle, background=surface),
             max_width=room - PATH_LABEL,
         )
 

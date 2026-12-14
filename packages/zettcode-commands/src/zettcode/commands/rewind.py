@@ -6,12 +6,12 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from datetime import datetime, timezone
 
-from zettcode.app.ui.widgets.chrome import KeyHint, draw_key_footer, draw_rule
 from zettcode.app.ui.widgets.sessions_page import NONE, format_ago
 from zettcode.plugin_api.commands import CommandHost
 from zettcode.sdk.session import NodeCursor, NodePage, Session, TreeNode
 from zettcode.tui import SEPARATOR, AnyEvent, Canvas, Host, KeyEvent, ListItem, ListPage, Rect, Style, Theme
 from zettcode.tui.render import display_width, truncate
+from zettcode.tui.widgets.chrome import KeyHint, draw_key_footer, draw_rule
 from zettcode.tui.widgets.list import Part
 
 
@@ -62,6 +62,7 @@ class RewindPage(ListPage):
         self._load_task: asyncio.Task[None] | None = None
         self._closed = False
         self._fill_paused = False
+        self._load_error: str | None = None
         self._latest_id = next((node.id for node in reversed(nodes) if is_rewind_prompt(node)), None)
         self._nodes = [node for node in nodes if is_rewind_prompt(node)]
         items = self._items(self._nodes)
@@ -96,7 +97,7 @@ class RewindPage(ListPage):
             age_padded = " " * (age_w - display_width(age)) + age
             stamp = node.created_at.astimezone().strftime("%Y-%m-%d %H:%M") if show_stamp and node.created_at else ""
             meta = f"{stamp}  " if stamp else ""
-            badge = "latest  " if is_latest else ""
+            badge = "\u25cf latest  " if is_latest else ""
             description = f"{meta}{badge}{preview}"
 
             def parts(
@@ -119,8 +120,8 @@ class RewindPage(ListPage):
     def _footer_candidates(self) -> list[list[KeyHint]]:
         if self._load_task is not None:
             return [[("", "Loading earlier messages\u2026"), ("Esc", "cancel")]]
-        if self.footer and self.footer.startswith("Earlier messages unavailable"):
-            return [[("", self.footer)]]
+        if self._load_error is not None:
+            return [[("", self._load_error)]]
         if self.list.selected < 0:
             if self._cursor is not None:
                 return [[("\u2191", "load older"), ("Esc", "cancel")]]
@@ -134,23 +135,28 @@ class RewindPage(ListPage):
         if self.rect.empty:
             return
         theme = self.theme
+        surface = theme.surface_alt
         rect = self.rect
-        canvas.fill(rect.x, rect.y, rect.width, rect.height, Style(background=theme.surface_alt))
+        canvas.fill(rect.x, rect.y, rect.width, rect.height, Style(background=surface))
         x, room = rect.x + 2, max(0, rect.width - 4)
-        title_style = Style(foreground=theme.text, background=theme.surface_alt, bold=True)
-        sub_style = Style(foreground=theme.muted, background=theme.surface_alt)
+        title_style = Style(foreground=theme.text, background=surface, bold=True)
+        sub_style = Style(foreground=theme.subtle, background=surface)
+        muted_style = Style(foreground=theme.muted, background=surface)
         if rect.height > 2:
             canvas.draw_text(x, rect.y + 1, self.title, title_style, max_width=room)
             suffix = "+" if self._cursor is not None else ""
             count = f"{len(self._nodes)}{suffix} {'prompt' if len(self._nodes) == 1 and not suffix else 'prompts'}"
             if display_width(self.title) + 2 + display_width(count) <= room:
-                canvas.draw_text(x + room - display_width(count), rect.y + 1, count, sub_style)
+                canvas.draw_text(x + room - display_width(count), rect.y + 1, count, muted_style)
         if rect.height > 3 and self.subtitle:
             canvas.draw_text(x, rect.y + 2, truncate(self.subtitle, room), sub_style, max_width=room)
         if self.list.rect.height > 0:
-            draw_rule(canvas, theme, x, rect.y + 3, room)
+            draw_rule(canvas, theme, x, rect.y + 3, room, background=surface)
             self.list.render(canvas)
-        draw_key_footer(canvas, theme, x, rect.bottom - 1, room, self._footer_candidates())
+        footer_y = rect.bottom - 1
+        if rect.height >= 7 and footer_y - 1 > rect.y + 3:
+            draw_rule(canvas, theme, x, footer_y - 1, room, background=surface)
+        draw_key_footer(canvas, theme, x, footer_y, room, self._footer_candidates(), background=surface)
 
     @property
     def list_width(self) -> int:
@@ -174,6 +180,7 @@ class RewindPage(ListPage):
         return super().capture_event(event, host)
 
     async def _earlier(self, cursor: NodeCursor) -> None:
+        self._load_error = None
         self.footer = "Loading earlier messages…"
         self.invalidate()
         try:
@@ -192,12 +199,14 @@ class RewindPage(ListPage):
             if selected < 0 and self.list.selected >= 0:
                 self.list.top = max(0, self.list.selected - max(1, self.list.rect.height) + 1)
             self._cursor = page.cursor
+            self._load_error = None
             self.footer = self._hint()
         except asyncio.CancelledError:
             raise
         except Exception as error:  # noqa: BLE001 - preserve existing choices and allow retry
             self._fill_paused = True
-            self.footer = f"Earlier messages unavailable: {error}; ↑ retry, esc cancel"
+            self._load_error = f"Earlier messages unavailable: {error}; ↑ retry, esc cancel"
+            self.footer = self._load_error
         finally:
             self._load_task = None
             if not self._closed:
@@ -222,7 +231,8 @@ class RewindPage(ListPage):
     def layout(self, rect: Rect) -> None:
         old_width = self.list.rect.width
         super().layout(rect)
-        self.list.layout(Rect(rect.x + 2, rect.y + 4, max(0, rect.width - 4), max(0, rect.height - 5)))
+        bottom_chrome = 2 if rect.height >= 7 else 1
+        self.list.layout(Rect(rect.x + 2, rect.y + 4, max(0, rect.width - 4), max(0, rect.height - 4 - bottom_chrome)))
         if old_width != self.list.rect.width:
             selected, top = self.list.selected, self.list.top
             self.list.set_items(self._items(self._nodes))

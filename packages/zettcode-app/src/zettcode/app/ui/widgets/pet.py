@@ -6,7 +6,8 @@ from collections.abc import Callable
 from time import monotonic
 
 from zettcode.plugin_api.pets import GLAD, IDLE, WORKING, Pet
-from zettcode.tui import Canvas, Host, MouseAction, MouseEvent, Rect, TextLine, Widget
+from zettcode.tui import Canvas, Host, MouseAction, MouseEvent, Rect, Style, TextLine, Widget
+from zettcode.tui.render import relative_luminance
 
 #: Columns left between the pet and the right edge of its ground at its resting place, the margin the
 #: header, the status line and the composer keep.
@@ -183,6 +184,30 @@ class PetView(Widget):
             return
         self._drawn = self._picture()
         paint_sprite(canvas, self.pet.lines(*self._drawn), self.rect.x, self.rect.y)
+        self._draw_pat_hearts(canvas)
+
+    def _draw_pat_hearts(self, canvas: Canvas) -> None:
+        """Float playful heart/sparkle accents above the pet while it is pleased from a pat."""
+        if self._glad_since is None or (self.app is not None and self.app.reduced_motion):
+            return
+        area = self._area()
+        above_y = self.rect.y - 1
+        if above_y < area.y:
+            return
+        elapsed = max(0.0, self._now() - self._glad_since)
+        phase = int(elapsed / (FRAME_SECONDS * 0.5)) % 2
+        lum = relative_luminance(self.theme.surface)
+        dark = lum is None or lum < 0.5
+        heart_colour = "#f472b6" if dark else "#db2777"
+        spark_colour = "#fbbf24" if dark else "#d97706"
+        center = self.rect.x + self.rect.width // 2
+        left_x = max(area.x, center - 2 + phase)
+        right_x = min(area.right - 1, center + 2 - phase)
+        canvas.set_cell(center, above_y, "\u2665", Style(foreground=heart_colour, bold=True))
+        if left_x != center:
+            canvas.set_cell(left_x, above_y, "\u2726" if phase == 0 else "\u2727", Style(foreground=spark_colour))
+        if right_x != center and right_x != left_x:
+            canvas.set_cell(right_x, above_y, "\u2727" if phase == 0 else "\u2726", Style(foreground=spark_colour))
 
     def handle(self, event, host: Host) -> bool:
         """Take hold on a press, follow the pointer while it is held, and pat the pet if it never moved."""

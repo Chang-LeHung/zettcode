@@ -85,11 +85,11 @@ def test_rewind_user_rows_prefix_relative_message_age_for_every_branch(active, a
     panel = RewindPage([node], on_select=lambda _: None, on_cancel=lambda: None, now=NOW)
 
     item = panel.list.items[0]
-    assert item.label.strip() == age and item.description == "latest  some text"
+    assert item.label.strip() == age and item.description == "\u25cf latest  some text"
     panel.layout(Rect(0, 0, 100, 10))
     stamp = "" if node.created_at is None else node.created_at.astimezone().strftime("%Y-%m-%d %H:%M") + "  "
     assert panel.list.items[0].label.strip() == age
-    assert panel.list.items[0].description == f"{stamp}latest  some text"
+    assert panel.list.items[0].description == f"{stamp}\u25cf latest  some text"
     assert not item.disabled
 
 
@@ -98,7 +98,7 @@ def test_rewind_missing_timestamp_from_legacy_constructor_is_not_just_now():
     panel = RewindPage([node], on_select=lambda _: None, on_cancel=lambda: None, now=NOW)
 
     assert panel.list.items[0].label.strip() == NONE
-    assert panel.list.items[0].description == "latest  hello"
+    assert panel.list.items[0].description == "\u25cf latest  hello"
 
 
 def test_rewind_relative_times_survive_long_previews_in_a_narrow_terminal():
@@ -536,7 +536,7 @@ def _hues(row: int, width: int = 110) -> dict[str, str | None]:
 
 
 def test_each_figure_column_has_its_own_colour_and_its_heading_is_a_dimmer_shade_of_it():
-    heading, first = _hues(5), _hues(6)
+    heading, first = _hues(5), _hues(7)
 
     assert first["12.3K"] == DARK.accent
     assert first["1.23K"] == DARK.warning
@@ -547,7 +547,7 @@ def test_each_figure_column_has_its_own_colour_and_its_heading_is_a_dimmer_shade
 
 
 def test_the_cached_column_is_dimmer_the_less_the_cache_did():
-    high, low = _hues(6)["87.00%"], _hues(7)["0.00%"]
+    high, low = _hues(7)["87.00%"], _hues(8)["0.00%"]
 
     assert high != low, "87% and 0% must not read as the same colour"
 
@@ -556,7 +556,7 @@ def test_the_panel_draws_its_heading_its_rows_and_the_hint():
     text = render_block(page(), width=110, height=10, theme=DARK)
 
     assert "Sessions" in text and "Updated" in text and "Cached" in text
-    assert "Fix the parser crash" in text and "12.3K" in text and "enter open" in text
+    assert "Fix the parser crash" in text and "12.3K" in text and "Enter open" in text
 
 
 def test_enter_commits_the_highlighted_sessions_whole_id_and_escape_gives_the_panel_up():
@@ -662,14 +662,14 @@ def test_the_panel_shows_the_box_and_says_that_escape_clears_it_while_searching(
     empty = render_block(page(), width=110, height=16, theme=DARK)
 
     assert "search by title or id" in empty
-    assert "type to search" in empty and "esc back" in empty
+    assert "Type search" in empty and "Esc back" in empty
 
     searching_panel = page()
     typed(searching_panel, "fix")
     searching = render_block(searching_panel, width=110, height=16, theme=DARK)
 
     assert "\u2502 fix" in searching
-    assert "esc clear" in searching and "esc back" not in searching
+    assert "Esc clear" in searching and "Esc back" not in searching
 
 
 def test_the_search_field_is_a_rounded_box_with_its_label_and_a_caret_where_the_keyboard_is():
@@ -737,29 +737,29 @@ def test_a_box_with_no_room_for_its_middle_is_not_drawn_outside_itself():
 
 def test_a_page_too_short_for_the_heading_keeps_the_keys_and_does_not_overlap_them():
     shortest = render_block(page(), width=60, height=5, theme=DARK)
-    assert "Sessions" in shortest and "esc back" in shortest
+    assert "Sessions" in shortest and "Esc back" in shortest
     assert "\u256d" not in shortest, "the box gives way to the keys rather than being painted over"
 
     short = render_block(page(), width=60, height=6, theme=DARK)
     assert "\u256d" in short and "Updated" not in short
-    assert "esc back" in short
+    assert "Esc back" in short
 
     taller = render_block(page(), width=60, height=7, theme=DARK)
     assert "Updated" in taller
-    assert "esc back" in taller
+    assert "Esc back" in taller
 
 
 def test_the_no_match_line_appears_only_when_its_row_is_above_the_keys():
     panel = page()
     typed(panel, "nothing here")
 
-    tight = render_block(panel, width=60, height=7, theme=DARK)
-    assert "No session matches" not in tight and "esc clear" in tight
+    tight = render_block(panel, width=60, height=8, theme=DARK)
+    assert "No session matches" not in tight and "Esc clear" in tight
 
     roomy_panel = page()
     typed(roomy_panel, "nothing here")
-    roomy = render_block(roomy_panel, width=60, height=8, theme=DARK)
-    assert "No session matches" in roomy and "esc clear" in roomy
+    roomy = render_block(roomy_panel, width=60, height=9, theme=DARK)
+    assert "No session matches" in roomy and "Esc clear" in roomy
 
 
 def test_an_arrow_key_in_the_box_without_a_host_is_consumed_and_changes_nothing():

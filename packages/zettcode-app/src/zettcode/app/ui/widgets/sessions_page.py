@@ -27,6 +27,7 @@ from zettcode.tui import (
 )
 from zettcode.tui.render import blend, display_width
 from zettcode.tui.render.text import truncate
+from zettcode.tui.widgets.chrome import EMPTY_VALUE, KeyHint, draw_key_footer, draw_rule
 from zettcode.tui.widgets.list import Part, draw_parts
 from zettcode.wording import UNTITLED_SESSION
 
@@ -41,7 +42,7 @@ GAP = 2
 MIN_TITLE = 18
 
 #: What a figure reads as when the session has none: a subagent's, or one the totals could not be read for.
-NONE = "\u2014"
+NONE = EMPTY_VALUE
 
 #: How much of its column's colour a heading takes, over the muted text colour.
 HEADING_SHARE = 0.6
@@ -52,8 +53,8 @@ CACHE_FLOOR = 0.4
 #: The width the panel is built for before it has been laid out, so a page painted without a layout is complete.
 DEFAULT_WIDTH = 120
 
-#: Rows the page spends above the first session: the top margin, the title, the box, and the heading.
-HEADER_ROWS = 2 + BOX_ROWS + 1
+#: Rows the page spends above the first session: top pad, title, search box, column heading, and rule.
+HEADER_ROWS = 2 + BOX_ROWS + 2
 
 #: What the search box says before anything is typed into it.
 SEARCH_HINT = "search by title or id"
@@ -61,6 +62,16 @@ SEARCH_HINT = "search by title or id"
 #: The keys line while nothing is typed; once a search narrows the list, Escape has a job before it can close.
 KEYS = f"type to search {SEPARATOR} enter open {SEPARATOR} esc back"
 SEARCHING_KEYS = f"enter open {SEPARATOR} esc clear"
+
+_IDLE_FOOTER: tuple[tuple[KeyHint, ...], ...] = (
+    (("Type", "search"), ("\u2191 \u2193", "move"), ("Enter", "open"), ("Esc", "back")),
+    (("Type", "search"), ("Enter", "open"), ("Esc", "back")),
+    (("Enter", "open"), ("Esc", "back")),
+)
+_SEARCHING_FOOTER: tuple[tuple[KeyHint, ...], ...] = (
+    (("\u2191 \u2193", "move"), ("Enter", "open"), ("Esc", "clear")),
+    (("Enter", "open"), ("Esc", "clear")),
+)
 
 
 def format_ago(moment: datetime, *, now: datetime | None = None) -> str:
@@ -420,37 +431,62 @@ class SessionsPage(ListPage):
             self.list.set_items(items)
             self.list.select(selected, notify=False)
         Widget.layout(self, rect)
-        rows = max(0, rect.height - HEADER_ROWS - 2)
+        bottom_chrome = 2 if rect.height >= HEADER_ROWS + 4 else 1
+        rows = max(0, rect.height - HEADER_ROWS - bottom_chrome)
         self.list.layout(Rect(rect.x + 2, rect.y + HEADER_ROWS, max(0, rect.width - 4), rows))
 
     def render(self, canvas: Canvas) -> None:
-        """Fill the page, then draw what fits of the title, box, heading, rows, and keys.
-
-        The footer keeps the bottom row. On a page too short for the rest, the title, the box, the heading and the
-        line that says nothing matched are drawn only while their own rows are above it, so none is painted over
-        the keys.
-        """
+        """Fill the page, then draw what fits of the title, count, box, heading, rule, rows, and keys."""
         if self.rect.empty:
             return
         theme = self.theme
-        canvas.fill(self.rect.x, self.rect.y, self.rect.width, self.rect.height, Style(background=theme.surface_alt))
+        surface = theme.surface_alt
+        canvas.fill(self.rect.x, self.rect.y, self.rect.width, self.rect.height, Style(background=surface))
         room = max(0, self.rect.width - 4)
         x = self.rect.x + 2
-        heading = Style(foreground=theme.text, background=theme.surface_alt, bold=True)
-        hint = Style(foreground=theme.muted, background=theme.surface_alt)
+        heading = Style(foreground=theme.text, background=surface, bold=True)
+        hint = Style(foreground=theme.muted, background=surface)
         bottom = self.rect.bottom - 1
         if self.rect.y + 1 < bottom:
             canvas.draw_text(x, self.rect.y + 1, self.title, heading, max_width=room)
+            total = len(self._sessions)
+            shown = len(self._visible)
+            if self._query:
+                count_text = f"{shown} of {total}"
+                count_style = Style(
+                    foreground=theme.accent_bright if shown else theme.warning,
+                    background=surface,
+                    bold=True,
+                )
+            else:
+                count_text = f"{total} {'session' if total == 1 else 'sessions'}"
+                count_style = hint
+            count_w = display_width(count_text)
+            if display_width(self.title) + 2 + count_w <= room:
+                canvas.draw_text(x + room - count_w, self.rect.y + 1, count_text, count_style, max_width=count_w)
         if self.rect.y + 2 + BOX_ROWS - 1 < bottom:
             self._paint_search(canvas, x, self.rect.y + 2, room)
         heading_y = self.rect.y + 2 + BOX_ROWS
         if heading_y < bottom:
             draw_parts(canvas, x, heading_y, self._heading_parts(theme), hint, max_width=room)
+        rule_y = heading_y + 1
+        if rule_y < bottom:
+            draw_rule(canvas, theme, x, rule_y, room, background=surface)
         if self.list.items:
             self.list.render(canvas)
-        elif self._query and heading_y + 1 < bottom:
-            canvas.draw_text(x, heading_y + 1, self._no_match(), hint, max_width=room)
-        canvas.draw_text(x, bottom, self.footer, hint, max_width=room)
+        elif self._query and rule_y + 1 < bottom:
+            canvas.draw_text(x, rule_y + 1, self._no_match(), hint, max_width=room)
+        if self.rect.height >= HEADER_ROWS + 4 and bottom - 1 > rule_y:
+            draw_rule(canvas, theme, x, bottom - 1, room, background=surface)
+        draw_key_footer(
+            canvas,
+            theme,
+            x,
+            bottom,
+            room,
+            _SEARCHING_FOOTER if self._query else _IDLE_FOOTER,
+            background=surface,
+        )
 
     def _paint_search(self, canvas: Canvas, x: int, y: int, room: int) -> None:
         """Draw the rounded box, its label, and the query — or what the box is for while it is empty.

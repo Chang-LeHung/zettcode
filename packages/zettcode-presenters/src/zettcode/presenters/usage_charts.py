@@ -12,6 +12,7 @@ drawing code, not app widget internals.
 
 from __future__ import annotations
 
+import math
 from collections.abc import Sequence
 from datetime import date, datetime, timedelta
 from typing import TYPE_CHECKING
@@ -70,25 +71,28 @@ def compact(count: int) -> str:
     return f"{value:.{digits}f}{UNITS[index]}"
 
 
-def bar(value: int, maximum: int, width: int, *, curve: float = 1.0) -> str:
+def bar(value: int, maximum: int, width: int, *, curve: float = 1.0, log_scale: bool = False) -> str:
     """Return the filled part of a bar ``width`` cells wide: whole blocks and one partial.
 
     A value that is above zero draws at least an eighth of a cell, so a small share is
     still seen next to a large one instead of vanishing into the track. ``curve`` raises the
-    share to a power: ``0.5`` is a square-root scale, which keeps a list readable when one
-    row is a thousand times the others.
+    share to a power; ``log_scale`` maps values through ``log1p`` before ``curve`` so a list
+    spanning orders of magnitude (e.g. 100K to 2B) stays visually legible.
     """
     if width <= 0 or maximum <= 0 or value <= 0:
         return ""
-    share = min(1.0, value / maximum) ** curve
+    if log_scale:
+        share = min(1.0, math.log1p(value) / math.log1p(maximum)) ** curve
+    else:
+        share = min(1.0, value / maximum) ** curve
     eighths = max(1, min(width * 8, round(share * width * 8)))
     whole, part = divmod(eighths, 8)
     return EIGHTHS[8] * whole + (EIGHTHS[part] if part else "")
 
 
-def meter(value: int, maximum: int, width: int, role: str, *, curve: float = 1.0) -> Line:
+def meter(value: int, maximum: int, width: int, role: str, *, curve: float = 1.0, log_scale: bool = False) -> Line:
     """Return a bar and the empty track after it, so every bar is the same width."""
-    filled = bar(value, maximum, width, curve=curve)
+    filled = bar(value, maximum, width, curve=curve, log_scale=log_scale)
     track = max(0, width - display_width(filled))
     return [(filled, role), (BAR_EMPTY * track, "track")]
 
@@ -106,15 +110,16 @@ def percent(share: float | None) -> str:
 
 
 def summary(ledger: WorkspaceUsage) -> Line:
-    """Return the one line that totals the workspace."""
+    """Return the one line that totals the workspace with rich semantic accents."""
     total = ledger.total
     return [
+        ("\u25c6 ", "accent"),
         ("All models", "heading"),
-        (f"   {compact(total.total_tokens)} tokens", "text"),
-        (f"   in {compact(total.input_tokens)}", "input"),
-        (f"   out {compact(total.output_tokens)}", "output"),
-        (f"   cached {percent(total.cache_share)}", "muted"),
-        (f"   {total.requests:,} requests \u00b7 {len(ledger.sessions)} sessions", "muted"),
+        (f"  {compact(total.total_tokens)} tokens", "value"),
+        (f"  \u2191 in {compact(total.input_tokens)}", "input"),
+        (f"  \u2193 out {compact(total.output_tokens)}", "output"),
+        (f"  \u26a1 cached {percent(total.cache_share)}", "cached"),
+        (f"  {total.requests:,} requests \u00b7 {len(ledger.sessions)} sessions", "subtle"),
     ]
 
 
@@ -132,32 +137,41 @@ def models_tab(ledger: WorkspaceUsage, width: int) -> tuple[list[Line], list[Lin
     ranked = sorted(
         ((entry.model, entry.tokens) for entry in ledger.models), key=lambda item: (-item[1].total_tokens, item[0])
     )
+    grand_total = sum(tally.total_tokens for _, tally in ranked)
     most_in = max(tally.input_tokens for _, tally in ranked)
     most_out = max(tally.output_tokens for _, tally in ranked)
     track = max(8, min(48, width - 36))
     body: list[Line] = [
         [("Bars compare each model with the largest one, input and output on their own scales.", "muted")]
     ]
-    for name, tally in ranked:
+    for rank, (name, tally) in enumerate(ranked, start=1):
         body.append([])
+        share_str = f"  {tally.total_tokens / grand_total * 100:.1f}%" if grand_total > 0 else ""
+        rank_role = "rank_top" if rank == 1 else "accent" if rank == 2 else "muted"
         body.append(
             [
-                (truncate(name, max(8, width - 32)), "heading"),
-                (f"   {compact(tally.total_tokens)} tokens \u00b7 {tally.requests:,} requests", "muted"),
+                (f"#{rank} ", rank_role),
+                (truncate(name, max(8, width - 36)), "heading"),
+                (f"   {compact(tally.total_tokens)} tokens", "value"),
+                (f" \u00b7 {tally.requests:,} requests", "muted"),
+                (share_str, "accent" if rank == 1 else "subtle"),
             ]
         )
         body.append(
-            [("  input   ", "muted"), *meter(tally.input_tokens, most_in, track, "input")]
+            [("  input   ", "input_label"), *meter(tally.input_tokens, most_in, track, "input")]
             + [
                 (f"  {compact(tally.input_tokens):>6}", "text"),
-                (f"  {percent(tally.cache_share)} cached", "muted"),
+                (f"  {percent(tally.cache_share)} cached", "cached" if tally.cache_share else "muted"),
             ]
         )
         body.append(
-            [("  output  ", "muted"), *meter(tally.output_tokens, most_out, track, "output")]
+            [("  output  ", "output_label"), *meter(tally.output_tokens, most_out, track, "output")]
             + [
                 (f"  {compact(tally.output_tokens):>6}", "text"),
-                (f"  {compact(tally.reasoning_tokens)} reasoning", "muted"),
+                (
+                    f"  {compact(tally.reasoning_tokens)} reasoning",
+                    "reasoning" if tally.reasoning_tokens > 0 else "muted",
+                ),
             ]
         )
     return head, body
@@ -179,19 +193,25 @@ def sessions_tab(ledger: WorkspaceUsage, width: int) -> tuple[list[Line], list[L
     track, title_room = session_columns(width)
     stamp, count = stamp_columns(width)
     column = track + 1 + NUMBER if track else NUMBER
-    heading = (fit("Began", stamp) + "  " if count == 2 else "") + fit("Updated", stamp) + "  "
-    heading += f"{fit('Title', title_room)}  "
-    for name in ("Input", "Output"):
-        heading += fit(name, column, right=not track) + "  "
+    heading_line: Line = []
+    if count == 2:
+        heading_line.append((fit("Began", stamp) + "  ", "muted"))
+    heading_line.append((fit("Updated", stamp) + "  ", "muted"))
+    heading_line.append((f"{fit('Title', title_room)}  ", "subtle"))
+    heading_line.append((fit("Input", column, right=not track) + "  ", "input_label"))
+    heading_line.append((fit("Output", column, right=not track) + "  ", "output_label"))
     share = shows_share(width)
     if share:
-        heading += fit("Cached", cache_column(track), right=not track) + "  "
-    head.append([(heading.rstrip(), "muted")])
+        heading_line.append((fit("Cached", cache_column(track), right=not track), "cached_label"))
+    else:
+        text, role = heading_line[-1]
+        heading_line[-1] = (text.rstrip(), role)
+    head.append(heading_line)
     if track:
         head.append(
             [
                 (
-                    "Token bars: square-root scale against the busiest session. Cached bar: 0–100%, full is all of it.",
+                    "Token bars: log scale against the busiest session. Cached bar: 0–100%, full is all of it.",
                     "muted",
                 )
             ]
@@ -241,12 +261,17 @@ def shows_share(width: int) -> bool:
     return width - (prefix + 2 + 2 * (NUMBER + 2) + SHARE + 2) >= 10
 
 
+#: Cap the title column on very wide terminals so the figures never drift far across the screen.
+MAX_TITLE = 48
+
+
 def session_columns(width: int) -> tuple[int, int]:
     """Return the width of a session's bars and of its title for a page ``width`` columns wide.
 
     The bars give way before the title does: a title under 18 columns is not a title, so the
     bars shrink and then go; then the cache column goes, and past that the title itself shrinks,
-    so a row never runs past the page and takes the counts off its right edge.
+    so a row never runs past the page and takes the counts off its right edge. On wide screens
+    the title caps at :data:`MAX_TITLE` so the bars stay comfortably close to the session names.
     """
     stamp, count = stamp_columns(width)
     prefix = count * (stamp + 2)
@@ -259,10 +284,10 @@ def session_columns(width: int) -> tuple[int, int]:
         return width - (prefix + 2 + 2 * (column + 2) + extra)
 
     track = 0
-    for track in (14, 10, 6, 0):
+    for track in (18, 14, 10, 6, 0):
         if room(track) >= 18:
             break
-    return track, max(0, room(track))
+    return track, max(0, min(MAX_TITLE, room(track)))
 
 
 def _stamp(moment: datetime, width: int) -> str:
@@ -295,7 +320,7 @@ def _session_line(
         (row.tokens.output_tokens, most_out, "output"),
     ):
         if track:
-            line.extend(meter(value, most, track, role, curve=0.5))
+            line.extend(meter(value, most, track, role, curve=1.6, log_scale=True))
             line.append((" ", "text"))
         line.append((f"{compact(value):>{NUMBER}}", "text" if value else "muted"))
         line.append(("  ", "text"))
@@ -305,7 +330,7 @@ def _session_line(
             # A share is read against a whole, not against the busiest row: full is every input token cached.
             line.extend(meter(round((share_value or 0) * 10_000), 10_000, cache_track(track), "cached"))
             line.append((" ", "text"))
-        line.append((f"{percent(share_value):>{SHARE}}", "text" if share_value is not None else "muted"))
+        line.append((f"{percent(share_value):>{SHARE}}", "cached_value" if share_value else "muted"))
         line.append(("  ", "text"))
     return line
 
@@ -448,28 +473,33 @@ def _facts(ledger: WorkspaceUsage, today: date, selected: date) -> list[Line]:
     tally = days.get(selected)
     name = f"{WEEKDAYS[(selected.weekday() + 1) % 7]} {selected.day} {MONTHS[selected.month - 1]} {selected.year}"
     if tally is None or tally.total_tokens == 0:
-        chosen: Line = [(name, "heading"), ("   nothing spent", "muted")]
+        chosen: Line = [("\u25c7 ", "muted"), (name, "heading"), ("   nothing spent", "muted")]
     else:
         chosen = [
+            ("\u25c6 ", "accent"),
             (name, "heading"),
-            (f"   {compact(tally.total_tokens)} tokens", "text"),
-            (f"   in {compact(tally.input_tokens)}", "input"),
-            (f"   out {compact(tally.output_tokens)}", "output"),
-            (f"   {tally.requests:,} requests", "muted"),
+            (f"   {compact(tally.total_tokens)} tokens", "value"),
+            (f"   \u2191 in {compact(tally.input_tokens)}", "input"),
+            (f"   \u2193 out {compact(tally.output_tokens)}", "output"),
+            (f"   \u26a1 cached {percent(tally.cache_share)}", "cached"),
+            (f"   {tally.requests:,} requests", "subtle"),
         ]
     lines: list[Line] = [chosen]
     if days:
         busiest = max(days.items(), key=lambda item: (item[1].total_tokens, item[0]))
         longest, current = streaks(days, today)
         active = sum(1 for tally in days.values() if tally.total_tokens > 0)
+        busiest_date = f"{busiest[0].day} {MONTHS[busiest[0].month - 1]} {busiest[0].year}"
         lines.append(
             [
-                (
-                    f"{active} active days \u00b7 longest streak {longest} \u00b7 current streak {current}"
-                    f" \u00b7 busiest {busiest[0].day} {MONTHS[busiest[0].month - 1]} {busiest[0].year}"
-                    f" ({compact(busiest[1].total_tokens)})",
-                    "muted",
-                )
+                (f"{active}", "accent"),
+                (" active days \u00b7 longest streak ", "muted"),
+                (f"{longest}", "rank_top"),
+                (" \u00b7 current streak ", "muted"),
+                (f"{current}", "input" if current > 0 else "muted"),
+                (" \u00b7 busiest ", "muted"),
+                (busiest_date, "subtle"),
+                (f" ({compact(busiest[1].total_tokens)})", "reasoning"),
             ]
         )
     return lines
