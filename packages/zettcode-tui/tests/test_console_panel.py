@@ -51,7 +51,7 @@ def test_the_page_shows_the_title_the_place_the_prompt_and_the_keys_that_work():
 
     assert rows[0].strip().startswith("Shell") and "~/proj" in rows[0]
     assert rows[-2].strip() == "$"
-    assert "enter run" in rows[-1] and "tab complete" in rows[-1] and "esc close" in rows[-1]
+    assert "Enter run" in rows[-1] and "Tab complete" in rows[-1] and "Esc close" in rows[-1]
     assert harness.focused_widget() is panel.input
 
 
@@ -85,9 +85,9 @@ def test_output_appears_with_colours_and_the_newest_line_is_at_the_bottom():
     frame = harness.render()
 
     text = frame.text.splitlines()
-    assert text[1].strip() == "$ make" and text[2].strip() == "red line" and text[3].strip() == "second"
+    assert text[2].strip() == "$ make" and text[3].strip() == "red line" and text[4].strip() == "second"
     red = (
-        [span for row in frame.styled_rows[2:3] for span in row if "red" in span.text]
+        [span for row in frame.styled_rows[3:4] for span in row if "red" in span.text]
         if hasattr(frame, "styled_rows")
         else []
     )
@@ -112,11 +112,11 @@ def test_the_heading_counts_seconds_while_running_and_then_says_how_it_ended():
 
 
 def test_a_long_line_wraps_at_the_width_and_the_wrapped_rows_are_what_scrolling_counts():
-    harness, panel, _ = opened(width=30, height=8)
+    harness, panel, _ = opened(width=30, height=9)
 
     panel.write("x" * 70 + "\nend\n")
 
-    rows = [row.strip() for row in harness.text().splitlines()[1:5]]
+    rows = [row.strip() for row in harness.text().splitlines()[2:6]]
     assert rows == ["x" * 26, "x" * 26, "x" * 18, "end"]
 
 
@@ -127,7 +127,7 @@ def test_the_view_follows_the_newest_line_until_the_reader_scrolls_up():
     assert "line 29" in harness.text() and "line 0" not in harness.text()
     harness.press("page_up")
     scrolled = harness.text()
-    assert "line 29" not in scrolled and "pgdn follow" in scrolled
+    assert "line 29" not in scrolled and "PgDn follow" in scrolled
     before = panel.offset
 
     panel.write("line 30\n")
@@ -254,14 +254,14 @@ def test_a_narrow_terminal_loses_the_hints_that_matter_least_and_never_the_way_o
         harness, panel, _ = opened(width=width)
         hint = harness.text().splitlines()[-1].strip()
 
-        assert hint.endswith("esc close"), (width, hint)
-        assert hint.startswith("enter run") or width < 30, (width, hint)
+        assert hint.endswith("Esc close"), (width, hint)
+        assert hint.startswith("Enter run") or width < 30, (width, hint)
 
     harness, panel, _ = opened(width=40)
     assert "history" not in harness.text().splitlines()[-1], "history goes first"
     panel.begin()
     running = harness.text().splitlines()[-1].strip()
-    assert running.startswith("ctrl-c stop") and running.endswith("esc stop")
+    assert running.startswith("Ctrl-C stop") and running.endswith("Esc stop")
 
 
 def test_a_long_place_keeps_its_end_because_that_is_the_part_that_says_where_you_are():
@@ -284,7 +284,7 @@ def test_once_scrolled_up_the_way_back_down_outranks_history_and_completion():
 
     hint = harness.text().splitlines()[-1]
 
-    assert "pgdn follow" in hint and "history" not in hint
+    assert "PgDn follow" in hint and "history" not in hint
 
 
 def test_each_kind_of_candidate_has_a_colour_of_its_own_in_every_palette():

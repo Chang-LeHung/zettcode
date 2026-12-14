@@ -13,6 +13,7 @@ if TYPE_CHECKING:  # pragma: no cover - the shell imports this module at runtime
 
 
 SHORTCUT_INTERVAL = 5.0
+ULTRA_BREATHE_INTERVAL = 0.08
 
 
 class ZettCodeRoot(Widget):
@@ -32,6 +33,7 @@ class ZettCodeRoot(Widget):
         self.pet = pet
         self.shortcut_index = 0
         self._shortcut_timer: asyncio.TimerHandle | None = None
+        self._breathe_timer: asyncio.TimerHandle | None = None
 
     def on_mount(self) -> None:
         """Wake the status row periodically without keeping the animation loop running."""
@@ -40,12 +42,48 @@ class ZettCodeRoot(Widget):
         except RuntimeError:
             return  # Static renders have no event loop and show the first shortcut.
         self._shortcut_timer = loop.call_later(SHORTCUT_INTERVAL, self._advance_shortcut)
+        self.sync_ultra_breathe()
 
     def on_unmount(self) -> None:
         """Cancel the pending wake when the root leaves the screen."""
         if self._shortcut_timer is not None:
             self._shortcut_timer.cancel()
             self._shortcut_timer = None
+        if self._breathe_timer is not None:
+            self._breathe_timer.cancel()
+            self._breathe_timer = None
+
+    def _should_breathe_ultra(self) -> bool:
+        return (
+            self.app is not None
+            and not self.app.reduced_motion
+            and self.controller._active_effort() == "ultra"
+            and self.controller._effort_animation is None
+            and not self.controller.busy
+        )
+
+    def sync_ultra_breathe(self) -> None:
+        """Start or stop the gentle resting ``ultra`` breathing timer without holding the 120fps scheduler."""
+        if not self._should_breathe_ultra():
+            if self._breathe_timer is not None:
+                self._breathe_timer.cancel()
+                self._breathe_timer = None
+            return
+        if self._breathe_timer is not None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._breathe_timer = loop.call_later(ULTRA_BREATHE_INTERVAL, self._breathe_tick)
+
+    def _breathe_tick(self) -> None:
+        self._breathe_timer = None
+        if not self._should_breathe_ultra():
+            return
+        if self.app is not None:
+            self.app.invalidate()
+        self.sync_ultra_breathe()
 
     def _advance_shortcut(self) -> None:
         self.shortcut_index += 1
@@ -67,6 +105,7 @@ class ZettCodeRoot(Widget):
 
     def render(self, canvas) -> None:
         """Paint the body into the shared canvas, and the pet over it."""
+        self.sync_ultra_breathe()
         self.body.render(canvas)
         if self.pet is not None:
             self.pet.render(canvas)

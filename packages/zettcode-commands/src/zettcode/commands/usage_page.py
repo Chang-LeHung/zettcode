@@ -8,8 +8,17 @@ from datetime import date, timedelta
 
 from zettcode.presenters import usage_charts as charts
 from zettcode.sdk.types import WorkspaceUsage
-from zettcode.tui import SEPARATOR, KeyEvent, MouseAction, MouseEvent, Style, Theme, Widget
-from zettcode.tui.render import blend, parse_hex
+from zettcode.tui import KeyEvent, MouseAction, MouseEvent, Span, Style, Theme, Widget
+from zettcode.tui.render import blend, display_width, parse_hex, relative_luminance
+from zettcode.tui.widgets.chrome import (
+    KeyHint,
+    TabHitbox,
+    TabItem,
+    draw_key_footer,
+    draw_rule,
+    draw_tab_bar,
+    tail_text,
+)
 
 #: The tabs, in the order Tab walks through them.
 TABS = ("Models", "Sessions", "Calendar")
@@ -111,6 +120,7 @@ class UsagePage(Widget):
         self.selected = self.today
         self.offset = 0
         self._body_rows = 0
+        self._tab_hitboxes: list[TabHitbox] = []
 
     @property
     def focusable(self) -> bool:
@@ -155,6 +165,13 @@ class UsagePage(Widget):
                 self._scroll(-WHEEL_ROWS)
             elif event.action is MouseAction.SCROLL_DOWN:
                 self._scroll(WHEEL_ROWS)
+            elif event.action is MouseAction.DOWN and event.y == self.rect.y + 1:
+                for start_x, end_x, idx in self._tab_hitboxes:
+                    if start_x <= event.x < end_x:
+                        self._open(idx)
+                        host.invalidate()
+                        return True
+                return False
             else:
                 return False
             host.invalidate()
@@ -224,6 +241,8 @@ class UsagePage(Widget):
         """Return how a role is painted in the active theme."""
         theme = self.theme
         page = theme.surface_alt
+        lum = relative_luminance(page)
+        dark = lum is None or lum < 0.5
         if role.startswith("heat"):
             chosen = role.endswith("*")
             level = int(role.removeprefix("heat").removesuffix("*"))
@@ -233,53 +252,134 @@ class UsagePage(Widget):
                 colour = blend(page, heat_colour(theme), HEAT[level])
             # The day the arrow keys are on sits on a neutral lift of the page: the ramp's own colours are the data,
             # and a tinted ground would pull the cell towards one of its neighbours.
-            ground = blend(page, theme.text, 0.2) if chosen else page
+            ground = blend(page, theme.text, 0.24 if dark else 0.18) if chosen else page
             return Style(foreground=colour, background=ground, bold=chosen)
+        reasoning = "#c084fc" if dark else "#7c3aed"
+        rank_top = "#fbbf24" if dark else "#b45309"
+        cached = "#45b8ac" if dark else "#0d9488"
         colours = {
             "text": theme.text,
             "heading": theme.text,
+            "value": theme.text,
+            "subtle": theme.subtle,
             "muted": theme.muted,
+            "accent": theme.accent_bright,
+            "rank_top": rank_top,
+            "reasoning": reasoning,
             "input": theme.accent,
             "output": theme.warning,
-            "cached": theme.tools.subagent,
-            "track": blend(page, theme.text, 0.18),
+            "cached": cached,
+            "cached_value": cached,
+            "input_label": blend(theme.muted, theme.accent, 0.72),
+            "output_label": blend(theme.muted, theme.warning, 0.72),
+            "cached_label": blend(theme.muted, cached, 0.72),
+            "track": blend(page, theme.text, 0.24),
         }
-        return Style(foreground=colours.get(role, theme.text), background=page, bold=role == "heading")
+        bold = role in ("heading", "value", "rank_top")
+        return Style(foreground=colours.get(role, theme.text), background=page, bold=bold)
 
     def render(self, canvas) -> None:
-        """Fill the page, then draw the title, the tabs, the totals, the body, and the footer."""
+        """Fill the page, then draw the unified tab bar, rule, totals, scrolling body, and key footer."""
         if self.rect.empty:
+            self._tab_hitboxes.clear()
             return
         theme = self.theme
+        surface = theme.surface_alt
         rect = self.rect
-        page = Style(background=theme.surface_alt)
-        canvas.fill(rect.x, rect.y, rect.width, rect.height, page)
+        canvas.fill(rect.x, rect.y, rect.width, rect.height, Style(background=surface))
+        x = rect.x + 2
         room = max(0, rect.width - 4)
-        canvas.draw_text(rect.x + 2, rect.y + 1, "Usage", self.style_of("heading"), max_width=room)
-        canvas.draw_text(rect.x + 9, rect.y + 1, self.workspace, self.style_of("muted"), max_width=max(0, room - 7))
-        column = rect.x + 2
-        for index, name in enumerate(TABS):
-            label = f" {name} "
-            style = (
-                Style(foreground=theme.surface_alt, background=theme.accent, bold=True)
-                if index == self.tab
-                else self.style_of("muted")
+        if rect.height < 3:
+            self._tab_hitboxes.clear()
+            draw_key_footer(
+                canvas, theme, x, rect.bottom - 1, room, self._footer_candidates(scrollable=False), background=surface
             )
-            column += canvas.draw_text(column, rect.y + 2, label, style) + 1
+            return
+
+        tabs = (
+            TabItem("Models", len(self.ledger.models)),
+            TabItem("Sessions", len(self.ledger.sessions)),
+            TabItem("Calendar"),
+        )
+        right_spans: tuple[Span, ...] = ()
+        if self.workspace:
+            ws_budget = max(12, min(32, room // 3))
+            right_spans = (
+                Span(tail_text(self.workspace, ws_budget), Style(foreground=theme.muted, background=surface)),
+            )
+        draw_tab_bar(
+            canvas,
+            theme,
+            x,
+            rect.y + 1,
+            room,
+            title="Usage",
+            tabs=tabs,
+            active=self.tab,
+            right_spans=right_spans,
+            background=surface,
+            hitboxes=self._tab_hitboxes,
+        )
+        rule_y = rect.y + 2
+        if rule_y < rect.bottom - 1:
+            draw_rule(canvas, theme, x, rule_y, room, background=surface)
+
         head, body = self.lines(room)
+        head_y = rect.y + 3
         for row, line in enumerate(head):
-            self._draw(canvas, rect.x + 2, rect.y + 3 + row, line, room)
-        top = rect.y + 3 + len(head) + 1
-        self._body_rows = max(0, rect.bottom - 2 - top)
+            if head_y + row >= rect.bottom - 1:
+                break
+            self._draw(canvas, x, head_y + row, line, room)
+        top = head_y + len(head) + 1
+        footer_y = rect.bottom - 1
+        bottom_rule_y = footer_y - 1
+        has_bottom_rule = bottom_rule_y > top + 2
+        body_end = bottom_rule_y if has_bottom_rule else footer_y
+        self._body_rows = max(0, body_end - top)
         self.offset = min(self.offset, max(0, len(body) - self._body_rows))
         for row, line in enumerate(body[self.offset : self.offset + self._body_rows]):
-            self._draw(canvas, rect.x + 2, top + row, line, room)
+            self._draw(canvas, x, top + row, line, room)
+        if has_bottom_rule:
+            draw_rule(canvas, theme, x, bottom_rule_y, room, background=surface)
+            if len(body) > self._body_rows:
+                shown_end = min(len(body), self.offset + self._body_rows)
+                pos_tag = f" {self.offset + 1}-{shown_end}/{len(body)} "
+                tag_w = display_width(pos_tag)
+                if tag_w < room:
+                    canvas.draw_text(
+                        x + room - tag_w,
+                        bottom_rule_y,
+                        pos_tag,
+                        Style(foreground=theme.muted, background=surface),
+                        max_width=tag_w,
+                    )
+        draw_key_footer(
+            canvas,
+            theme,
+            x,
+            footer_y,
+            room,
+            self._footer_candidates(scrollable=len(body) > self._body_rows),
+            background=surface,
+        )
+
+    def _footer_candidates(self, *, scrollable: bool) -> tuple[tuple[KeyHint, ...], ...]:
         if self.tab_name == "Calendar":
-            keys = "arrows choose a day"
-        else:
-            keys = "\u2191\u2193 scroll" if len(body) > self._body_rows else ""
-        hint = f" {SEPARATOR} ".join(part for part in ("tab switch", keys, "esc back") if part)
-        canvas.draw_text(rect.x + 2, rect.bottom - 1, hint, self.style_of("muted"), max_width=room)
+            return (
+                (("Tab / 1-3", "switch"), ("\u2190\u2192\u2191\u2193", "choose day"), ("Esc", "back")),
+                (("Tab", "switch"), ("arrows", "day"), ("Esc", "back")),
+                (("Tab", "switch"), ("Esc", "back")),
+            )
+        if scrollable:
+            return (
+                (("Tab / 1-3", "switch"), ("\u2191\u2193", "scroll"), ("Esc", "back")),
+                (("Tab", "switch"), ("\u2191\u2193", "scroll"), ("Esc", "back")),
+                (("Tab", "switch"), ("Esc", "back")),
+            )
+        return (
+            (("Tab / 1-3", "switch"), ("Esc", "back")),
+            (("Tab", "switch"), ("Esc", "back")),
+        )
 
     def _draw(self, canvas, x: int, y: int, line: charts.Line, room: int) -> None:
         """Draw one line of roles from ``x``, stopping at the edge of the page."""

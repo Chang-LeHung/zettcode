@@ -16,10 +16,11 @@ from ..core.geometry import Point, Rect
 from ..core.host import Host
 from ..core.theme import Theme
 from ..core.widget import Widget
-from ..glyphs import RULE, SEPARATOR
+from ..glyphs import SEPARATOR
 from ..render import Canvas, Span, Style
 from ..render.ansi import AnsiBuffer
-from ..render.text import ELLIPSIS, character_width, display_width
+from ..render.text import display_width
+from .chrome import KeyHint, accent_ink, draw_key_footer, draw_rule, tail_text
 from .completion import Completer
 from .textarea import TextArea
 
@@ -44,21 +45,8 @@ ARGUMENT = "argument"
 
 
 def keep_tail(text: str, width: int) -> str:
-    """Return ``text`` cut from the left to fit ``width`` columns, an ellipsis where it was cut.
-
-    For a path: the end of it is what says where you are, and the start is the part that every path shares.
-    """
-    if display_width(text) <= width:
-        return text
-    if width <= 1:
-        return ELLIPSIS[:width]
-    kept, used = "", 0
-    for character in reversed(text):
-        columns = character_width(character)
-        if used + columns > width - 1:
-            break
-        kept, used = character + kept, used + columns
-    return ELLIPSIS + kept
+    """Return ``text`` cut from the left to fit ``width`` columns, an ellipsis where it was cut."""
+    return tail_text(text, width)
 
 
 def kind_colour(kind: str, theme: Theme) -> str:
@@ -314,34 +302,42 @@ class ConsolePanel(Widget):
             return
         theme = self.theme
         page = Style(foreground=theme.text, background=theme.surface_alt)
-        muted = replace(page, foreground=theme.muted)
         canvas.fill(rect.x, rect.y, rect.width, rect.height, page)
         room = self._text_width()
         left = rect.x + MARGIN
 
-        # Heading: the title and the place on the left, the outcome on the right.
-        canvas.draw_text(left, rect.y, self.title, replace(page, bold=True), max_width=room)
-        title_width = display_width(self.title) + 2
-        outcome = self._outcome()
-        outcome_width = display_width(outcome)
-        place_room = max(0, room - title_width - outcome_width - 2)
-        canvas.draw_text(left + title_width, rect.y, keep_tail(self.location, place_room), muted, max_width=place_room)
-        if outcome:
-            colour = theme.accent if self._running else muted.foreground
-            canvas.draw_text(
-                left + max(title_width, room - outcome_width),
-                rect.y,
-                outcome,
-                replace(page, foreground=colour),
-                max_width=room,
-            )
-
-        # Output, newest at the bottom of its region.
+        # Output geometry is needed first so the header rule never collides with the input separator on short screens.
         input_top = self.input.rect.y
         menu = self.input.completion_menu
         strip = 1 if menu is not None else 0
         separator = input_top - 1 - strip
-        first, last = rect.y + 1, separator - 1
+        title_y = rect.y
+        has_header_rule = separator > title_y + 1
+
+        # Heading: the title and the place on the left, the semantic outcome badge on the right.
+        canvas.draw_text(left, title_y, self.title, replace(page, bold=True), max_width=room)
+        title_width = display_width(self.title) + 2
+        outcome_spans = self._outcome_spans(theme, page)
+        outcome_width = sum(display_width(span.text) for span in outcome_spans)
+        place_room = max(0, room - title_width - outcome_width - (2 if outcome_width else 0))
+        if place_room > 0 and self.location:
+            canvas.draw_text(
+                left + title_width,
+                title_y,
+                keep_tail(self.location, place_room),
+                replace(page, foreground=theme.subtle),
+                max_width=place_room,
+            )
+        if outcome_spans:
+            outcome_x = left + max(title_width, room - outcome_width)
+            outcome_room = max(0, left + room - outcome_x)
+            if outcome_room > 0:
+                canvas.draw_spans(outcome_x, title_y, outcome_spans, max_width=outcome_room)
+        if has_header_rule:
+            draw_rule(canvas, theme, left, title_y + 1, room, background=theme.surface_alt)
+
+        # Output, newest at the bottom of its region.
+        first, last = (title_y + 2 if has_header_rule else title_y + 1), separator - 1
         self._output_rows = max(0, last - first + 1)
         self.offset = min(self.offset, self._furthest())
         for row, (line, start, end) in enumerate(self._visible(room, self._output_rows)):
@@ -350,14 +346,25 @@ class ConsolePanel(Widget):
                 shown = self._themed(span, page)
                 used += canvas.draw_text(left + used, first + row, shown.text, shown.style, max_width=room - used)
 
-        canvas.draw_text(
-            rect.x, separator, RULE * rect.width, replace(muted, foreground=theme.border), max_width=rect.width
-        )
+        if separator > title_y:
+            draw_rule(canvas, theme, rect.x, separator, rect.width, background=theme.surface_alt)
+            if self.offset > 0:
+                scroll_tag = f" \u2191 {self.offset} "
+                tag_w = display_width(scroll_tag)
+                if tag_w < room:
+                    canvas.draw_text(
+                        left + room - tag_w,
+                        separator,
+                        scroll_tag,
+                        Style(foreground=theme.accent_bright, background=theme.surface_alt, bold=True),
+                        max_width=tag_w,
+                    )
         if menu is not None:
             self._draw_candidates(canvas, menu, left, input_top - 1, room, page)
 
-        hint = self._hint(room)
-        canvas.draw_text(left, rect.bottom - 1, hint, muted, max_width=room)
+        draw_key_footer(
+            canvas, theme, left, rect.bottom - 1, room, self._hint_candidates(), background=theme.surface_alt
+        )
         self.input.render(canvas)
 
     def _outcome(self) -> str:
@@ -366,26 +373,62 @@ class ConsolePanel(Widget):
             return f"running {int(self._now() - self._started_at)}s"
         return self.status
 
-    def _hint(self, room: int) -> str:
-        """Return the keys that do something now, fewer of them when the line is narrow.
-
-        Each hint has a rank, and the highest rank goes first until the line fits: history, then scrolling, then
-        completion, then the way to run. The way out (rank 0) never goes, so a narrow terminal loses hints and never
-        the key that leaves; and once the reader has scrolled up, the way back down outranks completion and history.
-        """
-        scroll = ("pgdn follow", 2) if self.offset else ("pgup scroll", 4)
+    def _outcome_spans(self, theme: Theme, page: Style) -> tuple[Span, ...]:
+        """Style the outcome with a semantic glyph and status colour."""
+        outcome = self._outcome()
+        if not outcome:
+            return ()
         if self._running:
-            hints = [("ctrl-c stop", 1), scroll, ("esc stop", 0)]
+            return (
+                Span("\u25cf ", Style(foreground=theme.accent_bright, background=page.background, bold=True)),
+                Span(outcome, Style(foreground=theme.accent_bright, background=page.background, bold=True)),
+            )
+        lowered = outcome.lower()
+        if lowered.startswith("exit 0") or lowered == "ok":
+            return (
+                Span("\u2713 ", Style(foreground=theme.accent, background=page.background, bold=True)),
+                Span(outcome, Style(foreground=theme.subtle, background=page.background)),
+            )
+        if lowered.startswith("exit ") or "error" in lowered or "failed" in lowered or "stopped" in lowered:
+            return (
+                Span("\u2715 ", Style(foreground=theme.error, background=page.background, bold=True)),
+                Span(outcome, Style(foreground=theme.error, background=page.background)),
+            )
+        return (Span(outcome, Style(foreground=theme.muted, background=page.background)),)
+
+    def _hint_candidates(self) -> tuple[tuple[KeyHint, ...], ...]:
+        """Build priority-ordered footer hint candidates from richest to narrowest."""
+        scroll: tuple[KeyHint, int] = (("PgDn", "follow"), 2) if self.offset else (("PgUp", "scroll"), 4)
+        if self._running:
+            hints: list[tuple[KeyHint, int]] = [(("Ctrl-C", "stop"), 1), scroll, (("Esc", "stop"), 0)]
         else:
-            hints = [("enter run", 1), ("tab complete", 3), ("\u2191\u2193 history", 5), scroll, ("esc close", 0)]
-        joined = f" {SEPARATOR} "
+            hints = [
+                (("Enter", "run"), 1),
+                (("Tab", "complete"), 3),
+                (("\u2191\u2193", "history"), 5),
+                scroll,
+                (("Esc", "close"), 0),
+            ]
+        candidates: list[tuple[KeyHint, ...]] = [tuple(pair for pair, _ in hints)]
+        working = list(hints)
         while True:
-            hint = joined.join(text for text, _ in hints)
-            droppable = [rank for _, rank in hints if rank]
-            if display_width(hint) <= room or not droppable:
-                return hint
+            droppable = [rank for _, rank in working if rank]
+            if not droppable:
+                break
             worst = max(droppable)
-            hints.pop(max(index for index, (_, rank) in enumerate(hints) if rank == worst))
+            working.pop(max(index for index, (_, rank) in enumerate(working) if rank == worst))
+            candidates.append(tuple(pair for pair, _ in working))
+        return tuple(candidates)
+
+    def _hint(self, room: int) -> str:
+        """Return the plain-text footer hint that fits ``room`` columns (preserved for callers/tests)."""
+        joined = f" {SEPARATOR} "
+        candidates = self._hint_candidates()
+        for group in candidates:
+            rendered = joined.join(f"{k} {label}" for k, label in group)
+            if display_width(rendered) <= room:
+                return rendered
+        return joined.join(f"{k} {label}" for k, label in candidates[-1])
 
     def _visible(self, width: int, height: int) -> list:
         """Return the rows to draw, top to bottom, as ``(line, start, end)``, counting up from the newest by ``offset``."""
@@ -431,7 +474,7 @@ class ConsolePanel(Widget):
             kind = kind_colour(items[index].type, theme)
             bold = items[index].type == DIRECTORY
             style = (
-                Style(foreground=theme.surface_alt, background=kind, bold=True)
+                Style(foreground=accent_ink(theme, kind), background=kind, bold=True)
                 if index == current
                 else replace(page, foreground=kind, bold=bold)
             )

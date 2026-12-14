@@ -42,7 +42,12 @@ class StatusBar(Widget):
     """
 
     def __init__(
-        self, left: Text = "", right: Text = "", *, fit_left: Callable[[int], str | TextLine] | None = None
+        self,
+        left: Text = "",
+        right: Text = "",
+        *,
+        fit_left: Callable[[int], str | TextLine] | None = None,
+        gap_fill: Callable[[int, int, int], str | TextLine] | None = None,
     ) -> None:
         """Store both segments; either may be a callback evaluated at paint time.
 
@@ -51,11 +56,14 @@ class StatusBar(Widget):
             right: Drawn flush to the right edge; it is never truncated, so it
                 keeps the width it asks for even at the left segment's expense.
             fit_left: If supplied, render the left segment with its actual column budget after reserving the right.
+            gap_fill: Optional callback ``(start_col, gap_width, total_width)`` that paints the space between
+                the left and right segments (e.g. a full-width header light sweep).
         """
         super().__init__()
         self.left = left
         self.right = right
         self.fit_left = fit_left
+        self.gap_fill = gap_fill
 
     def measure(self, constraints: Constraints) -> Size:
         """Ask for one row and the combined width of both segments."""
@@ -82,6 +90,10 @@ class StatusBar(Widget):
         room = width - right_width
         if room <= GAP:
             # Less than one column beside the gap: the right segment is the whole row.
+            if self.gap_fill is not None and room > 0:
+                gap = self._line(self.gap_fill(0, room, width))
+                if gap.spans:
+                    canvas.draw_spans(self.rect.x, self.rect.y, truncate_spans(gap.spans, room), max_width=room)
             canvas.draw_spans(
                 self.rect.x + width - right_width,
                 self.rect.y,
@@ -91,7 +103,19 @@ class StatusBar(Widget):
             return
         room -= GAP
         left = self._line(self.left if self.fit_left is None else self.fit_left(room))
-        canvas.draw_spans(self.rect.x, self.rect.y, truncate_spans(left.spans, room), max_width=room)
+        left_spans = truncate_spans(left.spans, room)
+        left_width = canvas.draw_spans(self.rect.x, self.rect.y, left_spans, max_width=room)
+        if self.gap_fill is not None:
+            gap_width = width - right_width - left_width
+            if gap_width > 0:
+                gap = self._line(self.gap_fill(left_width, gap_width, width))
+                if gap.spans:
+                    canvas.draw_spans(
+                        self.rect.x + left_width,
+                        self.rect.y,
+                        truncate_spans(gap.spans, gap_width),
+                        max_width=gap_width,
+                    )
         canvas.draw_spans(
             self.rect.x + width - right_width,
             self.rect.y,

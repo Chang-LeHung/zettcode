@@ -6692,7 +6692,7 @@ async def test_typing_in_the_sessions_panel_narrows_it_and_enter_opens_the_match
 
     assert page.query == "parser"
     assert [item.value for item in page.list.items] == ["alpha-1"]
-    assert "esc clear" in harness.render().text
+    assert "Esc clear" in harness.render().text
 
     harness.press("enter")
     await asyncio.wait_for(app.task, 2.0)
@@ -6885,7 +6885,7 @@ def test_the_sessions_panel_numbers_its_rows_and_fills_the_panel():
     # margin, title, boxed search field, the heading over the figures, a blank row and the footer.
     page.layout(Rect(0, 0, 40, 16))
 
-    assert page.list.rect.height == 8
+    assert page.list.rect.height == 7
 
 
 async def test_the_status_line_mirrors_the_usage_extension():

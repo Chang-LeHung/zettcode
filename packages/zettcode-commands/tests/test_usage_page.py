@@ -207,8 +207,8 @@ def test_the_models_tab_ranks_by_total_and_scales_input_and_output_apart():
     models = {"small": tally(100, 10), "big": tally(10_000, 100)}
     head, body = charts.models_tab(ledger_of(models=models), 100)
 
-    names = [text_of(line) for line in body if line and line[0][1] == "heading"]
-    assert [name.split()[0] for name in names] == ["big", "small"]
+    names = [piece for line in body for piece, role in line if role == "heading"]
+    assert names == ["big", "small"]
 
     def filled(line, role):
         return sum(len(piece) for piece, name in line if name == role)
@@ -273,12 +273,25 @@ def test_the_page_opens_on_the_tab_it_is_asked_for_and_falls_back_to_models():
     assert page_of(sample(), tab="nonsense").tab_name == "Models"
 
 
+def test_clicking_a_tab_pill_switches_to_that_tab():
+    page = page_of(sample(), tab="Models")
+    app = TuiApp(page, width=90, height=20, theme=DARK)
+    app.mount()
+    app.render()
+
+    assert len(page._tab_hitboxes) == 3
+    cal_start, cal_end, cal_idx = page._tab_hitboxes[2]
+    assert cal_idx == 2
+    assert page.handle(MouseEvent(x=(cal_start + cal_end) // 2, y=page.rect.y + 1, action=MouseAction.DOWN), app)
+    assert page.tab_name == "Calendar"
+
+
 @pytest.mark.parametrize("tab", ["Models", "Sessions", "Calendar"])
 @pytest.mark.parametrize("size", [(100, 30), (60, 16), (20, 8), (8, 4)])
 def test_every_tab_paints_at_every_size_without_error(tab, size):
     block = render_block(page_of(sample(), tab=tab), width=size[0], height=size[1])
 
-    assert "Usage" in block or size[0] < 10
+    assert "Usage" in block or tab in block or size[0] < 10
 
 
 @pytest.mark.parametrize("theme", [DARK, LIGHT])

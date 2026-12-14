@@ -248,3 +248,46 @@ def test_each_pass_after_the_first_is_a_little_quicker(level: str):
 
     assert durations == sorted(durations, reverse=True)
     assert durations[0] / durations[-1] < 2.5, "a little, not a blur"
+
+
+def test_ultra_fires_counter_waves_and_bridges_the_header_gap(monkeypatch):
+    app, clock = shell(monkeypatch)
+    assert app._header_gap(20, 20, SCREEN).spans == ()
+
+    app.change_effort("ultra")
+    started = clock[0]
+    saw_counter = False
+    saw_gap_bloom = False
+    for step in range(1, 50):
+        clock[0] = started + shimmer_seconds("ultra", SCREEN) * step / 50
+        shown = app._effort_gauge()
+        assert isinstance(shown, ShimmerFrame)
+        if shown.counter_bands:
+            saw_counter = True
+        gap = app._header_gap(20, 30, SCREEN)
+        if any(span.style.background is not None for span in gap.spans):
+            saw_gap_bloom = True
+
+    assert saw_counter, "ultra emits counter-propagating plasma shockwaves"
+    assert saw_gap_bloom, "the wave bridges the empty gap across the header"
+
+
+def test_ultra_breathes_gently_after_the_show_and_stops_under_reduced_motion(monkeypatch):
+    app, clock = shell(monkeypatch)
+    app.app.clock = lambda: clock[0]
+    app.change_effort("ultra")
+    clock[0] += shimmer_seconds("ultra", SCREEN) + 1.0
+    app.settle_effort_animation()
+    assert app._effort_animation is None
+
+    first = [span.style.foreground for span in app._header_right().spans if span.text in "ultra"]
+    clock[0] += 1.2
+    second = [span.style.foreground for span in app._header_right().spans if span.text in "ultra"]
+    assert first != second, "resting ultra label shimmers gently with time"
+
+    app.app.reduced_motion = True
+    app.root.sync_ultra_breathe()
+    assert app.root._breathe_timer is None
+    still = app._header_right()
+    clock[0] += 1.2
+    assert app._header_right() == still, "reduced motion keeps the resting ultra label still"

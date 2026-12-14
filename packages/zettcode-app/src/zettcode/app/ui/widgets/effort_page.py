@@ -2,16 +2,18 @@
 
 from __future__ import annotations
 
+import asyncio
+import math
 from collections.abc import Callable, Mapping, Sequence
 from time import monotonic
 
 from zettcode.plugin_api.panels import pressed
-from zettcode.tui import SEPARATOR, Canvas, Host, MouseAction, MouseEvent, Theme, Widget
-from zettcode.tui.render import Style, blend, display_width, truncate
+from zettcode.tui import Canvas, Host, MouseAction, MouseEvent, Span, Theme, Widget
+from zettcode.tui.render import Style, blend, display_width, relative_luminance, truncate
+from zettcode.tui.widgets.chrome import KeyHint, accent_ink, draw_key_footer, draw_rule
 
-#: Rows the panel takes: a blank, the title, a blank, the name over the knob, the rail, the labels, what is
-#: in force, the note, and the keys.
-EFFORT_ROWS = 9
+#: Rows the panel takes: top pad, title, rule, knob label, rail, labels, ``now`` marker, note, rule, keys.
+EFFORT_ROWS = 10
 
 #: Seconds the knob takes to travel to the level it was sent to.
 SLIDE_SECONDS = 0.28
@@ -22,12 +24,42 @@ RAIL_MARGIN = 5
 #: Characters of the rail: a lit stretch, the groove it runs in, a node passed, a node ahead, and the knob.
 LIT, GROOVE, PASSED, AHEAD, KNOB = "\u2501", "\u2500", "\u25cf", "\u25cb", "\u25c9"
 
+#: High-energy effort levels that get live preview glow on the rail.
+_FX_LEVELS = frozenset({"max", "ultra"})
+
+#: Interval (seconds) between preview shimmer ticks while ``max`` or ``ultra`` is selected in the panel.
+_FX_INTERVAL = 0.06
+
+#: Sparkle cycles for the live badge preview in ``/effort``.
+_MAX_SPARKS = ("\u2726", "\u2727", "\u00b7", "\u22c6")
+_ULTRA_SPARKS = ("\u2726", "\u2734", "\u2727", "\u22c6", "\u2726", "\u00b7")
+
+#: Cyclic neon-plasma stops for dark and light surfaces (electric cyan -> aurora violet -> hot magenta -> solar gold).
+_PLASMA_DARK = ("#22d3ee", "#a855f7", "#f43f5e", "#f59e0b", "#22d3ee")
+_PLASMA_LIGHT = ("#0284c7", "#7c3aed", "#e11d48", "#d97706", "#0284c7")
+
+#: Solar-overdrive stops for ``max`` (molten amber -> solar gold -> hot orange).
+_OVERDRIVE_DARK = ("#f59e0b", "#fbbf24", "#fb923c", "#fde047")
+_OVERDRIVE_LIGHT = ("#b45309", "#d97706", "#ea580c", "#ca8a04")
+
+_FOOTER_CANDIDATES: tuple[tuple[KeyHint, ...], ...] = (
+    (("\u2190 \u2192", "move"), ("Home/End", "ends"), ("Enter", "select"), ("Esc", "cancel")),
+    (("\u2190 \u2192", "move"), ("Enter", "select"), ("Esc", "cancel")),
+    (("Enter", "select"), ("Esc", "cancel")),
+    (("Esc", "cancel"),),
+)
+
+
+def _is_dark(theme: Theme, surface: str | None = None) -> bool:
+    lum = relative_luminance(surface or theme.surface)
+    return lum is None or lum < 0.5
+
 
 def heat_colour(theme: Theme, heat: float) -> str:
     """Return the colour of a point on the effort scale, from cheap to dear.
 
-    The ramp runs through the theme's own accents \u2014 green, a brighter green, amber, and the error colour
-    \u2014 rather than through fixed hues, so it follows ``/theme`` and a light palette gets the darker ends of
+    The ramp runs through the theme's own accents — green, a brighter green, amber, and the error colour
+    — rather than through fixed hues, so it follows ``/theme`` and a light palette gets the darker ends of
     the same story. Position on the scale is the only input: the same level is the same colour whether
     it is being switched to or away from. The header's gauge and this panel read the same ramp.
     """
@@ -37,41 +69,48 @@ def heat_colour(theme: Theme, heat: float) -> str:
     return blend(stops[index], stops[index + 1], scaled - index)
 
 
+def plasma_colour(theme: Theme, phase: float, *, surface: str | None = None) -> str:
+    """Return a vivid cyclic neon-plasma colour for ``ultra`` effects, adapted to dark or light surfaces."""
+    stops = _PLASMA_DARK if _is_dark(theme, surface) else _PLASMA_LIGHT
+    wrapped = phase % 1.0
+    scaled = wrapped * (len(stops) - 1)
+    index = min(int(scaled), len(stops) - 2)
+    return blend(stops[index], stops[index + 1], scaled - index)
+
+
+def overdrive_colour(theme: Theme, heat: float, phase: float = 0.0, *, surface: str | None = None) -> str:
+    """Return a molten solar-gold colour for ``max`` overdrive effects, with subtle thermal shimmer."""
+    stops = _OVERDRIVE_DARK if _is_dark(theme, surface) else _OVERDRIVE_LIGHT
+    wave = 0.5 + 0.5 * math.sin(phase * 2.0 * math.pi)
+    t = min(1.0, max(0.0, heat * 0.65 + wave * 0.35))
+    scaled = t * (len(stops) - 1)
+    index = min(int(scaled), len(stops) - 2)
+    return blend(stops[index], stops[index + 1], scaled - index)
+
+
+def bloom_background(
+    theme: Theme,
+    glow_colour: str,
+    intensity: float,
+    *,
+    surface: str | None = None,
+) -> str | None:
+    """Return a subtle glowing background fill blended from ``surface`` toward ``glow_colour``."""
+    if intensity <= 0.04:
+        return None
+    base = surface or theme.surface
+    cap = 0.42 if _is_dark(theme, base) else 0.26
+    return blend(base, glow_colour, min(cap, intensity * cap))
+
+
 class EffortPage(Widget):
     """Choose how much the model reasons by sliding a knob along a rail.
 
-    Shape::
-
-        Reasoning effort                                      medium \u2192 high
-
-                                      high
-        \u25cf\u2501\u2501\u2501\u2501\u2501\u25cf\u2501\u2501\u2501\u2501\u2501\u25cf\u2501\u2501\u2501\u2501\u2501\u25c9\u2500\u2500\u2500\u2500\u2500\u25cb\u2500\u2500\u2500\u2500\u2500\u25cb\u2500\u2500\u2500\u2500\u2500\u25cb
-        off  minimal  low  medium  high  xhigh  max  ultra
-                        now
-        more thought on hard problems
-
-        \u2190 \u2192 move \u00b7 enter select \u00b7 esc cancel
-
     Left and Right send the knob to the next level and it *travels* there: it eases along the rail, the
     stretch behind it lights in the colour of the scale (green for the cheap end, warm for the dear end), the
-    nodes it passes light as it reaches them, and the name over it follows. Nothing is changed by moving
-    it: Enter applies the level under the knob and puts the panel away, which is when the header plays its
-    own gauge; Escape puts the panel away and leaves the level as it was. Left and Right stop at the ends of the
-    scale, which is ordered cheapest first: wrapping from ``ultra`` to ``off`` would be the one move in the
-    row that takes a reader across the whole range.
-
-    The motion is the clock's, not a frame count: the knob is placed from the time since it set off, so a slow
-    terminal drops frames instead of slowing the knob down, and under reduced motion it simply jumps.
-
-    Args:
-        levels: The levels, cheapest first.
-        current: The level in force when the panel opens.
-        notes: One line per level, shown under the rail for the level under the knob.
-        on_select: Receives the level Enter applied.
-        on_cancel: Called when the reader backs out.
+    nodes it passes light as it reaches them, and the name over it follows. Selecting ``max`` or ``ultra``
+    ignites a live overdrive/plasma preview along the rail and knob badge.
     """
-
-    HINT = f"\u2190 \u2192 move {SEPARATOR} enter select {SEPARATOR} esc cancel"
 
     def __init__(
         self,
@@ -95,6 +134,7 @@ class EffortPage(Widget):
         self._set_off = 0.0
         self._token = f"effort-panel:{id(self)}"
         self._moving = False
+        self._fx_timer: asyncio.TimerHandle | None = None
 
     @property
     def focusable(self) -> bool:
@@ -113,6 +153,38 @@ class EffortPage(Widget):
 
     def _now(self) -> float:
         return self.app.clock() if self.app is not None else monotonic()
+
+    def _fx_active(self) -> bool:
+        return self.app is not None and not self.app.reduced_motion and self.level in _FX_LEVELS
+
+    def _sync_fx_timer(self) -> None:
+        if not self._fx_active():
+            self._stop_fx_timer()
+            return
+        if self._fx_timer is not None:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._fx_timer = loop.call_later(_FX_INTERVAL, self._fx_step)
+
+    def _stop_fx_timer(self) -> None:
+        if self._fx_timer is not None:
+            self._fx_timer.cancel()
+            self._fx_timer = None
+
+    def _fx_step(self) -> None:
+        self._fx_timer = None
+        if not self._fx_active():
+            return
+        if self.app is not None:
+            self.app.invalidate()
+        self._sync_fx_timer()
+
+    def on_mount(self) -> None:
+        """Start the live preview shimmer when opening on ``max`` or ``ultra``."""
+        self._sync_fx_timer()
 
     def position(self) -> float:
         """Return where the knob is on the scale now, in levels from the first: a fraction while it travels."""
@@ -134,6 +206,7 @@ class EffortPage(Widget):
         self._origin = self.position()
         self.selected = index
         self._set_off = self._now()
+        self._sync_fx_timer()
         if self.app is not None and self.app.reduced_motion:
             self._origin = float(index)
             self._moving = False
@@ -143,8 +216,9 @@ class EffortPage(Widget):
             self.app.scheduler.animate(self._token)
 
     def on_unmount(self) -> None:
-        """Release the frame loop, so a panel put away mid-slide stops costing frames."""
+        """Release the frame loop and preview timer, so a closed panel stops costing frames."""
         self._moving = False
+        self._stop_fx_timer()
         if self.app is not None:
             self.app.scheduler.animate(self._token, active=False)
 
@@ -205,7 +279,7 @@ class EffortPage(Widget):
         return left + round(index * (right - left) / steps)
 
     def render(self, canvas: Canvas) -> None:
-        """Fill the panel, then draw the title, the rail with its knob, the labels, the note and the keys."""
+        """Fill the panel, then draw the title, rules, rail with live preview, labels, note, and key footer."""
         if self.rect.empty:
             return
         theme = self.theme
@@ -214,65 +288,216 @@ class EffortPage(Widget):
         x = self.rect.x + 2
         room = max(0, self.rect.width - 4)
         muted = Style(foreground=theme.muted, background=surface)
-        canvas.draw_text(
-            x,
-            self.rect.y + 1,
-            "Reasoning effort",
-            Style(foreground=theme.text, background=surface, bold=True),
-            max_width=room,
-        )
+        title = "Reasoning effort"
         if not self.levels:
+            canvas.draw_text(
+                x,
+                self.rect.y + 1,
+                title,
+                Style(foreground=theme.text, background=surface, bold=True),
+                max_width=room,
+            )
             return
         last = max(1, len(self.levels) - 1)
         position = self.position()
         nearest = min(len(self.levels) - 1, max(0, round(position)))
+        word = self.levels[nearest]
+        fx_mode = word if word in _FX_LEVELS and (self.app is None or not self.app.reduced_motion) else ""
+        now = self._now()
+
+        # Right-aligned transition delta or current level pill (guarded against colliding with the title).
+        right_spans: tuple[Span, ...] = ()
         if self.current is not None and self.selected != self.current:
-            change = f"{self.levels[self.current]} \u2192 {self.level}"
+            target_colour = (
+                plasma_colour(theme, now * 0.45, surface=surface)
+                if self.level == "ultra" and fx_mode == "ultra"
+                else overdrive_colour(theme, 0.85, now * 0.7, surface=surface)
+                if self.level == "max" and fx_mode == "max"
+                else heat_colour(theme, self.selected / last)
+            )
+            right_spans = (
+                Span(self.levels[self.current], Style(foreground=theme.subtle, background=surface)),
+                Span(" \u2192 ", Style(foreground=theme.muted, background=surface)),
+                Span(self.level, Style(foreground=target_colour, background=surface, bold=True)),
+            )
+        elif self.current is not None:
+            pill_bg = heat_colour(theme, self.current / last)
+            right_spans = (
+                Span(
+                    f" {self.levels[self.current]} ",
+                    Style(foreground=accent_ink(theme, pill_bg), background=pill_bg, bold=True),
+                ),
+            )
+        right_width = sum(display_width(span.text) for span in right_spans)
+        if right_spans and right_width < room:
+            title_budget = room - right_width - 2
+            shown_title = title if display_width(title) <= title_budget else "Effort"
+            if title_budget >= 1:
+                canvas.draw_text(
+                    x,
+                    self.rect.y + 1,
+                    truncate(shown_title, title_budget),
+                    Style(foreground=theme.text, background=surface, bold=True),
+                    max_width=title_budget,
+                )
+            canvas.draw_spans(x + room - right_width, self.rect.y + 1, right_spans, max_width=right_width)
+        else:
             canvas.draw_text(
-                self.rect.right - 2 - display_width(change),
+                x,
                 self.rect.y + 1,
-                change,
-                Style(foreground=heat_colour(theme, self.selected / last), background=surface),
+                truncate(title, room),
+                Style(foreground=theme.text, background=surface, bold=True),
                 max_width=room,
             )
+
+        footer_y = self.rect.bottom - 1
+        if self.rect.height >= 4 and self.rect.y + 2 < footer_y:
+            draw_rule(canvas, theme, x, self.rect.y + 2, room, background=surface)
+
         left, right = self._rail()
         knob = self._column(position, left, right)
         rail_y = self.rect.y + 4
         groove = blend(theme.muted, surface, 0.55)
-        # The rail first: lit up to the knob in the colour of where each cell sits on the scale, groove after it.
-        for column in range(left, right + 1):
-            if column <= knob:
-                heat = (column - left) / max(1, right - left)
-                canvas.draw_text(column, rail_y, LIT, Style(foreground=heat_colour(theme, heat), background=surface))
-            else:
-                canvas.draw_text(column, rail_y, GROOVE, Style(foreground=groove, background=surface))
-        for index in range(len(self.levels)):
-            column = self._column(index, left, right)
-            if column < knob:
-                style = Style(foreground=heat_colour(theme, index / last), background=surface, bold=True)
-                canvas.draw_text(column, rail_y, PASSED, style)
-            elif column > knob:
+        span_len = max(1, right - left)
+
+        if rail_y < footer_y:
+            # Draw the rail with live overdrive / plasma wave when previewing ``max`` or ``ultra``.
+            for column in range(left, right + 1):
+                if column <= knob:
+                    frac = (column - left) / span_len
+                    if fx_mode == "ultra":
+                        wave = 0.5 + 0.5 * math.sin(now * 8.0 - frac * 7.0)
+                        col_fg = plasma_colour(theme, frac * 0.85 - now * 0.55, surface=surface)
+                        col_fg = blend(col_fg, theme.text, max(0.0, wave - 0.65) * 1.4)
+                        bg = bloom_background(theme, col_fg, 0.45 * wave, surface=surface) or surface
+                        canvas.draw_text(column, rail_y, LIT, Style(foreground=col_fg, background=bg, bold=wave > 0.72))
+                    elif fx_mode == "max":
+                        wave = 0.5 + 0.5 * math.sin(now * 6.0 - frac * 5.5)
+                        col_fg = overdrive_colour(theme, frac, now * 0.6 - frac * 0.4, surface=surface)
+                        col_fg = blend(col_fg, theme.text, max(0.0, wave - 0.72) * 1.2)
+                        bg = bloom_background(theme, col_fg, 0.32 * wave, surface=surface) or surface
+                        canvas.draw_text(column, rail_y, LIT, Style(foreground=col_fg, background=bg))
+                    else:
+                        canvas.draw_text(
+                            column, rail_y, LIT, Style(foreground=heat_colour(theme, frac), background=surface)
+                        )
+                else:
+                    canvas.draw_text(column, rail_y, GROOVE, Style(foreground=groove, background=surface))
+
+            for index in range(len(self.levels)):
+                column = self._column(index, left, right)
+                if column < knob:
+                    frac = index / last
+                    if fx_mode == "ultra":
+                        node_fg = plasma_colour(theme, frac * 0.85 - now * 0.55, surface=surface)
+                    elif fx_mode == "max":
+                        node_fg = overdrive_colour(theme, frac, now * 0.6 - frac * 0.4, surface=surface)
+                    else:
+                        node_fg = heat_colour(theme, frac)
+                    canvas.draw_text(column, rail_y, PASSED, Style(foreground=node_fg, background=surface, bold=True))
+                elif column > knob:
+                    canvas.draw_text(
+                        column, rail_y, AHEAD, Style(foreground=blend(theme.muted, surface, 0.2), background=surface)
+                    )
+
+            if fx_mode == "ultra":
+                knob_colour = plasma_colour(theme, 0.95 - now * 0.55, surface=surface)
+                knob_bg = bloom_background(theme, knob_colour, 0.75, surface=surface) or surface
                 canvas.draw_text(
-                    column, rail_y, AHEAD, Style(foreground=blend(theme.muted, surface, 0.2), background=surface)
+                    knob,
+                    rail_y,
+                    KNOB,
+                    Style(foreground=blend(knob_colour, theme.text, 0.55), background=knob_bg, bold=True),
                 )
-        knob_colour = heat_colour(theme, position / last)
-        canvas.draw_text(
-            knob, rail_y, KNOB, Style(foreground=blend(knob_colour, theme.text, 0.35), background=surface, bold=True)
-        )
-        # The name over the knob follows it, in the colour of the level it is nearest.
-        word = self.levels[nearest]
-        over = min(max(knob - display_width(word) // 2, x), max(x, self.rect.right - 2 - display_width(word)))
-        canvas.draw_text(
-            over, rail_y - 1, word, Style(foreground=heat_colour(theme, nearest / last), background=surface, bold=True)
-        )
-        self._labels(canvas, rail_y + 1, left, right, nearest, muted)
-        if self.current is not None:
+            elif fx_mode == "max":
+                knob_colour = overdrive_colour(theme, 1.0, now * 0.7, surface=surface)
+                knob_bg = bloom_background(theme, knob_colour, 0.55, surface=surface) or surface
+                canvas.draw_text(
+                    knob,
+                    rail_y,
+                    KNOB,
+                    Style(foreground=blend(knob_colour, theme.text, 0.5), background=knob_bg, bold=True),
+                )
+            else:
+                knob_colour = heat_colour(theme, position / last)
+                canvas.draw_text(
+                    knob,
+                    rail_y,
+                    KNOB,
+                    Style(foreground=blend(knob_colour, theme.text, 0.35), background=surface, bold=True),
+                )
+
+        # Floating level badge above the knob.
+        if rail_y - 1 < footer_y:
+            self._draw_floating_badge(canvas, rail_y - 1, x, room, knob, word, nearest, last, fx_mode, now, surface)
+        if rail_y + 1 < footer_y:
+            self._labels(canvas, rail_y + 1, left, right, nearest, muted)
+        if self.current is not None and rail_y + 2 < footer_y:
             now_column = self._column(self.current, left, right) - 1
-            canvas.draw_text(now_column, rail_y + 2, "now", muted, max_width=max(0, self.rect.right - 1 - now_column))
+            canvas.draw_text(
+                now_column,
+                rail_y + 2,
+                "now",
+                Style(foreground=theme.accent_bright, background=surface),
+                max_width=max(0, self.rect.right - 1 - now_column),
+            )
         note = self.notes.get(self.level, "")
-        if note:
-            canvas.draw_text(x, rail_y + 3, truncate(note, room), muted, max_width=room)
-        canvas.draw_text(x, self.rect.bottom - 1, truncate(self.HINT, room), muted, max_width=room)
+        if note and rail_y + 3 < footer_y:
+            canvas.draw_text(
+                x, rail_y + 3, truncate(note, room), Style(foreground=theme.subtle, background=surface), max_width=room
+            )
+        if footer_y - 1 > rail_y + 3:
+            draw_rule(canvas, theme, x, footer_y - 1, room, background=surface)
+        draw_key_footer(canvas, theme, x, footer_y, room, _FOOTER_CANDIDATES, background=surface)
+
+    def _draw_floating_badge(
+        self,
+        canvas: Canvas,
+        y: int,
+        x: int,
+        room: int,
+        knob: int,
+        word: str,
+        nearest: int,
+        last: int,
+        fx_mode: str,
+        now: float,
+        surface: str,
+    ) -> None:
+        theme = self.theme
+        if fx_mode in _FX_LEVELS and room >= display_width(word) + 6:
+            sparks = _ULTRA_SPARKS if fx_mode == "ultra" else _MAX_SPARKS
+            step = int(now * (14 if fx_mode == "ultra" else 10))
+            left_spark = sparks[step % len(sparks)]
+            right_spark = sparks[(step + 2) % len(sparks)]
+            pill_bg = (
+                plasma_colour(theme, now * 0.5, surface=surface)
+                if fx_mode == "ultra"
+                else overdrive_colour(theme, 0.9, now * 0.7, surface=surface)
+            )
+            spark_fg = (
+                plasma_colour(theme, now * 0.5 + 0.3, surface=surface)
+                if fx_mode == "ultra"
+                else blend(pill_bg, theme.text, 0.4)
+            )
+            spans = (
+                Span(f"{left_spark} ", Style(foreground=spark_fg, background=surface, bold=True)),
+                Span(f" {word} ", Style(foreground=accent_ink(theme, pill_bg), background=pill_bg, bold=True)),
+                Span(f" {right_spark}", Style(foreground=spark_fg, background=surface, bold=True)),
+            )
+            total = sum(display_width(span.text) for span in spans)
+            over = min(max(knob - total // 2, x), max(x, x + room - total))
+            canvas.draw_spans(over, y, spans, max_width=room)
+            return
+        shown_word = truncate(word, room)
+        over = min(max(knob - display_width(shown_word) // 2, x), max(x, x + room - display_width(shown_word)))
+        canvas.draw_text(
+            over,
+            y,
+            shown_word,
+            Style(foreground=heat_colour(theme, nearest / last), background=surface, bold=True),
+            max_width=room,
+        )
 
     def _labels(self, canvas: Canvas, y: int, left: int, right: int, nearest: int, muted: Style) -> None:
         """Write each level under its node, skipping the ones that would run into a label already written.

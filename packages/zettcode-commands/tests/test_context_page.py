@@ -106,9 +106,9 @@ def test_a_mark_too_near_the_right_edge_for_its_words_puts_them_to_its_left():
 def test_the_three_numbers_add_up_and_each_is_a_share_of_the_window():
     rows = texts(charts.window_lines(report_of(reported=40_000), 160_000, 72))
 
-    used = next(row for row in rows if row.startswith("Used"))
-    until = next(row for row in rows if row.startswith("Until compaction"))
-    free = next(row for row in rows if row.startswith("Free in window"))
+    used = next(row for row in rows if "Used" in row)
+    until = next(row for row in rows if "Until compaction" in row)
+    free = next(row for row in rows if "Free in window" in row)
     assert "40,000" in used and "20.0%" in used
     assert "120,000" in until and "60.0%" in until
     assert "160,000" in free and "80.0%" in free
@@ -117,8 +117,8 @@ def test_the_three_numbers_add_up_and_each_is_a_share_of_the_window():
 def test_past_the_compaction_point_nothing_is_left_before_it_and_the_gauge_is_hot():
     lines = charts.window_lines(report_of(reported=170_000), 160_000, 72)
 
-    until = next(text_of(line) for line in lines if text_of(line).startswith("Until compaction"))
-    assert until.split()[2] == "0"
+    until = next(text_of(line) for line in lines if "Until compaction" in text_of(line))
+    assert until.split()[3] == "0"
     assert {role for _, role in lines[1] if role.startswith("gauge_")} == {"gauge_hot"}
 
 
@@ -126,7 +126,7 @@ def test_a_model_that_is_never_compacted_has_no_mark_and_no_line_for_it():
     lines = charts.window_lines(report_of(reported=100_000), None, 72)
 
     assert charts.MARK not in "".join(texts(lines))
-    assert not any(text.startswith("Until compaction") for text in texts(lines))
+    assert not any("Until compaction" in text for text in texts(lines))
 
 
 # -- where the tokens went ----------------------------------------------------
