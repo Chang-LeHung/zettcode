@@ -2,34 +2,46 @@ const REPO = "https://github.com/Chang-LeHung/zettcode";
 
 const translations = {
   en: {
-    groups: ["Start", "Use it alone", "Work with several agents", "Configure & extend", "Help"],
-    pages: {
-      overview: "Guide overview",
-      capabilities: "What it can do",
-      "getting-started": "Getting started",
-      interface: "The interface",
-      keys: "Keys & mouse",
-      commands: "Commands",
-      sessions: "Sessions",
-      "code-review": "Code review",
-      harness: "The JIT harness",
-      messaging: "Talking between sessions",
-      daemons: "Background agents",
-      gateway: "Web gateway",
-      "code-agents": "Codex, Claude Code & Gemini",
-      app: "Desktop & phone apps",
-      context: "The context window",
-      usage: "Token usage",
-      config: "Configuration",
-      models: "Models",
-      instructions: "Project instructions",
-      memory: "Workspace memory",
-      "skills-and-mcp": "Skills & MCP",
-      plugins: "Plugins",
-      "plugin-api": "Plugin API",
-      faq: "Problems & questions",
+    groups: {
+      start: "Start",
+      terminal: "Terminal & Workflows",
+      harnesses: "External Harnesses",
+      multiAgent: "Multi-Agent & Remote",
+      config: "Configuration & Models",
+      extend: "Extend & Plugins",
+      help: "Help",
     },
-    subgroups: { context: "Models & context" },
+    pages: {
+      index: "Guide overview",
+      "getting-started": "Getting started",
+      workflows: "Key workflows",
+      "terminal/commands": "Commands & @ mentions",
+      "terminal/sessions": "Sessions & rewind",
+      "terminal/approvals": "Approvals & sandbox",
+      "terminal/code-review": "Code review",
+      "terminal/harness": "JIT harness",
+      "terminal/shortcuts": "Shortcuts & power tips",
+      "external-harnesses/index": "Overview",
+      "external-harnesses/foreground": "Foreground sessions",
+      "external-harnesses/background": "Background & gateway bots",
+      "multi-agent/daemons": "Background agents",
+      "multi-agent/swarm": "Swarm task groups",
+      "multi-agent/messaging": "Messaging & groups",
+      "multi-agent/gateway": "Web gateway & Graph",
+      "multi-agent/clients": "Desktop, mobile & editors",
+      "config/index": "Setup & diagnostics",
+      "config/models": "Models & providers",
+      "config/context-and-usage": "Context & token usage",
+      "config/instructions-memory": "Instructions & memory",
+      "config/themes-and-ui": "Themes, status line & pets",
+      "config/reference": "Configuration reference",
+      "extend/skills-and-mcp": "Skills & MCP",
+      "extend/plugins": "Using plugins",
+      "extend/plugin-quickstart": "Plugin quickstart",
+      "extend/plugin-guides": "Plugin guides",
+      "extend/plugin-reference": "Plugin API reference",
+      faq: "FAQ & troubleshooting",
+    },
     sdk: {
       menu: "SDK",
       groups: ["Get started", "Guides", "Examples & reference"],
@@ -54,47 +66,77 @@ const translations = {
       pages: { index: "Overview", api: "HTTP API", events: "Event stream" },
     },
     clients: {
-      menu: "Clients",
+      menu: "Server & Clients",
+      httpServer: "HTTP server",
       vscode: "VS Code extension",
       typescript: "TypeScript client",
+      apps: "Desktop, mobile & Zed",
       group: "In the editor",
       clientGroup: "Client library",
     },
-    guide: "Guide", reference: "Use it alone", agents: "Several agents", setup: "Configure", install: "Get started",
-    edit: "Edit this page on GitHub", license: "Released under the MIT license.", footer: "ZettCode",
-    prev: "Previous", next: "Next", outline: "On this page", updated: "Last updated", top: "Back to top", menu: "Guide menu",
-    appearance: "Appearance", light: "Switch to light theme", dark: "Switch to dark theme", language: "Change language",
-    notFound: "Page not found", quote: "This page may have moved. Let’s find your next step.", back: "Back to the guide",
+    nav: {
+      quickstart: "Quickstart",
+      guide: "Guide",
+      extend: "Plugins & Extend",
+    },
+    edit: "Edit this page on GitHub",
+    license: "Released under the MIT license.",
+    footer: "ZettCode",
+    prev: "Previous",
+    next: "Next",
+    outline: "On this page",
+    updated: "Last updated",
+    top: "Back to top",
+    menu: "Guide menu",
+    appearance: "Appearance",
+    light: "Switch to light theme",
+    dark: "Switch to dark theme",
+    language: "Change language",
+    notFound: "Page not found",
+    quote: "This page may have moved. Head back to the guide overview to find it.",
+    back: "Back to the guide",
   },
   zh: {
-    groups: ["开始", "单个会话", "多智能体协作", "配置与扩展", "帮助"],
-    pages: {
-      overview: "指南导览",
-      capabilities: "它能做什么",
-      "getting-started": "快速开始",
-      interface: "认识界面",
-      keys: "快捷键与鼠标",
-      commands: "命令参考",
-      sessions: "会话管理",
-      "code-review": "代码评审",
-      harness: "JIT harness",
-      messaging: "会话之间互发消息",
-      daemons: "后台 agent",
-      gateway: "网页网关",
-      "code-agents": "Codex、Claude Code 与 Gemini",
-      app: "桌面端与手机端",
-      context: "上下文窗口",
-      usage: "Token 用量",
-      config: "配置参考",
-      models: "模型",
-      instructions: "项目指令",
-      memory: "工作区记忆",
-      "skills-and-mcp": "Skills 与 MCP",
-      plugins: "插件",
-      "plugin-api": "插件 API",
-      faq: "常见问题",
+    groups: {
+      start: "开始",
+      terminal: "终端与核心工作流",
+      harnesses: "外部引擎集成",
+      multiAgent: "多智能体与多端协同",
+      config: "配置与模型",
+      extend: "扩展与插件开发",
+      help: "帮助",
     },
-    subgroups: { context: "模型与上下文" },
+    pages: {
+      index: "指南总览",
+      "getting-started": "快速开始",
+      workflows: "核心工作流实战",
+      "terminal/commands": "命令与 @ 引用",
+      "terminal/sessions": "会话与回退",
+      "terminal/approvals": "审批与安全沙箱",
+      "terminal/code-review": "代码评审闭环",
+      "terminal/harness": "JIT harness",
+      "terminal/shortcuts": "快捷键与效率技巧",
+      "external-harnesses/index": "概览",
+      "external-harnesses/foreground": "前台会话与命令适配",
+      "external-harnesses/background": "后台托管与网关 Bot",
+      "multi-agent/daemons": "后台 Agent",
+      "multi-agent/swarm": "Swarm 任务组",
+      "multi-agent/messaging": "会话通信与群组",
+      "multi-agent/gateway": "网页网关与 Graph",
+      "multi-agent/clients": "桌面端、手机端与编辑器",
+      "config/index": "配置上手与体检",
+      "config/models": "模型与服务商",
+      "config/context-and-usage": "上下文与 Token 用量",
+      "config/instructions-memory": "项目指令与记忆",
+      "config/themes-and-ui": "主题、状态栏与宠物",
+      "config/reference": "配置全量参考",
+      "extend/skills-and-mcp": "Skills 与 MCP",
+      "extend/plugins": "使用插件",
+      "extend/plugin-quickstart": "插件快速开发",
+      "extend/plugin-guides": "插件专题指南",
+      "extend/plugin-reference": "插件 API 参考",
+      faq: "常见问题与排错",
+    },
     sdk: {
       menu: "SDK",
       groups: ["开始", "使用指南", "示例与参考"],
@@ -119,64 +161,128 @@ const translations = {
       pages: { index: "概览", api: "HTTP API", events: "事件流" },
     },
     clients: {
-      menu: "客户端",
+      menu: "服务与客户端",
+      httpServer: "HTTP 服务器",
       vscode: "VS Code 扩展",
       typescript: "TypeScript 客户端",
+      apps: "桌面端、手机端与 Zed",
       group: "在编辑器里",
       clientGroup: "客户端库",
     },
-    guide: "使用指南", reference: "单个会话", agents: "多智能体", setup: "配置与扩展", install: "快速开始",
-    edit: "在 GitHub 上编辑此页", license: "以 MIT 许可证发布。", footer: "ZettCode",
-    prev: "上一篇", next: "下一篇", outline: "本页目录", updated: "最近更新", top: "回到顶部", menu: "指南目录",
-    appearance: "外观", light: "切换到浅色主题", dark: "切换到深色主题", language: "切换语言",
-    notFound: "页面不存在", quote: "这一页可能被移动了。回到指南，找到下一步。", back: "回到使用指南",
+    nav: {
+      quickstart: "快速开始",
+      guide: "使用指南",
+      extend: "扩展与插件",
+    },
+    edit: "在 GitHub 上编辑此页",
+    license: "以 MIT 许可证发布。",
+    footer: "ZettCode",
+    prev: "上一篇",
+    next: "下一篇",
+    outline: "本页目录",
+    updated: "最近更新",
+    top: "回到顶部",
+    menu: "指南目录",
+    appearance: "外观",
+    light: "切换到浅色主题",
+    dark: "切换到深色主题",
+    language: "切换语言",
+    notFound: "页面不存在",
+    quote: "这一页可能已被移动。回到指南总览，找到下一步。",
+    back: "回到指南总览",
   },
 };
 
-// The order of the guide, and the group each page sits in. `context` opens a subgroup: the three pages under it
-// are one subject -- how much the model can read, what it spent, and where that is reported -- so they are listed
-// nested under it rather than as three siblings that a reader has to guess belong together.
-const layout = [
-  { group: 0, pages: ["overview", "capabilities", "getting-started"] },
-  { group: 1, pages: ["interface", "keys", "commands", "sessions", "code-review", "harness"] },
-  { group: 2, pages: ["messaging", "daemons", "gateway", "code-agents", "app"] },
+type GroupKey = keyof typeof translations.en.groups;
+type PageSlug = keyof typeof translations.en.pages;
+
+interface SectionDef {
+  group: GroupKey;
+  collapsed?: boolean;
+  pages: PageSlug[];
+}
+
+const layout: SectionDef[] = [
+  { group: "start", pages: ["index", "getting-started", "workflows"] },
   {
-    group: 3,
+    group: "terminal",
+    collapsed: false,
     pages: [
-      { subgroup: true, pages: ["models", "context", "usage"] },
-      "config",
-      "instructions",
-      "memory",
-      "skills-and-mcp",
-      "plugins",
-      "plugin-api",
+      "terminal/commands",
+      "terminal/sessions",
+      "terminal/approvals",
+      "terminal/code-review",
+      "terminal/harness",
+      "terminal/shortcuts",
     ],
   },
-  { group: 4, pages: ["faq"] },
+  {
+    group: "harnesses",
+    collapsed: false,
+    pages: [
+      "external-harnesses/index",
+      "external-harnesses/foreground",
+      "external-harnesses/background",
+    ],
+  },
+  {
+    group: "multiAgent",
+    collapsed: true,
+    pages: [
+      "multi-agent/daemons",
+      "multi-agent/swarm",
+      "multi-agent/messaging",
+      "multi-agent/gateway",
+      "multi-agent/clients",
+    ],
+  },
+  {
+    group: "config",
+    collapsed: true,
+    pages: [
+      "config/index",
+      "config/models",
+      "config/context-and-usage",
+      "config/instructions-memory",
+      "config/themes-and-ui",
+      "config/reference",
+    ],
+  },
+  {
+    group: "extend",
+    collapsed: true,
+    pages: [
+      "extend/skills-and-mcp",
+      "extend/plugins",
+      "extend/plugin-quickstart",
+      "extend/plugin-guides",
+      "extend/plugin-reference",
+    ],
+  },
+  { group: "help", pages: ["faq"] },
 ];
 
-// The SDK is documented apart from the user guide: it is read by a different person, for a different reason, and has
-// its own sidebar. `index` is the section's front page, so it answers at the section's own address.
 const sdkLayout = [
   { group: 0, pages: ["index", "quickstart", "concepts"] },
   { group: 1, pages: ["client", "running", "events", "approvals", "sessions", "usage", "errors"] },
   { group: 2, pages: ["cookbook", "reference"] },
 ];
 
-// The server has its own sidebar for the same reason the SDK does: it is read by someone embedding ZettCode in
-// another program, not by someone using the terminal.
 const serverLayout = [
   { group: 0, pages: ["index"] },
   { group: 1, pages: ["api", "events"] },
 ];
 
-// The two clients have sidebars of their own, because they are used, not administered: one reader wants to put the
-// editor to work, the other wants to drive the server from a program of their own.
+function pageLink(prefix: string, slug: PageSlug): string {
+  if (slug === "index") return prefix;
+  if (slug.endsWith("/index")) return prefix + slug.slice(0, -"/index".length) + "/";
+  return prefix + slug;
+}
 
 export function navigation(language: keyof typeof translations) {
   const text = translations[language];
   const prefix = language === "zh" ? "/zh/guide/" : "/guide/";
-  const page = (slug: string) => ({ text: text.pages[slug as keyof typeof text.pages], link: prefix + slug });
+  const page = (slug: PageSlug) => ({ text: text.pages[slug], link: pageLink(prefix, slug) });
 
   const sdkText = text.sdk;
   const sdkPrefix = language === "zh" ? "/zh/sdk/" : "/sdk/";
@@ -184,7 +290,10 @@ export function navigation(language: keyof typeof translations) {
     text: sdkText.pages[slug as keyof typeof sdkText.pages],
     link: slug === "index" ? sdkPrefix : sdkPrefix + slug,
   });
-  const sdkSidebar = sdkLayout.map(({ group, pages }) => ({ text: sdkText.groups[group], items: pages.map(sdkPage) }));
+  const sdkSidebar = sdkLayout.map(({ group, pages }) => ({
+    text: sdkText.groups[group],
+    items: pages.map(sdkPage),
+  }));
 
   const serverText = text.server;
   const serverPrefix = language === "zh" ? "/zh/server/" : "/server/";
@@ -204,34 +313,34 @@ export function navigation(language: keyof typeof translations) {
     { text: text.clients.clientGroup, items: [{ text: text.clients.typescript, link: typescriptPrefix }] },
   ];
 
-  const sidebar = layout.map(({ group, pages }) => ({
+  const sidebar = layout.map(({ group, collapsed, pages }) => ({
     text: text.groups[group],
-    items: pages.map((entry) => (typeof entry === "string" ? page(entry) : { text: text.subgroups.context, collapsed: false, items: entry.pages.map(page) })),
+    ...(collapsed !== undefined ? { collapsed } : {}),
+    items: pages.map(page),
   }));
-
-  // The nav menus list the pages flat: a dropdown is short, and a nested menu there reads as a second level of
-  // navigation that is not one. The sidebar keeps the grouping, which is where a reader scans the subject list.
-  const byGroup = (index: number) => pageSlugs(index).map(page);
-  const pageSlugs = (index: number) =>
-    layout[index].pages.flatMap((entry) => (typeof entry === "string" ? [entry] : entry.pages));
 
   return {
     nav: [
-      // "Get started" leads the bar: it is what a first-time reader wants, and the last place a nav item is looked for
-      // is the far right.
-      { text: text.install, link: prefix + "getting-started" },
-      { text: text.guide, link: prefix + "overview", activeMatch: `${prefix}(overview|capabilities|getting-started)` },
-      { text: text.reference, activeMatch: `${prefix}(${pageSlugs(1).join("|")})`, items: byGroup(1) },
-      { text: text.agents, activeMatch: `${prefix}(${pageSlugs(2).join("|")})`, items: byGroup(2) },
-      { text: text.setup, activeMatch: `${prefix}(${pageSlugs(3).join("|")})`, items: byGroup(3) },
-      { text: sdkText.menu, link: sdkPrefix, activeMatch: sdkPrefix },
-      { text: serverText.menu, link: serverPrefix, activeMatch: serverPrefix },
+      { text: text.nav.quickstart, link: prefix + "getting-started" },
+      {
+        text: text.nav.guide,
+        link: prefix,
+        activeMatch: `^${prefix}(?!(getting-started|extend/))`,
+      },
+      {
+        text: text.nav.extend,
+        link: prefix + "extend/plugins",
+        activeMatch: `^${prefix}extend/`,
+      },
+      { text: sdkText.menu, link: sdkPrefix, activeMatch: `^${sdkPrefix}` },
       {
         text: text.clients.menu,
-        activeMatch: `${vscodePrefix}|${typescriptPrefix}`,
+        activeMatch: `^(${serverPrefix}|${vscodePrefix}|${typescriptPrefix})`,
         items: [
-          { text: text.clients.vscode, link: vscodePrefix },
+          { text: text.clients.httpServer, link: serverPrefix },
           { text: text.clients.typescript, link: typescriptPrefix },
+          { text: text.clients.vscode, link: vscodePrefix },
+          { text: text.clients.apps, link: prefix + "multi-agent/clients" },
         ],
       },
     ],
@@ -253,6 +362,6 @@ export function navigation(language: keyof typeof translations) {
     lightModeSwitchTitle: text.light,
     darkModeSwitchTitle: text.dark,
     langMenuLabel: text.language,
-    notFound: { title: text.notFound, quote: text.quote, linkText: text.back, link: prefix + "overview" },
+    notFound: { title: text.notFound, quote: text.quote, linkText: text.back, link: prefix },
   };
 }

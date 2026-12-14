@@ -45,8 +45,12 @@ def code_blocks(path: str, language: str) -> list[str]:
         "README.zh-CN.md",
         "docs/guide/getting-started.md",
         "docs/zh/guide/getting-started.md",
-        "docs/guide/config.md",
-        "docs/zh/guide/config.md",
+        "docs/guide/config/models.md",
+        "docs/zh/guide/config/models.md",
+        "docs/guide/config/themes-and-ui.md",
+        "docs/zh/guide/config/themes-and-ui.md",
+        "docs/guide/config/reference.md",
+        "docs/zh/guide/config/reference.md",
     ],
 )
 def test_documented_config_examples_load_with_the_real_parser(path, tmp_path, monkeypatch):
@@ -83,7 +87,7 @@ def test_documented_config_examples_load_with_the_real_parser(path, tmp_path, mo
                 assert model.multimodal is (model.model == "deepseek-flash")
 
 
-@pytest.mark.parametrize("path", ["docs/guide/skills-and-mcp.md", "docs/zh/guide/skills-and-mcp.md"])
+@pytest.mark.parametrize("path", ["docs/guide/extend/skills-and-mcp.md", "docs/zh/guide/extend/skills-and-mcp.md"])
 def test_documented_mcp_examples_parse_without_starting_servers(path):
     import json
 
@@ -115,14 +119,20 @@ class ExampleCommandUi(CommandUi):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("path", ["docs/guide/plugin-api.md", "docs/zh/guide/plugin-api.md"])
-async def test_documented_plugin_registers_and_runs_its_command(path, tmp_path):
-    examples = code_blocks(path, "python")
+@pytest.mark.parametrize(
+    "paths",
+    [
+        ("docs/guide/extend/plugin-quickstart.md", "docs/guide/extend/plugin-guides.md"),
+        ("docs/zh/guide/extend/plugin-quickstart.md", "docs/zh/guide/extend/plugin-guides.md"),
+    ],
+)
+async def test_documented_plugin_registers_and_runs_its_command(paths, tmp_path):
+    examples = [block for path in paths for block in code_blocks(path, "python")]
     # The original examples plus child hooks, rendering aliases, plugin tips and help notes.
     assert len(examples) == 20
     namespace = {}
     for example in examples:
-        exec(compile(example, path, "exec"), namespace)
+        exec(compile(example, paths[0], "exec"), namespace)
     config = ZettCodeConfig(
         workspace=tmp_path,
         store=tmp_path / "sessions",
@@ -220,15 +230,27 @@ def render_terminal():
     return module
 
 
+def _guide_slug(root: Path, path: Path) -> str:
+    """Return the URL slug relative to ``docs/guide/`` (or ``docs/zh/guide/``) for a markdown file."""
+    rel = path.relative_to(root).as_posix().removesuffix(".md")
+    if rel == "index":
+        return ""
+    if rel.endswith("/index"):
+        return rel.removesuffix("index")
+    return rel
+
+
 def test_every_english_guide_page_has_a_chinese_counterpart():
-    english = {path.name for path in (ROOT / "docs/guide").glob("*.md")}
-    chinese = {path.name for path in (ROOT / "docs/zh/guide").glob("*.md")}
+    en_root = ROOT / "docs/guide"
+    zh_root = ROOT / "docs/zh/guide"
+    english = {path.relative_to(en_root).as_posix() for path in en_root.rglob("*.md")}
+    chinese = {path.relative_to(zh_root).as_posix() for path in zh_root.rglob("*.md")}
 
     assert english == chinese
-    assert "overview.md" in english
+    assert "index.md" in english
 
 
-@pytest.mark.parametrize("path", ["docs/guide/commands.md", "docs/zh/guide/commands.md"])
+@pytest.mark.parametrize("path", ["docs/guide/terminal/commands.md", "docs/zh/guide/terminal/commands.md"])
 def test_the_harness_row_promises_the_limits_the_command_uses(path):
     """The two numbers a reader is told about are the command's own constants, not a second copy of them."""
     from zettcode.jit_harness.command import MAX_DESCRIPTION, MAX_SHOWN
@@ -402,55 +424,66 @@ def test_every_guide_page_is_reachable_from_the_sidebar(language, prefix, direct
     """A page that exists but is not in the sidebar can only be found by guessing its address."""
     navigation = _navigation(language)
     linked = _linked_slugs(navigation, prefix, menus=False)
-    pages = {path.stem for path in (ROOT / directory).glob("*.md")}
+    root = ROOT / directory
+    pages = {_guide_slug(root, path) for path in root.rglob("*.md")}
 
     assert pages - set(linked) == set(), "every page is listed"
     assert set(linked) <= pages, "and nothing listed is missing"
     assert len(linked) == len(set(linked)), "no page listed twice"
     if prefix in ("/guide/", "/zh/guide/"):
-        assert "usage" in linked and "context" in linked
+        assert "config/context-and-usage" in linked and "external-harnesses/foreground" in linked
 
-    # The menus list the same pages again, and not all of them by design: the first pages are reached from their
-    # own nav entries. What must hold is that no menu points anywhere that is not a page.
     menu_links = [
         link for menu in navigation["nav"] for link in _linked_slugs({"sidebar": {prefix: []}, "nav": [menu]}, prefix)
     ]
     assert set(menu_links) <= pages
 
 
-def test_the_models_and_context_pages_are_nested_together():
-    """The three pages about the window are one subject, so the sidebar lists them under one heading."""
+def test_guide_sidebar_groups_core_topics():
+    """Major topic areas are grouped into collapsible sections rather than flattened."""
     navigation = _navigation("en")
+    groups = {
+        section["text"]: [item["link"] for item in section["items"]] for section in navigation["sidebar"]["/guide/"]
+    }
 
-    subgroups = [
-        group
-        for section in navigation["sidebar"]["/guide/"]
-        for group in section["items"]
-        if group.get("items") and group["text"] == "Models & context"
-    ]
-
-    assert len(subgroups) == 1
-    assert [page["link"] for page in subgroups[0]["items"]] == ["/guide/models", "/guide/context", "/guide/usage"]
+    assert "/guide/config/models" in groups["Configuration & Models"]
+    assert "/guide/config/context-and-usage" in groups["Configuration & Models"]
+    assert "/guide/external-harnesses/foreground" in groups["External Harnesses"]
+    assert "/guide/extend/plugin-quickstart" in groups["Extend & Plugins"]
 
 
 def test_every_guide_link_points_at_a_page_and_an_anchor_that_exists():
     """A guide link is checked against the files themselves: a renamed heading must not leave a dead anchor."""
-    anchors = {path.stem: _headings(path) for path in (ROOT / "docs/guide").glob("*.md")}
-    anchors |= {f"zh/{path.stem}": _headings(path) for path in (ROOT / "docs/zh/guide").glob("*.md")}
+    en_root = ROOT / "docs/guide"
+    zh_root = ROOT / "docs/zh/guide"
+    anchors = {_guide_slug(en_root, path): _headings(path) for path in en_root.rglob("*.md")}
+    anchors |= {f"zh/{_guide_slug(zh_root, path)}": _headings(path) for path in zh_root.rglob("*.md")}
     broken: list[str] = []
-    for path in sorted((ROOT / "docs/guide").glob("*.md")) + sorted((ROOT / "docs/zh/guide").glob("*.md")):
+    for path in sorted(en_root.rglob("*.md")) + sorted(zh_root.rglob("*.md")):
         # An image is checked by the picture test; strip it here so its path is not read as a link.
         text = re.sub(r"!\[[^\]]*\]\([^)]*\)", "", path.read_text(encoding="utf-8"))
         for link in re.findall(r"\]\((/[^)\s]+)\)", text):
-            if link.startswith(("#", "/sdk/", "/zh/sdk/")):  # the SDK pages are checked by test_sdk_docs
+            if link.startswith(
+                (
+                    "#",
+                    "/sdk/",
+                    "/zh/sdk/",
+                    "/server/",
+                    "/zh/server/",
+                    "/vscode/",
+                    "/zh/vscode/",
+                    "/typescript/",
+                    "/zh/typescript/",
+                )
+            ):
                 continue
             target, _, anchor = link.partition("#")
             page = target.removeprefix("/zh/guide/") if target.startswith("/zh/") else target.removeprefix("/guide/")
             page = f"zh/{page}" if target.startswith("/zh/") else page
             if page not in anchors:
-                broken.append(f"{path.name}: {link} names no page")
+                broken.append(f"{path.relative_to(ROOT)}: {link} names no page")
             elif anchor and anchor not in anchors[page]:
-                broken.append(f"{path.name}: {link} names no heading")
+                broken.append(f"{path.relative_to(ROOT)}: {link} names no heading")
 
     assert broken == []
 
@@ -458,10 +491,10 @@ def test_every_guide_link_points_at_a_page_and_an_anchor_that_exists():
 def test_every_picture_the_guide_shows_is_published():
     """The clips below the pictures are the page's own words; the files they name must be in ``docs/public``."""
     broken: list[str] = []
-    for path in sorted((ROOT / "docs/guide").glob("*.md")) + sorted((ROOT / "docs/zh/guide").glob("*.md")):
+    for path in sorted((ROOT / "docs/guide").rglob("*.md")) + sorted((ROOT / "docs/zh/guide").rglob("*.md")):
         for source in re.findall(r"!\[[^\]]*\]\((/[^)\s]+)\)", path.read_text(encoding="utf-8")):
             if not (ROOT / "docs/public" / source.removeprefix("/")).is_file():
-                broken.append(f"{path.name}: {source}")
+                broken.append(f"{path.relative_to(ROOT)}: {source}")
 
     assert broken == []
 

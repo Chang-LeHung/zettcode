@@ -13,9 +13,9 @@
 
 ZettCode is a terminal coding agent that writes its own tools and works with other agents. Its **JIT harness** turns
 repeated steps into reusable tools, cutting round trips to the model and keeping intermediate output out of its
-context. **Agent teams** combine your interactive session with [background agents](https://chang-lehung.github.io/zettcode/guide/daemons)
+context. **Agent teams** combine your interactive session with [background agents](https://chang-lehung.github.io/zettcode/guide/multi-agent/daemons)
 (daemons) that can keep running when you close your terminal. Delegate a task to one agent or use a
-[group chat](https://chang-lehung.github.io/zettcode/guide/messaging) to coordinate several.
+[group chat](https://chang-lehung.github.io/zettcode/guide/multi-agent/messaging) to coordinate several.
 
 <p align="center">
   <img src="docs/public/terminal.svg" width="1000" alt="A ZettCode session showing file reads, an edit, and a passing test" />
@@ -117,7 +117,7 @@ env ZETTCODE_CONFIG="$HOME/.zettcode/work.toml" zettcode  # Bash / Zsh / Fish
 In PowerShell, set `$env:ZETTCODE_CONFIG = "$HOME/.zettcode/work.toml"` before running `zettcode`. The selected file
 replaces `config.toml`; the files are not merged. In PowerShell, run `Remove-Item Env:ZETTCODE_CONFIG` when done.
 
-See the [configuration reference](https://chang-lehung.github.io/zettcode/guide/config) for all model fields,
+See the [configuration reference](https://chang-lehung.github.io/zettcode/guide/config/reference) for all model fields,
 prompt placeholders, and platform-specific environment commands.
 
 ## Build and reuse tools with the JIT harness
@@ -146,15 +146,15 @@ jit = false
 
 `/harness gen` enables it for the current run; `/harness reset` turns it off again without deleting any tools.
 At `full` permission, generated tools can run with your access, outside the sandbox. See the
-[JIT harness guide](https://chang-lehung.github.io/zettcode/guide/harness) for how to reuse another session's tools.
+[JIT harness guide](https://chang-lehung.github.io/zettcode/guide/terminal/harness) for how to reuse another session's tools.
 
 ## What to try
 
 | Try | What it does |
 | --- | --- |
-| [`/usage`](https://chang-lehung.github.io/zettcode/guide/usage) | Check project token usage by model, session, or day. |
-| [`/code-review`](https://chang-lehung.github.io/zettcode/guide/code-review) | Ask a separate agent to review uncommitted changes. |
-| [`@name`](https://chang-lehung.github.io/zettcode/guide/messaging) | Address another local session, including [Codex or Claude Code](https://chang-lehung.github.io/zettcode/guide/code-agents). |
+| [`/usage`](https://chang-lehung.github.io/zettcode/guide/config/context-and-usage) | Check project token usage by model, session, or day. |
+| [`/code-review`](https://chang-lehung.github.io/zettcode/guide/terminal/code-review) | Ask a separate agent to review uncommitted changes. |
+| [`@name`](https://chang-lehung.github.io/zettcode/guide/multi-agent/messaging) | Address another local session, including [Codex, Claude Code, or AGY](https://chang-lehung.github.io/zettcode/guide/external-harnesses/). |
 
 ## Delegate to a background agent
 
@@ -182,7 +182,7 @@ own session. For example, while editing a feature, ask it to map the test covera
 
 A daemon has nobody to approve shell commands. `/bgagent` maps `ask` to `safe`, keeps `safe` or `full`, and refuses
 under `deny`. A handoff does **not** create a separate Git worktree; use separate worktrees if both agents will edit
-in parallel. See the [background-agent guide](https://chang-lehung.github.io/zettcode/guide/daemons) for details.
+in parallel. See the [background-agent guide](https://chang-lehung.github.io/zettcode/guide/multi-agent/daemons) for details.
 
 ### Follow the work in the web gateway
 
@@ -194,7 +194,7 @@ zettcode gateway start
 
 Open the address it prints (by default `http://127.0.0.1:8765`). In **Chats**, open a session or create a group to
 message several agents. Use **Graph** to see messages travel between sessions and groups or replay earlier traffic.
-The gateway is local-only by default; see the [gateway guide](https://chang-lehung.github.io/zettcode/guide/gateway#signing-in-and-who-may-use-it)
+The gateway is local-only by default; see the [gateway guide](https://chang-lehung.github.io/zettcode/guide/multi-agent/gateway#signing-in-and-who-may-use-it)
 before opening it to another machine. Run `zettcode gateway stop` to shut it down.
 
 <p align="center">
@@ -211,7 +211,7 @@ before opening it to another machine. Run `zettcode gateway stop` to shut it dow
 ## Integrate or contribute
 
 - [Python SDK](https://chang-lehung.github.io/zettcode/sdk/), [HTTP API](https://chang-lehung.github.io/zettcode/server/), and [TypeScript client](https://chang-lehung.github.io/zettcode/typescript/)
-- [Desktop and mobile apps](https://chang-lehung.github.io/zettcode/guide/app)
+- [Desktop, mobile & editors](https://chang-lehung.github.io/zettcode/guide/multi-agent/clients)
 - For contributors: [`AGENTS.md`](AGENTS.md) and [architecture notes](docs/internal/). Run `uv sync` to set up the workspace, `make check` for checks relevant to your changes, or `make docs` to preview the guide.
 
 MIT · [License](LICENSE)

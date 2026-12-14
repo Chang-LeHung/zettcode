@@ -230,7 +230,7 @@ if report and report.fraction > 0.7:
 
 `compact()` 立即总结对话较早的部分，不增加一轮。它返回 `Compaction(summary, compressed, kept)`；没有值得折叠的内容时返回 `None`；对话已经压缩到最新消息时抛出 `NothingToDoError`。agent 也会在模型的 `compact_percent` 处自动压缩；手动调用用于想更早压缩的时候。
 
-每个来源的含义，见[上下文窗口](/zh/guide/context)。
+每个来源的含义，见[上下文与 Token 用量](/zh/guide/config/context-and-usage)。
 
 ## 恢复被中断的请求
 

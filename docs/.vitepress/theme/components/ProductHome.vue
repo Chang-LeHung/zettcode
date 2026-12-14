@@ -35,7 +35,7 @@ onUnmounted(() => clearTimeout(timeout));
         <p class="hero-description">{{ copy.description }}</p>
         <div class="hero-actions">
           <a class="primary-action" :href="withBase(guide + 'getting-started')">{{ copy.start }} <span aria-hidden="true">↗</span></a>
-          <a class="secondary-action" :href="withBase(guide + 'overview')">{{ copy.guide }} <span aria-hidden="true">→</span></a>
+          <a class="secondary-action" :href="withBase(guide)">{{ copy.guide }} <span aria-hidden="true">→</span></a>
         </div>
         <div class="install-command">
           <span aria-hidden="true">$</span>

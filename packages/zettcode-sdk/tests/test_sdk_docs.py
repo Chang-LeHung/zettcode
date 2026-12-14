@@ -226,7 +226,7 @@ def test_every_link_points_at_a_page_and_a_heading_that_exist(page):
     assert broken == []
 
 
-@pytest.mark.parametrize("page", ["docs/guide/overview.md", "docs/zh/guide/overview.md"])
+@pytest.mark.parametrize("page", ["docs/guide/index.md", "docs/zh/guide/index.md"])
 def test_the_guide_points_at_the_sdk(page):
     text = (ROOT / page).read_text(encoding="utf-8")
     prefix = "/zh/sdk/" if "/zh/" in page else "/sdk/"

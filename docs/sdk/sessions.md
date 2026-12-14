@@ -237,7 +237,7 @@ if report and report.fraction > 0.7:
 
 `compact()` summarizes the older part of the conversation now, without adding a turn. It returns a `Compaction(summary, compressed, kept)`, or `None` when there was nothing worth folding, and raises `NothingToDoError` when the conversation is already compacted to its newest message. The agent also compacts by itself at the model's `compact_percent`; a manual call is for when you want it earlier.
 
-See [the context window](/guide/context) for what each source means.
+See [Context & token usage](/guide/config/context-and-usage) for what each source means.
 
 ## Resuming an interrupted request
 

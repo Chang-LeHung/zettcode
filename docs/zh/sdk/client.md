@@ -80,7 +80,7 @@ except zc.ConfigurationError as error:
 | `update_file` | `str`、`Path` | 那次检查留下什么。 |
 | `harness_dir` | `str`、`Path` | 模型写的工具存放在哪。 |
 
-每一项的含义就是[配置参考](/zh/guide/config)里同名键的含义；在这里传一个值，与在文件里写那一行等价。
+每一项的含义就是[配置全量参考](/zh/guide/config/reference)里同名键的含义；在这里传一个值，与在文件里写那一行等价。
 
 ## 配置从哪里来
 
@@ -88,7 +88,7 @@ except zc.ConfigurationError as error:
 
 1. **`config=`**，一份现成的 `ZettCodeConfig`，原样使用。
 2. **`models=`**，叠加在默认值之上，完全不读配置文件。
-3. **配置文件**：`config_path=`，否则 `$ZETTCODE_CONFIG`，否则 `~/.zettcode/config.toml`。这就是终端读的那个文件，所以你已经配好的[模型](/zh/guide/models)和[设置](/zh/guide/config)都会生效。
+3. **配置文件**：`config_path=`，否则 `$ZETTCODE_CONFIG`，否则 `~/.zettcode/config.toml`。这就是终端读的那个文件，所以你已经配好的[模型](/zh/guide/config/models)和[设置](/zh/guide/config/reference)都会生效。
 
 关键字设置会叠加在你用的那一种之上。故事就是这些，没有隐藏的第四个来源。
 
