@@ -3,45 +3,49 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Sequence
-from dataclasses import dataclass
 
 from zettcode.presenters.text import terminal_safe
-from zettcode.tui import SEPARATOR, Canvas, Rect, Span, Style, TextLine, Theme
-from zettcode.tui.render import blend, contrast, display_width, wrap_columns, wrap_words
+from zettcode.tui import Rect, Span, Style, TextLine, Theme
+from zettcode.tui.render import blend, display_width, wrap_columns, wrap_words
+from zettcode.tui.widgets.chrome import (
+    EMPTY_VALUE,
+    RULE_GLYPH,
+    KeyHint,
+    TabHitbox,
+    TabItem,
+    accent_ink,
+    draw_key_footer,
+    draw_rule,
+    draw_tab_bar,
+    tail_text,
+)
 
 from .document_page import DocumentPage
-
-#: Horizontal rule glyph used under headers and above footers.
-RULE_GLYPH = "\u2500"
-
-#: Placeholder for unavailable cell values.
-EMPTY_VALUE = "\u2014"
 
 #: Minimum cache-hit colour blend so even low measured rates read distinctly from dashes.
 _CACHE_FLOOR = 0.4
 
-#: Key-value hint pair shown in a page footer, e.g. ``("i", "details")``.
-KeyHint = tuple[str, str]
-
 #: One grouped section in :class:`DetailPage`: ``(heading, ((label, value), ...))``.
 DetailSection = tuple[str, Sequence[tuple[str, str]]]
 
-
-@dataclass(frozen=True, slots=True)
-class TabItem:
-    """One tab in a full-screen page header."""
-
-    label: str
-    count: int | None = None
-
-
-def accent_ink(theme: Theme, background: str | None = None) -> str:
-    """Return a high-contrast foreground colour for text painted over ``background``."""
-    fill = background or theme.accent
-    ink = theme.surface_alt
-    if contrast(ink, fill) < 4.5:
-        return max(("#ffffff", "#000000"), key=lambda colour: contrast(colour, fill))
-    return ink
+__all__ = [
+    "EMPTY_VALUE",
+    "RULE_GLYPH",
+    "DetailPage",
+    "DetailSection",
+    "KeyHint",
+    "TabHitbox",
+    "TabItem",
+    "accent_ink",
+    "cache_colour",
+    "context_colour",
+    "draw_key_footer",
+    "draw_rule",
+    "draw_tab_bar",
+    "state_colour",
+    "state_glyph",
+    "tail_text",
+]
 
 
 def state_glyph(state: str) -> str:
@@ -89,186 +93,8 @@ def cache_colour(theme: Theme, rate: float | None) -> str:
     return blend(theme.subtle, theme.accent, _CACHE_FLOOR + (1.0 - _CACHE_FLOOR) * clamped)
 
 
-def tail_text(text: str, width: int) -> str:
-    """Keep the trailing ``width`` cells of ``text``, prefixing an ellipsis when the head is clipped."""
-    if width <= 0:
-        return ""
-    if display_width(text) <= width:
-        return text
-    if width == 1:
-        return "\u2026"
-    kept: list[str] = []
-    used = 1
-    for ch in reversed(text):
-        step = display_width(ch)
-        if used + step > width:
-            break
-        kept.append(ch)
-        used += step
-    return "\u2026" + "".join(reversed(kept))
-
-
-def draw_rule(canvas: Canvas, theme: Theme, x: int, y: int, width: int, *, background: str | None = None) -> None:
-    """Paint a subtle horizontal separator across ``width`` columns."""
-    if width <= 0:
-        return
-    fill = background if background is not None else theme.surface_alt
-    canvas.draw_text(x, y, RULE_GLYPH * width, Style(foreground=theme.border, background=fill), max_width=width)
-
-
-def _tab_spans(
-    tab: TabItem,
-    *,
-    is_active: bool,
-    show_count: bool,
-    active_style: Style,
-    inactive_style: Style,
-    count_style: Style,
-) -> tuple[Span, ...]:
-    suffix = f" {tab.count}" if show_count and tab.count is not None else ""
-    if is_active:
-        return (Span(f" {tab.label}{suffix} ", active_style),)
-    if suffix:
-        return (Span(tab.label, inactive_style), Span(suffix, count_style))
-    return (Span(tab.label, inactive_style),)
-
-
-def _spans_width(spans: Sequence[Span]) -> int:
-    return sum(display_width(span.text) for span in spans)
-
-
-def draw_tab_bar(
-    canvas: Canvas,
-    theme: Theme,
-    x: int,
-    y: int,
-    room: int,
-    *,
-    title: str,
-    tabs: Sequence[TabItem],
-    active: int,
-    short_title: str = "",
-    right_spans: Sequence[Span] = (),
-    background: str | None = None,
-) -> bool:
-    """Draw a responsive title + tab strip + optional right-aligned status spans.
-
-    Returns whether the full tab strip was shown (``False`` when narrow mode collapsed to the active tab only).
-    """
-    if room <= 0 or not tabs:
-        return False
-    active = max(0, min(active, len(tabs) - 1))
-    fill = background if background is not None else theme.surface_alt
-    title_style = Style(foreground=theme.text, background=fill, bold=True)
-    active_style = Style(foreground=accent_ink(theme, theme.accent), background=theme.accent, bold=True)
-    inactive_style = Style(foreground=theme.subtle, background=fill)
-    count_style = Style(foreground=theme.muted, background=fill)
-    spacer_style = Style(background=fill)
-
-    def build(show_counts: bool, gap: int) -> tuple[Span, ...]:
-        out: list[Span] = []
-        for idx, tab in enumerate(tabs):
-            if idx:
-                out.append(Span(" " * gap, spacer_style))
-            out.extend(
-                _tab_spans(
-                    tab,
-                    is_active=idx == active,
-                    show_count=show_counts,
-                    active_style=active_style,
-                    inactive_style=inactive_style,
-                    count_style=count_style,
-                )
-            )
-        return tuple(out)
-
-    # Pick the richest tab layout that fits (prefer keeping the page title before dropping it for counts).
-    chosen_tabs: tuple[Span, ...] | None = None
-    chosen_title = ""
-    title_gap = 0
-    title_candidates = tuple(dict.fromkeys(t for t in (title, short_title, "") if t is not None))
-    for candidate_title in title_candidates:
-        for show_counts in (True, False):
-            for gap in (2, 1):
-                strip = build(show_counts, gap)
-                strip_width = _spans_width(strip)
-                t_gap = (2 if gap == 1 else 3) if candidate_title else 0
-                if display_width(candidate_title) + t_gap + strip_width <= room:
-                    chosen_tabs = strip
-                    chosen_title = candidate_title
-                    title_gap = t_gap
-                    break
-            if chosen_tabs is not None:
-                break
-        if chosen_tabs is not None:
-            break
-
-    compact = chosen_tabs is None
-    if chosen_tabs is None:
-        chosen_tabs = _tab_spans(
-            tabs[active],
-            is_active=True,
-            show_count=False,
-            active_style=active_style,
-            inactive_style=inactive_style,
-            count_style=count_style,
-        )
-        chosen_title = ""
-        title_gap = 0
-
-    cursor = x
-    if chosen_title:
-        cursor += canvas.draw_text(cursor, y, chosen_title, title_style, max_width=room)
-        cursor += title_gap
-    cursor += canvas.draw_spans(cursor, y, chosen_tabs, max_width=max(0, x + room - cursor))
-
-    if right_spans and not compact:
-        right_width = _spans_width(right_spans)
-        if cursor + 2 + right_width <= x + room:
-            canvas.draw_spans(x + room - right_width, y, tuple(right_spans), max_width=right_width)
-    return not compact
-
-
-def draw_key_footer(
-    canvas: Canvas,
-    theme: Theme,
-    x: int,
-    y: int,
-    room: int,
-    candidates: Sequence[Sequence[KeyHint]],
-    *,
-    background: str | None = None,
-) -> None:
-    """Paint the first key-hint candidate list that fits cleanly in ``room`` columns."""
-    if room <= 0 or not candidates:
-        return
-    fill = background if background is not None else theme.surface_alt
-    key_style = Style(foreground=theme.accent_bright, background=fill, bold=True)
-    label_style = Style(foreground=theme.subtle, background=fill)
-    sep_style = Style(foreground=theme.muted, background=fill)
-
-    chosen = candidates[-1]
-    for group in candidates:
-        rendered = f" {SEPARATOR} ".join(f"{k} {label}" if label else k for k, label in group if k or label)
-        if display_width(rendered) <= room:
-            chosen = group
-            break
-
-    spans: list[Span] = []
-    for key, label in chosen:
-        if not key and not label:
-            continue
-        if spans:
-            spans.append(Span(f" {SEPARATOR} ", sep_style))
-        if key:
-            spans.append(Span(key, key_style))
-        if label:
-            spans.append(Span(f" {label}" if key else label, label_style))
-    canvas.draw_spans(x, y, tuple(spans), max_width=room)
-
-
 class DetailPage(DocumentPage):
-    """Grouped key-value detail viewer shared by ``/hub`` and ``/tree``."""
+    """Grouped key-value detail viewer shared by ``/hub``, ``/tree``, and ``/inbox``."""
 
     def __init__(
         self,

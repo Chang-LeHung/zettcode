@@ -760,10 +760,217 @@ def test_the_page_tabs_to_tools_and_marks_banned_and_active_rows(tmp_path: Path)
     assert page.title.startswith("Tools")
     assert [item.danger for item in page.list.items] == [True, False, False]
     assert [item.current for item in page.list.items] == [False, True, False]
-    from zettcode.tui import DARK
+    from zettcode.tui import DARK, Canvas, Rect
 
-    parts = page._tab_parts(DARK)
-    assert ("[Tools]", DARK.accent) in parts and ("Harnesses", DARK.muted) in parts
+    canvas = Canvas(80, 14)
+    page.layout(Rect(0, 0, 80, 14))
+    page.render(canvas)
+    header_line = "".join(cell.character for cell in canvas.cells[1])
+    assert "Harness" in header_line and "Harnesses 0" in header_line and "Tools 3" in header_line
+    assert "● on" in header_line
+    tools_col = header_line.index("Tools 3")
+    assert canvas.cells[1][tools_col].style.background == DARK.accent
+
+
+def test_harness_page_supports_arrows_mouse_tabs_filter_and_previews(tmp_path: Path):
+    from zettcode.jit_harness.page import HarnessPage, HarnessTarget, TableRow, TableView
+    from zettcode.tui.testing import Harness
+
+    doc = tmp_path / "notes.md"
+    doc.write_text("# Guide\n\nHelpful **notes** for the harness.\n", encoding="utf-8")
+    target = HarnessTarget("mine", tmp_path / "mine")
+    closed: list[int] = []
+    page = HarnessPage(
+        state="on",
+        directory=tmp_path / "harness",
+        active_label="other-session",
+        views=(
+            TableView(
+                "Harnesses",
+                ("SESSION", "TITLE", "REPOSITORY", "DESCRIPTION"),
+                [
+                    TableRow(
+                        target,
+                        ("mine", "My Session", "kit", "small helpers"),
+                        current=True,
+                        details=(("Session", "mine"), ("Directory", str(tmp_path / "mine"))),
+                    ),
+                    TableRow(
+                        HarnessTarget("other", tmp_path / "other"),
+                        ("other", "Other Session", "ops", "ops tools"),
+                    ),
+                ],
+                kind="harnesses",
+            ),
+            TableView(
+                "Tools",
+                ("TOOL", "SOURCE", "STATUS", "DESCRIPTION"),
+                [
+                    TableRow(
+                        None,
+                        ("search_docs", "jit/kit", "active", "Search project docs quickly"),
+                        current=True,
+                    ),
+                ],
+                kind="tools",
+            ),
+            TableView(
+                "Files",
+                ("FILE", "DESCRIPTION", "SIZE", "PATH"),
+                [TableRow(None, ("notes.md", "Guide", "39 B", "."), file_path=doc)],
+                kind="files",
+            ),
+        ),
+        on_switch=lambda _target: None,
+        on_close=lambda: closed.append(1),
+    )
+
+    drive = Harness(page, width=90, height=16)
+    text = drive.text()
+    assert "borrowing other-session" in text
+    assert "Harnesses 2" in text and "Tools 1" in text and "Files 1" in text
+
+    # Filter the Harnesses tab with '/', confirm with Enter, clear with Esc before closing.
+    drive.write("/ops")
+    drive.press("enter")
+    assert len(page.list.items) == 1 and "ops tools" in drive.text()
+    drive.press("escape")
+    assert len(page.list.items) == 2 and closed == []
+
+    # Open inline details on Harnesses with 'i' and return with Esc.
+    drive.write("i")
+    detail_text = drive.text()
+    assert "Directory" in detail_text and "mine" in detail_text
+    drive.press("escape")
+    assert "Harnesses 2" in drive.text()
+
+    # Arrow right switches to Tools; Enter previews tool details without borrowing.
+    drive.press("right")
+    assert page.index == 1
+    drive.press("enter")
+    assert "Search project docs quickly" in drive.text()
+    drive.press("escape")
+
+    # Click the Files tab pill; Enter renders the Markdown file content.
+    header_line = drive.text().splitlines()[1]
+    files_col = header_line.index("Files 1")
+    drive.click(files_col + 1, 1)
+    assert page.index == 2
+    drive.press("enter")
+    preview = drive.text()
+    assert "Guide" in preview and "Helpful notes for the harness." in preview
+    drive.press("escape")
+    assert "Files 1" in drive.text()
+
+    # Escape with no filter or preview closes the page.
+    drive.press("escape")
+    assert closed == [1]
+
+
+def test_harness_page_preview_scroll_ansi_sanitization_and_search_edges(tmp_path: Path):
+    from zettcode.jit_harness.page import HarnessPage, HarnessTarget, TableRow, TableView
+    from zettcode.tui.testing import Harness
+
+    long_lines = "\n".join(f"Line {i:02d} \x1b[31mred\x1b[0m" for i in range(40))
+    doc = tmp_path / "long.md"
+    doc.write_text(f"# Heading\n\n{long_lines}\n", encoding="utf-8")
+    page = HarnessPage(
+        state="on",
+        directory=tmp_path / "harness",
+        views=(
+            TableView(
+                "Harnesses",
+                ("SESSION", "TITLE", "REPOSITORY", "DESCRIPTION"),
+                [
+                    TableRow(HarnessTarget("a", tmp_path / "a"), ("alpha", "First\nRow", "kit", "\x1b[2Jone two")),
+                    TableRow(HarnessTarget("b", tmp_path / "b"), ("beta", "Second", "ops", "alpha beta")),
+                ],
+                kind="harnesses",
+            ),
+            TableView(
+                "Files",
+                ("FILE", "DESCRIPTION", "SIZE", "PATH"),
+                [TableRow(None, ("long.md", "Heading", "500 B", "."), file_path=doc)],
+                kind="files",
+            ),
+        ),
+        on_switch=lambda _target: None,
+        on_close=lambda: None,
+    )
+
+    drive = Harness(page, width=80, height=12)
+    assert "[2J" not in drive.text()
+
+    # Search with KeyEvent(space) for multi-word matching, arrow move while searching, and tab click exit.
+    drive.write("/alpha")
+    drive.press("space")
+    drive.write("beta")
+    assert len(page.list.items) == 1 and "beta" in drive.text()
+    drive.press("escape")
+    drive.write("/")
+    drive.press("down")
+    assert page.list.selected == 1
+    header_line = drive.text().splitlines()[1]
+    files_col = header_line.index("Files 1")
+    drive.click(files_col + 1, 1)
+    assert page.index == 1 and not page._searching
+
+    # Open Markdown preview: ANSI is stripped and keyboard scroll (down/page_down/end/home) works.
+    drive.press("enter")
+    first_view = drive.text()
+    assert "[31m" not in first_view and "Line 00 red" in first_view
+    assert page._preview is not None and page._preview.widget.parent is page
+    drive.press("down")
+    drive.press("page_down")
+    assert "Line 00 red" not in drive.text()
+    drive.press("end")
+    assert "Line 39 red" in drive.text()
+    drive.press("home")
+    assert "Line 00 red" in drive.text()
+    drive.press("escape")
+
+    # Short & narrow terminal sizes render cleanly without colliding rows.
+    for w, h in ((22, 4), (24, 5), (40, 6)):
+        drive.resize(w, h)
+        assert drive.text()
+
+
+async def test_harness_file_preview_async_load_requests_app_repaint(tmp_path: Path):
+    from zettcode.jit_harness.page import HarnessPage, TableRow, TableView
+    from zettcode.tui.testing import Harness
+
+    doc = tmp_path / "guide.md"
+    doc.write_text("# Async Guide\n\nLoaded cleanly.\n", encoding="utf-8")
+    page = HarnessPage(
+        state="on",
+        directory=tmp_path,
+        views=(
+            TableView(
+                "Files",
+                ("FILE", "DESCRIPTION", "SIZE", "PATH"),
+                [TableRow(None, ("guide.md", "Async Guide", "32 B", "."), file_path=doc)],
+                kind="files",
+            ),
+        ),
+        on_switch=lambda _target: None,
+        on_close=lambda: None,
+    )
+    drive = Harness(page, width=80, height=12)
+    repaints = 0
+    original_invalidate = drive.app.invalidate
+
+    def count_repaint() -> None:
+        nonlocal repaints
+        repaints += 1
+        original_invalidate()
+
+    drive.app.invalidate = count_repaint  # type: ignore[method-assign]
+    drive.press("enter")
+    task = page._preview_load
+    assert task is not None
+    await task
+    assert repaints >= 1
+    assert "Loaded cleanly." in drive.text() and "Loading" not in drive.text()
 
 
 def test_tools_from_the_request_and_the_jit_manifest_are_classified(tmp_path: Path):

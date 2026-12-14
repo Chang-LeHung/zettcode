@@ -12,10 +12,25 @@ from zettcode.broker.client import REQUEST_TIMEOUT
 from zettcode.harness import ApprovalCapability, ApprovalDecision, ApprovalRequest
 from zettcode.presenters.text import terminal_safe
 from zettcode.sdk.daemons import list_daemons
-from zettcode.tui import Host, KeyEvent, ListItem, ListPage, MouseAction, MouseEvent, Screen
+from zettcode.tui import (
+    Canvas,
+    Host,
+    KeyEvent,
+    ListItem,
+    ListPage,
+    MouseAction,
+    MouseEvent,
+    Rect,
+    Screen,
+    Span,
+    Style,
+    Theme,
+)
+from zettcode.tui.render import truncate
 
 from ..operator_inbox import APPROVAL_HISTORY_LIMIT, ApprovalReceipt, InboxItem
 from .shell import PAGE_SCREEN, TOAST_SCREEN, ShellState
+from .widgets.chrome import DetailPage, KeyHint, TabHitbox, TabItem, draw_key_footer, draw_rule, draw_tab_bar
 from .widgets.document_page import DocumentPage
 from .widgets.harness_approval_page import HarnessApprovalPage, painted_over
 from .widgets.live_question_page import LiveQuestionPage
@@ -50,9 +65,72 @@ def _decision(receipt: ApprovalReceipt) -> str:
     return "Allowed once" if receipt.allowed else "Denied"
 
 
+def _choice_row(item: Choice, source_text: str) -> ListItem:
+    title = _one_line(item.title)
+    if item.approval:
+        glyph, kind = "\u25cf", "Tool approval"
+
+        def parts(theme: Theme) -> tuple[tuple[str, str | None], ...]:
+            return ((f"{glyph} ", theme.warning), (kind, theme.warning), (" \u00b7 ", theme.muted), (title, None))
+    else:
+        glyph, kind = "\u25c6", "Live choice"
+
+        def parts(theme: Theme) -> tuple[tuple[str, str | None], ...]:
+            return (
+                (f"{glyph} ", theme.accent_bright),
+                (kind, theme.accent_bright),
+                (" \u00b7 ", theme.muted),
+                (title, None),
+            )
+
+    return ListItem(item, f"{glyph} {kind} \u00b7 {title}", source_text, label_parts=parts)
+
+
+def _note_row(item: InboxItem) -> ListItem:
+    title = _one_line(item.title)
+    if item.pending:
+        glyph, kind = "\u25cb", "Pending"
+        detail = f"{len(item.options)} options" if item.options else "Local note"
+
+        def parts(theme: Theme) -> tuple[tuple[str, str | None], ...]:
+            return ((f"{glyph} ", theme.accent), (kind, theme.accent), (" \u00b7 ", theme.muted), (title, None))
+    else:
+        glyph, kind = "\u2713", "Handled"
+        detail = (
+            f"Selected: {_one_line(item.options[item.selection])}"
+            if item.selection is not None and 0 <= item.selection < len(item.options)
+            else "Marked handled"
+        )
+
+        def parts(theme: Theme) -> tuple[tuple[str, str | None], ...]:
+            return ((f"{glyph} ", theme.muted), (kind, theme.muted), (" \u00b7 ", theme.muted), (title, None))
+
+    return ListItem(item, f"{glyph} {kind} \u00b7 {title}", detail, label_parts=parts)
+
+
+def _receipt_row(receipt: ApprovalReceipt) -> ListItem:
+    decision = _decision(receipt)
+    glyph = "\u2713" if receipt.allowed else "\u2715"
+    detail = f"{receipt.decided_at:%Y-%m-%d %H:%M:%S} UTC \u00b7 Session: {_one_line(receipt.session_id)}"
+
+    def parts(theme: Theme) -> tuple[tuple[str, str | None], ...]:
+        colour = theme.addition if receipt.allowed else theme.error
+        return (
+            (f"{glyph} ", colour),
+            ("Tool approval", theme.subtle),
+            (" \u00b7 ", theme.muted),
+            (decision, colour),
+        )
+
+    return ListItem(receipt, f"{glyph} Tool approval \u00b7 {decision}", detail, label_parts=parts)
+
+
 class _InboxPage(ListPage):
-    _TAB_WIDTH = len("[Pending]")  # Both labels take nine cells, including brackets or padding.
-    _TAB_GAP = 2
+    _FOOTER_CANDIDATES: tuple[tuple[KeyHint, ...], ...] = (
+        (("Tab/\u2190\u2192", "switch"), ("\u2191\u2193", "move"), ("Enter", "open"), ("Esc", "back")),
+        (("Tab", "switch"), ("Enter", "open"), ("Esc", "back")),
+        (("Enter", "open"), ("Esc", "back")),
+    )
 
     def __init__(
         self,
@@ -64,7 +142,7 @@ class _InboxPage(ListPage):
         super().__init__(
             [],
             title="Operator inbox",
-            footer="Tab switch · Enter read · Esc back",
+            footer="Tab switch · Enter open · Esc back",
             on_select=on_select,
             on_cancel=on_cancel,
         )
@@ -76,78 +154,176 @@ class _InboxPage(ListPage):
         self.history_status = ""
         self.receipt_warning = ""
         self.history_active = False
+        self._history_loaded = False
         self._choices: tuple[Choice, ...] = ()
         self._status = ""
+        self._status_line = ""
+        self._tab_hitboxes: list[TabHitbox] = []
+        self._tab_row = -1
+        self._saved_selection: dict[bool, int] = {}
+
+    def _banner_message(self) -> str:
+        messages = tuple(
+            filter(
+                None,
+                (
+                    self._status if not self.history_active else "",
+                    self.notes_error,
+                    self.history_status if self.history_active else "",
+                ),
+            )
+        )
+        return " \u00b7 ".join(messages)
 
     def show(self, choices: tuple[Choice, ...], status: str) -> None:
         self._choices = choices
         self._status = status
         if self.history_active:
-            rows = [
-                ListItem(
-                    receipt,
-                    f"Tool approval · {_decision(receipt)}",
-                    f"{receipt.decided_at:%Y-%m-%d %H:%M:%S} UTC · Session: {_one_line(receipt.session_id)}",
-                )
-                for receipt in self.receipts
-            ]
+            rows = [_receipt_row(receipt) for receipt in self.receipts]
         else:
             rows = [
-                ListItem(
-                    item,
-                    f"{'Tool approval' if item.approval else 'Live choice'} · {terminal_safe(item.title)}",
-                    " · ".join(map(_one_line, self.source(item.session_id))),
-                )
-                for item in choices
+                _choice_row(item, " \u00b7 ".join(map(_one_line, self.source(item.session_id)))) for item in choices
             ]
-        rows.extend(
-            ListItem(item, f"{'Pending' if item.pending else 'Handled'} · {terminal_safe(item.title)}")
-            for item in self.notes
-            if item.pending != self.history_active
-        )
+        rows.extend(_note_row(item) for item in self.notes if item.pending != self.history_active)
         current = self.list.current
         if tuple(rows) != self.list.items:
             self.list.set_items(rows)
-            if current is not None:
-                index = next((i for i, row in enumerate(rows) if row.value == current.value), None)
-                if index is not None:
-                    self.list.select(index, notify=False)
-        pending_tab = " Pending " if self.history_active else "[Pending]"
-        history_tab = "[History]" if self.history_active else " History "
-        tabs = pending_tab + " " * self._TAB_GAP + history_tab
-        history_status = ""
-        if self.history_active:
-            history_status = self.history_status
-            if not history_status and len(self.receipts) == APPROVAL_HISTORY_LIMIT:
-                history_status = f"Latest {APPROVAL_HISTORY_LIMIT} approvals"
-        messages = tuple(filter(None, (status if not self.history_active else "", self.notes_error, history_status)))
-        if not messages and not rows:
-            messages = ("Nothing here yet.",)
-        self.subtitle = " · ".join((tabs, *messages))
-        self.title = f"Operator inbox · {self.receipt_warning}" if self.receipt_warning else "Operator inbox"
+            index = next((i for i, row in enumerate(rows) if row.value == current.value), None) if current else None
+            if index is not None:
+                self.list.select(index, notify=False)
+            elif (saved := self._saved_selection.pop(self.history_active, None)) is not None and rows:
+                self.list.select(min(saved, len(rows) - 1), notify=False)
+        self._status_line = self._banner_message()
+        self.title = f"Operator inbox \u00b7 {self.receipt_warning}" if self.receipt_warning else "Operator inbox"
+        if not self.rect.empty:
+            self.layout(self.rect)
+        self.invalidate()
+
+    def layout(self, rect: Rect) -> None:
+        Widget_layout = super(ListPage, self).layout
+        Widget_layout(rect)
+        if rect.empty:
+            self.list.layout(Rect(rect.x, rect.y, 0, 0))
+            return
+        extra = int(bool(self._status_line)) + int(bool(self.receipt_warning))
+        top = rect.y + 3 + extra
+        footer_rows = 2 if rect.height >= 6 else 1
+        height = max(0, rect.bottom - footer_rows - top)
+        self.list.layout(Rect(rect.x + 2, top, max(0, rect.width - 4), height))
+
+    def render(self, canvas: Canvas) -> None:
+        if self.rect.empty:
+            self._tab_hitboxes.clear()
+            self._tab_row = -1
+            return
+        theme = self.theme
+        bg = theme.surface_alt
+        canvas.fill(self.rect.x, self.rect.y, self.rect.width, self.rect.height, Style(background=bg))
+        x = self.rect.x + 2
+        room = max(0, self.rect.width - 4)
+        pending_count = len(self._choices) + sum(1 for item in self.notes if item.pending)
+        handled_count = len(self.receipts) + sum(1 for item in self.notes if not item.pending)
+        tabs = (
+            TabItem("Pending", pending_count),
+            TabItem("History", handled_count if self._history_loaded else None),
+        )
+        right_spans: list[Span] = []
+        if self.history_active and not self.history_status and len(self.receipts) == APPROVAL_HISTORY_LIMIT:
+            right_spans.append(
+                Span(f"Latest {APPROVAL_HISTORY_LIMIT} approvals", Style(foreground=theme.muted, background=bg))
+            )
+
+        footer_rows = 2 if self.rect.height >= 6 else (1 if self.rect.height >= 4 else 0)
+        footer_top = self.rect.bottom - footer_rows
+
+        if self.rect.height >= 2:
+            self._tab_row = self.rect.y + 1
+            draw_tab_bar(
+                canvas,
+                theme,
+                x,
+                self._tab_row,
+                room,
+                title="Operator inbox",
+                short_title="Inbox",
+                tabs=tabs,
+                active=1 if self.history_active else 0,
+                right_spans=right_spans,
+                background=bg,
+                hitboxes=self._tab_hitboxes,
+            )
+        else:
+            self._tab_hitboxes.clear()
+            self._tab_row = -1
+        if self.rect.y + 2 < footer_top:
+            draw_rule(canvas, theme, x, self.rect.y + 2, room, background=bg)
+        banner_y = self.rect.y + 3
+        if self.receipt_warning and banner_y < footer_top:
+            canvas.draw_text(
+                x,
+                banner_y,
+                truncate(self.receipt_warning, room),
+                Style(foreground=theme.error, background=bg, bold=True),
+                max_width=room,
+            )
+            banner_y += 1
+        if self._status_line and banner_y < footer_top:
+            is_error = "Cannot " in self._status_line or "Could not " in self._status_line
+            status_colour = theme.error if is_error else theme.subtle
+            canvas.draw_text(
+                x,
+                banner_y,
+                truncate(self._status_line, room),
+                Style(foreground=status_colour, background=bg),
+                max_width=room,
+            )
+
+        if self.list.items:
+            self.list.render(canvas)
+        elif self.list.rect.height > 0 and room > 0:
+            empty = (
+                "No approval receipts or handled notes yet." if self.history_active else "Nothing pending right now."
+            )
+            canvas.draw_text(
+                x,
+                self.list.rect.y,
+                truncate(empty, room),
+                Style(foreground=theme.muted, background=bg),
+                max_width=room,
+            )
+
+        if self.rect.height >= 6:
+            draw_rule(canvas, theme, x, self.rect.bottom - 2, room, background=bg)
+        if self.rect.height >= 4:
+            draw_key_footer(canvas, theme, x, self.rect.bottom - 1, room, self._FOOTER_CANDIDATES, background=bg)
+
+    def _switch_tab(self, history: bool) -> None:
+        if history == self.history_active:
+            return
+        self._saved_selection[self.history_active] = self.list.selected
+        self.history_active = history
+        if history:
+            self.on_history()
+        self.show(self._choices, self._status)
 
     def capture_event(self, event: object, host: Host) -> bool:
-        history = self.history_active
-        if isinstance(event, KeyEvent) and event.key == "tab" and not (event.alt or event.control or event.meta):
-            history = not history
+        if isinstance(event, KeyEvent) and not (event.alt or event.control or event.meta):
+            if event.key in ("tab", "backtab"):
+                self._switch_tab(not self.history_active)
+                return True
+            if event.key == "left":
+                self._switch_tab(False)
+                return True
+            if event.key == "right":
+                self._switch_tab(True)
+                return True
         elif isinstance(event, MouseEvent) and event.action is MouseAction.DOWN and event.button == 0:
-            x = event.x - self.rect.x - 2
-            if event.y != self.rect.y + 2:
-                return super().capture_event(event, host)
-            if 0 <= x < self._TAB_WIDTH:
-                history = False
-            elif self._TAB_WIDTH + self._TAB_GAP <= x < 2 * self._TAB_WIDTH + self._TAB_GAP:
-                history = True
-            else:
-                return super().capture_event(event, host)
-        else:
-            return super().capture_event(event, host)
-        if history != self.history_active:
-            self.history_active = history
-            if history:
-                self.on_history()
-            self.show(self._choices, self._status)
-        return True
+            if event.y == self._tab_row:
+                for start, end, index in self._tab_hitboxes:
+                    if start <= event.x < end:
+                        self._switch_tab(bool(index))
+                        return True
+        return super().capture_event(event, host)
 
 
 class _InboxDocument(DocumentPage):
@@ -316,6 +492,7 @@ class OperatorInboxMixin(ShellState):
             for page in self._history_pages():
                 page.receipts = receipts
                 page.history_status = ""
+                page._history_loaded = True
         finally:
             self._receipt_read = None
         self._refresh_inbox_sources()
@@ -348,14 +525,20 @@ class OperatorInboxMixin(ShellState):
             elif isinstance(item, Choice):
                 self._open_live_choice(item)
             elif isinstance(item, ApprovalReceipt):
-                detail = _InboxDocument(
-                    f"Decision: {_decision(item)}\n"
-                    f"Time: {item.decided_at:%Y-%m-%d %H:%M:%S} UTC\n"
-                    f"Session: {_one_line(item.session_id)}",
-                    "Tool approval receipt",
-                    plain=True,
+                detail = DetailPage(
+                    (
+                        (
+                            "Approval receipt",
+                            (
+                                ("Decision", _decision(item)),
+                                ("Time", f"{item.decided_at:%Y-%m-%d %H:%M:%S} UTC"),
+                                ("Session", _one_line(item.session_id)),
+                                ("Request", _one_line(item.request_id)),
+                            ),
+                        ),
+                    ),
+                    title="Tool approval receipt",
                     on_cancel=self.close_page,
-                    action=None,
                 )
                 self.app.push_screen(Screen(detail, name=PAGE_SCREEN, modal=True))
 
