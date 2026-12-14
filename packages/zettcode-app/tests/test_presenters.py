@@ -497,9 +497,9 @@ def test_the_heading_of_an_edit_is_not_the_colour_of_the_added_lines_under_it(th
 
     lines = render_entry(entry, 60, theme, 0)
     heading = next(line for line in lines if "Edit" in line.text)
-    added = next(line for line in lines if line.text.strip().startswith("+ x = 2"))
+    added = next(line for line in lines if line.text.lstrip(" \u2502\u2514").startswith("+ x = 2"))
     heading_colour = next(span.style.foreground for span in heading.spans if "Edit" in span.text)
-    added_colour = next(span.style.foreground for span in added.spans if span.text.strip())
+    added_colour = next(span.style.foreground for span in added.spans if span.text.startswith("+"))
 
     assert added_colour == theme.addition
     assert heading_colour == theme.tools.write != theme.addition

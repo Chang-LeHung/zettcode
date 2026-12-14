@@ -208,7 +208,7 @@ def _row(transcript: Transcript, text: str, *, theme: Theme = DARK, width: int =
         line
         for index in range(source.count(width))
         for line in (source.line(index, width),)
-        if line.text.lstrip(" \u2514").rstrip() == text
+        if line.text.lstrip(" \u2502\u2514").rstrip() == text
     ]
     assert len(matches) == 1, f"{len(matches)} rows read {text!r}"
     return matches[0]
@@ -305,7 +305,7 @@ def test_a_wide_glyph_line_is_cut_on_a_cell_boundary_and_the_band_still_ends_at_
     transcript = _edit_transcript([_edit("值 = 1 " + "宽" * 40, "值 = 2 " + "宽" * 40)])
     source = TranscriptSource(transcript, theme=DARK)
     rows = [source.line(i, 70) for i in range(source.count(70))]
-    removed = next(row for row in rows if row.text.lstrip(" \u2514").startswith("- 值"))
+    removed = next(row for row in rows if row.text.lstrip(" \u2502\u2514").startswith("- 值"))
 
     assert removed.width == 68
     assert "\u2026" in removed.text, "the row is cut, not wrapped"
@@ -377,7 +377,7 @@ def test_a_long_diff_shows_a_preview_and_counts_the_rest():
     new = "\n".join(f"new {i}" for i in range(30))
     screen = _screen(_edit_transcript([_edit(old, new)]))
 
-    shown = [row for row in screen if row.lstrip(" \u2514").startswith(("- ", "+ "))]
+    shown = [row for row in screen if row.lstrip(" \u2502\u2514").startswith(("- ", "+ "))]
     assert len(shown) == TOOL_PREVIEW_ROWS
     assert any(f"{60 - TOOL_PREVIEW_ROWS} more rows" in row for row in screen)
 
@@ -389,11 +389,11 @@ def test_clicking_a_long_diff_open_shows_a_screenful_and_it_can_be_closed_again(
     tool = next(entry for entry in transcript.entries if isinstance(entry, ToolEntry))
 
     assert transcript.toggle(tool.id) is True
-    opened = [row for row in _screen(transcript) if row.lstrip(" \u2514").startswith(("- ", "+ "))]
+    opened = [row for row in _screen(transcript) if row.lstrip(" \u2502\u2514").startswith(("- ", "+ "))]
     assert len(opened) == TOOL_EXPANDED_ROWS
 
     assert transcript.toggle(tool.id) is True
-    closed = [row for row in _screen(transcript) if row.lstrip(" \u2514").startswith(("- ", "+ "))]
+    closed = [row for row in _screen(transcript) if row.lstrip(" \u2502\u2514").startswith(("- ", "+ "))]
     assert len(closed) == TOOL_PREVIEW_ROWS
 
 
@@ -417,7 +417,7 @@ def test_a_long_line_is_cut_at_the_width_not_wrapped_into_the_rows_below():
     screen = _screen(_edit_transcript([_edit("short", "x" * 400)]), width=50)
 
     assert all(len(row) <= 50 for row in screen)
-    assert sum(1 for row in screen if row.lstrip(" \u2514").startswith("+ ")) == 1
+    assert sum(1 for row in screen if row.lstrip(" \u2502\u2514").startswith("+ ")) == 1
 
 
 def test_control_characters_in_an_edit_cannot_reach_the_canvas():
@@ -476,7 +476,7 @@ def test_a_long_line_is_one_row_and_the_rows_after_it_are_the_next_changes_not_i
     transcript.toggle(tool.id)  # six rows are more than the preview shows
     screen = _screen(transcript, width=40)
 
-    signs = [row.lstrip(" \u2514")[:2] for row in screen if row.lstrip(" \u2514").startswith(("- ", "+ "))]
+    signs = [row.lstrip(" \u2502\u2514")[:2] for row in screen if row.lstrip(" \u2502\u2514").startswith(("- ", "+ "))]
 
     assert signs == ["- ", "- ", "- ", "+ ", "+ ", "+ "], signs
     assert sum(1 for row in screen if "x" * 5 in row) == 1
@@ -603,12 +603,12 @@ def test_a_long_written_file_shows_a_preview_and_opens_to_a_screenful():
     transcript = _write_transcript(content)
     tool = next(entry for entry in transcript.entries if isinstance(entry, ToolEntry))
 
-    closed = [r for r in _screen(transcript) if r.lstrip(" \u2514").startswith("+ ")]
+    closed = [r for r in _screen(transcript) if r.lstrip(" \u2502\u2514").startswith("+ ")]
     assert len(closed) == TOOL_PREVIEW_ROWS and any(
         f"{60 - TOOL_PREVIEW_ROWS} more rows" in r for r in _screen(transcript)
     )
     assert transcript.toggle(tool.id) is True
-    opened = [r for r in _screen(transcript) if r.lstrip(" \u2514").startswith("+ ")]
+    opened = [r for r in _screen(transcript) if r.lstrip(" \u2502\u2514").startswith("+ ")]
     assert len(opened) == TOOL_EXPANDED_ROWS
 
 
@@ -617,7 +617,7 @@ def test_an_empty_file_that_was_written_has_nothing_to_unfold_beyond_the_answer(
     tool = next(entry for entry in transcript.entries if isinstance(entry, ToolEntry))
 
     assert tool.added == 0 and tool.diff == () and tool.foldable, "the tool's answer is still a body"
-    assert not any(row.lstrip(" \u2514").startswith("+ ") for row in _screen(transcript))
+    assert not any(row.lstrip(" \u2502\u2514").startswith("+ ") for row in _screen(transcript))
 
 
 def test_control_characters_in_a_written_file_cannot_reach_the_canvas():

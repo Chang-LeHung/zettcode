@@ -120,7 +120,7 @@ def test_a_tools_output_still_wraps_at_the_column_because_a_space_in_it_is_a_cha
 
     rows = _rows(transcript, 20)
 
-    assert any(row.strip().startswith("abababab") for row in rows)
+    assert any(row.lstrip(" \u2502\u2514").startswith("abababab") for row in rows)
 
 
 @pytest.mark.parametrize("width", [1, 2, 3, 5])
