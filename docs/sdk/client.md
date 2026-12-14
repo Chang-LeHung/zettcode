@@ -83,7 +83,7 @@ call; a value of the wrong type is a `ConfigurationError` when the client is bui
 | `update_file` | `str`, `Path` | What that check leaves behind. |
 | `harness_dir` | `str`, `Path` | Where the tools a model wrote are kept. |
 
-The meanings are the ones [the configuration reference](/guide/config) gives each key, with the same names; a value
+The meanings are the ones [the configuration reference](/guide/config/reference) gives each key, with the same names; a value
 here says exactly what the same key in the file would say.
 
 
@@ -94,7 +94,7 @@ In order of precedence:
 
 1. **`config=`**, a ready `ZettCodeConfig`, used as given.
 2. **`models=`**, laid over the defaults. The config file is not read at all.
-3. **The config file**: `config_path=`, else `$ZETTCODE_CONFIG`, else `~/.zettcode/config.toml`. This is the same file the terminal reads, so [models](/guide/models) and [settings](/guide/config) you have already set up apply.
+3. **The config file**: `config_path=`, else `$ZETTCODE_CONFIG`, else `~/.zettcode/config.toml`. This is the same file the terminal reads, so [models](/guide/config/models) and [settings](/guide/config/reference) you have already set up apply.
 
 Keyword settings are laid over whichever of the three you used. This is the whole story: there is no hidden fourth source.
 

@@ -178,8 +178,8 @@ Reasoning Effort** 和 **Select Shell Permission**。**Add Model** 会往终端�
 | `zettcode.server.externalToken` | 空 | 它需要的 token |
 | `zettcode.server.useToken` | `true` | 扩展启动的服务器每个窗口用一个 token 保护 |
 
-Skills、MCP 服务器和 `AGENTS.md` 在编辑器里和终端里完全一样：见 [Skills 与 MCP](/zh/guide/skills-and-mcp) 和
-[项目指令](/zh/guide/instructions)。`<workspace>/.agents/skills`、`~/.agents/skills` 以及对应的 `mcp.json` 也会被
+Skills、MCP 服务器和 `AGENTS.md` 在编辑器里和终端里完全一样：见 [Skills 与 MCP](/zh/guide/extend/skills-and-mcp) 和
+[项目指令与记忆](/zh/guide/config/instructions-memory)。`<workspace>/.agents/skills`、`~/.agents/skills` 以及对应的 `mcp.json` 也会被
 读取，所以为别的编码 agent 写的 skill 不用复制就能用。
 
 ## 出问题时

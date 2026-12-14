@@ -1,77 +1,54 @@
-# 问题与排查
+# 常见问题与排错
 
-东西不工作的时候从这里看。每个答案一段话，后面一个链接；细节在链接的那一页。
+安装、模型连接、会话与终端显示问题的速查表。
 
-## 装不上，或者找不到 `zettcode`
+## 安装失败或提示找不到 `zettcode`
 
-引号要留着：`uv tool install "zettcode[all]"`——`fish` 和 `zsh` 会把没加引号的 `[all]` 当通配符。装完
-之后报 `command not found: zettcode`，说明工具的目录不在 `PATH` 上；`uv tool install` 会打印该加的那行。
-从 0.3 升上来遇到 `ModuleNotFoundError`，是包管理器把旧发行包的文件在新文件写完之后按路径删掉了，覆盖装一次：
-`pip install --force-reinstall "zettcode[all]"`。见[快速开始](/zh/guide/getting-started)。
+- **Shell 报通配符错误**：请加引号 `uv tool install "zettcode[all]"`，否则 `zsh` 和 `fish` 会展开 `[all]`。
+- **`command not found: zettcode`**：将 `uv tool install` 输出的 bin 目录加入 `PATH`。
+- **从 0.3 升级后报 `ModuleNotFoundError`**：执行一次 `pip install --force-reinstall "zettcode[all]"`。
 
-## 起来之后没有模型，或者第一个请求就失败
+详见 [快速开始](/zh/guide/getting-started)。
 
-`No models configured` 表示 `~/.zettcode/config.toml` 里没有 `[[models]]` 表：终端照样打开，头部显示
-`no model`，`/config` 带你写第一个条目。连接错误通常是把 `base_url` 写错了——那是 API 根，不是聊天网页，
-DeepSeek 用 `https://api.deepseek.com`，有些端点要加 `/v1`。用[检查连接](/zh/guide/config#checking-the-connection)
-确认，可用的条目见[快速开始](/zh/guide/getting-started)。
+## 启动显示 `no model` 或首次请求失败
 
-## `ctx` 很高
+- `No models configured` 表示 `~/.zettcode/config.toml` 中尚未配置 `[[models]]`，在终端运行 `/config` 即可交互添加。
+- 连接失败通常是 `base_url` 填错：应填写 API 根地址（如 `https://api.deepseek.com` 或带 `/v1` 的地址），而非网页版聊天地址。
 
-打开 `/context`：那里每个百分比都是**请求**的占比，所以最大的那一行就是占位的东西，通常是 `Tool output`。
-改读一段行而不是整个文件，关掉不用的 MCP server 和 skill。见[上下文窗口](/zh/guide/context)。
+运行 `zettcode doctor` 检测连通性，详见 [配置上手与体检](/zh/guide/config/)。
 
-## 我现在就想压缩
+## `ctx` 上下文占比过高
 
-`/compact` 立刻总结这段对话，不等触发线，只把最后一轮原样留下。它不是 `/clear`：它改的是后面的请求带什么，
-不是屏幕上看什么。见[压缩](/zh/guide/context#compaction)。
+打开 `/context` 查看占用大头（通常是 `Tool output`）。优先按行范围读取大文件、关闭不用的 MCP 服务与 Skill，或运行 `/compact` 立即压缩早期对话（不会清屏）。详见 [上下文与 Token 用量](/zh/guide/config/context-and-usage)。
 
-## 我不小心停掉了请求
+## 误中断了正在运行的请求
 
-`Esc` 或 `Ctrl-C` 停掉请求，它已经做完的事都留着。`/continue` 从停下的地方接着做；失败、或者撞到输出上限的
-请求也这样续。见[命令参考](/zh/guide/commands#continue)。
+<kbd>Esc</kbd> 或 <kbd>Ctrl-C</kbd> 只会停止当前轮次并保留已完成的工作。输入 `/continue` 即可从中断处继续（同样适用于出错或触达输出上限后的续跑）。详见 [命令与 `@` 引用](/zh/guide/terminal/commands)。
 
-## 提示有新版本 {#新版本}
+## 找不到之前的会话
 
-ZettCode 每次启动都在后台问一次 PyPI，不耽误窗口打开；有新版本时弹出面板：**Upgrade now**、**Skip this version**、**Not now**。
-只有确认装好的才会被记住；窗口还跑着启动时那份代码，装完要重启才用上。`[update] enabled = false` 关掉
-检查，`zettcode update` 不用等提示就能升。见[可选功能](/zh/guide/config#可选功能)。
+会话会实时追加到 `~/.zettcode/sessions/<workspace-key>/<session-id>/data.jsonl`。在对应工作区运行 `/resume` 按时间倒序浏览；跨目录恢复时加上 `-w <目录>`，如 `zettcode -r <id> -w <目录>`。详见 [会话与回退](/zh/guide/terminal/sessions)。
 
-## 在 Windows 上
+## Windows 注意事项
 
-在 Windows Terminal 里装和跑，别用老的 console，它送不出界面需要的按键。`safe` 级别在 Windows 上不做沙箱
-——只跑它认得的只读命令——所以把级别留在 `ask`，一条命令按一次键。图片粘贴不可用，给模型一个路径。见
-[审批](/zh/guide/interface#the-safe-sandbox)。
+- 请使用 **Windows Terminal**，不要使用旧版控制台，否则按键事件无法正确解码。
+- `safe` 模式在 Windows 上不做系统级沙箱隔离（仅自动放行已知只读命令），建议保持 `ask` 模式逐条确认。
+- 暂不支持剪贴板粘贴图片，请直接传入文件路径。
 
-## 会话丢了
+详见 [审批与安全沙箱](/zh/guide/terminal/approvals)。
 
-丢不了：每个会话一有内容就追加到 `~/.zettcode/sessions/<工作区 key>/<会话 id>/data.jsonl`。`/resume` 列出
-这个工作区的会话，最近的在前；`--resume` 只有在 `-w` 指向它创建时那个目录时才找得到。见
-[会话管理](/zh/guide/sessions#存在哪里)。
+## 自动更新提示
 
-## 短问题
+启动时 ZettCode 会在后台检查 PyPI 新版本，并提供 **立即升级**、**跳过此版本** 与 **暂不**。升级完成后需重启生效。可通过 `[update] enabled = false` 关闭检查，或手动执行 `zettcode update`。
 
-- **颜色不对。** `/theme light` 或 `/theme dark` 管这个会话；`config.toml` 里的 `[ui] theme` 让它长期有效。
-  [颜色](/zh/guide/config#颜色)。
-- **画面花了。** `Ctrl-L` 重画。有程序绕过 ZettCode 直接写了终端，就修不回来了。[对话区](/zh/guide/interface#对话区)。
-- **复制不行。** 松手时 ZettCode 自己复制选中的内容；要用终端自己的，按住 <kbd>Shift</kbd> 或 <kbd>Option</kbd>
-  再拖。走 `ssh` 时见[通过 `ssh` 复制](/zh/guide/interface#copying-over-ssh)。
-- **某个 skill、MCP server 或插件没反应。** 失败会按名字报出来，会话继续；把插件拿到普通 Python 里导入就能看
-  到它的错误，server 的 banner 在 `~/.zettcode/log/tui.log`。见[插件](/zh/guide/plugins#when-something-goes-wrong)
-  和[Skills 与 MCP](/zh/guide/skills-and-mcp#服务器或工具出问题时)。
-- **要报一个故障。** 附上 `~/.zettcode/log/tui.log`（终端输出）和 `~/.zettcode/log/terminal.jsonl`（事件），
-  里面失败的那条带 traceback。`ZETTCODE_LOG_LEVEL=debug` 会加上请求和工具路径。先自己读一遍：消息正文不记，
-  traceback 是照原样写的。
-- **升级了但还是旧版本。** `zettcode --version` 和 `which zettcode` 说明你启动的是哪一份；可编辑的 checkout
-  或者 `PYTHONPATH` 可能在供给代码，ZettCode 会说明一次，而不是再提示你升级。
-- **对话和我发的不一样。** `@skill` 和图片这类 chip 会为请求展开，给你留的仍是 chip，所以恢复的会话显示的是
-  chip。
-- **会话恢复得不一样。** 标题和总量来自 metadata 索引，对话来自 JSONL 树；崩溃截断的最后一行会被忽略，其余的
-  照常加载。
-- **怎么退出？** `/quit`，或者在空输入框里按 `Ctrl-D`。`Ctrl-C` 是停请求，不是退出。
+## 速查小贴士
 
-## 下一步
-
-- [快速开始](/zh/guide/getting-started)：装好、加模型、开始干活。
-- [认识界面](/zh/guide/interface)：屏幕每一行是什么。
-- [命令参考](/zh/guide/commands)：所有斜杠命令。
+| 现象 | 处理方式 |
+| --- | --- |
+| 配色异常 | 运行 `/theme dark` 或 `/theme light`；在 `config.toml` 的 `[ui] theme` 中持久化。详见 [主题、状态栏与宠物](/zh/guide/config/themes-and-ui)。 |
+| 终端花屏 | 按 <kbd>Ctrl-L</kbd> 强制全屏重绘。 |
+| 鼠标无法复制 | ZettCode 在拖选松开时自动复制；按住 <kbd>Shift</kbd> 或 <kbd>Option</kbd> 可临时使用终端原生选中。SSH 场景见 [快捷键与效率技巧](/zh/guide/terminal/shortcuts)。 |
+| Skill、MCP 或插件未生效 | 失败不会中断会话。查看 `~/.zettcode/log/tui.log`，或在普通 Python 环境中直接 import 插件定位报错。 |
+| 升级后仍显示旧版本 | 用 `which zettcode` 与 `zettcode --version` 排查是否被可编辑安装或 `PYTHONPATH` 覆盖。 |
+| 如何退出 | 运行 `/quit`，或在空输入框按 <kbd>Ctrl-D</kbd>（`Ctrl-C` 用于中断当前轮次）。 |
+| 提交 Bug 需附带的日志 | 附上 `~/.zettcode/log/tui.log` 与 `~/.zettcode/log/terminal.jsonl`（可设 `ZETTCODE_LOG_LEVEL=debug` 获取详细轨迹，分享前请先检查敏感信息）。 |

@@ -202,7 +202,7 @@ Search for *ZettCode* in Settings:
 | `zettcode.server.useToken` | `true` | Protect the server the extension starts with a token per window |
 
 Skills, MCP servers and `AGENTS.md` work in the editor exactly as they do in the terminal: see
-[Skills & MCP](/guide/skills-and-mcp) and [Project instructions](/guide/instructions). `<workspace>/.agents/skills`,
+[Skills & MCP](/guide/extend/skills-and-mcp) and [Instructions & memory](/guide/config/instructions-memory). `<workspace>/.agents/skills`,
 `~/.agents/skills` and the matching `mcp.json` files are read too, so a skill written for another coding agent is
 found without copying it.
 

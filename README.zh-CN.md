@@ -11,7 +11,7 @@
   <a href="https://github.com/Chang-LeHung/zettcode/releases">发布版本</a>
 </p>
 
-ZettCode 是一个能自己编写工具、也能和其他智能体协作的终端编码智能体。**JIT harness** 把重复步骤做成可复用的工具，减少模型来回调用的次数，也不必把中间输出都塞进上下文。**智能体团队（agent teams）**把交互会话和[后台智能体](https://chang-lehung.github.io/zettcode/zh/guide/daemons)（daemon）组织起来：可以把任务交给一个后台智能体，也可以在[群聊](https://chang-lehung.github.io/zettcode/zh/guide/messaging)里协调多个。即使关掉终端，后台智能体也能继续运行。
+ZettCode 是一个能自己编写工具、也能和其他智能体协作的终端编码智能体。**JIT harness** 把重复步骤做成可复用的工具，减少模型来回调用的次数，也不必把中间输出都塞进上下文。**智能体团队（agent teams）**把交互会话和[后台智能体](https://chang-lehung.github.io/zettcode/zh/guide/multi-agent/daemons)（daemon）组织起来：可以把任务交给一个后台智能体，也可以在[群聊](https://chang-lehung.github.io/zettcode/zh/guide/multi-agent/messaging)里协调多个。即使关掉终端，后台智能体也能继续运行。
 
 <p align="center">
   <img src="docs/public/terminal.svg" width="1000" alt="ZettCode 读取文件、修改代码并运行测试的会话" />
@@ -94,7 +94,7 @@ env ZETTCODE_CONFIG="$HOME/.zettcode/work.toml" zettcode  # Bash / Zsh / Fish
 
 用 PowerShell 时，先执行 `$env:ZETTCODE_CONFIG = "$HOME/.zettcode/work.toml"`，再运行 `zettcode`。指定的文件会替代 `config.toml`，而不是和它合并；用完后在 PowerShell 中执行 `Remove-Item Env:ZETTCODE_CONFIG` 清除覆盖。
 
-完整的模型字段、提示词变量，以及不同系统设置环境变量的命令见[配置参考](https://chang-lehung.github.io/zettcode/zh/guide/config)。
+完整的模型字段、提示词变量，以及不同系统设置环境变量的命令见[配置全量参考](https://chang-lehung.github.io/zettcode/zh/guide/config/reference)。
 
 ## 用 JIT harness 生成和复用工具
 
@@ -117,15 +117,15 @@ env ZETTCODE_CONFIG="$HOME/.zettcode/work.toml" zettcode  # Bash / Zsh / Fish
 jit = false
 ```
 
-`/harness gen` 可以为本次运行重新开启它；`/harness reset` 会再次关闭，但不会删除已有工具。使用 `full` 权限时，生成的工具可以用你的权限在沙箱外运行。如何复用其他会话的工具，见 [JIT harness 指南](https://chang-lehung.github.io/zettcode/zh/guide/harness)。
+`/harness gen` 可以为本次运行重新开启它；`/harness reset` 会再次关闭，但不会删除已有工具。使用 `full` 权限时，生成的工具可以用你的权限在沙箱外运行。如何复用其他会话的工具，见 [JIT harness 指南](https://chang-lehung.github.io/zettcode/zh/guide/terminal/harness)。
 
 ## 试一试
 
 | 命令 | 用途 |
 | --- | --- |
-| [`/usage`](https://chang-lehung.github.io/zettcode/zh/guide/usage) | 按模型、会话或日期查看项目的 token 用量。 |
-| [`/code-review`](https://chang-lehung.github.io/zettcode/zh/guide/code-review) | 让另一个智能体评审未提交的改动。 |
-| [`@名字`](https://chang-lehung.github.io/zettcode/zh/guide/messaging) | 联系本机其他会话，也可以是 [Codex 或 Claude Code](https://chang-lehung.github.io/zettcode/zh/guide/code-agents)。 |
+| [`/usage`](https://chang-lehung.github.io/zettcode/zh/guide/config/context-and-usage) | 按模型、会话或日期查看项目的 token 用量。 |
+| [`/code-review`](https://chang-lehung.github.io/zettcode/zh/guide/terminal/code-review) | 让另一个智能体评审未提交的改动。 |
+| [`@名字`](https://chang-lehung.github.io/zettcode/zh/guide/multi-agent/messaging) | 联系本机其他会话，也可以是 [Codex、Claude Code 或 AGY](https://chang-lehung.github.io/zettcode/zh/guide/external-harnesses/)。 |
 
 ## 把任务交给后台智能体
 
@@ -146,7 +146,7 @@ jit = false
 
    `spawn` 会打印会话 ID。可以在 ZettCode 里输入 `@` 并选择对应会话，或在 shell 里运行 `zettcode daemon prompt <id> "找出测试覆盖缺口"` 交办一次任务。用 `zettcode daemon log <id>` 看日志；用 `zettcode daemon stop <id>` 停止后台进程，但保留会话。
 
-后台没有人批准 shell 命令。通过 `/bgagent` 启动时，`ask` 会转为 `safe`，`safe` 和 `full` 保持不变，`deny` 则不允许启动。交接任务**不会**自动创建 Git worktree；如果两个智能体都要并行改代码，请给它们分开工作树。更多选项见[后台智能体指南](https://chang-lehung.github.io/zettcode/zh/guide/daemons)。
+后台没有人批准 shell 命令。通过 `/bgagent` 启动时，`ask` 会转为 `safe`，`safe` 和 `full` 保持不变，`deny` 则不允许启动。交接任务**不会**自动创建 Git worktree；如果两个智能体都要并行改代码，请给它们分开工作树。更多选项见[后台智能体指南](https://chang-lehung.github.io/zettcode/zh/guide/multi-agent/daemons)。
 
 ### 在 Web 网关查看进度
 
@@ -156,7 +156,7 @@ jit = false
 zettcode gateway start
 ```
 
-打开命令输出的地址（默认是 `http://127.0.0.1:8765`）。在 **Chats** 中打开会话，或创建群聊向多个智能体发消息。切换到 **Graph**，可以看到消息如何在会话和群组之间流转，也能回放之前的消息。网关默认只允许本机访问；要从其他设备连接，先看[网关的访问配置](https://chang-lehung.github.io/zettcode/zh/guide/gateway#登录与权限)。不用时运行 `zettcode gateway stop`。
+打开命令输出的地址（默认是 `http://127.0.0.1:8765`）。在 **Chats** 中打开会话，或创建群聊向多个智能体发消息。切换到 **Graph**，可以看到消息如何在会话和群组之间流转，也能回放之前的消息。网关默认只允许本机访问；要从其他设备连接，先看[网关的访问配置](https://chang-lehung.github.io/zettcode/zh/guide/multi-agent/gateway#signing-in-and-who-may-use-it)。不用时运行 `zettcode gateway stop`。
 
 <p align="center">
   <img src="docs/public/demo/group.gif" width="800" alt="后台智能体在 ZettCode 群聊中回复" />
@@ -172,7 +172,7 @@ zettcode gateway start
 ## 集成与贡献
 
 - [Python SDK](https://chang-lehung.github.io/zettcode/zh/sdk/)、[HTTP API](https://chang-lehung.github.io/zettcode/zh/server/)、[TypeScript 客户端](https://chang-lehung.github.io/zettcode/zh/typescript/)
-- [桌面端与移动端](https://chang-lehung.github.io/zettcode/zh/guide/app)
+- [桌面端、手机端与编辑器](https://chang-lehung.github.io/zettcode/zh/guide/multi-agent/clients)
 - 贡献说明见 [`AGENTS.md`](AGENTS.md) 和[架构文档](docs/internal/)。用 `uv sync` 安装工作区依赖，`make check` 检查改动，`make docs` 本地预览指南。
 
 MIT · [许可证](LICENSE)
