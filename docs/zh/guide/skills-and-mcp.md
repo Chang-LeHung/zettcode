@@ -101,7 +101,7 @@ ZettCode 从 `~/.zettcode/mcp.json`（或 `[mcp] config` 指定的文件）读�
 “用浏览器工具打开 `http://localhost:3000`，检查是否有控制台错误。”
 
 ::: warning MCP 服务器以自己的进程权限运行
-它的工具可能产生副作用，shell 的审批提示管不到它们。`env` 或 `headers` 里的密钥不要进版本控制，能用固定版本就别用
+它的工具可能产生副作用，shell 的审批提示管不到它们。`env` 或 `headers` 里的密钥不要进版本控制——可以用 `${env:VAR}` 从进程环境变量读取（字面量用 `$${env:VAR}` 转义），能用固定版本就别用
 `@latest`。
 :::
 
