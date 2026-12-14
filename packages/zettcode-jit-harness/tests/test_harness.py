@@ -2128,3 +2128,92 @@ def test_a_release_that_waited_for_a_change_of_folder_does_not_say_the_no_sandbo
         harness._release(SimpleNamespace(session_id="s"))  # type: ignore[arg-type]
 
     assert seen == [True, False]
+
+
+def test_a_release_keeps_pending_when_a_detached_load_still_holds_the_harness(tmp_path: Path):
+    from types import SimpleNamespace
+
+    harness = SwitchedHarness(tmp_path / "root", _Switch(_configured(tmp_path)))
+    harness._forget = lambda _session_id, *, keep_notice=False: False  # type: ignore[method-assign]
+    harness._pending.add("s")
+    harness._moved.add("s")
+
+    harness._release(SimpleNamespace(session_id="s"))  # type: ignore[arg-type]
+
+    assert "s" in harness._pending
+    assert "s" in harness._moved
+
+
+async def test_on_tool_waits_for_detached_load_before_forgetting_a_stale_boundary(tmp_path: Path):
+    from types import SimpleNamespace
+
+    from zett_agent.jit_harness import JITHarnessExtension
+
+    boundaries = ["sandboxed"]
+    harness = SwitchedHarness(tmp_path / "root", HarnessSwitch(on=True), boundary=lambda: boundaries[0])
+    harness._follow_boundary("s")
+    boundaries[0] = "none"
+
+    gate: asyncio.Future[None] = asyncio.get_running_loop().create_future()
+
+    async def _wait() -> None:
+        await gate
+
+    detached = asyncio.create_task(_wait())
+
+    class _BusyHarness:
+        active = False
+
+        def _detached_load(self):
+            return detached if not detached.done() else None
+
+    harness._sessions["s"] = _BusyHarness()  # type: ignore[assignment]
+    forgotten: list[str] = []
+
+    def forget(session_id: str) -> None:
+        if not detached.done():
+            raise RuntimeError("Cannot forget a harness with an active request or repository load")
+        forgotten.append(session_id)
+        harness._sessions.pop(session_id, None)
+
+    harness.forget_session = forget  # type: ignore[method-assign]
+    mounted: list[str] = []
+
+    async def fake_super_on_tool(self, context) -> None:
+        assert context.session_id not in harness._sessions, "old host must be forgotten before mounting the next"
+        mounted.append(context.session_id)
+
+    orig_on_tool = JITHarnessExtension.on_tool
+    JITHarnessExtension.on_tool = fake_super_on_tool  # type: ignore[method-assign]
+    try:
+        call = asyncio.create_task(harness.on_tool(SimpleNamespace(session_id="s")))  # type: ignore[arg-type]
+        await asyncio.sleep(0)
+        assert not call.done(), "must wait for the detached load instead of mounting the stale host"
+        gate.set_result(None)
+        await call
+    finally:
+        JITHarnessExtension.on_tool = orig_on_tool  # type: ignore[method-assign]
+
+    assert forgotten == ["s"]
+    assert mounted == ["s"]
+    assert harness._built["s"] == "none"
+    assert "s" not in harness._pending
+    assert harness.engaged(SimpleNamespace(session_id="s"))  # type: ignore[arg-type]
+
+
+async def test_on_tool_does_not_mark_engaged_when_super_on_tool_fails(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from types import SimpleNamespace
+
+    from zett_agent.jit_harness import JITHarnessExtension
+
+    harness = SwitchedHarness(tmp_path / "root", HarnessSwitch(on=True))
+
+    async def fail(self, context) -> None:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(JITHarnessExtension, "on_tool", fail)
+
+    with pytest.raises(asyncio.CancelledError):
+        await harness.on_tool(SimpleNamespace(session_id="s"))  # type: ignore[arg-type]
+
+    assert not harness.engaged(SimpleNamespace(session_id="s"))  # type: ignore[arg-type]

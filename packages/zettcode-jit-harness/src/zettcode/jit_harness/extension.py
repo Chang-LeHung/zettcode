@@ -149,10 +149,42 @@ class SwitchedHarness(JITHarnessExtension):
             move_session(self._legacy_root, self._root, context.session_id)
         if not self._switch.on:
             return
-        self._follow_boundary(context.session_id)
-        self._engaged.add(context.session_id)
+        await self._prepare_session(context.session_id)
         await self._say_unbounded(context)
         await super().on_tool(context)
+        self._engaged.add(context.session_id)
+
+    async def _prepare_session(self, session_id: str) -> None:
+        """Flush a pending folder or boundary reset before mounting, waiting out any detached load."""
+        for _ in range(2):
+            if session_id in self._pending:
+                moved = session_id in self._moved
+                if self._forget(session_id, keep_notice=moved):
+                    self._pending.discard(session_id)
+                    self._moved.discard(session_id)
+            self._follow_boundary(session_id)
+            if session_id not in self._pending:
+                return
+            if not await self._wait_for_detached_load(session_id):
+                return
+
+    async def _wait_for_detached_load(self, session_id: str) -> bool:
+        """Wait for an unfinished background repository load so a pending forget can run."""
+        with self._lock:
+            harness = self._sessions.get(session_id)
+            if harness is None or harness.active:
+                return False
+            pending = harness._detached_load()
+        if pending is None:
+            return False
+        if pending.get_loop() is not asyncio.get_running_loop():
+            raise RuntimeError("This session's repository is loading in another event loop")
+        try:
+            await asyncio.shield(pending)
+        except Exception:
+            if not pending.done():
+                raise
+        return True
 
     def management_tools(self, harness: JITToolbox) -> Sequence[AgentTool]:
         """Return the framework's control tools, with ``profile_tools`` reading the stored conversation.
@@ -335,8 +367,9 @@ class SwitchedHarness(JITHarnessExtension):
         # what makes it idle. Only then can the child built for the old boundary be closed.
         super()._release(context)
         if context.session_id in self._pending:
-            self._pending.discard(context.session_id)
             moved = context.session_id in self._moved
-            self._moved.discard(context.session_id)
-            if self._forget(context.session_id, keep_notice=moved) and self._boundary is not None:
-                self._built[context.session_id] = self._boundary()
+            if self._forget(context.session_id, keep_notice=moved):
+                self._pending.discard(context.session_id)
+                self._moved.discard(context.session_id)
+                if self._boundary is not None:
+                    self._built[context.session_id] = self._boundary()

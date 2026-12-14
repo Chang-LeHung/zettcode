@@ -109,7 +109,8 @@ open `http://localhost:3000` and check for console errors."
 
 ::: warning An MCP server runs as its own process
 Its tools can have side effects, and the shell approval prompt does not cover them. Keep keys in `env` or `headers` out
-of version control, and pin a version where you can instead of `@latest`.
+of version control — use `${env:VAR}` to read them from the process environment (escape a literal with `$${env:VAR}`) —
+and pin a version where you can instead of `@latest`.
 :::
 
 `[mcp] enabled = false` turns this off. With no file, nothing is loaded.
