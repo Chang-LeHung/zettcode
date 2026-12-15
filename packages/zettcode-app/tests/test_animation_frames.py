@@ -332,6 +332,8 @@ def test_a_requested_repaint_is_marked_as_requested():
     scheduler.request_repaint()
 
     assert scheduler.pending is True
+    assert scheduler.poll() is False
+    clock.now = scheduler.interval
     assert scheduler.poll() is True and scheduler.requested is True
     assert scheduler.pending is False
 

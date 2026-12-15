@@ -27,6 +27,8 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
 
     from .plugin import Plugin
 
+from .mixins import PluginMiddlewareMixin
+
 #: Default priority of the host when it carries no plugins; the same band as the
 #: built-in extensions, so an empty bundle changes nothing.
 DEFAULT_PRIORITY = 100
@@ -154,10 +156,22 @@ class PluginExtension(AgentExtension):
         request: ModelRequest,
         call_next: ModelRequestNext,
     ) -> AsyncIterator[ModelEvent]:
-        """Nest the plugins around the provider stream, first plugin outermost."""
+        """Nest only plugins that override ``on_model_request`` around the provider stream."""
+        active = [
+            plugin
+            for plugin in self.plugins
+            if getattr(getattr(plugin, "on_model_request", None), "__func__", None)
+            is not PluginMiddlewareMixin.on_model_request
+        ]
+        if not active:
+            stream = cast("AsyncGenerator[ModelEvent]", call_next(request))
+            async with aclosing(stream) as events:
+                async for event in events:
+                    yield event
+            return
 
         async def run(index: int, current: ModelRequest) -> AsyncIterator[ModelEvent]:
-            if index >= len(self.plugins):
+            if index >= len(active):
                 # ``call_next`` is typed as AsyncIterator; only the provider
                 # stream behind it can actually be closed, so cast for aclosing.
                 stream = cast("AsyncGenerator[ModelEvent]", call_next(current))
@@ -165,7 +179,7 @@ class PluginExtension(AgentExtension):
                     async for event in events:
                         yield event
                 return
-            plugin = self.plugins[index]
+            plugin = active[index]
             async for event in plugin.on_model_request(context, current, lambda request: run(index + 1, request)):
                 yield event
 

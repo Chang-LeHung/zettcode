@@ -5,14 +5,13 @@ from __future__ import annotations
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
-from dataclasses import replace
 from time import monotonic
 
 from ..core.events import KeyEvent, MouseAction, MouseEvent
 from ..core.geometry import Constraints, Rect, Size
 from ..core.host import Host
 from ..core.widget import Widget
-from ..render import Canvas, TextLine
+from ..render import Canvas, Cell, TextLine
 from ..render.text import display_width, slice_columns
 
 #: Rows one wheel event scrolls. One event is one row however fast they come, which is how Codex does it:
@@ -100,6 +99,7 @@ class ScrollView(Widget):
         clock: Callable[[], float] = monotonic,
         double_click_seconds: float = 0.4,
         wheel_speed: float = WHEEL_SPEED,
+        cache_rows: bool = False,
     ) -> None:
         """Configure the window, the tail behavior, and the selection state.
 
@@ -134,6 +134,8 @@ class ScrollView(Widget):
         self.wheel_speed = wheel_speed if math.isfinite(wheel_speed) and wheel_speed > 0 else WHEEL_SPEED
         self._wheel_owed = 0.0
         self._frame_start: int | None = None
+        self.cache_rows = cache_rows
+        self._row_cache: dict[tuple[int, int, str | None], tuple[TextLine, list[Cell]]] = {}
 
     @property
     def focusable(self) -> bool:
@@ -168,12 +170,41 @@ class ScrollView(Widget):
         if selection is None and self.selection_bounds() is not None and not (self._dragging or self._double_click):
             self.clear_selection()
         self._frame_start = None  # the next frame measures how far the wheel has moved from here
+        # Row cell caching is only used on pure-Python canvases; when the Rust core is active,
+        # drawing directly into the flat u64 buffer is faster than copying Python Cell slices.
+        use_cache = self.cache_rows and not canvas.uses_rust and self.rect.width > 0 and canvas._cells is not None
+        if use_cache and len(self._row_cache) > 512:
+            self._row_cache.clear()
         for row in range(self.rect.height):
             index = self.top + row
             if index >= count:
                 break
             line = self.source.line(index, self.line_width)
-            canvas.draw_spans(self.rect.x, self.rect.y + row, line.spans, max_width=self.rect.width)
+            y = self.rect.y + row
+            if use_cache and 0 <= y < canvas.height and 0 <= self.rect.x < canvas.width:
+                assert canvas._cells is not None
+                x0 = self.rect.x
+                x1 = min(canvas.width, x0 + self.rect.width)
+                target_row = canvas._cells[y]
+                first_cell = target_row[x0]
+                uniform_bg = (
+                    x1 > x0
+                    and first_cell.character == " "
+                    and first_cell.style.foreground is None
+                    and all(cell is first_cell for cell in target_row[x0:x1])
+                )
+                if uniform_bg:
+                    key = (id(line), x1 - x0, first_cell.style.background)
+                    cached = self._row_cache.get(key)
+                    if cached is not None and cached[0] is line:
+                        target_row[x0:x1] = cached[1]
+                    else:
+                        canvas.draw_spans(x0, y, line.spans, max_width=self.rect.width)
+                        self._row_cache[key] = (line, list(target_row[x0:x1]))
+                else:
+                    canvas.draw_spans(x0, y, line.spans, max_width=self.rect.width)
+            else:
+                canvas.draw_spans(self.rect.x, y, line.spans, max_width=self.rect.width)
             self._paint_selection(canvas, row, index, line, selection)
 
     def handle(self, event, host: Host) -> bool:
@@ -396,7 +427,7 @@ class ScrollView(Widget):
         start = first_column if index == first else 0
         end = last_column if index == last else display_width(line.text)
         if end > start:
-            canvas.restyle(self.rect.x + start, self.rect.y + row, end - start, _invert)
+            canvas.invert_range(self.rect.x + start, self.rect.y + row, end - start)
 
     def _copy_selection(self, host: Host) -> None:
         """Hand the selected text to the host clipboard."""
@@ -501,8 +532,3 @@ class ScrollView(Widget):
     def _clamp(self, top: int, count: int) -> int:
         """Keep ``top`` inside the scrollable range."""
         return min(max(0, top), max(0, count - self.rect.height))
-
-
-def _invert(style):
-    """Flip reverse video, which is how a selection marks a cell."""
-    return replace(style, reverse=not style.reverse)

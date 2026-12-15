@@ -223,6 +223,10 @@ def test_scheduler_frames_repaints_and_animation_budget():
     assert scheduler.poll() is True
     assert scheduler.poll() is False
     scheduler.request_repaint()
+    # Repaints within the active frame interval wait for the next frame boundary.
+    assert scheduler.delay() == pytest.approx(0.1)
+    assert scheduler.poll() is False
+    clock.now = 0.1
     assert scheduler.delay() == 0.0
     assert scheduler.poll() is True
     assert scheduler.delay() is None
@@ -231,7 +235,7 @@ def test_scheduler_frames_repaints_and_animation_budget():
     assert scheduler.animating is True
     assert scheduler.animations == ("spin",)
     assert scheduler.poll() is False
-    clock.now = 0.1
+    clock.now = 0.2
     assert scheduler.poll() is True
 
     scheduler.animate("spin", active=False)

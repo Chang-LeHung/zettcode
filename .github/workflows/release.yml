@@ -97,9 +97,106 @@ jobs:
           path: dist/
           if-no-files-found: error
 
+  build-tui-wheels:
+    name: Build zettcode-tui Rust wheels (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-latest
+            rust_targets: x86_64-unknown-linux-gnu
+            builds: "x86_64-unknown-linux-gnu.2.17:manylinux_2_17_x86_64:"
+            zigbuild: true
+            verify_tag: manylinux_2_17_x86_64
+          - name: linux-arm64
+            os: ubuntu-24.04-arm
+            rust_targets: aarch64-unknown-linux-gnu
+            builds: "aarch64-unknown-linux-gnu.2.17:manylinux_2_17_aarch64:"
+            zigbuild: true
+            verify_tag: manylinux_2_17_aarch64
+          - name: windows
+            os: windows-latest
+            rust_targets: "x86_64-pc-windows-msvc, aarch64-pc-windows-msvc"
+            builds: "x86_64-pc-windows-msvc:win_amd64: aarch64-pc-windows-msvc:win_arm64:"
+            zigbuild: false
+            verify_tag: win_amd64
+          - name: macos
+            os: macos-latest
+            rust_targets: "aarch64-apple-darwin, x86_64-apple-darwin"
+            builds: "aarch64-apple-darwin:macosx_11_0_arm64:11.0 x86_64-apple-darwin:macosx_10_12_x86_64:10.12"
+            zigbuild: false
+            verify_tag: macosx_11_0_arm64
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10.2.0
+        with:
+          enable-cache: true
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.rust_targets }}
+
+      - name: Install Zig
+        if: matrix.zigbuild
+        uses: mlugg/setup-zig@v2
+        with:
+          version: 0.14.0
+
+      - name: Install cargo-zigbuild
+        if: matrix.zigbuild
+        uses: taiki-e/install-action@cargo-zigbuild
+
+      - name: Build native abi3 wheels
+        shell: bash
+        run: |
+          set -euo pipefail
+          for spec in ${{ matrix.builds }}; do
+            IFS=':' read -r cargo_target platform_tag deploy_target <<< "$spec"
+            args=(
+              --platform-tag "$platform_tag"
+              --target "$cargo_target"
+              --out-dir "dist-tui"
+            )
+            if [ "${{ matrix.zigbuild }}" = "true" ]; then
+              args+=(--zigbuild)
+            fi
+            MACOSX_DEPLOYMENT_TARGET="$deploy_target" \
+              uv run --no-project python .github/scripts/build_tui_wheel.py "${args[@]}"
+          done
+
+      - name: Install and verify built wheel on Python 3.10 and 3.15
+        shell: bash
+        run: |
+          set -euo pipefail
+          wheel=(dist-tui/zettcode_tui-*-"${{ matrix.verify_tag }}".whl)
+          for pyver in 3.10 3.15; do
+            echo "::group::Verify ${wheel[0]} on Python $pyver"
+            venv=".verify-venv-$pyver"
+            uv venv --python "$pyver" "$venv"
+            uv pip install --python "$venv" "${wheel[0]}" pytest
+            "$venv"/bin/python -c "from zettcode.tui.render.canvas import RUST_CORE_AVAILABLE; assert RUST_CORE_AVAILABLE" \
+              || "$venv"/Scripts/python.exe -c "from zettcode.tui.render.canvas import RUST_CORE_AVAILABLE; assert RUST_CORE_AVAILABLE"
+            if [ -x "$venv/bin/pytest" ]; then
+              "$venv/bin/pytest" --noconftest packages/zettcode-tui/tests/test_rust_core.py -v
+            else
+              "$venv/Scripts/pytest.exe" --noconftest packages/zettcode-tui/tests/test_rust_core.py -v
+            fi
+            rm -rf "$venv"
+            echo "::endgroup::"
+          done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tui-wheel-${{ matrix.name }}
+          path: dist-tui/*.whl
+          if-no-files-found: error
+
   publish:
     name: Publish to PyPI
-    needs: build
+    needs: [build, build-tui-wheels]
     if: startsWith(github.ref, 'refs/tags/') || (github.event_name == 'workflow_dispatch' && inputs.publish)
     runs-on: ubuntu-latest
     environment:
@@ -115,6 +212,15 @@ jobs:
         with:
           name: dist
           path: dist/
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: tui-wheel-*
+          path: dist/zettcode-tui/
+          merge-multiple: true
+
+      - name: Check native wheel metadata
+        run: uv run --no-project --with twine twine check dist/zettcode-tui/*.whl
 
       # In order, and stopping at the first failure: a distribution whose dependency did not publish would install
       # something else from PyPI. `--check-url` makes a re-run skip what is already there instead of failing.
@@ -160,6 +266,12 @@ jobs:
         with:
           name: dist
           path: dist/
+
+      - uses: actions/download-artifact@v8
+        with:
+          pattern: tui-wheel-*
+          path: dist/zettcode-tui/
+          merge-multiple: true
 
       - name: Create the release
         env:

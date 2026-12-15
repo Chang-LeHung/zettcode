@@ -38,3 +38,13 @@ packages/order.txt
 
 # electron-builder writes the desktop installers under release/.
 clients/desktop/release/
+
+# Rust TUI core build artifacts and compiled native extensions.
+packages/zettcode-tui/src/zettcode/tui/render/_rust_core/target/
+packages/zettcode-tui/src/zettcode/tui/render/_tui_core*.so
+packages/zettcode-tui/src/zettcode/tui/render/_tui_core*.pyd
+packages/zettcode-tui/src/zettcode/tui/render/_tui_core*.dylib
+packages/zettcode-tui/src/zettcode/tui/render/_tui_core*.dll
+packages/zettcode-tui/src/zettcode/tui/render/_tui_core*.pdb
+dist-tui/
+**/*.rs.bk

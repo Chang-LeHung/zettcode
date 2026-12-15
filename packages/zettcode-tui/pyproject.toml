@@ -36,9 +36,19 @@ path = "../zettcode-engine/src/zettcode/version.py"
 
 [tool.hatch.build.targets.wheel]
 packages = ["src/zettcode"]
+exclude = [
+  "src/zettcode/tui/render/_rust_core",
+  "src/zettcode/tui/render/_tui_core*.so",
+  "src/zettcode/tui/render/_tui_core*.pyd",
+]
 
 [tool.hatch.build.targets.sdist]
 include = ["/src", "/pyproject.toml"]
+exclude = [
+  "src/zettcode/tui/render/_rust_core/target",
+  "src/zettcode/tui/render/_tui_core*.so",
+  "src/zettcode/tui/render/_tui_core*.pyd",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
