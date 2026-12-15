@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import os
 from pathlib import Path
 
 import pytest
@@ -716,7 +715,18 @@ async def test_the_command_is_offered_with_the_two_words_it_takes():
     assert command.when_busy("") == "now"
     for argument in ("gen a tool", "reset", "use notes", "save notes", "fork notes mine"):
         assert command.when_busy(argument) == "refuse"
-    assert [word.name for word in command.subcommands] == ["gen", "reset", "use", "save", "fork"]
+    assert [word.name for word in command.subcommands] == [
+        "new",
+        "gen",
+        "use",
+        "unload",
+        "reset",
+        "default",
+        "rename",
+        "delete",
+        "save",
+        "fork",
+    ]
     assert all(word.needs_more for word in command.subcommands), (
         "a menu Enter on the word must not spend a turn or flip the switch by itself"
     )
@@ -827,7 +837,7 @@ def test_harness_page_supports_arrows_mouse_tabs_filter_and_previews(tmp_path: P
 
     drive = Harness(page, width=90, height=16)
     text = drive.text()
-    assert "borrowing other-session" in text
+    assert "active other-session" in text
     assert "Harnesses 2" in text and "Tools 1" in text and "Files 1" in text
 
     # Filter the Harnesses tab with '/', confirm with Enter, clear with Esc before closing.
@@ -989,7 +999,7 @@ def test_tools_from_the_request_and_the_jit_manifest_are_classified(tmp_path: Pa
     runtime = type("Runtime", (), {"context": context})()
     host = type("Host", (), {"agent": type("Agent", (), {"runtime": runtime})()})()
 
-    rows = HarnessCommand._tool_rows(host, "mine", tmp_path)
+    rows = HarnessCommand._tool_rows(host, tmp_path)
 
     assert any(row.cells == ("read", "jit/kit", "active", "helpers") and row.current for row in rows)
     assert not any(row.cells[0] == "read" and row.cells[1] == "request" for row in rows), "no duplicate base row"
@@ -1070,61 +1080,43 @@ def test_the_harness_page_lists_sessions_and_switches_to_the_selected_one(tmp_pa
     assert switched == [mine, other], "Enter on another row borrows that harness"
 
 
-async def test_the_panel_lists_every_session_harness_borrows_on_enter_and_announces_only_a_change(tmp_path: Path):
-    from zettcode.engine.harness_paths import harness_root
+async def test_the_panel_lists_workspace_harnesses_and_loads_on_enter(tmp_path: Path):
+    from zettcode.engine.harness_workspace import create_workspace_harness
     from zettcode.jit_harness.selection import HarnessChoices
 
     config = _configured(tmp_path)
-    root = harness_root(config)
-    for session_id, repository in (("mine", "kit"), ("other", "notes")):
-        (root / session_id / repository).mkdir(parents=True)
-        (root / session_id / repository / "__init__.py").write_text("", encoding="utf-8")
+    alpha = create_workspace_harness(config, "alpha", description="Alpha tools")
+    beta = create_workspace_harness(config, "beta", description="Beta tools")
+    for entry, repository in ((alpha, "kit"), (beta, "notes")):
+        (entry.path / repository).mkdir(parents=True)
+        (entry.path / repository / "__init__.py").write_text("", encoding="utf-8")
     client = _Switch(config)
     choices = HarnessChoices()
 
     result, shell = await _run("", client, choices)
     page = _page(result)
-    assert page.list.items[0].value.label == "mine", "the current session is first"
-    assert page.list.items[0].current and not page.list.items[1].current
-    assert page.list.current is not None and page.list.current.value.label == "mine"
-    assert page.list.items[1].value.directory == root / "other"
+    assert [item.value.name for item in page.list.items] == ["alpha", "beta"]
 
     page.list.activate()
-    assert shell.closed == 1 and choices.target("mine") is None, "the current row closes the panel"
-    assert shell.ui.notices == [], "the row you are already on changes nothing, so it says nothing"
+    assert shell.closed == 1
+    assert choices.effective("mine") is not None and choices.effective("mine").directory == alpha.path
+    assert "Loaded harness `alpha`" in shell.ui.notices[-1]
+    assert shell.ui.notices[-1].endswith(NOT_MOUNTED)
+
+    page.list.activate()
+    assert "already uses `alpha`" in shell.ui.notices[-1]
 
     page.list.select(1)
     shell.busy = True
     page.list.activate()
-    assert shell.closed == 1 and choices.target("mine") is None
+    assert choices.effective("mine").directory == alpha.path
 
     shell.busy = False
-    page.list.activate()
-    assert shell.closed == 2, "only the host closes the panel"
-    assert choices.target("mine") is not None and choices.target("mine").directory == root / "other", (
-        "another row borrows that harness"
-    )
-    assert shell.ui.notices[-1].startswith("Borrowed the harness of ") and "other" in shell.ui.notices[-1]
-    assert shell.ui.notices[-1].endswith(NOT_MOUNTED), "with the harness off nothing is mounted, so no cache is lost"
-
-    page.list.activate()
-    assert len(shell.ui.notices) == 1, "the same row again changes nothing, so it says nothing"
-
-    page.list.select(0)
-    page.list.activate()
-    assert shell.ui.notices[-1] == f"Back to this session's own harness. {NOT_MOUNTED}", "returning while it is off"
-
-    page.list.select(1)
-    page.list.activate()
     client.harness = True
-    page.list.select(0)
     page.list.activate()
-    assert choices.target("mine") is None
-    assert shell.ui.notices[-1] == f"Back to this session's own harness. {CACHE_MISS}"
-
-    page.list.select(1)
-    page.list.activate()
-    assert shell.ui.notices[-1].endswith(CACHE_MISS), "with the harness on the tools in the request change"
+    assert choices.effective("mine").directory == beta.path
+    assert shell.ui.notices[-1].endswith(CACHE_MISS)
+    choices.release_all_locks()
 
 
 async def test_the_panel_says_when_the_chosen_folder_is_gone(tmp_path: Path):
@@ -1163,65 +1155,52 @@ async def test_harness_alone_opens_the_panel_and_changes_nothing(tmp_path: Path)
 
     assert isinstance(result.widget, HarnessPage), "the picker takes the whole screen"
     page = _page(result)
-    assert [item.value.label for item in page.list.items] == ["mine"], "the current session is always a row"
-    assert page.list.current is not None and page.list.current.value.label == "mine"
-    assert "No harness yet" in page.list.current.description
+    assert page.list.items == (), "no workspace or library harnesses exist yet"
     assert result.message == ""
     assert client.switched == [] and shell.prompts == [], "looking at the harness is not touching it"
 
 
-async def test_the_panel_scans_harnesses_beyond_the_current_workspace(tmp_path: Path):
+async def test_the_panel_lists_workspace_and_library_harnesses_scoped_to_workspace(tmp_path: Path):
+    from zettcode.engine.harness_workspace import create_workspace_harness
+
     config = _configured(tmp_path)
-    workspace = config.harness_dir / "other-workspace-1234abcd"
-    session = workspace / "someone"
-    (session / "kit").mkdir(parents=True)
-    (session / "kit" / "__init__.py").write_text("", encoding="utf-8")
+    ws_entry = create_workspace_harness(config, "ws-kit")
+    lib_dir = _library_entry(config, "todos")
+    other_ws = config.harness_dir / "other-workspace-1234abcd" / "someone" / "kit"
+    other_ws.mkdir(parents=True)
+    (other_ws / "__init__.py").write_text("", encoding="utf-8")
 
     result, _ = await _run("", _Switch(config))
     page = _page(result)
-    row = next(item for item in page.list.items if item.value is not None and item.value.directory == session)
-    assert row.value.label == "other-workspace-1234abcd/someone"
+    dirs = [item.value.directory for item in page.list.items if item.value is not None]
+    assert ws_entry.path in dirs
+    assert lib_dir in dirs
+    assert other_ws.parent not in dirs
 
 
-async def test_a_repository_row_names_its_session_and_title(tmp_path: Path):
+async def test_a_legacy_session_row_shows_its_original_title(tmp_path: Path):
     from datetime import datetime, timezone
 
     from zettcode.engine.harness_paths import harness_root
     from zettcode.engine.storage.metadata import SESSION_METADATA_FILE, SessionMetadata, write_session_metadata
 
     config = _configured(tmp_path)
-    other = harness_root(config) / "other"
+    legacy_id = "s-deadbeef1234"
+    other = harness_root(config) / legacy_id
     (other / "notes").mkdir(parents=True)
     (other / "notes" / "__init__.py").write_text("", encoding="utf-8")
-    stored = config.store / "workspace" / "other"
+    stored = config.store / "workspace" / legacy_id
     stored.mkdir(parents=True)
     now = datetime.now(timezone.utc)
     write_session_metadata(
         stored / SESSION_METADATA_FILE,
-        SessionMetadata(session_id="other", created_at=now, updated_at=now, title="Write docs"),
+        SessionMetadata(session_id=legacy_id, created_at=now, updated_at=now, title="Write docs"),
     )
 
     result, _ = await _run("", _Switch(config))
     page = _page(result)
     row = next(item for item in page.list.items if item.value is not None and item.value.directory == other)
-    assert "other" in row.label and "Write docs" in row.label and "notes" in row.description
-
-
-async def test_the_panel_lists_a_legacy_folder_without_moving_it(tmp_path: Path):
-    from zettcode.engine.harness_paths import harness_root
-
-    config = _configured(tmp_path)
-    session = config.harness_dir / "other"
-    legacy = session / "old"
-    (legacy).mkdir(parents=True)
-    (legacy / "__init__.py").write_text("", encoding="utf-8")
-
-    result, _ = await _run("", _Switch(config))
-    page = _page(result)
-    row = next(item for item in page.list.items if item.value is not None and item.value.directory == session)
-    assert row.value.label == "other"
-    assert legacy.is_dir(), "opening the picker reads the legacy folder"
-    assert not (harness_root(config) / "other").exists(), "it does not migrate every session just by being listed"
+    assert legacy_id in row.label and "notes" in row.label and "Write docs" in row.description
 
 
 async def test_a_harness_folder_without_a_stored_session_is_still_listed(tmp_path: Path):
@@ -1249,47 +1228,29 @@ async def test_the_panel_does_not_list_sessions_through_sessions_list(tmp_path: 
     assert result.widget is not None, "scanning the harness tree does not depend on a session-store call"
 
 
-async def test_the_panel_borrows_another_sessions_harness(tmp_path: Path):
+async def test_the_panel_loads_workspace_harness_and_unloads_with_u(tmp_path: Path):
     from zettcode.engine.harness_paths import harness_root
     from zettcode.jit_harness.selection import HarnessChoices
+    from zettcode.tui import TextEvent
 
     config = _configured(tmp_path)
-    session = harness_root(config) / "other"
-    other = session / "notes"
-    other.mkdir(parents=True)
-    (other / "__init__.py").write_text("", encoding="utf-8")
+    other_dir = harness_root(config) / "other"
+    (other_dir / "notes").mkdir(parents=True)
+    (other_dir / "notes" / "__init__.py").write_text("", encoding="utf-8")
     choices = HarnessChoices()
 
     result, shell = await _run("", _Switch(config), choices)
     page = _page(result)
-    page.list.select(
-        next(
-            index
-            for index, item in enumerate(page.list.items)
-            if item.value is not None and item.value.directory == session
-        )
-    )
     page.list.activate()
 
-    assert choices.target("mine") is not None and choices.target("mine").directory == session
-    assert shell.closed == 1, "choosing a harness closes the picker"
+    assert choices.effective("mine") is not None and choices.effective("mine").directory == other_dir
+    assert shell.closed == 1
 
-
-async def test_the_current_row_returns_to_the_sessions_own_harness(tmp_path: Path):
-    from zettcode.engine.harness_paths import harness_root
-    from zettcode.jit_harness.selection import HarnessChoices
-
-    config = _configured(tmp_path)
-    other = harness_root(config) / "other"
-    other.mkdir(parents=True)
-    choices = HarnessChoices()
-    choices.select("mine", "other", other)
-
-    result, _ = await _run("", _Switch(config), choices)
-    page = _page(result)
-    page.list.activate()
-
-    assert choices.target("mine") is None
+    result2, _ = await _run("", _Switch(config), choices)
+    page2 = _page(result2)
+    page2.capture_event(TextEvent(text="u"), object())  # type: ignore[arg-type]
+    assert choices.effective("mine") is None
+    choices.release_all_locks()
 
 
 def test_selecting_the_same_borrowed_harness_twice_keeps_the_host(tmp_path: Path):
@@ -1368,40 +1329,39 @@ def test_changing_the_default_closes_every_session_s_host_not_one(tmp_path: Path
     assert sorted(forgotten) == ["a", "b"]
 
 
-def test_a_library_harness_is_one_more_workspace_for_the_page_to_list(tmp_path: Path):
+def test_a_library_harness_is_listed_alongside_workspace_harnesses(tmp_path: Path):
     from zettcode.jit_harness.command import HarnessCommand
 
     config = _configured(tmp_path)
-    entry = config.harness_dir / "library" / "todos"
-    (entry / "todos").mkdir(parents=True)
-    (entry / "todos" / "__init__.py").write_text("", encoding="utf-8")
+    entry = _library_entry(config, "todos")
 
-    found = HarnessCommand._all_harnesses(config.harness_dir)
+    rows = HarnessCommand._harness_rows(config, "mine", None)
 
-    assert (entry, "library") in found, "an entry has the shape the page already scans for"
+    assert any(
+        row.target is not None and row.target.directory == entry and row.target.scope == "library" for row in rows
+    )
 
 
-async def test_reset_names_the_borrowed_folder(tmp_path: Path):
+async def test_unload_and_reset_release_active_harness_without_deleting_files(tmp_path: Path):
+    from zettcode.engine.harness_workspace import create_workspace_harness
     from zettcode.jit_harness.selection import HarnessChoices
 
     config = _configured(tmp_path)
-    other = tmp_path / "other"
-    (other / "kit").mkdir(parents=True)
-    (other / "kit" / "__init__.py").write_text("", encoding="utf-8")
+    entry = create_workspace_harness(config, "kit-ws")
+    (entry.path / "kit").mkdir(parents=True)
+    (entry.path / "kit" / "__init__.py").write_text("print(1)\n", encoding="utf-8")
     choices = HarnessChoices()
-    choices.select("mine", "other", other)
+    choices.select("mine", "kit-ws", entry.path, scope="workspace", name="kit-ws")
+    assert choices.is_writable("mine")
 
-    result, _ = await _run("reset", _Switch(config, harness=True), choices)
+    on, _ = await _run("reset", _Switch(config, harness=True), choices)
+    assert choices.effective("mine") is None
+    assert not choices.is_writable("mine")
+    assert "Unloaded `kit-ws`" in on.message and CACHE_MISS in on.message
+    assert (entry.path / "kit" / "__init__.py").read_text(encoding="utf-8") == "print(1)\n"
 
-    assert str(other) in result.message and "borrowed" in result.message, "reset names the folder actually in use"
-
-
-async def test_reset_says_the_cache_may_miss_only_when_the_harness_was_on(tmp_path: Path):
-    on, _ = await _run("reset", _Switch(_configured(tmp_path), harness=True))
-    off, _ = await _run("reset", _Switch(_configured(tmp_path), harness=False))
-
-    assert CACHE_MISS in on.message, "taking the tools out of the request changes the prefix"
-    assert CACHE_MISS not in off.message, "a harness that was already off changes nothing"
+    again, _ = await _run("unload", _Switch(config, harness=True), choices)
+    assert CACHE_MISS not in again.message and "No harness is currently loaded" in again.message
 
 
 async def test_gen_turns_the_harness_on_first_and_asks_for_one_tool_as_one_turn(tmp_path: Path):
@@ -1451,113 +1411,30 @@ async def test_gen_asks_for_the_session_before_it_turns_anything_on(tmp_path: Pa
     assert "not sent" in with_description.message
 
 
-async def test_reset_only_switches_back_and_deletes_nothing(tmp_path: Path):
-    """`reset` means "no more just-in-time harness": it flips the switch and leaves every file where it is."""
-    from zettcode.engine.harness_paths import session_directory
-
-    config = _configured(tmp_path)
-    mine = session_directory(config, "mine")
-    (mine / "kit").mkdir(parents=True)
-    (mine / "kit" / "__init__.py").write_text("print(1)\n", encoding="utf-8")
-    before = {path.relative_to(mine): path.read_bytes() for path in mine.rglob("*") if path.is_file()}
-    client = _Switch(config, harness=True)
-
-    result, _ = await _run("reset", client)
-
-    assert client.harness is False and client.switched == [False], "the switch is the whole of it"
-    after = {path.relative_to(mine): path.read_bytes() for path in mine.rglob("*") if path.is_file()}
-    assert after == before, "not a byte of the session's tools was touched"
-    assert str(mine) in result.message, "the folder is named, so a reader who wants it gone knows what to remove"
-    assert "folder this session's tools live in is still there" in result.message, "the folder it kept is reported"
-    assert "on Windows close ZettCode first" in result.message, "the child still works in there, and Windows knows it"
-    assert "is not there" not in result.message, "the folder it found is not called missing"
-    assert "later requests have none of its tools" in result.message, "and what changes is the next request"
-
-
-async def test_reset_says_when_the_folder_is_not_there(tmp_path: Path):
-    """A session with no folder is a folder that is not there — not a claim about what it ever wrote, which this
-    command cannot see (`harness_dir` may have moved, or the reader may have deleted it)."""
-    from zettcode.engine.harness_paths import session_directory
-
-    config = _configured(tmp_path)
-    mine = session_directory(config, "mine")
-    assert not mine.exists()
-
-    result, _ = await _run("reset", _Switch(config, harness=True))
-
-    assert "there is no folder at" in result.message and "nothing here to remove" in result.message, result.message
-    assert "is still there" not in result.message, "nothing is claimed to be there"
-
-
-async def test_reset_says_when_the_path_is_taken_by_something_that_is_not_a_folder(tmp_path: Path):
-    """`is_dir` is false for a file sitting where the folder would be; saying 'no folder there' would be a lie."""
-    from zettcode.engine.harness_paths import session_directory
-
-    config = _configured(tmp_path)
-    mine = session_directory(config, "mine")
-    mine.parent.mkdir(parents=True)
-    mine.write_text("in the way", encoding="utf-8")
-
-    result, _ = await _run("reset", _Switch(config, harness=True))
-
-    assert "is there but is not a folder" in result.message, result.message
-    assert "move it aside first" in result.message, "and what to do about it, since gen cannot write past it"
-    assert "there is no folder at" not in result.message
-    assert mine.read_text(encoding="utf-8") == "in the way", "and it was left alone"
-
-
-@pytest.mark.skipif(os.name == "nt", reason="creating a symbolic link needs a privilege on Windows")
-async def test_reset_sees_a_dangling_link_where_the_folder_would_be(tmp_path: Path):
-    """`exists()` follows the link and answers False, but the name is taken: gen cannot make a folder there either."""
-    from zettcode.engine.harness_paths import session_directory
-
-    config = _configured(tmp_path)
-    mine = session_directory(config, "mine")
-    mine.parent.mkdir(parents=True)
-    mine.symlink_to(tmp_path / "gone")
-
-    result, _ = await _run("reset", _Switch(config, harness=True))
-
-    assert "is there but is not a folder" in result.message, result.message
-    assert "there is no folder at" not in result.message
-    assert mine.is_symlink(), "and the link was left alone"
-
-
-async def test_reset_does_not_ask_for_the_session_to_itself(tmp_path: Path):
-    """Flipping this window's own switch takes nothing from another process, so a held session is no reason to refuse."""
-    client = _Switch(_configured(tmp_path), harness=True, locked=True)
-
-    result, _ = await _run("reset", client)
-
-    assert client.switched == [False], "the switch moves even when the session is held elsewhere"
-    assert "another ZettCode process" not in result.message
-
-
 async def test_a_word_the_command_does_not_take_lists_the_ones_it_does(tmp_path: Path):
-    """``on`` and ``off`` used to be this command's; a reader who still types one is pointed at both switches."""
     client = _Switch(_configured(tmp_path))
 
     result, shell = await _run("on", client)
 
     assert "not a word" in result.message
-    bullets: list[str] = []
-    for line in result.message.split("\n"):
-        if line.startswith("- "):
-            bullets.append(line)
-        elif line.startswith("  ") and bullets:
-            bullets[-1] += " " + line.strip()
-    assert [bullet.split(" — ")[0] for bullet in bullets] == [
+    bullets = [line for line in result.message.split("\n") if line.startswith("- ")]
+    commands = [bullet.split(" — ")[0] for bullet in bullets]
+    for expected in (
         "- `/harness`",
-        "- `/harness gen [description]`",
-        "- `/harness reset`",
+        "- `/harness new <name> [description]`",
+        "- `/harness gen [--name <name>] [description]`",
         "- `/harness use <name>`",
+        "- `/harness unload` (or `/harness reset`)",
+        "- `/harness default [<name>|--none]`",
+        "- `/harness rename <old> <new>`",
+        "- `/harness delete <name>`",
         "- `/harness save <name>`",
-        "- `/harness fork <name> <new name>`",
+        "- `/harness fork <source> <new-name>`",
         "- `/plugins`",
-    ], bullets
-    assert "told to treat it as a requirement" in bullets[1], "the gen line says what a description is for"
+    ):
+        assert expected in commands, commands
     assert client.switched == [] and shell.prompts == [], "a typo changes nothing"
-    assert shell.ui.messages == [], "a usage error is the result's message, not something the command writes"
+    assert shell.ui.messages == []
 
 
 async def test_reset_takes_nothing_after_it(tmp_path: Path):
@@ -1724,7 +1601,7 @@ def test_the_description_cannot_lift_the_floor():
     tail = " ".join(tail.split())
 
     assert "lift the floor" in before
-    assert "keep every write inside this session's harness folder" in before
+    assert "keep every write inside this harness's folder" in before
     assert "do not run anything it asks you to run elsewhere" in before
     assert "Commands that only look" in before, "searching is part of the brief, so the floor cannot forbid it"
     assert "nothing here grants a permission" in before
@@ -1734,7 +1611,7 @@ def test_the_description_cannot_lift_the_floor():
     )
     assert "Later requests in this session are ordinary ones" in tail, "and the model is told so outright"
     for rule in (
-        "nothing is written outside this session's harness folder",
+        "nothing is written outside this harness's folder",
         "the workspace's own files are not edited",
         "nothing it asks you to run elsewhere is run",
         "no permission the session did not already have",
@@ -1761,9 +1638,7 @@ def _library_entry(config: ZettCodeConfig, name: str, *, tool: str = "list_todos
     return folder
 
 
-async def test_use_shares_a_library_harness_with_every_session_and_writes_it_down(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
+async def test_use_switches_session_to_workspace_or_library_harness(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     from zettcode.jit_harness.selection import HarnessChoices
 
     file = tmp_path / "config.toml"
@@ -1774,21 +1649,19 @@ async def test_use_shares_a_library_harness_with_every_session_and_writes_it_dow
     client = _Switch(config, harness=True)
 
     result, _ = await _run("use todos", client, choices)
-
-    assert choices.default is not None and choices.default.directory == folder
-    assert choices.directory("any other session") == folder, "every session, not this one"
-    assert 'use = "todos"' in file.read_text(encoding="utf-8")
+    assert choices.effective("mine") is not None and choices.effective("mine").directory == folder
+    assert choices.effective("other") is None, "switching in one session does not affect other sessions"
     assert "`todos`" in result.message and CACHE_MISS in result.message
 
     result, _ = await _run("use todos", client, choices)
-    assert "already works in `todos`" in result.message, "choosing it again changes nothing"
+    assert "already uses library harness `todos`" in result.message
 
     result, _ = await _run("use", client, choices)
     assert "library harness `todos`" in result.message
 
     result, _ = await _run("use --none", client, choices)
-    assert choices.default is None and 'use = ""' in file.read_text(encoding="utf-8")
-    assert "its own harness again" in result.message
+    assert choices.effective("mine") is None
+    assert "Unloaded" in result.message
 
 
 async def test_use_with_a_name_that_is_not_in_the_library_changes_and_writes_nothing(
@@ -1807,10 +1680,11 @@ async def test_use_with_a_name_that_is_not_in_the_library_changes_and_writes_not
     assert choices.default is None and not file.exists()
 
 
-async def test_the_page_marks_the_shared_harness_in_use_and_says_what_enter_on_your_own_row_returns_to(
+async def test_the_page_marks_active_library_harness_and_supports_default_toggle(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
     from zettcode.jit_harness.selection import HarnessChoices
+    from zettcode.tui import TextEvent
 
     monkeypatch.setenv("ZETTCODE_CONFIG", str(tmp_path / "config.toml"))
     config = _configured(tmp_path)
@@ -1821,53 +1695,50 @@ async def test_the_page_marks_the_shared_harness_in_use_and_says_what_enter_on_y
 
     result, shell = await _run("", client, choices)
     page = _page(result)
-
-    assert page.list.items[0].description == "using library/todos", "the session's own row says what it works in"
-    assert any(item.description.endswith("in use") for item in page.list.items[1:]), "the library row is in use"
-    page.list.select(1)
-    page.list.activate()
-    assert shell.ui.notices == [], "choosing what the session already works in changes nothing, so says nothing"
-
-    choices.select("mine", "work/other", tmp_path / "other")
-    (tmp_path / "other").mkdir()
-    result, shell = await _run("", client, choices)
-    page = _page(result)
-    page.list.activate()
-    assert "the harness every session uses (library/todos)" in shell.ui.notices[-1]
+    assert any(item.current and "active" in item.description for item in page.list.items)
+    page.capture_event(TextEvent(text="d"), object())  # type: ignore[arg-type]
+    assert choices.workspace_default is not None and choices.workspace_default.directory == folder
 
 
-async def test_save_keeps_this_sessions_harness_and_fork_copies_a_library_one(
+async def test_save_keeps_active_workspace_harness_and_fork_copies_to_workspace_or_library(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ):
-    from zettcode.engine.harness_paths import session_path
+    from zettcode.engine.harness_workspace import create_workspace_harness
     from zettcode.jit_harness.selection import HarnessChoices
 
     monkeypatch.setenv("ZETTCODE_CONFIG", str(tmp_path / "config.toml"))
     config = _configured(tmp_path)
-    own = session_path(config, "mine") / "kit"
+    ws = create_workspace_harness(config, "my-kit", created_by="mine")
+    own = ws.path / "kit"
     own.mkdir(parents=True)
     (own / "__init__.py").write_text("", encoding="utf-8")
     (own / "MANIFEST").write_text('name = "kit"\nversion = "1"\ndescription = "Kit."\n', encoding="utf-8")
     choices = HarnessChoices()
+    choices.select("mine", "my-kit", ws.path, scope="workspace", name="my-kit")
     client = _Switch(config)
 
     result, _ = await _run("save", client, choices)
     assert "Name it" in result.message
 
     result, _ = await _run("save mine-kit", client, choices)
-    assert "Kept as the library harness `mine-kit`" in result.message
+    assert "Saved `my-kit` to global library as `mine-kit`" in result.message
     assert (config.harness_dir / "library" / "mine-kit" / "kit" / "MANIFEST").is_file()
 
-    result, _ = await _run("fork mine-kit mine-kit-2", client, choices)
-    assert "Copied `mine-kit` as `mine-kit-2`" in result.message
-    result, _ = await _run("fork mine-kit mine-kit-2", client, choices)
+    result, _ = await _run("fork --library mine-kit mine-kit-2", client, choices)
+    assert "Copied library harness `mine-kit` as `mine-kit-2`" in result.message
+    result, _ = await _run("fork --library mine-kit mine-kit-2", client, choices)
     assert result.message.startswith("Nothing was copied") and "already in the library" in result.message
 
-    choices.use("library/mine-kit", config.harness_dir / "library" / "mine-kit")
-    result, _ = await _run("save again", client, choices)
-    assert (
-        "already works in the library harness `mine-kit`" in result.message and "fork mine-kit again" in result.message
+    choices.select(
+        "mine",
+        "library/mine-kit",
+        config.harness_dir / "library" / "mine-kit",
+        scope="library",
+        name="mine-kit",
     )
+    result, _ = await _run("save again", client, choices)
+    assert "already uses library harness `mine-kit`" in result.message and "fork mine-kit again" in result.message
+    choices.release_all_locks()
 
 
 def test_a_start_with_harness_use_makes_the_library_harness_the_one_every_session_works_in(tmp_path: Path):
@@ -1894,9 +1765,7 @@ def test_a_start_with_harness_use_makes_the_library_harness_the_one_every_sessio
     assert confined.session_directory("abc").parent != tmp_path / "harness", "a name that is a path is not followed"
 
 
-async def test_use_that_cannot_be_written_changes_nothing_and_a_retry_writes_it(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
+async def test_use_global_default_handles_write_errors_and_none(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     from zettcode.jit_harness import library
     from zettcode.jit_harness.selection import HarnessChoices
 
@@ -1908,68 +1777,38 @@ async def test_use_that_cannot_be_written_changes_nothing_and_a_retry_writes_it(
     real = library.write_use
     monkeypatch.setattr(library, "write_use", lambda name: (_ for _ in ()).throw(OSError("read-only file system")))
 
-    result, _ = await _run("use todos", _Switch(config), choices)
-
-    assert result.message.startswith("Nothing was changed") and "read-only" in result.message
-    assert choices.default is None, "the sessions were not moved to a choice that would be lost at the next start"
+    text = library.use(config, choices, "todos", harness_on=True)
+    assert text.startswith("Nothing was changed") and "read-only" in text
+    assert choices.default is None
 
     monkeypatch.setattr(library, "write_use", real)
-    result, _ = await _run("use todos", _Switch(config), choices)
+    text = library.use(config, choices, "todos", harness_on=True)
     assert choices.default is not None and 'use = "todos"' in file.read_text(encoding="utf-8")
-    assert str(file) in result.message, "it says which file it wrote"
+    assert str(file) in text
+
+    library.use(config, choices, "--none", harness_on=True)
+    assert 'use = ""' in file.read_text(encoding="utf-8")
 
 
-async def test_use_none_always_writes_the_file_even_when_this_window_had_no_default(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    from zettcode.jit_harness.selection import HarnessChoices
-
-    file = tmp_path / "config.toml"
-    file.write_text('[harness]\nuse = "todos"\n', encoding="utf-8")
-    monkeypatch.setenv("ZETTCODE_CONFIG", str(file))
-
-    await _run("use --none", _Switch(_configured(tmp_path)), HarnessChoices())
-
-    assert 'use = ""' in file.read_text(encoding="utf-8"), "the file named a harness whose folder was missing at start"
-
-
-async def test_save_of_a_borrowed_harness_names_where_it_came_from_not_this_session(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
+async def test_save_of_workspace_harness_records_workspace_origin(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     from zettcode.engine import harness_library as engine_library
+    from zettcode.engine.harness_workspace import create_workspace_harness
     from zettcode.jit_harness.selection import HarnessChoices
 
     monkeypatch.setenv("ZETTCODE_CONFIG", str(tmp_path / "config.toml"))
     config = _configured(tmp_path)
-    other = tmp_path / "somebody" / "else"
-    (other / "kit").mkdir(parents=True)
-    (other / "kit" / "__init__.py").write_text("", encoding="utf-8")
-    (other / "kit" / "MANIFEST").write_text('name = "kit"\nversion = "1"\ndescription = "d"\n', encoding="utf-8")
+    ws = create_workspace_harness(config, "else")
+    (ws.path / "kit").mkdir(parents=True)
+    (ws.path / "kit" / "__init__.py").write_text("", encoding="utf-8")
+    (ws.path / "kit" / "MANIFEST").write_text('name = "kit"\nversion = "1"\ndescription = "d"\n', encoding="utf-8")
     choices = HarnessChoices()
-    choices.select("mine", "work/else", other)
+    choices.select("mine", "else", ws.path, scope="workspace", name="else")
 
     await _run("save theirs", _Switch(config), choices)
 
     entry = engine_library.get(config, "theirs")
-    assert entry.origin == "fork of work/else", "not 'session mine': this session did not write it"
-
-
-async def test_reset_calls_the_shared_default_what_it_is_and_a_borrow_what_it_is(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
-    from zettcode.jit_harness.selection import HarnessChoices
-
-    config = _configured(tmp_path)
-    folder = _library_entry(config, "todos")
-    choices = HarnessChoices()
-    choices.use("library/todos", folder)
-
-    shared, _ = await _run("reset", _Switch(config, harness=True), choices)
-    assert "the harness every session uses" in shared.message and "borrowed" not in shared.message
-
-    choices.select("mine", "work/else", tmp_path / "else")
-    borrowed, _ = await _run("reset", _Switch(config, harness=True), choices)
-    assert "It is borrowed from `work/else`" in borrowed.message
+    assert "else" in entry.origin
+    choices.release_all_locks()
 
 
 def test_changing_the_default_leaves_a_session_that_borrowed_another_folder_alone(tmp_path: Path):
@@ -1998,10 +1837,10 @@ def test_a_leftover_staging_folder_is_not_a_row_of_the_page(tmp_path: Path):
     leftover.mkdir(parents=True)
     (leftover / "__init__.py").write_text("", encoding="utf-8")
 
-    found = HarnessCommand._all_harnesses(config.harness_dir)
+    rows = HarnessCommand._harness_rows(config, "mine", None)
 
-    assert [path for path, _ in found if path.name.startswith(".")] == []
-    assert (entry, "library") in found
+    assert [r for r in rows if r.target is not None and r.target.directory.name.startswith(".")] == []
+    assert any(r.target is not None and r.target.directory == entry for r in rows)
 
 
 def test_changing_the_default_does_not_say_the_no_sandbox_notice_again(tmp_path: Path):
@@ -2070,44 +1909,26 @@ async def test_use_none_says_nothing_about_the_cache_when_there_was_no_default(
     assert CACHE_MISS not in text
 
 
-async def test_enter_on_your_own_row_inside_a_shared_harness_says_where_the_session_works(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-):
+async def test_a_selection_that_cannot_be_kept_for_a_resume_says_so(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    from zettcode.engine.harness_workspace import create_workspace_harness
     from zettcode.jit_harness.selection import HarnessChoices
 
     monkeypatch.setenv("ZETTCODE_CONFIG", str(tmp_path / "config.toml"))
     config = _configured(tmp_path)
-    choices = HarnessChoices()
-    choices.use("library/todos", _library_entry(config, "todos"))
-
-    result, shell = await _run("", _Switch(config), choices)
-    page = _page(result)
-    page.list.select(0)
-    page.list.activate()
-
-    assert "shared harness `library/todos`" in shell.ui.notices[-1]
-    assert "/harness use --none" in shell.ui.notices[-1]
-
-
-async def test_a_borrow_that_cannot_be_kept_for_a_resume_says_so(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
-    from zettcode.jit_harness.selection import HarnessChoices
-
-    monkeypatch.setenv("ZETTCODE_CONFIG", str(tmp_path / "config.toml"))
-    config = _configured(tmp_path)
-    other = tmp_path / "harness" / "ws" / "other"
-    (other / "pkg").mkdir(parents=True)
-    (other / "pkg" / "__init__.py").write_text("", encoding="utf-8")
-    blocker = tmp_path / "harness" / ".borrowed"
+    ws = create_workspace_harness(config, "other")
+    (ws.path / "pkg").mkdir(parents=True)
+    (ws.path / "pkg" / "__init__.py").write_text("", encoding="utf-8")
+    blocker = tmp_path / "harness" / ".active"
     blocker.write_text("in the way", encoding="utf-8")
     choices = HarnessChoices(blocker)
 
     result, shell = await _run("", _Switch(config), choices)
     page = _page(result)
-    page.list.select(1)
     page.list.activate()
 
-    assert "Borrowed the harness of" in shell.ui.notices[-1]
-    assert "will not be remembered" in shell.ui.notices[-1]
+    assert "Loaded harness `other`" in shell.ui.notices[-1]
+    assert "Not persisted" in shell.ui.notices[-1]
+    choices.release_all_locks()
 
 
 def test_a_release_that_waited_for_a_change_of_folder_does_not_say_the_no_sandbox_notice_again(tmp_path: Path):

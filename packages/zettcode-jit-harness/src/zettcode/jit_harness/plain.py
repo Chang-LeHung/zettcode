@@ -1,9 +1,4 @@
-"""``/harness`` for a process with no screen: the switch, ``gen`` as a preset, and ``reset`` as words.
-
-The panel and the session picker are the terminal's, in :mod:`zettcode.jit_harness.command`. This module is what the
-server and the editor behind it run: it imports no widgets, only the harness switch and the brief, and it registers
-one plain command named exactly as the terminal's, so a process has one form of each name.
-"""
+"""``/harness`` for a process with no screen: workspace harness management, ``gen``, ``use``, ``unload``."""
 
 from __future__ import annotations
 
@@ -13,7 +8,16 @@ from zettcode.engine.extensions.harness_switch import HarnessSwitch
 from zettcode.engine.plugins.commands import PlainCommandContext, TextCommandResult, TurnCommandResult
 from zettcode.engine.plugins.services import HARNESS
 
-from .brief import CACHE_MISS, LOCKED, MAX_DESCRIPTION, MAX_SHOWN, SUBCOMMANDS, brief_for, split_argument
+from . import library
+from .brief import (
+    LOCKED,
+    MAX_DESCRIPTION,
+    MAX_SHOWN,
+    SUBCOMMANDS,
+    brief_for,
+    parse_gen_argument,
+    split_argument,
+)
 from .selection import HARNESS_CHOICES, HarnessChoices
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
@@ -21,7 +25,6 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
 
 
 def _shown(description: str) -> str:
-    """Return the command line the front end keeps; no terminal columns here, so a character budget is enough."""
     asked = description.strip().replace("\r\n", " ").replace("\r", " ").replace("\n", " ").replace("\t", " ")
     line = f"/harness gen {asked}" if asked else "/harness gen"
     return line if len(line) <= MAX_SHOWN else f"{line[: MAX_SHOWN - 1]}\u2026"
@@ -31,29 +34,50 @@ def _usage(switch: HarnessSwitch, tried: str = "") -> str:
     state = "on" if switch.on else "off"
     said = f"`/harness {tried}` is not a word `/harness` takes.\n\n" if tried else ""
     return (
-        f"{said}The just-in-time harness is **{state}** for this run.\n\n"
-        "- `/harness gen [description]` — turn it on and have tools built\n"
-        "- `/harness reset` — turn it off for later requests; nothing it wrote is deleted\n"
-        "- `/harness use <name>` — share a library harness with every session (`--none`: each its own)\n"
-        "- `/harness save <name>` — keep this session's harness in the library\n"
-        "- `/harness fork <name> <new name>` — copy a library harness to change on its own"
+        f"{said}The just-in-time harness plugin is **{state}**.\n\n"
+        "- `/harness new <name> [description]` — create a workspace harness and load it in this session\n"
+        "- `/harness gen [--name <name>] [description]` — build tools in the active (or new) workspace harness\n"
+        "- `/harness use <name>` — switch this session to a workspace or library harness (`--none`: unload)\n"
+        "- `/harness unload` (or `/harness reset`) — unload the active harness for this session and release its lock\n"
+        "- `/harness default [<name>|--none]` — view, set, or clear this workspace's default harness\n"
+        "- `/harness rename <old> <new>` — rename a workspace harness\n"
+        "- `/harness delete <name>` — delete a workspace harness\n"
+        "- `/harness save <name>` — save the active workspace harness into the global library\n"
+        "- `/harness fork <source> <new-name>` — copy a workspace or library harness into this workspace"
     )
 
 
 def register_plain(ctx: PluginContext) -> None:
-    """Register the one plain ``/harness``, with the switch this process's runtime provides."""
+    """Register the plain ``/harness`` command for non-TUI front ends."""
     switch = ctx.service(HARNESS, HarnessSwitch)
     choices = ctx.find(HARNESS_CHOICES, HarnessChoices)
 
     def run(context: PlainCommandContext) -> TextCommandResult | TurnCommandResult:
         word, rest = split_argument(context.argument)
+        session_id = getattr(context.host, "session_id", "") if context.host is not None else ""
         if word == "gen" and context.host is not None and context.host.locked:
             return TextCommandResult(message=LOCKED)
         if not word:
             return TextCommandResult(message=_usage(switch))
+        if word == "new":
+            if not session_id:
+                return TextCommandResult(
+                    message="`/harness new` needs an active session, and this front end has none to name."
+                )
+            return TextCommandResult(
+                message=library.new_harness(ctx.config, choices, session_id, rest, harness_on=switch.on)
+            )
         if word == "gen":
+            if not session_id:
+                return TextCommandResult(
+                    message="`/harness gen` needs an active session, and this front end has none to name."
+                )
+            requested_name, description = parse_gen_argument(rest)
+            _, error = library.prepare_for_gen(ctx.config, choices, session_id, requested_name)
+            if error is not None:
+                return TextCommandResult(message=error)
             switch.on = True
-            asked = rest.strip()
+            asked = description.strip()
             notification = ""
             if len(asked) > MAX_DESCRIPTION:
                 lost = len(asked) - MAX_DESCRIPTION
@@ -61,37 +85,38 @@ def register_plain(ctx: PluginContext) -> None:
                     f"Your description was cut at {MAX_DESCRIPTION} characters: the last {lost} "
                     f"{'character was' if lost == 1 else 'characters were'} not sent."
                 )
-            return TurnCommandResult(prompt=brief_for(rest), shown=_shown(rest), notification=notification)
-        if word == "reset":
+            return TurnCommandResult(prompt=brief_for(description), shown=_shown(rest), notification=notification)
+        if word in {"unload", "reset"}:
             if rest:
-                return TextCommandResult(message=f"`/harness reset` takes nothing after it.\n\n{_usage(switch)}")
-            was_on = switch.on
-            switch.on = False
-            cost = f"\n\n{CACHE_MISS}" if was_on else ""
-            return TextCommandResult(
-                message=(
-                    "**Harness is off for this run**: later requests have none of its tools. Nothing was deleted; "
-                    f"`/harness gen` builds on it.{cost}"
+                return TextCommandResult(message=f"`/harness {word}` takes nothing after it.\n\n{_usage(switch)}")
+            if not session_id:
+                return TextCommandResult(
+                    message=f"`/harness {word}` needs an active session, and this front end has none to name."
                 )
+            return TextCommandResult(message=library.unload_harness(choices, session_id, harness_on=switch.on))
+        if word == "use":
+            return TextCommandResult(
+                message=library.use(ctx.config, choices, rest, harness_on=switch.on, session_id=session_id)
             )
-        if word in {"use", "save", "fork"}:
-            from . import library
-
-            if word == "use":
-                text = library.use(ctx.config, choices, rest, harness_on=switch.on)
-            elif word == "save":
-                if context.host is None:
-                    text = "`/harness save` needs a session, and this front end has none to name."
-                else:
-                    text = library.save(ctx.config, choices, context.host.session_id, rest)
-            else:
-                text = library.fork(ctx.config, rest)
-            return TextCommandResult(message=text)
+        if word == "default":
+            return TextCommandResult(message=library.default_harness(ctx.config, choices, rest, harness_on=switch.on))
+        if word == "rename":
+            return TextCommandResult(message=library.rename_harness(ctx.config, choices, session_id, rest))
+        if word == "delete":
+            return TextCommandResult(message=library.delete_harness(ctx.config, choices, session_id, rest))
+        if word == "save":
+            if not session_id:
+                return TextCommandResult(
+                    message="`/harness save` needs a session, and this front end has none to name."
+                )
+            return TextCommandResult(message=library.save(ctx.config, choices, session_id, rest))
+        if word == "fork":
+            return TextCommandResult(message=library.fork(ctx.config, choices, session_id, rest))
         return TextCommandResult(message=_usage(switch, tried=word))
 
     ctx.commands.register(
         "/harness",
-        "the just-in-time harness: /harness gen [what to build], /harness reset",
+        "workspace JIT harnesses: new, gen, use, unload, default, rename, delete, save, fork",
         run,
         when_busy="refuse",
         subcommands=SUBCOMMANDS,

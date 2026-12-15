@@ -535,7 +535,11 @@ async def test_the_tools_the_model_is_offered_are_in_the_order_the_extensions_re
     the array the program really hands the model is pinned by the test at the end of this file. Nothing reads a
     tool's position — the model picks one by name and every extension finds its own.
     """
+    from zettcode.engine.harness_workspace import create_workspace_harness, write_workspace_default
+
     config = make_config(tmp_path, todowrite_enabled=True, subagent_enabled=True, skills_enabled=True)
+    create_workspace_harness(config, "default")
+    write_workspace_default(config, "workspace", "default")
     model = _RecordingModel()
     agent = await Agent.create(
         model,  # type: ignore[arg-type]
@@ -690,9 +694,12 @@ def test_the_real_loader_hands_the_agent_coding_before_the_question_tool(tmp_pat
 async def test_the_tools_the_program_offers_the_model_start_with_the_coding_bundle(tmp_path):
     """The production twin: `load_agent_plugins` hands the SDK's list over whole, so `read` comes before `ask_user`."""
     from plugin_helpers import runtime_state
+    from zettcode.engine.harness_workspace import create_workspace_harness, write_workspace_default
     from zettcode.sdk.builtins import load_agent_plugins
 
     config = make_config(tmp_path, todowrite_enabled=True, subagent_enabled=True, skills_enabled=True)
+    create_workspace_harness(config, "default")
+    write_workspace_default(config, "workspace", "default")
     plugins = load_agent_plugins(config, runtime_state(config))
     model = _RecordingModel()
     agent = await Agent.create(

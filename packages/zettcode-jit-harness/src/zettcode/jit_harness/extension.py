@@ -1,10 +1,13 @@
-"""The just-in-time harness, kept behind a switch the reader can flip between two requests.
+"""The just-in-time harness, kept behind a switch and workspace-scoped per-session activation.
 
 The framework's :class:`~zett_agent.jit_harness.JITHarnessExtension` lets the model write small Python tools of its
-own and run them. That is opt-in by nature, and it is not behind the shell's permission level by itself: the plugin
-puts a child process (and, below `full`, a sandbox) between that code and this window. So it is registered always and
-does nothing until switched on, which is what lets the ``/plugins`` switch take effect on the next start without rebuilding
-the client.
+own and run them. Each workspace can keep multiple named harnesses under ``<harness_dir>/<workspace-hash>/<name>/``,
+while each session loads at most one harness at a time (either a workspace harness or a global library harness).
+
+Multiple sessions or processes may share the same workspace harness simultaneously; mutations are gated by a
+cross-process lock file under ``<workspace-root>/.locks/<name>.lock``. Only the session/process holding the lock
+can modify files inside the harness directory or create repositories in it; other sessions (including inherited
+subagents) load it in read-only shared mode.
 """
 
 from __future__ import annotations
@@ -24,8 +27,9 @@ from zett_agent.tools.base import AgentTool, ToolExecutionMode, ToolResult, tool
 
 from zettcode.engine.extensions.harness_switch import HarnessSwitch
 from zettcode.engine.extensions.mcp_notice import HARNESS_NOTICE_EVENT_NAME, notice_payload
+from zettcode.engine.harness_workspace import inspect_lock
 
-from .selection import ALL_SESSIONS, HarnessChoices
+from .selection import ALL_SESSIONS, HarnessChoice, HarnessChoices
 from .stats import Scan, UsageReport, build_report, scan_tool_calls
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
@@ -39,21 +43,14 @@ PROFILE_TOOL_NAME = "profile_tools"
 #: a test ties both to the framework's own list, so a rename fails instead of sending the rows back to JSON.
 MANAGEMENT_TOOL_NAMES: tuple[str, ...] = ("repo_create", "repo_load", "repo_unload", PROFILE_TOOL_NAME)
 
+#: File-mutating coding tools guarded when a session does not hold the harness write lock.
+_WRITE_TOOL_NAMES = frozenset({"write_file", "edit"})
+
 __all__ = ["MANAGEMENT_TOOL_NAMES", "PROFILE_TOOL_NAME", "SwitchedHarness"]
 
 
 class SwitchedHarness(JITHarnessExtension):
-    """The framework's harness, inert while its switch is off.
-
-    Every hook that changes a request first asks the switch. A hook that only releases what a request held is left
-    alone, so a request that began with the harness on still lets go of it cleanly. The switch is read once per
-    request, in ``on_tool``, because ``/harness`` waits for an idle shell: no request sees it change halfway.
-
-    The repository's reusable notes are named in the guidance block: a note is only found by a model that knows it
-    exists, and the catalog carries each note's name, kind, description and path — never its body, which ``repo_load``
-    reads when the model asks. It is the framework's own bound (``MAX_NOTE_CATALOG_CHARS``), so a large repository
-    drops whole entries rather than cutting one.
-    """
+    """The framework's harness, inert while its switch is off or when no harness is active for the session."""
 
     include_notes = True
 
@@ -68,28 +65,24 @@ class SwitchedHarness(JITHarnessExtension):
         legacy_root: str | Path | None = None,
         choices: HarnessChoices | None = None,
         session_file: Callable[[str], Path | None] | None = None,
+        workspace_mode: bool = False,
+        read_only: bool = False,
     ) -> None:
-        """Keep each session's repository under ``root``, and follow ``switch``.
+        """Keep JIT harnesses under ``root``, follow ``switch``, and enforce per-session activation and write locks.
 
         Args:
-            root: Directory that holds one subdirectory per session.
-            switch: Whether the harness is on for a request.
-            host_factory: Where a session's repository code runs, called once per session; ``None`` keeps the
-                framework's default, which imports it here. The plugin passes one that puts a child process between
-                the model's code and this window, inside a sandbox unless the reader gave the model everything.
-            boundary: What the host was built for — the shell level, in the plugin's words — read once per request.
-                A session's host is made once, so a level that changed since it was built (``/permission full``
-                while code was already running under a sandbox) would otherwise leave the old answer in force.
-                When it differs, the session is forgotten, which closes its child and builds the next host for the
-                level now in force.
-            unbounded: Whether the level in force promises a boundary this machine does not have. The code the model
-                wrote then runs with the reader's own access, which they are told once per session.
-            legacy_root: The root from before the workspace level, whose session directory is moved under ``root``
-                the first time that session asks for it.
-            choices: The harness a session works in when it is not its own — one it borrowed, else the default every
-                session shares (``/harness use``); its directory replaces this session's own until cleared.
-            session_file: Where a session's stored conversation is, or ``None`` when it has none: ``profile_tools``
-                reads how tools have done from it, instead of counting calls while they run.
+            root: Workspace harness root directory.
+            switch: Global plugin switch; inert when off.
+            host_factory: Subprocess host builder for running repository code.
+            boundary: Sandbox boundary key; changing it restarts the child host.
+            unbounded: Whether this machine has no sandbox.
+            legacy_root: Pre-workspace harness root (migrated on demand when not in workspace_mode).
+            choices: Session-to-harness activation manager and write-lock coordinator.
+            session_file: Callback returning the stored conversation path for ``profile_tools``.
+            workspace_mode: When ``True``, a session only mounts the harness when ``choices.effective(...)``
+                resolves to an active harness (never creating an implicit per-session directory).
+            read_only: When ``True`` (e.g. inherited by a subagent or child daemon), never acquires the write lock
+                and rejects all mutations to the loaded harness.
         """
         super().__init__(root, host_factory=host_factory, enforce_ban_tools=True)
         self._root = Path(root)
@@ -97,34 +90,78 @@ class SwitchedHarness(JITHarnessExtension):
         self._switch = switch
         self._boundary = boundary
         self._unbounded = unbounded
-        #: Sessions already told that their repository code has no boundary on this machine.
         self._said_unbounded: set[str] = set()
-        #: The boundary each session's host was built for, so a change of level is noticed.
         self._built: dict[str, str] = {}
-        #: Sessions whose child must be closed once the request in flight lets go of them.
         self._pending: set[str] = set()
-        #: Those of them waiting because their *folder* changed, not the boundary: they do not say the notice again.
         self._moved: set[str] = set()
-        #: Sessions whose current request has the harness, set by ``on_tool`` and cleared when it is released.
         self._engaged: set[str] = set()
-        #: The harness each session borrowed from another session, and the default every session shares, if any.
         self._choices = choices
         self._session_file = session_file
+        self._workspace_mode = workspace_mode
+        self._read_only = read_only
+        #: Resolved harness directory per session for the active/last request.
+        self._session_dirs: dict[str, Path] = {}
+        #: Whether each session currently holds the write lock for its active harness.
+        self._writable: dict[str, bool] = {}
         if choices is not None:
             choices.add_listener(self._choice_changed)
 
+    def _resolve_choice(self, context: AgentRunContext) -> HarnessChoice | None:
+        """Resolve the active harness for ``context`` (inheriting from parent for read-only subagents)."""
+        if self._choices is None:
+            return None
+        if self._read_only:
+            parent_id = getattr(context, "parent_session_id", None) or getattr(
+                getattr(context, "config", None), "parent_session_id", None
+            )
+            if parent_id:
+                parent_choice = self._choices.effective(parent_id)
+                if parent_choice is not None:
+                    return parent_choice
+        return self._choices.effective(context.session_id)
+
     def session_directory(self, session_id: str) -> Path:
-        """Return the harness directory this session works in: borrowed, else the shared default, else its own."""
+        """Return the harness directory this session works in."""
+        if session_id in self._session_dirs:
+            return self._session_dirs[session_id]
         selected = self._choices.directory(session_id) if self._choices is not None else None
         return selected if selected is not None else super().session_directory(session_id)
 
-    def _choice_changed(self, session_id: str) -> None:
-        """Close the host built for the directory this session used before the choice changed.
+    def _is_writable(self, session_id: str) -> bool:
+        """Return whether ``session_id`` may modify files in its loaded harness."""
+        if self._read_only:
+            return False
+        if not self._workspace_mode and self._choices is None:
+            return True
+        return self._writable.get(session_id, not self._workspace_mode)
 
-        The default changing moves the folder of every session that has not borrowed another one: those are closed
-        (the one a request still holds is left for the release path). A session that borrowed a folder is working in
-        the same place as before, so its loaded repository and its notices are left alone.
-        """
+    def _read_only_reason(self, session_id: str, directory: Path | None) -> str:
+        """Explain why mutations are blocked for ``session_id``."""
+        if self._read_only:
+            return (
+                "This session inherited the harness in read-only shared mode. "
+                "You can call its tools, but you cannot modify its files."
+            )
+        choice = self._choices.effective(session_id) if self._choices is not None else None
+        if choice is not None and choice.scope == "library":
+            return (
+                f"Library harness `{choice.display_name}` is read-only. "
+                "Use `/harness fork` to copy it into this workspace before editing."
+            )
+        if directory is not None:
+            owner = inspect_lock(directory, prune_stale=True)
+            if owner is not None and not owner.is_owner(session_id):
+                return (
+                    f"Harness `{directory.name}` is write-locked by {owner.describe()}. "
+                    "You can use its tools in read-only shared mode, or create a new harness with `/harness new <name>`."
+                )
+        return (
+            "This session does not hold the write lock for the active harness. "
+            "Use `/harness new <name>` to create a writable harness."
+        )
+
+    def _choice_changed(self, session_id: str) -> None:
+        """Close the host built for the directory this session used before the choice changed."""
         if session_id == ALL_SESSIONS:
             with self._lock:
                 known = list(self._sessions)
@@ -132,8 +169,9 @@ class SwitchedHarness(JITHarnessExtension):
         else:
             affected = [session_id]
         for each in affected:
+            self._session_dirs.pop(each, None)
+            self._writable.pop(each, None)
             if not self._forget(each, keep_notice=True):
-                # The command refuses while a request runs; leave the old host for the release path if one slips by.
                 self._pending.add(each)
                 self._moved.add(each)
 
@@ -142,17 +180,54 @@ class SwitchedHarness(JITHarnessExtension):
         return context.session_id in self._engaged
 
     async def on_tool(self, context: AgentRunContext) -> None:
-        """Mount the harness's tools, when it is on — in a host built for the level in force now."""
-        if self._legacy_root is not None:
+        """Mount the harness's tools when enabled and a harness is active for this session."""
+        if not self._workspace_mode and self._legacy_root is not None:
             from zettcode.engine.harness_paths import move_session
 
             move_session(self._legacy_root, self._root, context.session_id)
         if not self._switch.on:
             return
-        await self._prepare_session(context.session_id)
+
+        session_id = context.session_id
+        if self._workspace_mode:
+            choice = self._resolve_choice(context)
+            if choice is None or not choice.directory.is_dir():
+                self._session_dirs.pop(session_id, None)
+                self._writable.pop(session_id, None)
+                if not self._read_only and self._choices is not None:
+                    self._choices.release_session_lock(session_id)
+                if not self._forget(session_id, keep_notice=True):
+                    self._pending.add(session_id)
+                    self._moved.add(session_id)
+                return
+            previous_dir = self._session_dirs.get(session_id)
+            if previous_dir is not None and previous_dir != choice.directory:
+                if not self._forget(session_id, keep_notice=True):
+                    self._pending.add(session_id)
+                    self._moved.add(session_id)
+            self._session_dirs[session_id] = choice.directory
+            if self._read_only or choice.read_only or choice.scope != "workspace":
+                self._writable[session_id] = False
+            elif self._choices is not None:
+                self._writable[session_id] = self._choices.ensure_lock(session_id)
+            else:
+                self._writable[session_id] = True
+        elif self._choices is not None:
+            choice = self._resolve_choice(context)
+            if choice is not None:
+                self._session_dirs[session_id] = choice.directory
+                if self._read_only or choice.read_only or choice.scope != "workspace":
+                    self._writable[session_id] = False
+                else:
+                    self._writable[session_id] = self._choices.ensure_lock(session_id)
+            else:
+                self._session_dirs.pop(session_id, None)
+                self._writable[session_id] = not self._read_only
+
+        await self._prepare_session(session_id)
         await self._say_unbounded(context)
         await super().on_tool(context)
-        self._engaged.add(context.session_id)
+        self._engaged.add(session_id)
 
     async def _prepare_session(self, session_id: str) -> None:
         """Flush a pending folder or boundary reset before mounting, waiting out any detached load."""
@@ -187,19 +262,41 @@ class SwitchedHarness(JITHarnessExtension):
         return True
 
     def management_tools(self, harness: JITToolbox) -> Sequence[AgentTool]:
-        """Return the framework's control tools, with ``profile_tools`` reading the stored conversation.
-
-        The framework's own counts what ran while this process was up, in memory, and is gone with it. Every finished
-        call is already a line of the session's conversation file, with its time and what it handed back, so the same
-        answer comes from there: for any tool, from before the last restart as well, and with nothing wrapped around a
-        call to measure it. The session is found from the harness it is handed, which the framework keeps by session.
-        """
+        """Return the framework's control tools, with ``profile_tools`` reading the stored conversation
+        and ``repo_create`` guarded by the write lock."""
         with self._lock:
             session_id = next((sid for sid, held in self._sessions.items() if held is harness), "")
-        return tuple(
-            self._usage_tool(harness, session_id) if each.name == PROFILE_TOOL_NAME else each
-            for each in super().management_tools(harness)
-        )
+        writable = self._is_writable(session_id)
+        directory = self._session_dirs.get(session_id)
+        tools: list[AgentTool] = []
+        for each in super().management_tools(harness):
+            if each.name == PROFILE_TOOL_NAME:
+                tools.append(self._usage_tool(harness, session_id))
+            elif each.name == "repo_create" and not writable:
+                tools.append(self._readonly_repo_create(session_id, directory))
+            else:
+                tools.append(each)
+        return tuple(tools)
+
+    def _readonly_repo_create(self, session_id: str, directory: Path | None) -> AgentTool:
+        reason = self._read_only_reason(session_id, directory)
+
+        @tool(execution_mode=ToolExecutionMode.SERIAL)
+        async def repo_create(repo: str) -> str:
+            """Create a repository in the active JIT harness (unavailable in read-only shared mode).
+
+            Args:
+                repo: Repository directory name.
+
+            Snippet:
+                repo_create(repo="helpers")
+
+            Guidelines:
+                - This harness is currently loaded in read-only shared mode; do not attempt to mutate it.
+            """
+            raise PermissionError(f"Cannot create repository `{repo}`: {reason}")
+
+        return repo_create
 
     def _usage_tool(self, harness: JITToolbox, session_id: str) -> AgentTool:
         """Return ``profile_tools`` for one session: the framework's name and arguments, answered from its file."""
@@ -229,7 +326,6 @@ class SwitchedHarness(JITHarnessExtension):
                 - `window` says how much of the conversation was read; `calls=-1` reads all of it, however long.
             """
             path = session_file(session_id) if session_file is not None else None
-            # A long conversation is tens of megabytes: read it off the event loop.
             scan = (
                 await asyncio.to_thread(scan_tool_calls, path, calls=calls)
                 if path is not None
@@ -241,12 +337,7 @@ class SwitchedHarness(JITHarnessExtension):
         return profile_tools
 
     async def _say_unbounded(self, context: AgentRunContext) -> None:
-        """Tell the reader, once per session, that this machine cannot bound the code the model writes.
-
-        A machine with no sandbox passes ``None`` to the host, which runs the child with the reader's own access. The
-        harness says so because the model's own tools are not a shell command and none of the shell's fallbacks apply
-        to them. A line of news must never be what stops a request, so a failure to publish it is dropped.
-        """
+        """Tell the reader, once per session, that this machine cannot bound the code the model writes."""
         if self._unbounded is None or not self._unbounded() or context.session_id in self._said_unbounded:
             return
         try:
@@ -277,11 +368,6 @@ class SwitchedHarness(JITHarnessExtension):
             return
         if built == now:
             return
-        # Its child was started without (or with) a boundary the reader has since changed: close it, and let the next
-        # request build the host the boundary asks for. A fail-open sandbox is the case that matters. The new value is
-        # recorded only once the old child is really gone, so a forget that had to wait is tried again next time.
-        # This path and the release path forget alike (neither keeps the notice); a change of folder is the one that
-        # does, because only there the boundary is untouched.
         if self._forget(session_id):
             self._built[session_id] = now
         else:
@@ -292,8 +378,6 @@ class SwitchedHarness(JITHarnessExtension):
         try:
             self.forget_session(session_id)
         except KeyError:
-            # The framework dropped it already (an idle session past its cap): nothing is left to close, and nothing
-            # that is keyed by it is worth keeping either.
             self._drop(session_id, keep_notice=keep_notice)
             return True
         except RuntimeError:
@@ -302,11 +386,7 @@ class SwitchedHarness(JITHarnessExtension):
         return True
 
     def _drop(self, session_id: str, *, keep_notice: bool = False) -> None:
-        """Forget what this window remembered about a session the framework no longer holds.
-
-        ``keep_notice`` leaves the record that the no-sandbox notice was said: a change of folder moves what the
-        session runs, not the fact that this machine cannot bound it, and saying it again is noise.
-        """
+        """Forget what this window remembered about a session the framework no longer holds."""
         self._built.pop(session_id, None)
         self._moved.discard(session_id)
         self._pending.discard(session_id)
@@ -331,10 +411,29 @@ class SwitchedHarness(JITHarnessExtension):
         if self.engaged(context):
             await super().on_state(context)
 
+    def _targets_harness_dir(self, call: ToolCall, harness_dir: Path) -> bool:
+        """Return whether a file-writing tool call targets a path inside ``harness_dir``."""
+        args = call.arguments
+        if not isinstance(args, dict):
+            return False
+        raw = args.get("path") or args.get("file_path")
+        if not isinstance(raw, str) or not raw.strip():
+            return False
+        try:
+            candidate = Path(raw).expanduser().resolve()
+            root = harness_dir.resolve()
+            return candidate == root or candidate.is_relative_to(root)
+        except (OSError, RuntimeError, ValueError):
+            return False
+
     async def on_tool_call(self, context: AgentRunContext, call: ToolCall, call_next: ToolCallNext) -> ToolResult:
-        """Run a call through the harness when it is engaged, and straight through when not."""
+        """Run a call through the harness when engaged, enforcing write-lock protection on harness files."""
         if not self.engaged(context):
             return await call_next()
+        if call.name in _WRITE_TOOL_NAMES and not self._is_writable(context.session_id):
+            directory = self._session_dirs.get(context.session_id)
+            if directory is not None and self._targets_harness_dir(call, directory):
+                raise PermissionError(self._read_only_reason(context.session_id, directory))
         return await super().on_tool_call(context, call, call_next)
 
     async def before_tool(self, context: AgentRunContext, call: ToolCall) -> None:
@@ -363,8 +462,6 @@ class SwitchedHarness(JITHarnessExtension):
     def _release(self, context: AgentRunContext) -> None:
         """Let go of what the request held, and forget that it had the harness."""
         self._engaged.discard(context.session_id)
-        # Detach first: the framework refuses to forget a session an active request still holds, and the release is
-        # what makes it idle. Only then can the child built for the old boundary be closed.
         super()._release(context)
         if context.session_id in self._pending:
             moved = context.session_id in self._moved

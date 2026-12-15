@@ -65,10 +65,12 @@ _CTRL_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]")
 
 @dataclass(frozen=True, slots=True)
 class HarnessTarget:
-    """One harness the current session can borrow: its display label and the folder to use."""
+    """One harness the current session can load: its display label, directory, scope, and short name."""
 
     label: str
     directory: Path
+    scope: str = "workspace"
+    name: str = ""
 
 
 @dataclass(frozen=True, slots=True)
@@ -281,6 +283,9 @@ class HarnessPage(ListPage):
         on_switch: Callable[[HarnessTarget], None],
         on_close: Callable[[], None],
         active_label: str = "",
+        on_unload: Callable[[], None] | None = None,
+        on_default: Callable[[HarnessTarget], None] | None = None,
+        on_delete: Callable[[HarnessTarget], None] | None = None,
     ) -> None:
         """Build the first view and keep the others for tab navigation."""
         if not views:
@@ -291,12 +296,16 @@ class HarnessPage(ListPage):
         self.directory = directory
         self.active_label = _one_line(active_label)
         self._on_switch = on_switch
+        self._on_unload = on_unload
+        self._on_default = on_default
+        self._on_delete = on_delete
         self._tab_hitboxes: list[TabHitbox] = []
         self._tab_row = -1
         self._filters: dict[int, str] = {}
         self._searching = False
         self._saved_selection: dict[int, int] = {}
         self._visible_rows: tuple[TableRow, ...] = ()
+        self._pending_delete: HarnessTarget | None = None
         self._preview: _Preview | None = None
         self._preview_load: asyncio.Task[None] | None = None
         self._layout_width = 96
@@ -499,10 +508,18 @@ class HarnessPage(ListPage):
             return self._SEARCH_FOOTER
         kind = self.views[self.index].resolved_kind
         if kind == "harnesses":
+            full: list[KeyHint] = [("Tab/\u2190\u2192", "tab"), ("/", "filter"), ("Enter", "load")]
+            if self._on_unload is not None:
+                full.append(("u", "unload"))
+            if self._on_default is not None:
+                full.append(("d", "default"))
+            if self._on_delete is not None:
+                full.append(("x", "delete"))
+            full.extend((("i", "details"), ("Esc", "close")))
             return (
-                (("Tab/\u2190\u2192", "tab"), ("/", "filter"), ("Enter", "borrow"), ("i", "details"), ("Esc", "close")),
-                (("Tab", "tab"), ("Enter", "borrow"), ("i", "details"), ("Esc", "close")),
-                (("Enter", "borrow"), ("Esc", "close")),
+                tuple(full),
+                (("Tab", "tab"), ("Enter", "load"), ("u", "unload"), ("i", "details"), ("Esc", "close")),
+                (("Enter", "load"), ("Esc", "close")),
             )
         action = "read" if kind == "files" else "details"
         return (
@@ -515,6 +532,7 @@ class HarnessPage(ListPage):
         """Switch to a tab, remembering the previous tab's selection."""
         self._close_preview()
         self._searching = False
+        self._pending_delete = None
         self._saved_selection[self.index] = self.list.selected
         index %= len(self.views)
         self.index = index
@@ -626,6 +644,23 @@ class HarnessPage(ListPage):
                 return True
             return super().capture_event(event, host)
 
+        if self._pending_delete is not None:
+            if isinstance(event, TextEvent) and not (event.alt or event.control or event.meta) and event.text == "x":
+                target = self._pending_delete
+                self._pending_delete = None
+                self.invalidate()
+                if self._on_delete is not None:
+                    self._on_delete(target)
+                return True
+            if isinstance(event, KeyEvent) and event.key == "escape":
+                self._pending_delete = None
+                self.invalidate()
+                return True
+            if isinstance(event, (KeyEvent, TextEvent, PasteEvent)):
+                self._pending_delete = None
+                self.invalidate()
+                return True
+
         if isinstance(event, KeyEvent) and not (event.alt or event.control or event.meta):
             if event.key == "tab":
                 self._show(self.index + 1)
@@ -650,6 +685,21 @@ class HarnessPage(ListPage):
             if event.text == "i":
                 self._open_preview_for_selected()
                 return True
+            if self.views[self.index].resolved_kind == "harnesses":
+                if event.text == "u" and self._on_unload is not None:
+                    self._on_unload()
+                    return True
+                if event.text == "d" and self._on_default is not None:
+                    row = self._selected_row()
+                    if row is not None and row.target is not None:
+                        self._on_default(row.target)
+                    return True
+                if event.text == "x" and self._on_delete is not None:
+                    row = self._selected_row()
+                    if row is not None and row.target is not None and row.target.scope == "workspace":
+                        self._pending_delete = row.target
+                        self.invalidate()
+                    return True
         elif isinstance(event, MouseEvent) and self._tab_click(event):
             return True
         return super().capture_event(event, host)
@@ -761,6 +811,16 @@ class HarnessPage(ListPage):
     def _render_context_bar(
         self, canvas: Canvas, theme: Theme, x: int, y: int, room: int, bg: str, view: TableView
     ) -> None:
+        if self._pending_delete is not None:
+            confirm_spans: tuple[Span, ...] = (
+                Span("Delete ", Style(foreground=theme.error, background=bg, bold=True)),
+                Span(self._pending_delete.label, Style(foreground=theme.text, background=bg, bold=True)),
+                Span("? Press ", Style(foreground=theme.muted, background=bg)),
+                Span("x", Style(foreground=theme.error, background=bg, bold=True)),
+                Span(" again to confirm · Esc cancel", Style(foreground=theme.muted, background=bg)),
+            )
+            canvas.draw_spans(x, y, confirm_spans, max_width=room)
+            return
         query = self._query()
         if self._searching:
             search_spans: tuple[Span, ...] = (
@@ -785,11 +845,11 @@ class HarnessPage(ListPage):
 
         shown_dir = _shown(self.directory)
         if self.active_label:
-            prefix = f"borrowing {self.active_label}"
+            prefix = f"active {self.active_label}"
             sep = f" {SEPARATOR} "
             dir_room = max(0, room - display_width(prefix) - display_width(sep))
             spans_list: list[Span] = [
-                Span("borrowing ", Style(foreground=theme.muted, background=bg)),
+                Span("active ", Style(foreground=theme.muted, background=bg)),
                 Span(self.active_label, Style(foreground=theme.accent, background=bg, bold=True)),
             ]
             if dir_room >= 8:
@@ -797,13 +857,14 @@ class HarnessPage(ListPage):
                 spans_list.append(Span(tail_text(shown_dir, dir_room), Style(foreground=theme.subtle, background=bg)))
             canvas.draw_spans(x, y, tuple(spans_list), max_width=room)
         else:
-            canvas.draw_text(
-                x,
-                y,
-                tail_text(shown_dir, room),
-                Style(foreground=theme.muted, background=bg),
-                max_width=room,
-            )
+            prefix = "unloaded"
+            sep = f" {SEPARATOR} "
+            dir_room = max(0, room - display_width(prefix) - display_width(sep))
+            empty_spans: list[Span] = [Span(prefix, Style(foreground=theme.muted, background=bg))]
+            if dir_room >= 8:
+                empty_spans.append(Span(sep, Style(foreground=theme.muted, background=bg)))
+                empty_spans.append(Span(tail_text(shown_dir, dir_room), Style(foreground=theme.subtle, background=bg)))
+            canvas.draw_spans(x, y, tuple(empty_spans), max_width=room)
 
     def _render_column_headers(self, canvas: Canvas, theme: Theme, y: int, bg: str, view: TableView) -> None:
         style = Style(foreground=theme.muted, background=bg, bold=True)

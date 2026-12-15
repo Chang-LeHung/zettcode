@@ -1,4 +1,4 @@
-"""The plain ``/harness`` the server and the editor run: the switch, gen as a preset, and reset as words."""
+"""The plain ``/harness`` the server and the editor run: workspace harnesses, gen, use, unload, default, fork."""
 
 from __future__ import annotations
 
@@ -9,36 +9,43 @@ from types import SimpleNamespace
 
 from zettcode.config import ModelConfig, ZettCodeConfig
 from zettcode.engine.extensions.harness_switch import HarnessSwitch
+from zettcode.engine.harness_paths import workspace_harness_path
 from zettcode.engine.plugins.commands import PlainCommandContext, TextCommandResult, TurnCommandResult
 from zettcode.engine.plugins.context import PluginContext
 from zettcode.engine.plugins.services import HARNESS
-from zettcode.jit_harness.brief import CACHE_MISS, GEN_BRIEF, LOCKED
+from zettcode.jit_harness.brief import CACHE_MISS, GEN_BRIEF, LOCKED, SUBCOMMANDS
 from zettcode.jit_harness.plain import register_plain
+from zettcode.jit_harness.selection import HARNESS_CHOICES, HarnessChoices
 
 
-def _context(tmp_path: Path, *, on: bool = False) -> tuple[HarnessSwitch, PluginContext]:
+def _context(tmp_path: Path, *, on: bool = False) -> tuple[HarnessSwitch, HarnessChoices, PluginContext]:
     switch = HarnessSwitch(on=on)
+    choices = HarnessChoices()
     context = PluginContext(
-        ZettCodeConfig(workspace=tmp_path, models=(ModelConfig(model="m", token="t"),)),
-        {HARNESS: switch},
+        ZettCodeConfig(
+            workspace=tmp_path,
+            models=(ModelConfig(model="m", token="t"),),
+            harness_dir=tmp_path / "harness",
+        ),
+        {HARNESS: switch, HARNESS_CHOICES: choices},
         name="harness",
     )
-    return switch, context
+    return switch, choices, context
 
 
 def test_the_plain_command_has_the_terminal_name_and_words(tmp_path: Path):
-    _, context = _context(tmp_path)
+    _, _, context = _context(tmp_path)
 
     register_plain(context)
 
     (command,) = context.commands.commands
     assert command.name == "/harness"
     assert command.when_busy == "refuse"
-    assert [getattr(word, "name", word) for word in command.subcommands] == ["gen", "reset", "use", "save", "fork"]
+    assert [getattr(word, "name", word) for word in command.subcommands] == [s.name for s in SUBCOMMANDS]
 
 
 def test_no_word_reports_the_switch_without_a_panel(tmp_path: Path):
-    _, context = _context(tmp_path, on=True)
+    _, _, context = _context(tmp_path, on=True)
     register_plain(context)
     (command,) = context.commands.commands
 
@@ -48,46 +55,59 @@ def test_no_word_reports_the_switch_without_a_panel(tmp_path: Path):
     assert "**on**" in result.message and "/harness gen" in result.message
 
 
-def test_gen_turns_the_switch_on_and_returns_the_turn(tmp_path: Path):
-    switch, context = _context(tmp_path)
+def test_gen_creates_a_workspace_harness_turns_switch_on_and_returns_turn(tmp_path: Path):
+    switch, choices, context = _context(tmp_path)
     register_plain(context)
     (command,) = context.commands.commands
+    host = SimpleNamespace(locked=False, session_id="s1")
 
-    result = command.handler(PlainCommandContext(argument="gen a tool for TODOs"))
+    result = command.handler(PlainCommandContext(argument="gen a tool for TODOs", host=host))  # type: ignore[arg-type]
 
     assert isinstance(result, TurnCommandResult)
     assert switch.on is True
+    assert choices.effective("s1") is not None
+    assert choices.is_writable("s1") is True
     assert result.prompt.startswith(GEN_BRIEF)
     assert "a tool for TODOs" in result.prompt
     assert result.shown == "/harness gen a tool for TODOs"
+    choices.release_all_locks()
 
 
-def test_reset_turns_it_off_and_deletes_nothing(tmp_path: Path):
-    switch, context = _context(tmp_path, on=True)
+def test_unload_and_reset_release_session_harness_without_affecting_other_sessions(tmp_path: Path):
+    switch, choices, context = _context(tmp_path, on=True)
     register_plain(context)
     (command,) = context.commands.commands
+    host_a = SimpleNamespace(locked=False, session_id="s-a")
+    host_b = SimpleNamespace(locked=False, session_id="s-b")
 
-    result = command.handler(PlainCommandContext(argument="reset"))
+    command.handler(PlainCommandContext(argument="new alpha", host=host_a))  # type: ignore[arg-type]
+    command.handler(PlainCommandContext(argument="new beta", host=host_b))  # type: ignore[arg-type]
+
+    result = command.handler(PlainCommandContext(argument="reset", host=host_a))  # type: ignore[arg-type]
 
     assert isinstance(result, TextCommandResult)
-    assert switch.on is False
-    assert "Nothing was deleted" in result.message
-    assert CACHE_MISS in result.message, "the editor says what the terminal says: the tools left the request"
-    assert result.notification == "", "the message is the answer; the chat does not also show a toast"
+    assert switch.on is True, "unloading one session does not turn off the plugin for other sessions"
+    assert choices.effective("s-a") is None
+    assert choices.effective("s-b") is not None and choices.effective("s-b").name == "beta"
+    assert "Nothing on disk was deleted" in result.message
+    assert CACHE_MISS in result.message
+    assert result.notification == ""
+    choices.release_all_locks()
 
 
-def test_reset_of_a_harness_that_was_off_does_not_claim_a_cache_miss(tmp_path: Path):
-    _, context = _context(tmp_path, on=False)
+def test_reset_when_nothing_loaded_does_not_claim_a_cache_miss(tmp_path: Path):
+    _, _, context = _context(tmp_path, on=False)
     register_plain(context)
     (command,) = context.commands.commands
+    host = SimpleNamespace(locked=False, session_id="s1")
 
-    result = command.handler(PlainCommandContext(argument="reset"))
+    result = command.handler(PlainCommandContext(argument="reset", host=host))  # type: ignore[arg-type]
 
     assert isinstance(result, TextCommandResult) and CACHE_MISS not in result.message
 
 
 def test_a_held_session_refuses_gen_without_moving_the_switch(tmp_path: Path):
-    switch, context = _context(tmp_path)
+    switch, _, context = _context(tmp_path)
     register_plain(context)
     (command,) = context.commands.commands
     host = SimpleNamespace(locked=True)
@@ -100,7 +120,7 @@ def test_a_held_session_refuses_gen_without_moving_the_switch(tmp_path: Path):
 
 
 def test_another_word_lists_the_ones_it_takes(tmp_path: Path):
-    _, context = _context(tmp_path)
+    _, _, context = _context(tmp_path)
     register_plain(context)
     (command,) = context.commands.commands
 
@@ -108,11 +128,11 @@ def test_another_word_lists_the_ones_it_takes(tmp_path: Path):
 
     assert isinstance(result, TextCommandResult)
     assert "not a word" in result.message
-    assert "/harness gen" in result.message and "/harness reset" in result.message
+    assert "/harness gen" in result.message and "/harness unload" in result.message
 
 
 def test_reset_takes_nothing_after_it(tmp_path: Path):
-    switch, context = _context(tmp_path, on=True)
+    switch, _, context = _context(tmp_path, on=True)
     register_plain(context)
     (command,) = context.commands.commands
 
@@ -120,8 +140,8 @@ def test_reset_takes_nothing_after_it(tmp_path: Path):
 
     assert isinstance(result, TextCommandResult)
     assert "takes nothing after it" in result.message
-    assert "not a word" not in result.message, "reset is a word; only what follows it is wrong"
-    assert switch.on is True, "a usage error changes nothing"
+    assert "not a word" not in result.message
+    assert switch.on is True
 
 
 def test_importing_the_plain_command_does_not_import_the_widgets():
@@ -137,8 +157,6 @@ def test_importing_the_plain_command_does_not_import_the_widgets():
 
 
 def _library_context(tmp_path: Path):
-    from zettcode.jit_harness.selection import HARNESS_CHOICES, HarnessChoices
-
     switch = HarnessSwitch(on=True)
     choices = HarnessChoices()
     config = ZettCodeConfig(
@@ -158,7 +176,7 @@ def _library_context(tmp_path: Path):
     return command, choices, config
 
 
-def test_the_editor_can_share_a_library_harness_and_copy_one(tmp_path: Path, monkeypatch):
+def test_the_editor_can_use_library_harness_and_fork_to_workspace_or_library(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("ZETTCODE_CONFIG", str(tmp_path / "config.toml"))
     command, choices, config = _library_context(tmp_path)
 
@@ -166,9 +184,13 @@ def test_the_editor_can_share_a_library_harness_and_copy_one(tmp_path: Path, mon
     assert isinstance(shared, TextCommandResult) and "`todos`" in shared.message and CACHE_MISS in shared.message
     assert choices.default is not None and choices.default.directory == config.harness_dir / "library" / "todos"
 
-    copied = command.handler(PlainCommandContext(argument="fork todos mine"))
-    assert "Copied `todos` as `mine`" in copied.message
-    assert (config.harness_dir / "library" / "mine" / "todos" / "MANIFEST").is_file()
+    ws_fork = command.handler(PlainCommandContext(argument="fork todos mine"))
+    assert "Forked `todos` as workspace harness `mine`" in ws_fork.message
+    assert (workspace_harness_path(config, "mine") / "todos" / "MANIFEST").is_file()
+
+    lib_fork = command.handler(PlainCommandContext(argument="fork --library todos mine-lib"))
+    assert "Copied library harness `todos` as `mine-lib`" in lib_fork.message
+    assert (config.harness_dir / "library" / "mine-lib" / "todos" / "MANIFEST").is_file()
 
     assert "Nothing was changed" in command.handler(PlainCommandContext(argument="use nope")).message
 

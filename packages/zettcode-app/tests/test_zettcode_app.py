@@ -3251,7 +3251,12 @@ async def test_the_harness_command_opens_the_panel_and_changes_nothing():
 
     assert app.agent.harness is False, "the panel changes nothing"
     said = harness.render().text
-    assert "Harnesses" in said and "No harness yet" in said and "\u25cb off" in said and "Esc close" in said
+    assert (
+        "Harnesses" in said
+        and "No workspace or library harnesses" in said
+        and "\u25cb off" in said
+        and "Esc close" in said
+    )
 
     harness.press("escape")
     assert "Harnesses" not in harness.render().text
@@ -3267,7 +3272,7 @@ async def test_enter_straight_after_the_space_on_harness_stays_the_panel(tmp_pat
 
     assert app.agent.harness is False, "no word ran"
     assert app.agent.runtime.client.messages == [], "no turn was started for a menu Enter"
-    assert "Harnesses" in harness.render().text and "No harness yet" in harness.render().text, (
+    assert "Harnesses" in harness.render().text and "No workspace or library harnesses" in harness.render().text, (
         "the bare command is what it was: the panel"
     )
 
@@ -12328,6 +12333,7 @@ async def test_harness_browsing_during_a_reply_does_not_queue_a_switch(tmp_path)
     config.harness_dir = tmp_path / "harness"
     target = harness_root(config) / "other"
     (target / "notes").mkdir(parents=True)
+    (target / "notes" / "__init__.py").write_text("", encoding="utf-8")
     choices = HarnessChoices()
     command = next(c for c in app.commands if c.name == "/harness")
     command.handler.__self__.choices = choices
@@ -12339,7 +12345,7 @@ async def test_harness_browsing_during_a_reply_does_not_queue_a_switch(tmp_path)
     await asyncio.wait_for(asyncio.gather(*app._now_tasks), 2.0)
     page = _presented_page(app)
     harness.render()
-    page.list.select(1)
+    page.list.select(0)
     harness.press("enter")
 
     assert app.task is turn and app.busy
@@ -12354,6 +12360,7 @@ async def test_harness_browsing_during_a_reply_does_not_queue_a_switch(tmp_path)
     await asyncio.wait_for(app.task, 2.0)
     assert choices.target(current).directory == target
     assert app.app.screens.top.name == "main"
+    choices.release_all_locks()
 
 
 async def test_the_harness_command_lists_sessions_with_harnesses(tmp_path):
@@ -12369,9 +12376,9 @@ async def test_the_harness_command_lists_sessions_with_harnesses(tmp_path):
     await _type_command(app, harness, "/harness")
     said = harness.render().text
     assert (
-        "No harness yet" in said
-        and "SESSION" in said
-        and "TITLE" in said
+        "No workspace or library harnesses" in said
+        and "HARNESS" in said
+        and "SCOPE" in said
         and "REPOSITORY" in said
         and "DESCRIPTION" in said
     ), said
@@ -12393,9 +12400,9 @@ async def test_the_harness_command_lists_sessions_with_harnesses(tmp_path):
 
     said = harness.render().text
     lines = said.splitlines()
-    header = next(line for line in lines if "SESSION" in line)
+    header = next(line for line in lines if "HARNESS" in line)
     row = next(line for line in lines if "kit" in line and "small helpers" in line)
-    assert header.index("SESSION") == row.index(current), "the session header starts over the session column"
+    assert header.index("HARNESS") == row.index(current), "the harness header starts over the harness column"
     assert header.index("REPOSITORY") == row.index("kit"), "the repository header starts over the repository column"
     assert header.index("DESCRIPTION") == row.index("small helpers"), "the description header starts over the text"
     assert "kit" in said and "small helpers" in said, said
