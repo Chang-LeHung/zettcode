@@ -10293,6 +10293,23 @@ async def test_message_navigation_hint_is_at_the_bottom_right_when_the_keys_are_
     app.app.close()
 
 
+async def test_ctrl_o_is_at_the_bottom_right_only_while_a_foldable_tool_is_present():
+    app = build_app([])
+    harness = _harness(app)
+    harness.resize(120, 24)
+
+    def hint() -> str:
+        return harness.render().text.splitlines()[-1].rstrip()
+
+    app.transcript.start_tool("c1", "bash", {"command": "echo hi"})
+    assert not hint().endswith("Ctrl+O fold tools"), "a running tool has no body to fold yet"
+    app.transcript.complete_tool("c1", "hi", wait=False)
+    assert hint().endswith("Ctrl+O fold tools")
+    app.transcript.clear()
+    assert not hint().endswith("Ctrl+O fold tools"), "clearing the conversation drops the tool rows too"
+    app.app.close()
+
+
 async def test_status_shortcuts_rotate_without_continuous_frames_and_stop_on_close(monkeypatch):
     from zettcode.app.ui.widgets.root import ZettCodeRoot
 

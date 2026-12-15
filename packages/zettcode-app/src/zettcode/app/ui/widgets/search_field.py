@@ -45,7 +45,8 @@ def draw_search(
         room: Columns it may take.
         query: What the reader has typed; empty draws ``hint`` in its place.
         hint: What the empty box says a query finds.
-        active: Whether the box has the keyboard, which brightens its border and puts the caret in it.
+        active: Whether the box has the keyboard and the terminal window has focus, which brightens its border and
+            puts the caret in it.
     """
     if room < 2:
         return  # narrower than its own two uprights: there is no box to draw

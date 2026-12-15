@@ -177,7 +177,8 @@ class SessionsPage(ListPage):
     box is the whole list in that order. The box and the list are one ring for the arrow keys: Up on the first row
     puts the caret in the box, Up in the box wraps to the last row, and Down in the box goes back to the first, so
     the box is reachable without a mouse. Typing fills the box from either stop, but the caret is drawn only in the
-    box's own stop — the list keeps the keyboard until the reader asks for the box. Enter opens the highlighted row
+    box's own stop and while the terminal window has focus — the list keeps the keyboard until the reader asks for
+    the box. Enter opens the highlighted row
     from either stop. Escape gives the list back to the page before it gives the page up: with something in the box
     it clears it, and a second press closes the panel.
 
@@ -492,9 +493,19 @@ class SessionsPage(ListPage):
         """Draw the rounded box, its label, and the query — or what the box is for while it is empty.
 
         The box is :mod:`~zettcode.app.ui.widgets.search_field`'s: the same one ``/plugins`` draws, so the two pages
-        that narrow a list by typing are one field, and the caret is drawn only while the box has the keys.
+        that narrow a list by typing are one field, and the caret is drawn only while the box has the keys and the
+        terminal window has focus.
         """
-        draw_search(canvas, self.theme, x, y, room, self._query, hint=SEARCH_HINT, active=self.focused)
+        draw_search(
+            canvas,
+            self.theme,
+            x,
+            y,
+            room,
+            self._query,
+            hint=SEARCH_HINT,
+            active=self.focused and (self.app is None or self.app.window_focused),
+        )
 
     def _no_match(self) -> str:
         """Return the line a search with no matches leaves in place of the rows."""

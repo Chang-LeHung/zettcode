@@ -142,6 +142,7 @@ class KeysMixin(ShellState):
             exit_available=self._can_quit_with_ctrl_d(),
             interrupt=interrupt,
             tools_compact=self.transcript.presenters.tool_display is ToolDisplayMode.COMPACT,
+            tools=self.transcript.has_foldable_tools,
         )
 
     def _can_quit_with_ctrl_d(self) -> bool:

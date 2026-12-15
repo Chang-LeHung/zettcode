@@ -197,3 +197,16 @@ def test_every_facade_name_is_imported_for_the_type_checker():
             if isinstance(child, ast.ImportFrom):
                 imported.update(alias.asname or alias.name for alias in child.names)
     assert set(api._EXPORTS) <= imported, sorted(set(api._EXPORTS) - imported)
+
+
+def test_a_switch_drawn_on_a_selected_row_keeps_that_rows_background():
+    from zettcode.plugin_api.switch import SWITCH_WIDTH, draw_switch
+    from zettcode.tui import Canvas
+
+    canvas = Canvas(20, 1)
+    draw_switch(canvas, DARK, 0, 2, 1.0, "#000000", background=DARK.selection)
+
+    cells = canvas.cells[0][2 : 2 + SWITCH_WIDTH]
+    assert [cell.style.background for cell in cells] == [DARK.selection] * SWITCH_WIDTH
+    rail = "\u2501" * (SWITCH_WIDTH - 1) + "\u25cf"
+    assert "".join(cell.character for cell in cells) == rail

@@ -78,3 +78,12 @@ class Transcript(OneOffMixin, FoldMixin, StreamMixin, EntryLog, CommandTranscrip
         #: Where the tips under the waiting row come from; ``None`` shows none.
         self.tip_deck: TipDeck | None = None
         self._picture_drawn = None
+
+    @property
+    def has_foldable_tools(self) -> bool:
+        """Return whether any tool row in the conversation has a body to fold.
+
+        The entry log keeps the set of foldable tool ids in step with every add, change, remove and trim, so this is
+        O(1) even while a reply streams and the status line repaints on every frame.
+        """
+        return bool(self._foldable_ids)

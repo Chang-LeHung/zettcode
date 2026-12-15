@@ -7,7 +7,7 @@ from collections.abc import Callable
 from time import monotonic
 
 from ..render import Canvas, Style
-from .events import AnyEvent, MouseAction, MouseEvent, ResizeEvent
+from .events import AnyEvent, FocusEvent, MouseAction, MouseEvent, ResizeEvent
 from .focus import FocusManager, walk
 from .geometry import Point, Rect
 from .host import Host
@@ -87,6 +87,9 @@ class TuiApp(Host):
         self.refreshed = False
         self.running = True
         self.reduced_motion = reduced_motion
+        #: Whether the terminal window holds focus (DECSET 1004 reports it). The
+        #: cursor is hidden while it is false, so leaving the window darkens it.
+        self.window_focused = True
         self._on_copy = on_copy
         self._mouse_capture: Widget | None = None
         self._frame: Canvas | None = None
@@ -423,7 +426,9 @@ class TuiApp(Host):
                 canvas.invert_range(left, y, right - left)
 
     def cursor(self) -> Point | None:
-        """Return the cursor the focused widget wants, if any."""
+        """Return the cursor the focused widget wants, if any; none while the window is unfocused."""
+        if not self.window_focused:
+            return None
         focused = self.focus_manager.focused
         if focused is not None:
             return focused.cursor()
@@ -464,6 +469,11 @@ class TuiApp(Host):
         if isinstance(event, ResizeEvent):
             self.resize(event.width or self.width, event.height or self.height)
             return True
+        if isinstance(event, FocusEvent):
+            if event.focused != self.window_focused:
+                self.window_focused = event.focused
+                self.invalidate()
+            return False
 
         target = self._target(event)
         if target is None:

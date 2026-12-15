@@ -8,6 +8,7 @@ from zettcode.tui import (
     Constraints,
     EdgeInsets,
     EventKind,
+    FocusEvent,
     Host,
     KeyEvent,
     LineSource,
@@ -320,6 +321,20 @@ def test_harness_focus_hooks_and_cursor_follow_the_focused_widget():
     harness.focus(None)
 
     assert demo.focused is False
+
+
+def test_the_cursor_is_hidden_while_the_terminal_window_is_unfocused():
+    demo = Demo()
+    harness = Harness(demo, width=20, height=2)
+    harness.focus(demo)
+    harness.write("ab")
+    assert harness.render().cursor == Point(7, 0)
+
+    assert harness.dispatch(FocusEvent(focused=False)) is False
+    assert harness.render().cursor is None
+
+    harness.dispatch(FocusEvent(focused=True))
+    assert harness.render().cursor == Point(7, 0)
 
 
 def test_harness_resize_and_host_services_reach_the_widget():

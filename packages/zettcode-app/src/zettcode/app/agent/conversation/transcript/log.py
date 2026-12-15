@@ -14,7 +14,7 @@ from __future__ import annotations
 
 from typing import TypeVar
 
-from zettcode.plugin_api.entries import Entry, WaitEntry
+from zettcode.plugin_api.entries import Entry, ToolEntry, WaitEntry
 
 #: The entry subtype an add/look-up call works with, pinned by the caller.
 E = TypeVar("E", bound=Entry)
@@ -54,6 +54,9 @@ class EntryLog:
         self.max_entries = max_entries
         self._trim_threshold = max_entries + max(MIN_TRIM_SLACK, max_entries // TRIM_SLACK_SHARE)
         self.version = 0
+        #: Ids of the tool rows that have a body to fold; kept in step with add, change, remove and trim so the
+        #: status line can ask in O(1) whether Ctrl+O has anything to fold without walking the transcript.
+        self._foldable_ids: set[int] = set()
         self._next_id = 1
         # A resumed external session can explicitly load more of its saved prefix.
         self._history_entries = 0
@@ -101,7 +104,17 @@ class EntryLog:
         be updated one without the other.
         """
         self._touch_entry(entry)
+        self._note_foldable(entry)
         self.version += 1
+
+    def _note_foldable(self, entry: Entry) -> None:
+        """Keep the set of foldable tool rows in step with one entry that was added or changed."""
+        if not isinstance(entry, ToolEntry):
+            return
+        if entry.foldable:
+            self._foldable_ids.add(entry.id)
+        else:
+            self._foldable_ids.discard(entry.id)
 
     # -- where an entry goes --------------------------------------------------
     def _open_wait(self) -> WaitEntry | None:
@@ -136,6 +149,7 @@ class EntryLog:
         index = self._add_index()
         self._touch(index)
         self.entries.insert(index, entry)
+        self._note_foldable(entry)
         self._trim()
         self.version += 1
         return entry
@@ -144,6 +158,7 @@ class EntryLog:
         for index, item in enumerate(self.entries):
             if item is entry:
                 self.entries.pop(index)
+                self._foldable_ids.discard(entry.id)
                 if index < self._turn_from:
                     self._turn_from -= 1
                 self._touch(index)
@@ -164,8 +179,10 @@ class EntryLog:
             return
         dropped = len(self.entries) - start - self.max_entries
         del self.entries[start : start + dropped]
+        alive = {item.id for item in self.entries}
+        if self._foldable_ids:
+            self._foldable_ids.intersection_update(alive)
         if self.expanded_groups:
-            alive = {item.id for item in self.entries}
             self.expanded_groups.intersection_update(alive)
         self._turn_from = max(start, self._turn_from - dropped)
         self._touch(start)
@@ -183,6 +200,7 @@ class EntryLog:
         """Drop every entry, for instance when starting a new session."""
         self.entries.clear()
         self.expanded_groups.clear()
+        self._foldable_ids.clear()
         self._history_entries = 0
         self._turn_from = 0
         self._dirty_from = 0
@@ -195,6 +213,7 @@ class EntryLog:
             entry.id = self._next_id
             self._next_id += 1
         self.entries[:previous] = entries
+        self._foldable_ids = {item.id for item in self.entries if isinstance(item, ToolEntry) and item.foldable}
         if self.expanded_groups:
             alive = {item.id for item in self.entries}
             self.expanded_groups.intersection_update(alive)
@@ -207,6 +226,7 @@ class EntryLog:
         """Replace visible entries with the chosen session's rebuilt history."""
         self.entries[:] = entries
         self.expanded_groups.clear()
+        self._foldable_ids = {item.id for item in self.entries if isinstance(item, ToolEntry) and item.foldable}
         self._history_entries = 0
         self._next_id = max((entry.id for entry in entries), default=0) + 1
         # A rebuilt history is all in the past: no request is open in it, so the
