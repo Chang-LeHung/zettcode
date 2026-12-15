@@ -31,6 +31,7 @@ from zettcode.plugin_api.entries import (
     NoticeLevel,
     ReadEntry,
     RelayEntry,
+    ShellEntry,
     TextEntry,
     ThinkingEntry,
     ToolEntry,
@@ -44,6 +45,8 @@ from zettcode.plugin_api.presenters import (
     NextPresenter,
     Presenter,
     Presenters,
+    ToolDisplayMode,
+    current_tool_display,
 )
 from zettcode.tui import (
     DONE,
@@ -504,6 +507,7 @@ class ToolPresenter(Presenter[T]):
         label = Style(foreground=colour, bold=entry.status not in (EntryStatus.FAILED, EntryStatus.SKIPPED))
         target = Style(foreground=colour if entry.status in (EntryStatus.FAILED, EntryStatus.SKIPPED) else theme.text)
         muted = Style(foreground=theme.muted)
+        compact = current_tool_display() is ToolDisplayMode.COMPACT
         timing = f"  {duration_text(entry.duration)}" if entry.duration is not None else ""
         disclosure = "" if not entry.foldable else (f" {EXPANDED}" if entry.expanded else f" {MARKER}")
         room = max(1, width - display_width(f"{symbol} {timing}{disclosure}"))
@@ -521,26 +525,44 @@ class ToolPresenter(Presenter[T]):
         if disclosure:
             heading.append(Span(disclosure, muted))
         lines = [TextLine(), TextLine(tuple(heading))]
-        lines.extend(self.body_lines(entry, width, theme, muted))
-        if entry.expanded and entry.external_arguments is not None:
-            # A diff replaces the ordinary result preview. Recover the recorded result before adding the input.
-            if isinstance(entry, FileChangeEntry) and entry.shows_diff and entry.text:
-                lines.append(TextLine((Span(f"{' ' * (CONTENT_INDENT * 2)}Result:", muted),)))
-                lines.extend(self.output_lines(entry, width, theme, muted, language=None))
-            arg_text = entry.external_arguments
-            arg_lang = "json" if arg_text.lstrip().startswith(("{", "[")) else None
-            lines.append(TextLine((Span(f"{' ' * (CONTENT_INDENT * 2)}Arguments:", muted),)))
-            lines.extend(
-                self.detail_lines(
-                    arg_text,
-                    width,
-                    theme,
-                    muted,
-                    limit=TOOL_EXPANDED_ROWS,
-                    language=arg_lang,
+        if compact and not entry.expanded:
+            if entry.status is EntryStatus.FAILED:
+                lines.extend(self.error_summary_lines(entry, width, theme, muted))
+        else:
+            lines.extend(self.body_lines(entry, width, theme, muted))
+            if entry.expanded and entry.external_arguments is not None:
+                # A diff replaces the ordinary result preview. Recover the recorded result before adding the input.
+                if isinstance(entry, FileChangeEntry) and entry.shows_diff and entry.text:
+                    lines.append(TextLine((Span(f"{' ' * (CONTENT_INDENT * 2)}Result:", muted),)))
+                    lines.extend(self.output_lines(entry, width, theme, muted, language=None))
+                arg_text = entry.external_arguments
+                arg_lang = "json" if arg_text.lstrip().startswith(("{", "[")) else None
+                lines.append(TextLine((Span(f"{' ' * (CONTENT_INDENT * 2)}Arguments:", muted),)))
+                lines.extend(
+                    self.detail_lines(
+                        arg_text,
+                        width,
+                        theme,
+                        muted,
+                        limit=TOOL_EXPANDED_ROWS,
+                        language=arg_lang,
+                    )
                 )
-            )
         return [layout_rich_lines((line,), width, wrap=False)[0] if line.spans else line for line in lines]
+
+    @staticmethod
+    def error_summary_lines(entry: ToolEntry, width: int, theme: Theme, muted: Style) -> list[TextLine]:
+        """Return a single-line error summary for a failed tool call in compact mode."""
+        if not entry.text:
+            return []
+        cleaned = terminal_safe(entry.text)
+        first = next((line.strip() for line in cleaned.splitlines() if line.strip()), "")
+        if not first:
+            return []
+        tone = blend(theme.subtle, theme.error, 0.5)
+        room = max(1, width - CONTENT_INDENT * 2)
+        summary = truncate(first, room)
+        return [TextLine((Span(f"{' ' * CONTENT_INDENT}\u2514 ", muted), Span(summary, Style(foreground=tone))))]
 
     def after_title(self, entry: T, theme: Theme) -> list[Span]:
         """Return what follows the title on the heading row; a plain tool has nothing to add."""
@@ -778,9 +800,36 @@ class DeletePresenter(NamedToolPresenter[DeleteEntry]):
 
 
 class ShellPresenter(NamedToolPresenter[ToolEntry]):
-    """A shell command: the command is the title, and its output is the body."""
+    """A shell command: the description (or command) is the title, and the command + output are the body."""
 
     names = frozenset({"bash"})
+
+    def body_lines(self, entry: ToolEntry, width: int, theme: Theme, muted: Style) -> list[TextLine]:
+        """Show the highlighted command above its output when a description took the title slot."""
+        if not isinstance(entry, ShellEntry) or not entry.description or not entry.command:
+            return super().body_lines(entry, width, theme, muted)
+        inner = max(1, width - CONTENT_INDENT * 2)
+        cmd_limit = TOOL_EXPANDED_ROWS if entry.expanded else 2
+        cmd_rows, cmd_omitted = bounded_rows(entry.command, max(1, inner - 2), cmd_limit)
+        has_output = entry.running or bool(entry.text)
+        lines: list[TextLine] = []
+        for index, row in enumerate(cmd_rows):
+            lead = _hook(index, len(cmd_rows), bool(cmd_omitted) or has_output)
+            prefix = "$ " if index == 0 else "  "
+            lines.append(
+                TextLine(
+                    (
+                        Span(lead, muted),
+                        Span(prefix, muted),
+                        *highlight(row, "bash", theme.code),
+                    )
+                )
+            )
+        if cmd_omitted:
+            hook = "\u2502 " if has_output else "\u2514 "
+            lines.append(TextLine((Span(f"{' ' * CONTENT_INDENT}{hook}{ELLIPSIS} {cmd_omitted} more rows", muted),)))
+        lines.extend(self.output_lines(entry, width, theme, muted, language=None))
+        return lines
 
 
 class SearchPresenter(NamedToolPresenter[ToolEntry]):

@@ -37,11 +37,12 @@ from zettcode.plugin_api.entries import (
     EntryStatus,
     MessageEntry,
     ReadEntry,
+    ShellEntry,
     ToolEntry,
     WriteEntry,
 )
 from zettcode.plugin_api.presenters import ToolRenderingAlias
-from zettcode.presenters.text import DECLINED_NOTE, limit_output
+from zettcode.presenters.text import DECLINED_NOTE, limit_output, terminal_safe
 from zettcode.tui import ELLIPSIS, SEPARATOR
 from zettcode.tui.render import language_for_path as language_for_path
 
@@ -570,15 +571,33 @@ class DeleteTool(ToolHandler):
 
 
 class ShellTool(ToolHandler):
-    """``bash``: the command itself, and the directory it runs in when the call names one."""
+    """``bash``: the short description when supplied, otherwise the command itself, plus ``work_dir``."""
 
     names = frozenset({"bash"})
 
     def describe(self, name: str, arguments: Mapping[str, object]) -> ToolRow:
-        """Show the command, not a JSON copy of it, and where it runs when that is not the workspace."""
+        """Show the description if supplied, else the command, and where it runs when not the workspace."""
+        description = argument(arguments, "description")
         command = argument(arguments, "command", "(unknown command)")
         where = argument(arguments, "work_dir")
-        return ToolRow(f"Bash {command}" + (f" {SEPARATOR} {where}" if where else ""))
+        subject = terminal_safe(description or command).replace("\n", " ⏎ ")
+        location = terminal_safe(where).replace("\n", " ⏎ ") if where else ""
+        return ToolRow(f"Bash {subject}" + (f" {SEPARATOR} {location}" if location else ""))
+
+    def open_tool(
+        self, name: str, arguments: Mapping[str, object], *, id: int, call_id: str, started_at: float
+    ) -> ToolEntry:
+        """A shell row carrying the raw command, optional description, and working directory."""
+        return ShellEntry(
+            id=id,
+            call_id=call_id,
+            tool=name,
+            title=self.describe(name, arguments).title,
+            command=argument(arguments, "command"),
+            description=argument(arguments, "description"),
+            work_dir=argument(arguments, "work_dir"),
+            started_at=started_at,
+        )
 
 
 class SearchTool(ToolHandler):

@@ -76,7 +76,10 @@ def _claude(name: str, args: Mapping[str, object]) -> tuple[str, Mapping[str, ob
         return broker
     # Claude Code's BashInput, File{Read,Edit,Write}Input, Search, Web, Task, Todo, Skill and AskUserQuestionInput.
     if name == "Bash" and argument(args, "command"):
-        return "bash", {"command": args["command"]}
+        bash_args: dict[str, object] = {"command": args["command"]}
+        if desc := argument(args, "description"):
+            bash_args["description"] = desc
+        return "bash", bash_args
     if name == "AskUserQuestion" and (question := _question(args)):
         return "ask_user", {"question": question}
     if name == "Glob" and argument(args, "pattern"):
@@ -133,7 +136,10 @@ def _agy(name: str, args: Mapping[str, object]) -> tuple[str, Mapping[str, objec
         return _broker_family(match.group(1), args)
     if name == "run_command" and argument(args, "CommandLine"):
         # Cwd is the argument, not a claim about the effective directory (see the approval renderer).
-        return "bash", {"command": args["CommandLine"], "work_dir": args.get("Cwd")}
+        normalized_run: dict[str, object] = {"command": args["CommandLine"], "work_dir": args.get("Cwd")}
+        if summary := argument(args, "toolSummary"):
+            normalized_run["description"] = summary
+        return "bash", normalized_run
     if name == "read_file" and argument(args, "Path"):
         return "read_file", {"file_path": args["Path"]}
     if name == "write_file" and argument(args, "Path") and _strings(args, "Content"):

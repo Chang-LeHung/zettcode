@@ -57,6 +57,7 @@ _EXPORTS = {
     "CommandUi": ".commands",
     "Contribution": "zettcode.engine.plugins",
     "DeleteEntry": ".entries",
+    "ShellEntry": ".entries",
     "DisplayState": ".state",
     "EditEntry": ".entries",
     "Entry": ".entries",
@@ -84,6 +85,8 @@ _EXPORTS = {
     "TextEvent": "zettcode.tui",
     "PasteEvent": "zettcode.tui",
     "NextPresenter": ".presenters",
+    "ToolDisplayMode": ".presenters",
+    "current_tool_display": ".presenters",
     "NoticeLevel": ".entries",
     "Pet": ".pets",
     "PetSource": ".pets",
@@ -311,6 +314,7 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers, not the runtime
         NoticeLevel,
         ReadEntry,
         RelayEntry,
+        ShellEntry,
         TextEntry,
         ThinkingEntry,
         ToolEntry,
@@ -323,7 +327,15 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers, not the runtime
     from .panels import bottom_panel, pressed
     from .pets import Pet, PetSource
     from .plugin import TuiPlugin, TuiPlugins
-    from .presenters import CONTENT_INDENT, NextPresenter, Presenter, Presenters, ToolRenderingAlias
+    from .presenters import (
+        CONTENT_INDENT,
+        NextPresenter,
+        Presenter,
+        Presenters,
+        ToolDisplayMode,
+        ToolRenderingAlias,
+        current_tool_display,
+    )
     from .rows import Row
     from .state import (
         Activity,
@@ -398,6 +410,9 @@ __all__ = [
     "CommandUi",
     "Contribution",
     "DeleteEntry",
+    "ShellEntry",
+    "ToolDisplayMode",
+    "current_tool_display",
     "DisplayState",
     "EditEntry",
     "Entry",

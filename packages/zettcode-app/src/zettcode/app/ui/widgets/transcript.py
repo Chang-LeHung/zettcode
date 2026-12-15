@@ -12,8 +12,15 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 from zettcode.app.agent.conversation.transcript import Transcript
-from zettcode.plugin_api.entries import Entry, EntryKind
-from zettcode.plugin_api.presenters import Presenters
+from zettcode.plugin_api.entries import Entry, EntryKind, ToolEntry
+from zettcode.plugin_api.presenters import Presenters, ToolDisplayMode
+from zettcode.presenters.groups import (
+    StripLeadingBlank,
+    ToolGroup,
+    WithTrailingHint,
+    project_compact_entries,
+    tool_group_block,
+)
 from zettcode.presenters.presenters import block_for
 from zettcode.tui import (
     ARROW_DOWN,
@@ -67,8 +74,10 @@ class TranscriptSource(LineSource):
         self._version = -1
         self._theme: Theme | None = None
         self._presenters: Presenters | None = None
+        self._detailed_presenters: Presenters | None = None
         self._starts: list[int] = []
         self._blocks: list[LineSource] = []
+        self._items: list[Entry | ToolGroup] = []
         self._count = 0
         self._entry_count = 0
 
@@ -90,17 +99,28 @@ class TranscriptSource(LineSource):
         self._sync(width)
         if not 0 <= index < self._count:
             return None
-        return self.transcript.entries[self._owner(index)]
+        owner = self._items[self._owner(index)]
+        return owner.entries[0] if isinstance(owner, ToolGroup) else owner
 
     def entry_start(self, entry: Entry, width: int) -> int | None:
-        """Return the first line of this entry if it is still in the transcript."""
+        """Return the first line of this entry (or the group containing it) if still in the transcript."""
         self._sync(width)
-        return next((self._starts[i] for i, item in enumerate(self.transcript.entries) if item is entry), None)
+        for i, item in enumerate(self._items):
+            if item is entry or (isinstance(item, ToolGroup) and any(member is entry for member in item.entries)):
+                return self._starts[i]
+        return None
 
     def content_at(self, index: int, width: int) -> Entry | None:
         """Return the owner of a nonblank row, whether it is a heading or body text."""
         entry = self.entry_at(index, width)
         return entry if entry is not None and self.line(index, width).text.strip() else None
+
+    def target_at(self, index: int, width: int) -> Entry | ToolGroup | None:
+        """Return the nonblank entry or collapsed tool group at ``index`` for fold click handling."""
+        self._sync(width)
+        if not 0 <= index < self._count or not self.line(index, width).text.strip():
+            return None
+        return self._items[self._owner(index)]
 
     def user_starts(self, width: int) -> list[int]:
         """Return the line each message the reader sent begins on, in order.
@@ -111,8 +131,8 @@ class TranscriptSource(LineSource):
         self._sync(width)
         return [
             self._starts[position]
-            for position, entry in enumerate(self.transcript.entries[: len(self._starts)])
-            if entry.kind is EntryKind.USER and not getattr(entry, "side", False)
+            for position, item in enumerate(self._items[: len(self._starts)])
+            if isinstance(item, Entry) and item.kind is EntryKind.USER and not getattr(item, "side", False)
         ]
 
     def _owner(self, index: int) -> int:
@@ -139,41 +159,100 @@ class TranscriptSource(LineSource):
         ):
             return
         entries = self.transcript.entries
+        compact = self.transcript.presenters.tool_display is ToolDisplayMode.COMPACT
+        if self._presenters is not self.transcript.presenters:
+            self._detailed_presenters = self.transcript.presenters.with_tool_display(ToolDisplayMode.DETAILED)
         rebuild_all = (
-            width != self._width or self._theme != self.theme or self._presenters is not self.transcript.presenters
+            compact
+            or width != self._width
+            or self._theme != self.theme
+            or self._presenters is not self.transcript.presenters
         )
         dirty = None if rebuild_all else self.transcript.take_dirty()
-        if dirty is None:
-            start = 0
-        else:
-            start = min(dirty, self._entry_count, len(entries))
+        if compact:
+            # Consume the dirty marker so subsequent detailed switches start clean.
+            self.transcript.take_dirty()
+        start = 0 if dirty is None else min(dirty, self._entry_count, len(entries))
         self._width = width
         self._version = self.transcript.version
         self._theme = self.theme
         self._presenters = self.transcript.presenters
         frame = self.frame()
+        if compact:
+            self._sync_compact(entries, width, frame)
+            self._entry_count = len(entries)
+            return
         if start == 0:
             self._starts = []
             self._blocks = []
+            self._items = []
             total = 0
         else:
             total = self._starts[start] if start < len(self._starts) else self._count
             del self._starts[start:]
             del self._blocks[start:]
+            del self._items[start:]
         for entry in entries[start:]:
             self._starts.append(total)
             block = block_for(entry, width, self.theme, frame, presenters=self.transcript.presenters)
             self._blocks.append(block)
+            self._items.append(entry)
             total += block.count(width)
         self._count = total
         self._entry_count = len(entries)
+
+    def _sync_compact(self, entries: list[Entry], width: int, frame: int) -> None:
+        """Rebuild the virtualized blocks with consecutive tool runs grouped into single-line summaries."""
+        projected = project_compact_entries(entries, expanded_groups=self.transcript.expanded_groups)
+        last_hint_index = -1
+        for idx in range(len(projected) - 1, -1, -1):
+            slot = projected[idx]
+            target = slot.target
+            if isinstance(target, ToolGroup) or (
+                isinstance(target, ToolEntry)
+                and not slot.in_expanded_group
+                and not target.expanded
+                and (target.foldable or target.running)
+            ):
+                last_hint_index = idx
+                break
+
+        detailed = self._detailed_presenters or self.transcript.presenters.with_tool_display(ToolDisplayMode.DETAILED)
+        self._starts = []
+        self._blocks = []
+        self._items = []
+        total = 0
+        prev_was_compact_tool = False
+        for idx, slot in enumerate(projected):
+            target = slot.target
+            show_hint = idx == last_hint_index
+            is_compact_tool = isinstance(target, ToolGroup) or (
+                isinstance(target, ToolEntry) and not slot.in_expanded_group and not target.expanded
+            )
+            leading_gap = not (is_compact_tool and prev_was_compact_tool)
+            if isinstance(target, ToolGroup):
+                block = tool_group_block(target, width, self.theme, leading_gap=leading_gap, show_hint=show_hint)
+            elif isinstance(target, ToolEntry) and slot.in_expanded_group:
+                block = block_for(target, width, self.theme, frame, presenters=detailed)
+            else:
+                block = block_for(target, width, self.theme, frame, presenters=self.transcript.presenters)
+                if is_compact_tool and not leading_gap:
+                    block = StripLeadingBlank(block)
+                if show_hint and isinstance(target, ToolEntry):
+                    block = WithTrailingHint(block, self.theme)
+            self._starts.append(total)
+            self._blocks.append(block)
+            self._items.append(target)
+            total += block.count(width)
+            prev_was_compact_tool = is_compact_tool
+        self._count = total
 
 
 @dataclass(frozen=True)
 class _FoldPress:
     """The original fold target and selection row of a stationary press."""
 
-    entry: Entry
+    target: Entry | ToolGroup
     x: int
     y: int
     rect: Rect
@@ -313,7 +392,11 @@ class TranscriptView(ScrollView):
 
     def _press_valid(self, press: _FoldPress) -> bool:
         """Keep the original target, but never fold a replacement with the same id."""
-        return press.rect == self.rect and self.transcript.entry(press.entry.id) is press.entry
+        if press.rect != self.rect:
+            return False
+        if isinstance(press.target, ToolGroup):
+            return self.transcript.entry(press.target.group_id) is press.target.entries[0]
+        return self.transcript.entry(press.target.id) is press.target
 
     def copy_selection(self, host: Host) -> bool:
         """Copy the transcript selection (or painted screen cells) through the active host."""
@@ -380,10 +463,11 @@ class TranscriptView(ScrollView):
             # Base DOWN selects the whole header on double-click; do not arm a second fold.
             if primary and self.rect.contains(event.x, event.y) and not self.has_selection():
                 index = self.top + event.y - self.rect.y
-                entry = self.transcript_source.content_at(index, self.line_width)
-                if self.transcript.can_toggle(entry):
+                target = self.transcript_source.target_at(index, self.line_width)
+                if isinstance(target, ToolGroup) or self.transcript.can_toggle(target):
+                    assert target is not None
                     self._fold_press = _FoldPress(
-                        entry,
+                        target,
                         event.x,
                         event.y,
                         self.rect,
@@ -407,10 +491,15 @@ class TranscriptView(ScrollView):
                 and self._press_valid(press)
                 and self.rect.contains(event.x, event.y)
                 and not self.has_selection()
-                and self.transcript.toggle(press.entry.id)
             ):
-                self.clear_selection()
-                self._keep_click_at_cell(event.x, event.y)
-                host.invalidate()
-                return True
+                toggled = (
+                    self.transcript.expand_group(press.target.group_id)
+                    if isinstance(press.target, ToolGroup)
+                    else self.transcript.toggle(press.target.id)
+                )
+                if toggled:
+                    self.clear_selection()
+                    self._keep_click_at_cell(event.x, event.y)
+                    host.invalidate()
+                    return True
         return handled

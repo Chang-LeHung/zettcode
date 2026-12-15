@@ -207,12 +207,16 @@ def shell_tool(boundary: Boundary | None = None) -> AgentTool:
 
     @tool
     async def bash(
-        command: Command, work_dir: WorkDir | None = None, timeout_seconds: TimeoutSeconds = DEFAULT_TIMEOUT_SECONDS
+        command: Command,
+        description: str | None = None,
+        work_dir: WorkDir | None = None,
+        timeout_seconds: TimeoutSeconds = DEFAULT_TIMEOUT_SECONDS,
     ) -> str:
         """Run a shell command with captured output, in the workspace or in ``work_dir``.
 
         Args:
             command: Shell command to execute.
+            description: Short summary (a few words) of what this command does, shown in the transcript.
             work_dir: Directory to run in: absolute, a `~` path, or relative to the workspace. Omit it to run in the workspace.
             timeout_seconds: Maximum command runtime in seconds; the default is 60.
 
@@ -221,10 +225,11 @@ def shell_tool(boundary: Boundary | None = None) -> AgentTool:
             truncation hint names the retained files.
 
         Snippet:
-            bash(command="git status --short", timeout_seconds=60)
-            bash(command="npm test", work_dir="clients/vscode")
+            bash(command="git status --short", description="Check working tree status", timeout_seconds=60)
+            bash(command="npm test", description="Run VS Code client tests", work_dir="clients/vscode")
 
         Guidelines:
+            - Pass a short description saying what the command does (e.g. "Run unit tests", "Check git status") so the transcript stays scannable.
             - Use for builds, tests, git, and searching the code: rg or grep for text, find or ls for paths. Prefer the read, write_file and edit tools for reading and changing a file.
             - Set work_dir instead of cd: every call starts a new shell, so a cd lasts only that one command.
             - Search with a narrow pattern and a path, and pipe through head when the result may be long.
@@ -233,6 +238,7 @@ def shell_tool(boundary: Boundary | None = None) -> AgentTool:
             - Output previews keep startup and final results within byte and line limits.
             - When output is truncated, read the retained files named in the hint.
         """
+        _ = description
         if not command.strip():
             raise ValueError("Shell command cannot be blank")
         located = None if work_dir is None else Located.of(work_dir)

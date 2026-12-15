@@ -888,6 +888,7 @@ async def launch(options: Options) -> None:
             resuming=options.resume is not None,
             model=labels.model_name(config_path()),
             hidden=labels.hidden_parts(config_path()),
+            tools_compact=labels.tools_compact(config_path()),
         ),
         theme=picked or DARK,
         auto_theme=picked is None,

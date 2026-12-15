@@ -18,15 +18,38 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Iterable
+from contextvars import ContextVar
 from copy import copy
 from dataclasses import dataclass
 from dataclasses import fields as dataclass_fields
 from typing import Any, ClassVar, Generic, TypeVar
 
+from zettcode._compat import StrEnum
 from zettcode.tui import LineSource, Span, StaticLines, Style, TextLine, Theme
 from zettcode.tui.render import inset_line, layout_rich_lines, wrap_words
 
 from .entries import Entry, ToolEntry
+
+
+class ToolDisplayMode(StrEnum):
+    """How tool call bodies are drawn in the transcript.
+
+    Attributes:
+        DETAILED: Show each tool call with its bounded preview body (the default).
+        COMPACT: Collapse tool call bodies to a single heading line unless individually expanded
+            or carrying a failure summary.
+    """
+
+    DETAILED = "detailed"
+    COMPACT = "compact"
+
+
+_TOOL_DISPLAY: ContextVar[ToolDisplayMode] = ContextVar("zettcode_tool_display", default=ToolDisplayMode.DETAILED)
+
+
+def current_tool_display() -> ToolDisplayMode:
+    """Return the active tool display mode for the presenter call in progress."""
+    return _TOOL_DISPLAY.get()
 
 
 @dataclass(frozen=True)
@@ -237,11 +260,19 @@ class Presenters:
     by registration order, later first. The registry only starts the chain; it never matches an entry itself.
     """
 
-    def __init__(self, presenters: Iterable[Presenter[Any]]) -> None:
+    def __init__(
+        self, presenters: Iterable[Presenter[Any]], *, tool_display: ToolDisplayMode = ToolDisplayMode.DETAILED
+    ) -> None:
         """Build the chain; a later registration wins at equal priority."""
         self._registered = tuple(presenters)
         ordered = sorted(enumerate(self._registered), key=lambda pair: (pair[1].priority, pair[0]), reverse=True)
         self._chain: tuple[Presenter[Any], ...] = tuple(presenter for _, presenter in ordered)
+        self._tool_display = tool_display
+
+    @property
+    def tool_display(self) -> ToolDisplayMode:
+        """Return whether tool calls draw their preview bodies or fold to one line."""
+        return self._tool_display
 
     @property
     def presenters(self) -> tuple[Presenter[Any], ...]:
@@ -255,7 +286,13 @@ class Presenters:
 
     def replacing(self, *presenters: Presenter[Any]) -> Presenters:
         """Return a registry that appends the given presenters to this chain."""
-        return Presenters((*self._registered, *presenters))
+        return Presenters((*self._registered, *presenters), tool_display=self._tool_display)
+
+    def with_tool_display(self, mode: ToolDisplayMode) -> Presenters:
+        """Return a registry with the same chain and a different tool display mode."""
+        if mode is self._tool_display:
+            return self
+        return Presenters(self._registered, tool_display=mode)
 
     def tool_rendering_alias(self, name: str) -> ToolRenderingAlias | None:
         """Resolve an explicit alias in priority order, without inferring namespace suffixes."""
@@ -295,12 +332,20 @@ class Presenters:
     def lines(self, entry: Entry, width: int, theme: Theme, frame: int) -> list[TextLine]:
         """Return the rows an entry paints, rendered now and not cached."""
         shown = self._rendering_entry(entry)
-        return self.for_entry(shown).lines(shown, width, theme, frame)
+        token = _TOOL_DISPLAY.set(self._tool_display)
+        try:
+            return self.for_entry(shown).lines(shown, width, theme, frame)
+        finally:
+            _TOOL_DISPLAY.reset(token)
 
     def block(self, entry: Entry, width: int, theme: Theme, frame: int) -> LineSource:
         """Return an entry's rows as a cached line source, in the gutter's layout."""
         shown = self._rendering_entry(entry)
-        block = self.for_entry(shown).block(shown, width, theme, frame, self)
+        token = _TOOL_DISPLAY.set(self._tool_display)
+        try:
+            block = self.for_entry(shown).block(shown, width, theme, frame, self)
+        finally:
+            _TOOL_DISPLAY.reset(token)
         if shown is not entry:
             entry.block, entry.block_key = shown.block, shown.block_key
         return block

@@ -32,6 +32,7 @@ class ShellRows(TuiPlugin):
         "Press Shift-Enter (or Alt-Enter) to add a line to your message instead of sending it.",
         "Ctrl-R searches what you have sent before; Up recalls the last message.",
         "Ctrl-V attaches an image from the clipboard, for a model that takes images.",
+        "Ctrl-O folds and expands tool call output across the conversation.",
         "Page Up scrolls the conversation, and Esc jumps back to the newest line.",
         f"{OPTION.capitalize()}-\u2191/\u2193 (or Ctrl-\u2191/\u2193) jumps to the previous or next message you sent.",
         "Drag in the conversation to copy text. Hold Shift or Alt to use your terminal's own selection.",

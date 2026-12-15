@@ -49,6 +49,7 @@ def boot_tree(
     model: str | None = None,
     effort: str = labels.DEFAULT_EFFORT,
     hidden: Collection[str] = (),
+    tools_compact: bool = False,
 ) -> VBox:
     """Return the frame drawn while the application is still loading.
 
@@ -79,7 +80,9 @@ def boot_tree(
         surface=True,
     )
     status = StatusBar(labels.status_left(IDLE_STATUS).text(hidden))
-    status.right = lambda: labels.status_right(status.rect.width, exit_available=not composer.text).text(hidden)
+    status.right = lambda: labels.status_right(
+        status.rect.width, exit_available=not composer.text, tools_compact=tools_compact
+    ).text(hidden)
     return VBox(
         [
             Slot(

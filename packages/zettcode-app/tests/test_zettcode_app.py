@@ -10330,17 +10330,17 @@ async def test_status_shortcuts_rotate_without_continuous_frames_and_stop_on_clo
         assert wake.is_set() and scheduler.pending and not scheduler.animating
         bottom = harness.render().text.splitlines()[-1].rstrip()
         assert bottom.endswith(expected)
-        assert sum(key in bottom for key in ("PgUp/PgDn", "Ctrl+L", "Ctrl+D", "+↑/↓")) == 1
+        assert sum(key in bottom for key in ("PgUp/PgDn", "Ctrl+O", "Ctrl+L", "Ctrl+D", "+↑/↓")) == 1
         assert "Ctrl+T" not in bottom
 
     try:
-        for expected in ("PgUp/PgDn scroll", "Ctrl+L redraw", "Ctrl+D exit", "jump to message"):
+        for expected in ("PgUp/PgDn scroll", "Ctrl+O fold tools", "Ctrl+L redraw", "Ctrl+D exit", "jump to message"):
             next_hint(expected)
             assert app._status_right().width == right_width
             assert app._status_left().text == left
 
         harness.write("draft")
-        for expected in ("Ctrl+L redraw", "jump to message", "PgUp/PgDn scroll"):
+        for expected in ("Ctrl+O fold tools", "Ctrl+L redraw", "jump to message", "PgUp/PgDn scroll"):
             next_hint(expected)
     finally:
         timer = root._shortcut_timer
