@@ -53,6 +53,7 @@ from __future__ import annotations
 import asyncio
 import os
 from collections.abc import Callable, Mapping
+from time import monotonic, thread_time
 
 import pyperclip
 
@@ -91,6 +92,7 @@ class TerminalRunner:
         self._input: asyncio.Task[InputEvent] | None = None
         self._title = ""
         self._after_paint: list[Callable[[], None]] = []
+        self._in_cooldown = False
 
     def after_next_paint(self, callback: Callable[[], None]) -> None:
         """Run ``callback`` once, right after the next frame has been written.
@@ -115,7 +117,7 @@ class TerminalRunner:
             app.set_copy_handler(clipboard_writer(self.terminal))
             app.mount()
             app.begin_painting()
-            app.scheduler.on_request = self.wakeup.set
+            app.scheduler.on_request = self._on_scheduler_request
             # The interface goes up before the terminal is asked anything. A
             # terminal that does not answer the background query — multiplexers
             # and editors commonly do not — costs a full timeout, and that wait
@@ -188,10 +190,14 @@ class TerminalRunner:
             and not (self.app.scheduler.pending or self.app.layout_pending or self.app.waiting_for_frame)
         ):
             return
+        measure_cpu = self.app.clock is monotonic
+        started_cpu = thread_time() if measure_cpu else 0.0
         self._sync_title()
         canvas = self.app.render()
         cursor = self.app.cursor()
         self.renderer.render(canvas, cursor=None if cursor is None else (cursor.x, cursor.y))
+        if measure_cpu:
+            self.app.scheduler.record_paint(thread_time() - started_cpu)
         self.app.frame_painted()
         callbacks, self._after_paint = self._after_paint, []
         for callback in callbacks:
@@ -240,18 +246,30 @@ class TerminalRunner:
         if event is not None:
             self.app.dispatch(event)
 
+    def _on_scheduler_request(self) -> None:
+        """Wake the loop, suppressing redundant repaint wakeups during an active cooldown.
+
+        ``app.exit()`` clears ``app.running`` and always wakes the loop immediately.
+        """
+        if self._in_cooldown and self.app.running:
+            return
+        self.wakeup.set()
+
     async def wait_for_work(self) -> None:
         """Sleep until input arrives, a repaint is requested, or a frame is due."""
+        delay = self.app.scheduler.delay(now=self.app.clock())
         waker = asyncio.ensure_future(self.wakeup.wait())
         self.wakeup.clear()
+        self._in_cooldown = self.app.scheduler.pending and delay is not None and delay > 0
         try:
             pending = {waker} if self._input is None else {self._input, waker}
             await asyncio.wait(
                 pending,
-                timeout=self.app.scheduler.delay(now=self.app.clock()),
+                timeout=delay,
                 return_when=asyncio.FIRST_COMPLETED,
             )
         finally:
+            self._in_cooldown = False
             waker.cancel()
             await asyncio.gather(waker, return_exceptions=True)
 

@@ -1,37 +1,76 @@
-"""Frame scheduling that keeps animation cost inside a fixed budget."""
+"""Frame scheduling that coalesces repaints and caps render CPU usage."""
 
 from __future__ import annotations
 
 from collections.abc import Callable
 from time import monotonic
 
+#: Default frame ceiling (frames per second) for both requested repaints and animations.
+DEFAULT_MAX_FPS = 60.0
+
+#: Maximum share of one CPU core the paint path may consume before throttling down.
+DEFAULT_CPU_BUDGET = 0.2
+
+#: Upper bound on the adaptive frame interval (seconds), preventing a single spike
+#: from locking the UI below 4 FPS.
+DEFAULT_MAX_BUDGET = 0.25
+
+#: Smoothing factor for exponential moving average of paint CPU durations.
+_PAINT_EMA_ALPHA = 0.35
+
 
 class Scheduler:
     """Decide when the application should paint its next frame.
 
-    Repaints are requested explicitly, while animations run on a bounded
-    interval so a busy widget cannot drive the loop at full speed.
+    Both explicit repaint requests and animations share a unified frame budget
+    so rapid bursts of streaming tokens coalesce into one frame per interval
+    instead of saturating the event loop. When a frame takes longer than
+    expected on a slow machine or a huge terminal, :meth:`record_paint` widens
+    the effective interval to keep rendering inside ``cpu_budget``.
     """
 
-    def __init__(self, *, max_fps: float = 120.0, clock: Callable[[], float] = monotonic) -> None:
+    def __init__(
+        self,
+        *,
+        max_fps: float = DEFAULT_MAX_FPS,
+        cpu_budget: float = DEFAULT_CPU_BUDGET,
+        max_budget: float = DEFAULT_MAX_BUDGET,
+        clock: Callable[[], float] = monotonic,
+    ) -> None:
         """Configure the frame budget and the clock used to time frames.
 
         Args:
-            max_fps: Ceiling for animated frames per second; must be positive.
+            max_fps: Ceiling for frames per second; must be positive.
+            cpu_budget: Fraction of one core reserved for painting (in ``(0, 1]``).
+            max_budget: Hard ceiling in seconds on the adaptive frame interval.
             clock: Monotonic time source, injectable so tests can step time.
         """
         if max_fps <= 0:
             raise ValueError("max_fps must be positive")
+        if not 0 < cpu_budget <= 1.0:
+            raise ValueError("cpu_budget must be in (0, 1]")
+        if max_budget <= 0:
+            raise ValueError("max_budget must be positive")
         self.max_fps = max_fps
         self.interval = 1.0 / max_fps
+        self.cpu_budget = cpu_budget
+        self.max_budget = max(max_budget, self.interval)
         self.clock = clock
         self.on_request: Callable[[], None] | None = None
         self._last_frame = float("-inf")
+        self._smoothed_paint = 0.0
+        self._has_paint_sample = False
         self._dirty = True
         #: Whether the frame the last :meth:`poll` returned was asked for, as opposed to
         #: falling due on an animation's interval alone.
         self.requested = True
         self._animations: set[str] = set()
+
+    @property
+    def budget(self) -> float:
+        """Return the minimum seconds between frames, accounting for smoothed paint CPU cost."""
+        adaptive = self._smoothed_paint / self.cpu_budget
+        return min(self.max_budget, max(self.interval, adaptive))
 
     @property
     def animating(self) -> bool:
@@ -47,6 +86,15 @@ class Scheduler:
     def animations(self) -> tuple[str, ...]:
         """Return the registered animation tokens, sorted."""
         return tuple(sorted(self._animations))
+
+    def record_paint(self, duration: float) -> None:
+        """Record CPU seconds spent painting a frame, smoothed via EMA."""
+        sample = max(0.0, duration)
+        if not self._has_paint_sample:
+            self._smoothed_paint = sample
+            self._has_paint_sample = True
+        else:
+            self._smoothed_paint = _PAINT_EMA_ALPHA * sample + (1.0 - _PAINT_EMA_ALPHA) * self._smoothed_paint
 
     def request_repaint(self) -> None:
         """Mark the frame as stale even if no animation is running."""
@@ -77,10 +125,11 @@ class Scheduler:
         Args:
             now: Overrides the clock; tests use it to pin the frame time.
         """
+        if not self._dirty and not self._animations:
+            return False
         moment = self.clock() if now is None else now
-        if not self._dirty:
-            if not self._animations or moment - self._last_frame < self.interval:
-                return False
+        if moment - self._last_frame < self.budget:
+            return False
         self.requested = self._dirty
         self._dirty = False
         self._last_frame = moment
@@ -92,12 +141,10 @@ class Scheduler:
         Args:
             now: Overrides the clock, matching ``poll``.
         """
-        moment = self.clock() if now is None else now
-        if self._dirty:
-            return 0.0
-        if not self._animations:
+        if not self._dirty and not self._animations:
             return None
-        return max(0.0, self.interval - (moment - self._last_frame))
+        moment = self.clock() if now is None else now
+        return max(0.0, self.budget - (moment - self._last_frame))
 
     def _notify(self) -> None:
         """Wake a sleeping driver, which would otherwise miss a late request."""

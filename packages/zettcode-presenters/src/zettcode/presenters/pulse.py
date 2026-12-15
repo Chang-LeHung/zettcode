@@ -9,11 +9,10 @@ from __future__ import annotations
 
 from zettcode.tui import RUNNING
 
-#: Animation steps per second: the rate the sweep, the running marker and the
-#: timers advance at, matching the frame loop's own ceiling. It used to be ten a
-#: second, which is a step the eye can see — the sweep moved in jumps — while the
-#: loop was repainting a hundred and twenty times a second to show the same
-#: picture twelve times over.
+#: Animation steps per second: the clock-derived resolution the sweep, the running
+#: marker, and the timers advance at (a clean 2x multiple of the 60 FPS default
+#: scheduler ceiling). Keeping periods anchored to wall-clock seconds means changing
+#: the loop's frame ceiling never alters animation speed.
 ANIMATION_FPS = 120
 
 #: Wall-clock length of one animation step. ``Transcript.frame`` counts these

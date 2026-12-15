@@ -22,7 +22,7 @@ class TerminalApp(TuiApp):
             # Use the panel's footer row instead of floating a box over the transcript.
             width = min(line.width, canvas.width)
             y = canvas.height - 1
-            background = canvas.cells[y][0].style.background if canvas.width else None
+            background = canvas.cell_at(0, y).style.background if canvas.width else None
             canvas.fill(0, y, canvas.width, 1, Style(background=background))
             canvas.draw_spans((canvas.width - width) // 2, y, line.spans, max_width=width)
         return canvas
@@ -33,7 +33,7 @@ class TerminalApp(TuiApp):
         badge = self.inbox_badge()
         if not badge.spans:
             return
-        row = canvas.cells[0]
+        row = canvas.row_cells(0)
         # Bottom panels leave the conversation header visible. Full pages usually leave
         # room to the right of their title; do not cover a title or any panel controls.
         if any(cell.character == badge.spans[0].text and cell.style.foreground == self.theme.error for cell in row):

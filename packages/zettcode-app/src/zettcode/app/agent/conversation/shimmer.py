@@ -19,10 +19,10 @@ SHIMMER_LEVELS = frozenset({"max", "ultra"})
 #: How fast the light crosses the header, in columns a second, pass by pass. It is a speed rather than a time,
 #: because a time would send the light across a wide terminal at twice the pace it crosses a narrow one. The
 #: first pass is the slowest, so there is time to watch it light the corner as it goes, and each later one is a
-#: little quicker; the top of the scale gets one pass more. The pace is chosen against the frame: at 120 frames a
-#: second the slowest pass moves the light about a cell per frame, which is what makes it read as one continuous
-#: crossing rather than a light that sits still and then jumps a column — at half this pace most frames carried
-#: no movement at all, which is the stutter a reader sees as jerky.
+#: little quicker; the top of the scale gets one pass more. The pace is chosen against the clock: at 120 animation
+#: steps per second (and ~2 columns per painted frame at the 60 FPS default scheduler ceiling), the slowest pass
+#: moves smoothly across the header rather than sitting still and jumping — at half this pace frames carried no
+#: movement at all, which is the stutter a reader sees as jerky.
 SHIMMER_SPEEDS: dict[str, tuple[float, ...]] = {
     "max": (110.0, 140.0, 170.0, 200.0),
     "ultra": (110.0, 140.0, 170.0, 200.0, 230.0),

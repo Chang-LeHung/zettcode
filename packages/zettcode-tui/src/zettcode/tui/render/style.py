@@ -3,14 +3,14 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only, avoids an import cycle
     from .rich_text import Alignment
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, eq=False)
 class Style:
     """Terminal style independent from ANSI encoding.
 
@@ -32,6 +32,31 @@ class Style:
     dim: bool = False
     strike: bool = False
     reverse: bool = False
+    _hash_cache: int | None = field(default=None, init=False, repr=False, compare=False)
+
+    def __eq__(self, other: object) -> bool:
+        if self is other:
+            return True
+        if not isinstance(other, Style):
+            return NotImplemented
+        return (
+            self.foreground == other.foreground
+            and self.background == other.background
+            and self.bold == other.bold
+            and self.italic == other.italic
+            and self.dim == other.dim
+            and self.strike == other.strike
+            and self.reverse == other.reverse
+        )
+
+    def __hash__(self) -> int:
+        cached = self._hash_cache
+        if cached is None:
+            cached = hash(
+                (self.foreground, self.background, self.bold, self.italic, self.dim, self.strike, self.reverse)
+            )
+            object.__setattr__(self, "_hash_cache", cached)
+        return cached
 
 
 DEFAULT_STYLE = Style()
@@ -105,7 +130,7 @@ class TextLine:
         return layout_rich_lines((self,), width, wrap=wrap, align=align)
 
 
-@dataclass(frozen=True, slots=True)
+@dataclass(frozen=True, slots=True, eq=False)
 class Cell:
     """One terminal column; wide glyph tails use continuation=True.
 
@@ -119,3 +144,21 @@ class Cell:
     character: str = " "
     style: Style = DEFAULT_STYLE
     continuation: bool = False
+
+    def __eq__(self, other: object) -> bool:
+        if self is other:
+            return True
+        if not isinstance(other, Cell):
+            return NotImplemented
+        return (
+            self.character == other.character
+            and self.continuation == other.continuation
+            and (self.style is other.style or self.style == other.style)
+        )
+
+    def __hash__(self) -> int:
+        return hash((self.character, self.style, self.continuation))
+
+
+#: Shared immutable blank cell reused across every newly allocated Canvas row.
+BLANK_CELL = Cell()

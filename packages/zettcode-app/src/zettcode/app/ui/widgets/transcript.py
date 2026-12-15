@@ -302,7 +302,13 @@ class TranscriptView(ScrollView):
         """
         self.transcript = transcript
         self.transcript_source = TranscriptSource(transcript, theme=theme, frame=lambda: transcript.frame)
-        super().__init__(self.transcript_source, follow_tail=True, selectable=True, wheel_speed=wheel_speed)
+        super().__init__(
+            self.transcript_source,
+            follow_tail=True,
+            selectable=True,
+            wheel_speed=wheel_speed,
+            cache_rows=True,
+        )
         self._fold_press: _FoldPress | None = None
         self._back_badge = back_badge
         self._on_scroll_above = on_scroll_above

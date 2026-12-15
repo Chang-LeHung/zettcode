@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import replace
 from time import monotonic
 
 from ..render import Canvas, Style
@@ -43,7 +42,7 @@ class TuiApp(Host):
         title: str | Callable[[], str] = "",
         auto_theme: bool = False,
         clock: Callable[[], float] = monotonic,
-        max_fps: float = 120.0,
+        max_fps: float = 60.0,
         keymap: Keymap | None = None,
         commands: CommandRegistry | None = None,
         on_copy: Callable[[str], None] | None = None,
@@ -421,7 +420,7 @@ class TuiApp(Host):
             left = first_x if y == first_y else 0
             right = last_x if y == last_y else canvas.width
             if right > left:
-                canvas.restyle(left, y, right - left, _invert)
+                canvas.invert_range(left, y, right - left)
 
     def cursor(self) -> Point | None:
         """Return the cursor the focused widget wants, if any."""
@@ -549,7 +548,7 @@ class TuiApp(Host):
             return ""
         (first_x, first_y), (last_x, last_y) = sorted((self._select_anchor, self._select_head))
         rows: list[str] = []
-        height = len(frame.cells)
+        height = frame.height
         if height == 0 or last_y >= height:
             return ""
         # The decoder clamps to the screen; these two keep a hand-built event
@@ -645,14 +644,9 @@ class TuiApp(Host):
             self.mount()
 
 
-def _invert(style: Style) -> Style:
-    """Flip reverse video, which is how a selection marks a cell."""
-    return replace(style, reverse=not style.reverse)
-
-
 def _frame_row(frame: Canvas, y: int, left: int, right: int) -> str:
     """Return the characters one frame row holds between two columns."""
-    return "".join(cell.character for cell in frame.cells[y][max(0, left) : right])
+    return frame.row_text(y, left, right)
 
 
 def _holds(root: Widget, widget: Widget) -> bool:

@@ -1189,18 +1189,19 @@ def test_the_demo_keeps_the_pace_between_a_second_and_five(monkeypatch):
     assert demo.pulse_module.PULSE_FRAMES == demo.frames(5.0)
 
 
-def test_the_animation_never_steps_faster_than_the_loop_can_paint_it():
-    """A step the loop cannot reach is skipped, not shown: the two rates have to agree.
+def test_the_animation_step_rate_aligns_with_the_scheduler_frame_ceiling():
+    """The animation counter is derived from wall-clock time while the loop paints within its frame budget.
 
-    The animation counter is derived from the clock, so a loop that paints less often than
-    the counter steps still keeps time — it just drops frames of the sweep. The ceiling of
-    the loop is the animation's rate, and this holds them together.
+    ``Scheduler`` coalesces frames at 60 FPS by default (with adaptive CPU budgeting) so rapid streaming
+    bursts never saturate the event loop, while ``ANIMATION_SECONDS`` keeps the sweep and blink timers
+    anchored to wall-clock periods rather than frame counts.
     """
     from zettcode.presenters.pulse import ANIMATION_FPS
-    from zettcode.tui.core.scheduler import Scheduler
+    from zettcode.tui.core.scheduler import DEFAULT_MAX_FPS, Scheduler
 
     assert 1 / ANIMATION_SECONDS == pytest.approx(ANIMATION_FPS)
-    assert Scheduler().max_fps >= ANIMATION_FPS
+    assert Scheduler().max_fps == DEFAULT_MAX_FPS
+    assert ANIMATION_FPS % int(Scheduler().max_fps) == 0
 
 
 async def test_app_streams_a_prompt_into_the_transcript():
