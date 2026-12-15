@@ -387,7 +387,7 @@ def test_hub_table_wheel_and_click_only_move_the_mark(tab):
     "harness, name, args, title, raw_key",
     [
         ("agy", "read_file", {"Path": "app.py", "StartLine": 1, "EndLine": 2}, "Read app.py · lines 1–2", '"Path"'),
-        ("claude-code", "Bash", {"command": "pwd", "description": "Show cwd"}, "Bash pwd", '"description"'),
+        ("claude-code", "Bash", {"command": "pwd", "description": "Show cwd"}, "Bash Show cwd", '"description"'),
         ("codex", "commandExecution", {"command": "pwd", "cwd": "/other"}, "Bash pwd · /other", '"cwd"'),
     ],
 )

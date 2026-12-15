@@ -19,11 +19,15 @@ from zettcode.tui.render import display_width
 from .statusline import TURN_PARTS, Row, StatusRow
 
 
-def shortcut_choices(*, jump: bool = True, exit_available: bool = True, interrupt: str = "") -> tuple[str, ...]:
+def shortcut_choices(
+    *, jump: bool = True, exit_available: bool = True, interrupt: str = "", tools_compact: bool = False
+) -> tuple[str, ...]:
     """The ordered status shortcuts, with the context-sensitive keys supplied by the shell."""
-    hints = ["PgUp/PgDn scroll", "Ctrl+L redraw"]
+    hints = ["PgUp/PgDn scroll", "Ctrl+O fold tools", "Ctrl+L redraw"]
     if jump:
         hints.insert(0, f"{OPTION.capitalize()}+↑/↓ jump to message")
+    if tools_compact:
+        hints = ["Ctrl+O expand tools", *(hint for hint in hints if hint != "Ctrl+O fold tools")]
     if exit_available:
         hints.append("Ctrl+D exit")
     if interrupt:
@@ -195,6 +199,19 @@ def hidden_parts(config_file: Path) -> tuple[str, ...]:
     return tuple(name for name in NAMES if table.get(name) is False)
 
 
+def tools_compact(config_file: Path) -> bool:
+    """Return whether ``[transcript] tool_display = "compact"`` is set, read from the file alone."""
+    from zettcode._compat import tomllib
+
+    if not config_file.is_file():
+        return False
+    try:
+        table = tomllib.loads(config_file.read_text(encoding="utf-8")).get("transcript")
+    except (OSError, ValueError):
+        return False
+    return isinstance(table, dict) and table.get("tool_display") == "compact"
+
+
 def status_left(
     label: str,
     *,
@@ -257,9 +274,9 @@ def turn_line() -> Row:
     return row
 
 
-def status_right(width: int | None = None, *, exit_available: bool = True) -> Row:
+def status_right(width: int | None = None, *, exit_available: bool = True, tools_compact: bool = False) -> Row:
     """Build the initial shortcut slot, optionally fitted to the boot frame."""
-    hints = shortcut_choices(exit_available=exit_available)
+    hints = shortcut_choices(exit_available=exit_available, tools_compact=tools_compact)
     row = Row(lead="  ", trail="  ")
     row.add("keys", "Rotating keyboard shortcuts", hints[0] if width is None else shortcut_slot(hints, width))
     return row

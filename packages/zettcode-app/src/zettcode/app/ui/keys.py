@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from zettcode.error_text import describe_error
+from zettcode.plugin_api.presenters import ToolDisplayMode
 from zettcode.presenters.labels import shortcut_choices
 from zettcode.tui import AnyEvent, Host
 from zettcode.tui.clipboard import copy_route
@@ -31,6 +32,7 @@ class KeysMixin(ShellState):
         self.app.commands.add("interrupt", self._interrupt)
         self.app.commands.add("redraw", self._redraw)
         self.app.commands.add("toggle_thinking", self._toggle_thinking)
+        self.app.commands.add("toggle_tool_display", self._toggle_tool_display)
         self.app.commands.add("scroll_up", self._scroll_up)
         self.app.commands.add("scroll_down", self._scroll_down)
         self.app.commands.add("scroll_end", self._scroll_end)
@@ -56,6 +58,7 @@ class KeysMixin(ShellState):
         self.app.keymap.bind("ctrl_c", "interrupt", priority="capture")
         self.app.keymap.bind("ctrl_l", "redraw", priority="capture")
         self.app.keymap.bind("ctrl_t", "toggle_thinking", priority="capture")
+        self.app.keymap.bind("ctrl_o", "toggle_tool_display", priority="capture")
         # Capture priority is what lets the predicate win: the composer would
         # otherwise swallow Ctrl-D as "delete forward" even on an empty draft.
         self.app.keymap.bind("ctrl_d", "quit", priority="capture", when=self._can_quit_with_ctrl_d)
@@ -135,7 +138,10 @@ class KeysMixin(ShellState):
         ):
             interrupt = "Ctrl+C interrupt"
         return shortcut_choices(
-            jump=self._messages_can_be_walked(), exit_available=self._can_quit_with_ctrl_d(), interrupt=interrupt
+            jump=self._messages_can_be_walked(),
+            exit_available=self._can_quit_with_ctrl_d(),
+            interrupt=interrupt,
+            tools_compact=self.transcript.presenters.tool_display is ToolDisplayMode.COMPACT,
         )
 
     def _can_quit_with_ctrl_d(self) -> bool:
@@ -489,4 +495,16 @@ class KeysMixin(ShellState):
         """Show or hide the newest reasoning block."""
         if self.transcript.toggle_latest_thinking():
             host.invalidate()
+        return True
+
+    def _toggle_tool_display(self, event: AnyEvent, host: Host) -> bool:
+        """Fold or expand tool call bodies across the transcript."""
+        top = next((layer for layer in reversed(self.app.screens) if layer.interactive), None)
+        if top is not None and top.name in (PAGE_SCREEN, ASK_SCREEN):
+            return False
+        mode = self.transcript.toggle_tool_display()
+        self.flash(
+            "Tools folded — Ctrl+O to expand" if mode is ToolDisplayMode.COMPACT else "Tools expanded — Ctrl+O to fold"
+        )
+        host.invalidate()
         return True

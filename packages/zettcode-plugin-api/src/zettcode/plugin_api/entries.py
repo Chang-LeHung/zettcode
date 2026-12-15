@@ -321,6 +321,28 @@ class DeleteEntry(ToolEntry):
 
 
 @dataclass(slots=True, kw_only=True)
+class ShellEntry(ToolEntry):
+    """A shell command: what it ran, where, and an optional short description.
+
+    ``command`` is the raw command line. ``description`` is the short summary when the call
+    supplied one: the title shows the description and the body opens with the command itself,
+    so the transcript reads by intent while keeping the exact command one click or keypress away.
+    ``work_dir`` is the directory the call named, or empty for the workspace.
+    """
+
+    command: str = ""
+    description: str = ""
+    work_dir: str = ""
+
+    @property
+    def foldable(self) -> bool:
+        """Return whether there is a body to expand: output, or the command hidden under a description."""
+        return not self.running and (
+            bool(self.text) or (bool(self.description) and bool(self.command)) or self.external_arguments is not None
+        )
+
+
+@dataclass(slots=True, kw_only=True)
 class MessageEntry(ToolEntry):
     """A message the agent sent to another session: who it was for, and every word of it.
 

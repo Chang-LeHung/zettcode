@@ -10,12 +10,16 @@ from __future__ import annotations
 from typing import TypeGuard
 
 from zettcode.plugin_api.entries import Entry, ThinkingEntry, ToolEntry
+from zettcode.plugin_api.presenters import Presenters, ToolDisplayMode
 
 from .log import EntryLog
 
 
 class FoldMixin(EntryLog):
     """Expand and collapse the reasoning and tool rows."""
+
+    presenters: Presenters
+    expanded_groups: set[int]
 
     @staticmethod
     def can_toggle(entry: Entry | None) -> TypeGuard[ThinkingEntry | ToolEntry]:
@@ -60,3 +64,36 @@ class FoldMixin(EntryLog):
         if changed:
             self.version += 1
         return changed
+
+    def expand_group(self, group_id: int) -> bool:
+        """Expand one collapsed tool group in compact mode so its entries appear individually."""
+        if self.presenters.tool_display is not ToolDisplayMode.COMPACT:
+            return False
+        if group_id in self.expanded_groups:
+            return False
+        self.expanded_groups.add(group_id)
+        self.version += 1
+        return True
+
+    def set_tool_display(self, mode: ToolDisplayMode) -> bool:
+        """Switch the transcript's tool display mode and report whether it changed."""
+        if self.presenters.tool_display is mode:
+            return False
+        self.presenters = self.presenters.with_tool_display(mode)
+        self.expanded_groups.clear()
+        if mode is ToolDisplayMode.COMPACT:
+            for entry in self.entries:
+                if isinstance(entry, ToolEntry) and entry.expanded:
+                    entry.expanded = False
+        self.version += 1
+        return True
+
+    def toggle_tool_display(self) -> ToolDisplayMode:
+        """Toggle between compact single-line tool rows and detailed preview rows."""
+        next_mode = (
+            ToolDisplayMode.DETAILED
+            if self.presenters.tool_display is ToolDisplayMode.COMPACT
+            else ToolDisplayMode.COMPACT
+        )
+        self.set_tool_display(next_mode)
+        return next_mode

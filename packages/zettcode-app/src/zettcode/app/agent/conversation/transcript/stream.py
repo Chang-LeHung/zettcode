@@ -10,11 +10,11 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 
-from zettcode.plugin_api.entries import EntryKind, EntryStatus, MarkdownEntry, ThinkingEntry, ToolEntry
+from zettcode.plugin_api.entries import EntryKind, EntryStatus, MarkdownEntry, ShellEntry, ThinkingEntry, ToolEntry
 from zettcode.presenters.text import COMPACTING_LABEL, limit_output
 
 from ..external_tools import open_external_tool
-from ..rendering import ANSWER, THINKING, Renderers
+from ..rendering import ANSWER, THINKING, Renderers, argument
 from .turn import TurnMixin
 
 
@@ -175,6 +175,10 @@ class StreamMixin(TurnMixin):
         if entry is None:
             return
         entry.title = self.renderers.describe(entry.tool, arguments).title
+        if isinstance(entry, ShellEntry):
+            entry.command = argument(arguments, "command")
+            entry.description = argument(arguments, "description")
+            entry.work_dir = argument(arguments, "work_dir")
         self._changed(entry)
 
     def complete_tool(

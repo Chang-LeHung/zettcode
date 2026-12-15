@@ -85,7 +85,9 @@ MODEL_KEYS = frozenset(
 )
 
 #: Keys the ``[transcript]`` table may set.
-TRANSCRIPT_KEYS = frozenset({"max_entries", "mouse_scroll_speed", "tips"})
+TRANSCRIPT_KEYS = frozenset({"max_entries", "mouse_scroll_speed", "tips", "tool_display"})
+TOOL_DISPLAY_MODES = frozenset({"detailed", "compact"})
+DEFAULT_TOOL_DISPLAY = "detailed"
 
 #: Keys the ``[agents_md]`` table may set.
 AGENTS_MD_KEYS = frozenset({"enabled"})
@@ -557,6 +559,7 @@ class ZettCodeConfig:
     transcript_max_entries: int = DEFAULT_TRANSCRIPT_MAX_ENTRIES
     mouse_scroll_speed: float = DEFAULT_MOUSE_SCROLL_SPEED
     tips: bool = True
+    tool_display: str = DEFAULT_TOOL_DISPLAY
     agents_md_enabled: bool = True
     ask_user_enabled: bool = True
     skills_enabled: bool = True
@@ -612,6 +615,8 @@ class ZettCodeConfig:
             raise ValueError("transcript_max_entries must be positive")
         if not 0 < self.mouse_scroll_speed <= MAX_MOUSE_SCROLL_SPEED:
             raise ValueError(f"mouse_scroll_speed must be greater than 0 and at most {MAX_MOUSE_SCROLL_SPEED:g}")
+        if self.tool_display not in TOOL_DISPLAY_MODES:
+            raise ValueError(f"tool_display must be one of {', '.join(sorted(TOOL_DISPLAY_MODES))}")
         if self.skills_scope not in SCOPES:
             raise ValueError(f"skills_scope must be one of {', '.join(sorted(SCOPES))}")
         if self.mcp_scope not in SCOPES:
@@ -1136,6 +1141,11 @@ def load_config(
             f"Config key 'transcript.mouse_scroll_speed' in {source}",
         ),
         tips=bool(_setting(transcript, "tips", bool, True)),
+        tool_display=_typed(
+            transcript.get("tool_display", DEFAULT_TOOL_DISPLAY),
+            f"Config key 'transcript.tool_display' in {source}",
+            str,
+        ),
         agents_md_enabled=bool(_setting(agents_md, "enabled", bool, True)),
         ask_user_enabled=bool(_setting(ask_user, "enabled", bool, True)),
         skills_enabled=bool(_setting(skills, "enabled", bool, True)),

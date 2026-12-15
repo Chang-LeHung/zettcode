@@ -225,7 +225,7 @@ def test_the_tips_are_unique_single_sentences_short_enough_to_read_in_a_glance()
         assert len(tip) <= 110, f"too long: {tip}"
 
 
-def test_complete_shipped_declarations_include_all_39_hints_and_default_off_memory():
+def test_complete_shipped_declarations_include_all_40_hints_and_default_off_memory():
     from zettcode.files.plugin import FileResources
     from zettcode.instructions import ProjectInstructions
     from zettcode.memory.plugin import DaemonGuide, Memory
@@ -235,7 +235,7 @@ def test_complete_shipped_declarations_include_all_39_hints_and_default_off_memo
     from zettcode.skills import SkillResources
 
     tips = _plugin_tips()
-    assert len(tips) == 39
+    assert len(tips) == 40
     agent_owners = (
         CommandLine,
         SelfCompaction,

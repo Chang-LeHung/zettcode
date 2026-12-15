@@ -11,7 +11,7 @@ from zettcode.app.agent.conversation.external_replay import replay_external
 from zettcode.app.agent.conversation.transcript import Transcript
 from zettcode.app.ui.foreground import ForegroundChoice, draw_event
 from zettcode.harness import ToolCall, ToolOutcome, TurnEnd
-from zettcode.plugin_api.entries import EditEntry, EntryStatus, ReadEntry, ToolEntry, WriteEntry
+from zettcode.plugin_api.entries import EditEntry, EntryStatus, ReadEntry, ShellEntry, ToolEntry, WriteEntry
 from zettcode.presenters.presenters import render_entry
 from zettcode.sdk.external_history import TOOL_CALL, TOOL_RESULT, HistoryEvent
 from zettcode.sdk.external_session import ForegroundSession
@@ -60,11 +60,18 @@ def _render(entry: ToolEntry) -> str:
             "agy",
             "run_command",
             {"CommandLine": "printf sample", "WaitMsBeforeAsync": 5000, "toolSummary": "Print sample"},
-            "Bash printf sample",
-            ToolEntry,
+            "Bash Print sample",
+            ShellEntry,
             '"WaitMsBeforeAsync"',
         ),
-        ("claude-code", "Bash", {"command": "pwd", "description": "Print cwd"}, "Bash pwd", ToolEntry, '"description"'),
+        (
+            "claude-code",
+            "Bash",
+            {"command": "pwd", "description": "Print cwd"},
+            "Bash Print cwd",
+            ShellEntry,
+            '"description"',
+        ),
         ("claude-code", "Read", {"file_path": "a.py", "offset": 4}, "Read a.py · from line 4", ReadEntry, '"offset"'),
         (
             "claude-code",
@@ -100,7 +107,7 @@ def _render(entry: ToolEntry) -> str:
             "commandExecution",
             {"command": "cat a.py", "cwd": "/work"},
             "Bash cat a.py · /work",
-            ToolEntry,
+            ShellEntry,
             '"cwd"',
         ),
     ],

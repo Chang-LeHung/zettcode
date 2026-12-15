@@ -315,13 +315,13 @@ def test_a_chat_preamble_is_dropped_only_where_it_can_appear():
 
 
 def test_each_family_of_tool_opens_the_entry_that_carries_what_its_row_shows():
-    from zettcode.plugin_api.entries import DeleteEntry, EditEntry, ReadEntry, ToolEntry, WriteEntry
+    from zettcode.plugin_api.entries import DeleteEntry, EditEntry, ReadEntry, ShellEntry, ToolEntry, WriteEntry
 
     kinds = {
         "read_file": (ReadEntry, {"path": "a.py"}),
         "write_file": (WriteEntry, {"path": "a.py", "content": "x"}),
         "replace_in_file": (EditEntry, {"path": "a.py", "edits": []}),
-        "bash": (ToolEntry, {"command": "ls"}),
+        "bash": (ShellEntry, {"command": "ls"}),
         "grep": (ToolEntry, {"pattern": "x"}),
         "delete_file": (DeleteEntry, {"path": "a.py"}),
         "something_new": (ToolEntry, {}),
@@ -386,7 +386,7 @@ def test_a_link_can_open_an_entry_class_of_its_own():
 
 def test_the_transcript_opens_every_row_the_same_way_and_the_handler_picks_the_class():
     from zettcode.app.agent.conversation.transcript import Transcript
-    from zettcode.plugin_api.entries import EditEntry, ReadEntry, ToolEntry
+    from zettcode.plugin_api.entries import EditEntry, ReadEntry, ShellEntry, ToolEntry
 
     transcript = Transcript(clock=lambda: 0.0)
     transcript.begin_turn("go")
@@ -396,7 +396,7 @@ def test_the_transcript_opens_every_row_the_same_way_and_the_handler_picks_the_c
 
     tools = [e for e in transcript.entries if isinstance(e, ToolEntry)]
 
-    assert [type(e) for e in tools] == [ReadEntry, EditEntry, ToolEntry]
+    assert [type(e) for e in tools] == [ReadEntry, EditEntry, ShellEntry]
     assert [e.call_id for e in tools] == ["c1", "c2", "c3"] and all(e.running for e in tools)
 
 

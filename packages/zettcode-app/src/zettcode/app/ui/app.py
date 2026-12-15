@@ -69,6 +69,7 @@ from zettcode.plugin_api.commands import (
     CommandResult,
 )
 from zettcode.plugin_api.pets import DEFAULT_PET_NAME, IDLE, Pet
+from zettcode.plugin_api.presenters import ToolDisplayMode
 from zettcode.presenters.text import clock_text, elapsed_text
 from zettcode.prompt import PromptPart, carries_image, mention_parts
 from zettcode.registry import Registry
@@ -295,8 +296,10 @@ class ZettCodeApp(
             if self.messenger is None
             else (SessionMentions(self.messenger.peers), *agent.plugin_mentions)
         )
+        tool_display = ToolDisplayMode(getattr(agent.runtime.config, "tool_display", ToolDisplayMode.DETAILED))
         self._transcript = Transcript(
-            presenters=agent.presenters, max_entries=agent.runtime.config.transcript_max_entries
+            presenters=agent.presenters.with_tool_display(tool_display),
+            max_entries=agent.runtime.config.transcript_max_entries,
         )
         if agent.runtime.config.tips:
             self._transcript.tip_deck = TipDeck(agent.plugin_tips)

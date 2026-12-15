@@ -227,6 +227,8 @@ def test_the_tool_is_typed_the_way_the_model_is_told():
     assert tool.parameters["properties"]["timeout_seconds"]["default"] == DEFAULT_TIMEOUT_SECONDS
     assert tool.parameters["properties"]["command"]["minLength"] == 1
     assert tool.parameters["properties"]["work_dir"]["default"] is None, "a call without one runs in the workspace"
+    assert "description" in tool.parameters["properties"]
+    assert tool.parameters["properties"]["description"]["default"] is None
 
 
 @posix
@@ -236,6 +238,7 @@ async def test_the_tool_takes_its_arguments_by_name_and_validates_them(here: Pat
     tool = shell_tool()
 
     assert (await tool.handler(command="echo hi")).strip() == "hi"
+    assert (await tool.handler(command="echo hi", description="Print greeting")).strip() == "hi"
     with pytest.raises(ValidationError):
         await tool.handler(command="echo hi", timeout_seconds=601)
     with pytest.raises(ValidationError):

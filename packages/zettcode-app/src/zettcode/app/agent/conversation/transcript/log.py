@@ -50,6 +50,7 @@ class EntryLog:
         if max_entries < 1:
             raise ValueError("max_entries must be positive")
         self.entries: list[Entry] = []
+        self.expanded_groups: set[int] = set()
         self.max_entries = max_entries
         self._trim_threshold = max_entries + max(MIN_TRIM_SLACK, max_entries // TRIM_SLACK_SHARE)
         self.version = 0
@@ -163,6 +164,9 @@ class EntryLog:
             return
         dropped = len(self.entries) - start - self.max_entries
         del self.entries[start : start + dropped]
+        if self.expanded_groups:
+            alive = {item.id for item in self.entries}
+            self.expanded_groups.intersection_update(alive)
         self._turn_from = max(start, self._turn_from - dropped)
         self._touch(start)
 
@@ -178,6 +182,7 @@ class EntryLog:
     def clear(self) -> None:
         """Drop every entry, for instance when starting a new session."""
         self.entries.clear()
+        self.expanded_groups.clear()
         self._history_entries = 0
         self._turn_from = 0
         self._dirty_from = 0
@@ -190,6 +195,9 @@ class EntryLog:
             entry.id = self._next_id
             self._next_id += 1
         self.entries[:previous] = entries
+        if self.expanded_groups:
+            alive = {item.id for item in self.entries}
+            self.expanded_groups.intersection_update(alive)
         self._history_entries = len(entries)
         self._turn_from = self._history_entries + max(0, self._turn_from - previous)
         self._dirty_from = 0
@@ -198,6 +206,7 @@ class EntryLog:
     def replace(self, entries: list[Entry]) -> None:
         """Replace visible entries with the chosen session's rebuilt history."""
         self.entries[:] = entries
+        self.expanded_groups.clear()
         self._history_entries = 0
         self._next_id = max((entry.id for entry in entries), default=0) + 1
         # A rebuilt history is all in the past: no request is open in it, so the
