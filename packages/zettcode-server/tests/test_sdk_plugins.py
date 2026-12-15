@@ -397,8 +397,9 @@ async def test_the_harness_words_that_need_more_cross_the_wire(tmp_path: Path):
     commands = {entry["name"]: entry for entry in body["commands"]}
     assert commands["/code-review"]["when_busy"] == "queue", "clients without the picker still queue prompts"
     harness = commands["/harness"]
-    assert harness["subcommands"] == ["gen", "reset", "use", "save", "fork"]
-    assert harness["needs_more"] == ["gen", "reset", "use", "save", "fork"]
+    expected = ["new", "gen", "use", "unload", "reset", "default", "rename", "delete", "save", "fork"]
+    assert harness["subcommands"] == expected
+    assert harness["needs_more"] == expected
 
 
 async def test_hub_opens_the_document_and_names_a_disabled_graph(tmp_path: Path):

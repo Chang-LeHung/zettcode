@@ -30,8 +30,13 @@ def workspace_directory_name(workspace: Path) -> str:
 
 
 def harness_root(config: ZettCodeConfig) -> Path:
-    """Return the root the harness appends a session id to: ``<harness_dir>/<workspace>``."""
+    """Return the workspace root under ``harness_dir``: ``<harness_dir>/<workspace>``."""
     return config.harness_dir / workspace_directory_name(config.workspace)
+
+
+def workspace_harness_path(config: ZettCodeConfig, name: str) -> Path:
+    """Return the canonical folder for one named workspace harness: ``<harness_dir>/<workspace>/<name>``."""
+    return harness_root(config) / name
 
 
 def session_path(config: ZettCodeConfig, session_id: str) -> Path:

@@ -11,8 +11,9 @@ them: a *library* of named harnesses, shared by every session of every workspace
 * ``fork`` copies a harness under a new name, with no upstream, to change on its own.
 * ``remove`` deletes one; ``list`` and ``show`` read.
 
-What works on a session — choosing the harness every session works in (``/harness use``), keeping what a session's
-model wrote (``/harness save``) — is the in-process ``/harness`` command's, not this one's.
+What works on a session — creating, switching or unloading a harness (``/harness new``, ``/harness use``,
+``/harness unload``), or keeping what a workspace harness built (``/harness save``) — is the in-process
+``/harness`` command's, not this one's.
 
 It decides nothing about loading: the code of a harness is imported only when a session loads it, in the sandbox the
 permission level gives the harness, never by this command.
@@ -48,14 +49,26 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="zettcode harness",
         description=(
-            "Keep harnesses by name: install one from GitHub, update it, copy it, remove it. A harness is a repository "
-            "of Python tools with a MANIFEST. Choosing the one every session works in is `/harness use`, inside ZettCode."
+            "Keep harnesses by name: install one from GitHub, update it, copy it, remove it, or manage workspace "
+            "harnesses. A harness is a repository of Python tools with a MANIFEST. Inside ZettCode, use `/harness use` "
+            "to load one in a session or `/harness default` to set the workspace default."
         ),
     )
     commands = parser.add_subparsers(dest="command", metavar="COMMAND", required=True)
 
-    listing = commands.add_parser("list", help="list the harnesses in the library")
+    listing = commands.add_parser("list", help="list harnesses in the library (or --workspace for this workspace)")
     listing.add_argument("--json", action="store_true", help="print JSON instead of a table")
+    listing.add_argument(
+        "--workspace", action="store_true", help="list this workspace's harnesses instead of the library"
+    )
+
+    new_cmd = commands.add_parser("new", help="create a named harness in the current workspace")
+    new_cmd.add_argument("name")
+    new_cmd.add_argument("--description", default="", help="short description for HARNESS.json")
+
+    default_cmd = commands.add_parser("default", help="view, set, or clear this workspace's default harness")
+    default_cmd.add_argument("name", nargs="?", default="", help="workspace harness name, library/<name>, or --none")
+    default_cmd.add_argument("--none", action="store_true", help="clear this workspace's default harness")
 
     show = commands.add_parser("show", help="show one harness: manifest, tools, files and where it came from")
     show.add_argument("name")
@@ -83,8 +96,9 @@ def build_parser() -> argparse.ArgumentParser:
     fork.add_argument("name")
     fork.add_argument("new")
 
-    remove = commands.add_parser("remove", help="delete a harness from the library")
+    remove = commands.add_parser("remove", help="delete a harness from the library (or --workspace)")
     remove.add_argument("name")
+    remove.add_argument("--workspace", action="store_true", help="delete from this workspace instead of the library")
     remove.add_argument("-y", "--yes", action="store_true", help="do not ask for confirmation")
     return parser
 
@@ -92,12 +106,19 @@ def build_parser() -> argparse.ArgumentParser:
 def harness_program(argv: Sequence[str] | None = None) -> int:
     """Entry point of ``zettcode harness``; 0 done, 1 failed, 2 for bad arguments."""
     from zettcode.engine.harness_library import LibraryError
+    from zettcode.engine.harness_workspace import WorkspaceHarnessError
 
     args = build_parser().parse_args(argv)
     try:
         config = _config()
         if args.command == "list":
+            if args.workspace:
+                return _list_workspace(config, as_json=args.json)
             return _list(config, as_json=args.json)
+        if args.command == "new":
+            return _new_workspace(config, args.name, description=args.description)
+        if args.command == "default":
+            return _default_workspace(config, "--none" if args.none else args.name)
         if args.command == "show":
             return _show(config, args.name)
         if args.command == "add":
@@ -106,11 +127,13 @@ def harness_program(argv: Sequence[str] | None = None) -> int:
             return _update(config, args.name, force=args.force, yes=args.yes)
         if args.command == "fork":
             return _done(config, "forked", _fork(config, args.name, args.new))
+        if args.workspace:
+            return _remove_workspace(config, args.name, yes=args.yes)
         return _remove(config, args.name, yes=args.yes)
     except KeyboardInterrupt:
         print("zettcode harness: interrupted; nothing further was changed", file=sys.stderr)
         return EXIT_INTERRUPTED
-    except LibraryError as error:
+    except (LibraryError, WorkspaceHarnessError) as error:
         print(f"zettcode harness: {error}", file=sys.stderr)
         return EXIT_FAILED
     except (OSError, ValueError) as error:
@@ -348,10 +371,13 @@ def _fork(config: ZettCodeConfig, name: str, new: str) -> Entry:
 
 
 def _done(config: ZettCodeConfig, verb: str, entry: Entry) -> int:
-    """Say what was done, and how to have the sessions use it."""
+    """Say what was done, and how to load it in a session."""
     print(f"{verb} `{entry.name}`" + (f" ({', '.join(entry.repositories)})" if entry.repositories else ""))
     if config.harness_use != entry.name:
-        print(f"In ZettCode, `/harness use {entry.name}` makes every session work in it.")
+        print(
+            f"In ZettCode, `/harness use {entry.name}` loads it in a session "
+            "(`/harness default` sets workspace default)."
+        )
     return EXIT_OK
 
 
@@ -365,4 +391,116 @@ def _remove(config: ZettCodeConfig, name: str, *, yes: bool) -> int:
         return EXIT_OK
     remove(config, name)
     print(f"removed `{name}`")
+    return EXIT_OK
+
+
+def _list_workspace(config: ZettCodeConfig, *, as_json: bool) -> int:
+    """Print this workspace's harnesses as a table or JSON."""
+    from zettcode.engine.harness_workspace import list_workspace_harnesses, read_workspace_default
+
+    found = list_workspace_harnesses(config)
+    ws_default = read_workspace_default(config)
+    if as_json:
+        print(
+            json.dumps(
+                [
+                    {
+                        "name": entry.name,
+                        "path": str(entry.path),
+                        "repositories": list(entry.repositories),
+                        "description": entry.description,
+                        "default": (
+                            ws_default is not None and ws_default.scope == "workspace" and ws_default.name == entry.name
+                        ),
+                        "locked_by": entry.lock.describe() if entry.lock is not None else None,
+                        "legacy_session": entry.legacy_session,
+                    }
+                    for entry in found
+                ],
+                indent=2,
+            )
+        )
+        return EXIT_OK
+    if not found:
+        print("No workspace harnesses yet. `zettcode harness new <name>` creates one.")
+        return EXIT_OK
+    rows = [("NAME", "REPOSITORIES", "STATE", "DESCRIPTION")]
+    for entry in found:
+        state_parts: list[str] = []
+        if ws_default is not None and ws_default.scope == "workspace" and ws_default.name == entry.name:
+            state_parts.append("default")
+        if entry.lock is not None:
+            state_parts.append(f"locked ({entry.lock.describe()})")
+        if entry.legacy_session:
+            state_parts.append("legacy")
+        rows.append(
+            (
+                entry.name,
+                ", ".join(entry.repositories) or "-",
+                ", ".join(state_parts) or "-",
+                entry.description or "-",
+            )
+        )
+    print(_table(rows))
+    return EXIT_OK
+
+
+def _new_workspace(config: ZettCodeConfig, name: str, *, description: str = "") -> int:
+    from zettcode.engine.harness_workspace import create_workspace_harness
+
+    entry = create_workspace_harness(config, name, description=description)
+    print(f"created workspace harness `{entry.name}` ({entry.path})")
+    return EXIT_OK
+
+
+def _default_workspace(config: ZettCodeConfig, name: str) -> int:
+    from zettcode.engine.harness_library import get as get_library
+    from zettcode.engine.harness_library import valid_name
+    from zettcode.engine.harness_workspace import (
+        WorkspaceHarnessError,
+        clear_workspace_default,
+        get_workspace_harness,
+        read_workspace_default,
+        write_workspace_default,
+    )
+
+    word = name.strip()
+    if not word:
+        current = read_workspace_default(config)
+        if current is None:
+            print("No workspace default harness is set.")
+        else:
+            prefix = "library/" if current.scope == "library" else ""
+            print(f"{prefix}{current.name}")
+        return EXIT_OK
+    if word == "--none":
+        clear_workspace_default(config)
+        print("cleared workspace default harness")
+        return EXIT_OK
+    if word.startswith("library/"):
+        lib = get_library(config, valid_name(word.removeprefix("library/")))
+        write_workspace_default(config, "library", lib.name)
+        print(f"workspace default set to `library/{lib.name}`")
+        return EXIT_OK
+    try:
+        ws = get_workspace_harness(config, word)
+    except WorkspaceHarnessError:
+        lib = get_library(config, valid_name(word))
+        write_workspace_default(config, "library", lib.name)
+        print(f"workspace default set to `library/{lib.name}`")
+        return EXIT_OK
+    write_workspace_default(config, "workspace", ws.name)
+    print(f"workspace default set to `{ws.name}`")
+    return EXIT_OK
+
+
+def _remove_workspace(config: ZettCodeConfig, name: str, *, yes: bool) -> int:
+    from zettcode.engine.harness_workspace import delete_workspace_harness, get_workspace_harness
+
+    entry = get_workspace_harness(config, name)
+    if not _confirm(f"Delete workspace harness `{name}` and everything in {entry.path}?", yes=yes):
+        print("Nothing was deleted.")
+        return EXIT_OK
+    delete_workspace_harness(config, name)
+    print(f"removed workspace harness `{name}`")
     return EXIT_OK
