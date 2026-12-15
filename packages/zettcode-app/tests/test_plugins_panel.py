@@ -7,7 +7,7 @@ groups, what it draws, and what a key or a click does to it.
 from __future__ import annotations
 
 from zettcode.app.ui.widgets.plugins_page import LIST_TOP, OFF_IN_CONFIG, PluginRow, PluginsPage
-from zettcode.tui import MouseAction, MouseEvent
+from zettcode.tui import DARK, FocusEvent, MouseAction, MouseEvent
 from zettcode.tui.testing import Harness, render_block
 
 #: What a small installation looks like: two the program carries (each with its own setting), a compiled-in one that
@@ -148,7 +148,7 @@ def test_the_page_lists_every_plugin_in_one_list_and_says_which_setting_a_switch
     assert "could not load: missing" in text, "an installed plugin that failed says why"
     assert "could not load: no plugin" in text, "and so does a compiled-in one, as far as the column holds"
     assert OFF_IN_CONFIG in text, "a switch the configuration file owns says so"
-    assert "esc cancel" in text
+    assert "Esc cancel" in text
 
 
 def test_a_failed_plugin_keeps_its_switch_only_when_it_is_installed():
@@ -199,7 +199,7 @@ def test_the_arrows_move_the_marker_and_the_switch_moves_with_left_and_right():
     assert page.shown["zettcode-monitor"] is False
 
     text = _text(page)
-    assert "(not applied)" in text, "the title says the switches have not been written down"
+    assert "not applied" in text, "the title says the switches have not been written down"
     assert "monitor: zettcode-monitor is left out of the next start" in text
     # The knob takes a moment to arrive; the word beside it has already changed.
     assert "off" in text
@@ -217,6 +217,69 @@ def test_the_space_bar_is_a_character_in_the_search_box_not_a_press_on_the_switc
     assert page.query == "model call"
     assert page.changes == {}, "the space bar did not press the switch under the marker"
     assert "monitor" in _text(page)
+
+
+def test_the_search_caret_goes_out_when_the_terminal_window_loses_focus():
+    page, _ = _page((PluginRow("monitor", "zettcode-monitor", description="Every model call, exported as HTML"),))
+    harness = _harness(page)
+
+    harness.write("mon")
+    assert "\u2588" in harness.render().text, "the box has the keyboard, so its caret is lit"
+    harness.dispatch(FocusEvent(focused=False))
+    assert "\u2588" not in harness.render().text, "an unfocused window leaves no bright caret"
+    harness.dispatch(FocusEvent(focused=True))
+    assert "\u2588" in harness.render().text
+
+
+def test_the_search_box_shows_no_caret_until_it_holds_the_keyboard():
+    page, _ = _page((PluginRow("skills", "skills"), PluginRow("mcp", "mcp")))
+    harness = _harness(page)
+    layout = page._layout()
+
+    def caret() -> bool:
+        return "\u2588" in harness.render().text
+
+    def click_search() -> None:
+        page.handle(MouseEvent(x=6, y=page.rect.y + layout.search + 1, action=MouseAction.DOWN), None)
+
+    assert not caret(), "the list opens with the keyboard, not the search box"
+
+    harness.write("s")
+    assert caret(), "typing puts the caret in the box"
+    harness.press("escape")
+    assert not page.query and caret(), "clearing the query keeps the box focused"
+
+    harness.write("s")
+    harness.press("down")
+    assert not caret(), "moving the list takes the keyboard back"
+
+    harness.paste("k")
+    assert page.query == "sk" and caret(), "a paste focuses the box"
+    harness.press("backspace")
+    assert page.query == "s" and caret(), "so does Backspace"
+    harness.press("left")
+    assert not caret(), "switching a plugin hands the keyboard back to the list"
+
+    harness.press("backspace")
+    assert caret(), "Backspace on an empty box still focuses it"
+    harness.press("right")
+    assert not caret(), "the right switch key does too"
+
+    harness.press("backspace")
+    assert caret()
+    page.handle(MouseEvent(x=6, y=page.rect.y + layout.list_top, action=MouseAction.SCROLL_DOWN), None)
+    assert not caret(), "the wheel scrolls the list and takes the keyboard back"
+
+    click_search()
+    assert caret(), "a click inside the box puts the caret there"
+    switch = page._switch_column()
+    page.handle(MouseEvent(x=switch + 2, y=page.rect.y + layout.list_top, action=MouseAction.DOWN), None)
+    assert not caret(), "a click on a switch is a list interaction"
+
+    click_search()
+    assert caret()
+    page.handle(MouseEvent(x=6, y=page.rect.y + layout.list_top, action=MouseAction.DOWN), None)
+    assert not caret(), "a click on a row gives the keyboard back to the list"
 
 
 def test_the_marker_rounds_from_the_last_row_to_the_first_and_back():
@@ -267,8 +330,8 @@ def test_a_click_on_a_switch_flips_it_and_a_click_on_the_row_marks_it():
     _harness(page)
     switch = page._switch_column()
 
-    # The list starts five rows down, under the title and the search box: 0 skills, 1 mcp, 2 monitor, 3 acme,
-    # 4 search, 5 coding, 6 quiet.
+    # The list starts seven rows down, under the title, the search box, the heading and its rule: 0 skills, 1 mcp,
+    # 2 monitor, 3 acme, 4 search, 5 coding, 6 quiet.
     page.handle(MouseEvent(x=switch + 2, y=LIST_TOP + 2, action=MouseAction.DOWN), None)
     assert page.rows[page.mark].name == "monitor"
     assert page.shown["zettcode-monitor"] is False, "a click on the switch is a press on it"
@@ -346,7 +409,7 @@ def test_typing_narrows_the_list_to_the_names_and_descriptions_that_hold_it():
     assert page.query == "model"
     text = _text(page)
     assert "monitor" in text and "skills" not in text, "a description is enough to find a plugin by"
-    assert "esc clear" in text, "Escape has the box to clear before it can close the page"
+    assert "Esc clear" in text, "Escape has the box to clear before it can close the page"
 
     harness.press("backspace")
     assert page.query == "mode"
@@ -468,3 +531,113 @@ async def test_the_command_opens_the_page_and_escape_leaves_it_unwritten(tmp_pat
     assert app.app.screens.top.name == "page"
     harness.press("escape")
     assert not [entry for entry in app.transcript.entries if entry.kind == "notice"]
+
+
+def test_the_column_headings_line_up_with_the_columns_the_rows_use():
+    page, _ = _page(
+        (PluginRow("skills", "skills", setting="skills.enabled", description="The slash commands"),),
+    )
+    harness = _harness(page, (120, 18))
+
+    lines = harness.render().text.splitlines()
+    heading = next(line for line in lines if "Switch" in line)
+
+    assert heading.index("Plugin") == page._name_column()
+    assert heading.index("Switch") == page._switch_column()
+    assert heading.index("Writes") == page._setting_column()
+    assert heading.index("About") == page._description_column()
+
+
+def test_the_writes_heading_is_drawn_only_when_the_rows_show_the_setting_column():
+    for width in (58, 59, 70, 71, 84, 92, 93, 120):
+        page, _ = _page(
+            (PluginRow("skills", "skills", setting="skills.enabled", description="The slash commands"),),
+        )
+        harness = _harness(page, (width, 18))
+        lines = harness.render().lines
+        layout = page._layout()
+        heading = lines[page.rect.y + layout.heading]
+        row = lines[page.rect.y + layout.list_top]
+
+        assert ("Writes" in heading) == ("skills.enabled" in row), f"width {width}: heading and column disagree"
+        assert "Wri\u2026" not in heading and "Writ\u2026" not in heading
+
+
+def test_the_marked_row_is_banded_across_the_list_with_the_selection_colour():
+    page, _ = _page(
+        (
+            PluginRow("skills", "skills", setting="skills.enabled"),
+            PluginRow("mcp", "mcp", setting="mcp.enabled"),
+        )
+    )
+    harness = _harness(page, (120, 18))
+    snapshot = harness.render()
+    layout = page._layout()
+    marked_y = page.rect.y + layout.list_top
+    plain_y = marked_y + 1
+
+    def backgrounds(y: int) -> list[str | None]:
+        cells: list[str | None] = []
+        for span in snapshot.styled[y]:
+            cells.extend([span.style.background] * len(span.text))
+        return cells
+
+    marked = backgrounds(marked_y)
+    plain = backgrounds(plain_y)
+    for column in (2, 4, page._name_column(), page._switch_column()):
+        assert marked[column] == DARK.selection, "the whole marked row sits on the selection band"
+        assert plain[column] == DARK.surface_alt, "and the rows beside it keep the page surface"
+
+
+def test_every_part_of_the_page_keeps_its_own_row_at_short_heights():
+    rows = (PluginRow("skills", "skills", setting="skills.enabled"), PluginRow("mcp", "mcp", setting="mcp.enabled"))
+    for height in range(1, 13):
+        page, _ = _page(rows)
+        harness = _harness(page, (60, height))
+        snapshot = harness.render()
+        layout = page._layout()
+        assert page.rect.height == height
+        used: dict[int, str] = {}
+        for name in ("title", "search", "heading", "rule", "description", "bottom_rule", "footer"):
+            row = getattr(layout, name)
+            if row is None:
+                continue
+            assert 0 <= row < height, f"height {height}: {name} at {row} is outside the page"
+            assert row not in used, f"height {height}: {name} shares row {row} with {used[row]}"
+            used[row] = name
+        for offset in range(layout.view):
+            row = layout.list_top + offset
+            assert 0 <= row < height, f"height {height}: list row {row} is outside the page"
+            assert row not in used, f"height {height}: list row {row} shares its row with {used[row]}"
+        if layout.footer is not None:
+            assert "\u25bc" not in snapshot.lines[layout.footer], "a scroll mark never lands on the keys"
+        if height >= 5 and layout.view:
+            assert "1. skills" in snapshot.lines[layout.list_top]
+
+
+def test_a_click_in_the_compact_layout_hits_the_list_row_and_not_the_footer():
+    page, _ = _page((PluginRow("skills", "skills"), PluginRow("mcp", "mcp")))
+    _harness(page, (84, 8))
+    layout = page._layout()
+    assert layout.list_top == 5 and layout.view == 1
+
+    assert page.handle(MouseEvent(x=6, y=layout.footer, action=MouseAction.DOWN), None) is False
+    assert page.handle(MouseEvent(x=6, y=layout.list_top + layout.view, action=MouseAction.DOWN), None) is False
+    assert page.handle(MouseEvent(x=6, y=layout.list_top, action=MouseAction.DOWN), None) is True
+    assert page.mark == page._lines[page.top]
+
+
+def test_the_footer_falls_back_to_fewer_keys_on_a_narrow_page():
+    page, _ = _page((PluginRow("skills", "skills", setting="skills.enabled"),))
+    wide = _harness(page, (120, 18)).render().text
+    assert "Type search" in wide and "Esc cancel" in wide
+
+    narrow_page, _ = _page((PluginRow("skills", "skills", setting="skills.enabled"),))
+    narrow = _harness(narrow_page, (52, 18)).render().text
+    assert "Esc cancel" in narrow and "Type search" not in narrow
+
+    searching_page, _ = _page((PluginRow("skills", "skills", setting="skills.enabled"),))
+    searching = _harness(searching_page, (120, 18))
+    searching.write("s")
+    searching_text = searching.render().text
+    assert "Esc clear" in searching_text and "Esc cancel" not in searching_text

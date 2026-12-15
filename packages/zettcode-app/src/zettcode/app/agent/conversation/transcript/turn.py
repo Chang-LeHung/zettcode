@@ -203,6 +203,7 @@ class TurnMixin(EntryLog):
                 entry.text = note
             entry.finish(EntryStatus.SKIPPED, self.clock())
             self._touch(index)
+            self._note_foldable(entry)
             changed = True
         if changed:
             self.version += 1

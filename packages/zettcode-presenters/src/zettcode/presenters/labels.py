@@ -20,14 +20,30 @@ from .statusline import TURN_PARTS, Row, StatusRow
 
 
 def shortcut_choices(
-    *, jump: bool = True, exit_available: bool = True, interrupt: str = "", tools_compact: bool = False
+    *,
+    jump: bool = True,
+    exit_available: bool = True,
+    interrupt: str = "",
+    tools_compact: bool = False,
+    tools: bool = False,
 ) -> tuple[str, ...]:
-    """The ordered status shortcuts, with the context-sensitive keys supplied by the shell."""
+    """The ordered status shortcuts, with the context-sensitive keys supplied by the shell.
+
+    In detailed display, when the conversation holds foldable tool rows (``tools``), Ctrl+O leads: it is the key
+    this view answers to, and the other keys still rotate through the slot behind it. In compact display
+    (``tools_compact``) the expand hint leads either way, because the compact display is already in force before
+    any tool row arrives.
+    """
     hints = ["PgUp/PgDn scroll", "Ctrl+O fold tools", "Ctrl+L redraw"]
     if jump:
         hints.insert(0, f"{OPTION.capitalize()}+↑/↓ jump to message")
     if tools_compact:
-        hints = ["Ctrl+O expand tools", *(hint for hint in hints if hint != "Ctrl+O fold tools")]
+        hints = [
+            "Ctrl+O expand tools",
+            *(hint for hint in hints if hint not in ("Ctrl+O fold tools", "Ctrl+O expand tools")),
+        ]
+    elif tools:
+        hints = ["Ctrl+O fold tools", *(hint for hint in hints if hint != "Ctrl+O fold tools")]
     if exit_available:
         hints.append("Ctrl+D exit")
     if interrupt:

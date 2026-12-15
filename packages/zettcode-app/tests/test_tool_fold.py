@@ -560,6 +560,48 @@ def test_shortcut_choices_advertise_ctrl_o_in_both_modes():
     assert busy_compact[1] == "Ctrl+O expand tools"
 
 
+def test_shortcut_choices_lead_with_ctrl_o_when_the_conversation_has_tools():
+    hints = shortcut_choices(tools=True)
+    assert hints[0] == "Ctrl+O fold tools"
+    assert "PgUp/PgDn scroll" in hints and "jump to message" in hints[1]
+    compact = shortcut_choices(tools=True, tools_compact=True)
+    assert compact[0] == "Ctrl+O expand tools"
+    busy = shortcut_choices(interrupt="Ctrl+C interrupt", tools=True)
+    assert busy[0] == "Ctrl+C interrupt" and busy[1] == "Ctrl+O fold tools"
+    assert shortcut_choices(tools=False, tools_compact=False)[0].endswith("jump to message")
+
+
+def test_the_transcript_keeps_its_foldable_tool_flag_in_step_with_edits():
+    transcript = Transcript()
+    assert transcript.has_foldable_tools is False
+
+    transcript.start_tool("c1", "bash", {"command": "echo hi"})
+    assert transcript.has_foldable_tools is False, "a running tool has no body to fold yet"
+    transcript.complete_tool("c1", "hi", wait=False)
+    assert transcript.has_foldable_tools is True
+
+    transcript.start_tool("c2", "bash", {"command": "echo bye"})
+    assert transcript.has_foldable_tools is True
+    interrupted = Transcript()
+    interrupted.start_tool("c3", "bash", {"command": "echo bye"})
+    assert interrupted.has_foldable_tools is False
+    interrupted.finish_running_rows("Result unavailable (session interrupted)")
+    assert interrupted.has_foldable_tools is True, "closing a running tool gives it a body"
+
+    trimmed = Transcript(max_entries=1)
+    trimmed.start_tool("t1", "bash", {"command": "echo hi"})
+    trimmed.complete_tool("t1", "hi", wait=False)
+    assert trimmed.has_foldable_tools is True
+    for index in range(12):
+        trimmed.start_tool(f"x{index}", "read_file", {"file_path": "empty.py"})
+        trimmed.complete_tool(f"x{index}", "", wait=False)
+    assert all(entry.call_id != "t1" for entry in trimmed.entries), "the foldable row was trimmed away"
+    assert trimmed.has_foldable_tools is False
+
+    transcript.clear()
+    assert transcript.has_foldable_tools is False
+
+
 def test_config_reads_and_validates_transcript_tool_display(tmp_path: Path):
     cfg_file = tmp_path / "zettcode.toml"
     cfg_file.write_text(

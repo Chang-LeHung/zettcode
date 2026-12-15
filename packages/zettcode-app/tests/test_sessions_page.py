@@ -12,9 +12,10 @@ from zettcode.commands.rewind import RewindPage, is_rewind_prompt
 from zettcode.sdk.session import TreeNode
 from zettcode.sdk.types import Message, SessionInfo
 from zettcode.sdk.types import SessionStatsInfo as SessionStats
-from zettcode.tui import DARK, Rect
+from zettcode.tui import DARK, FocusEvent, Rect
 from zettcode.tui.core.events import KeyEvent, PasteEvent, TextEvent
 from zettcode.tui.render import display_width
+from zettcode.tui.testing import Harness
 from zettcode.tui.testing.snapshot import render_block
 
 NOW = datetime(2026, 10, 3, 12, 0, tzinfo=timezone.utc)
@@ -687,6 +688,19 @@ def test_the_search_field_is_a_rounded_box_with_its_label_and_a_caret_where_the_
     focused = render_block(focused_panel, width=110, height=16, theme=DARK)
 
     assert "\u2502 fix\u2588" in focused, "the query sits inside the box with the block cursor after it"
+
+
+def test_the_search_caret_is_hidden_while_the_terminal_window_loses_focus():
+    panel = page()
+    harness = Harness(root=panel, width=110, height=16, theme=DARK)
+    harness.press("up")
+    harness.write("fix")
+    assert "\u2588" in harness.render().text, "the box has the keys, so its caret is lit"
+
+    harness.dispatch(FocusEvent(focused=False))
+    assert "\u2588" not in harness.render().text, "an unfocused window leaves no bright caret"
+    harness.dispatch(FocusEvent(focused=True))
+    assert "\u2588" in harness.render().text
 
 
 def test_the_box_still_appears_on_a_terminal_narrow_enough_to_leave_the_label_out():

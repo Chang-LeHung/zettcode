@@ -37,6 +37,7 @@ The composer uses Readline bindings. Focus determines key ownership: inside a pa
 | <kbd>Ctrl</kbd>+<kbd>D</kbd> | Delete forward, or exit when composer is empty and idle. |
 | <kbd>Ctrl</kbd>+<kbd>L</kbd> | Redraw screen. |
 | <kbd>Ctrl</kbd>+<kbd>T</kbd> | Expand or collapse the newest thinking block. |
+| <kbd>Ctrl</kbd>+<kbd>O</kbd> | Fold or expand tool call output across the conversation. |
 | <kbd>Ctrl</kbd>+<kbd>V</kbd> | Attach clipboard image (`[image #N]`). Use terminal paste for text. |
 | <kbd>Page Up</kbd> / <kbd>Page Down</kbd> | Scroll transcript while keeping composer focused. |
 | <kbd>Alt</kbd>+<kbd>↑</kbd> / <kbd>Alt</kbd>+<kbd>↓</kbd> (or <kbd>Ctrl</kbd>+<kbd>↑</kbd> / <kbd>Ctrl</kbd>+<kbd>↓</kbd>) | Jump to previous/next user message; when follow-ups are queued, walk that list instead. |

@@ -23,9 +23,6 @@ from time import monotonic
 from zettcode.plugin_api.panels import pressed
 from zettcode.plugin_api.switch import SWITCH_WIDTH, Rail, draw_switch
 from zettcode.tui import (
-    ARROW_DOWN,
-    ARROW_UP,
-    SEPARATOR,
     AnyEvent,
     Canvas,
     Host,
@@ -33,19 +30,20 @@ from zettcode.tui import (
     MouseAction,
     MouseEvent,
     PasteEvent,
+    Span,
     TextEvent,
     Widget,
 )
 from zettcode.tui.render import Style, blend, display_width, truncate
+from zettcode.tui.widgets.chrome import KeyHint, accent_ink, draw_key_footer, draw_rule
 
 from .search_field import BOX_ROWS, draw_search
 
-#: Rows the page spends on something other than the list: the top margin, the title, the search box, and the two lines
-#: under the list (what the marked plugin does, and the keys).
-CHROME = 2 + BOX_ROWS + 2
+#: Rows above the list in the full layout: the top margin, title, search box, column heading, and the rule under it.
+HEADER_ROWS = 2 + BOX_ROWS + 2
 
-#: The first row of the list, counted from the top of the page: under the title and the search box.
-LIST_TOP = 2 + BOX_ROWS
+#: The first row of the list, counted from the top of the page: under the title, the search box, the heading and rule.
+LIST_TOP = HEADER_ROWS
 
 #: What a row without a switch says in the switch column, when the configuration file holds the switch.
 OFF_IN_CONFIG = "fixed"
@@ -109,26 +107,103 @@ class PluginRow:
     description: str = ""
 
 
+@dataclass(frozen=True, slots=True)
+class _Layout:
+    """Where each part of the page sits, relative to the page's top row.
+
+    One computation answers the questions the renderer, the scrolling and mouse hit-testing all ask — where the
+    list starts, how many rows it shows, and whether the heading, the rules, the description and the keys have a
+    row of their own. Keeping them in one place is what stops two parts drawing on the same row.
+    """
+
+    list_top: int
+    view: int
+    title: int | None = None
+    search: int | None = None
+    heading: int | None = None
+    rule: int | None = None
+    description: int | None = None
+    bottom_rule: int | None = None
+    footer: int | None = None
+
+
+def _layout_for(height: int) -> _Layout:
+    """Return the rows a page ``height`` tall can give each part, without two parts sharing a row."""
+    if height <= 0:
+        return _Layout(0, 0)
+    if height >= LIST_TOP + 2:
+        # Full layout: title, search box, column heading and rule, the list, and the keys at the bottom.
+        list_top = LIST_TOP
+        heading = 2 + BOX_ROWS
+        footer = height - 1
+        description = height - 2 if height - 2 > list_top else None
+        bottom_rule = description - 1 if description is not None and description - 1 > list_top else None
+        end = bottom_rule if bottom_rule is not None else description if description is not None else footer
+        return _Layout(
+            list_top,
+            max(0, end - list_top),
+            title=1,
+            search=2,
+            heading=heading,
+            rule=heading + 1,
+            description=description,
+            bottom_rule=bottom_rule,
+            footer=footer,
+        )
+    if height >= 2 + BOX_ROWS + 2:
+        # Short layout: title and search box stay; the heading and its rule are the first things given up.
+        list_top = 2 + BOX_ROWS
+        footer = height - 1
+        description = height - 2 if height - 2 > list_top else None
+        end = description if description is not None else footer
+        return _Layout(
+            list_top,
+            max(0, end - list_top),
+            title=1,
+            search=2,
+            description=description,
+            footer=footer,
+        )
+    if height >= BOX_ROWS + 2:
+        # Shorter still: the search box starts at the top and the title goes; the list keeps the row under it.
+        list_top = BOX_ROWS
+        footer = height - 1
+        description = height - 2 if height - 2 > list_top else None
+        end = description if description is not None else footer
+        return _Layout(
+            list_top,
+            max(0, end - list_top),
+            search=0,
+            description=description,
+            footer=footer,
+        )
+    # A handful of rows: the list takes what the keys leave, and the keys are kept when there is a row for them.
+    keys_row: int | None = height - 1 if height >= 2 else None
+    end = keys_row if keys_row is not None else height
+    return _Layout(0, max(0, end), footer=keys_row)
+
+
 class PluginsPage(Widget):
     """Choose which plugins the next start does the work of.
 
     Shape::
 
-        Plugins                                                      4 of 6 on
+        Plugins                                                                                      4 of 6 on
 
-          ╭─ Search ────────────────────────────────────────────────────────────╮
-          │ search name, distribution or description                            │
-          ╰─────────────────────────────────────────────────────────────────────╯
-          ▸ 1. skills       ━━━━●  on     skills.enabled    The skills a workspace declares, as @ references
-            2. mcp          ━━━━●  on     mcp.enabled       MCP servers
-            3. todos        ●────  off    harness.todowrite The todo_write tool and the plan it keeps
-            4. monitor      ━━━━●  on     zettcode-monitor  Every model call, exported as HTML
-            5. acme         ●────  off    zettcode-acme     Search results from the acme index
-            6. coding       failed                          could not load: no plugin provides the model
-            7. held         fixed                          zettcode-held
-
-          skills (skills.enabled) loads at the next start
-          type to search · ↑ ↓ plugin · ← → switch · enter apply · esc cancel
+          ╭─ Search ─────────────────────────────────────────────────────────────────────────────────────╮
+          │ search name, distribution or description                                                     │
+          ╰──────────────────────────────────────────────────────────────────────────────────────────────╯
+                  Plugin                 Switch          Writes               About
+          ▸ 1. presenters               ━━━━━━━━━● on    rows.enabled         The rows of the conversation…
+            2. skills                   ━━━━━━━━━● on    skills.enabled       The skills a workspace declares…
+            3. mcp                      ━━━━━━━━━● on    mcp.enabled          MCP servers from the configurati…
+            4. todos                    ●───────── off   harness.todowrite    The todo_write tool and the plan…
+            5. monitor                  ━━━━━━━━━● on    zettcode-monitor     Every model call, exported as HTML
+            6. recap                    ●───────── off   zettcode-recap       A recap of what the session did…
+            7. coding                   failed           zettcode-sdk         could not load: no plugin provides…
+          ──────────────────────────────────────────────────────────────────────────────────────────────
+          presenters: zettcode-presenters (rows.enabled) loads at the next start
+          Type search · ↑ ↓ plugin · ← → switch · Enter apply · Esc cancel
 
     The rows a reader can switch come first, in the order the catalog gave them, and the ones nothing here can move —
     a plugin the configuration file holds, and one the program cannot run without — are after them, so the part of
@@ -142,7 +217,8 @@ class PluginsPage(Widget):
     Typing narrows the list as it goes: every character goes into the search box, Backspace takes one out, and a
     plugin stays only while the query appears, case folded, in the name it calls itself, the distribution it comes
     from, or the one line saying what it adds. A search filters the rows the page already ordered, so the numbers keep
-    their places and an empty box is the whole list again.
+    their places and an empty box is the whole list again. The page opens with the keyboard on the list, so the box
+    shows no caret until the reader types or clicks it; moving through the rows or clicking one hands it back.
 
     After the switch a row says where it writes — the plugin's setting, or its distribution —
     and then, where the page is wide enough for both, what the plugin adds in one line. The two columns are a page
@@ -160,14 +236,32 @@ class PluginsPage(Widget):
         on_cancel: Called when the reader backs out.
     """
 
-    HINT = (
-        f"type to search {SEPARATOR} {ARROW_UP} {ARROW_DOWN} plugin {SEPARATOR} \u2190 \u2192 switch "
-        f"{SEPARATOR} enter apply {SEPARATOR} esc cancel"
+    #: The keys line, longest first: the first candidate that fits the page is drawn.
+    _FOOTER_CANDIDATES: tuple[tuple[KeyHint, ...], ...] = (
+        (
+            ("Type", "search"),
+            ("\u2191 \u2193", "plugin"),
+            ("\u2190 \u2192", "switch"),
+            ("Enter", "apply"),
+            ("Esc", "cancel"),
+        ),
+        (("\u2191 \u2193", "plugin"), ("\u2190 \u2192", "switch"), ("Enter", "apply"), ("Esc", "cancel")),
+        (("Enter", "apply"), ("Esc", "cancel")),
+        (("Esc", "cancel"),),
     )
 
     #: The keys line while a search narrows the list: Escape has the box to clear before it can close the page.
-    SEARCHING = (
-        f"{ARROW_UP} {ARROW_DOWN} plugin {SEPARATOR} \u2190 \u2192 switch {SEPARATOR} enter apply {SEPARATOR} esc clear"
+    _SEARCHING_FOOTER: tuple[tuple[KeyHint, ...], ...] = (
+        (
+            ("Type", "search"),
+            ("\u2191 \u2193", "plugin"),
+            ("\u2190 \u2192", "switch"),
+            ("Enter", "apply"),
+            ("Esc", "clear"),
+        ),
+        (("\u2191 \u2193", "plugin"), ("\u2190 \u2192", "switch"), ("Enter", "apply"), ("Esc", "clear")),
+        (("Enter", "apply"), ("Esc", "clear")),
+        (("Esc", "clear"),),
     )
 
     def __init__(
@@ -191,6 +285,9 @@ class PluginsPage(Widget):
         self.mark = 0
         #: What is in the search box; an empty box is the whole list.
         self._query = ""
+        #: Whether the search box holds the keyboard. The page opens on the list: the first typed character or a
+        #: click on the box gives it the caret, and moving through the rows or clicking one leaves it again.
+        self._box_focused = False
         #: The first visible row of the list.
         self.top = 0
         #: Why the last press did nothing, on the line under the list; cleared by the next move.
@@ -313,13 +410,16 @@ class PluginsPage(Widget):
     def capture_event(self, event: AnyEvent, host: Host) -> bool:
         """Take typing into the search box, and Escape to clear it before the focused widget can hear it."""
         if isinstance(event, TextEvent) and not (event.alt or event.control or event.meta):
+            self._box_focused = True
             self.search(event.text)
             return True
         if isinstance(event, PasteEvent) and not (event.alt or event.control or event.meta):
+            self._box_focused = True
             self.search(" ".join(event.text.split()))
             return True
         if isinstance(event, KeyEvent) and not (event.alt or event.control or event.meta):
             if event.key == "backspace":
+                self._box_focused = True
                 self._set_query(self._query[:-1])
                 return True
             if event.key == "escape" and self._query:
@@ -368,6 +468,7 @@ class PluginsPage(Widget):
                 self.set(name, True)
             case _:
                 return False
+        self._box_focused = False
         return True
 
     def _where(self) -> int:
@@ -377,6 +478,7 @@ class PluginsPage(Widget):
     def _move(self, position: int) -> None:
         """Put the marker on a visible row, round the ends, and take back what the last press said."""
         self.note = None
+        self._box_focused = False
         if self._lines:
             self.mark = self._lines[position % len(self._lines)]
 
@@ -390,9 +492,14 @@ class PluginsPage(Widget):
             return True
         if event.action is not MouseAction.DOWN:
             return False
-        offset = event.y - (self.rect.y + LIST_TOP)
+        layout = self._layout()
+        if layout.search is not None and self._in_search_box(event, layout):
+            self._box_focused = True
+            return True
+        self._box_focused = False
+        offset = event.y - (self.rect.y + layout.list_top)
         index = self.top + offset
-        if not 0 <= offset < self._view() or index >= len(self._lines):
+        if not 0 <= offset < layout.view or index >= len(self._lines):
             return False
         at = self._lines[index]
         row = self.rows[at]
@@ -406,13 +513,41 @@ class PluginsPage(Widget):
             self.mark = at
         return True
 
+    def _layout(self) -> _Layout:
+        """Return where the parts of the page sit for the height it was given."""
+        return _layout_for(self.rect.height)
+
+    def _in_search_box(self, event: MouseEvent, layout: _Layout) -> bool:
+        """Return whether a pointer event falls on the search box drawn at ``layout.search``."""
+        if layout.search is None:
+            return False
+        top = self.rect.y + layout.search
+        return self.rect.x + 2 <= event.x < self.rect.right - 2 and top <= event.y < top + BOX_ROWS
+
+    def _list_top(self) -> int:
+        """Return the row the list starts on, counted from the top of the page."""
+        return self._layout().list_top
+
     def _view(self) -> int:
         """Return how many rows of the list the page has room for."""
-        return max(1, self.rect.height - CHROME)
+        return self._layout().view
 
     def _switch_column(self) -> int:
         """Return the column the first switch cell is in, right after the name column."""
         return self._name_column() + NAME_WIDTH
+
+    def _setting_column(self) -> int:
+        """Return the column the setting or distribution name starts in, after the switch's word."""
+        return self._switch_column() + SWITCH_WIDTH + 1 + WORD_WIDTH + 1
+
+    def _description_column(self) -> int:
+        """Return the column what a plugin adds starts in, after the setting column."""
+        return self._setting_column() + SETTING_WIDTH + COLUMN_GAP
+
+    def _wide(self) -> bool:
+        """Return whether the page has room for the setting column and a description beside it."""
+        right = self.rect.right - 2
+        return right - EDGE - self._setting_column() >= SETTING_WIDTH + COLUMN_GAP + MIN_DESCRIPTION
 
     def _name_column(self) -> int:
         """Return the column the first letter of a name is in: after the marker, the number and the space after it."""
@@ -423,6 +558,9 @@ class PluginsPage(Widget):
         if self.mark not in self._lines:
             return
         view = self._view()
+        if view <= 0:
+            self.top = 0
+            return
         row = self._lines.index(self.mark)
         if row < self.top:
             self.top = row
@@ -431,7 +569,7 @@ class PluginsPage(Widget):
         self.top = max(0, min(self.top, max(0, len(self._lines) - view)))
 
     def render(self, canvas: Canvas) -> None:
-        """Fill the page, then draw the title, the list, what the marked plugin does, and the keys."""
+        """Fill the page, then draw the title, the search box, the heading, the list, the description, and the keys."""
         if self.rect.empty:
             return
         theme = self.theme
@@ -441,56 +579,113 @@ class PluginsPage(Widget):
         room = max(0, self.rect.width - 4)
         muted = Style(foreground=theme.muted, background=surface)
         bold = Style(foreground=theme.text, background=surface, bold=True)
-        canvas.draw_text(x, self.rect.y + 1, "Plugins", bold, max_width=room)
-        on = sum(1 for state in self.shown.values() if state)
-        total = len(self.shown)
-        changes = len(self.changes)
-        suffix = " (not applied)" if changes else ""
-        gap = room - display_width("Plugins") - 2
-        candidates = (
-            [
-                f"{on} of {total} on{suffix}",
-                f"{on} of {total} on",
-                f"{on}/{total}",
-            ]
-            if total
-            else ["nothing here can be switched", "no switch"]
-        )
-        state = next((text for text in candidates if display_width(text) <= gap), "")
-        if state:
-            canvas.draw_text(
-                self.rect.right - 2 - display_width(state),
-                self.rect.y + 1,
-                state,
-                Style(foreground=theme.accent if changes else theme.muted, background=surface, bold=bool(changes)),
+        layout = self._layout()
+        if layout.title is not None:
+            title_y = self.rect.y + layout.title
+            canvas.draw_text(x, title_y, "Plugins", bold, max_width=room)
+            self._draw_state(canvas, title_y, room, surface)
+        if layout.search is not None:
+            draw_search(
+                canvas,
+                theme,
+                x,
+                self.rect.y + layout.search,
+                room,
+                self._query,
+                hint=SEARCH_HINT,
+                active=self._box_focused and self.focused and (self.app is None or self.app.window_focused),
             )
-        draw_search(
-            canvas,
-            theme,
-            x,
-            self.rect.y + 2,
-            room,
-            self._query,
-            hint=SEARCH_HINT,
-            active=self.focused,
-        )
+        if layout.heading is not None:
+            self._draw_headings(canvas, self.rect.y + layout.heading, surface)
+        if layout.rule is not None:
+            draw_rule(canvas, theme, x, self.rect.y + layout.rule, room, background=surface)
         self._reveal()
-        self._draw_list(canvas)
-        if not self.rows:
-            canvas.draw_text(x, self.rect.y + LIST_TOP, "No plugin is loaded.", muted, max_width=room)
-        elif not self._lines:
-            said = truncate(f"No plugin matches \u201c{self._query.strip()}\u201d", room)
-            canvas.draw_text(x, self.rect.y + LIST_TOP, said, muted, max_width=room)
-        elif self.rect.bottom - 2 > self.rect.y + LIST_TOP:
-            # The line under the list has a row of its own below the last visible one; on a page shorter than that
-            # the list keeps the one row it has, rather than what the marked plugin says being written over it.
+        self._draw_list(canvas, layout)
+        if layout.view > 0:
+            list_y = self.rect.y + layout.list_top
+            if not self.rows:
+                canvas.draw_text(x, list_y, "No plugin is loaded.", muted, max_width=room)
+            elif not self._lines:
+                said = truncate(f"No plugin matches \u201c{self._query.strip()}\u201d", room)
+                canvas.draw_text(x, list_y, said, muted, max_width=room)
+        if layout.description is not None and self.rows and self._lines:
             row = self.rows[self.mark]
             head = f"{row.name}:"
             said = f"{head} {self.note or self._description(row)}"
-            canvas.draw_text(x, self.rect.bottom - 2, truncate(said, room), muted, max_width=room)
-            canvas.draw_text(x, self.rect.bottom - 2, head, bold, max_width=min(room, display_width(head)))
-        keys = self.SEARCHING if self._query else self.HINT
-        canvas.draw_text(x, self.rect.bottom - 1, truncate(keys, room), muted, max_width=room)
+            line_style = Style(
+                foreground=theme.warning if self.note else theme.subtle,
+                background=surface,
+            )
+            description_y = self.rect.y + layout.description
+            canvas.draw_text(x, description_y, truncate(said, room), line_style, max_width=room)
+            canvas.draw_text(x, description_y, head, bold, max_width=min(room, display_width(head)))
+        if layout.bottom_rule is not None:
+            draw_rule(canvas, theme, x, self.rect.y + layout.bottom_rule, room, background=surface)
+        if layout.footer is not None:
+            draw_key_footer(
+                canvas,
+                theme,
+                x,
+                self.rect.y + layout.footer,
+                room,
+                self._SEARCHING_FOOTER if self._query else self._FOOTER_CANDIDATES,
+                background=surface,
+            )
+
+    def _draw_state(self, canvas: Canvas, y: int, room: int, surface: str) -> None:
+        """Draw the count of switches on now, and a pill when the switches have not been applied yet."""
+        theme = self.theme
+        on = sum(1 for state in self.shown.values() if state)
+        total = len(self.shown)
+        changes = len(self.changes)
+        gap = room - display_width("Plugins") - 2
+        if total:
+            labels = (f"{on} of {total} on", f"{on}/{total}")
+        else:
+            labels = ("nothing here can be switched", "no switch")
+        right_spans: tuple[Span, ...] = ()
+        if changes:
+            pill = Span(
+                " not applied ",
+                Style(foreground=accent_ink(theme, theme.warning), background=theme.warning, bold=True),
+            )
+            for text in labels:
+                candidate = (Span(f"{text} ", Style(foreground=theme.subtle, background=surface)), pill)
+                width = sum(display_width(span.text) for span in candidate)
+                if width <= gap:
+                    right_spans = candidate
+                    break
+            if not right_spans and display_width(pill.text) <= gap:
+                right_spans = (pill,)
+        else:
+            for text in labels:
+                if display_width(text) <= gap:
+                    right_spans = (Span(text, Style(foreground=theme.muted, background=surface)),)
+                    break
+        if right_spans:
+            width = sum(display_width(span.text) for span in right_spans)
+            canvas.draw_spans(self.rect.right - 2 - width, y, right_spans, max_width=width)
+
+    def _draw_headings(self, canvas: Canvas, y: int, surface: str) -> None:
+        """Draw the column headings over the list, aligned with the columns the rows use."""
+        theme = self.theme
+        style = Style(foreground=theme.muted, background=surface)
+        right = self.rect.right - 2
+        name = self._name_column()
+        if right - EDGE - name >= display_width("Plugin"):
+            canvas.draw_text(name, y, "Plugin", style, max_width=NAME_WIDTH)
+        switch = self._switch_column()
+        if right - EDGE - switch >= display_width("Switch"):
+            canvas.draw_text(switch, y, "Switch", style, max_width=SWITCH_WIDTH)
+        setting = self._setting_column()
+        setting_room = right - EDGE - setting
+        if setting_room >= MIN_DESCRIPTION:
+            canvas.draw_text(setting, y, "Writes", style, max_width=setting_room)
+        if self._wide():
+            description = self._description_column()
+            description_room = right - EDGE - description
+            if description_room >= display_width("About"):
+                canvas.draw_text(description, y, "About", style, max_width=description_room)
 
     def _description(self, row: PluginRow) -> str:
         """Return what the marked plugin does at the next start, or why it is not the reader's to switch."""
@@ -511,42 +706,48 @@ class PluginsPage(Widget):
             return row.note
         return "it could not load, so there is no switch to move" if row.failure else row.why
 
-    def _draw_list(self, canvas: Canvas) -> None:
-        """Draw the visible rows: each plugin with its switch."""
+    def _draw_list(self, canvas: Canvas, layout: _Layout) -> None:
+        """Draw the visible rows: each plugin with its switch, banding the marked row."""
         theme = self.theme
         surface = theme.surface_alt
         x = self.rect.x + 2
         right = self.rect.right - 2
-        view = self._view()
-        groove = blend(theme.muted, surface, 0.55)
+        list_top = layout.list_top
+        view = layout.view
         now = self._now()
+        wide = self._wide()
+        setting_column = self._setting_column()
+        description_column = self._description_column()
         for offset in range(view):
             index = self.top + offset
             if index >= len(self._lines):
                 break
-            y = self.rect.y + LIST_TOP + offset
+            y = self.rect.y + list_top + offset
             at = self._lines[index]
             row = self.rows[at]
             rail = self.switches.get(row.origin) if row.switchable else None
             on = rail.position(now) if rail is not None else float(row.enabled)
             marked = at == self.mark
+            band = theme.selection if marked else surface
+            groove = blend(theme.muted, band, 0.55)
             if marked:
-                canvas.draw_text(x, y, "\u25b8", Style(foreground=theme.accent, background=surface, bold=True))
-            lit = theme.text if marked or on >= 0.5 else blend(theme.muted, surface, 0.25)
+                canvas.fill(x, y, max(0, right - x), 1, Style(background=band))
+                canvas.draw_text(x, y, "\u25b8", Style(foreground=theme.accent_bright, background=band, bold=True))
+            lit = theme.text if marked or on >= 0.5 else blend(theme.muted, band, 0.25)
             # The number is the plugin's place in the whole list, not in what the query leaves: a search narrows the
             # rows but does not renumber them, so the number a reader saw before typing still names the same plugin.
             canvas.draw_text(
                 x + 2,
                 y,
                 f"{at + 1:>{self.digits}}.",
-                Style(foreground=theme.muted, background=surface, bold=marked),
+                Style(foreground=theme.muted, background=band, bold=marked),
                 max_width=self.digits + 1,
             )
             canvas.draw_text(
                 self._name_column(),
                 y,
                 truncate(row.name, NAME_WIDTH),
-                Style(foreground=lit, background=surface, bold=marked),
+                Style(foreground=lit, background=band, bold=marked),
                 max_width=NAME_WIDTH,
             )
             switch = self._switch_column()
@@ -562,37 +763,38 @@ class PluginsPage(Widget):
                     switch,
                     y,
                     truncate(text, SWITCH_WIDTH + 1 + WORD_WIDTH),
-                    Style(foreground=colour, background=surface),
+                    Style(foreground=colour, background=band),
+                    max_width=SWITCH_WIDTH + 1 + WORD_WIDTH,
                 )
             else:
-                draw_switch(canvas, theme, y, switch, on, groove)
+                draw_switch(canvas, theme, y, switch, on, groove, background=band)
                 canvas.draw_text(
                     word_at,
                     y,
                     "on" if rail.selected else "off",
                     Style(
-                        foreground=theme.accent if rail.selected else blend(theme.muted, surface, 0.25),
-                        background=surface,
+                        foreground=theme.accent if rail.selected else blend(theme.muted, band, 0.25),
+                        background=band,
                     ),
+                    max_width=WORD_WIDTH,
                 )
-            start = word_at + WORD_WIDTH + 1
-            room = right - EDGE - start
-            if room >= SETTING_WIDTH + COLUMN_GAP + MIN_DESCRIPTION:
+            room = right - EDGE - setting_column
+            if wide and room >= SETTING_WIDTH + COLUMN_GAP + MIN_DESCRIPTION:
                 # Wide enough for both columns: where the switch writes (or which distribution it came from), then
                 # what the plugin does. The setting is the footnote, so it is the dimmer of the two. A row nothing
                 # writes from — a compiled-in plugin that failed, whose setting never loaded — has no second column
                 # to line up with, so what it has to say starts where the first one would have.
                 setting = row.setting or row.origin
-                said_at = start
+                said_at = setting_column
                 if setting:
                     canvas.draw_text(
-                        start,
+                        setting_column,
                         y,
                         truncate(setting, SETTING_WIDTH),
-                        Style(foreground=blend(theme.muted, surface, 0.35), background=surface),
+                        Style(foreground=blend(theme.muted, band, 0.35), background=band),
                         max_width=SETTING_WIDTH,
                     )
-                    said_at = start + SETTING_WIDTH + COLUMN_GAP
+                    said_at = description_column
                 said = f"could not load: {row.failure}" if row.failure else row.description
                 said_room = right - EDGE - said_at
                 if said and said_room > 0:
@@ -600,7 +802,7 @@ class PluginsPage(Widget):
                         said_at,
                         y,
                         truncate(said, said_room),
-                        Style(foreground=theme.muted if not row.failure else theme.error, background=surface),
+                        Style(foreground=theme.error if row.failure else theme.muted, background=band),
                         max_width=said_room,
                     )
                 continue
@@ -608,12 +810,16 @@ class PluginsPage(Widget):
                 if row.failure:
                     text, colour = f"could not load: {row.failure}", theme.error
                 else:
-                    text, colour = row.setting or row.origin, blend(theme.muted, surface, 0.35)
+                    text, colour = row.setting or row.origin, blend(theme.muted, band, 0.35)
                 canvas.draw_text(
-                    start, y, truncate(text, room), Style(foreground=colour, background=surface), max_width=room
+                    setting_column,
+                    y,
+                    truncate(text, room),
+                    Style(foreground=colour, background=band),
+                    max_width=room,
                 )
         edge = Style(foreground=theme.muted, background=surface)
         if self.top > 0:
-            canvas.draw_text(self.rect.right - 1, self.rect.y + LIST_TOP, "\u25b2", edge)
+            canvas.draw_text(self.rect.right - 1, self.rect.y + list_top, "\u25b2", edge)
         if self.top + view < len(self._lines):
-            canvas.draw_text(self.rect.right - 1, self.rect.y + LIST_TOP + view - 1, "\u25bc", edge)
+            canvas.draw_text(self.rect.right - 1, self.rect.y + list_top + view - 1, "\u25bc", edge)

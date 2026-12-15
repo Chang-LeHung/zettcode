@@ -61,7 +61,16 @@ class Rail:
         return False
 
 
-def draw_switch(canvas: Canvas, theme: Theme, y: int, x: int, position: float, groove: str) -> None:
+def draw_switch(
+    canvas: Canvas,
+    theme: Theme,
+    y: int,
+    x: int,
+    position: float,
+    groove: str,
+    *,
+    background: str | None = None,
+) -> None:
     """Draw a switch as a short thin rail: lit up to the knob when on, the knob at the start of a groove when off.
 
     It is the rail every panel uses, drawn the same way, with its round knob. The position is the clock's, so a slow
@@ -69,13 +78,15 @@ def draw_switch(canvas: Canvas, theme: Theme, y: int, x: int, position: float, g
 
     Args:
         canvas: Where to draw.
-        theme: The palette; the rail is drawn on its raised surface.
+        theme: The palette; the rail is drawn on its raised surface unless ``background`` names another.
         y: The row.
         x: The column of the rail's first cell.
         position: Where the knob is, from 0 (off) to 1 (on); a fraction while it travels.
-        groove: The colour of the empty stretch.
+        groove: The colour of the empty stretch. The caller blends it against the same surface it draws the rail
+            on, so a switch on a selected row keeps the band's colour instead of showing the raised surface.
+        background: Surface the row is painted on, when it is not the raised surface — a selected row's band.
     """
-    surface = theme.surface_alt
+    surface = background if background is not None else theme.surface_alt
     knob = round(max(0.0, min(1.0, position)) * (SWITCH_WIDTH - 1))
     lit = blend(blend(theme.muted, surface, 0.25), theme.accent, position)
     for cell in range(SWITCH_WIDTH):
