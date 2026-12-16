@@ -804,7 +804,8 @@ def test_a_message_that_is_not_text_is_an_empty_one_and_does_not_break_the_row()
     transcript.start_tool("c", "send_message", {"to": "work", "message": 12})
     transcript.complete_tool("c", "Delivered.", wait=False)
 
-    assert _plain(render_entry(transcript.entries[0], 60, DARK, 0))[-1].strip() == "\u2192 Delivered."
+    rows = _plain(render_entry(transcript.entries[0], 60, DARK, 0))
+    assert any(row.strip().startswith("\u2192 Delivered.") for row in rows)
 
 
 def test_a_running_send_shows_only_its_heading():
@@ -824,12 +825,15 @@ def test_a_sent_message_is_folded_to_a_few_lines_and_expands_to_all_of_them():
     assert "▸" in folded[1] and "line 0" in "".join(folded) and "line 4" in "".join(folded)
     assert "line 5" not in "".join(folded)
     assert any("25 more rows" in row for row in folded)
-    assert folded[-1].strip().startswith("\u2192 Delivered to work"), "the answer is told from the message by an arrow"
+    assert any(row.strip().startswith("\u2192 Delivered to work") for row in folded), (
+        "the answer is told from the message by an arrow"
+    )
 
     assert transcript.toggle(entry.id) is True
     opened = _plain(render_entry(entry, 60, DARK, 0))
     assert "▾" in opened[1] and "line 29" in "".join(opened)
     assert not any("more rows" in row for row in opened)
+    assert "Follow in /hub \u2192 Sessions or Subagents" in "".join(opened)
 
     assert transcript.toggle(entry.id) is True
     assert _plain(render_entry(entry, 60, DARK, 0)) == folded
@@ -863,15 +867,61 @@ def test_a_failed_send_is_drawn_in_the_error_colour_with_its_reason_in_the_same_
 
     assert DARK.error in colours and DARK.tools.message not in colours
     assert lines[-1].spans[0].style.foreground == DARK.error
+    assert "Follow in /hub" not in "".join(_plain(lines))
 
 
 def test_a_delivered_send_is_in_the_message_colour_and_its_outcome_muted():
     transcript, entry = _sent("hi")
 
-    lines = render_entry(entry, 60, DARK, 0)
+    lines = render_entry(entry, 160, DARK, 0)
 
     assert lines[1].spans[1].style.foreground == DARK.tools.message
+    outcome = next(line for line in lines if line.text.strip().startswith("\u2192"))
+    assert outcome.spans[0].style.foreground == DARK.muted
+
+
+def test_a_delivered_message_says_to_follow_it_in_the_hub():
+    transcript, entry = _sent("hi")
+
+    lines = render_entry(entry, 160, DARK, 0)
+
+    outcome = next(line for line in lines if line.text.strip().startswith("\u2192 Delivered to work"))
+    assert "Follow in /hub \u2192 Sessions or Subagents" in outcome.text
+    hint = next(span for span in outcome.spans if "Follow in /hub" in span.text)
+    assert hint.style.foreground == DARK.muted
+
+
+def test_a_narrow_delivered_message_puts_the_hub_hint_on_its_own_row():
+    transcript, entry = _sent("hi")
+
+    lines = render_entry(entry, 60, DARK, 0)
+    rows = _plain(lines)
+
+    assert max(display_width(row) for row in rows) <= 60
+    assert rows[-1].strip() == "Follow in /hub \u2192 Sessions or Subagents"
     assert lines[-1].spans[0].style.foreground == DARK.muted
+    outcome = next(row for row in rows if row.strip().startswith("\u2192"))
+    assert "Follow in /hub" not in outcome
+
+
+@pytest.mark.parametrize("width", [20, 30, 40, 60])
+def test_a_sent_message_keeps_its_hub_hint_inside_narrow_widths(width):
+    transcript, entry = _sent("hi")
+
+    lines = render_entry(entry, width, DARK, 0)
+    rows = _plain(lines)
+
+    assert max(display_width(row) for row in rows) <= width
+    assert rows[-1].strip().startswith("Follow in /hub")
+    assert lines[-1].spans[0].style.foreground == DARK.muted
+
+
+def test_a_completed_send_without_a_recipient_gets_no_hub_hint():
+    transcript, entry = _sent("hi", to="")
+
+    rows = _plain(render_entry(entry, 120, DARK, 0))
+
+    assert "Follow in /hub" not in "".join(rows)
 
 
 def test_the_text_of_a_sent_message_cannot_move_the_cursor_or_retitle_the_window():
@@ -886,7 +936,8 @@ def test_the_text_of_a_sent_message_cannot_move_the_cursor_or_retitle_the_window
 def test_a_sent_message_with_nothing_to_say_still_shows_how_it_ended():
     transcript, entry = _sent("", output="Delivered.")
 
-    assert entry.foldable and _plain(render_entry(entry, 60, DARK, 0))[-1].strip() == "\u2192 Delivered."
+    rows = _plain(render_entry(entry, 60, DARK, 0))
+    assert entry.foldable and any(row.strip().startswith("\u2192 Delivered.") for row in rows)
     assert transcript.toggle(entry.id) is True
 
 
@@ -912,7 +963,9 @@ def test_a_message_with_no_answer_yet_recorded_is_still_something_to_expand():
     transcript, entry = _sent("sent but the tool said nothing", output="")
 
     assert entry.foldable and transcript.toggle(entry.id) is True
-    assert "sent but the tool said nothing" in "".join(_plain(render_entry(entry, 60, DARK, 0)))
+    rows = _plain(render_entry(entry, 60, DARK, 0))
+    assert "sent but the tool said nothing" in "".join(rows)
+    assert rows[-1].strip() == "Follow in /hub \u2192 Sessions or Subagents"
 
 
 def test_an_enormous_message_is_kept_bounded_like_any_tool_output():
@@ -1017,6 +1070,9 @@ def test_a_message_to_a_group_is_titled_by_the_group_and_keeps_it():
     (entry,) = transcript.entries
 
     assert entry.title == "Message to group #Review" and entry.group == "Review" and entry.to == ""
+    rendered = "".join(_plain(render_entry(entry, 60, DARK, 0)))
+    assert "Delivered to #review: bob." in rendered
+    assert "Follow in /hub" not in rendered
 
 
 def test_the_history_and_group_tools_have_rows_that_say_what_they_do():

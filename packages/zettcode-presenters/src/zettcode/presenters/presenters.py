@@ -632,13 +632,20 @@ class NamedToolPresenter(ToolPresenter[T]):
         return self
 
 
+#: Where a successful one-to-one message is followed. Sessions lists every live broker peer; Subagents lists this
+#: session's explicitly linked daemon records, where ``h`` opens the selected row's transcript.
+MESSAGE_FOLLOW_HINT = "Follow in /hub \u2192 Sessions or Subagents"
+
+
 class SessionMessagePresenter(NamedToolPresenter[MessageEntry]):
     """A message the agent sent to another session: what it said, then how it ended.
 
     Folded, the row shows the first lines of the message and the one-line outcome; expanded, every
     line of the message. The message comes first because it is the substance of the call; the outcome
     (``Delivered to work …``, or why it was not) is a line of its own underneath, in the colour of the
-    result — muted when it went, the error colour when it did not.
+    result — muted when it went, the error colour when it did not. A successful one-to-one send also
+    carries where to follow it, after the outcome when that row has room and on a quiet row under it
+    when it does not; a send with no outcome line puts the quiet hint row after the message.
     """
 
     names = frozenset({"send_message"})
@@ -668,6 +675,16 @@ class SessionMessagePresenter(NamedToolPresenter[MessageEntry]):
                 lines.append(TextLine((Span(f"{lead}{row}", ended),)))
             if more and not entry.expanded:
                 lines[-1] = TextLine((Span(f"{lines[-1].text} {ELLIPSIS}", ended),))
+        if entry.group or not entry.to or entry.status is not EntryStatus.COMPLETED:
+            return lines
+        hint = Style(foreground=theme.muted)
+        if entry.text:
+            suffix = f" {SEPARATOR} {MESSAGE_FOLLOW_HINT}"
+            used = max(0, display_width(lines[-1].text) - (CONTENT_INDENT + 2))
+            if used + display_width(suffix) <= max(1, inner - 2):
+                lines[-1] = TextLine((*lines[-1].spans, Span(suffix, hint)))
+                return lines
+        lines.append(TextLine((Span(f"{' ' * (CONTENT_INDENT * 2)}{truncate(MESSAGE_FOLLOW_HINT, inner)}", hint),)))
         return lines
 
 
