@@ -13,8 +13,9 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING, Literal
 
-#: The animation token the effort gauge registers: one token, held for its second
-#: and released when the gauge is over, so the frame loop goes back to sleep.
+#: The animation token the effort gauge registers: one token, held while the gauge
+#: or its show runs and released when it is over, so the frame loop can sleep unless
+#: another animation still holds it.
 EFFORT_TOKEN = "effort"
 
 #: How long a flash stays in the row above the composer: long enough to read a
@@ -391,7 +392,7 @@ class ShellState:
         return name
 
     def start_effort_animation(self, previous: str, current: str) -> None:
-        """Animate the effort slot of the header for a second."""
+        """Animate the effort slot of the header for a few seconds."""
 
     def _effort_gauge(self) -> EffortFrame | ShimmerFrame | None:
         """Return the effort gauge for this paint, or None when the switch is over."""

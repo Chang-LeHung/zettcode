@@ -341,8 +341,7 @@ class ModelCommands(TuiPlugin):
         from zettcode.app.ui.widgets import EFFORT_ROWS, EffortPage, bottom_panel
 
         def select(level: str) -> None:
-            # The page goes first: the header's gauge is for a reader looking at the header, and it is skipped
-            # while a command holds the shell busy.
+            # The page goes first so the header's gauge is visible to the reader while it plays.
             host.close_page()
             try:
                 host.change_effort(level)

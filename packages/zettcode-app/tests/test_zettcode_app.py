@@ -37,6 +37,7 @@ from zettcode.app import Transcript, TranscriptSource, TranscriptView, ZettCodeA
 from zettcode.app.agent.agent import TerminalAgent
 from zettcode.app.agent.conversation.effort_gauge import EFFORT_SECONDS
 from zettcode.app.agent.conversation.projection import TranscriptProjector
+from zettcode.app.agent.conversation.shimmer import shimmer_seconds, shimmer_width
 from zettcode.app.plugins import (
     HOST_LINK,
     HostLink,
@@ -3129,39 +3130,184 @@ def test_reduced_motion_asks_for_no_gauge(monkeypatch):
     assert "ultra" in app._header_right().text, "the level still changes"
 
 
-async def test_a_running_request_owns_the_motion(monkeypatch):
-    """One row owns the motion: a switch mid-request leaves the gauge alone.
+def test_reduced_motion_ends_a_running_gauge_and_releases_its_token(monkeypatch):
+    """A switch under reduced motion clears an animation that was already running."""
+    app = build_app()
+    harness = _harness(app)
+    harness.render()
+    clock = [1_000.0]
+    monkeypatch.setattr(app_module, "monotonic", lambda: clock[0])
+    app.change_effort("xhigh")
+    assert app._effort_animation is not None and "effort" in app.app.scheduler.animations
 
-    The waiting row is already moving there, and a second moving thing competes
-    for the eye — the switch is recorded in the transcript regardless.
+    app.app.reduced_motion = True
+    app.change_effort("high")
+
+    assert app._effort_animation is None
+    assert "effort" not in app.app.scheduler.animations, "no token is left holding the frame loop"
+    assert app._header_right().text.strip() == "gpt-5-mini \u00b7 high"
+
+
+async def test_a_running_request_and_an_effort_switch_animate_together(monkeypatch):
+    """A switch mid-request plays beside the waiting row, and the tick loop settles it.
+
+    The waiting row and the header's gauge hold separate frame-loop tokens and
+    are painted in the same frame, so the reader sees the change they just made
+    while the answer is still coming. The real tick path settles the gauge while
+    the request stays busy, leaving the waiting row's token alone.
     """
     app = build_app(block=True)
     harness = _harness(app)
+    clock = [1_000.0]
+    monkeypatch.setattr(app_module, "monotonic", lambda: clock[0])
+    app.transcript.clock = lambda: clock[0]
+    harness.render()
     harness.write("a question")
     harness.press("enter")
     await asyncio.sleep(0)
     assert app.busy is True
-    monkeypatch.setattr(app_module, "monotonic", lambda: 1_000.0)
+    before_frame = app.transcript.frame
 
-    app.change_effort("ultra")
+    app.change_effort("high")
 
+    assert app._effort_animation is not None
+    assert {"activity", "effort"} <= set(app.app.scheduler.animations)
+
+    clock[0] += EFFORT_SECONDS * 0.4
+    frame = harness.render().text
+    assert "Processing" in frame, "the waiting row is still painted"
+    assert "\u2501" in frame or "\u2578" in frame, "and the gauge is painted in the same frame"
+    assert app.transcript.frame != before_frame, "the waiting row advanced through the tick loop"
+
+    clock[0] += EFFORT_SECONDS
+    after = harness.render().text
+    assert app.busy is True, "the turn is still running"
     assert app._effort_animation is None
     assert "effort" not in app.app.scheduler.animations
-    assert "ultra" in app._header_right().text
+    assert "activity" in app.app.scheduler.animations, "the waiting row's animation is untouched"
+    assert "Processing" in after, "the waiting row keeps painting"
+    assert "\u2501" not in app._header_right().text, "and the header is at rest"
+
     app.task.cancel()
     await app.task
 
 
-async def test_the_effort_command_sets_the_level_the_next_request_carries():
+async def test_a_request_started_mid_effort_animation_keeps_both_moving(monkeypatch):
+    """Starting a turn while the gauge runs registers activity without stealing effort."""
+    app = build_app(block=True)
+    harness = _harness(app)
+    clock = [1_000.0]
+    monkeypatch.setattr(app_module, "monotonic", lambda: clock[0])
+    app.transcript.clock = lambda: clock[0]
+    harness.render()
+
+    app.change_effort("high")
+    assert app._effort_animation is not None and "effort" in app.app.scheduler.animations
+
+    harness.write("a question")
+    harness.press("enter")
+    await asyncio.sleep(0)
+
+    assert app.busy is True
+    assert {"activity", "effort"} <= set(app.app.scheduler.animations)
+    before_frame = app.transcript.frame
+    clock[0] += EFFORT_SECONDS * 0.4
+    frame = harness.render().text
+    assert "Processing" in frame and ("\u2501" in frame or "\u2578" in frame)
+    assert app.transcript.frame != before_frame
+
+    clock[0] += EFFORT_SECONDS
+    harness.render()
+    assert app._effort_animation is None
+    assert "effort" not in app.app.scheduler.animations
+    assert "activity" in app.app.scheduler.animations
+
+    app.task.cancel()
+    await app.task
+
+
+async def test_a_request_ending_keeps_a_running_effort_animation_until_it_settles(monkeypatch):
+    """A turn ending takes its own token; the header's gauge finishes on its timer."""
+    app = build_app(block=True)
+    harness = _harness(app)
+    clock = [1_000.0]
+    monkeypatch.setattr(app_module, "monotonic", lambda: clock[0])
+    app.transcript.clock = lambda: clock[0]
+    harness.render()
+    harness.write("a question")
+    harness.press("enter")
+    await asyncio.sleep(0)
+    app.change_effort("high")
+    assert {"activity", "effort"} <= set(app.app.scheduler.animations)
+
+    await _stop(app)
+
+    assert app.busy is False
+    assert app._effort_animation is not None
+    assert "activity" not in app.app.scheduler.animations
+    assert "effort" in app.app.scheduler.animations, "the gauge finishes on its own clock"
+
+    clock[0] += EFFORT_SECONDS
+    harness.render()
+
+    assert app._effort_animation is None
+    assert "effort" not in app.app.scheduler.animations
+    assert "\u2501" not in app._header_right().text
+
+
+async def test_ultra_breathe_waits_for_the_show_and_the_request_to_end(monkeypatch):
+    """The resting ultra shimmer starts only after busy is false and the switch has settled."""
+    app = build_app(block=True)
+    harness = _harness(app)
+    clock = [1_000.0]
+    monkeypatch.setattr(app_module, "monotonic", lambda: clock[0])
+    app.app.clock = lambda: clock[0]
+    app.transcript.clock = lambda: clock[0]
+    harness.render()
+    harness.write("a question")
+    harness.press("enter")
+    await asyncio.sleep(0)
+
+    app.change_effort("ultra")
+    assert app._effort_animation is not None
+    assert app.root._breathe_timer is None, "the show already holds the motion"
+
+    await _stop(app)
+    assert app.busy is False
+    assert app._effort_animation is not None
+    assert app.root._breathe_timer is None, "and it does not breathe while the show is still running"
+
+    model = app.model
+    assert model is not None
+    lead = display_width(model.name) + len(f" {SEPARATOR} ")
+    reach = max(app.app.width, shimmer_width(lead, len(app.client.efforts), "ultra"))
+    clock[0] += shimmer_seconds("ultra", reach)
+    harness.render()
+
+    assert app._effort_animation is None
+    assert app.root._breathe_timer is not None, "once both are over, the resting label breathes"
+    app.root.on_unmount()
+
+
+async def test_the_effort_command_sets_the_level_the_next_request_carries(monkeypatch):
     app = build_app()
     harness = _harness(app)
+    clock = [1_000.0]
+    monkeypatch.setattr(app_module, "monotonic", lambda: clock[0])
 
     harness.write("/effort XHIGH")
     harness.press("enter")
     await asyncio.wait_for(app.task, 2.0)
 
     assert app.agent.effort == "xhigh"
-    assert app._header_right().text.strip() == "gpt-5-mini \u00b7 xhigh"  # the header carries it
+    assert app._effort_animation is not None, "the typed command plays the gauge too"
+    header = app._header_right().text
+    assert header.count("\u2501") + header.count("\u2578") >= 1, header
+    assert header.strip().endswith("xhigh"), "the header carries it"
+    clock[0] += EFFORT_SECONDS
+    app.settle_effort_animation()
+    assert app._effort_animation is None and "effort" not in app.app.scheduler.animations
+    assert app._header_right().text.strip() == "gpt-5-mini \u00b7 xhigh"
 
     harness.write("go")
     harness.press("enter")
@@ -3175,16 +3321,29 @@ async def test_the_effort_command_sets_the_level_the_next_request_carries():
     assert app.agent.effort == "xhigh"  # a refused level leaves the current one alone
 
 
-async def test_the_top_effort_levels_are_offered_and_sent():
+async def test_the_top_effort_levels_are_offered_and_sent(monkeypatch):
     """The runtime's ladder ends at max and ultra; both must reach the request."""
     app = build_app()
     harness = _harness(app)
+    clock = [1_000.0]
+    monkeypatch.setattr(app_module, "monotonic", lambda: clock[0])
 
     harness.write("/effort ULTRA")
     harness.press("enter")
     await asyncio.wait_for(app.task, 2.0)
 
     assert app.agent.effort == "ultra"
+    assert app._effort_animation is not None, "the typed command plays the show too"
+    header = app._header_right().text
+    assert "\u2500" in header or "\u2501" in header, header
+    assert header.strip().endswith("ultra")
+    model = app.model
+    assert model is not None
+    lead = display_width(model.name) + len(f" {SEPARATOR} ")
+    reach = max(app.app.width, shimmer_width(lead, len(app.client.efforts), "ultra"))
+    clock[0] += shimmer_seconds("ultra", reach)
+    app.settle_effort_animation()
+    assert app._effort_animation is None and "effort" not in app.app.scheduler.animations
     assert app._header_right().text.strip() == "gpt-5-mini \u00b7 ultra"
 
     harness.write("go")
@@ -11763,17 +11922,31 @@ async def test_title_names_the_session_while_the_request_runs():
     await _stop(app)
 
 
-async def test_effort_changes_while_the_request_runs_and_is_announced_without_an_animation():
+async def test_effort_changes_while_the_request_runs_and_animates_beside_the_waiting_row(monkeypatch):
     app = build_app(block=True)
     harness = _harness(app)
+    clock = [1_000.0]
+    monkeypatch.setattr(app_module, "monotonic", lambda: clock[0])
+    app.transcript.clock = lambda: clock[0]
+    harness.render()
     await _start_a_request(harness)
     before = app.agent.effort
 
     await _typed_while_running(app, harness, "/effort high")
 
     assert app.agent.effort == "high" != before
-    assert app._effort_animation is None, "the waiting row owns the motion"
+    assert app._effort_animation is not None, "the header's gauge plays beside the waiting row"
+    assert "effort" in app.app.scheduler.animations
+    assert "activity" in app.app.scheduler.animations, "the waiting row keeps its own motion"
+    before_frame = app.transcript.frame
+    clock[0] += 0.5
+    frame = harness.render().text
+    assert "Processing" in frame and ("\u2501" in frame or "\u2578" in frame)
+    assert app.transcript.frame != before_frame, "the waiting row advanced through the tick loop"
     assert any("high" in row for row in _rows(app))
+    clock[0] += EFFORT_SECONDS
+    harness.render()
+    assert app._effort_animation is None and "effort" not in app.app.scheduler.animations
     await _stop(app)
 
 
