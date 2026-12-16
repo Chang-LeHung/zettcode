@@ -487,6 +487,7 @@ class Client:
         self._closed = False
         self._work_started_at: float | None = None
         self._stream: RunStream | None = None
+        self._side_run: RunStream | None = None
         self._handles: dict[str, Session] = {}
         self._switching = asyncio.Lock()
         self._messenger: Messenger | None = None
@@ -605,6 +606,7 @@ class Client:
         client = cls.__new__(cls)
         client._closed = False
         client._stream = None
+        client._side_run = None
         client._handles = {}
         client._switching = asyncio.Lock()
         # The plugin built the line and provides it by name; a client over an agent the front end built has no
@@ -703,12 +705,19 @@ class Client:
                 await stream.aclose()
         finally:
             try:
-                await self._agent.runtime.aclose()
+                if self._side_run is not None:
+                    await self._side_run.aclose()
             finally:
-                try:
-                    self._agent.runtime.session_locks.release()
-                finally:
-                    self._unregister()
+                await self._close_runtime()
+
+    async def _close_runtime(self) -> None:
+        try:
+            await self._agent.runtime.aclose()
+        finally:
+            try:
+                self._agent.runtime.session_locks.release()
+            finally:
+                self._unregister()
 
     def _check_open(self) -> None:
         if self._closed:
@@ -744,6 +753,18 @@ class Client:
             self._stream = None
             self._describe(busy=False)
             self._stream_mark("end")
+
+    def _check_side_free(self) -> None:
+        if self._side_run is not None:
+            raise SessionBusyError("A side question is already in progress on this client")
+
+    def _claim_side(self, stream: RunStream) -> None:
+        self._check_side_free()
+        self._side_run = stream
+
+    def _release_side(self, stream: RunStream) -> None:
+        if self._side_run is stream:
+            self._side_run = None
 
     # -- sessions --
     @property

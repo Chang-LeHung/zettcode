@@ -318,6 +318,7 @@ async with zc.Client(".") as client:
 | `prompt`, `stream`, `run` | methods | [Run a prompt](./running). |
 | `ask(question)` | async | A side question that adds nothing to the conversation. |
 | `ask_stream(question)` | sync | The same side question, returned as a stream so the answer can be shown as it is written. |
+| `side_stream(question)` | sync | Ask beside a running turn using saved history, without saving the exchange. |
 | `steer(message)` | sync | Send a message to the request in progress. |
 | `history(full=False)` | async | The messages the model works with; the whole conversation with `full=True`. |
 | `rename(title)`, `name_it()` | async | Give it a name. |

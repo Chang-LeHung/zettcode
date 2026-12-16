@@ -207,7 +207,7 @@ class CommandHost(ABC):
         """Carry on the request that was interrupted."""
 
     @abstractmethod
-    async def run_side_question(self, question: str) -> None:
+    async def run_side_question(self, question: str, *, draft: str | None = None) -> None:
         """Answer a question that is kept out of the conversation."""
 
     @abstractmethod
@@ -272,6 +272,8 @@ class CommandContext:
     argument: str
     ui: CommandUi
     host: CommandHost | None = None
+    #: The submitted line, when the terminal is dispatching a typed command.
+    draft: str | None = None
 
     def require_host(self) -> CommandHost:
         """Return the shell, or raise ``RuntimeError`` when the command was run without one."""
@@ -324,8 +326,9 @@ class CommandResult:
         run: The rest of a result, when the command has not finished. The shell opens the pinned row with
             ``intro``, awaits this, and shows what it returned; Ctrl-C, Escape, sending the next line, and Enter on an
             empty draft stop it — a command that is working does not hold the composer. A command returns
-            this instead of awaiting the slow part itself, so the reader sees it working. The other fields of
-            *this* result are then names to the wind: only what ``run`` answers is applied.
+            this instead of awaiting the slow part itself, so the reader sees it working. When dispatched in the
+            background, ``intro`` is a brief status message instead of a pinned row, and Ctrl-C stops the work when
+            no foreground request or side answer takes priority. In either case, only what ``run`` answers is applied.
     """
 
     message: str = ""
@@ -390,6 +393,8 @@ class Command:
     preview: Callable[[str | None], None] | None = None
     #: A side-effect-free synchronous builder required by the ``"prompt"`` busy policy.
     build_prompt: Callable[[CommandContext], TurnCommandResult] | None = None
+    #: Run without the foreground slot even when idle or another command is working.
+    background: bool = False
 
     def busy_policy(self, argument: str) -> BusyPolicy:
         """Resolve the policy for the argument that will be handed to the handler."""

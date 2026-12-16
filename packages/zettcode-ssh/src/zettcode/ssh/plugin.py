@@ -27,6 +27,7 @@ from zettcode.plugin_api import (
     Plugin,
     PluginContext,
     ShellPolicy,
+    is_side_run,
 )
 
 from .tools import ALL, READING, descriptor, tool_name
@@ -108,6 +109,8 @@ class RemoteTools(AgentExtension):
         return offered
 
     async def on_tool(self, context: AgentRunContext) -> None:
+        if is_side_run(context):
+            return
         missing = sorted(
             name for name in (tool_name(operation) for operation in self._offered(context)) if name in context.tools
         )
@@ -122,7 +125,10 @@ class RemoteTools(AgentExtension):
             context.register_tool(self.tool(operation))
 
     async def on_state(self, context: AgentRunContext) -> None:
-        # The offered set is what the request actually carries: a text-only model has no ssh__read to be told about.
+        if is_side_run(context):
+            return
+        # A text-only model has no ssh__read to be told about.
+        offered = self._offered(context)
         unavailable: list[str] = []
         if self.policy.level != "full":
             unavailable.append(f"Remote SSH tools require permission full (current: {self.policy.level}).")
@@ -136,7 +142,7 @@ class RemoteTools(AgentExtension):
             + " ".join(unavailable)
             + " Do not substitute local tools for remote actions. Ask the user to resolve this before proceeding."
             if unavailable
-            else self.instructions(self._offered(context))
+            else self.instructions(offered)
         )
         context.add_message(SystemMessage(content=content))
 

@@ -43,6 +43,7 @@ class KeysMixin(ShellState):
         self.app.commands.add("complete_next", self._complete_next)
         self.app.commands.add("complete_previous", self._complete_previous)
         self.app.commands.add("interrupt_run", self._interrupt_run)
+        self.app.commands.add("dismiss_side_answer", self._dismiss_side_answer)
         self.app.commands.add("complete_accept", self._complete_accept)
         self.app.commands.add("complete_run", self._complete_run)
         self.app.commands.add("stop_working_command", self._stop_working_command)
@@ -95,6 +96,7 @@ class KeysMixin(ShellState):
         # request stopped should not have to remember that Ctrl-C is the key for
         # it, and a panel, a question, the menu, and a scrolled transcript keep
         # their own claim on the key first.
+        self.app.keymap.bind("escape", "dismiss_side_answer", priority="capture", when=self._can_dismiss_side_answer)
         self.app.keymap.bind("escape", "interrupt_run", priority="capture", when=self._escaping_a_run)
         self.app.keymap.bind("page_up", "scroll_up")
         self.app.keymap.bind("page_down", "scroll_down")
@@ -224,6 +226,21 @@ class KeysMixin(ShellState):
     def _menu_open(self) -> bool:
         """Return whether the slash-command menu is showing."""
         return self.app.screens.top.name not in (PAGE_SCREEN, ASK_SCREEN) and self.completions.visible
+
+    def _can_dismiss_side_answer(self) -> bool:
+        return (
+            self.app.screens.top.name not in (PAGE_SCREEN, ASK_SCREEN)
+            and not self._menu_open()
+            and not self._transcript_scrolled_up()
+            and not self.view.has_selection()
+            and not self._follow_up_selecting
+            and self._has_side_answer()
+        )
+
+    def _dismiss_side_answer(self, event: AnyEvent, host: Host) -> bool:
+        self._clear_side_answer()
+        host.invalidate()
+        return True
 
     def _escaping_a_run(self) -> bool:
         """Return whether Escape means "stop the request" here.
@@ -487,8 +504,9 @@ class KeysMixin(ShellState):
                 self._foreground_stop.set()
             else:
                 self._task.cancel()
-        elif self.composer.text:
-            self.composer.clear()
+        elif not self._interrupt_side_question() and not self._interrupt_background_commands():
+            if self.composer.text:
+                self.composer.clear()
         host.invalidate()
         return True
 

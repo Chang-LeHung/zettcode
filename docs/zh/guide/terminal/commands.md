@@ -46,8 +46,8 @@
 
 | 行为 | 命令 |
 | --- | --- |
-| 立即执行 | `/help`、`/plugins`、`/context`、`/usage`、`/theme`、`/bash`、`/title`、`/permission`、`/effort`、`/model`、`/quit`、`/config list` |
-| 排队等待当前轮次结束 | `/btw`、`/daemon`（`/bgagent`）、`/swarm`、`/compact`、`/export`、`/recap` |
+| 立即执行 | `/help`、`/plugins`、`/context`、`/usage`、`/theme`、`/bash`、`/title`、`/permission`、`/effort`、`/model`、`/quit`、`/config list`、`/btw`（同时只能运行一个旁问） |
+| 排队等待当前轮次结束 | `/daemon`（`/bgagent`）、`/swarm`、`/compact`、`/export`、`/recap` |
 | 询问 **Follow up** 或 **Steer** | `/code-review`（当前轮次不支持 steering 时自动降级为 follow-up） |
 | 拒绝执行（返回 `busy`） | `/new`、`/clear`、`/resume`、`/fork`、`/rewind`、`/continue`、会修改配置的 `/config` 子命令 |
 

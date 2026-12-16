@@ -5049,105 +5049,335 @@ async def test_questions_from_one_response_are_asked_one_after_another():
     assert app.app.screens.top.name == "main"
 
 
-async def test_btw_asks_a_side_question_and_marks_it():
-    """The answer shows up, but the exchange is not part of the conversation."""
-    app = build_app()
-    harness = _harness(app)
-
-    harness.write("/btw what does parse() do?")
+async def _submit_btw(app, harness, text):
+    harness.write(text)
     harness.press("enter")
-    await asyncio.wait_for(app.task, 2.0)
-
-    message = app.agent.runtime.client.messages[-1]
-    assert isinstance(message, UserMessage)
-    assert message.attributes.get("side") is True
-    assert message.attributes.get("watched") is True, "the reader asked it, so a reopen restores it"
-    assert message.include_in_messages is False
-
-    side_entries = [entry for entry in app.transcript.entries if getattr(entry, "side", False)]
-    assert [entry.text for entry in side_entries] == ["what does parse() do?"]
-    assert "btw" in harness.render().text
-
-
-async def test_a_side_question_does_not_name_the_session():
-    """Naming uses the conversation the question is not part of."""
-    app = build_app()
-    harness = _harness(app)
-    calls: list[str] = []
-
-    async def fake_title(session_id: str) -> str | None:
-        calls.append(session_id)
-        return "should not happen"
-
-    app.agent.title_session = fake_title
-    harness.write("/btw what does parse() do?")
-    harness.press("enter")
-    await asyncio.wait_for(app.task, 2.0)
-
-    assert app._title_task is None
-    assert calls == []
+    await asyncio.gather(*app._now_tasks)
+    return app._side_task
 
 
 async def test_btw_without_a_question_says_how_to_ask_one():
     app = build_app()
     harness = _harness(app)
 
-    harness.write("/btw")
-    harness.press("enter")
-    await asyncio.wait_for(app.task, 2.0)
-
+    assert await _submit_btw(app, harness, "/btw") is None
     assert any("ask something: /btw <question>" in entry.text for entry in app.transcript.entries)
     assert app.agent.runtime.client.messages == []
 
 
-async def test_a_btw_question_waits_for_the_reply_in_flight():
+def _fake_side_stream(monkeypatch, events, *, release=None, error=None):
+    from zettcode.sdk.session import Session
+
+    questions = []
+
+    @asynccontextmanager
+    async def stream(session, question):
+        questions.append(question)
+
+        async def answers():
+            for event in events:
+                yield event
+            if release is not None:
+                await release.wait()
+            if error is not None:
+                raise error
+
+        yield answers()
+
+    monkeypatch.setattr(Session, "side_stream", stream, raising=False)
+    return questions
+
+
+async def test_btw_uses_one_panel_without_changing_the_conversation(monkeypatch):
+    from zettcode.sdk.events import Finished, TextDelta, UsageUpdated
+    from zettcode.sdk.types import Usage
+
+    app = build_app()
+    harness = _harness(app)
+    before = tuple(app.transcript.entries)
+    usage = app._usage
+    questions = _fake_side_stream(
+        monkeypatch,
+        [
+            UsageUpdated("side", Usage(input_tokens=200)),
+            TextDelta("side", "**an aside**"),
+            Finished("side", "**an aside**"),
+        ],
+    )
+    harness.render()
+    assert app.side_answer_panel.rect.height == 0
+
+    task = await _submit_btw(app, harness, "/btw what does parse() do?")
+    assert task is not None
+    await asyncio.wait_for(task, 2.0)
+
+    frame = harness.render().text
+    assert "btw › what does parse() do?" in frame and "an aside" in frame and "answered ·" in frame
+    assert "Esc to close" in frame
+    assert "**an aside**" not in frame
+    assert app.composer.rect.bottom == app.side_answer_panel.rect.y
+    assert app.side_answer_panel.rect.bottom == app.status.rect.y
+    assert tuple(app.transcript.entries) == before and app._usage is usage
+    assert app.task is None and not app.busy and app._title_task is None
+    assert questions == ["what does parse() do?"]
+
+
+async def test_btw_still_dismisses_in_a_short_narrow_terminal(monkeypatch):
+    from zettcode.sdk.events import TextDelta
+
+    _fake_side_stream(monkeypatch, [TextDelta("side", "A long answer. " * 100)])
+    app = build_app()
+    harness = _harness(app)
+    side = await _submit_btw(app, harness, "/btw explain")
+    await asyncio.wait_for(side, 2)
+    harness.resize(17, 7)
+    frame = harness.render().text
+    assert "Esc to close" not in frame
+    assert app.composer.rect.height > 0 and app.status.rect.height > 0
+    assert app.side_answer_panel.rect.height == 0
+    assert app.side_answer_panel.answer is not None
+    harness.press("escape")
+    assert app.side_answer_panel.answer is None
+    harness.render()
+    assert app.side_answer_panel.rect.height == 0
+
+
+@pytest.mark.parametrize("surface", ["selection", "menu", "page", "follow-up"])
+async def test_btw_escape_preserves_the_panel_when_another_surface_owns_escape(monkeypatch, surface):
+    _fake_side_stream(monkeypatch, [])
+    app = build_app()
+    harness = _harness(app)
+    await _run_turn(app, harness, "main question with selectable text")
+    side = await _submit_btw(app, harness, "/btw explain")
+    await asyncio.wait_for(side, 2)
+    harness.render()
+    if surface == "selection":
+        view = app.view
+        target = next(
+            index
+            for index in range(view.top, min(view.top + view.rect.height, view.line_count()))
+            if view.source.line(index, view.line_width).text.strip()
+        )
+        y = view.rect.y + target - view.top
+        harness.mouse_down(view.rect.x + 2, y)
+        harness.mouse_up(view.rect.x + 6, y)
+        assert view.has_selection()
+    elif surface == "menu":
+        harness.write("/")
+        assert app._menu_open()
+    elif surface == "page":
+        app.app.push_screen(
+            Screen(
+                ListPage([ListItem("a", "alpha")], title="Panel", on_cancel=app.close_page),
+                name=app_module.PAGE_SCREEN,
+                modal=True,
+            )
+        )
+        harness.render()
+    else:
+        app._follow_up_selected = 0
+
+    harness.press("escape")
+
+    assert app.side_answer_panel.answer is not None
+    if surface == "menu":
+        assert not app._menu_open()
+    elif surface == "page":
+        assert app.app.screens.top.name != app_module.PAGE_SCREEN
+    elif surface == "follow-up":
+        assert not app._follow_up_selecting
+
+
+async def test_btw_escape_returns_scrolled_transcript_to_tail_first(monkeypatch):
+    _fake_side_stream(monkeypatch, [])
+    app = build_app()
+    harness = _harness(app)
+    await _run_turn(app, harness, "main question")
+    for index in range(60):
+        app.transcript.notice(f"history line {index}")
+    side = await _submit_btw(app, harness, "/btw explain")
+    await asyncio.wait_for(side, 2)
+    harness.render()
+    harness.press("page_up")
+    assert app._transcript_scrolled_up()
+    harness.press("escape")
+    assert not app._transcript_scrolled_up()
+    assert app.side_answer_panel.answer is not None
+    harness.press("escape")
+    assert app.side_answer_panel.answer is None
+
+
+@pytest.mark.parametrize("running", [False, True])
+async def test_escape_dismisses_btw_without_stopping_main_or_clearing_draft(monkeypatch, running):
+    from zettcode.sdk.events import TextDelta
+
+    release = asyncio.Event() if running else None
+    _fake_side_stream(monkeypatch, [TextDelta("side", "answer")], release=release)
     app = build_app(block=True)
     harness = _harness(app)
+    harness.write("main question")
+    harness.press("enter")
+    await asyncio.sleep(0)
+    main = app.task
+    side = await _submit_btw(app, harness, "/btw explain")
+    assert side is not None
+    if not running:
+        await asyncio.wait_for(side, 2)
+    harness.write("keep this draft")
+    harness.press("escape")
+    await asyncio.gather(side, return_exceptions=True)
+    harness.render()
+    assert app.side_answer_panel.answer is None
+    assert app.side_answer_panel.rect.height == 0
+    assert side.cancelled() is running
+    assert app.composer.text == "keep this draft"
+    assert main is not None and not main.done()
+    await _stop(app)
 
+
+async def test_btw_runs_beside_the_main_turn_and_ctrl_c_stops_main_first(monkeypatch):
+    from zettcode.sdk.events import TextDelta, ToolStarted
+
+    release = asyncio.Event()
+    questions = _fake_side_stream(
+        monkeypatch, [TextDelta("side", "partial"), ToolStarted("side", "1", "read_file", {})], release=release
+    )
+    app = build_app(block=True)
+    harness = _harness(app)
     harness.write("a long task")
     harness.press("enter")
     await asyncio.sleep(0)
-    harness.write("/btw what does parse() do?")
-    harness.press("enter")
+    main = app.task
 
-    assert app._pending == ["/btw what does parse() do?"]
-    assert any(
-        "queued for after this request" in entry.text for entry in app.transcript.entries if entry.kind == "notice"
-    )
+    side = await _submit_btw(app, harness, "/btw what does parse() do?")
+    assert main is app.task and app.busy and app._pending == []
+    assert side is not None and not side.done()
+    assert "read_file" in harness.render().text
+    assert await _submit_btw(app, harness, "/btw too soon") is side
+    assert questions == ["what does parse() do?"]
+    assert "already running" in harness.render().text
+    assert app.composer.text == "/btw too soon"
+    app.composer.clear()
 
-    app.task.cancel()
-    await asyncio.gather(app.task, return_exceptions=True)
+    harness.press("ctrl_c")
+    await asyncio.gather(main, return_exceptions=True)
+    assert not side.done()
+    harness.write("keep my draft")
+    harness.press("ctrl_c")
+    await asyncio.gather(side, return_exceptions=True)
+    assert app.composer.text == "keep my draft"
+    assert app.side_answer_panel.answer.state == "stopped"
+    assert "partial" in harness.render().text
 
-    # The turn it waited for is over, so the question runs now.
-    message = app.agent.runtime.client.messages[-1]
-    assert isinstance(message, UserMessage)
-    assert message.attributes.get("side") is True
-    assert app._pending == []
-
-    app.task.cancel()
-    await asyncio.gather(app.task, return_exceptions=True)
+    app.composer.clear()
+    release.set()
+    replacement = await _submit_btw(app, harness, "/btw new question")
+    assert replacement is not side
+    await asyncio.wait_for(replacement, 2.0)
+    assert app.side_answer_panel.answer.question == "new question"
 
 
-async def test_typing_during_a_side_question_is_held_as_a_follow_up():
-    """A side question cannot be steered — its messages are recorded, never replayed — so
-    a message typed meanwhile has one place to go, and goes there without asking."""
-    app = build_app(block=True)
+async def test_typing_during_btw_starts_a_normal_turn(monkeypatch):
+    release = asyncio.Event()
+    _fake_side_stream(monkeypatch, [], release=release)
+    app = build_app()
     harness = _harness(app)
+    side = await _submit_btw(app, harness, "/btw what does parse() do?")
 
-    harness.write("/btw what does parse() do?")
-    harness.press("enter")
-    await asyncio.sleep(0)
+    await _run_turn(app, harness, "and change it")
 
-    harness.write("and change it")
-    harness.press("enter")
+    assert app.agent.runtime.client.messages == ["and change it"]
+    assert app.follow_ups.messages == ()
+    assert side is not None and not side.done()
+    release.set()
+    await asyncio.wait_for(side, 2.0)
 
-    assert app.app.screens.top.name == "main", "nothing to choose between, so nothing is asked"
-    assert app.follow_ups.messages == ("and change it",)
-    assert app.steering.messages == ()
-    assert app.composer.text == ""
 
-    app.task.cancel()
-    await asyncio.gather(app.task, return_exceptions=True)
+async def test_btw_failure_keeps_partial_text_in_the_panel(monkeypatch):
+    from zettcode.sdk.events import TextDelta
+
+    app = build_app()
+    harness = _harness(app)
+    before = tuple(app.transcript.entries)
+    _fake_side_stream(monkeypatch, [TextDelta("side", "partial markdown")], error=RuntimeError("provider down"))
+
+    side = await _submit_btw(app, harness, "/btw why?")
+    await asyncio.wait_for(side, 2.0)
+
+    frame = harness.render().text
+    assert "partial markdown" in frame and "failed ·" in frame and "provider down" in frame
+    assert tuple(app.transcript.entries) == before
+
+
+@pytest.mark.parametrize("action", ["/clear", "/new", "exit"])
+async def test_btw_is_cancelled_and_cleared_when_leaving_its_context(monkeypatch, action):
+    from zettcode.sdk.events import TextDelta
+
+    app = build_app()
+    harness = _harness(app)
+    _fake_side_stream(monkeypatch, [TextDelta("side", "partial")], release=asyncio.Event())
+    side = await _submit_btw(app, harness, "/btw still running")
+    assert side is not None and not side.done()
+
+    if action == "exit":
+        await app.stop_background()
+    else:
+        harness.write(action)
+        harness.press("enter")
+        await asyncio.wait_for(app.task, 2.0)
+    await asyncio.gather(side, return_exceptions=True)
+
+    assert side.cancelled()
+    assert app.side_answer_panel.answer is None
+    harness.render()
+    assert app.side_answer_panel.rect.height == 0
+
+
+async def test_btw_wheel_scroll_is_local_and_suspends_follow_tail(monkeypatch):
+    from zettcode.sdk.events import TextDelta
+    from zettcode.sdk.session import Session
+
+    release = asyncio.Event()
+
+    @asynccontextmanager
+    async def stream(session, question):
+        async def answers():
+            yield TextDelta("side", "\n\n".join(f"Paragraph {i}: " + "wrapped prose " * 10 for i in range(20)))
+            await release.wait()
+            yield TextDelta("side", "\n\nLatest paragraph")
+
+        yield answers()
+
+    monkeypatch.setattr(Session, "side_stream", stream, raising=False)
+    app = build_app()
+    harness = _harness(app)
+    harness.resize(62, 28)
+    side = await _submit_btw(app, harness, "/btw explain")
+    harness.render()
+    panel = app.side_answer_panel
+    body = panel.body
+    before = app.view.top
+    tail = body.top
+    assert 0 < body.rect.height < body.line_count() and panel.rect.height <= 13
+    assert body.rect.y == panel.rect.y + 3  # one gap row, then two header rows
+    assert body.rect.bottom == panel.rect.bottom - 2  # panel padding, then the outer gap
+    assert tail == body.line_count() - body.rect.height
+    assert not panel.focusable and not body.focusable
+    assert harness.scroll(body.rect.x, body.rect.y)
+    harness.render()
+    top = body.top
+    assert top < tail and not body.follow_tail and app.view.top == before
+    assert harness.focused_widget() is app.composer
+
+    release.set()
+    await asyncio.wait_for(side, 2.0)
+    assert "Latest paragraph" not in harness.render().text and body.top == top
+    for _ in range(8):
+        harness.scroll(body.rect.x, body.rect.y, up=False)
+        frame = harness.render().text
+        if body.follow_tail:
+            break
+    assert body.follow_tail and "Latest paragraph" in frame
 
 
 async def test_a_slash_command_runs_through_the_handler_its_name_resolves_to():
@@ -5161,16 +5391,40 @@ async def test_a_slash_command_runs_through_the_handler_its_name_resolves_to():
         return CommandResult()
 
     app.commands = tuple(
-        replace(command, handler=spy) if command.name == "/btw" else command for command in app.commands
+        replace(command, name="/aside", handler=spy) if command.name == "/btw" else command for command in app.commands
     )
-    harness.write("/btw what does parse() do?")
-    harness.press("enter")
-    await asyncio.wait_for(app.task, 2.0)
+    assert await _submit_btw(app, harness, "/aside what does parse() do?") is None
+    assert app.task is None and not app.busy
 
     assert arguments == ["what does parse() do?"]
     # The spy replaced the real handler, so nothing reached the agent: had the
     # shell matched the name instead, the side question would have run anyway.
     assert app.agent.runtime.client.messages == []
+
+
+async def test_background_command_runs_deferred_work_and_ctrl_c_cancels_it():
+    app = build_app()
+    harness = _harness(app)
+    started, cancelled = asyncio.Event(), asyncio.Event()
+
+    async def work() -> CommandResult:
+        started.set()
+        try:
+            await asyncio.Future()
+        finally:
+            cancelled.set()
+        return CommandResult()
+
+    async def handler(context: CommandContext) -> CommandResult:
+        return CommandResult(intro="Background work", run=work())
+
+    app.commands = (*app.commands, Command("/bg-check", "test", "app", handler, background=True))
+    harness.write("/bg-check")
+    harness.press("enter")
+    await asyncio.wait_for(started.wait(), 2)
+    assert not app.busy and "Background work" in harness.render().text
+    harness.press("ctrl_c")
+    await asyncio.wait_for(cancelled.wait(), 2)
 
 
 async def test_a_command_declaring_itself_queued_runs_when_the_reply_ends():
@@ -9567,23 +9821,20 @@ async def test_a_command_stopped_part_way_holds_what_waited_behind_it():
 
 
 async def test_a_queued_command_runs_before_the_follow_ups_behind_it():
-    """``/btw`` is typed as a command and does not join the conversation, so it cannot reorder it."""
     app, harness = await _running_with("one")
-    harness.write("/btw what is parse()?")
-    harness.press("enter")
     ran: list[str] = []
 
     async def spy(context: CommandContext) -> CommandResult:
-        ran.append(f"btw:{app.follow_ups.messages}")
+        ran.append(f"queued:{app.follow_ups.messages}")
         return CommandResult()
 
-    app.commands = tuple(
-        replace(command, handler=spy) if command.name == "/btw" else command for command in app.commands
-    )
+    app.commands = (*app.commands, Command("/later", "queued", "app", spy, when_busy="queue"))
+    harness.write("/later what is parse()?")
+    harness.press("enter")
     app.agent.runtime.client.released.set()
     await _until_idle(app)
 
-    assert ran == ["btw:('one',)"], "the command ran while the follow-up was still waiting"
+    assert ran == ["queued:('one',)"], "the command ran while the follow-up was still waiting"
     assert app.agent.runtime.client.messages == ["first", "one"]
 
 
@@ -10019,17 +10270,15 @@ async def test_a_message_edited_while_the_list_is_held_is_sent_now_and_the_rest_
 
 async def test_a_command_queued_behind_a_stopped_request_still_runs_but_the_list_stays_held():
     app, harness = await _running_with("one")
-    harness.write("/btw what is parse()?")
-    harness.press("enter")
     ran: list[str] = []
 
     async def spy(context: CommandContext) -> CommandResult:
         ran.append(context.argument)
         return CommandResult()
 
-    app.commands = tuple(
-        replace(command, handler=spy) if command.name == "/btw" else command for command in app.commands
-    )
+    app.commands = (*app.commands, Command("/later", "queued", "app", spy, when_busy="queue"))
+    harness.write("/later what is parse()?")
+    harness.press("enter")
 
     await _stop(app)
     if app.task is not None:
@@ -11667,16 +11916,6 @@ async def test_a_stopped_turn_still_reports_what_it_had_already_changed():
     assert "Changed partial.py +1" in [row.strip() for row in _rendered(app.transcript, 70)]
 
 
-async def test_a_side_question_never_reports_changes():
-    app = build_app([AgentEvent(AgentEventType.TEXT_DELTA, "s", delta="an aside")])
-    harness = _harness(app)
-    harness.write("/btw what is this")
-    harness.press("enter")
-    await asyncio.wait_for(app.task, 2.0)
-
-    assert not any(entry.kind == "changes" for entry in app.transcript.entries)
-
-
 @pytest.mark.parametrize("watched", [True, False], ids=["watched", "nobody-watched"])
 async def test_a_side_question_the_shell_did_not_ask_is_not_drawn(watched: bool):
     """A plugin's own side question is answered off the record: its words are not a turn's, so they stay out.
@@ -11713,20 +11952,6 @@ async def test_a_side_question_the_shell_did_not_ask_is_not_drawn(watched: bool)
     await _run_turn(app, harness, "next")
 
     assert any("the next answer" in row for row in _rendered(app.transcript, 70))
-
-
-async def test_a_side_question_the_shell_asked_is_drawn():
-    """`/btw` is a side question too, but the reader asked it: it is echoed and answered on screen."""
-    app = build_app([AgentEvent(AgentEventType.TEXT_DELTA, "s", delta="an aside")])
-    harness = _harness(app)
-
-    harness.write("/btw what is this")
-    harness.press("enter")
-    await asyncio.wait_for(app.task, 2.0)
-
-    rows = _rendered(app.transcript, 70)
-    assert any("what is this" in row for row in rows), "the question the reader asked is there"
-    assert any("an aside" in row for row in rows), "and so is what the model answered"
 
 
 # -- commands that run while a request is running ------------------------------------------------------------
@@ -11837,6 +12062,7 @@ async def test_every_command_the_shell_runs_beside_a_request_is_one_that_cannot_
 
     assert now == [
         "/bash",
+        "/btw",
         "/context",
         "/effort",
         "/exit",
@@ -11855,7 +12081,7 @@ async def test_every_command_the_shell_runs_beside_a_request_is_one_that_cannot_
         "/tree",
         "/usage",
     ]
-    assert queued == ["/bgagent", "/btw", "/compact", "/daemon", "/export", "/swarm"]
+    assert queued == ["/bgagent", "/compact", "/daemon", "/export", "/swarm"]
     assert [c.name for c in app.commands if c.busy_policy("") == "prompt"] == ["/code-review"]
     # What a running request is built on stays out: the transcript it writes into, the session, and the window
     # its compaction is sized to.

@@ -37,7 +37,7 @@ The stacked bar and rows below it split the request by source:
 | `System prompt` | ZettCode base instructions (tools, workspace, date). Kept stable for prefix caching. |
 | `Environment notes` | Project instructions (`AGENTS.md`) and session-start notes. |
 | `Tool schemas` | Name, description, and argument schema for every offered tool, whether called or not. |
-| `User messages` | Your prompts, including `/btw`. Images count as a fixed token cost, not file size. |
+| `User messages` | Your conversation prompts, excluding `/btw`. Images count as a fixed token cost, not file size. |
 | `Assistant messages` | Model replies, returned reasoning, and tool calls. |
 | `Tool output` | File contents, command outputs, and search results. Usually the largest row. |
 | `Compaction summary` | Summary replacing earlier turns from a prior compaction. |

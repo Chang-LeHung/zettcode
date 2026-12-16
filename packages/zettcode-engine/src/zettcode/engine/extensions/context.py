@@ -38,6 +38,8 @@ from zettcode.budget import CHARS_PER_TOKEN, SOURCES
 from zettcode.engine.pipeline import DaemonCall
 from zettcode.paths import DEFAULT_TOKENIZER_CACHE
 
+from ..dialogue.side import is_ephemeral_side_run
+
 #: What one image costs, whatever its encoded size. A provider bills an image by
 #: its dimensions and the detail asked for, so counting the bytes of a pasted
 #: screenshot — megabytes of base64 — overstates the context by orders of
@@ -452,6 +454,8 @@ class ContextExtension(AgentExtension):
 
     async def before_model(self, context: AgentRunContext, request: ModelRequest) -> None:
         """Remember the assembled request; middleware updates it before the send."""
+        if is_ephemeral_side_run(context):
+            return
         # The runtime replaces an empty session_id before hooks run.
         session_id = cast(str, context.config.session_id)
         self._requests[session_id] = (tuple(request.messages), tuple(request.tools))

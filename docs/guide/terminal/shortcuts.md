@@ -102,11 +102,12 @@ Stopping a request with `Esc` holds queued follow-ups (`held until your next rep
 
 ## Side questions (`/btw`)
 
-`/btw <question>` asks a one-off question answered from the model's current knowledge, rendered on a tinted `btw ›` row:
+`/btw <question>` answers a one-off question in a scrollable panel below the composer. It starts immediately, even during a main turn, and sees the conversation history saved so far. Its tools can only read and search files.
 
-- Saved in the session file for transcript replay on `/resume`, but **never replayed into the model's context** on later turns and excluded from [`/export`](/guide/terminal/sessions#exporting).
-- Restricted to read-only tools so no edits can occur.
-- Queues behind an active turn, counts toward token usage, and never triggers compaction or auto-naming.
+- Only one side question can run at a time. The next question replaces the finished answer.
+- Neither the question nor the answer is saved or added to the transcript. The request can still incur provider charges, but does not change the main conversation's context or usage totals.
+- Press `Esc` to close the panel and cancel any side answer still streaming, without stopping the main turn.
+- `Ctrl+C` stops the main turn first if one is running, or stops the side answer otherwise. Clearing, switching sessions, or quitting removes the panel and stops any side question still running.
 
 ## Images and large pastes
 

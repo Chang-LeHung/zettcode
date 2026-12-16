@@ -49,6 +49,7 @@ from zett_agent.agent import AgentRunContext
 from zett_agent.events import AgentEvent, AgentEventType
 from zett_agent.extensions.mcp import DEFAULT_MCP_SERVER_KEYS, McpConfiguration, McpExtension, McpStdioServer
 
+from zettcode.engine.dialogue.side import is_side_run
 from zettcode.engine.extensions.capabilities import record_mcp_tools
 from zettcode.engine.extensions.mcp_notice import MCP_NOTICE_EVENT_NAME, notice_payload
 from zettcode.error_text import describe_error
@@ -86,6 +87,8 @@ class ReportingMcpExtension(McpExtension):
         An error the framework does not handle itself — it handles a server that cannot connect or
         list — costs this request its MCP tools and nothing else.
         """
+        if is_side_run(context):
+            return
         existing = set(context.tools)
         token = _DISCOVERING.set(context)
         try:
@@ -104,6 +107,10 @@ class ReportingMcpExtension(McpExtension):
         for line in (*self.startup_issues, *self._config_issues(), *self._server_issues(context)):
             await self._say(context, line)
         self.startup_issues.clear()
+
+    async def on_state(self, context: AgentRunContext) -> None:
+        if not is_side_run(context):
+            await super().on_state(context)
 
     async def _discover(self, request: Any, server: Any) -> Any:
         """Connect to one server and list its tools, saying when it starts and when it is ready.

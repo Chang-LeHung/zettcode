@@ -172,8 +172,9 @@ async def test_a_side_question_is_refused_in_the_conversation(tmp_path):
 
     harness.write("/btw what is this")
     harness.press("enter")
-    await asyncio.wait_for(app.task, 3.0)
+    await asyncio.gather(*app._now_tasks)
 
+    assert app.side_answer_panel.answer is None
     assert any("read-only" in text for text in _refusals(app))
     assert not any("what is this" in getattr(e, "text", "") for e in app.transcript.entries), "nothing was echoed"
 

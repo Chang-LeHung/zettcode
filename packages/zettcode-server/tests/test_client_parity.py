@@ -85,6 +85,7 @@ PYTHON_ONLY: dict[str, dict[str, str]] = {
         "locked": "read with `session.info()`",
         "retake": "the server process holds the lock; a program over HTTP never has one to take back",
         "tasks": "the plan is shown by the terminal's panel; no HTTP client has asked for it yet",
+        "side_stream": "the terminal's ephemeral /btw lane; HTTP ask still uses the ordinary run slot",
         "tree": "raw branch choices for the terminal's rewind command; not exposed by this HTTP API yet",
         "nodes_page": "lazy raw-node previews are currently a terminal/SDK capability; no HTTP endpoint yet",
         "node": "original raw-node confirmation is currently a terminal/SDK capability; no HTTP endpoint yet",

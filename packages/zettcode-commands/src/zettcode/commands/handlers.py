@@ -386,30 +386,22 @@ class SideQuestion(TuiPlugin):
     tips = ("/btw <question> is answered on the side and never joins the conversation.",)
 
     def activate(self, ctx: PluginContext) -> None:
-        """Register ``/btw``; it is the one command worth taking mid-reply, so it queues."""
+        """Register ``/btw`` so it can start beside a reply in flight."""
         tui = require_tui(ctx)
         tui.register_command(
             "btw",
             "ask something that will not join the conversation: /btw <question>",
             self.btw,
             # How a reader asks about what is on screen while it is still arriving.
-            when_busy="queue",
+            when_busy="now",
+            background=True,
         )
 
     async def btw(self, context: CommandContext) -> CommandResult:
-        """Ask a side question: answered here, and kept out of the conversation.
-
-        The answer is shown in the transcript like any other, but the store records the exchange as one the model
-        is never given back, and the tools are the reading ones \u2014 see :mod:`zettcode.engine.dialogue.side`.
-        Declaring itself queue-worthy is what lets the command be typed during a reply: the answer then waits its
-        turn like any other request.
-
-        A session another process has open takes none: the store records the exchange, which is a write, and the
-        question is refused before it is echoed rather than shown and then failed.
-        """
+        """Start an answer in the side panel without taking the conversation's turn slot."""
         host = context.require_host()
         host.agent.require_session()
-        await host.run_side_question(context.argument)
+        await host.run_side_question(context.argument, draft=context.draft)
         return CommandResult()
 
 

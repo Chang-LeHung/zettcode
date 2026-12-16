@@ -62,6 +62,7 @@ from zettcode.mentions import MentionRegistry, SessionMentions
 from zettcode.messaging.relay import Relay
 from zettcode.messaging.relayed import Relayed
 from zettcode.plugin_api.commands import (
+    BusyPolicy,
     Command,
     CommandContext,
     CommandHost,
@@ -74,7 +75,18 @@ from zettcode.presenters.text import clock_text, elapsed_text
 from zettcode.prompt import PromptPart, carries_image, mention_parts
 from zettcode.registry import Registry
 from zettcode.sdk.errors import SessionBusyError
-from zettcode.sdk.events import QuestionAsked
+from zettcode.sdk.events import (
+    Finished,
+    ModelStopped,
+    QuestionAsked,
+    ReasoningFinished,
+    ReasoningStarted,
+    ServerToolFinished,
+    ServerToolStarted,
+    TextDelta,
+    ToolFinished,
+    ToolStarted,
+)
 from zettcode.sdk.harnesses import external_backends, sanitize_commands
 from zettcode.sdk.relay import incoming_of
 from zettcode.sdk.types import CacheMode, Usage
@@ -91,6 +103,7 @@ if TYPE_CHECKING:
     )
     from zettcode.plugin_api.entries import MarkdownEntry
     from zettcode.sdk.external_session import ForegroundSession
+    from zettcode.sdk.session import Session
 
 from ..agent.agent import SessionLink, TerminalAgent
 from ..agent.conversation.effort_gauge import EFFORT_SECONDS, EffortFrame, effort_frame
@@ -164,6 +177,7 @@ from .widgets import (
     bottom_panel,
 )
 from .widgets.completer import COMMAND_PREFIX
+from .widgets.side_answer import SideAnswer, SideAnswerPanel
 
 logger = logging.getLogger("zettcode.terminal")
 
@@ -351,6 +365,7 @@ class ZettCodeApp(
         self.follow_ups = FollowUpQueue()
         self.header = StatusBar(self._header_left, self._header_right, gap_fill=self._header_gap)
         self.status = StatusBar(self._status_left, self._status_right, fit_left=self._fit_status_left)
+        self.side_answer_panel = SideAnswerPanel()
         self.panel = TaskPanel()
         #: The companion over the conversation and the composer, which the reader can drag, choose with ``/pet`` and
         #: switch off in ``/statusline``.
@@ -378,6 +393,7 @@ class ZettCodeApp(
                 Slot(self.follow_ups, size=lambda width: self.follow_ups.preferred_height()),
                 # The question panel's editor replaces the composer without clearing its draft.
                 Slot(self.composer, size=lambda width: 0 if self._asks else self.composer.preferred_height(width)),
+                Slot(self.side_answer_panel, size=self._side_answer_height),
                 Slot(self.status, size=1),
             ]
         )
@@ -405,6 +421,7 @@ class ZettCodeApp(
         self._command_working = False
         self._next_draft: tuple[str, bool] | None = None
         self._task: asyncio.Task[None] | None = None
+        self._side_task: asyncio.Task[None] | None = None
         self._title_task: asyncio.Task[None] | None = None
         #: A short-lived message for the row above the composer: the text and the
         #: moment it stops being true. It lives here rather than in the status line
@@ -742,6 +759,7 @@ class ZettCodeApp(
         # Keep the broker socket alive to receive any outstanding approval acknowledgement,
         # but reject inbound chat from the moment shutdown starts.
         self._messaging_live = False
+        side = self._clear_side_answer()
         if self._foreground_stop is not None and (
             self._foreground_workspace_write or self._foreground_collaboration == "plan"
         ):
@@ -776,6 +794,8 @@ class ZettCodeApp(
             measure.cancel()
             await asyncio.gather(measure, return_exceptions=True)
         await self._stop_turn()
+        if side is not None:
+            await asyncio.gather(side, return_exceptions=True)
         warm, self._warm = self._warm, None
         if warm is not None:
             # A warm-up still in flight is not worth waiting for: it is a launch
@@ -889,76 +909,123 @@ class ZettCodeApp(
         """
         return RUN_IN_PROGRESS if isinstance(error, SessionBusyError) else str(error)
 
-    async def run_side_question(self, question: str) -> None:
-        """Stream one ``/btw`` question, marking it in the transcript as one.
-
-        The run needs the whole conversation to be useful, so it goes through
-        the same session; it is the store that keeps the exchange out of the
-        context afterwards (see :mod:`zettcode.engine.dialogue.side`). The side
-        mechanics are the extension's, started and ended around this stream;
-        what the shell adds is the marker on the turn, so the rows read as a
-        question of the reader's rather than as part of the conversation.
-
-        This is a run, not a query: the handler that owns ``/btw`` awaits it, so
-        the busy flag, the request slot, and Ctrl-C are the command path's — a
-        second ``/btw`` waits its turn like any queued command.
-        """
+    async def run_side_question(self, question: str, *, draft: str | None = None) -> None:
+        """Start a /btw answer without taking the main turn or projector."""
         question = question.strip()
         if not question:
             self.transcript.notice("ask something: /btw <question>")
             return
+        if self._side_task is not None and not self._side_task.done():
+            self.flash("a /btw question is already running", level="error")
+            if draft is not None and not self.composer.text:
+                self.composer.set_text(draft)
+            return
         if self.model is None:
-            # Nothing to ask, and no turn is opened for it: one sentence, where /compact gives it, instead of a turn
-            # that the stream then fails and a "btw failed" line under it. Its own sentence, not the prompt's: a
-            # command clears the composer before its handler runs, so "your words are still in the box" would lie.
             self.transcript.error(NO_MODEL_CHOSEN_QUESTION if self.client.models else NO_MODEL_QUESTION)
             self.app.invalidate()
             return
-        self.projector.begin_turn(question, side=True)
-        session = self.client.session.id
-        logger.info("side.start", extra={"session": session})
-        started = monotonic()
-        self.app.invalidate()
-        outcome = ""
+        answer = SideAnswer(question)
+        self.side_answer_panel.set_answer(answer)
+        self._side_task = asyncio.create_task(self._stream_side_answer(self.client.session, answer))
+        self._side_task.add_done_callback(self._side_answer_done)
+
+    async def _stream_side_answer(self, session: Session, answer: SideAnswer) -> None:
+        panel = self.side_answer_panel
+        stop: ModelStopped | None = None
         try:
-            await self._wait_for_client()
-            async with self.client.session.ask_stream(question) as run:
-                async for _event in run:
-                    self.app.invalidate()
+            async with session.side_stream(answer.question) as run:
+                async for event in run:
+                    if panel.answer is not answer:
+                        return
+                    if isinstance(event, TextDelta):
+                        panel.body.append(event.text)
+                        answer.activity = "Writing answer"
+                    elif isinstance(event, (ToolStarted, ServerToolStarted)):
+                        answer.tools[event.call_id] = event.name
+                    elif isinstance(event, (ToolFinished, ServerToolFinished)):
+                        answer.tools.pop(event.call_id, None)
+                        answer.activity = "Waiting for model"
+                    elif isinstance(event, ReasoningStarted):
+                        answer.activity = "Thinking"
+                    elif isinstance(event, ReasoningFinished):
+                        answer.activity = "Waiting for model"
+                    elif isinstance(event, ModelStopped):
+                        stop = event
+                    elif isinstance(event, Finished) and event.text and stop is None:
+                        if panel.body.markdown.text != event.text:
+                            panel.body.set_text(event.text)
+                    else:
+                        continue
+                    panel.refresh()
         except asyncio.CancelledError:
-            logger.info("side.stopped", extra={"session": session})
-            self.transcript.complete_thinking()
-            took = elapsed_text(monotonic() - started)
-            outcome = f"btw stopped after {took} {SEPARATOR} {clock_text()}"
+            answer.state = "stopped"
+            answer.activity = ""
             raise
         except Exception as error:
-            logger.exception("side.failed", extra={"session": session})
-            self.transcript.complete_thinking()
-            self.transcript.error(f"error: {describe_error(error)}")
-            took = elapsed_text(monotonic() - started)
-            outcome = f"btw failed after {took} {SEPARATOR} {clock_text()}"
+            logger.exception("side.failed", extra={"session": session.id})
+            answer.state = "failed"
+            answer.activity = describe_error(error)
         else:
-            took = elapsed_text(monotonic() - started)
-            outcome = f"btw answered for {took} {SEPARATOR} {clock_text()}"
+            if stop is None:
+                answer.state = "answered"
+                answer.activity = ""
+            else:
+                answer.state = "stopped"
+                answer.activity = stop.message or stop.reason.replace("_", " ")
         finally:
-            # The same order as a turn: close what the run left open, then write
-            # the line it ended on. A ``BaseException`` that is not caught above
-            # leaves the outcome unset, and the running rows are still closed.
-            self.projector.end_turn()
-            self._close_run()
-            if outcome:
-                self._settle_wait(outcome)
+            answer.ended = monotonic()
+            if panel.answer is answer:
+                panel.refresh()
+
+    def _side_answer_done(self, task: asyncio.Task[None]) -> None:
+        # A task cancelled before its first step never enters the stream's finally block.
+        if self._side_task is task and (answer := self.side_answer_panel.answer) is not None and answer.ended is None:
+            answer.state = "stopped"
+            answer.activity = ""
+            answer.ended = monotonic()
+            self.side_answer_panel.refresh()
+
+    def _interrupt_side_question(self) -> bool:
+        task = self._side_task
+        if task is None or task.done():
+            return False
+        task.cancel()
+        return True
+
+    def _side_answer_height(self, width: int) -> int:
+        preferred = self.side_answer_panel.preferred_height(width)
+        if not preferred:
+            return 0
+        # The box shrinks fixed slots proportionally on overflow. Bound this optional slot first so it cannot
+        # crowd out the composer or status row on short terminals.
+        slots = self.root.body.slots
+        height = self.root.rect.height
+        other_rows = sum(
+            slot.track().fixed(height, width) for slot in slots if slot.widget is not self.side_answer_panel
+        )
+        available = height - other_rows - 1
+        return min(preferred, available) if available >= self.side_answer_panel.minimum_visible_height else 0
+
+    def _has_side_answer(self) -> bool:
+        return self.side_answer_panel.answer is not None
+
+    def _clear_side_answer(self) -> asyncio.Task[None] | None:
+        # Keep the task reachable until it unwinds, so shutdown can join it and a replacement
+        # cannot race the old stream's cleanup.
+        if self.side_answer_panel.answer is not None:
+            self._interrupt_side_question()
+            self.side_answer_panel.set_answer(None)
+        return self._side_task
+
+    async def _stop_side_answer(self) -> None:
+        task = self._clear_side_answer()
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+            if self._side_task is task:
+                self._side_task = None
 
     def _side_question_running(self) -> bool:
-        """Return whether the run in flight is a side question, which the transcript draws only when this shell
-        asked it.
-
-        The projector's ``side_running``; the engine knows the fact and this is where the shell answers with it.
-        ``/btw`` is a side question the reader asked, so it is begun as a turn and drawn. A plugin can ask the
-        session the same kind of question for its own purposes — the recap plugin does, and shows one quote of its
-        own — and that answer must not also land in the transcript as a reply: nothing on screen asked for it, and
-        the next turn's words would go on writing into it.
-        """
+        """Keep legacy plugin asks out of the transcript while retaining their SDK behavior."""
         return self.agent.runtime.sides.pending
 
     async def prompt(self, text: str, *, shown: str | None = None, cache: str | None = None) -> bool:
@@ -1438,7 +1505,16 @@ class ZettCodeApp(
             self._task.cancel()
         return True
 
-    def _run_command_now(self, command: Command, argument: str) -> None:
+    def _command_policy(self, command: Command, argument: str) -> BusyPolicy | None:
+        try:
+            return command.busy_policy(argument)
+        except Exception as error:  # noqa: BLE001 - keep a plugin's policy bug out of key dispatch
+            logger.exception("command.policy_failed", extra={"command": command.name})
+            self.transcript.error(f"{command.name}: {describe_error(error)}")
+            self.app.invalidate()
+            return None
+
+    def _run_command_now(self, command: Command, argument: str, *, draft: str) -> None:
         """Run a command beside the request in flight, without taking the busy state.
 
         ``_run_command`` owns everything about a run being in progress: it sets the busy flag,
@@ -1455,16 +1531,26 @@ class ZettCodeApp(
             command: The command, whose ``when_busy`` is ``"now"``.
             argument: What followed its name.
         """
-        task = asyncio.create_task(self._execute_now(command, argument))
+        task = asyncio.create_task(self._execute_now(command, argument, draft=draft))
         self._now_tasks.add(task)
         task.add_done_callback(self._now_tasks.discard)
 
-    async def _execute_now(self, command: Command, argument: str) -> None:
+    def _interrupt_background_commands(self) -> bool:
+        tasks = [task for task in self._now_tasks if not task.done()]
+        for task in tasks:
+            task.cancel()
+        return bool(tasks)
+
+    async def _execute_now(self, command: Command, argument: str, *, draft: str) -> None:
         """Await one handler and show what it returned, or why it could not."""
         try:
             result = self._harness_model(argument) if command.name == "/model" else None
             if result is None:
-                result = await command.handler(CommandContext(argument=argument, ui=self, host=self))
+                result = await command.handler(CommandContext(argument=argument, ui=self, host=self, draft=draft))
+            if result.run is not None:
+                if result.intro:
+                    self.flash(result.intro)
+                result = await result.run
         except COMMAND_ERRORS as error:
             logger.warning("command.refused", extra={"command": command.name, "reason": str(error)})
             self.transcript.error(self._refused_line(error))
@@ -1561,7 +1647,7 @@ class ZettCodeApp(
                             or (choice.harness == "codex" and isinstance(child, HarnessApprovalPage))
                             for child in walk(widget)
                         ):
-                            self._run_command_now(chosen, argument)
+                            self._run_command_now(chosen, argument, draft=value)
                             return True
                 self._refuse_busy()
                 return False
@@ -1580,6 +1666,14 @@ class ZettCodeApp(
             # typed, and this is for what arrives some other way (a draft that was there already, a recall).
             self.flash("this session is open in another ZettCode process; it is read-only here", level="error")
             return False
+        if command and (not self._busy or self._command_working):
+            chosen, argument = self._lookup(value)
+            if chosen is not None and chosen.background:
+                if self._busy and self._command_policy(chosen, argument) != "now":
+                    self._refuse_busy()
+                    return False
+                self._run_command_now(chosen, argument, draft=value)
+                return True
         if self._busy and self._command_working:
             # A command is working, not a request: the reader is not steering anything, and waiting for a summary
             # they no longer want is worse than stopping it. The draft is taken once the command has stopped.
@@ -1596,12 +1690,8 @@ class ZettCodeApp(
                 if chosen is None:
                     self._refuse_busy()
                     return False
-                try:
-                    policy = chosen.busy_policy(argument)
-                except Exception as error:  # noqa: BLE001 - keep a plugin's policy bug out of the key dispatch loop
-                    logger.exception("command.policy_failed", extra={"command": chosen.name})
-                    self.transcript.error(f"{chosen.name}: {describe_error(error)}")
-                    self.app.invalidate()
+                policy = self._command_policy(chosen, argument)
+                if policy is None:
                     return False
                 if policy == "prompt" and chosen.build_prompt is not None:
                     return self._send_while_busy(value, command=True)
@@ -1615,7 +1705,7 @@ class ZettCodeApp(
                         # on. Refusing is what happened before the command asked for "now" at all.
                         self._refuse_busy()
                         return False
-                    self._run_command_now(chosen, argument)
+                    self._run_command_now(chosen, argument, draft=value)
                     return True
                 self._queue_command(value)
                 return True
@@ -1961,7 +2051,7 @@ class ZettCodeApp(
         if command is None or command.build_prompt is None:
             return False
         try:
-            result = command.build_prompt(CommandContext(argument=argument, ui=self, host=self))
+            result = command.build_prompt(CommandContext(argument=argument, ui=self, host=self, draft=value))
             if not result.prompt.strip():
                 return False
             shown = result.shown or value
@@ -2292,6 +2382,8 @@ class ZettCodeApp(
                 completed = True
             else:
                 try:
+                    if name in {"/new", "/clear"}:
+                        await self._stop_side_answer()
                     if name == "/new" and self._foreground_catalog is None:
                         # Discover before changing the visible session so cancellation cannot leave it half reset.
                         self._foreground_catalog = await asyncio.to_thread(foreground_choices)
@@ -2300,8 +2392,12 @@ class ZettCodeApp(
                     else:
                         result = self._harness_model(argument) if name == "/model" else None
                         if result is None:
-                            result = await command.handler(CommandContext(argument=argument, ui=self, host=self))
+                            result = await command.handler(
+                                CommandContext(argument=argument, ui=self, host=self, draft=value)
+                            )
                     result = await self._finish_command(result)
+                    if name == "/clear" or self.client.session.id != previous_session:
+                        await self._stop_side_answer()
                     if name == "/new" and self.client.session.id != previous_session:
                         self._leave_foreground()
                         self._harness_draft = True

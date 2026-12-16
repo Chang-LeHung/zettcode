@@ -22,6 +22,7 @@ from zett_agent.agent import AgentRunContext
 from zett_agent.extensions.base import AgentExtension
 from zett_agent.messages import ToolCall, ToolMessage
 
+from zettcode.engine.dialogue.side import is_ephemeral_side_run
 from zettcode.engine.storage import KEPT_OUTPUT, SessionStore
 from zettcode.tools.output import MAX_OUTPUT_BYTES, MAX_OUTPUT_LINES, stream_preview
 
@@ -67,7 +68,7 @@ class LongOutputExtension(AgentExtension):
         call: whatever goes wrong — no session yet, a folder that cannot be written — the result is left as the
         tool wrote it, and the model still has it.
         """
-        if call.name == OWN_TRUNCATION or not isinstance(result.content, str):
+        if is_ephemeral_side_run(context) or call.name == OWN_TRUNCATION or not isinstance(result.content, str):
             return
         session_id = context.config.session_id
         if not isinstance(session_id, str) or lightly_under_budget(result.content):

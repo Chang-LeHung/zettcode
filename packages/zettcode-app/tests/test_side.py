@@ -12,6 +12,7 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
 from zett_agent.agent import AgentRunConfig, AgentRunContext, AgentState
 from zett_agent.extensions.events import MessageAppendedEvent, MessageTiming
 from zett_agent.messages import AssistantMessage, SystemMessage, UserMessage
@@ -179,6 +180,26 @@ async def _side_then_ordinary(tmp_path: Path, *, watched: bool = True) -> Sessio
     await store.on_state(ordinary)
     await store.on_event(ordinary, _appended(UserMessage(content="now change it")))
     return store
+
+
+async def test_an_ephemeral_side_without_its_snapshot_is_refused():
+    extension = SideQuestions()
+    context = _context()
+    context.input_message = question("what is this?", ephemeral=True)
+    with pytest.raises(RuntimeError, match="history snapshot.*missing"):
+        await extension.on_state(context)
+
+
+@pytest.mark.parametrize("ephemeral", [False, True])
+async def test_only_stored_side_questions_keep_skill_and_messaging_tools(ephemeral):
+    context = _context()
+    context.input_message = question("what is this?", ephemeral=ephemeral)
+    extras = {"read_skill", "list_sessions", "message_history"}
+    context.tools.update({name: object() for name in {*extras, "read", "bash"}})
+
+    await SideQuestions().on_tool(context)
+
+    assert set(context.tools) == {"read", "glob", "grep"} | (set() if ephemeral else extras)
 
 
 async def test_a_side_question_only_gets_the_reading_tools():

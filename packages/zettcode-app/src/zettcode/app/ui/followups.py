@@ -79,8 +79,7 @@ class FollowUpsMixin(ShellState):
         """Return why the running work cannot be steered, or ``None`` when it can.
 
         An empty string means there is nothing to steer — a command is running, not a
-        turn, and a ``/btw`` question is one of those — which needs no explaining; any other
-        text is shown to the reader.
+        turn — which needs no explaining; any other text is shown to the reader.
         """
         if not self._turn_running:
             return ""
@@ -317,8 +316,7 @@ class FollowUpsMixin(ShellState):
 
         Whether the list is *held* is a state, not a property of the thing that just ended:
         a stop with follow-ups waiting holds it, and only a reply completing releases it. A
-        command that finishes in between — a ``/btw`` question, which is not part of the
-        conversation at all — leaves it as it was.
+        command that finishes in between leaves it as it was.
 
         Args:
             completed: Whether the request ended by answering.

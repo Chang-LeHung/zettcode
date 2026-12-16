@@ -176,6 +176,21 @@ class ShellState:
         while self.client.busy:
             await asyncio.sleep(0.05)
 
+    def _interrupt_side_question(self) -> bool:
+        raise NotImplementedError
+
+    def _interrupt_background_commands(self) -> bool:
+        raise NotImplementedError
+
+    def _has_side_answer(self) -> bool:
+        raise NotImplementedError
+
+    def _clear_side_answer(self) -> asyncio.Task[None] | None:
+        raise NotImplementedError
+
+    async def _stop_side_answer(self) -> None:
+        raise NotImplementedError
+
     #: The palette in force before the ``/theme`` menu started showing others, or ``None`` when nothing is previewed.
     _theme_before: Theme | None
     #: The pet in front of the one the ``/pet`` menu is previewing, or ``None`` when nothing is previewed.

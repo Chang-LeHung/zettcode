@@ -25,6 +25,7 @@ from zett_agent.messages import ToolCall, ToolMessage
 from zett_agent.model import ModelEvent, ModelRequest
 from zett_agent.tools.base import AgentTool, ToolExecutionMode, ToolResult, tool
 
+from zettcode.engine.dialogue.side import is_side_run
 from zettcode.engine.extensions.harness_switch import HarnessSwitch
 from zettcode.engine.extensions.mcp_notice import HARNESS_NOTICE_EVENT_NAME, notice_payload
 from zettcode.engine.harness_workspace import inspect_lock
@@ -181,6 +182,8 @@ class SwitchedHarness(JITHarnessExtension):
 
     async def on_tool(self, context: AgentRunContext) -> None:
         """Mount the harness's tools when enabled and a harness is active for this session."""
+        if is_side_run(context):
+            return
         if not self._workspace_mode and self._legacy_root is not None:
             from zettcode.engine.harness_paths import move_session
 
