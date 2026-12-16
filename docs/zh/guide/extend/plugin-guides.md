@@ -179,11 +179,11 @@ quiet = true
 
 在 plain 命令中务必检查 `context.host` 是否为 `None`（终端适配器传入 `None`，服务端传入真实 `PlainCommandHost`）。
 
-在终端命令中，`CommandContext` 提供 `argument`、`ui`（`markdown`、`notice`、`error`、`notify`）以及 `require_host()` 返回的 `CommandHost`（含 `client`、`native_session_visible`、`agent`、`transcript`、`commands`、`prompt`、`close_page`、`request_layout`、`wait_for_frame`、`offer`、`quit`、`select_session`、`resume_session`、`fork_session`、`run_operation`、`draft`、`set_draft`、`rename_session`、`run_continue`、`run_side_question`、`change_model`、`select_model`、`change_effort`、`change_permission`）。当终端可能处于前台外部 harness 会话时，发起原生后台任务或绘制原生结果前请先检查 `host.native_session_visible`。`run_operation(label, operation)` 用于独占执行同步或异步回调并关闭当前面板（忙碌时保留面板且不排队）。
+在终端命令中，`CommandContext` 提供 `argument`、`draft`（可用时为原始输入）、`ui`（`markdown`、`notice`、`error`、`notify`）以及 `require_host()` 返回的 `CommandHost`（含 `client`、`native_session_visible`、`agent`、`transcript`、`commands`、`prompt`、`close_page`、`request_layout`、`wait_for_frame`、`offer`、`quit`、`select_session`、`resume_session`、`fork_session`、`run_operation`、`draft`、`set_draft`、`rename_session`、`run_continue`、`run_side_question`、`change_model`、`select_model`、`change_effort`、`change_permission`）。当终端可能处于前台外部 harness 会话时，发起原生后台任务或绘制原生结果前请先检查 `host.native_session_visible`。`run_operation(label, operation)` 用于独占执行同步或异步回调并关闭当前面板（忙碌时保留面板且不排队）。
 
 ### 耗时命令与旁问
 
-需要等待模型或网络的命令应返回 `CommandResult(intro=..., run=...)`，让 shell 在固定状态行展示进度，并允许用户按 `Ctrl+C`、`Esc`、发送新消息或在空输入框按 `Enter` 中断：
+需要等待模型或网络的前台命令可返回 `CommandResult(intro=..., run=...)`，让 shell 在固定行显示进度。按 `Ctrl+C`、`Esc`、发送新消息或在空输入框按 `Enter` 都可以中断。后台命令只显示短暂的状态提示；没有主轮次或旁问优先处理时，按 `Ctrl+C` 可停止后台命令。
 
 ```python
 from zettcode.plugin_api import (
@@ -216,7 +216,7 @@ class Recap(TuiPlugin):
         return CommandResult(message=f"> {answer}")
 ```
 
-调用 `session.ask(...)` 时传入非读者的 `origin`（如 `"recap"`），可避免该问答在会话恢复时重新显示；默认的 `origin="reader"`（如 `/btw`）会被绘制并在重开时还原。插件命令排在最后，且无法覆盖内置[命令](/zh/guide/terminal/commands)。
+调用 `session.ask(...)` 时传入非读者的 `origin`（如 `"recap"`），可避免该问答在会话恢复时重新显示；默认的 `origin="reader"` 允许重开会话时回放已保存的问答，但不会实时显示。终端的 `/btw` 走独立的旁路，不保存问答。插件命令排在最后，且无法覆盖内置[命令](/zh/guide/terminal/commands)。
 
 ### 给 `/help` 补充用法 {#adding-usage-notes-to-help}
 
@@ -304,7 +304,7 @@ ctx.tui.register_command("status", "show the build status", self.status, when_bu
 | `when_busy` | 请求运行期间的行为 |
 | --- | --- |
 | `"refuse"`（默认） | 返回忙碌并拒绝 |
-| `"queue"` | 暂存，待当前请求结束后立即执行（类似 `/btw`） |
+| `"queue"` | 暂存，待当前请求结束后立即执行（例如 `/compact`） |
 | `"now"` | 立即并发执行，不占用忙状态 |
 | `"prompt"`（仅 plain 命令） | 终端弹出 Follow up / Steer 选择器；服务端客户端视为 `"queue"` |
 

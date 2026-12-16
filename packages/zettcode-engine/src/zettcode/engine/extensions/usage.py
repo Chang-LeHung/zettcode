@@ -26,7 +26,7 @@ from zett_agent.model import AgentModel, ModelEvent, ModelEventType, ModelReques
 
 from zettcode.wire import BranchCache, branch_cache_rate
 
-from ..dialogue.side import is_side_run
+from ..dialogue.side import is_ephemeral_side_run, is_side_run
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from collections.abc import AsyncGenerator, AsyncIterator
@@ -338,6 +338,9 @@ class UsageExtension(AgentExtension):
 
     async def after_model(self, context: AgentRunContext, response: ModelResponse) -> None:
         """Add this call's counters and publish the new totals as a custom event."""
+        if is_ephemeral_side_run(context):
+            self._spans.pop(context, None)
+            return
         session_id = cast(str, context.config.session_id)
         # The window output was generated in: the whole call less the wait for its first token. A call that streamed
         # nothing has no first token to start from, so it adds no time. Its tokens still count, so a session that mixed

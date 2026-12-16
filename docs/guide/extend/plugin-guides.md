@@ -179,11 +179,11 @@ Choose between `ctx.commands` (portable across terminal, server, and editors) an
 
 In plain commands, always check `context.host` for `None` (the terminal adapter passes `None`, whereas the server passes a `PlainCommandHost`).
 
-In terminal commands, `CommandContext` provides `argument`, `ui` (`markdown`, `notice`, `error`, `notify`), and `require_host()` returning `CommandHost` (`client`, `native_session_visible`, `agent`, `transcript`, `commands`, `prompt`, `close_page`, `request_layout`, `wait_for_frame`, `offer`, `quit`, `select_session`, `resume_session`, `fork_session`, `run_operation`, `draft`, `set_draft`, `rename_session`, `run_continue`, `run_side_question`, `change_model`, `select_model`, `change_effort`, `change_permission`). Check `host.native_session_visible` before starting native background work or drawing native results when a foreground external harness may be active. `run_operation(label, operation)` acquires exclusive execution and closes any open panel (or leaves it open if busy without queueing).
+In terminal commands, `CommandContext` provides `argument`, `draft` (the original submitted line, when available), `ui` (`markdown`, `notice`, `error`, `notify`), and `require_host()` returning `CommandHost` (`client`, `native_session_visible`, `agent`, `transcript`, `commands`, `prompt`, `close_page`, `request_layout`, `wait_for_frame`, `offer`, `quit`, `select_session`, `resume_session`, `fork_session`, `run_operation`, `draft`, `set_draft`, `rename_session`, `run_continue`, `run_side_question`, `change_model`, `select_model`, `change_effort`, `change_permission`). Check `host.native_session_visible` before starting native background work or drawing native results when a foreground external harness may be active. `run_operation(label, operation)` acquires exclusive execution and closes any open panel (or leaves it open if busy without queueing).
 
 ### Slow commands and side questions
 
-For commands that wait on a model or network call, return `CommandResult(intro=..., run=...)` so the shell displays a live pinned row that the user can interrupt with `Ctrl+C`, `Esc`, sending a line, or pressing `Enter` on an empty draft:
+For foreground commands that wait on a model or network call, return `CommandResult(intro=..., run=...)` so the shell displays a pinned row. Interrupt it with `Ctrl+C`, `Esc`, by sending a line, or with `Enter` on an empty draft. Background commands show a brief status message instead; `Ctrl+C` stops them when no foreground turn or side answer takes priority.
 
 ```python
 from zettcode.plugin_api import (
@@ -216,7 +216,7 @@ class Recap(TuiPlugin):
         return CommandResult(message=f"> {answer}")
 ```
 
-Pass a non-reader `origin` (such as `"recap"`) to `session.ask(...)` so the exchange stays out of restored transcripts. The default `origin="reader"` (used by `/btw`) is drawn and restored on reopen. Plugin commands are listed last and cannot shadow built-in [Commands](/guide/terminal/commands).
+Pass a non-reader `origin` (such as `"recap"`) to `session.ask(...)` so the exchange stays out of restored transcripts. The default `origin="reader"` makes the stored exchange eligible for transcript replay; it does not display it live. The terminal's `/btw` uses a separate, unsaved side stream. Plugin commands are listed last and cannot shadow built-in [Commands](/guide/terminal/commands).
 
 ### Adding usage notes to `/help` {#adding-usage-notes-to-help}
 
@@ -304,7 +304,7 @@ ctx.tui.register_command("status", "show the build status", self.status, when_bu
 | `when_busy` | Behavior during an active request |
 | --- | --- |
 | `"refuse"` (default) | Refused as busy. |
-| `"queue"` | Held and executed immediately after the request completes (like `/btw`). |
+| `"queue"` | Held and executed immediately after the request completes (like `/compact`). |
 | `"now"` | Runs concurrently without holding the busy slot. |
 | `"prompt"` (plain commands only) | Terminal offers Follow up or Steer; server clients see `"queue"`. |
 

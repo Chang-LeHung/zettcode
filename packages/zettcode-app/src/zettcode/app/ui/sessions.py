@@ -230,9 +230,11 @@ class SessionMixin(ShellState):
             else:
                 if self.client.busy:
                     raise SessionBusyError("A run is already in progress on this client")
+                await self._stop_side_answer()
                 self._install_foreground(session, history, status)
                 return
         stored = await asyncio.to_thread(self._load_session, session_id)
+        await self._stop_side_answer()
         self._install_session(stored)
 
     _foreground_history: ForegroundHistory | None = None
@@ -349,6 +351,7 @@ class SessionMixin(ShellState):
         status: tuple[ExternalUsage, str | None, str | None],
     ) -> None:
         choice = saved_choice(session.harness, session.model)
+        self._clear_side_answer()
         self._cancel_foreground_history()
         self._foreground_session = session
         self._foreground_retry_text = None
@@ -447,6 +450,7 @@ class SessionMixin(ShellState):
         self._set_busy(True)
         self.app.invalidate()
         try:
+            await self._stop_side_answer()
             forked = await self.client.session.fork()
             loaded = await asyncio.to_thread(self._load_session, forked.id)
         finally:
@@ -516,6 +520,7 @@ class SessionMixin(ShellState):
         previous = self.model
         previous_effort = self.client.effort
         self.client.sessions.install(loaded.stored)
+        self._clear_side_answer()
         self.transcript.replace(loaded.replayed.transcript.entries)
         if self._foreground_choice is not None:
             self._leave_foreground()

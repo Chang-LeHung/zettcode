@@ -60,7 +60,7 @@ from zettcode.engine.extensions.usage import session_usage
 from zettcode.engine.service_contracts import SessionStoreService, UsageLedgerService
 from zettcode.wire import BranchCache, SessionCache
 
-from ..dialogue.side import ORIGIN, READER, SIDE, WATCHED, is_side, is_watched_side
+from ..dialogue.side import ORIGIN, READER, SIDE, WATCHED, is_ephemeral_side_run, is_side, is_watched_side
 from .index_io import BINARY_READ_FLAGS, file_stamp, same_open_file
 from .layout import claim_workspace, open_workspace
 from .ledger import Ledger, LedgerReader, SessionStats
@@ -1374,6 +1374,10 @@ class SessionStore(SessionPersistenceMixin, AgentExtension, SessionStoreService,
 
     async def on_state(self, context: AgentRunContext) -> None:
         """Restore the conversation and map every context position to a message id."""
+        if is_ephemeral_side_run(context):
+            # An ephemeral side run has its own session id and never reads or writes this store; the side boundary
+            # restores its staged history snapshot instead.
+            return
         session, checkpoint, tail = await self._restore(context)
         ids: list[str | None] = []
         if checkpoint is not None:
@@ -1443,7 +1447,8 @@ class SessionStore(SessionPersistenceMixin, AgentExtension, SessionStoreService,
                 await self._write_checkpoint(context, request, event)
 
     def _finish_request(self, context: AgentRunContext) -> None:
-        self._requests.pop(context, None)
+        if self._requests.pop(context, None) is None:
+            return
         self._flush_session_cache_gap(cast(str, context.config.session_id))
 
     async def on_success(self, context: AgentRunContext, result: AssistantMessage) -> None:
@@ -1487,8 +1492,19 @@ class SessionStore(SessionPersistenceMixin, AgentExtension, SessionStoreService,
         )
         return session, checkpoint, tail
 
+    def history_snapshot(self, session_id: str) -> list[AnyMessage]:
+        """Read the active branch's checkpoint and replayable dialogue without writing anything."""
+        checkpoint, tail = self.read(session_id).active()
+        messages: list[AnyMessage] = [checkpoint.message[0]] if checkpoint is not None else []
+        messages.extend(line.message[0] for line in tail if line.message[0].include_in_messages)
+        return self._provider_safe_messages(
+            [message for message in messages if not isinstance(message, SystemMessage)], keep_interrupted_tail=False
+        )
+
     @staticmethod
-    def _provider_safe_messages(messages: Sequence[AnyMessage]) -> list[AnyMessage]:
+    def _provider_safe_messages(
+        messages: Sequence[AnyMessage], *, keep_interrupted_tail: bool = True
+    ) -> list[AnyMessage]:
         """Exclude interrupted tool batches from restored model context, except the last.
 
         A process may have stopped after persisting an assistant message with
@@ -1524,7 +1540,7 @@ class SessionStore(SessionPersistenceMixin, AgentExtension, SessionStoreService,
             expected = Counter(call.id for call in message.tool_calls)
             observed = Counter(result.tool_call_id for result in tool_messages)
             at_end = cursor == len(messages)
-            if expected == observed or (at_end and not observed - expected):
+            if expected == observed or (keep_interrupted_tail and at_end and not observed - expected):
                 restored.extend((message, *tool_messages))
             index = cursor
         return restored

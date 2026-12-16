@@ -108,9 +108,10 @@ Signature: `ctx.commands.register(name, summary, handler, *, when_busy="refuse",
 
 ### Terminal commands (`ctx.tui.register_command`)
 
-Signature: `ctx.tui.register_command(name, description, handler, *, when_busy="refuse", subcommands=())`
+Signature: `ctx.tui.register_command(name, description, handler, *, when_busy="refuse", subcommands=(), background=False)`
 
-- Handler is `async` and receives `CommandContext` (`argument`, `ui`, `host`, `require_host()`).
+- Handler is `async` and receives `CommandContext` (`argument`, `ui`, `host`, `require_host()`, and `draft`, the original submitted line when available).
+- Set `background=True` for a command that does not take the foreground slot even when idle.
 - Returns `CommandResult(message="", notification="", widget=None, relayout=False, intro="", run=None)`.
 
 ### `when_busy` policies

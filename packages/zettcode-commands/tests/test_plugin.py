@@ -24,6 +24,7 @@ def test_the_commands_are_registered_in_the_order_help_lists_them(tmp_path: Path
     assert "/help" not in names, "the help plugin registers its own command"
     assert names[-1:] == ["/hub"]
     assert {"/resume", "/model", "/btw", "/bash", "/clear", "/quit", "/hub"} <= set(names)
+    assert next(command for command in ctx.tui.registered_commands if command.name == "/btw").when_busy == "now"
     assert ctx.commands.commands == (), "`/code-review` is the SDK's plain command, not a page of this plugin"
 
 

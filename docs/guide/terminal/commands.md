@@ -46,8 +46,8 @@ Commands are listed in registration order: shell, agent, then [plugins](/guide/e
 
 | Behavior | Commands |
 | --- | --- |
-| Run immediately | `/help`, `/plugins`, `/context`, `/usage`, `/theme`, `/bash`, `/title`, `/permission`, `/effort`, `/model`, `/quit`, `/config list` |
-| Queue until the current turn ends | `/btw`, `/daemon` (`/bgagent`), `/swarm`, `/compact`, `/export`, `/recap` |
+| Run immediately | `/help`, `/plugins`, `/context`, `/usage`, `/theme`, `/bash`, `/title`, `/permission`, `/effort`, `/model`, `/quit`, `/config list`, `/btw` (one side question at a time) |
+| Queue until the current turn ends | `/daemon` (`/bgagent`), `/swarm`, `/compact`, `/export`, `/recap` |
 | Prompt for **Follow up** or **Steer** | `/code-review` (falls back to follow-up if the active turn cannot be steered) |
 | Refused (`busy`) | `/new`, `/clear`, `/resume`, `/fork`, `/rewind`, `/continue`, mutating `/config` subcommands |
 

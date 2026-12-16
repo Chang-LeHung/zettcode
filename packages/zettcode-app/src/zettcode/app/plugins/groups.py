@@ -326,6 +326,7 @@ class TuiGroups(TuiGroup):
         *,
         when_busy: Any = "refuse",
         subcommands: Any = (),
+        background: bool = False,
     ) -> Any:
         """Register one slash command the shell will offer and run.
 
@@ -383,6 +384,7 @@ class TuiGroups(TuiGroup):
                         handler=handler,
                         when_busy=when_busy,
                         subcommands=subcommands,
+                        background=background,
                     ),
                 )
             )

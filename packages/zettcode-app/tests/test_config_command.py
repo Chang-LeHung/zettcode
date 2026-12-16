@@ -1799,8 +1799,11 @@ async def test_btw_on_a_machine_with_no_model_refuses_and_starts_nothing(shell):
     """
     fx = shell(BARE, require_models=False)
 
-    await fx.command("/btw what is in this file?")
+    fx.harness.write("/btw what is in this file?")
+    fx.harness.press("enter")
+    await asyncio.gather(*fx.app._now_tasks)
 
+    assert fx.app.side_answer_panel.answer is None
     assert [error for error in fx.errors() if "/btw asks it once there is one" in error], fx.errors()
     assert "still in the box" not in "\n".join(error for error in fx.errors()), "the box is empty: a command cleared it"
     assert fx.app.agent.runtime.client is None

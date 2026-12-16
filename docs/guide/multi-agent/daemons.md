@@ -125,7 +125,7 @@ Open `/hub` in the terminal and press `Tab` to switch across **Graph**, **Sessio
 
 - **`CTX`:** latest measured context tokens and percentage of the recorded model window. On **Daemons** and **Subagents**, `→ 80%` (or `— · compact at 80%` before the first call) marks the auto-compaction threshold. A `*` indicates a fallback reading from saved native session metadata when the daemon has not yet reported live context.
 - **`MODEL`:** recorded model name plus the last reported reasoning effort (e.g., `GPT-6.2-sol · high`).
-- **`CACHE`:** cache-read tokens divided by total input tokens across the selected conversation branch (including tool loops and `/btw`, excluding compaction summaries and abandoned rewind branches). `0.00%` is a measured miss; `—` means no measured input or missing cache counters. External harnesses display vendor-reported counters only.
+- **`CACHE`:** cache-read tokens divided by total input tokens across the selected conversation branch (including tool loops, excluding ephemeral `/btw` questions, compaction summaries and abandoned rewind branches). `0.00%` is a measured miss; `—` means no measured input or missing cache counters. External harnesses display vendor-reported counters only.
 
 ### Hub Graph tab
 

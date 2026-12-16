@@ -108,9 +108,10 @@ hook 签名与可变上下文来自 `zett-agent`。使用 `ctx.agent.register_ex
 
 ### 终端命令（`ctx.tui.register_command`）
 
-签名：`ctx.tui.register_command(name, description, handler, *, when_busy="refuse", subcommands=())`
+签名：`ctx.tui.register_command(name, description, handler, *, when_busy="refuse", subcommands=(), background=False)`
 
-- 处理函数为 `async`，接收 `CommandContext`（`argument`、`ui`、`host`、`require_host()`）。
+- 处理函数为 `async`，接收 `CommandContext`（`argument`、`ui`、`host`、`require_host()`，以及可用时的原始输入 `draft`）。
+- `background=True` 表示命令即使在终端空闲时也不占用前台执行槽。
 - 返回 `CommandResult(message="", notification="", widget=None, relayout=False, intro="", run=None)`。
 
 ### `when_busy` 策略

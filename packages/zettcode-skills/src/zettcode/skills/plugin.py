@@ -48,8 +48,22 @@ class SkillTool(Plugin[PluginContext]):
             return
 
         def build(_: AgentBuild) -> AgentExtension:
+            from zett_agent.agent import AgentRunContext
             from zett_agent.extensions.skill import SkillExtension
 
-            return SkillExtension(config.skill_search_roots())
+            from zettcode.engine.dialogue.side import is_ephemeral_side_run
+
+            class SessionSkills(SkillExtension):
+                name = "SkillExtension"
+
+                async def on_tool(self, context: AgentRunContext) -> None:
+                    if not is_ephemeral_side_run(context):
+                        await super().on_tool(context)
+
+                async def on_state(self, context: AgentRunContext) -> None:
+                    if not is_ephemeral_side_run(context):
+                        await super().on_state(context)
+
+            return SessionSkills(config.skill_search_roots())
 
         ctx.agent.register_extension_factory("SkillExtension", build)

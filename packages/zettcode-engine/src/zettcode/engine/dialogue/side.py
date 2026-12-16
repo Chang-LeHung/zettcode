@@ -17,12 +17,12 @@ question has no shell, so it is given the two search tools here.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from zett_agent.agent import AgentRunContext
 from zett_agent.extensions.base import AgentExtension
-from zett_agent.messages import UserMessage
+from zett_agent.messages import SystemMessage, UserMessage
 
 #: Attribute marking the message a side question is asked as.
 SIDE = "side"
@@ -36,8 +36,24 @@ READER = "reader"
 #: Attribute (and stored tag) saying the reader watched the exchange on screen.
 WATCHED = "watched"
 
-#: Tools a side question may use: the ones that only read.
-READ_ONLY_TOOLS = frozenset({"read", "read_file", "glob", "grep", "read_skill", "list_sessions", "message_history"})
+#: Attribute marking a side question that runs in its own ephemeral session: nothing is restored from or written to
+#: the session store, and the history it reads is the snapshot staged for that run.
+EPHEMERAL = "ephemeral"
+
+#: The terminal's ephemeral side answer only needs to read and search the workspace.
+SIDE_ANSWER_TOOLS = frozenset({"read", "read_file", "glob", "grep"})
+
+#: Stored SDK/plugin side questions retain their existing read-only tools.
+READ_ONLY_TOOLS = SIDE_ANSWER_TOOLS | {"read_skill", "list_sessions", "message_history"}
+
+
+def ephemeral_session_id(session_id: str) -> str:
+    """Return the isolated session id an ephemeral side run uses for one conversation.
+
+    The id is stable per conversation so the runtime's session map stays bounded, and distinct so zett-agent allows
+    the side request beside a main one. The colon keeps it outside the namespace of stored session ids.
+    """
+    return f"{session_id}:side"
 
 
 def is_reader(origin: object) -> bool:
@@ -45,7 +61,7 @@ def is_reader(origin: object) -> bool:
     return origin == READER
 
 
-def question(text: str, *, origin: str = READER, watched: bool | None = None) -> UserMessage:
+def question(text: str, *, origin: str = READER, watched: bool | None = None, ephemeral: bool = False) -> UserMessage:
     """Return the message a side question is asked as.
 
     Args:
@@ -57,12 +73,13 @@ def question(text: str, *, origin: str = READER, watched: bool | None = None) ->
             reader asked comes back, a plugin's own does not. It says nothing about a front end drawing the exchange
             now — a shell still drops a side question it did not begin — so setting it for something never drawn
             restores a row nobody saw.
+        ephemeral: Mark a question that runs in its own isolated, non-persistent session beside the conversation.
+            Its exchange is never written to the session store; the runner stages the history snapshot it reads.
     """
-    return UserMessage(
-        content=text,
-        attributes={SIDE: True, ORIGIN: origin, WATCHED: watched_by(origin, watched)},
-        include_in_messages=False,
-    )
+    attributes: dict[str, Any] = {SIDE: True, ORIGIN: origin, WATCHED: watched_by(origin, watched)}
+    if ephemeral:
+        attributes[EPHEMERAL] = True
+    return UserMessage(content=text, attributes=attributes, include_in_messages=False)
 
 
 def is_side(message: object) -> bool:
@@ -111,6 +128,16 @@ def is_side_run(context: AgentRunContext) -> bool:
     return is_side(getattr(context, "input_message", None))
 
 
+def is_ephemeral_side(message: object) -> bool:
+    """Return whether a message is a side question that runs in its own ephemeral session."""
+    return is_side(message) and bool(getattr(message, "attributes", {}).get(EPHEMERAL))
+
+
+def is_ephemeral_side_run(context: AgentRunContext) -> bool:
+    """Return whether the request being prepared is an ephemeral side question."""
+    return is_ephemeral_side(getattr(context, "input_message", None))
+
+
 def is_side_line(line: object) -> bool:
     """Return whether a stored line belongs to a side question.
 
@@ -157,8 +184,9 @@ class SideQuestions(AgentExtension):
     priority = 120
 
     def __init__(self) -> None:
-        """Start with no side question pending."""
+        """Start with no side question pending and no history snapshot staged."""
         self._pending = False
+        self._snapshots: dict[str, tuple[Any, ...]] = {}
 
     def begin(self) -> None:
         """Mark the run that is about to start as a side question."""
@@ -173,10 +201,33 @@ class SideQuestions(AgentExtension):
         """Return whether a side question is the run in flight."""
         return self._pending
 
+    def stage(self, session_id: str, messages: Sequence[Any]) -> None:
+        """Give an ephemeral side run the history snapshot it reads, keyed by its own session id."""
+        self._snapshots[session_id] = tuple(messages)
+
+    def discard(self, session_id: str) -> None:
+        """Forget a staged snapshot when its run ends, whether or not it consumed it."""
+        self._snapshots.pop(session_id, None)
+
     async def on_tool(self, context: AgentRunContext) -> None:
-        """Offer a side question the read tools only."""
-        if self._pending:
+        """Offer a side question the read tools only, without touching a concurrent main run."""
+        if self._pending or is_side_run(context):
             self._read_only(context)
+
+    async def on_state(self, context: AgentRunContext) -> None:
+        """Restore the staged history snapshot for an ephemeral side run.
+
+        The session store skips that run entirely, so the instructions built for this request stay and the dialogue
+        comes from the snapshot taken when the question was asked.
+        """
+        if not is_ephemeral_side_run(context):
+            return
+        session_id = context.config.session_id or ""
+        snapshot = self._snapshots.pop(session_id, None)
+        if snapshot is None:
+            raise RuntimeError("The history snapshot for this ephemeral side question is missing")
+        instructions = [message for message in context.state.messages if isinstance(message, SystemMessage)]
+        context.replace_messages([*instructions, *snapshot], emit_new=False)
 
     async def before_turn(self, context: AgentRunContext) -> None:
         """Prune again for a question that carried its own mark."""
@@ -189,8 +240,10 @@ class SideQuestions(AgentExtension):
         # Imported here: the tools bring the schema library, which a request that is not a side question never needs.
         from zettcode.tools.files import glob, grep
 
+        context.server_tools.clear()
+        allowed = SIDE_ANSWER_TOOLS if is_ephemeral_side_run(context) else READ_ONLY_TOOLS
         for name in tuple(context.tools):
-            if name not in READ_ONLY_TOOLS:
+            if name not in allowed:
                 context.tools.pop(name, None)
         for search in (glob, grep):
             if search.name not in context.tools:

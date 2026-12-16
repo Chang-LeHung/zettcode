@@ -58,7 +58,7 @@ A group is a named set of sessions written `#name`. Sending to `#name` delivers 
 | `message_history` | Read persisted message history with a session or group (own conversations and groups only). |
 | `manage_group` | Create, delete, leave, or add/remove members from a group. |
 
-Side questions (`/btw`) can call `list_sessions` and `message_history`, not `send_message`. To prevent infinite loops between agents, the broker tracks hop counts and blocks any message that would be the 7th hop.
+Terminal side questions (`/btw`) can only read and search workspace files; they do not have messaging tools. To prevent infinite loops between agents, the broker tracks hop counts and blocks any message that would be the 7th hop.
 
 ## Send from scripts and CI
 

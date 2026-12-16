@@ -811,6 +811,171 @@ async def test_a_side_question_can_be_streamed_and_still_adds_nothing_to_the_con
         ]
 
 
+async def test_ephemeral_side_runs_beside_main_without_writing_or_dispatching(tmp_path, monkeypatch):
+    from zettcode.engine.dialogue.side import ephemeral_session_id
+    from zettcode.engine.storage.records import SAFE_SESSION_ID
+    from zettcode.sdk.events import UsageUpdated
+    from zettcode.sdk.types import Usage
+
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def hold(request):
+        started.set()
+        await release.wait()
+        return "main done"
+
+    model = wire(monkeypatch, ScriptedModel("saved answer", hold, "private answer", "another private answer"))
+    async with make(tmp_path) as client:
+        session = client.session
+        await session.prompt("saved prompt")
+        observed = []
+        monkeypatch.setattr(client, "_stream_event", observed.append)
+        main_events = []
+
+        class Dispatcher:
+            async def dispatch(self, event):
+                main_events.append(event)
+
+        client._agent.set_event_dispatcher(Dispatcher())
+        main = asyncio.create_task(client.run("main in flight"))
+        try:
+            await asyncio.wait_for(started.wait(), 5)
+            store = client._agent.runtime.persistence
+            path = store.session_path(session.id)
+            before = path.read_bytes()
+            usage = session.usage
+            observed.clear()
+            main_events.clear()
+            async with session.side_stream("private question") as side:
+                await asyncio.wait_for(anext(side), 5)
+                with pytest.raises(SessionBusyError, match="side question"):
+                    session.side_stream("second while running")
+                assert not [event async for event in side if isinstance(event, UsageUpdated)]
+                result = side.result
+            assert result is not None and result.text == "private answer"
+            assert result.usage == Usage()
+            assert client.busy and session.usage == usage
+            assert not observed and not main_events
+            assert path.read_bytes() == before
+            side_id = ephemeral_session_id(session.id)
+            assert not SAFE_SESSION_ID.fullmatch(side_id)
+            assert not (path.parent.parent / side_id).exists()
+            request = model.requests[2]
+            assert "saved prompt" in str(request.messages)
+            assert {tool.name for tool in request.tools} == {"read_file", "glob", "grep"}
+        finally:
+            release.set()
+            await main
+        result = await session.side_stream("replacement")
+        assert result.text == "another private answer"
+        assert "private question" not in str(model.requests[3].messages)
+        assert "private answer" not in str(model.requests[3].messages)
+        assert not client.busy
+
+
+async def test_ephemeral_side_omits_skill_catalog_and_loader(tmp_path, monkeypatch):
+    model = wire(monkeypatch, ScriptedModel("main answer", "aside"))
+    root = tmp_path / "skills"
+    skill = root / "example-skill"
+    skill.mkdir(parents=True)
+    (skill / "SKILL.md").write_text("---\nname: example-skill\ndescription: Example workflow\n---\nInstructions.\n")
+    async with make(tmp_path, skills_enabled=True, skills_scope="workspace", skill_roots=(root,)) as client:
+        await client.prompt("hello")
+        await client.session.side_stream("explain")
+    main, side = model.requests
+    assert "read_skill" in {tool.name for tool in main.tools}
+    assert "Example workflow" in str(main.messages)
+    assert "read_skill" not in {tool.name for tool in side.tools}
+    assert "Example workflow" not in str(side.messages)
+    assert "read_skill" not in str(side.messages)
+
+
+async def test_ephemeral_snapshot_omits_unfinished_tool_batches_and_hosted_tools(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    model = wire(monkeypatch, ScriptedModel("saved", "aside"))
+    config = replace(models("scripted")[0], web_search=True)
+    async with make(tmp_path, models=(config,)) as client:
+        session = client.session
+        await session.prompt("saved prompt")
+        store = client._agent.runtime.persistence
+        await store.append(session.id, "interrupted", asks_for(call("read_file", call_id="unfinished")))
+        assert (await session.side_stream("explain")).text == "aside"
+        main, side = model.requests
+        assert main.server_tools and not side.server_tools
+        assert "saved prompt" in str(side.messages)
+        assert "unfinished" not in str(side.messages)
+
+
+async def test_ephemeral_side_checks_the_named_sessions_lock(tmp_path, monkeypatch):
+    model = wire(monkeypatch, ScriptedModel("saved answer", "aside"))
+    async with make(tmp_path) as owner:
+        await owner.prompt("saved prompt")
+        async with make(tmp_path) as other:
+            current = other.session
+            locked = other._handle(owner.session.id)
+            assert current.current and not current.locked and not locked.current
+            with pytest.raises(SessionLockedError):
+                await locked.side_stream("locked target")
+            assert (await current.side_stream("local question")).text == "aside"
+            assert current.current
+            assert len(model.requests) == 2
+
+
+async def test_ephemeral_side_leaves_main_tools_intact_and_holds_its_slot_during_close(tmp_path, monkeypatch):
+    from zettcode.sdk.events import TextDelta
+
+    closing, release = asyncio.Event(), asyncio.Event()
+
+    class Model(ScriptedModel):
+        async def stream(self, request):
+            if "private question" not in str(request.messages):
+                async for event in super().stream(request):
+                    yield event
+                return
+            from zett_agent.model import ModelEvent
+
+            yield ModelEvent.text("partial")
+            await asyncio.Future()
+
+    model = wire(monkeypatch, Model("main answer", "replacement answer"))
+    async with make(tmp_path) as client:
+        from contextlib import aclosing
+
+        original = client._agent.side_stream
+
+        async def hold_cleanup(session_id, text, **kwargs):
+            try:
+                async with aclosing(original(session_id, text, **kwargs)) as events:
+                    async for event in events:
+                        yield event
+            finally:
+                if text == "private question":
+                    closing.set()
+                    await release.wait()
+
+        monkeypatch.setattr(client._agent, "side_stream", hold_cleanup)
+        session = client.session
+        async with session.side_stream("private question") as side:
+            async for event in side:
+                if isinstance(event, TextDelta):
+                    break
+            assert not client.busy
+            assert (await client.run("main prompt")).text == "main answer"
+            names = {tool.name for tool in model.requests[0].tools}
+            assert {"write_file", "edit", "bash"} <= names
+            assert not names & {"glob", "grep"}
+            task = asyncio.create_task(side.aclose())
+            try:
+                await asyncio.wait_for(closing.wait(), 5)
+                with pytest.raises(SessionBusyError, match="side question"):
+                    session.side_stream("too early")
+            finally:
+                release.set()
+                await task
+        assert (await session.side_stream("replacement")).text == "replacement answer"
+
+
 async def test_a_streamed_side_question_that_is_empty_is_refused_before_anything_starts(tmp_path, monkeypatch):
     wire(monkeypatch, ScriptedModel("x"))
     async with make(tmp_path) as client:

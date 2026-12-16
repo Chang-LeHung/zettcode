@@ -37,7 +37,7 @@ Window   103,241 / 200,000 tokens   51.6% full
 | `System prompt` | ZettCode 基础指令（工具、工作区、日期），保持稳定以便前缀缓存。 |
 | `Environment notes` | 项目指令（`AGENTS.md`）与会话启动说明。 |
 | `Tool schemas` | 请求中提供的每个工具的名称、说明与参数 Schema（无论是否调用）。 |
-| `User messages` | 你的输入消息（含 `/btw`）。图片按固定 token 数计，不按文件体积计。 |
+| `User messages` | 你发给主对话的消息（不含 `/btw`）。图片按固定 token 数计，不按文件体积计。 |
 | `Assistant messages` | 模型回复、返回的推理过程以及工具调用。 |
 | `Tool output` | 文件内容、命令输出与搜索结果，通常是占比最大的一行。 |
 | `Compaction summary` | 此前压缩生成、用于替代较早对话的摘要。 |

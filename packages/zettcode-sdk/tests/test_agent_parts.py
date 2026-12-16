@@ -170,7 +170,7 @@ def test_the_skills_and_the_mcp_client_are_plugins_like_any_other_and_the_agent_
     names = [plugin.name for plugin in plugins.plugins]
     assert {"skills", "skill-tool", "mcp"} <= set(names)
     assert plugins.failed == ()
-    built = [type(extension).__name__ for extension in plugins.agent_extensions(AgentBuild(model=object()))]  # type: ignore[arg-type]
+    built = [extension.name for extension in plugins.agent_extensions(AgentBuild(model=object()))]  # type: ignore[arg-type]
     assert {"SkillExtension", "ReportingMcpExtension"} <= set(built)
 
     off = dataclasses.replace(config, disabled_plugins=("skills", "mcp"))

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator, AsyncIterator, Sequence
 from contextlib import aclosing
 from dataclasses import replace
@@ -19,7 +20,17 @@ from zett_agent.model import CacheMode
 from zett_agent.resume import ResumePoint
 
 from zettcode.config import ModelConfig
-from zettcode.engine.dialogue.side import ORIGIN, READER, SIDE, WATCHED, question, watched_by
+from zettcode.engine.dialogue.side import (
+    ORIGIN,
+    READER,
+    SIDE,
+    WATCHED,
+    ephemeral_session_id,
+    question,
+    watched_by,
+)
+from zettcode.engine.storage.locks import LOCK_FILE, SessionLocked
+from zettcode.filelock import is_held
 from zettcode.prompt import MentionPart, PromptPart, carries_image, model_text_part, plain_text
 
 from .base import AgentBase
@@ -160,6 +171,37 @@ class TurnsMixin(AgentBase):
         finally:
             if not side:
                 self._remember_model(session_id, used, requests)
+
+    async def side_stream(
+        self, session_id: str, text: str, *, cache: CacheMode | str | None = None
+    ) -> AsyncGenerator[AgentEvent, None]:
+        """Run a read-only question in isolation, over the durable history of the named conversation."""
+        runtime = self.runtime
+        if session_id == self.session_id:
+            self.require_session()
+        elif is_held(runtime.persistence.session_dir(session_id) / LOCK_FILE):
+            raise SessionLocked()
+        await runtime.start()
+        provider, effort = runtime.provider, runtime.effort
+        snapshot = await asyncio.to_thread(runtime.persistence.history_snapshot, session_id)
+        side_id = ephemeral_session_id(session_id)
+        runtime.sides.stage(side_id, snapshot)
+        try:
+            async with aclosing(
+                cast(
+                    "AsyncGenerator[AgentEvent]",
+                    runtime.started.agent.stream(
+                        question(text, watched=False, ephemeral=True),
+                        config=AgentRunConfig(session_id=side_id, cache_mode=cache_mode_of(cache, side=True)),
+                        model=provider,
+                        reasoning_effort=effort,
+                    ),
+                )
+            ) as events:
+                async for event in events:
+                    yield event
+        finally:
+            runtime.sides.discard(side_id)
 
     async def resume_point(self) -> ResumePoint | None:
         """Report where the active session was interrupted, or ``None`` when there is nothing to pick up.

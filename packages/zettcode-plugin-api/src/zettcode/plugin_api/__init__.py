@@ -142,6 +142,7 @@ _EXPORTS = {
     "PluginSettings": "zettcode.engine.plugins.settings",
     "ModelCapabilities": "zettcode.engine.extensions.capabilities",
     "ShellPolicy": "zettcode.engine.permission",
+    "is_side_run": "zettcode.engine.dialogue.side",
     "SessionStore": "zettcode.engine.storage.store",
     "CompactionCounter": "zettcode.engine.extensions.compaction",
     "Presenter": ".presenters",
@@ -197,6 +198,7 @@ _EXPORTS = {
 
 if TYPE_CHECKING:  # pragma: no cover - for type checkers, not the runtime
     from zettcode.config import ModelConfig, ZettCodeConfig
+    from zettcode.engine.dialogue.side import is_side_run
     from zettcode.engine.extensions.capabilities import ModelCapabilities
     from zettcode.engine.extensions.compaction import CompactionCounter
     from zettcode.engine.extensions.context import ContextReport, ContextShare
@@ -495,6 +497,7 @@ __all__ = [
     "PluginSettings",
     "ModelCapabilities",
     "ShellPolicy",
+    "is_side_run",
     "SessionStore",
     "CompactionCounter",
     "Api",

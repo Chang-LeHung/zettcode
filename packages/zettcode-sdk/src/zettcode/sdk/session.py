@@ -30,7 +30,7 @@ import asyncio
 import inspect
 from collections.abc import AsyncGenerator, Callable, Generator, Mapping, Sequence
 from contextlib import aclosing
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
 from types import TracebackType
@@ -303,6 +303,7 @@ class RunStream:
         raw: bool = False,
         keep_events: bool = False,
         side: bool = False,
+        side_lane: bool = False,
         defer_answers: bool = False,
     ) -> None:
         _check_timeout(timeout)
@@ -316,6 +317,7 @@ class RunStream:
         self._deadline = 0.0
         self._raw = raw
         self._side = side
+        self._side_lane = side_lane
         self._defer = defer_answers
         #: The approvals and questions a deferred run left open past their event; whatever is still open when the
         #: run ends is denied or declined, so a suspended tool call never waits on a run that is over.
@@ -346,7 +348,8 @@ class RunStream:
         except BaseException:
             self._release()
             raise
-        self._client._stream_event(event)
+        if not self._side_lane:
+            self._client._stream_event(event)
         if self._on_event is not None:
             try:
                 outcome = self._on_event(event)
@@ -406,11 +409,16 @@ class RunStream:
         Another task may be waiting for the next event of this very run; it is told the events are over.
         """
         self._closing = True
-        self._release()
-        pending = self._pending
-        if pending is not None and pending is not asyncio.current_task():
-            await self._stop(pending)
-        await self._gen.aclose()
+        if not self._side_lane:
+            self._release()
+        try:
+            pending = self._pending
+            if pending is not None and pending is not asyncio.current_task():
+                await self._stop(pending)
+            await self._gen.aclose()
+        finally:
+            if self._side_lane:
+                self._release()
 
     async def __aenter__(self) -> RunStream:
         return self
@@ -438,11 +446,15 @@ class RunStream:
         """Take the client for this run: the session is made current, and the busy slot is claimed."""
         client = self._client
         client._check_open()
-        client._claim(self)
+        if self._side_lane:
+            client._claim_side(self)
+        else:
+            client._claim(self)
         self._started = True
         try:
-            await self._session._activate(self)
-            self._baseline = self._session.usage
+            if not self._side_lane:
+                await self._session._activate(self)
+                self._baseline = self._session.usage
             if self._timeout is not None:
                 self._deadline = asyncio.get_running_loop().time() + self._timeout
         except BaseException:
@@ -451,13 +463,18 @@ class RunStream:
 
     def _release(self) -> None:
         self._finished = True
-        self._client._release(self)
+        if self._side_lane:
+            self._client._release_side(self)
+        else:
+            self._client._release(self)
 
     def _complete(self) -> None:
         """Give the client back; only natural exhaustion can turn collected events into a result."""
         if self.result is None and not self._closing:
-            self.result = self._collector.result(self._session.id, self._session.usage.since(self._baseline))
-        self._release()
+            usage = Usage() if self._side_lane else self._session.usage.since(self._baseline)
+            self.result = self._collector.result(self._session.id, usage)
+        if not self._side_lane or not self._closing:
+            self._release()
 
     # -- the run --
     async def _drive(self) -> AsyncGenerator[AnyEvent, None]:
@@ -477,9 +494,16 @@ class RunStream:
                 async with aclosing(cast("AsyncGenerator[Any, None]", self._source())) as events:
                     async for raw in events:
                         if self._raw:
-                            yield self._seen(RawEvent(raw.session_id or self._session.id, raw))
+                            session_id = self._session.id if self._side_lane else (raw.session_id or self._session.id)
+                            yield self._seen(RawEvent(session_id, raw))
                         for event in translate(raw, bridge, hosted):
-                            if isinstance(event, UsageUpdated) and event.session_id == self._session.id:
+                            if self._side_lane:
+                                event = replace(event, session_id=self._session.id)
+                            if (
+                                isinstance(event, UsageUpdated)
+                                and event.session_id == self._session.id
+                                and not self._side_lane
+                            ):
                                 self._client._describe(busy=True)
                             await self._answer(event)
                             self._hold(event)
@@ -848,6 +872,25 @@ class Session:
             on_event=on_event,
             timeout=timeout,
             side=True,
+        )
+
+    def side_stream(self, question: str, *, cache: CacheMode = "read") -> RunStream:
+        """Stream an ephemeral answer over this session's saved history, independently of the main run.
+
+        Only one such stream may run per client. Its events go only to the caller, and the question and answer
+        are not saved. Unlike :meth:`ask_stream`, it neither activates this session nor claims the main busy slot.
+        """
+        client = self._client
+        client._check_open()
+        client._check_side_free()
+        if not isinstance(question, str) or not question.strip():
+            raise ValueError("The question is empty")
+        return RunStream(
+            self,
+            lambda: client._agent.side_stream(self.id, question, cache=cache),
+            on_approval=None,
+            on_question=None,
+            side_lane=True,
         )
 
     async def ask(
