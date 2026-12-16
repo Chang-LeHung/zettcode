@@ -5,7 +5,7 @@ requires-python = ">=3.10"
 dynamic = ["version"]
 license = "MIT"
 authors = [{name = "Chang-LeHung"}]
-dependencies = ["zettcode-harness>=0.5.5,<0.6"]
+dependencies = ["zettcode-harness>=0.6.0,<0.7"]
 
 [project.entry-points."zettcode.harnesses"]
 agy = "zettcode.harness_agy.catalog:registration"

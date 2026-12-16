@@ -6,7 +6,7 @@ dynamic = ["version"]
 license = "MIT"
 authors = [{name = "Chang-LeHung"}]
 dependencies = [
-  "zettcode-harness>=0.5.5,<0.6",
+  "zettcode-harness>=0.6.0,<0.7",
   "openai-codex==0.174.0",
   "pydantic>=2.12",
 ]

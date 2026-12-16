@@ -18,7 +18,7 @@ classifiers = [
 ]
 dependencies = [
   # The plugin base classes, the notice the transcript recognises, and how an error is worded.
-  "zettcode-engine>=0.5.5,<0.6",
+  "zettcode-engine>=0.6.0,<0.7",
   # The MCP extension this subclasses.
   "zett-agent>=0.3.6,<0.4",
 ]
