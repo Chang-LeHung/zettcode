@@ -581,20 +581,28 @@ class ZettCodeApp(
                 return self._flash_line(in_panel=True)
         return TextLine(())
 
-    def start_effort_animation(self, previous: str, current: str) -> None:
-        """Animate the effort slot for a second, when the moment is right for it.
+    def _end_effort_animation(self) -> None:
+        """Drop any effort switch animation and release the frame-loop token it held."""
+        self._effort_animation = None
+        self.app.scheduler.animate(EFFORT_TOKEN, active=False)
+        self.root.sync_ultra_breathe()
+        self.app.request_layout()
 
-        Skipped while a request runs, because the waiting row already owns the
-        motion — one row owns it in this shell — and skipped under reduced motion,
-        which asks for none at all. That flag is read from the running app rather
-        than from the config it came from, so this reads the same snapshot every
-        other animation in the tree reads; `adopt` is what keeps them in step. The
-        transcript's own row reports the change either way, so nothing is lost when
-        the gauge does not appear.
+    def start_effort_animation(self, previous: str, current: str) -> None:
+        """Animate the native model's effort slot for a few seconds, when the moment is right for it.
+
+        Plays beside a running request: the waiting row and the header's gauge
+        hold separate frame-loop tokens and are painted in the same frame, so a
+        switch made while the model answers is seen as well as announced. Skipped
+        only under reduced motion, which asks for no motion at all; a gauge that
+        was already running is ended rather than left holding its token. That flag
+        is read from the running app rather than from the config it came from, so
+        this reads the same snapshot every other animation in the tree reads;
+        `adopt` is what keeps them in step. The transcript's own row reports the
+        change either way, so nothing is lost when the gauge does not appear.
         """
-        if self.app.reduced_motion or self._busy:
-            self._effort_animation = None
-            self.root.sync_ultra_breathe()
+        if self.app.reduced_motion:
+            self._end_effort_animation()
             return
         self._effort_animation = (previous, current, monotonic())
         self.app.scheduler.animate(EFFORT_TOKEN, active=True)
@@ -633,10 +641,7 @@ class ZettCodeApp(
         if self._effort_gauge() is None:
             # Past the last frame: the header goes back to the segments a plugin
             # registered, and the token goes with the animation.
-            self._effort_animation = None
-            self.app.scheduler.animate(EFFORT_TOKEN, active=False)
-            self.root.sync_ultra_breathe()
-            self.app.request_layout()
+            self._end_effort_animation()
             return
         self.app.invalidate()
 

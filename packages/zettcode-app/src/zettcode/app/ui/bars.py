@@ -211,9 +211,9 @@ class BarsMixin(ShellState):
     def _model_header_right(self) -> TextLine:
         """Return the header's right side: the plugins' segments, or the gauge.
 
-        A switch between effort levels owns this row for the second it animates:
+        A switch between effort levels owns this row for the few seconds it animates:
         the model and the gauge take the place of the segments a plugin
-        registered, which is a trade worth making for one second and the one
+        registered, which is a trade worth making for those seconds and the one
         moment a reader changed something here.
         """
         gauge = self._effort_gauge()

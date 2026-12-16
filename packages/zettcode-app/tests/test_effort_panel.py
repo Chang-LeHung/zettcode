@@ -350,9 +350,15 @@ async def test_under_reduced_motion_the_knob_jumps():
     assert not any(token.startswith("effort-panel") for token in app.app.scheduler.animations)
 
 
-async def test_over_a_running_request_enter_applies_the_level_and_leaves_the_waiting_rows_motion_alone():
+async def test_over_a_running_request_enter_applies_the_level_and_plays_the_header_animation_beside_the_waiting_row(
+    monkeypatch,
+):
     app = build_app(block=True)
     harness = _harness(app)
+    clock = [5_000.0]
+    monkeypatch.setattr(app_module, "monotonic", lambda: clock[0])
+    app.transcript.clock = lambda: clock[0]
+    harness.render()
     await _start_a_request(harness)
 
     await _typed_while_running(app, harness, "/effort")
@@ -360,8 +366,19 @@ async def test_over_a_running_request_enter_applies_the_level_and_leaves_the_wai
     harness.press("enter")
 
     assert app.agent.effort == "high"
-    assert app._effort_animation is None, "the waiting row owns the motion"
+    assert app._effort_animation is not None, "the header's gauge plays beside the waiting row"
+    assert {"activity", "effort"} <= set(app.app.scheduler.animations)
+    before_frame = app.transcript.frame
+    clock[0] += 0.5
+    frame = harness.render().text
+    assert "Processing" in frame, "the waiting row keeps painting"
+    assert "\u2501" in frame or "\u2578" in frame, "and the gauge paints in the same frame"
+    assert app.transcript.frame != before_frame, "the waiting row advanced through the tick loop"
     assert not app.task.done()
+    clock[0] += EFFORT_SECONDS
+    harness.render()
+    assert app._effort_animation is None and "effort" not in app.app.scheduler.animations
+    assert "activity" in app.app.scheduler.animations
     await _stop(app)
 
 
