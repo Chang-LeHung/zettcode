@@ -11,7 +11,11 @@ import zlib
 from pathlib import Path
 
 import pytest
-from zett_agent.messages import ImageContent, TextContent
+from pydantic import ValidationError
+from zett_agent.agent import Agent
+from zett_agent.events import AgentEventType
+from zett_agent.messages import AssistantMessage, ImageContent, TextContent, ToolCall, ToolMessage
+from zett_agent.model import ModelEvent, ModelResponse, RetryOptions
 
 from zettcode.tools.files import edit, glob, grep, read, read_file, write_file
 from zettcode.tools.output import MAX_OUTPUT_BYTES
@@ -43,6 +47,43 @@ def here(tmp_path: Path, monkeypatch) -> Path:
 
 
 # -- read and read_file ------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("reader", [read, read_file], ids=["read", "read_file"])
+async def test_read_normalizes_only_the_result_count(here: Path, reader):
+    assert await reader.handler(file_path="a.txt", limit=0) == await reader.handler(file_path="a.txt", limit=1)
+    assert await reader.handler(file_path="a.txt", limit="2.9") == await reader.handler(file_path="a.txt", limit=2)
+    with pytest.raises(ValidationError, match="offset"):
+        await reader.handler(file_path="a.txt", offset=0)
+    for invalid in (True, "not a number", float("inf")):
+        with pytest.raises(ValidationError, match="limit"):
+            await reader.handler(file_path="a.txt", limit=invalid)
+
+
+async def test_a_model_read_uses_the_normalized_count_but_keeps_the_original_call(here: Path):
+    followup_limits = []
+
+    class Model:
+        retry = RetryOptions(max_retries=0)
+
+        async def stream(self, request):
+            if isinstance(request.messages[-1], ToolMessage):
+                (call,) = [
+                    call for msg in request.messages if isinstance(msg, AssistantMessage) for call in msg.tool_calls
+                ]
+                followup_limits.append(call.arguments["limit"])
+                yield ModelEvent.completed(ModelResponse(AssistantMessage(content="done")))
+            else:
+                call = ToolCall("read-1", "read", {"file_path": "a.txt", "limit": 2.9})
+                yield ModelEvent.completed(ModelResponse(AssistantMessage(tool_calls=(call,))))
+
+    agent = await Agent.create(Model(), tools=[read])
+    events = [event async for event in agent.stream("read a.txt")]
+    (started,) = [event for event in events if event.type is AgentEventType.TOOL_STARTED]
+    (completed,) = [event for event in events if event.type is AgentEventType.TOOL_COMPLETED]
+    assert started.tool_calls[0].arguments["limit"] == completed.tool_calls[0].arguments["limit"] == 2.9
+    assert followup_limits == [2.9]
+    assert completed.message.content == "1\tone\n2\ttwo\n\n... [more lines; continue with offset=3]"
 
 
 async def test_read_returns_text_as_a_range_and_a_picture_as_an_image(here: Path):
@@ -88,6 +129,7 @@ async def test_a_call_that_names_no_limit_gets_a_page_of_two_thousand_lines(here
 
     for reader in (read, read_file):
         text = await reader.handler(file_path="page.txt")
+        assert await reader.handler(file_path="page.txt", limit=20_000) == text
 
         assert text.startswith("1\tline 1\n")
         assert "2000\tline 2000" in text
@@ -99,6 +141,7 @@ async def test_a_default_page_is_also_held_to_the_byte_budget(here: Path):
     (here / "wide.txt").write_text("".join("x" * 39 + "\n" for _ in range(2_000)))
 
     text = await read_file.handler(file_path="wide.txt")
+    assert await read_file.handler(file_path="wide.txt", limit=20_000) == text
 
     assert "output truncated; continue with offset=" in text
     assert "line truncated" not in text and "read it with the shell" not in text
@@ -192,6 +235,34 @@ async def test_an_absolute_path_is_taken_as_it_is_and_so_is_one_outside_the_dire
 
 
 # -- glob and grep -----------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("search", [glob, grep], ids=["glob", "grep"])
+async def test_search_normalizes_the_result_count(here: Path, search):
+    arguments = {"pattern": "src/*.py"} if search is glob else {"pattern": "a", "file_pattern": "src/*.py"}
+    assert await search.handler(**arguments, max_results=0) == await search.handler(**arguments, max_results=1)
+    assert await search.handler(**arguments, max_results=2.9) == await search.handler(**arguments, max_results=2)
+    with pytest.raises(ValidationError, match="max_results"):
+        await search.handler(**arguments, max_results=True)
+
+
+@pytest.mark.parametrize("search", [glob, grep], ids=["glob", "grep"])
+async def test_search_clamps_above_the_advertised_maximum(here: Path, monkeypatch, search):
+    from zettcode.tools.files import Pattern
+
+    (here / "a").write_text("x\n" * 5001, encoding="utf-8")
+    if search is glob:
+        # Isolate the count from filesystem traversal without creating thousands of files.
+        monkeypatch.setattr(Pattern, "matches", lambda self: iter(here / f"{index:04d}" for index in range(5001)))
+        arguments = {"pattern": "*"}
+    else:
+        arguments = {"pattern": "x", "file_pattern": "a"}
+
+    result = await search.handler(**arguments, max_results=50_000)
+
+    *matches, marker = result.splitlines()
+    assert len(matches) == 5000
+    assert marker.startswith("... [truncated;")
 
 
 async def test_glob_lists_sorted_paths_in_the_style_of_the_pattern(here: Path):
@@ -328,9 +399,5 @@ async def test_edit_refuses_an_edit_with_nothing_to_find_and_a_call_with_a_field
 
 
 async def test_a_call_with_an_argument_the_tool_does_not_have_is_refused(here: Path):
-    from pydantic import ValidationError
-
-    with pytest.raises(ValidationError):
-        await read.handler(file_path="a.txt", mode="rb")
-    with pytest.raises(ValidationError):
-        await read.handler(file_path="a.txt", limit=5000)
+    with pytest.raises(ValidationError, match="mode"):
+        await read.handler(file_path="a.txt", mode="rb", limit=5000)

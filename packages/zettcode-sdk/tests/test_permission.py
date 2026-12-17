@@ -9,6 +9,7 @@ from types import SimpleNamespace
 import pytest
 from zett_agent.extensions.shell_approval import ShellApprovalExtension, ShellApprovalMode
 from zett_agent.messages import ToolCall
+from zett_agent.tools import AgentTool
 
 from zettcode.engine.permission import (
     DENIED_MESSAGE,
@@ -46,11 +47,12 @@ class _AskedTheReader(Exception):
 
 
 class _Context:
-    """The two things the approval extension touches before it asks the reader."""
+    """The run context surface the approval extension touches before it asks the reader."""
 
     def __init__(self) -> None:
         self.config = SimpleNamespace(session_id="session-1")
         self.session_id = "session-1"
+        self.tools: dict[str, AgentTool] = {}
         self.asked: list[object] = []
 
     async def emit(self, event: object) -> None:
