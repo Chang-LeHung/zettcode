@@ -32,6 +32,7 @@ from zettcode.plugin_api.entries import (
     ReadEntry,
     RelayEntry,
     ShellEntry,
+    TaskEntry,
     TextEntry,
     ThinkingEntry,
     ToolEntry,
@@ -525,7 +526,10 @@ class ToolPresenter(Presenter[T]):
         if disclosure:
             heading.append(Span(disclosure, muted))
         lines = [TextLine(), TextLine(tuple(heading))]
-        if compact and not entry.expanded:
+        live = self.live_lines(entry, width, muted) if running else []
+        if live:
+            lines.extend(live)
+        elif compact and not entry.expanded:
             if entry.status is EntryStatus.FAILED:
                 lines.extend(self.error_summary_lines(entry, width, theme, muted))
         else:
@@ -566,6 +570,10 @@ class ToolPresenter(Presenter[T]):
 
     def after_title(self, entry: T, theme: Theme) -> list[Span]:
         """Return what follows the title on the heading row; a plain tool has nothing to add."""
+        return []
+
+    def live_lines(self, entry: T, width: int, muted: Style) -> list[TextLine]:
+        """Return activity important enough to show even in compact mode, if any."""
         return []
 
     def body_lines(self, entry: T, width: int, theme: Theme, muted: Style) -> list[TextLine]:
@@ -883,6 +891,13 @@ class TaskPresenter(NamedToolPresenter[ToolEntry]):
     """Work handed to a subagent: the profile names the row, and the report is the body."""
 
     names = frozenset({"task"})
+
+    def live_lines(self, entry: ToolEntry, width: int, muted: Style) -> list[TextLine]:
+        if not isinstance(entry, TaskEntry) or entry.external_arguments is not None:
+            return []
+        lead = f"{' ' * CONTENT_INDENT}\u2514 "
+        text = truncate(entry.activity or "Starting subagent…", max(1, width - display_width(lead)))
+        return [TextLine((Span(lead, muted), Span(text, muted)))]
 
 
 class HistoryPresenter(NamedToolPresenter[ToolEntry]):

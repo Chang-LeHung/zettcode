@@ -30,7 +30,7 @@ async with client.prompt("fix the failing test") as run:
 
 ## The events
 
-The first seven are exported from `zettcode.sdk`; the rest live in `zettcode.sdk.events`.
+Import any event class from `zettcode.sdk.events`. For example, `SubagentActivity` and `ToolFinished` are also available directly from `zettcode.sdk`.
 
 | Event | Fields | When |
 | --- | --- | --- |
@@ -39,6 +39,7 @@ The first seven are exported from `zettcode.sdk`; the rest live in `zettcode.sdk
 | `ReasoningStarted` | — | A span of reasoning began. |
 | `ReasoningFinished` | — | The span ended, whether the model went on to answer or to call a tool. |
 | `ToolStarted` | `call_id`, `name`, `arguments` | The model called a tool and it is starting. |
+| `SubagentActivity` | `call_id`, `activity` | Replace the one-line live status of the parent `task` call. Its final report still arrives in `ToolFinished`. |
 | `ToolFinished` | `call_id`, `name`, `output`, `ok`, `skipped` | A tool ended, in success, failure, or because it never ran. |
 | `ApprovalRequested` | `call_id`, `command`, `timeout_seconds`, `remember_supported`, `work_dir` | A shell command waits for your decision. |
 | `QuestionAsked` | `call_id`, `question`, `options`, `allow_multiple` | The model asked you something. |

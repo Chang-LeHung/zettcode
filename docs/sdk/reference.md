@@ -43,6 +43,7 @@ from zettcode.sdk import (
     TextDelta,
     ReasoningDelta,
     ToolStarted,
+    SubagentActivity,
     ToolFinished,
     ServerToolStarted,
     ServerToolFinished,
@@ -377,6 +378,7 @@ Every event is a frozen dataclass deriving from `Event(session_id: str)`.
 | `ReasoningStarted` | — |
 | `ReasoningFinished` | — |
 | `ToolStarted` | `call_id`, `name`, `arguments` |
+| `SubagentActivity` | `call_id` of the parent `task` call, `activity` — a one-line live status, not a tool result |
 | `ToolFinished` | `call_id`, `name`, `output`, `ok`, `skipped=False` |
 | `ServerToolStarted` | `call_id`, `name`, `arguments` — a tool the endpoint runs, such as a web search |
 | `ServerToolFinished` | `call_id`, `name`, `arguments`, `output`, `ok` — the query, the pages, and whether it worked |

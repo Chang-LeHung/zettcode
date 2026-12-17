@@ -419,6 +419,7 @@ export type RunEvent =
   | { type: "reasoning_started" }
   | { type: "reasoning_finished" }
   | { type: "tool_started"; call_id: string; name: string; arguments: Record<string, unknown> }
+  | { type: "subagent_activity"; call_id: string; activity: string }
   | { type: "tool_finished"; call_id: string; name: string; output: string; ok: boolean; skipped: boolean }
   | { type: "server_tool_started"; call_id: string; name: string; arguments: Record<string, unknown> }
   | {

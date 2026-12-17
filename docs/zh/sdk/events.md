@@ -30,7 +30,7 @@ async with client.prompt("fix the failing test") as run:
 
 ## 事件列表
 
-前七个从 `zettcode.sdk` 导出，其余在 `zettcode.sdk.events` 中。
+所有事件类都可以从 `zettcode.sdk.events` 导入。`SubagentActivity`、`ToolFinished` 等常用事件也可以直接从 `zettcode.sdk` 导入。
 
 | 事件 | 字段 | 何时产生 |
 | --- | --- | --- |
@@ -39,6 +39,7 @@ async with client.prompt("fix the failing test") as run:
 | `ReasoningStarted` | — | 一段推理开始。 |
 | `ReasoningFinished` | — | 这段推理结束，无论模型接着回答还是调用工具。 |
 | `ToolStarted` | `call_id`、`name`、`arguments` | 模型调用了一个工具，它正在开始。 |
+| `SubagentActivity` | `call_id`、`activity` | 替换父级 `task` 调用的单行实时状态。最终报告仍由 `ToolFinished` 返回。 |
 | `ToolFinished` | `call_id`、`name`、`output`、`ok`、`skipped` | 工具结束了：成功、失败，或根本没有运行。 |
 | `ApprovalRequested` | `call_id`、`command`、`timeout_seconds`、`remember_supported`、`work_dir` | 一条 shell 命令在等你决定。 |
 | `QuestionAsked` | `call_id`、`question`、`options`、`allow_multiple` | 模型问了你一个问题。 |

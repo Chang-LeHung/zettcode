@@ -36,6 +36,7 @@ data: {"text":"已经加上分页 …","session_id":"01a15…","usage":{…},"to
 | `reasoning_started` | — | 一段推理开始。 |
 | `reasoning_finished` | — | 这段推理结束,无论模型接着回答还是调用工具。 |
 | `tool_started` | `call_id`, `name`, `arguments` | 工具调用开始。 |
+| `subagent_activity` | `call_id`, `activity` | 替换父级 `task` 调用的实时状态。这不是任务结果。 |
 | `tool_finished` | `call_id`, `name`, `output`, `ok`, `skipped` | 工具结束,成功或失败;`skipped` 表示被 steer 取代。 |
 | `approval_requested` | `call_id`, `command`, `work_dir`, `approved` | 模型想运行一条 shell 命令。见下文。 |
 | `question_asked` | `call_id`, `question`, `options`, `allow_multiple`, `answered` | 模型问了问题。 |

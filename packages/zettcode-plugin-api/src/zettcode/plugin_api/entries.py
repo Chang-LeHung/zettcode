@@ -250,6 +250,18 @@ class ToolEntry(TimedEntry):
 
 
 @dataclass(slots=True, kw_only=True)
+class TaskEntry(ToolEntry):
+    """A delegated task's transient activity, separate from the final report."""
+
+    activity: str = ""
+
+    def finish(self, status: EntryStatus, now: float) -> None:
+        """Drop the live summary even if the turn was interrupted before the tool returned."""
+        self.activity = ""
+        ToolEntry.finish(self, status, now)
+
+
+@dataclass(slots=True, kw_only=True)
 class ReadEntry(ToolEntry):
     """A file that was read: its body is source code, drawn as the language it is.
 

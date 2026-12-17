@@ -10,7 +10,15 @@ from __future__ import annotations
 
 from collections.abc import Callable, Mapping
 
-from zettcode.plugin_api.entries import EntryKind, EntryStatus, MarkdownEntry, ShellEntry, ThinkingEntry, ToolEntry
+from zettcode.plugin_api.entries import (
+    EntryKind,
+    EntryStatus,
+    MarkdownEntry,
+    ShellEntry,
+    TaskEntry,
+    ThinkingEntry,
+    ToolEntry,
+)
 from zettcode.presenters.text import COMPACTING_LABEL, limit_output
 
 from ..external_tools import open_external_tool
@@ -153,6 +161,21 @@ class StreamMixin(TurnMixin):
         # The tool's own handler decides which entry the call is, so what a row carries is its
         # tool's business and this opens every one the same way.
         self._add(self.renderers.open_tool(name, arguments, id=self._next_id, call_id=call_id, started_at=self.clock()))
+
+    def update_task_activity(self, call_id: str, activity: str) -> None:
+        """Update one live native task, never a settled, external, or unrelated tool row."""
+        for index in range(len(self.entries) - 1, self._turn_from - 1, -1):
+            entry = self.entries[index]
+            if isinstance(entry, ToolEntry) and entry.call_id == call_id:
+                if (
+                    isinstance(entry, TaskEntry)
+                    and entry.running
+                    and entry.external_arguments is None
+                    and entry.activity != activity
+                ):
+                    entry.activity = activity
+                    self._changed(entry)
+                break
 
     def start_external_tool(self, harness: str, call_id: str, name: str, arguments: object) -> None:
         """Open a display-only row from a vendor call or its locally journaled payload."""

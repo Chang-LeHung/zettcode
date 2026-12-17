@@ -253,8 +253,9 @@ def _extension_class() -> Callable[..., SubAgentExtension]:
     from zett_agent.extensions.subagent import SubAgentExtension
     from zett_agent.model import ReasoningEffort
     from zett_agent.tools.base import AgentTool as Tool
+    from zett_agent.tools.base import current_tool_call_id
 
-    from .relay import RelayingAgent, relay_to
+    from .relay import RelayingAgent, SubagentShellActivity, relay_to
 
     class ParentModelSubAgents(SubAgentExtension):
         """The framework's ``task`` tool, with the child on the parent's model and an optional effort."""
@@ -311,11 +312,11 @@ def _extension_class() -> Callable[..., SubAgentExtension]:
                 config=AgentRunConfig(session_id=child_session_id, parent_session_id=context.session_id),
                 system_prompt=definition.system_prompt,
                 tools=definition.tools,
-                extensions=extensions,
+                extensions=(*extensions, SubagentShellActivity()),
                 reasoning_effort=effort,
                 max_iterations=definition.max_iterations,
             )
-            child.relay = relay_to(context)
+            child.relay = relay_to(context, current_tool_call_id())
             return child
 
         def _build_tool(self, context: AgentRunContext, subagents: Any) -> AgentTool:

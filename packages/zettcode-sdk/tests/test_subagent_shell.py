@@ -31,6 +31,7 @@ from zettcode.config import ModelConfig
 from zettcode.engine.dialogue.side import SideQuestions
 from zettcode.engine.extensions.capabilities import ModelCapabilities
 from zettcode.engine.extensions.files import CodingBundle
+from zettcode.engine.extensions.relay import SUBAGENT_ACTIVITY
 from zettcode.engine.extensions.subagents import subagent_extension
 from zettcode.engine.extensions.usage import UsageExtension
 from zettcode.engine.permission import DENIED_MESSAGE, Permission, ShellDenyExtension, ShellPolicy
@@ -246,7 +247,11 @@ def test_an_extension_a_third_party_plugin_brings_reaches_a_child_by_default(tmp
 
 
 async def test_at_ask_the_childs_command_is_put_to_the_person_through_the_parent_and_runs_when_approved(tmp_path: Path):
-    world = _World(tmp_path, _Scripted(("bash", {"command": "echo from-child"})), Permission.ASK)
+    world = _World(
+        tmp_path,
+        _Scripted(("bash", {"command": "echo from-child", "description": "Check\noutput", "work_dir": "."})),
+        Permission.ASK,
+    )
 
     result = await world.run(decision="execute")
 
@@ -257,6 +262,18 @@ async def test_at_ask_the_childs_command_is_put_to_the_person_through_the_parent
     child = asked.payload["session_id"]
     assert child != "parent" and world.store.read(child).parent_session_id == "parent", "and names the child's own"
     assert "from-child" in world.report
+    updates = world.asked(SUBAGENT_ACTIVITY)
+    assert [event.payload for event in updates] == [
+        {"call_id": "task-1", "activity": activity}
+        for activity in (
+            "Waiting for model",
+            "Running command: Check output (.)",
+            "Waiting for command approval: Check output (.)",
+            "Running command: Check output (.)",
+            "Ran command: Check output (.) · Waiting for model",
+        )
+    ]
+    assert world.events.index(updates[2]) < world.events.index(asked)
 
 
 async def test_a_command_the_person_refuses_does_not_run_and_the_child_is_told(tmp_path: Path):
@@ -267,6 +284,12 @@ async def test_a_command_the_person_refuses_does_not_run_and_the_child_is_told(t
 
     assert not marker.exists()
     assert "aborted by user" in world.report
+    assert [event.payload["activity"] for event in world.asked(SUBAGENT_ACTIVITY)] == [
+        "Waiting for model",
+        "Running command",
+        "Waiting for command approval",
+        "Failed: Running command · Waiting for model",
+    ]
 
 
 async def test_at_deny_the_childs_command_is_refused_without_asking_anyone(tmp_path: Path):
