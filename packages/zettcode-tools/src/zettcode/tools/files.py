@@ -20,7 +20,7 @@ from typing import Annotated
 
 from pydantic import Field
 from zett_agent.messages import ImageBytesSource, ImageContent, TextContent
-from zett_agent.tools.base import tool
+from zett_agent.tools import normalize_numeric_args, tool
 
 from .images import MAX_IMAGE_BYTES, SIGNATURE_BYTES, image_media_type
 from .output import MAX_MATCH_BYTES, MAX_OUTPUT_BYTES, utf8_prefix
@@ -55,6 +55,7 @@ def _image_type_of(path: Path) -> str | None:
 
 
 @tool
+@normalize_numeric_args("limit")
 def read(file_path: FilePath, offset: Offset = 1, limit: Limit = MAX_READ_LINES) -> ReadResult:
     """Read a local file: UTF-8 text as a line range, or a PNG, JPEG, GIF, or WebP image as an image.
 
@@ -96,6 +97,7 @@ def read(file_path: FilePath, offset: Offset = 1, limit: Limit = MAX_READ_LINES)
 
 
 @tool
+@normalize_numeric_args("limit")
 def read_file(file_path: FilePath, offset: Offset = 1, limit: Limit = MAX_READ_LINES) -> str:
     """Read a line range from a UTF-8 text file.
 
@@ -124,6 +126,7 @@ def read_file(file_path: FilePath, offset: Offset = 1, limit: Limit = MAX_READ_L
 
 
 @tool
+@normalize_numeric_args("max_results")
 def glob(pattern: Expression, max_results: MaxResults = 200) -> str:
     """Find paths matching a relative or absolute glob pattern.
 
@@ -161,6 +164,7 @@ def glob(pattern: Expression, max_results: MaxResults = 200) -> str:
 
 
 @tool
+@normalize_numeric_args("max_results")
 def grep(
     pattern: Expression,
     file_pattern: Expression = "**/*",
