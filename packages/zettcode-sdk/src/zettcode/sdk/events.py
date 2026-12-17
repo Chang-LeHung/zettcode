@@ -48,6 +48,7 @@ __all__ = [
     "Steered",
     "SteeringFinished",
     "SteeringInterrupted",
+    "SubagentActivity",
     "TextDelta",
     "ToolFinished",
     "ToolStarted",
@@ -134,6 +135,14 @@ class ToolStarted(Event):
     call_id: str
     name: str
     arguments: dict[str, object]
+
+
+@dataclass(frozen=True, slots=True)
+class SubagentActivity(Event):
+    """A display-only summary for a running subagent, keyed by the parent's ``task`` call ID."""
+
+    call_id: str
+    activity: str
 
 
 @dataclass(frozen=True, slots=True)
@@ -414,6 +423,7 @@ AnyEvent: TypeAlias = (
     | ReasoningStarted
     | ReasoningFinished
     | ToolStarted
+    | SubagentActivity
     | ToolFinished
     | ServerToolStarted
     | ServerToolFinished

@@ -315,13 +315,14 @@ def test_a_chat_preamble_is_dropped_only_where_it_can_appear():
 
 
 def test_each_family_of_tool_opens_the_entry_that_carries_what_its_row_shows():
-    from zettcode.plugin_api.entries import DeleteEntry, EditEntry, ReadEntry, ShellEntry, ToolEntry, WriteEntry
+    from zettcode.plugin_api import DeleteEntry, EditEntry, ReadEntry, ShellEntry, TaskEntry, ToolEntry, WriteEntry
 
     kinds = {
         "read_file": (ReadEntry, {"path": "a.py"}),
         "write_file": (WriteEntry, {"path": "a.py", "content": "x"}),
         "replace_in_file": (EditEntry, {"path": "a.py", "edits": []}),
         "bash": (ShellEntry, {"command": "ls"}),
+        "task": (TaskEntry, {"subagent_type": "explore", "description": "delegate"}),
         "grep": (ToolEntry, {"pattern": "x"}),
         "delete_file": (DeleteEntry, {"path": "a.py"}),
         "something_new": (ToolEntry, {}),

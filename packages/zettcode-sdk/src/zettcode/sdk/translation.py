@@ -21,6 +21,7 @@ from zett_agent.messages import TextContent
 from zettcode.engine.dialogue.ask import question_from
 from zettcode.engine.extensions.context import ContextReport as EngineContextReport
 from zettcode.engine.extensions.mcp_notice import notice_from, notice_level_from
+from zettcode.engine.extensions.relay import MAX_ACTIVITY, SUBAGENT_ACTIVITY
 from zettcode.engine.extensions.usage import USAGE_EVENT_NAME, UsageSnapshot
 from zettcode.engine.server_tools import ServerToolRun, describe_output, not_reported
 from zettcode.engine.storage.ledger import Ledger, SessionStats, SessionUsage, Tally
@@ -43,6 +44,7 @@ from .events import (
     Steered,
     SteeringFinished,
     SteeringInterrupted,
+    SubagentActivity,
     TextDelta,
     ToolFinished,
     ToolStarted,
@@ -362,6 +364,13 @@ def _compaction_finished(event: AgentEvent, session: str) -> CompactionFinished:
 def _custom(event: AgentEvent, session: str, bridge: Bridge) -> list[AnyEvent]:
     """Return the events an extension's custom event stands for."""
     name = event.name
+    if name == SUBAGENT_ACTIVITY:
+        payload = _payload(event)
+        call_id, activity = payload.get("call_id"), payload.get("activity")
+        if isinstance(call_id, str) and call_id and isinstance(activity, str) and 0 < len(activity) <= MAX_ACTIVITY:
+            if activity.isprintable():
+                return [SubagentActivity(session, call_id, activity)]
+        return []
     if name == SHELL_APPROVAL_EVENT_NAME:
         payload = _payload(event)
         call_id = payload.get("tool_call_id")

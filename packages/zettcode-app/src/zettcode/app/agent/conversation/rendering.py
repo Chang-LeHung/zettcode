@@ -38,6 +38,7 @@ from zettcode.plugin_api.entries import (
     MessageEntry,
     ReadEntry,
     ShellEntry,
+    TaskEntry,
     ToolEntry,
     WriteEntry,
 )
@@ -703,6 +704,14 @@ class TaskTool(ToolHandler):
         summary = argument(arguments, "description")
         title = f"Subagent {profile}"
         return ToolRow(f"{title} {SEPARATOR} {summary}" if summary else title)
+
+    def open_tool(
+        self, name: str, arguments: Mapping[str, object], *, id: int, call_id: str, started_at: float
+    ) -> TaskEntry:
+        """Open a row that can hold the child's live activity without changing the report."""
+        return TaskEntry(
+            id=id, call_id=call_id, tool=name, title=self.describe(name, arguments).title, started_at=started_at
+        )
 
     def body(self, name: str, output: str) -> str:
         """Show the child's report, not the envelope that carried it back."""

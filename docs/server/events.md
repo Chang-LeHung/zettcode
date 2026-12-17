@@ -36,6 +36,7 @@ A blank line ends a frame. The stream closes after its terminal frame. Three nam
 | `reasoning_started` | — | A span of reasoning began. |
 | `reasoning_finished` | — | The span ended, whether the model went on to answer or to call a tool. |
 | `tool_started` | `call_id`, `name`, `arguments` | A tool call began. |
+| `subagent_activity` | `call_id`, `activity` | Replace the live status for the parent `task` call. This is not its result. |
 | `tool_finished` | `call_id`, `name`, `output`, `ok`, `skipped` | It ended, in success or failure; `skipped` when steering took over. |
 | `approval_requested` | `call_id`, `command`, `work_dir`, `approved` | The model wants to run a shell command. See below. |
 | `question_asked` | `call_id`, `question`, `options`, `allow_multiple`, `answered` | The model asked something. |

@@ -2,21 +2,28 @@
 
 from __future__ import annotations
 
+import asyncio
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
-from zett_agent.agent import Agent, AgentRunConfig
+from zett_agent.agent import Agent, AgentRunConfig, AgentRunContext
+from zett_agent.events import AgentEvent, AgentEventType
+from zett_agent.extensions.shell_approval import SHELL_APPROVAL_EVENT_NAME
 from zett_agent.extensions.subagent import SubAgentExtension
 from zett_agent.extensions.tool_guidelines import ToolGuidelinesExtension
-from zett_agent.messages import AssistantMessage, ToolCall, ToolMessage
+from zett_agent.messages import AssistantMessage, ToolCall, ToolMessage, UserMessage
 from zett_agent.model import ModelEvent, ModelRequest, ModelResponse, ReasoningEffort, RetryOptions
 
 from zettcode.config import ModelConfig
 from zettcode.engine.extensions.capabilities import ModelCapabilities
 from zettcode.engine.extensions.files import FileTools
+from zettcode.engine.extensions.relay import MAX_ACTIVITY, SUBAGENT_ACTIVITY, _tool_activity, relay_to
 from zettcode.engine.extensions.subagents import build_subagents, subagent_extension
 from zettcode.engine.storage import SessionStore
 from zettcode.sdk.builtins import load_agent_plugins
+from zettcode.sdk.events import SubagentActivity
+from zettcode.sdk.translation import translate
 
 
 class _StubModel:
@@ -31,6 +38,75 @@ class _StubModel:
 def _store(tmp_path: Path) -> SessionStore:
     """Return a session store rooted in the test's temporary directory."""
     return SessionStore(tmp_path)
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments", "expected"),
+    [
+        (
+            "grep",
+            {"pattern": "omitted-query", "file_pattern": "src/**/*.py"},
+            ("Searching files in src/**/*.py", "Searched files in src/**/*.py"),
+        ),
+        (
+            "glob",
+            {"pattern": "tests/test_*.py"},
+            ("Finding files matching tests/test_*.py", "Looked for files matching tests/test_*.py"),
+        ),
+        ("read_skill", {"name": "code-review"}, ("Reading skill code-review", "Read skill code-review")),
+        ("bash", {"command": "omitted-command"}, ("Running command", "Ran command")),
+        (
+            "bash",
+            {"command": "omitted-command", "description": "Run\n" + "x" * 100, "work_dir": "src"},
+            ("Running command: Run " + "x" * 80 + "… (src)", "Ran command: Run " + "x" * 80 + "… (src)"),
+        ),
+        ("custom", {"description": "omitted-custom-input"}, ("Using custom", "Used custom")),
+    ],
+)
+def test_activity_descriptions_only_use_selected_bounded_details(name, arguments, expected):
+    assert _tool_activity(ToolCall("child", name, arguments)) == expected
+
+
+async def test_composed_activity_fits_the_sdk_event_limit():
+    parent = AsyncMock(spec=AgentRunContext)
+    parent.session_id = "parent"
+    relay = relay_to(parent, "task-1")
+    shell = ToolCall("shell", "bash", {"command": "omitted", "description": "a" * 100, "work_dir": "b" * 100})
+    glob = ToolCall("glob", "glob", {"pattern": "c" * 150})
+    await relay(AgentEvent(AgentEventType.TOOL_STARTED, "child", tool_calls=[glob, shell]))
+    await relay(
+        AgentEvent(
+            AgentEventType.CUSTOM,
+            "child",
+            name=SHELL_APPROVAL_EVENT_NAME,
+            tool_calls=[shell],
+            payload={"tool_call_id": shell.id},
+        )
+    )
+    second = ToolCall("second-shell", "bash", shell.arguments)
+    await relay(
+        AgentEvent(
+            AgentEventType.CUSTOM,
+            "child",
+            name=SHELL_APPROVAL_EVENT_NAME,
+            tool_calls=[second],
+            payload={"tool_call_id": second.id},
+        )
+    )
+    await relay(AgentEvent(AgentEventType.TOOL_FAILED, "child", tool_calls=[glob, shell, second]))
+    await relay(AgentEvent(AgentEventType.CONTENT_STARTED, "child"))
+
+    raw_updates = [call.args[0] for call in parent.emit.await_args_list if call.args[0].name == SUBAGENT_ACTIVITY]
+    assert len(raw_updates) == 5
+    activities = []
+    for raw in raw_updates:
+        (event,) = translate(raw, None)
+        assert isinstance(event, SubagentActivity) and len(event.activity) <= MAX_ACTIVITY
+        activities.append(event.activity)
+    assert activities[0].endswith(" (+1 more)")
+    assert activities[2].endswith(" (+1 more)")
+    assert activities[-1].startswith("Failed: Running command:")
+    assert activities[-1].endswith(" · Writing response")
 
 
 def test_subagent_profiles_split_the_tools_by_what_a_child_may_touch(tmp_path):
@@ -141,6 +217,82 @@ async def test_the_task_tool_runs_an_explore_child_and_links_its_session(tmp_pat
     assert child.parent_session_id == "parent"
 
 
+async def test_parallel_tasks_report_only_bounded_activity_to_their_own_parent_calls(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    release = asyncio.Event()
+    reported = asyncio.Event()
+    # One real file and one missing path, long enough to exercise the bounded label.
+    paths = {"left": "left.py", "right": "right" + "x" * 130}
+    (tmp_path / paths["left"]).write_text("one\ntwo\n", encoding="utf-8")
+
+    class Parallel(_StubModel):
+        async def stream(self, request):
+            if "task" in {tool.name for tool in request.tools}:
+                if isinstance(request.messages[-1], ToolMessage):
+                    yield ModelEvent.completed(ModelResponse(AssistantMessage(content="parent done")))
+                    return
+                calls = tuple(
+                    ToolCall(key, "task", {"description": key, "prompt": key, "subagent_type": "explore"})
+                    for key in paths
+                )
+            elif isinstance(request.messages[-1], ToolMessage):
+                await asyncio.wait_for(release.wait(), timeout=5)
+                yield ModelEvent.reasoning("private reasoning")
+                yield ModelEvent.text("child report")
+                await asyncio.wait_for(reported.wait(), timeout=5)
+                yield ModelEvent.completed(ModelResponse(AssistantMessage(content="child report")))
+                return
+            else:
+                prompt = next(message.content for message in request.messages if isinstance(message, UserMessage))
+                # Both children reuse read-1. The left child also reads a second range in parallel; either read
+                # may finish first, but the other must stay visible until it too ends.
+                calls = (ToolCall("read-1", "read", {"file_path": paths[prompt], "limit": 1}),)
+                if prompt == "left":
+                    calls += (ToolCall("read-2", "read", {"file_path": paths[prompt], "offset": 2}),)
+            yield ModelEvent.completed(ModelResponse(AssistantMessage(tool_calls=calls)))
+
+    provider = Parallel()
+    store = _store(tmp_path)
+    parent = await Agent.create(
+        provider,
+        config=AgentRunConfig(session_id="parent"),
+        extensions=[store, subagent_extension(model=provider, persistence=store, capabilities=ModelCapabilities({}))],
+    )
+    activity = {key: [] for key in paths}
+    async for raw in parent.stream("delegate both"):
+        for event in translate(raw, None):
+            if isinstance(event, SubagentActivity):
+                assert event.session_id == "parent"
+                activity[event.call_id].append(event.activity)
+                if all(any(item.endswith(" · Waiting for model") for item in updates) for updates in activity.values()):
+                    release.set()
+                if all(updates and updates[-1].endswith(" · Writing response") for updates in activity.values()):
+                    reported.set()
+        if raw.type is AgentEventType.TOOL_COMPLETED:
+            assert reported.is_set(), "both children reported progress while their model streams were still open"
+
+    right = "Reading " + paths["right"][:120] + "…"
+    assert activity == {
+        "left": [
+            "Waiting for model",
+            "Reading left.py (+1 more)",
+            "Reading left.py",
+            "Read left.py · Waiting for model",
+            "Read left.py · Thinking",
+            "Read left.py · Writing response",
+            "Read left.py · Waiting for model",
+        ],
+        "right": [
+            "Waiting for model",
+            right,
+            f"Failed: {right} · Waiting for model",
+            f"Failed: {right} · Thinking",
+            f"Failed: {right} · Writing response",
+            f"Failed: {right} · Waiting for model",
+        ],
+    }
+
+
 class _Untouched(_StubModel):
     """The model the extension was *built* with; a child must never reach it."""
 
@@ -216,8 +368,6 @@ async def test_a_level_the_model_does_not_take_is_refused_and_the_child_never_st
 
 async def test_two_tasks_asking_for_different_levels_do_not_share_one(tmp_path):
     """The requested level rides a context variable, so parallel calls each keep their own."""
-    import asyncio
-
     from zettcode.engine.extensions import subagents as module
 
     async def ask(level):

@@ -320,6 +320,8 @@ def event_payload(event: AnyEvent) -> dict[str, Any]:
             return {"type": "reasoning_finished"}
         case events.ToolStarted(call_id=call_id, name=name, arguments=arguments):
             return {"type": "tool_started", "call_id": call_id, "name": name, "arguments": dict(arguments)}
+        case events.SubagentActivity(call_id=call_id, activity=activity):
+            return {"type": "subagent_activity", "call_id": call_id, "activity": activity}
         case events.ToolFinished(call_id=call_id, name=name, output=output, ok=ok, skipped=skipped):
             return {
                 "type": "tool_finished",
