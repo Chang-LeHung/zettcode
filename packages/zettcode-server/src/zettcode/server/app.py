@@ -9,8 +9,9 @@ from __future__ import annotations
 import asyncio
 import hmac
 import tempfile
+import weakref
 from collections.abc import AsyncIterator, Callable
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -18,6 +19,7 @@ from fastapi import APIRouter, Depends, FastAPI, Header, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, Response, StreamingResponse
 from starlette.exceptions import HTTPException as StarletteHTTPException
+from starlette.types import Receive, Scope, Send
 
 from zettcode.sdk.errors import (
     ConfigurationError,
@@ -35,13 +37,14 @@ from zettcode.sdk.models import remove_model as remove_model_entry
 from zettcode.sdk.models import update_model as update_model_entry
 from zettcode.version import __version__
 
-from .runner import NO_MODEL_MESSAGE, NoModelError, Runner, prepare, result_payload
+from .runner import NO_MODEL_MESSAGE, NoModelError, Runner, Slot, prepare, result_payload
 from .runner import Request as RunRequest
 from .schemas import (
     AnswerOut,
     ApprovalAnswer,
     ApprovalPolicy,
     CancelledOut,
+    ClosedOut,
     CommandIn,
     CommandOut,
     CommandsOut,
@@ -67,6 +70,8 @@ from .schemas import (
     ModelCreate,
     ModelsOut,
     ModelUpdate,
+    NodeCursorOut,
+    NodesPageOut,
     PluginOut,
     PluginsOut,
     PluginSwitchIn,
@@ -76,6 +81,8 @@ from .schemas import (
     ResolvedOut,
     ResumableOut,
     ResumeRequest,
+    RewindOut,
+    RewindRequest,
     RunStateOut,
     SelfCompactionOut,
     SelfCompactionUpdate,
@@ -91,6 +98,7 @@ from .schemas import (
     SideQuestionRequest,
     SteeredOut,
     SteerIn,
+    TreeNodeOut,
     TriggerOut,
     UsageOut,
     WorkspaceUsageOut,
@@ -145,35 +153,74 @@ def error_body(code: str, message: str) -> dict[str, str]:
     return ErrorOut(error=code, message=message).model_dump()
 
 
-def stream_of(runner: Runner, request: RunRequest, *, resume: bool = False) -> StreamingResponse:
+def _release_reserved_sync(slot: Slot, token: object) -> None:
+    """Clear a pre-reserved slot token only if it is still owned by this dropped response."""
+    if slot.reserved_by is token:
+        slot.reserved_by = None
+
+
+class _SlotStreamingResponse(StreamingResponse):
+    """StreamingResponse that closes its generator and releases only its own slot reservation."""
+
+    def __init__(
+        self,
+        runner: Runner,
+        slot: Slot,
+        token: object,
+        content: AsyncIterator[bytes],
+        **kwargs: Any,
+    ) -> None:
+        super().__init__(content, **kwargs)
+        self._runner = runner
+        self._slot = slot
+        self._token = token
+        self._finalizer = weakref.finalize(self, _release_reserved_sync, slot, token)
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        self._finalizer.detach()
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            aclose = getattr(self.body_iterator, "aclose", None)
+            if callable(aclose):
+                await aclose()
+            await self._runner.release_slot(self._slot, self._token)
+
+
+async def stream_of(runner: Runner, request: RunRequest, *, resume: bool = False) -> StreamingResponse:
     """Start a run and return the SSE response; the checks that deserve a status code happen before it opens.
 
     A body that cannot run (a command the approval rule refuses to match, an image that is not base64) is refused with
     a 4xx here, while a status line is still possible. What fails once the stream is open becomes an ``error`` frame,
     because by then the 200 has gone out.
     """
-    if runner.busy:
-        raise SessionBusyError("A run is already in progress; wait for it or cancel it")
     if not runner.ready:
         raise NoModelError(NO_MODEL_MESSAGE)
     prepare(request)
+    slot, token = await runner.reserve_slot_for_run(request.session_id)
 
     async def frames() -> AsyncIterator[bytes]:
         try:
-            async for name, payload in runner.stream(request, resume=resume):
-                yield sse_frame(name, payload)
+            async with aclosing(runner.stream(request, resume=resume, slot=slot, reservation=token)) as stream:
+                async for name, payload in stream:
+                    yield sse_frame(name, payload)
         except Exception as error:  # noqa: BLE001 - the status line is gone; the failure goes down the stream
             _, code = failure_of(error)
             yield sse_frame("error", error_body(code, str(error)))
+        finally:
+            await runner.release_slot(slot, token)
 
-    return StreamingResponse(
+    return _SlotStreamingResponse(
+        runner,
+        slot,
+        token,
         frames(),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
     )
 
 
-def message_stream_of(runner: Runner, message_id: str) -> StreamingResponse:
+async def message_stream_of(runner: Runner, message_id: str, *, session_id: str | None = None) -> StreamingResponse:
     """Answer one message another session sent, and stream the turn as ``/prompts`` streams one.
 
     A message that is not waiting any more — answered already, or never arrived — is a 404, decided here, while a
@@ -182,19 +229,25 @@ def message_stream_of(runner: Runner, message_id: str) -> StreamingResponse:
     if not runner.ready:
         raise NoModelError(NO_MODEL_MESSAGE)
     try:
-        frames = runner.stream_message(message_id)
+        slot, token = await runner.reserve_message_slot(message_id, session_id=session_id)
     except KeyError:
         raise StarletteHTTPException(status_code=404, detail="No message with that id is waiting") from None
 
     async def body() -> AsyncIterator[bytes]:
         try:
-            async for name, payload in frames:
-                yield sse_frame(name, payload)
+            async with aclosing(runner.stream_reserved_message(slot, message_id, reservation=token)) as stream:
+                async for name, payload in stream:
+                    yield sse_frame(name, payload)
         except Exception as error:  # noqa: BLE001 - the status line is gone; the failure goes down the stream
             _, code = failure_of(error)
             yield sse_frame("error", error_body(code, str(error)))
+        finally:
+            await runner.release_slot(slot, token)
 
-    return StreamingResponse(
+    return _SlotStreamingResponse(
+        runner,
+        slot,
+        token,
         body(),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
@@ -328,19 +381,20 @@ def create_app(settings: Settings, *, client_factory: ClientFactory | None = Non
         return ModelsOut(models=[model_out(model) for model in runner.models_now()], current=runner.current_model)
 
     @protected.get("/settings", response_model=SettingsOut, tags=["models"])
-    async def settings_out(runner: RunnerDep) -> SettingsOut:
-        """Return the model, effort, permission and harness a run starts with."""
+    async def settings_out(runner: RunnerDep, session_id: str | None = None) -> SettingsOut:
+        """Return the model, effort, permission and harness a run starts with (for the current or target session)."""
         if not runner.ready:
             raise NoModelError(NO_MODEL_MESSAGE)
-        client = runner.client
-        return SettingsOut(
-            model=model_out(client.model),
-            effort=client.effort,
-            efforts=list(client.efforts),
-            permission=client.permission,
-            permissions=list(client.permissions),
-            harness=client.harness,
-        )
+        async with runner.session_slot(session_id) as slot:
+            client = slot.client
+            return SettingsOut(
+                model=model_out(client.model),
+                effort=client.effort,
+                efforts=list(client.efforts),
+                permission=client.permission,
+                permissions=list(client.permissions),
+                harness=client.harness,
+            )
 
     @protected.patch("/settings", response_model=SettingsOut, tags=["models"])
     async def change_settings(update: SettingsUpdate, runner: RunnerDep) -> SettingsOut:
@@ -353,22 +407,37 @@ def create_app(settings: Settings, *, client_factory: ClientFactory | None = Non
             and update.compact_percent is None
         ):
             raise ValueError("Name at least one of model, effort, permission, harness or compact_percent")
-        client = runner.client
-        if update.model is not None:
-            client.use_model(update.model)
-        if update.effort is not None:
-            client.use_effort(update.effort)
-        if update.permission is not None:
-            client.use_permission(update.permission)
-        if update.harness is not None:
-            client.use_harness(update.harness)
-        unsaved: str | None = None
-        if update.compact_percent is not None:
-            if runner.busy:
-                raise SessionBusyError("A run is in progress; move the compaction point when it ends")
-            _, unsaved = await asyncio.to_thread(client.use_compact_percent, update.compact_percent)
-        current = await settings_out(runner)
-        return current.model_copy(update={"unsaved": unsaved}) if unsaved else current
+        async with runner.session_slot(update.session_id) as slot:
+            client = slot.client
+            if update.model is not None:
+                client.use_model(update.model)
+            if update.effort is not None:
+                client.use_effort(update.effort)
+            if update.permission is not None:
+                client.use_permission(update.permission)
+            if update.harness is not None:
+                client.use_harness(update.harness)
+            unsaved: str | None = None
+            if update.compact_percent is not None:
+                if slot.busy:
+                    raise SessionBusyError("A run is in progress; move the compaction point when it ends")
+                _, unsaved = await asyncio.to_thread(client.use_compact_percent, update.compact_percent)
+            runner.record_session_settings(
+                slot.session_id,
+                model=update.model,
+                effort=update.effort,
+                permission=update.permission,
+                harness=update.harness,
+            )
+            current = SettingsOut(
+                model=model_out(client.model),
+                effort=client.effort,
+                efforts=list(client.efforts),
+                permission=client.permission,
+                permissions=list(client.permissions),
+                harness=client.harness,
+            )
+            return current.model_copy(update={"unsaved": unsaved}) if unsaved else current
 
     @protected.get("/sessions", response_model=SessionsOut, tags=["sessions"])
     async def list_sessions(runner: RunnerDep, limit: Annotated[int, Query(ge=1, le=200)] = 20) -> SessionsOut:
@@ -390,9 +459,17 @@ def create_app(settings: Settings, *, client_factory: ClientFactory | None = Non
         return SessionOut(id=session.id, title=session.title, current=True)
 
     @protected.get("/sessions/current", response_model=CurrentSessionOut, tags=["sessions"])
-    async def current_session(runner: RunnerDep) -> CurrentSessionOut:
-        """Return the conversation the next prompt continues, and what it has spent."""
-        return current_session_out(runner.client.session)
+    async def current_session(runner: RunnerDep, session_id: str | None = None) -> CurrentSessionOut:
+        """Return the conversation the next prompt continues (or a targeted session), and what it has spent."""
+        if session_id is None:
+            return current_session_out(runner.client.session)
+        async with runner.session_slot(session_id) as slot:
+            was_locked = bool(slot.client.session.locked)
+            if was_locked:
+                slot.client.session.retake()
+                if not slot.client.session.locked:
+                    runner._apply_session_settings(slot, session_id)
+            return current_session_out(slot.client.session)
 
     @protected.post("/sessions/{session_id}/open", response_model=CurrentSessionOut, tags=["sessions"])
     async def open_session(session_id: str, runner: RunnerDep) -> CurrentSessionOut:
@@ -404,38 +481,110 @@ def create_app(settings: Settings, *, client_factory: ClientFactory | None = Non
         session = await runner.open_session(session_id)
         return current_session_out(session)
 
+    @protected.post("/sessions/{session_id}/close", response_model=ClosedOut, tags=["sessions"])
+    async def close_session(session_id: str, runner: RunnerDep) -> ClosedOut:
+        """Release an idle open slot for ``session_id`` so its session lock is freed."""
+        return ClosedOut(closed=await runner.close_session(session_id))
+
     @protected.post("/sessions/current/rename", response_model=SessionOut, tags=["sessions"])
-    async def rename_session(body: RenameRequest, runner: RunnerDep) -> SessionOut:
-        """Name the current conversation."""
-        session = runner.client.session
-        title = await session.rename(body.title)
-        return SessionOut(id=session.id, title=title, current=True)
+    async def rename_session(body: RenameRequest, runner: RunnerDep, session_id: str | None = None) -> SessionOut:
+        """Name the current (or targeted) conversation."""
+        target_id = body.session_id or session_id
+        async with runner.session_slot(target_id) as slot:
+            session = slot.client.session
+            title = await session.rename(body.title)
+            return SessionOut(id=session.id, title=title, current=slot is runner._slot)
 
     @protected.post("/sessions/current/fork", response_model=CurrentSessionOut, tags=["sessions"])
-    async def fork_session(runner: RunnerDep) -> CurrentSessionOut:
+    async def fork_session(runner: RunnerDep, session_id: str | None = None) -> CurrentSessionOut:
         """Carry this conversation into a new session and continue there."""
-        return current_session_out(await runner.client.session.fork())
+        async with runner.session_slot(session_id) as slot:
+            return current_session_out(await slot.client.session.fork())
 
     @protected.post("/sessions/current/compact", response_model=CompactionOut, tags=["sessions"])
-    async def compact_session(runner: RunnerDep) -> CompactionOut:
+    async def compact_session(runner: RunnerDep, session_id: str | None = None) -> CompactionOut:
         """Summarize the conversation now, instead of waiting for the window to fill."""
-        return compaction_out(await runner.client.session.compact())
+        async with runner.session_slot(session_id) as slot:
+            return compaction_out(await slot.client.session.compact())
 
     @protected.get("/sessions/current/context", response_model=ContextOut | None, tags=["sessions"])
-    async def context_of_session(runner: RunnerDep) -> ContextOut | None:
+    async def context_of_session(runner: RunnerDep, session_id: str | None = None) -> ContextOut | None:
         """Return how full the context window is, or ``null`` before a request has been measured."""
-        report = await runner.client.session.context()
-        return None if report is None else context_out(report)
+        async with runner.session_slot(session_id) as slot:
+            report = await slot.client.session.context()
+            return None if report is None else context_out(report)
 
     @protected.get("/sessions/current/history", response_model=HistoryOut, tags=["sessions"])
-    async def history_of_session(runner: RunnerDep, full: bool = False) -> HistoryOut:
-        """Return the conversation of the current session, oldest message first.
+    async def history_of_session(runner: RunnerDep, full: bool = False, session_id: str | None = None) -> HistoryOut:
+        """Return the conversation of the current (or targeted) session, oldest message first.
 
         By default these are the messages the model is working with. `full=true` returns the whole conversation as it was
         written, with each compaction's summary (role `summary`) where it was made.
         """
-        messages = await runner.client.session.history(full=full)
-        return HistoryOut(messages=[message_out(message) for message in messages])
+        async with runner.session_slot(session_id) as slot:
+            messages = await slot.client.session.history(full=full)
+            return HistoryOut(messages=[message_out(message) for message in messages])
+
+    @protected.get("/sessions/current/nodes", response_model=NodesPageOut, tags=["sessions"])
+    async def nodes_page_of_session(
+        runner: RunnerDep,
+        cursor_session_id: str | None = None,
+        cursor_offset: int | None = None,
+        limit: Annotated[int, Query(ge=1, le=200)] = 50,
+        session_id: str | None = None,
+    ) -> NodesPageOut:
+        """Return one demand-loaded page of stored conversation nodes for ``/rewind``."""
+        from zettcode.sdk.session import NodeCursor
+
+        cursor = (
+            NodeCursor(cursor_session_id, cursor_offset)
+            if cursor_session_id is not None and cursor_offset is not None
+            else None
+        )
+        async with runner.session_slot(session_id) as slot:
+            page = await slot.client.session.nodes_page(cursor=cursor, limit=limit)
+            return NodesPageOut(
+                nodes=[
+                    TreeNodeOut(
+                        id=node.id,
+                        parent_id=node.parent_id,
+                        message=None if node.message is None else message_out(node.message),
+                        active=node.active,
+                        in_context=node.in_context,
+                        created_at=node.created_at,
+                    )
+                    for node in page.nodes
+                ],
+                cursor=None
+                if page.cursor is None
+                else NodeCursorOut(session_id=page.cursor.session_id, offset=page.cursor.offset),
+            )
+
+    @protected.get("/sessions/current/nodes/{message_id}", response_model=TreeNodeOut, tags=["sessions"])
+    async def node_of_session(message_id: str, runner: RunnerDep, session_id: str | None = None) -> TreeNodeOut:
+        """Return one full stored node by id so ``/rewind`` can confirm and recall its text."""
+        async with runner.session_slot(session_id) as slot:
+            node = await slot.client.session.node(message_id)
+            if node is None:
+                raise StarletteHTTPException(status_code=404, detail=f"Message not found: {message_id}")
+            return TreeNodeOut(
+                id=node.id,
+                parent_id=node.parent_id,
+                message=None if node.message is None else message_out(node.message),
+                active=node.active,
+                in_context=node.in_context,
+                created_at=node.created_at,
+            )
+
+    @protected.post("/sessions/current/rewind", response_model=RewindOut, tags=["sessions"])
+    async def rewind_session(body: RewindRequest, runner: RunnerDep, session_id: str | None = None) -> RewindOut:
+        """Rewind the current (or targeted) session's active head to ``body.message_id`` (or ``null`` for empty root)."""
+        target_id = body.session_id or session_id
+        async with runner.session_slot(target_id) as slot:
+            if slot.busy:
+                raise SessionBusyError("A run is already in progress; rewind when it ends")
+            changed = await slot.client.session.rewind(body.message_id)
+            return RewindOut(changed=changed)
 
     @protected.get("/usage", response_model=UsageOut, tags=["usage"])
     async def usage_of_session(runner: RunnerDep) -> UsageOut:
@@ -485,7 +634,7 @@ def create_app(settings: Settings, *, client_factory: ClientFactory | None = Non
         it was stopped; closing the connection stops the run. An approval or question the request defers arrives as a
         frame and is answered through ``/runs/approvals`` or ``/runs/questions``.
         """
-        return stream_of(runner, request)
+        return await stream_of(runner, request)
 
     @protected.get("/commands", response_model=CommandsOut, tags=["prompts"])
     async def commands(runner: RunnerDep) -> CommandsOut:
@@ -497,7 +646,7 @@ def create_app(settings: Settings, *, client_factory: ClientFactory | None = Non
         return CommandsOut(commands=list(runner.commands()))
 
     @protected.post("/commands/{name}", response_model=CommandOut, tags=["prompts"])
-    async def run_command(name: str, body: CommandIn, runner: RunnerDep) -> CommandOut:
+    async def run_command(name: str, body: CommandIn, runner: RunnerDep, session_id: str | None = None) -> CommandOut:
         """Run one command by name and return what it answered with.
 
         A command that answers with a prompt is not run as a turn here: the client sends ``POST /prompts`` with that
@@ -507,7 +656,7 @@ def create_app(settings: Settings, *, client_factory: ClientFactory | None = Non
         ``404 not_found`` when no plugin registered that name.
         """
         try:
-            return await runner.run_command(name, body.argument)
+            return await runner.run_command(name, body.argument, session_id=body.session_id or session_id)
         except KeyError:
             raise StarletteHTTPException(status_code=404, detail=f"No plugin registered the command {name!r}") from None
 
@@ -517,12 +666,12 @@ def create_app(settings: Settings, *, client_factory: ClientFactory | None = Non
 
         ``409 nothing_to_do`` (as an ``error`` frame) when there is nothing to pick up.
         """
-        return stream_of(runner, request, resume=True)
+        return await stream_of(runner, request, resume=True)
 
     @protected.get("/runs/current", response_model=RunStateOut, tags=["prompts"])
-    async def run_state(runner: RunnerDep) -> RunStateOut:
+    async def run_state(runner: RunnerDep, session_id: str | None = None) -> RunStateOut:
         """Say whether a run is going and what it waits on, so a reconnecting client can pick it up."""
-        return RunStateOut(running=runner.busy, pending=runner.pending)
+        return RunStateOut(running=runner.slot_busy(session_id), pending=runner.slot_pending(session_id))
 
     @protected.get("/runs/resumable", response_model=ResumableOut, tags=["prompts"])
     async def resumable(runner: RunnerDep) -> ResumableOut:
@@ -535,88 +684,116 @@ def create_app(settings: Settings, *, client_factory: ClientFactory | None = Non
     @protected.post("/runs/approvals", response_model=ResolvedOut, tags=["prompts"])
     async def answer_approval(body: ApprovalAnswer, runner: RunnerDep) -> ResolvedOut:
         """Approve or deny the shell command the run waits on."""
-        resolved = await runner.resolve_approval(body.call_id, body.approve, body.remember)
+        resolved = await runner.resolve_approval(body.call_id, body.approve, body.remember, session_id=body.session_id)
         return ResolvedOut(resolved=resolved)
 
     @protected.post("/runs/questions", response_model=ResolvedOut, tags=["prompts"])
     async def answer_question(body: QuestionAnswer, runner: RunnerDep) -> ResolvedOut:
         """Answer the question the model asked, or decline it with ``null``."""
-        return ResolvedOut(resolved=await runner.resolve_question(body.call_id, body.answer))
+        return ResolvedOut(
+            resolved=await runner.resolve_question(body.call_id, body.answer, session_id=body.session_id)
+        )
 
     @protected.post("/runs/steer", response_model=SteeredOut, tags=["prompts"])
     async def steer(body: SteerIn, runner: RunnerDep) -> SteeredOut:
         """Send a message into the run in progress; it drops what it was doing to take it into account."""
-        taken = runner.steer(body.text, body)
+        taken = runner.steer(body.text, body, session_id=body.session_id)
         return SteeredOut(steered=taken is not None, text=taken)
 
     @protected.post("/runs/cancel", response_model=CancelledOut, tags=["prompts"])
-    async def cancel_run(runner: RunnerDep) -> CancelledOut:
+    async def cancel_run(runner: RunnerDep, session_id: str | None = None) -> CancelledOut:
         """Stop the run in progress, if there is one; its stream ends with ``cancelled``."""
-        return CancelledOut(cancelled=await runner.cancel())
+        return CancelledOut(cancelled=await runner.cancel(session_id=session_id))
 
     @protected.post("/sessions/current/ask", response_model=AnswerOut, tags=["sessions"])
-    async def ask_side_question(body: SideQuestionRequest, runner: RunnerDep) -> AnswerOut:
+    async def ask_side_question(
+        body: SideQuestionRequest, runner: RunnerDep, session_id: str | None = None
+    ) -> AnswerOut:
         """Ask something answered from the conversation but kept out of it, as ``/btw`` does.
 
         The client that asked is the reader, so the run is stored with the reader's origin and a reopen may restore it;
         nothing has to be passed for that. Only the terminal restores one on resume — ``/history`` leaves every side
         exchange out — and what is drawn live is the front end's own decision, as for the streamed sibling.
         """
-        if runner.busy:
-            raise SessionBusyError("A run is already in progress; ask again when it ends")
-        return AnswerOut(answer=await runner.client.session.ask(body.question, timeout=body.timeout))
+        answer = await runner.ask(
+            body.question,
+            timeout=body.timeout,
+            cache=body.cache,
+            origin=body.origin,
+            session_id=body.session_id or session_id,
+        )
+        return AnswerOut(answer=answer)
 
     @protected.post(
         "/sessions/current/ask/stream", tags=["sessions"], responses={200: {"content": {"text/event-stream": {}}}}
     )
-    async def ask_side_question_stream(body: SideQuestionRequest, runner: RunnerDep) -> StreamingResponse:
+    async def ask_side_question_stream(
+        body: SideQuestionRequest, runner: RunnerDep, session_id: str | None = None
+    ) -> StreamingResponse:
         """Ask a side question and stream the answer as it is written, in the frames ``/prompts`` uses.
 
         The answer arrives as ``text_delta`` events and the stream ends with ``result``, ``error`` or ``cancelled``;
         ``/runs/cancel`` stops it. Like the plain endpoint, nothing of it joins the conversation.
         """
-        if runner.busy:
-            raise SessionBusyError("A run is already in progress; ask again when it ends")
         if not runner.ready:
             raise NoModelError(NO_MODEL_MESSAGE)
+        target_id = body.session_id or session_id
+        slot, token = await runner.reserve_slot_for_run(target_id)
 
         async def frames() -> AsyncIterator[bytes]:
             try:
-                async for name, payload in runner.ask_stream(body.question, body.timeout):
-                    yield sse_frame(name, payload)
+                async with aclosing(
+                    runner.ask_stream(
+                        body.question,
+                        body.timeout,
+                        cache=body.cache,
+                        origin=body.origin,
+                        slot=slot,
+                        reservation=token,
+                    )
+                ) as stream:
+                    async for name, payload in stream:
+                        yield sse_frame(name, payload)
             except Exception as error:  # noqa: BLE001 - the status line is gone; the failure goes down the stream
                 _, code = failure_of(error)
                 yield sse_frame("error", error_body(code, str(error)))
+            finally:
+                await runner.release_slot(slot, token)
 
-        return StreamingResponse(
+        return _SlotStreamingResponse(
+            runner,
+            slot,
+            token,
             frames(),
             media_type="text/event-stream",
             headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
         )
 
     @protected.post("/sessions/current/name", response_model=SessionOut, tags=["sessions"])
-    async def name_session(runner: RunnerDep) -> SessionOut:
+    async def name_session(runner: RunnerDep, session_id: str | None = None) -> SessionOut:
         """Ask the model for a name for this conversation, and give it one."""
-        session = runner.client.session
-        title = await session.name_it()
-        return SessionOut(id=session.id, title=title, current=True)
+        async with runner.session_slot(session_id) as slot:
+            session = slot.client.session
+            title = await session.name_it()
+            return SessionOut(id=session.id, title=title, current=slot is runner._slot)
 
     @protected.get("/sessions/current/export", tags=["sessions"], response_class=Response)
-    async def export_session(runner: RunnerDep) -> Response:
+    async def export_session(runner: RunnerDep, session_id: str | None = None) -> Response:
         """Return the conversation as a standalone HTML page, to show or download."""
-        session = runner.client.session
-        with tempfile.NamedTemporaryFile(suffix=".html", delete=False) as file:
-            path = Path(file.name)
-        try:
-            await session.export(path)
-            page = path.read_text(encoding="utf-8")
-        finally:
-            path.unlink(missing_ok=True)
-        return Response(
-            content=page,
-            media_type="text/html; charset=utf-8",
-            headers={"Content-Disposition": f'attachment; filename="zettcode-{session.id[:8]}.html"'},
-        )
+        async with runner.session_slot(session_id) as slot:
+            session = slot.client.session
+            with tempfile.NamedTemporaryFile(suffix=".html", delete=False) as file:
+                path = Path(file.name)
+            try:
+                await session.export(path)
+                page = path.read_text(encoding="utf-8")
+            finally:
+                path.unlink(missing_ok=True)
+            return Response(
+                content=page,
+                media_type="text/html; charset=utf-8",
+                headers={"Content-Disposition": f'attachment; filename="zettcode-{session.id[:8]}.html"'},
+            )
 
     @protected.post("/sessions/current/send", response_model=SentOut, tags=["sessions"])
     async def send_message(body: SendIn, runner: RunnerDep) -> SentOut:
@@ -746,9 +923,11 @@ def create_app(settings: Settings, *, client_factory: ClientFactory | None = Non
         """List the files, skills, sessions and plugin resources an ``@`` in the prompt can reference."""
         return MentionsOut(mentions=[mention_out(item) for item in await runner.mentions(query, limit)])
 
-    @protected.get("/messages", response_model=InboxOut, tags=["prompts"])
-    async def messages(runner: RunnerDep) -> InboxOut:
-        """List the messages other sessions sent that this chat has not answered yet, oldest first."""
+    @protected.get("/messages", response_model=InboxOut, response_model_exclude_none=True, tags=["prompts"])
+    async def messages(runner: RunnerDep, session_id: str | None = None, all_slots: bool = False) -> InboxOut:
+        """List the messages other sessions sent that have not been answered yet, oldest first."""
+        entries = runner.waiting_entries(session_id=session_id, all_slots=all_slots)
+        include_session = all_slots or session_id is not None
         return InboxOut(
             messages=[
                 InboxMessageOut(
@@ -758,15 +937,30 @@ def create_app(settings: Settings, *, client_factory: ClientFactory | None = Non
                     text=waiting.message.text,
                     via=waiting.message.via,
                     hops=waiting.message.hops,
+                    session_id=owner_id if include_session else None,
                 )
-                for waiting in runner.waiting()
+                for owner_id, waiting in entries
             ]
         )
 
+    @protected.get("/messages/stream", tags=["prompts"], responses={200: {"content": {"text/event-stream": {}}}})
+    async def message_events(runner: RunnerDep) -> StreamingResponse:
+        """Stream incoming broker messages across open slots as SSE ``message`` frames."""
+
+        async def frames() -> AsyncIterator[bytes]:
+            async for name, payload in runner.inbox_events():
+                yield sse_frame(name, payload)
+
+        return StreamingResponse(
+            frames(),
+            media_type="text/event-stream",
+            headers={"Cache-Control": "no-cache", "Connection": "keep-alive", "X-Accel-Buffering": "no"},
+        )
+
     @protected.post("/messages/{message_id}", tags=["prompts"], responses={200: {"content": {"text/event-stream": {}}}})
-    async def answer_message(message_id: str, runner: RunnerDep) -> StreamingResponse:
+    async def answer_message(message_id: str, runner: RunnerDep, session_id: str | None = None) -> StreamingResponse:
         """Answer one message another session sent, streaming the turn exactly as ``/prompts`` does."""
-        return message_stream_of(runner, message_id)
+        return await message_stream_of(runner, message_id, session_id=session_id)
 
     @protected.post("/doctor", response_model=DoctorOut, tags=["models"])
     async def doctor(runner: RunnerDep, body: DoctorRequest | None = None) -> DoctorOut:

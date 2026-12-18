@@ -679,3 +679,15 @@ def test_a_stream_line_of_the_broker_is_read_in_one_place():
     assert StreamEvent.from_wire("s", {"t": "tool_end", "id": "c1", "ok": True}).ok is True  # type: ignore[union-attr]
     assert StreamEvent.from_wire("s", {"text": "no kind"}) is None
     assert StreamEvent.from_wire("s", {"t": "text", "text": 5}).text == ""  # type: ignore[union-attr]
+
+
+async def test_client_warm_starts_runtime_in_background_and_respects_closed(tmp_path):
+    async with client_for(tmp_path) as client:
+        runtime = client._agent.runtime
+        assert runtime.client is None
+        task = client.warm()
+        assert task is not None
+        assert client.warm() is task  # Idempotent: returns the single shared warm-up task.
+        await task
+        assert runtime.client is not None
+    assert client.warm() is None

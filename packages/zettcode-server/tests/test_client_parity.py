@@ -31,6 +31,7 @@ PYTHON_ONLY: dict[str, dict[str, str]] = {
     "Client": {
         "aclose": "the process, not the API: a server client holds no resources",
         "closed": "the process, not the API",
+        "warm": "pre-warms in-process engine imports and model adapters inside a long-lived host or server process",
         "busy": "a run in this process; the TypeScript client reads the server's run state with `runState()`",
         "report_work": "a daemon driver's enclosing turn in this process, not an HTTP client's state to set",
         "measured_context_tokens": "used by native broker descriptions and daemon records in this process",

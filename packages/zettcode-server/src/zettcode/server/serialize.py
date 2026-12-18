@@ -354,6 +354,8 @@ def event_payload(event: AnyEvent) -> dict[str, Any]:
                 "command": command,
                 "work_dir": event.work_dir,
                 "approved": event.approved,
+                "remember_supported": event.remember_supported,
+                "timeout_seconds": event.timeout_seconds,
             }
         case events.QuestionAsked(call_id=call_id, question=question, options=options, allow_multiple=allow_multiple):
             return {
@@ -365,7 +367,7 @@ def event_payload(event: AnyEvent) -> dict[str, Any]:
                 "answered": event.answered,
             }
         case events.UsageUpdated(usage=usage):
-            return {"type": "usage_updated", "usage": usage_out(usage).model_dump()}
+            return {"type": "usage_updated", "session_id": event.session_id, "usage": usage_out(usage).model_dump()}
         case events.CompactionStarted():
             return {"type": "compaction_started"}
         case events.CompactionDelta(text=text):

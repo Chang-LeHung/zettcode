@@ -252,3 +252,42 @@ async def test_stdio_cli_keeps_stdout_for_protocol_and_never_serves_a_socket(tmp
         if child.returncode is None:
             child.kill()
             await child.wait()
+
+
+async def test_runner_start_prewarms_stdio_client(tmp_path):
+    client = FakeClient()
+    warm_calls = 0
+
+    def warm() -> None:
+        nonlocal warm_calls
+        warm_calls += 1
+
+    client.warm = warm  # type: ignore[attr-defined]
+    async with connect(tmp_path, client) as (_wire, _task, runner):
+        assert runner.ready and warm_calls == 1
+
+
+async def test_stdio_cancel_emits_terminal_error_for_cancelled_request():
+    """P2.2: JSON-RPC cancel replies to the cancel call AND emits a terminal error frame for the target request."""
+    started = asyncio.Event()
+    never = asyncio.Event()
+
+    async def slow_app(scope, receive, send):
+        started.set()
+        await never.wait()
+
+    wire = Wire()
+    task = asyncio.create_task(serve(slow_app, wire.input.get, wire.output.put_nowait))
+    try:
+        wire.send(1, "/slow", "POST")
+        await started.wait()
+        wire.input.put_nowait(
+            json.dumps({"jsonrpc": "2.0", "id": 2, "method": "cancel", "params": {"id": 1}}).encode() + b"\n"
+        )
+        frames = [await asyncio.wait_for(wire.recv(), 2.0), await asyncio.wait_for(wire.recv(), 2.0)]
+        by_id = {frame["id"]: frame for frame in frames}
+        assert by_id[2]["result"] == {"cancelled": True}
+        assert by_id[1]["error"]["code"] == -32002
+    finally:
+        wire.input.put_nowait(b"")
+        await asyncio.wait_for(task, 5)

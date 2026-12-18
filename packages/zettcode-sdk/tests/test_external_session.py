@@ -10,6 +10,7 @@ import pytest
 from zettcode.harness import (
     ApprovalCapability,
     ApprovalDecision,
+    ApprovalRequest,
     AssistantText,
     Capabilities,
     Conversation,
@@ -718,3 +719,56 @@ def test_bad_foreground_metadata_is_reported_and_does_not_hide_other_rows(setup,
         ForegroundSession.read(workspace, bad.id)
     assert [row.id for row in list_foreground_sessions(workspace)] == [good.id]
     assert not adapter.opened
+
+
+async def test_foreground_timeouts_can_be_disabled_for_background_wait(setup, monkeypatch):
+    workspace, adapter = setup
+    adapter.capabilities = replace(
+        adapter.capabilities, user_questions=True, foreground_approval=ApprovalCapability.FULL
+    )
+    descriptor = HarnessDescriptor(adapter.id, adapter.title, adapter.capabilities)
+    monkeypatch.setattr(
+        external_session, "external_backends", lambda: {adapter.id: ExternalBackend(descriptor, lambda: adapter)}
+    )
+    monkeypatch.setattr(external_session, "_QUESTION_TIMEOUT", 0.01)
+    monkeypatch.setattr(external_session, "_APPROVAL_TIMEOUT", 0.01)
+    session = ForegroundSession.create(workspace, adapter.id, "model-a")
+    question = UserQuestion("Heading", "Pick one", (QuestionOption("First"),))
+    q_request = QuestionRequest(session.id, "q-1", (question,))
+    a_request = ApprovalRequest(session.id, "a-1", "bash", "ls")
+    gate = asyncio.Event()
+    got: dict[str, object] = {}
+
+    async def present_q(_req):
+        await gate.wait()
+        return ((0,),)
+
+    async def present_a(_req, _cap):
+        await gate.wait()
+        return ApprovalDecision.ALLOW_ONCE
+
+    async def turn(self, prompt):
+        ask = adapter.opened[-1].request_question
+        approve = adapter.opened[-1].request_approval
+        q_task = asyncio.create_task(ask(q_request))
+        a_task = asyncio.create_task(approve(a_request))
+        await asyncio.sleep(0.05)
+        assert not q_task.done() and not a_task.done()
+        gate.set()
+        got["q"] = await q_task
+        got["a"] = await a_task
+        yield TurnEnd()
+
+    monkeypatch.setattr(ScriptedConversation, "turn", turn)
+    await asyncio.wait_for(
+        session.prompt(
+            Prompt("wait"),
+            on_question=present_q,
+            on_approval=present_a,
+            approval_timeout=None,
+            question_timeout=None,
+        ),
+        2,
+    )
+    assert got["q"] == ((0,),)
+    assert got["a"] is ApprovalDecision.ALLOW_ONCE

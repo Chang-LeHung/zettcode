@@ -149,6 +149,7 @@ SETTINGS: tuple[str, ...] = (
     "update_file",
     "harness_dir",
     "harness_use",
+    "keybinds",
 )
 
 #: What a client switches off unless it is told otherwise. The terminal application joins the broker that lets
@@ -483,6 +484,7 @@ class Client:
         update_file: str | Path = _UNSET,
         harness_dir: str | Path = _UNSET,
         harness_use: str = _UNSET,
+        keybinds: Mapping[str, str] = _UNSET,
     ) -> None:
         self._closed = False
         self._work_started_at: float | None = None
@@ -709,6 +711,29 @@ class Client:
                     await self._side_run.aclose()
             finally:
                 await self._close_runtime()
+
+    def warm(self) -> asyncio.Task[Any] | None:
+        """Pre-warm runtime imports, provider client, and tokenizer without waiting for the first turn.
+
+        Safe to call multiple times or before a model is configured; returns the background build task when
+        started, or ``None`` when closed or still unconfigured.
+        """
+        if self._closed:
+            return None
+        runtime = self._agent.runtime
+        if runtime.active_model is None:
+            return None
+        try:
+            task = runtime.start()
+        except (ValueError, RuntimeError):
+            return None
+
+        def _observe(done_task: asyncio.Task[Any]) -> None:
+            if not done_task.cancelled():
+                done_task.exception()
+
+        task.add_done_callback(_observe)
+        return task
 
     async def _close_runtime(self) -> None:
         try:

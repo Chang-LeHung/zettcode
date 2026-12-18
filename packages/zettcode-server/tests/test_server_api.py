@@ -342,3 +342,44 @@ async def test_the_usual_fastapi_surface_is_there(path: str):
         response = await http.get(path)
 
     assert response.status_code == 200
+
+
+async def test_session_nodes_and_rewind_endpoints():
+    from zettcode.sdk.session import NodeCursor, NodePage, TreeNode
+    from zettcode.sdk.types import Message
+
+    client = FakeClient()
+    sample = TreeNode(id="m1", parent_id=None, message=Message(role="user", text="hello"), active=True)
+    rewound: list[str | None] = []
+
+    async def nodes_page(*, cursor=None, limit=50):
+        del cursor, limit
+        return NodePage(nodes=(sample,), cursor=NodeCursor("sess-1", 42))
+
+    async def node(message_id: str):
+        return sample if message_id == "m1" else None
+
+    async def rewind(message_id: str | None) -> bool:
+        rewound.append(message_id)
+        return True
+
+    client.session.nodes_page = nodes_page  # type: ignore[attr-defined]
+    client.session.node = node  # type: ignore[attr-defined]
+    client.session.rewind = rewind  # type: ignore[attr-defined]
+
+    async with serve(client) as http:
+        page_resp = await http.get("/sessions/current/nodes?limit=10")
+        assert page_resp.status_code == 200
+        page = page_resp.json()
+        assert len(page["nodes"]) == 1 and page["nodes"][0]["id"] == "m1"
+        assert page["cursor"] == {"session_id": "sess-1", "offset": 42}
+
+        one_resp = await http.get("/sessions/current/nodes/m1")
+        assert one_resp.status_code == 200 and one_resp.json()["message"]["text"] == "hello"
+
+        missing = await http.get("/sessions/current/nodes/does-not-exist")
+        assert missing.status_code == 404
+
+        rewind_resp = await http.post("/sessions/current/rewind", json={"message_id": None})
+        assert rewind_resp.status_code == 200 and rewind_resp.json() == {"changed": True}
+        assert rewound == [None]

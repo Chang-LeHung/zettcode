@@ -8,6 +8,7 @@ from contextlib import asynccontextmanager
 from pathlib import Path
 
 import httpx
+import pytest
 
 from server_fakes import FakeClient, FakeRun, FakeSession
 from zettcode.sdk.events import TextDelta
@@ -202,3 +203,706 @@ async def test_a_finished_run_leaves_the_slot_idle_and_a_second_prompt_is_allowe
         assert not runner.busy
         assert (await http.post("/prompts", json={"text": "second"})).status_code == 200
         assert first.asked == ["first", "second"]
+
+
+async def test_explicit_session_id_targets_background_approval_steer_and_cancel():
+    from zettcode.sdk.events import ApprovalRequested
+
+    hold = asyncio.Event()
+    event = ApprovalRequested("session-1", "c-bg", "ls", remember_supported=True)
+    first = FakeClient(runs=[FakeRun([event], hold=hold)])
+    async with serve(Pool(first)) as (http, runner):
+        long = asyncio.ensure_future(
+            http.post("/prompts", json={"text": "run bg", "approvals": {"mode": "ask"}, "answer_timeout": None})
+        )
+        await until(lambda: runner.slots[0].pending is not None)
+        created = await http.post("/sessions")
+        current_id = created.json()["id"]
+
+        state = (await http.get("/runs/current", params={"session_id": "session-1"})).json()
+        assert state["running"] is True and state["pending"]["call_id"] == "c-bg"
+
+        steered = await http.post("/runs/steer", json={"text": "be careful", "session_id": "session-1"})
+        assert steered.json()["steered"] is True
+        assert any("be careful" in item for item in first.session.steered)
+
+        resolved = await http.post(
+            "/runs/approvals", json={"call_id": "c-bg", "approve": True, "session_id": "session-1"}
+        )
+        assert resolved.json() == {"resolved": True}
+
+        cancelled = await http.post("/runs/cancel", params={"session_id": "session-1"})
+        assert cancelled.json() == {"cancelled": True}
+        assert (await http.get("/sessions/current")).json()["id"] == current_id
+        await long
+
+
+async def test_prompt_and_messages_can_target_a_specific_slot_by_session_id():
+    from zettcode.sdk.types import IncomingMessage
+
+    hold = asyncio.Event()
+    first = FakeClient(runs=[FakeRun([TextDelta("session-1", "bg")], hold=hold)])
+    pool = Pool(first)
+    async with serve(pool) as (http, runner):
+        long = asyncio.ensure_future(http.post("/prompts", json={"text": "first"}))
+        await until(lambda: first.asked)
+
+        second_id = (await http.post("/sessions")).json()["id"]
+        runner._received(runner.slots[1], IncomingMessage("peer", "api", "ping bg", mode="followup"))
+
+        all_msgs = (await http.get("/messages", params={"all_slots": True})).json()["messages"]
+        assert len(all_msgs) == 1
+        assert all_msgs[0]["session_id"] == "session-1"
+        assert all_msgs[0]["text"] == "ping bg"
+
+        # Prompt targets session-2 explicitly even though session-1 runs aside.
+        prompt_2 = await http.post("/prompts", json={"text": "second prompt", "session_id": second_id})
+        assert prompt_2.status_code == 200
+        assert pool.made[1].asked == ["second prompt"]
+
+        hold.set()
+        await long
+
+
+async def test_opening_another_session_on_idle_current_slot_clears_stale_messages():
+    """Explicit open_session clears stale messages on idle current; slot_for_run(B) preserves current A and its mail."""
+    from zettcode.sdk.types import IncomingMessage
+
+    first = FakeClient()
+    pool = Pool(first)
+    async with serve(pool) as (_http, runner):
+        runner._received(runner.slots[0], IncomingMessage("peer", "api", "for session 1", mode="followup"))
+        assert len(runner.slot.messages) == 1
+        # P1.5: Explicit slot_for_run("session-2") runs in an aside slot without mutating current or clearing A's mail.
+        aside = await runner.slot_for_run("session-2")
+        assert aside is not runner.slot
+        assert runner.slot.session_id == "session-1"
+        assert len(runner.slot.messages) == 1
+        await runner.release_slot(aside)
+        # Explicit open_session("session-2") switches idle current slot and clears stale mail.
+        await runner.open_session("session-2")
+        assert runner.slot.session_id == "session-2"
+        assert runner.slot.messages == []
+
+
+async def test_concurrent_slot_for_run_opens_once_and_tidy_preserves_unread_aside_slot():
+    from zettcode.sdk.errors import SessionBusyError
+    from zettcode.sdk.types import IncomingMessage
+
+    hold = asyncio.Event()
+    first = FakeClient(runs=[FakeRun([TextDelta("session-1", "busy")], hold=hold)])
+    pool = Pool(first)
+    async with serve(pool) as (http, runner):
+        long = asyncio.ensure_future(http.post("/prompts", json={"text": "busy"}))
+        await until(lambda: first.asked)
+
+        res_a, res_b = await asyncio.gather(
+            runner.slot_for_run("session-2"),
+            runner.slot_for_run("session-2"),
+            return_exceptions=True,
+        )
+        slots = [item for item in (res_a, res_b) if not isinstance(item, BaseException)]
+        errs = [item for item in (res_a, res_b) if isinstance(item, BaseException)]
+        assert len(slots) == 1 and len(errs) == 1
+        assert isinstance(errs[0], SessionBusyError)
+        slot_a = slots[0]
+        assert len(pool.made) == 2
+
+        runner._received(slot_a, IncomingMessage("peer", "api", "keep me", mode="followup"))
+        await runner.release_slot(slot_a)
+        assert slot_a in runner.slots
+
+        slot_a.messages.clear()
+        await runner._tidy()
+        assert slot_a not in runner.slots
+
+        hold.set()
+        await long
+
+
+async def test_prompt_on_unopened_session_while_current_slot_is_busy_succeeds():
+    hold = asyncio.Event()
+    first = FakeClient(runs=[FakeRun([TextDelta("session-1", "busy")], hold=hold)])
+    pool = Pool(first)
+    async with serve(pool) as (http, runner):
+        long = asyncio.ensure_future(http.post("/prompts", json={"text": "first"}))
+        await until(lambda: first.asked)
+
+        second = await http.post("/prompts", json={"text": "aside run", "session_id": "session-2"})
+        assert second.status_code == 200
+        assert "event: result" in second.text
+        assert pool.made[1].asked == ["aside run"]
+        # Release hold; once idle, aside slot without unread mail tidies up cleanly.
+        hold.set()
+        await long
+        await until(lambda: len(runner.slots) == 1)
+
+
+async def test_usage_updated_event_includes_session_id():
+    from zettcode.sdk.events import UsageUpdated
+    from zettcode.sdk.types import Usage
+    from zettcode.server.serialize import event_payload
+
+    payload = event_payload(UsageUpdated("subagent-99", Usage(input_tokens=12, output_tokens=3)))
+    assert payload["type"] == "usage_updated"
+    assert payload["session_id"] == "subagent-99"
+    assert payload["usage"]["input_tokens"] == 12
+
+
+async def test_slot_for_run_and_open_session_are_serialized_without_session_cross_wiring():
+    """F1: Interleaving slot_for_run(A) with open_session(C) on an idle current slot never executes A on C."""
+    from datetime import datetime, timezone
+
+    from zettcode.sdk.types import SessionInfo
+
+    now = datetime.now(timezone.utc)
+    first = FakeClient()
+    first.sessions.stored.extend(
+        [
+            SessionInfo("session-A", "A", now, now),
+            SessionInfo("session-C", "C", now, now),
+        ]
+    )
+    pool = Pool(first)
+    orig_open = first.sessions.open
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_open(sid: str):
+        if sid == "session-A":
+            entered.set()
+            await release.wait()
+        return await orig_open(sid)
+
+    first.sessions.open = slow_open  # type: ignore[method-assign]
+    async with serve(pool) as (_http, runner):
+        # Also make sure spawned clients know about session-C.
+        orig_call = pool.__call__
+
+        def _pool_with_stored():
+            c = orig_call()
+            c.sessions.stored.extend(
+                [
+                    SessionInfo("session-A", "A", now, now),
+                    SessionInfo("session-C", "C", now, now),
+                ]
+            )
+            orig_c_open = c.sessions.open
+
+            async def slow_c_open(sid: str):
+                if sid == "session-A":
+                    entered.set()
+                    await release.wait()
+                return await orig_c_open(sid)
+
+            c.sessions.open = slow_c_open  # type: ignore[method-assign]
+            return c
+
+        runner._factory = _pool_with_stored  # type: ignore[assignment]
+        t_run = asyncio.create_task(runner.slot_for_run("session-A"))
+        await entered.wait()
+        t_open = asyncio.create_task(runner.open_session("session-C"))
+        await asyncio.sleep(0.02)
+        release.set()
+        slot_a = await t_run
+        sess_c = await t_open
+        assert slot_a.client.session.id == "session-A"
+        assert sess_c.id == "session-C"
+        await runner.release_slot(slot_a)
+
+
+async def test_explicit_session_id_prevents_toctou_on_rename_and_preserves_mail_on_failed_open():
+    """F2 + F6: Explicit session_id targets the right session without mutating current; failed open keeps unread mail."""
+    from zettcode.sdk.errors import SessionNotFoundError
+    from zettcode.sdk.types import IncomingMessage
+
+    first = FakeClient()
+    pool = Pool(first)
+    async with serve(pool) as (http, runner):
+        runner._received(runner.slot, IncomingMessage("peer", "api", "keep unread", mode="followup"))
+        orig_open = first.sessions.open
+
+        async def fail_missing(sid: str):
+            if sid == "missing":
+                raise SessionNotFoundError("no such session")
+            return await orig_open(sid)
+
+        first.sessions.open = fail_missing  # type: ignore[method-assign]
+        try:
+            await runner.slot_for_run("missing")
+        except SessionNotFoundError:
+            pass
+        assert len(runner.slot.messages) == 1, "failed open must not destroy unread mail"
+
+        # Explicit session_id renames session-2 without changing current (still session-1).
+        renamed = await http.post("/sessions/current/rename", json={"title": "Scoped Title", "session_id": "session-2"})
+        assert renamed.status_code == 200
+        assert renamed.json()["id"] == "session-2" and renamed.json()["title"] == "Scoped Title"
+        assert runner.slot.session_id == "session-1"
+
+        # Successful open_session on idle slot clears stale mail from the old session.
+        opened = await http.post("/sessions/session-2/open")
+        assert opened.status_code == 200
+        assert runner.slot.messages == []
+
+
+async def test_concurrent_ask_stream_rejects_second_request_with_409_busy():
+    """F5: Second concurrent /sessions/current/ask/stream gets 409 busy instead of silently waiting."""
+    hold = asyncio.Event()
+    first = FakeClient()
+    first.session.side_hold = hold
+    async with serve(Pool(first)) as (http, runner):
+        req1 = asyncio.ensure_future(http.post("/sessions/current/ask/stream", json={"question": "q1"}))
+        await until(lambda: runner.busy)
+        req2 = await http.post("/sessions/current/ask/stream", json={"question": "q2"})
+        assert req2.status_code == 409
+        hold.set()
+        assert (await req1).status_code == 200
+
+
+async def test_patch_settings_on_unopened_session_persists_to_next_prompt():
+    """3.1: PATCH /settings for an unopened session_id survives temporary slot tidying and applies on next prompt."""
+    first = FakeClient()
+    pool = Pool(first)
+    async with serve(pool) as (http, runner):
+        # Current slot is session-1; PATCH settings for unopened session-2.
+        patched = await http.patch("/settings", json={"session_id": "session-2", "model": "fast", "permission": "full"})
+        assert patched.status_code == 200
+        assert patched.json()["model"]["name"] == "fast"
+        assert patched.json()["permission"] == "full"
+        # Temporary aside slot was tidied, and current slot stayed session-1.
+        assert runner.slot.session_id == "session-1"
+        assert runner._aside == []
+
+        # Next prompt targeting session-2 opens it aside, restores recorded settings, and keeps current on session-1.
+        reply = await http.post(
+            "/prompts",
+            json={"session_id": "session-2", "text": "hi", "approvals": {"mode": "auto"}},
+        )
+        assert reply.status_code == 200
+        assert runner.slot.session_id == "session-1"
+        spawned_for_s2 = [c for c in pool.made[1:] if c.session.id == "session-2"]
+        assert spawned_for_s2
+        assert spawned_for_s2[-1].model.name == "fast"
+        assert spawned_for_s2[-1].permission == "full"
+
+
+async def test_uniterated_streaming_responses_release_reserved_slot_and_preserve_messages():
+    """3.2: Dropping StreamingResponse before body iteration releases slot.reserved and never pops waiting mail."""
+    import gc
+
+    from zettcode.sdk.types import IncomingMessage
+    from zettcode.server.app import message_stream_of, stream_of
+    from zettcode.server.schemas import PromptRequest
+
+    first = FakeClient()
+    async with serve(Pool(first)) as (http, runner):
+        # 1. stream_of response never iterated -> GC clears slot.reserved so next prompt does not 409.
+        resp = await stream_of(runner, PromptRequest(text="abandoned"))
+        assert runner.slot.reserved is True
+        del resp
+        gc.collect()
+        assert runner.slot.reserved is False
+        ok = await http.post("/prompts", json={"text": "after drop"})
+        assert ok.status_code == 200
+
+        # 2. message_stream_of response never iterated -> GC clears slot.reserved AND preserves waiting message.
+        runner._received(runner.slot, IncomingMessage("peer", "api", "important mail", mode="followup"))
+        waiting = runner.slot.messages[-1]
+        msg_resp = await message_stream_of(runner, waiting.id)
+        assert runner.slot.reserved is True
+        assert any(item.id == waiting.id for item in runner.slot.messages)
+        del msg_resp
+        gc.collect()
+        assert runner.slot.reserved is False
+        assert any(item.id == waiting.id for item in runner.slot.messages)
+
+
+async def test_get_current_session_with_session_id_does_not_disturb_current_slot_or_mail():
+    """3.3: GET /sessions/current?session_id=... checks another session without switching current or clearing mail."""
+    from zettcode.sdk.types import IncomingMessage
+
+    first = FakeClient()
+    async with serve(Pool(first)) as (http, runner):
+        runner._received(runner.slot, IncomingMessage("peer", "api", "stay put", mode="followup"))
+        assert runner.slot.session_id == "session-1"
+        assert len(runner.slot.messages) == 1
+
+        inspected = await http.get("/sessions/current", params={"session_id": "session-2"})
+        assert inspected.status_code == 200
+        assert inspected.json()["id"] == "session-2"
+        assert inspected.json()["locked"] is False
+        assert runner.slot.session_id == "session-1"
+        assert len(runner.slot.messages) == 1
+        assert runner._aside == []
+
+
+async def test_failed_sse_cleanup_does_not_clear_subsequent_request_reservation():
+    """P1.2: Request A's late finally cannot clear Request B's reservation token on the same slot."""
+    from zettcode.server.app import stream_of
+    from zettcode.server.schemas import PromptRequest
+
+    first = FakeClient()
+
+    def failing_prompt(*_args, **_kwargs):
+        raise RuntimeError("boom on start")
+
+    first.prompt = failing_prompt  # type: ignore[method-assign]
+    async with serve(Pool(first)) as (http, runner):
+        resp_a = await stream_of(runner, PromptRequest(text="fail-a"))
+        error_frame_reached = asyncio.Event()
+        release_a = asyncio.Event()
+
+        async def send_a(msg):
+            if msg["type"] == "http.response.body" and b"event: error" in msg.get("body", b""):
+                error_frame_reached.set()
+                await release_a.wait()
+
+        async def recv_noop():
+            await asyncio.sleep(10)
+            return {"type": "http.disconnect"}
+
+        task_a = asyncio.create_task(resp_a({"type": "http"}, recv_noop, send_a))
+        await error_frame_reached.wait()
+
+        # Request A has released slot.lock and is stalled sending its SSE error frame.
+        # Request B reserves the slot and has not started streaming yet.
+        resp_b = await stream_of(runner, PromptRequest(text="run-b"))
+        assert runner.slot.reserved is True
+
+        # Let Request A finish its cleanup; it must NOT clear Request B's reservation!
+        release_a.set()
+        await task_a
+        assert runner.slot.reserved is True
+
+        # A third request C must still be refused with 409 busy.
+        req_c = await http.post("/prompts", json={"text": "run-c"})
+        assert req_c.status_code == 409
+
+        # Clean up B's reservation via its own token.
+        del resp_b
+        import gc
+
+        gc.collect()
+        assert runner.slot.reserved is False
+
+
+async def test_sse_disconnect_closes_sdk_run_and_frees_slot_without_gc():
+    """P1.3: Disconnecting during an SSE body closes the SDK run immediately without waiting for GC."""
+    from zettcode.server.app import stream_of
+    from zettcode.server.schemas import PromptRequest
+
+    hold = asyncio.Event()
+    run = FakeRun([TextDelta("session-1", "first chunk"), TextDelta("session-1", "second")], hold=hold)
+    first = FakeClient(runs=[run])
+    async with serve(Pool(first)) as (http, runner):
+        resp = await stream_of(runner, PromptRequest(text="stream me"))
+
+        class _ClientDisconnected(Exception):
+            pass
+
+        async def send_disconnect(msg):
+            if msg["type"] == "http.response.body" and msg.get("body"):
+                raise _ClientDisconnected()
+
+        async def recv_noop():
+            await asyncio.sleep(10)
+            return {"type": "http.disconnect"}
+
+        try:
+            await resp({"type": "http"}, recv_noop, send_disconnect)
+        except _ClientDisconnected:
+            pass
+
+        # Without any GC, the SDK run is already closed and the slot is free for reuse.
+        assert run.closed is True
+        assert runner.slot.run is None
+        assert runner.slot.busy is False
+        ok = await http.post("/prompts", json={"text": "next prompt"})
+        assert ok.status_code == 200
+
+
+async def test_session_slot_none_waits_for_switch_lock_during_open_session():
+    """P1.4: Requests without session_id synchronize with open_session via _switch_lock."""
+    first = FakeClient()
+    pool = Pool(first)
+    entered_open = asyncio.Event()
+    release_open = asyncio.Event()
+    orig_open = first.sessions.open
+
+    async def slow_open(sid: str):
+        entered_open.set()
+        await release_open.wait()
+        return await orig_open(sid)
+
+    first.sessions.open = slow_open  # type: ignore[method-assign]
+    async with serve(pool) as (_http, runner):
+        t_open = asyncio.create_task(runner.open_session("session-2"))
+        await entered_open.wait()
+
+        entered_slot = asyncio.Event()
+        seen_id: list[str] = []
+
+        async def use_current():
+            async with runner.session_slot(None) as slot:
+                entered_slot.set()
+                seen_id.append(slot.session_id)
+
+        t_use = asyncio.create_task(use_current())
+        await asyncio.sleep(0.02)
+        assert not entered_slot.is_set(), "session_slot(None) must not enter slot while open_session is switching it"
+
+        release_open.set()
+        await asyncio.gather(t_open, t_use)
+        assert seen_id == ["session-2"]
+
+
+async def test_concurrent_tidy_does_not_double_remove_aside_slots():
+    """P2.1: Concurrent _tidy() calls detach slots atomically before awaiting aclose()."""
+    from zettcode.server.runner import Slot
+
+    first = FakeClient()
+    pool = Pool(first)
+    async with serve(pool) as (_http, runner):
+        close_entered = asyncio.Event()
+        release_close = asyncio.Event()
+        closed_counts = {"a": 0, "b": 0}
+
+        client_a = FakeClient()
+        client_b = FakeClient()
+
+        async def slow_close_a():
+            closed_counts["a"] += 1
+            close_entered.set()
+            await release_close.wait()
+
+        async def close_b():
+            closed_counts["b"] += 1
+
+        client_a.aclose = slow_close_a  # type: ignore[method-assign]
+        client_b.aclose = close_b  # type: ignore[method-assign]
+        runner._aside.extend([Slot(client_a), Slot(client_b)])
+
+        t1 = asyncio.create_task(runner._tidy())
+        await close_entered.wait()
+        t2 = asyncio.create_task(runner._tidy())
+        release_close.set()
+        await asyncio.gather(t1, t2)
+
+        assert runner._aside == []
+        assert closed_counts == {"a": 1, "b": 1}
+
+
+async def test_concurrent_new_draft_sessions_preserve_both_ids_until_first_prompt():
+    """P1.1: Two new drafts in the same workspace do not stomp each other's unpersisted session id."""
+    from zettcode.sdk.errors import SessionNotFoundError
+
+    first = FakeClient()
+    pool = Pool(first)
+
+    def _make_strict():
+        client = FakeClient()
+        # Simulate real disk behavior: an unpersisted draft cannot be opened from disk by id.
+        orig_open = client.sessions.open
+
+        async def _strict_open(sid: str):
+            if sid.startswith("session-new-"):
+                raise SessionNotFoundError(f"Unknown session: {sid}")
+            return await orig_open(sid)
+
+        client.sessions.open = _strict_open  # type: ignore[method-assign]
+        return client
+
+    pool.make = _make_strict  # type: ignore[method-assign]
+    async with serve(pool) as (http, runner):
+        draft_a = (await http.post("/sessions")).json()["id"]
+        draft_b = (await http.post("/sessions")).json()["id"]
+        assert draft_a != draft_b
+        assert {slot.session_id for slot in runner.slots} >= {draft_a, draft_b}
+
+        # Draft A patches settings and sends its first prompt after Draft B was created.
+        patched = await http.patch("/settings", json={"session_id": draft_a, "effort": "high"})
+        assert patched.status_code == 200
+        prompted = await http.post("/prompts", json={"session_id": draft_a, "text": "hello from A"})
+        assert prompted.status_code == 200
+        assert "event: result" in prompted.text
+
+        # Once Draft A's first prompt finishes, its aside slot tidies up cleanly while Draft B stays ready.
+        assert draft_b in {slot.session_id for slot in runner.slots}
+        assert draft_a not in {slot.session_id for slot in runner.slots}
+
+
+async def test_replying_to_broker_message_synchronizes_with_open_session_and_preserves_unread_mail():
+    """P1.4: open_session never overwrites a slot with unread mail and reserve_message_slot shares _switch_lock."""
+    from zettcode.sdk.types import IncomingMessage
+
+    first = FakeClient()
+    pool = Pool(first)
+    entered_open = asyncio.Event()
+    release_open = asyncio.Event()
+
+    orig_pool_call = pool.__call__
+
+    def _factory_with_slow_open():
+        client = orig_pool_call()
+        if client is not first:
+            orig_open = client.sessions.open
+
+            async def _slow_open(sid: str):
+                entered_open.set()
+                await release_open.wait()
+                return await orig_open(sid)
+
+            client.sessions.open = _slow_open  # type: ignore[method-assign]
+        return client
+
+    async with serve(_factory_with_slow_open) as (http, runner):
+        runner._received(runner.slot, IncomingMessage("peer", "api", "unread mail on A", mode="followup"))
+        waiting_id = runner.slot.messages[0].id
+
+        open_task = asyncio.create_task(http.post("/sessions/session-2/open"))
+        await entered_open.wait()
+
+        # Reply to A's broker message while open_session("session-2") holds _switch_lock.
+        reply_task = asyncio.create_task(http.post(f"/messages/{waiting_id}", params={"session_id": "session-1"}))
+        await asyncio.sleep(0)
+        assert not reply_task.done()
+
+        release_open.set()
+        open_resp, reply_resp = await asyncio.gather(open_task, reply_task)
+        assert open_resp.status_code == 200
+        assert reply_resp.status_code == 200
+        assert "event: result" in reply_resp.text
+
+
+async def test_close_session_releases_idle_current_and_aside_slots():
+    """P2.1: POST /sessions/{id}/close releases idle current or aside slots so OS locks are freed."""
+    first = FakeClient()
+    pool = Pool(first)
+    async with serve(pool) as (http, runner):
+        draft_a = (await http.post("/sessions")).json()["id"]
+        draft_b = (await http.post("/sessions")).json()["id"]
+        assert {slot.session_id for slot in runner.slots} >= {draft_a, draft_b}
+
+        # Closing aside draft A closes its client immediately.
+        resp_a = await http.post(f"/sessions/{draft_a}/close")
+        assert resp_a.status_code == 200 and resp_a.json() == {"closed": True}
+        assert draft_a not in {slot.session_id for slot in runner.slots}
+
+        # Closing current draft B rotates current to a fresh empty session.
+        resp_b = await http.post(f"/sessions/{draft_b}/close")
+        assert resp_b.status_code == 200 and resp_b.json() == {"closed": True}
+        assert runner.slot.session_id != draft_b
+
+
+async def test_cancelled_tidy_still_closes_remaining_slots_on_shutdown():
+    """P2.2: Slots detached by _tidy() stay tracked until closed so shutdown closes them even if _tidy() is cancelled."""
+    from zettcode.server.runner import Slot
+
+    first = FakeClient()
+    pool = Pool(first)
+    async with serve(pool) as (_http, runner):
+        close_a_entered = asyncio.Event()
+        release_a = asyncio.Event()
+        client_a = FakeClient()
+        client_b = FakeClient()
+
+        async def _slow_close_a():
+            close_a_entered.set()
+            await release_a.wait()
+            client_a.closed = True
+
+        client_a.aclose = _slow_close_a  # type: ignore[method-assign]
+        runner._aside.extend([Slot(client_a), Slot(client_b)])
+
+        tidy_task = asyncio.create_task(runner._tidy())
+        await close_a_entered.wait()
+        tidy_task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await tidy_task
+
+        assert client_b.closed is False
+        release_a.set()
+        await runner.close()
+        assert client_b.closed is True
+
+
+async def test_non_streaming_ask_can_be_cancelled_via_runs_cancel():
+    """P2.2: Non-streaming POST /sessions/current/ask registers a cancellable task for /runs/cancel."""
+    first = FakeClient()
+    ask_started = asyncio.Event()
+    ask_hold = asyncio.Event()
+
+    async def _slow_ask(question: str, **_kwargs):
+        ask_started.set()
+        await ask_hold.wait()
+        return f"late {question}"
+
+    first.session.ask = _slow_ask  # type: ignore[method-assign]
+    async with serve(Pool(first)) as (http, _runner):
+        ask_task = asyncio.create_task(http.post("/sessions/current/ask", json={"question": "stuck?"}))
+        await ask_started.wait()
+
+        state = (await http.get("/runs/current")).json()
+        assert state["running"] is True
+
+        cancelled = await http.post("/runs/cancel")
+        assert cancelled.status_code == 200
+        assert cancelled.json() == {"cancelled": True}
+
+        ask_resp = await asyncio.wait_for(ask_task, timeout=2.0)
+        assert ask_resp.status_code == 502
+        after = (await http.get("/runs/current")).json()
+        assert after["running"] is False
+
+
+async def test_locked_session_read_skips_persisting_cached_effort_and_permission():
+    """P2.4: Opening a locked session does not replay disk-writing effort/permission overrides."""
+    from zettcode.sdk.errors import SessionLockedError
+
+    first = FakeClient()
+    pool = Pool(first)
+    orig_pool_call = pool.__call__
+
+    def _factory():
+        client = orig_pool_call()
+        if client is not first:
+            orig_open = client.sessions.open
+
+            async def _open_locked(sid: str):
+                sess = await orig_open(sid)
+                sess.locked = True
+                sess.retake = lambda: False  # type: ignore[attr-defined]
+                return sess
+
+            def _refuse_write(_value: str):
+                if client.session.locked:
+                    raise SessionLockedError("session is locked")
+                return _value
+
+            client.sessions.open = _open_locked  # type: ignore[method-assign]
+            client.use_effort = _refuse_write  # type: ignore[method-assign]
+            client.use_permission = _refuse_write  # type: ignore[method-assign]
+        return client
+
+    async with serve(_factory) as (http, runner):
+        runner.record_session_settings("session-2", effort="high", permission="full")
+        cur = await http.get("/sessions/current", params={"session_id": "session-2"})
+        assert cur.status_code == 200
+        assert cur.json()["locked"] is True
+        hist = await http.get("/sessions/current/history", params={"session_id": "session-2"})
+        assert hist.status_code == 200
+
+
+async def test_ask_stream_forwards_cache_and_origin():
+    """P2.6: POST /sessions/current/ask/stream forwards cache and origin to Session.ask_stream."""
+    first = FakeClient()
+    async with serve(Pool(first)) as (http, _runner):
+        resp = await http.post(
+            "/sessions/current/ask/stream",
+            json={"question": "summarize", "cache": "off", "origin": "recap"},
+        )
+        assert resp.status_code == 200
+        assert "event: result" in resp.text
+        assert first.session.asked_side_with[-1] == ("recap", None)
+        assert first.session.asked_side_cache[-1] == "off"
