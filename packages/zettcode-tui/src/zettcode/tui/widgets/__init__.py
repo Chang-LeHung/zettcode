@@ -39,6 +39,7 @@ _EXPORTS = {
     "Text": ".text",
     "TextArea": ".textarea",
     "Toast": ".toast",
+    "VRule": ".text",
     "accent_ink": ".chrome",
     "build_unified": ".diff",
     "draw_key_footer": ".chrome",
@@ -81,7 +82,7 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers, not the runtime
     from .status import StatusBar
     from .table import Column, Table
     from .tasks import TaskPanel
-    from .text import Rule, Text
+    from .text import Rule, Text, VRule
     from .textarea import TextArea, layout_input, next_word, previous_word
     from .toast import Toast
 
@@ -139,6 +140,7 @@ __all__ = [
     "Text",
     "TextArea",
     "Toast",
+    "VRule",
     "accent_ink",
     "build_unified",
     "draw_key_footer",

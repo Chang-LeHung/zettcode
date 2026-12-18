@@ -137,6 +137,13 @@ class ScrollView(Widget):
         self.cache_rows = cache_rows
         self._row_cache: dict[tuple[int, int, str | None], tuple[TextLine, list[Cell]]] = {}
 
+    def set_source(self, source: LineSource) -> None:
+        """Swap the backing ``LineSource`` and clear selection and row caches."""
+        self.source = source
+        self.clear_selection()
+        self._row_cache.clear()
+        self.invalidate()
+
     @property
     def focusable(self) -> bool:
         """Report whether Tab traversal may land on this view."""

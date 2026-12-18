@@ -91,6 +91,9 @@ class TuiApp(Host):
         #: cursor is hidden while it is false, so leaving the window darkens it.
         self.window_focused = True
         self._on_copy = on_copy
+        self._on_control: Callable[[str], None] | None = None
+        self._pointer_shape: str | None = None
+        self._hover_tracking: bool = False
         self._mouse_capture: Widget | None = None
         self._frame: Canvas | None = None
         self._select_anchor: tuple[int, int] | None = None
@@ -319,6 +322,27 @@ class TuiApp(Host):
 
         self._on_copy = chained
 
+    def set_control_handler(self, handler: Callable[[str], None] | None) -> None:
+        """Install the terminal control sequence sink (e.g. OSC 22 pointer shape, DECSET 1003)."""
+        self._on_control = handler
+
+    def set_pointer_shape(self, shape: str | None) -> None:
+        """Request a pointer shape (OSC 22) when running inside a mouse-capable terminal."""
+        normalized = shape or None
+        if normalized == self._pointer_shape:
+            return
+        self._pointer_shape = normalized
+        if self._on_control is not None:
+            self._on_control(f"\x1b]22;{normalized or ''}\x1b\\")
+
+    def set_hover_tracking(self, enabled: bool) -> None:
+        """Enable or disable any-event pointer tracking (DECSET 1003) on demand."""
+        if enabled == self._hover_tracking:
+            return
+        self._hover_tracking = enabled
+        if self._on_control is not None:
+            self._on_control("\x1b[?1003h" if enabled else "\x1b[?1003l\x1b[?1002h")
+
     def refresh(self) -> None:
         """Repaint from scratch, discarding the renderer's previous frame."""
         self.refreshed = True
@@ -516,7 +540,7 @@ class TuiApp(Host):
         """
         if event.action is MouseAction.DOWN:
             self._mouse_capture = target
-        elif event.action is MouseAction.UP:
+        elif event.action is MouseAction.UP or (event.action is MouseAction.MOVE and event.button == 3):
             self._mouse_capture = None
 
     def _track_selection(self, event: MouseEvent, path: list[Widget]) -> None:
@@ -527,19 +551,24 @@ class TuiApp(Host):
         they hold are copied on release. A widget that selects its own text —
         the transcript — keeps the drag and this stays out of the way.
         """
-        if event.action is MouseAction.DOWN:
+        if event.action is MouseAction.DOWN and event.button == 0:
             if any(widget.selects_text for widget in path):
                 self._select_anchor = None
                 self._select_head = None
             else:
                 self._select_anchor = (event.x, event.y)
                 self._select_head = (event.x, event.y)
-        elif event.action is MouseAction.MOVE and self._select_anchor is not None:
+        elif (
+            event.action is MouseAction.MOVE
+            and self._select_anchor is not None
+            and self._mouse_capture is not None
+            and event.button == 0
+        ):
             self._select_head = self._clamp_to_screen(event.x, event.y)
             # The mark has to follow the pointer; nothing else will ask for a
             # frame while the button is held.
             self.invalidate()
-        elif event.action is MouseAction.UP and self._select_anchor is not None:
+        elif event.action is MouseAction.UP and event.button == 0 and self._select_anchor is not None:
             selected = self.screen_selection_text()
             if selected:
                 self.copy(selected)

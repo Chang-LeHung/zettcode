@@ -397,6 +397,11 @@ def set_pet(text: str, name: str, *, where: Path) -> str:
     return _set_key(text, "ui", "pet", toml_string(name), name, where=where, command="/pet")
 
 
+def set_keybind(text: str, action: str, key: str, *, where: Path) -> str:
+    """Return ``text`` with ``[keybinds] <action>`` set to ``key``, touching nothing else."""
+    return _set_key(text, "keybinds", action, toml_string(key), key, where=where, command="/keybinds")
+
+
 def set_pet_position(text: str, across: float, down: float, *, where: Path) -> str:
     """Return ``text`` with ``[ui] pet_position`` set to where the pet was left, touching nothing else.
 

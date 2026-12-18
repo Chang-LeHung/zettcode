@@ -109,3 +109,23 @@ class Rule(Widget):
             Style(foreground=self.theme.border),
             max_width=self.rect.width,
         )
+
+
+class VRule(Widget):
+    """A one-column vertical separator drawn with U+2502 by default."""
+
+    def __init__(self, character: str = "\u2502") -> None:
+        super().__init__()
+        self.character = character
+
+    def measure(self, constraints: Constraints) -> Size:
+        """Claim a single cell; the parent box supplies the full height."""
+        return constraints.constrain(Size(1, 1))
+
+    def render(self, canvas: Canvas) -> None:
+        """Fill the assigned column with the rule character."""
+        if self.rect.empty:
+            return
+        style = Style(foreground=self.theme.border)
+        for offset in range(self.rect.height):
+            canvas.draw_text(self.rect.x, self.rect.y + offset, self.character, style, max_width=1)
