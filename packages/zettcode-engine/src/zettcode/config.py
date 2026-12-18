@@ -23,6 +23,7 @@ from zett_agent.extensions.shell_approval import ShellApprovalMode
 from zett_agent.model import ReasoningEffort
 
 from zettcode._compat import tomllib
+from zettcode.keybinds import KEYBIND_KEYS, normalize_keybind
 from zettcode.paths import (
     DEFAULT_HARNESS_DIR,
     DEFAULT_MCP_CONFIG,
@@ -58,6 +59,7 @@ CONFIGURABLE = frozenset(
         "compaction",
         "ui",
         "statusline",
+        "keybinds",
     }
 )
 
@@ -594,6 +596,8 @@ class ZettCodeConfig:
     plugins_dir: Path = field(default_factory=plugins_dir)
     #: External foreground harnesses trusted to start turns from broker messages with normal vendor permissions.
     trusted_foreground_harnesses: tuple[str, ...] = DEFAULT_TRUSTED_FOREGROUND_HARNESSES
+    #: User keybinding overrides from ``[keybinds]`` (action name -> canonical key id, or ``""`` for unbound).
+    keybinds: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         """Normalize the paths and reject settings that cannot build a runtime.
@@ -630,6 +634,19 @@ class ZettCodeConfig:
             "trusted_foreground_harnesses",
             _read_names(self.trusted_foreground_harnesses, "trusted_foreground_harnesses"),
         )
+        if self.keybinds:
+            from .keybinds import KEYBIND_KEYS, normalize_keybind
+
+            normalized_kb: dict[str, str] = {}
+            for kb_action, kb_val in self.keybinds.items():
+                if not isinstance(kb_action, str) or kb_action not in KEYBIND_KEYS:
+                    raise ValueError(
+                        f"keybinds names unknown action {kb_action!r}; choose from {', '.join(sorted(KEYBIND_KEYS))}"
+                    )
+                if not isinstance(kb_val, str):
+                    raise ValueError(f"keybinds[{kb_action!r}] must be a string")
+                normalized_kb[kb_action] = normalize_keybind(kb_val)
+            object.__setattr__(self, "keybinds", normalized_kb)
         object.__setattr__(self, "workspace", workspace)
         object.__setattr__(self, "store", store)
         object.__setattr__(
@@ -1122,6 +1139,14 @@ def load_config(
         else frozenset()
     )
     statusline = _read_table(raw_statusline, "statusline", source, STATUSLINE_KEYS | extra_parts)
+    raw_keybinds = _read_table(data.get("keybinds"), "keybinds", source, KEYBIND_KEYS)
+    keybinds: dict[str, str] = {}
+    for action, raw_key in raw_keybinds.items():
+        text_key = _typed(raw_key, f"Config key 'keybinds.{action}' in {source}", str)
+        try:
+            keybinds[action] = normalize_keybind(text_key)
+        except ValueError as error:
+            raise ValueError(f"Config key 'keybinds.{action}' in {source}: {error}") from error
 
     return ZettCodeConfig(
         workspace=Path(workspace),
@@ -1185,4 +1210,5 @@ def load_config(
             f"Config key 'sessions.trusted_foreground_harnesses' in {source}",
         ),
         update_enabled=bool(_setting(update, "enabled", bool, True)),
+        keybinds=keybinds,
     )

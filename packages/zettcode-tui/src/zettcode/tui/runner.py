@@ -115,6 +115,7 @@ class TerminalRunner:
         with self.terminal:
             app.resize(*self.terminal.size)
             app.set_copy_handler(clipboard_writer(self.terminal))
+            app.set_control_handler(lambda seq: self.terminal.write(seq) if self.terminal.capabilities.mouse else None)
             app.mount()
             app.begin_painting()
             app.scheduler.on_request = self._on_scheduler_request
@@ -146,6 +147,8 @@ class TerminalRunner:
                         self.deliver(raw)
                         self._deliver_pending()
             finally:
+                app.set_pointer_shape(None)
+                app.set_hover_tracking(False)
                 await self._shutdown()
 
     def _deliver_pending(self) -> None:

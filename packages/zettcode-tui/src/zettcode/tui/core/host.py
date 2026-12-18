@@ -57,6 +57,13 @@ class Host(ABC):
         """
         return None
 
+    def set_pointer_shape(self, shape: str | None) -> None:
+        """Request an OS mouse pointer shape (e.g. ``ew-resize``) or ``None`` to reset.
+
+        The default does nothing so headless hosts and minimal test doubles ignore it.
+        """
+        return None
+
     @abstractmethod
     def refresh(self) -> None:
         """Repaint from scratch, discarding any retained frame."""
