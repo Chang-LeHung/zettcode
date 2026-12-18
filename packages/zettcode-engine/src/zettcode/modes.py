@@ -15,4 +15,21 @@ MODE_FOLLOWUP = "followup"
 
 MODES = (MODE_STEER, MODE_FOLLOWUP)
 
-__all__ = ["MODE_FOLLOWUP", "MODE_STEER", "MODES"]
+
+def approval_mode_for_permission(permission: str) -> str:
+    """Map a UI/SDK shell permission level (``deny``/``ask``/``safe``/``full``) to the server ``approvals.mode``.
+
+    ``zettcode-server`` accepts ``"deny"``, ``"auto"``, ``"commands"``, or ``"ask"`` on ``POST /prompts`` and
+    ``POST /runs/resume``; UI permissions ``"full"`` and ``"safe"`` must never be sent verbatim.
+    """
+    raw = permission.strip().lower()
+    if raw in ("full", "auto"):
+        return "auto"
+    if raw == "deny":
+        return "deny"
+    if raw == "commands":
+        return "commands"
+    return "ask"
+
+
+__all__ = ["MODE_FOLLOWUP", "MODE_STEER", "MODES", "approval_mode_for_permission"]

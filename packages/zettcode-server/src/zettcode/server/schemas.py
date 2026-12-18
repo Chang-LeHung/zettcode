@@ -60,8 +60,9 @@ class RunOptions(BaseModel):
     approvals: ApprovalPolicy = Field(default_factory=ApprovalPolicy)
     questions: QuestionMode = "decline"
     timeout: float | None = Field(default=None, gt=0)
-    answer_timeout: float = Field(default=300.0, gt=0, le=3600)
+    answer_timeout: float | None = Field(default=300.0, gt=0, le=3600)
     keep_events: bool = False
+    session_id: str | None = None
 
 
 class ImageIn(BaseModel):
@@ -101,9 +102,11 @@ class CommandIn(BaseModel):
 
     Attributes:
         argument: What was typed after the command's name.
+        session_id: Optional target session id; defaults to the current slot.
     """
 
     argument: str = ""
+    session_id: str | None = None
 
 
 class CommandOut(BaseModel):
@@ -236,6 +239,7 @@ class SettingsUpdate(BaseModel):
     permission: PermissionInput | None = None
     harness: bool | None = None
     compact_percent: float | None = Field(default=None, gt=0, le=100)
+    session_id: str | None = None
 
 
 class ModelCreate(BaseModel):
@@ -340,6 +344,7 @@ class RenameRequest(BaseModel):
     """A new name for a session."""
 
     title: str = Field(min_length=1, max_length=500)
+    session_id: str | None = None
 
 
 class ToolOut(BaseModel):
@@ -372,6 +377,44 @@ class HistoryOut(BaseModel):
     """A stored conversation, oldest message first."""
 
     messages: list[MessageOut]
+
+
+class NodeCursorOut(BaseModel):
+    """Exclusive byte boundary for paginating stored session nodes."""
+
+    session_id: str
+    offset: int
+
+
+class TreeNodeOut(BaseModel):
+    """One stored conversation node, as ``/rewind`` inspects it."""
+
+    id: str
+    parent_id: str | None = None
+    message: MessageOut | None = None
+    active: bool | None = None
+    in_context: bool = True
+    created_at: datetime | None = None
+
+
+class NodesPageOut(BaseModel):
+    """One demand-loaded page of stored conversation nodes."""
+
+    nodes: list[TreeNodeOut] = Field(default_factory=list)
+    cursor: NodeCursorOut | None = None
+
+
+class RewindRequest(BaseModel):
+    """Select an earlier node as the active conversation head (``null`` for empty root)."""
+
+    message_id: str | None = None
+    session_id: str | None = None
+
+
+class RewindOut(BaseModel):
+    """Whether rewinding changed the active conversation head."""
+
+    changed: bool
 
 
 class CompactionOut(BaseModel):
@@ -420,6 +463,12 @@ class CancelledOut(BaseModel):
     cancelled: bool
 
 
+class ClosedOut(BaseModel):
+    """Whether a session slot was open and closed."""
+
+    closed: bool
+
+
 class ApprovalAnswer(BaseModel):
     """The client's answer to one shell approval the run is waiting on.
 
@@ -432,6 +481,7 @@ class ApprovalAnswer(BaseModel):
     call_id: str = Field(min_length=1)
     approve: bool = Field(strict=True)
     remember: bool = Field(strict=True, default=False)
+    session_id: str | None = None
 
 
 class QuestionAnswer(BaseModel):
@@ -444,6 +494,7 @@ class QuestionAnswer(BaseModel):
 
     call_id: str = Field(min_length=1)
     answer: str | None = None
+    session_id: str | None = None
 
 
 class SteerIn(BaseModel):
@@ -458,6 +509,7 @@ class SteerIn(BaseModel):
     text: str = Field(min_length=1)
     images: list[ImageIn] = Field(default_factory=list)
     mentions: bool = False
+    session_id: str | None = None
 
 
 class SteeredOut(BaseModel):
@@ -512,10 +564,15 @@ class SideQuestionRequest(BaseModel):
     Attributes:
         question: What to ask.
         timeout: Seconds to wait for the answer, or ``None`` for no deadline.
+        cache: Optional prompt-cache mode (defaults to ``"read"`` on the SDK).
+        origin: Optional caller tag (e.g. ``"recap"`` so resumed transcripts skip it).
     """
 
     question: str = Field(min_length=1)
     timeout: float | None = Field(default=None, gt=0)
+    cache: Literal["off", "read", "read_write"] | None = None
+    origin: str | None = None
+    session_id: str | None = None
 
 
 class AnswerOut(BaseModel):
@@ -616,6 +673,7 @@ class InboxMessageOut(BaseModel):
     text: str
     via: str
     hops: int
+    session_id: str | None = None
 
 
 class InboxOut(BaseModel):

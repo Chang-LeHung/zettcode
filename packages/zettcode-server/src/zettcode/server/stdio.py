@@ -37,7 +37,13 @@ def _reject_constant(value: str) -> NoReturn:
     raise ValueError(f"Not a JSON number: {value}")
 
 
-async def _request(app: ASGIApp, id_: Id, params: dict[str, Any], emit: Emit) -> None:
+async def _request(
+    app: ASGIApp,
+    id_: Id,
+    params: dict[str, Any],
+    emit: Emit,
+    disconnect: asyncio.Event | None = None,
+) -> None:
     method, target = params.get("method"), params.get("path")
     if (
         not isinstance(method, str)
@@ -75,7 +81,7 @@ async def _request(app: ASGIApp, id_: Id, params: dict[str, Any], emit: Emit) ->
         "client": ("127.0.0.1", 0),
     }
     received = False
-    disconnect = asyncio.Event()
+    disconnect = disconnect if disconnect is not None else asyncio.Event()
 
     async def receive() -> Message:
         nonlocal received
@@ -105,6 +111,7 @@ async def _request(app: ASGIApp, id_: Id, params: dict[str, Any], emit: Emit) ->
         else:
             buffer.extend(chunk)
 
+    replied = False
     try:
         await app(scope, receive, send)
         result: dict[str, Any] = {"status": status}
@@ -116,7 +123,15 @@ async def _request(app: ASGIApp, id_: Id, params: dict[str, Any], emit: Emit) ->
             result["body"] = json.loads(buffer)
         else:
             result["body"] = buffer.decode("utf-8")
+        replied = True
         emit({**_RPC, "id": id_, "result": result})
+    except asyncio.CancelledError:
+        if not replied and disconnect.is_set():
+            try:
+                emit(_error(id_, -32002, "Request cancelled"))
+            except OSError:
+                pass
+        raise
     except OSError:
         raise  # A closed protocol pipe ends the connection, not just this request.
     except Exception:  # noqa: BLE001 - never let a transport failure escape as protocol output
@@ -127,15 +142,17 @@ async def _request(app: ASGIApp, id_: Id, params: dict[str, Any], emit: Emit) ->
 async def serve(app: ASGIApp, readline: Callable[[], Awaitable[bytes]], emit: Emit) -> None:
     """Serve one connection. The caller owns the app lifespan and the streams."""
     pending: dict[Id, asyncio.Task[None]] = {}
+    disconnects: dict[Id, asyncio.Event] = {}
     gone = asyncio.Event()
 
-    async def dispatch(id_: Id, params: dict[str, Any]) -> None:
+    async def dispatch(id_: Id, params: dict[str, Any], disconnect: asyncio.Event) -> None:
         try:
-            await _request(app, id_, params, emit)
+            await _request(app, id_, params, emit, disconnect)
         except OSError:
             gone.set()
         finally:
             pending.pop(id_, None)
+            disconnects.pop(id_, None)
 
     async def read_requests() -> None:
         while line := await readline():
@@ -162,6 +179,18 @@ async def serve(app: ASGIApp, readline: Callable[[], Awaitable[bytes]], emit: Em
             id_ = request["id"]
             if id_ in pending:
                 emit(_error(None, -32600, "Request id is already in use"))
+            elif request["method"] == "cancel":
+                params = request.get("params")
+                target_id = params.get("id") if isinstance(params, dict) else None
+                if not isinstance(target_id, (str, int)) or isinstance(target_id, bool):
+                    emit(_error(id_, -32602, "Expected params.id as a string or integer"))
+                    continue
+                target_task = pending.get(target_id)
+                if (ev := disconnects.get(target_id)) is not None:
+                    ev.set()
+                if target_task is not None and not target_task.done():
+                    target_task.cancel()
+                emit({**_RPC, "id": id_, "result": {"cancelled": target_task is not None}})
             elif request["method"] != "request":
                 emit(_error(id_, -32601, "Unknown method"))
             elif not isinstance(params := request.get("params"), dict):
@@ -169,7 +198,9 @@ async def serve(app: ASGIApp, readline: Callable[[], Awaitable[bytes]], emit: Em
             elif len(pending) >= _MAX_PENDING:
                 emit(_error(id_, -32000, "Too many outstanding requests"))
             else:
-                pending[id_] = asyncio.create_task(dispatch(id_, params))
+                disconnect = asyncio.Event()
+                disconnects[id_] = disconnect
+                pending[id_] = asyncio.create_task(dispatch(id_, params, disconnect))
                 # Give a request a chance to start even when input is already buffered.
                 await asyncio.sleep(0)
 

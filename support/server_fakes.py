@@ -118,6 +118,7 @@ class FakeSession:
         #: The `(origin, watched)` each of those was asked with, exactly as the endpoint passed them: both HTTP
         #: side-question paths pass neither, which is the reader's origin and so a reopen may restore it.
         self.asked_side_with: list[tuple[str, bool | None]] = []
+        self.asked_side_cache: list[str | None] = []
         self.steered: list[str] = []
         self.steering = True
         self.resume_info: object | None = None
@@ -143,20 +144,34 @@ class FakeSession:
         return target
 
     async def ask(
-        self, question: str, *, timeout: float | None = None, origin: str = "reader", watched: bool | None = None
+        self,
+        question: str,
+        *,
+        timeout: float | None = None,
+        cache: str | None = None,
+        origin: str = "reader",
+        watched: bool | None = None,
     ) -> str:
         self.asked_side.append(question)
         self.asked_side_with.append((origin, watched))
+        self.asked_side_cache.append(cache)
         return f"about {question}"
 
     #: What the next streamed side question does; a test sets it to hold the answer open.
     side_hold: asyncio.Event | None = None
 
     def ask_stream(
-        self, question: str, *, timeout: float | None = None, origin: str = "reader", watched: bool | None = None
+        self,
+        question: str,
+        *,
+        timeout: float | None = None,
+        cache: str | None = None,
+        origin: str = "reader",
+        watched: bool | None = None,
     ) -> FakeRun:
         self.asked_side.append(question)
         self.asked_side_with.append((origin, watched))
+        self.asked_side_cache.append(cache)
         return FakeRun(
             [TextDelta(self.id, "about "), TextDelta(self.id, question)],
             result=RunResult(text=f"about {question}", session_id=self.id),

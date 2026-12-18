@@ -43,9 +43,20 @@ def build_parser(*, stdio: bool = False) -> argparse.ArgumentParser:
             default=None,
             help=f"bearer token every endpoint but /health requires (default: ${TOKEN_VARIABLE}, or none)",
         )
+    permission_choices = (
+        ("session", "deny", "ask", "safe", "full", "auto")
+        if stdio
+        else (
+            "deny",
+            "ask",
+            "safe",
+            "full",
+            "auto",
+        )
+    )
     parser.add_argument(
         "--permission",
-        choices=("deny", "ask", "safe", "full", "auto"),
+        choices=permission_choices,
         default=DEFAULT_PERMISSION,
         help=f"shell permission a run starts at (default: {DEFAULT_PERMISSION}); auto is the old name of full",
     )
@@ -89,7 +100,7 @@ def settings_from(argv: list[str] | None = None, *, stdio: bool = False) -> Sett
         host=DEFAULT_HOST if stdio else args.host,
         port=DEFAULT_PORT if stdio else args.port,
         token=None if stdio else args.token or os.environ.get(TOKEN_VARIABLE) or None,
-        permission=args.permission,
+        permission=None if args.permission == "session" else args.permission,
         harness=args.harness,
         model=args.model,
         effort=args.effort,

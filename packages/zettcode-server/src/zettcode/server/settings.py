@@ -47,7 +47,7 @@ class Settings:
     host: str = DEFAULT_HOST
     port: int = DEFAULT_PORT
     token: str | None = field(default_factory=lambda: os.environ.get(TOKEN_VARIABLE) or None)
-    permission: str = DEFAULT_PERMISSION
+    permission: str | None = DEFAULT_PERMISSION
     harness: bool | None = None
     model: str | None = None
     effort: str | None = None

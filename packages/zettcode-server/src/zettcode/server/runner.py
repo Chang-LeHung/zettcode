@@ -22,14 +22,16 @@ from __future__ import annotations
 import asyncio
 import base64
 import inspect
-from collections.abc import AsyncIterator, Callable
+import logging
+from collections.abc import AsyncGenerator, AsyncIterator, Callable
+from contextlib import aclosing, asynccontextmanager, suppress
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 
 from zettcode.modes import MODE_STEER
 from zettcode.sdk.commands import PlainCommandHost
-from zettcode.sdk.errors import SessionBusyError
+from zettcode.sdk.errors import RunError, SessionBusyError
 from zettcode.sdk.events import AnyEvent, ApprovalRequested, QuestionAsked, Steered
 from zettcode.sdk.handlers import ApprovalHandler, approve_all, approve_commands, deny_all
 from zettcode.sdk.types import Receipt
@@ -69,6 +71,9 @@ Frame = tuple[str, dict[str, object]]
 #: when there is room, as for the terminal.
 MAX_INBOX = 64
 
+#: Maximum number of idle unstarted draft slots kept aside concurrently so rapid ``POST /sessions`` calls stay bounded.
+_MAX_IDLE_DRAFTS = 16
+
 
 @dataclass(frozen=True, slots=True)
 class Waiting:
@@ -96,10 +101,20 @@ class Slot:
     client: Client
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     run: RunStream | None = None
+    ask_task: asyncio.Task[str] | None = None
+    ask_cancelled: bool = False
     pending: Pending | None = None
     messages: list[Waiting] = field(default_factory=list)
     steered: list[tuple[str, IncomingMessage]] = field(default_factory=list)
     side: bool = False
+    draft: bool = False
+    reserved_by: object | None = None
+    in_use: int = 0
+
+    @property
+    def reserved(self) -> bool:
+        """Return whether a request holds a pre-stream reservation on this slot."""
+        return self.reserved_by is not None
 
     @property
     def session_id(self) -> str:
@@ -108,8 +123,8 @@ class Slot:
 
     @property
     def busy(self) -> bool:
-        """Return whether something is running here."""
-        return self.lock.locked()
+        """Return whether something is running here or awaits streaming."""
+        return self.lock.locked() or self.run is not None or self.reserved
 
 
 def approval_handler(policy: ApprovalPolicy) -> ApprovalHandler | None:
@@ -325,9 +340,61 @@ class Runner:
         self._slot: Slot | None = None
         #: Conversations put aside while they run, so the reader can look at another one meanwhile.
         self._aside: list[Slot] = []
+        #: Detached aside slots whose clients are currently closing; tracked so shutdown closes them even on cancel.
+        self._closing_slots: set[Slot] = set()
         self._sequence = 0
+        #: Per-session locks serialize concurrent slot creation for the same unopened session.
+        self._open_locks: dict[str, asyncio.Lock] = {}
+        #: Runner-wide lock serializing current-slot switches, spawns, and reservations.
+        self._switch_lock = asyncio.Lock()
+        self._closing = False
         #: The one harness library of this process, made when first asked for.
         self._harnesses: HarnessLibrary | None = None
+        #: Subscribers waiting for incoming broker messages across open slots.
+        self._inbox_subscribers: set[asyncio.Queue[tuple[str, Waiting]]] = set()
+        #: Per-session setting overrides recorded by PATCH /settings so they survive idle slot tidying.
+        self._session_settings: dict[str, dict[str, Any]] = {}
+
+    def record_session_settings(
+        self,
+        session_id: str,
+        *,
+        model: str | None = None,
+        effort: str | None = None,
+        permission: str | None = None,
+        harness: bool | None = None,
+    ) -> None:
+        """Remember per-session runtime overrides so a later slot open for ``session_id`` restores them."""
+        stored = self._session_settings.setdefault(session_id, {})
+        if model is not None:
+            stored["model"] = model
+        if effort is not None:
+            stored["effort"] = effort
+        if permission is not None:
+            stored["permission"] = permission
+        if harness is not None:
+            stored["harness"] = harness
+
+    def _apply_session_settings(self, slot: Slot, session_id: str) -> None:
+        """Apply any remembered per-session overrides onto ``slot.client``.
+
+        A read-only (locked) session cannot write effort or permission metadata to disk, so disk-persisting
+        overrides are skipped while locked and re-applied if the lock is later retaken.
+        """
+        overrides = self._session_settings.get(session_id)
+        if not overrides:
+            return
+        client = slot.client
+        locked = bool(getattr(client.session, "locked", False))
+        if (model := overrides.get("model")) is not None:
+            client.use_model(str(model))
+        if not locked:
+            if (effort := overrides.get("effort")) is not None:
+                client.use_effort(str(effort))
+            if (permission := overrides.get("permission")) is not None:
+                client.use_permission(str(permission))
+        if (harness := overrides.get("harness")) is not None:
+            client.use_harness(bool(harness))
 
     # -- the slots ------------------------------------------------------------
     @property
@@ -354,6 +421,134 @@ class Runner:
     def slots(self) -> tuple[Slot, ...]:
         """Return every open conversation: the current one first, then the ones running aside."""
         return (*([self._slot] if self._slot is not None else []), *self._aside)
+
+    def _slot_for(self, session_id: str | None = None) -> Slot | None:
+        """Return the open slot for ``session_id``, or the current slot when ``session_id`` is ``None``."""
+        if session_id is None:
+            return self._slot
+        return next((slot for slot in self.slots if slot.session_id == session_id), None)
+
+    def slot_busy(self, session_id: str | None = None) -> bool:
+        """Return whether ``session_id`` (or the current slot) currently has a run in progress."""
+        slot = self._slot_for(session_id)
+        return slot is not None and slot.busy
+
+    def slot_pending(self, session_id: str | None = None) -> PendingOut | None:
+        """Return the pending approval or question on ``session_id`` (or the current slot)."""
+        slot = self._slot_for(session_id)
+        return None if slot is None or slot.pending is None else slot.pending.describe()
+
+    async def _switch_slot_session(self, slot: Slot, session_id: str | None) -> Session:
+        """Switch an idle slot to ``session_id`` (or a fresh session when ``None``), clearing mail only on success."""
+        if session_id is None:
+            session = slot.client.sessions.new()
+            slot.draft = True
+            slot.messages.clear()
+            slot.steered.clear()
+            return session
+        if slot.session_id == session_id:
+            was_locked = bool(slot.client.session.locked)
+            if was_locked:
+                slot.client.session.retake()
+                if not slot.client.session.locked:
+                    self._apply_session_settings(slot, session_id)
+            slot.draft = False
+            return slot.client.session
+        session = await slot.client.sessions.open(session_id)
+        if slot.client.session.id != session_id:
+            raise SessionBusyError("Session switched concurrently; retry the request")
+        slot.draft = False
+        self._apply_session_settings(slot, session_id)
+        slot.messages.clear()
+        slot.steered.clear()
+        return session
+
+    def try_reserve_slot(self, slot: Slot) -> object:
+        """Reserve ``slot`` atomically before starting a run or side question, returning its owner token."""
+        if slot.busy:
+            raise SessionBusyError("A run is already in progress; wait for it or cancel it")
+        token = object()
+        slot.reserved_by = token
+        return token
+
+    @asynccontextmanager
+    async def session_slot(self, session_id: str | None = None) -> AsyncIterator[Slot]:
+        """Yield the slot for ``session_id`` (or the current slot) pinned against concurrent tidying.
+
+        When ``session_id`` names an unopened session, an aside slot is spawned and opened without disturbing
+        the mutable ``current`` slot, then tidied once the request completes.
+        """
+        async with self._switch_lock:
+            if self._closing:
+                raise SessionBusyError("Server is shutting down")
+            if session_id is None:
+                slot = self.slot
+            else:
+                found = self._slot_for(session_id)
+                if found is None:
+                    fresh = await self._spawn(self.slot.client)
+                    try:
+                        await fresh.client.sessions.open(session_id)
+                    except BaseException:
+                        await fresh.client.aclose()
+                        raise
+                    if self._closing:
+                        await fresh.client.aclose()
+                        raise SessionBusyError("Server is shutting down")
+                    if fresh.client.session.id != session_id:
+                        await fresh.client.aclose()
+                        raise SessionBusyError("Session switched concurrently; retry the request")
+                    self._apply_session_settings(fresh, session_id)
+                    self._aside.append(fresh)
+                    slot = fresh
+                else:
+                    slot = found
+            slot.in_use += 1
+        try:
+            yield slot
+        finally:
+            slot.in_use -= 1
+            await self._tidy()
+
+    async def reserve_slot_for_run(self, session_id: str | None = None) -> tuple[Slot, object]:
+        """Return ``(slot, owner_token)`` for ``session_id`` without mutating ``current`` or clearing its mail."""
+        async with self._switch_lock:
+            if self._closing:
+                raise SessionBusyError("Server is shutting down")
+            if session_id is None:
+                target = self.slot
+                token = self.try_reserve_slot(target)
+                return target, token
+            if (existing := self._slot_for(session_id)) is not None:
+                token = self.try_reserve_slot(existing)
+                return existing, token
+            fresh = await self._spawn(self.slot.client)
+            try:
+                await fresh.client.sessions.open(session_id)
+            except BaseException:
+                await fresh.client.aclose()
+                raise
+            if self._closing:
+                await fresh.client.aclose()
+                raise SessionBusyError("Server is shutting down")
+            if fresh.client.session.id != session_id:
+                await fresh.client.aclose()
+                raise SessionBusyError("Session switched concurrently; retry the request")
+            self._apply_session_settings(fresh, session_id)
+            token = self.try_reserve_slot(fresh)
+            self._aside.append(fresh)
+            return fresh, token
+
+    async def slot_for_run(self, session_id: str | None = None) -> Slot:
+        """Return the slot a run for ``session_id`` should execute on, reserving it exclusively for this run."""
+        slot, _ = await self.reserve_slot_for_run(session_id)
+        return slot
+
+    async def release_slot(self, slot: Slot, token: object | None = None) -> None:
+        """Release a reserved slot owned by ``token`` (or unconditionally when ``token`` is ``None``) and tidy."""
+        if token is None or slot.reserved_by is token:
+            slot.reserved_by = None
+        await self._tidy()
 
     def running_sessions(self) -> frozenset[str]:
         """Return the ids of the conversations something is running in, the current one included."""
@@ -390,6 +585,7 @@ class Runner:
         if client is None:
             return
         self._client = client
+        self._warm_client(self.slot.client)
         await self._join(self.slot)
 
     @property
@@ -399,11 +595,20 @@ class Runner:
 
     async def close(self) -> None:
         """Stop everything still running and close every client, which releases the session locks."""
-        slots, self._slot, self._aside = self.slots, None, []
+        self._closing = True
+        extra = tuple(self._closing_slots)
+        self._closing_slots.clear()
+        slots, self._slot, self._aside = tuple(dict.fromkeys((*self.slots, *extra))), None, []
         for slot in slots:
             run = slot.run
             if run is not None:
                 await run.aclose()
+            ask_task = slot.ask_task
+            if ask_task is not None and not ask_task.done():
+                slot.ask_cancelled = True
+                ask_task.cancel()
+                with suppress(asyncio.CancelledError, Exception):
+                    await ask_task
         for slot in slots:
             await slot.client.aclose()
 
@@ -433,7 +638,14 @@ class Runner:
         return None if slot is None or slot.pending is None else slot.pending.describe()
 
     # -- running --------------------------------------------------------------
-    async def stream(self, request: Request, *, resume: bool = False) -> AsyncIterator[Frame]:
+    async def stream(
+        self,
+        request: Request,
+        *,
+        resume: bool = False,
+        slot: Slot | None = None,
+        reservation: object | None = None,
+    ) -> AsyncGenerator[Frame, None]:
         """Run one prompt, or continue an interrupted one, and yield its events and then its result.
 
         The stream ends with ``result`` when the model finished, ``error`` when the run failed, and ``cancelled`` when
@@ -441,13 +653,27 @@ class Runner:
         The run belongs to the conversation that was current when it began and goes on there, whichever one is
         current later.
         """
-        slot = self.slot
-        if slot.busy:
-            raise SessionBusyError("A run is already in progress; wait for it or cancel it")
-        handler = approval_handler(request.approvals)
-        images = images_of(request)
-        async for frame in self._drive(slot, lambda: self._start(slot, request, handler, images, resume), request):
-            yield frame
+        owned = slot is None
+        if slot is None:
+            target, token = await self.reserve_slot_for_run(request.session_id)
+        else:
+            target, token = slot, reservation
+        try:
+            handler = approval_handler(request.approvals)
+            images = images_of(request)
+            async with aclosing(
+                self._drive(
+                    target,
+                    lambda: self._start(target, request, handler, images, resume),
+                    request,
+                    reservation=token,
+                )
+            ) as driven:
+                async for frame in driven:
+                    yield frame
+        finally:
+            if owned:
+                await self.release_slot(target, token)
 
     def commands(self) -> list[dict[str, object]]:
         """Return every command the plugins registered for all front ends, as the endpoint lists them."""
@@ -467,7 +693,7 @@ class Runner:
             for command in self.client.plugins.plain_commands
         ]
 
-    async def run_command(self, name: str, argument: str) -> CommandOut:
+    async def run_command(self, name: str, argument: str, *, session_id: str | None = None) -> CommandOut:
         """Run one of those commands and return what it answered with.
 
         The level it is handed is the session's own, so a command that asks the model for something decides in the
@@ -479,26 +705,60 @@ class Runner:
         """
         from zettcode.sdk.commands import PlainCommandContext, TextCommandResult, TurnCommandResult
 
-        wanted = name if name.startswith("/") else f"/{name}"
-        commands = list(self.client.plugins.plain_commands)
-        command = next((item for item in commands if item.name == wanted), None)
-        if command is None:
-            raise KeyError(wanted)
-        if command.when_busy == "refuse" and self.busy:
-            raise SessionBusyError("A run is already in progress; wait for it or cancel it")
-        context = PlainCommandContext(argument=argument, level=self.client.permission, host=_SessionHost(self.client))
-        result = command.handler(context)
-        if inspect.isawaitable(result):
-            result = await result
-        if isinstance(result, TurnCommandResult):
-            return CommandOut(
-                notification=result.notification, prompt=result.prompt, shown=result.shown, cache=result.cache
-            )
-        if isinstance(result, TextCommandResult):
-            return CommandOut(message=result.message, notification=result.notification, markdown=result.markdown)
-        raise TypeError(f"{wanted} answered with {type(result).__name__}")
+        async with self.session_slot(session_id) as slot:
+            client = slot.client
+            wanted = name if name.startswith("/") else f"/{name}"
+            commands = list(client.plugins.plain_commands)
+            command = next((item for item in commands if item.name == wanted), None)
+            if command is None:
+                raise KeyError(wanted)
+            if command.when_busy == "refuse" and slot.busy:
+                raise SessionBusyError("A run is already in progress; wait for it or cancel it")
+            context = PlainCommandContext(argument=argument, level=client.permission, host=_SessionHost(client))
+            result = command.handler(context)
+            if inspect.isawaitable(result):
+                result = await result
+            if isinstance(result, TurnCommandResult):
+                return CommandOut(
+                    notification=result.notification, prompt=result.prompt, shown=result.shown, cache=result.cache
+                )
+            if isinstance(result, TextCommandResult):
+                return CommandOut(message=result.message, notification=result.notification, markdown=result.markdown)
+            raise TypeError(f"{wanted} answered with {type(result).__name__}")
 
-    def stream_message(self, message_id: str) -> AsyncIterator[Frame]:
+    async def reserve_message_slot(self, message_id: str, *, session_id: str | None = None) -> tuple[Slot, object]:
+        """Verify ``message_id`` is waiting on the target slot and reserve that slot under ``_switch_lock``.
+
+        Raises:
+            KeyError: No such message is waiting; it was answered, or never arrived.
+            SessionBusyError: A run is already in progress or the server is closing.
+        """
+        async with self._switch_lock:
+            if self._closing:
+                raise SessionBusyError("Server is shutting down")
+            slot = self.slot if session_id is None else self._slot_for(session_id)
+            if slot is None or not any(waiting.id == message_id for waiting in slot.messages):
+                raise KeyError(message_id)
+            token = self.try_reserve_slot(slot)
+            return slot, token
+
+    async def stream_reserved_message(
+        self, slot: Slot, message_id: str, *, reservation: object | None = None
+    ) -> AsyncGenerator[Frame, None]:
+        """Pop ``message_id`` from a reserved ``slot`` once streaming starts and drive the relay turn."""
+        try:
+            waiting = self._take(slot, message_id)
+        except BaseException:
+            if reservation is None or slot.reserved_by is reservation:
+                slot.reserved_by = None
+            raise
+        async with aclosing(
+            self._drive(slot, lambda: slot.client.relay(waiting.message), reservation=reservation)
+        ) as driven:
+            async for frame in driven:
+                yield frame
+
+    async def stream_message(self, message_id: str, *, session_id: str | None = None) -> AsyncGenerator[Frame, None]:
         """Answer one message another session sent, in the frames a prompt's stream uses.
 
         The turn is the terminal's: the message is what the model reads, framed with where it came from, and the
@@ -509,11 +769,13 @@ class Runner:
             KeyError: No such message is waiting; it was answered, or never arrived.
             SessionBusyError: A run is already in progress.
         """
-        slot = self.slot
-        if slot.busy:
-            raise SessionBusyError("A run is already in progress; wait for it or cancel it")
-        waiting = self._take(slot, message_id)
-        return self._drive(slot, lambda: slot.client.relay(waiting.message))
+        slot, token = await self.reserve_message_slot(message_id, session_id=session_id)
+        try:
+            async with aclosing(self.stream_reserved_message(slot, message_id, reservation=token)) as driven:
+                async for frame in driven:
+                    yield frame
+        finally:
+            await self.release_slot(slot, token)
 
     def _take(self, slot: Slot, message_id: str) -> Waiting:
         """Remove and return a waiting message.
@@ -526,22 +788,93 @@ class Runner:
                 return slot.messages.pop(index)
         raise KeyError(message_id)
 
-    def ask_stream(self, question: str, timeout: float | None) -> AsyncIterator[Frame]:
+    async def ask(
+        self,
+        question: str,
+        *,
+        timeout: float | None = None,
+        cache: str | None = None,
+        origin: str | None = None,
+        session_id: str | None = None,
+    ) -> str:
+        """Answer a non-streaming side question while holding the target slot's lock."""
+        async with self.session_slot(session_id) as slot:
+            token = self.try_reserve_slot(slot)
+            try:
+                if slot.lock.locked():
+                    raise SessionBusyError("A run is already in progress; ask again when it ends")
+                await slot.lock.acquire()
+            finally:
+                if slot.reserved_by is token:
+                    slot.reserved_by = None
+            slot.side = True
+            slot.ask_cancelled = False
+            kwargs: dict[str, Any] = {"timeout": timeout}
+            if cache is not None:
+                kwargs["cache"] = cache
+            if origin is not None:
+                kwargs["origin"] = origin
+            task = asyncio.create_task(slot.client.session.ask(question, **kwargs))
+            slot.ask_task = task
+            try:
+                return await task
+            except asyncio.CancelledError:
+                if not task.done():
+                    task.cancel()
+                    with suppress(asyncio.CancelledError, Exception):
+                        await task
+                if slot.ask_cancelled:
+                    raise RunError("Side question cancelled") from None
+                raise
+            finally:
+                if slot.ask_task is task:
+                    slot.ask_task = None
+                slot.ask_cancelled = False
+                slot.side = False
+                slot.lock.release()
+
+    def ask_stream(
+        self,
+        question: str,
+        timeout: float | None,
+        *,
+        cache: str | None = None,
+        origin: str | None = None,
+        slot: Slot | None = None,
+        reservation: object | None = None,
+    ) -> AsyncGenerator[Frame, None]:
         """Answer a side question and yield the answer as it is written, in the frames a prompt uses.
 
         The question holds the run lock while it is answered, so a prompt cannot start under it and
         ``/runs/cancel`` stops it like any other run; it ends in ``result``, ``error`` or ``cancelled``.
         """
-        slot = self.slot
-        if slot.busy:
-            raise SessionBusyError("A run is already in progress; ask again when it ends")
-        # The reader asked it (the default origin), so the frames stream to their front end and a reopen may restore
-        # it; `origin` is what says so, and nothing here has to repeat it.
-        return self._drive(slot, lambda: slot.client.session.ask_stream(question, timeout=timeout), side=True)
+        if slot is None:
+            target = self.slot
+            token: object | None = self.try_reserve_slot(target)
+        else:
+            target = slot
+            token = reservation
+        kwargs: dict[str, Any] = {"timeout": timeout}
+        if cache is not None:
+            kwargs["cache"] = cache
+        if origin is not None:
+            kwargs["origin"] = origin
+        return self._drive(
+            target,
+            lambda: target.client.session.ask_stream(question, **kwargs),
+            side=True,
+            reservation=token,
+        )
 
     async def _drive(
-        self, slot: Slot, start: Callable[[], RunStream], request: Request | None = None, *, side: bool = False
-    ) -> AsyncIterator[Frame]:
+        self,
+        slot: Slot,
+        start: Callable[[], RunStream],
+        request: Request | None = None,
+        *,
+        side: bool = False,
+        reservation: object | None = None,
+    ) -> AsyncGenerator[Frame, None]:
         """Hold a slot's lock for the length of one run and yield its frames.
 
         Args:
@@ -551,15 +884,36 @@ class Runner:
             request: The request, when it may ask the client to answer approvals and questions.
             side: The run is a side question; a message that asks to steer is held for the next answer instead,
                 because a side question neither joins the conversation nor takes one.
+            reservation: Owner token returned by :meth:`try_reserve_slot`, cleared only if still owned by this run.
         """
+        if slot.lock.locked():
+            if reservation is None or slot.reserved_by is reservation:
+                slot.reserved_by = None
+            raise SessionBusyError("A run is already in progress; wait for it or cancel it")
         await slot.lock.acquire()
+        if reservation is None or slot.reserved_by is reservation:
+            slot.reserved_by = None
         slot.side = side
+        slot.draft = False
         try:
             run = start()
             slot.run = run
             async for event in run:
-                self._settle_steered(slot, event)
-                yield "event", event_payload(event)
+                steered_msg = self._settle_steered(slot, event)
+                payload = event_payload(event)
+                if steered_msg is not None and payload.get("type") == "steered":
+                    payload = {
+                        **payload,
+                        "relay": {
+                            "sender_id": steered_msg.sender_id,
+                            "sender": steered_msg.sender,
+                            "text": steered_msg.text,
+                            "via": steered_msg.via,
+                            "hops": steered_msg.hops,
+                            "group": getattr(steered_msg, "group", ""),
+                        },
+                    }
+                yield "event", payload
                 if request is not None:
                     note = await self._settle(slot, event, request)
                     if note:
@@ -638,9 +992,12 @@ class Runner:
         finally:
             slot.pending = None
 
-    async def resolve_approval(self, call_id: str, approve: bool, remember: bool = False) -> bool:
-        """Answer the approval the current run waits on; ``False`` when it names one that is not waiting."""
-        pending = None if self._slot is None else self._slot.pending
+    async def resolve_approval(
+        self, call_id: str, approve: bool, remember: bool = False, *, session_id: str | None = None
+    ) -> bool:
+        """Answer the approval the target run waits on; ``False`` when it names one that is not waiting."""
+        slot = self._slot_for(session_id)
+        pending = None if slot is None else slot.pending
         if pending is None or pending.kind != "approval" or pending.call_id != call_id:
             return False
         event = cast(ApprovalRequested, pending.event)
@@ -650,9 +1007,10 @@ class Runner:
         pending.answered.set()
         return True
 
-    async def resolve_question(self, call_id: str, answer: str | None) -> bool:
-        """Answer, or decline with ``None``, the question the current run waits on."""
-        pending = None if self._slot is None else self._slot.pending
+    async def resolve_question(self, call_id: str, answer: str | None, *, session_id: str | None = None) -> bool:
+        """Answer, or decline with ``None``, the question the target run waits on."""
+        slot = self._slot_for(session_id)
+        pending = None if slot is None else slot.pending
         if pending is None or pending.kind != "question" or pending.call_id != call_id:
             return False
         event = cast(QuestionAsked, pending.event)
@@ -662,59 +1020,124 @@ class Runner:
         pending.answered.set()
         return True
 
-    async def cancel(self) -> bool:
-        """Stop the run in progress in the current conversation, if there is one, and return whether there was.
-
-        The stream of a cancelled run sees its events end and reports ``cancelled``; its reader is not an error.
-        """
-        slot = self._slot
-        if slot is None or (run := slot.run) is None:
+    async def cancel(self, *, session_id: str | None = None) -> bool:
+        """Stop the run or non-streaming side question in progress in ``session_id`` (or current)."""
+        slot = self._slot_for(session_id)
+        if slot is None:
             return False
-        try:
-            await run.aclose()
-        finally:
-            # Closing the SDK stream cannot wake a transport-side wait for an answer.
-            if slot.run is run and (pending := slot.pending) is not None:
-                pending.answered.set()
-        return True
+        if (run := slot.run) is not None:
+            try:
+                await run.aclose()
+            finally:
+                # Closing the SDK stream cannot wake a transport-side wait for an answer.
+                if slot.run is run and (pending := slot.pending) is not None:
+                    pending.answered.set()
+            return True
+        if (ask_task := slot.ask_task) is not None and not ask_task.done():
+            slot.ask_cancelled = True
+            ask_task.cancel()
+            with suppress(asyncio.CancelledError, Exception):
+                await ask_task
+            return True
+        return False
 
     # -- looking at another conversation -------------------------------------
     async def open_session(self, session_id: str) -> Session:
         """Make a stored conversation the current one, whatever the current one is doing.
 
-        Idle, the client simply moves to it. Running, the client stays with its run and a new one takes the reader to
-        the other conversation; and a conversation that is running aside is brought back as it is, run and all.
+        Idle, the client simply moves to it. Running, holding unread mail, or holding an unstarted draft, the client
+        stays aside and a new one takes the reader to the other conversation; and a conversation that is aside is
+        brought back as it is, run and all.
 
         Raises:
             SessionNotFoundError: No such session is stored.
             SessionLockedError: Another process has it open.
         """
-        slot = self.slot
-        if slot.session_id == session_id:
-            return slot.client.session
-        aside = next((other for other in self._aside if other.session_id == session_id), None)
-        if aside is not None:
-            await self._make_current(aside)
-            return aside.client.session
-        if not slot.busy:
-            return await slot.client.sessions.open(session_id)
-        fresh = await self._spawn(slot.client)
-        try:
-            session = await fresh.client.sessions.open(session_id)
-        except BaseException:
-            await fresh.client.aclose()
-            raise
-        await self._make_current(fresh)
-        return session
+        async with self._switch_lock:
+            if self._closing:
+                raise SessionBusyError("Server is shutting down")
+            slot = self.slot
+            if slot.session_id == session_id:
+                was_locked = bool(slot.client.session.locked)
+                if was_locked:
+                    slot.client.session.retake()
+                    if not slot.client.session.locked:
+                        self._apply_session_settings(slot, session_id)
+                slot.draft = False
+                return slot.client.session
+            aside = next((other for other in self._aside if other.session_id == session_id), None)
+            if aside is not None:
+                was_locked = bool(aside.client.session.locked)
+                if was_locked:
+                    aside.client.session.retake()
+                    if not aside.client.session.locked:
+                        self._apply_session_settings(aside, session_id)
+                aside.draft = False
+                await self._make_current(aside)
+                return aside.client.session
+            if not slot.busy and slot.in_use == 0 and not slot.messages and not slot.draft:
+                return await self._switch_slot_session(slot, session_id)
+            fresh = await self._spawn(slot.client)
+            try:
+                session = await fresh.client.sessions.open(session_id)
+            except BaseException:
+                await fresh.client.aclose()
+                raise
+            if self._closing:
+                await fresh.client.aclose()
+                raise SessionBusyError("Server is shutting down")
+            if fresh.client.session.id != session_id:
+                await fresh.client.aclose()
+                raise SessionBusyError("Session switched concurrently; retry the request")
+            fresh.draft = False
+            self._apply_session_settings(fresh, session_id)
+            await self._make_current(fresh)
+            return session
 
     async def new_session(self) -> Session:
-        """Start an empty conversation and make it the current one, leaving a run in the old one to go on."""
-        slot = self.slot
-        if not slot.busy:
-            return slot.client.sessions.new()
-        fresh = await self._spawn(slot.client)
-        await self._make_current(fresh)
-        return fresh.client.session
+        """Start an empty conversation and make it the current one, preserving runs, unread mail, and open drafts."""
+        async with self._switch_lock:
+            if self._closing:
+                raise SessionBusyError("Server is shutting down")
+            slot = self.slot
+            if not slot.busy and slot.in_use == 0 and not slot.messages and not slot.draft:
+                return await self._switch_slot_session(slot, None)
+            fresh = await self._spawn(slot.client)
+            if self._closing:
+                await fresh.client.aclose()
+                raise SessionBusyError("Server is shutting down")
+            fresh.draft = True
+            await self._make_current(fresh)
+            return fresh.client.session
+
+    async def close_session(self, session_id: str) -> bool:
+        """Release the open slot (and OS session lock) for ``session_id`` when idle."""
+        async with self._switch_lock:
+            if self._closing:
+                return False
+            slot = self._slot_for(session_id)
+            if slot is None or slot.busy or slot.in_use > 0:
+                return False
+            slot.draft = False
+            slot.messages.clear()
+            slot.steered.clear()
+            if slot is self._slot:
+                slot.client.sessions.new()
+                return True
+            if slot in self._aside:
+                self._aside.remove(slot)
+                self._closing_slots.add(slot)
+                try:
+                    await slot.client.aclose()
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    self._closing_slots.discard(slot)
+                    raise
+                else:
+                    self._closing_slots.discard(slot)
+                return True
+            return False
 
     async def _make_current(self, slot: Slot) -> None:
         """Look at ``slot``: what was current is put aside while it runs, and closed when it does not."""
@@ -727,33 +1150,76 @@ class Runner:
         await self._tidy()
 
     async def _tidy(self) -> None:
-        """Close the conversations that are neither the current one nor running: all they held is stored."""
-        for slot in list(self._aside):
-            if slot is self._slot or slot.busy:
-                continue
-            self._aside.remove(slot)
-            await slot.client.aclose()
+        """Close aside conversations that are idle, unpinned, hold no unread mail, and are not active drafts."""
+        to_close: list[Slot] = []
+        keep: list[Slot] = []
+        idle_drafts: list[Slot] = []
+        for slot in self._aside:
+            if slot is self._slot or slot.busy or slot.in_use > 0 or slot.messages:
+                keep.append(slot)
+            elif slot.draft:
+                idle_drafts.append(slot)
+            else:
+                to_close.append(slot)
+        if len(idle_drafts) > _MAX_IDLE_DRAFTS:
+            overflow = len(idle_drafts) - _MAX_IDLE_DRAFTS
+            to_close.extend(idle_drafts[:overflow])
+            keep.extend(idle_drafts[overflow:])
+        else:
+            keep.extend(idle_drafts)
+        self._aside = keep
+        self._closing_slots.update(to_close)
+        for slot in to_close:
+            try:
+                await slot.client.aclose()
+            except asyncio.CancelledError:
+                raise
+            except Exception:
+                self._closing_slots.discard(slot)
+                raise
+            else:
+                self._closing_slots.discard(slot)
 
     async def _spawn(self, like: Client) -> Slot:
         """Open another client that works the way ``like`` does: the same model, effort, permission and harness."""
         client = await self._open_client(
-            model=like.model.name, effort=like.effort, permission=like.permission, harness=like.harness
+            model=like.model.name,
+            effort=like.effort,
+            permission=None if self.settings.permission is None else like.permission,
+            harness=like.harness,
         )
         if client is None:
             raise NoModelError(NO_MODEL_MESSAGE)
         slot = Slot(client)
-        await self._join(slot)
+        try:
+            self._warm_client(client)
+            await self._join(slot)
+        except BaseException:
+            await client.aclose()
+            raise
         return slot
 
+    @staticmethod
+    def _warm_client(client: Client) -> None:
+        warm = getattr(client, "warm", None)
+        if callable(warm):
+            try:
+                warm()
+            except Exception:  # noqa: BLE001 - pre-warming is best effort
+                logging.getLogger(__name__).debug("client pre-warm skipped", exc_info=True)
+
     # -- the conversation, without running it --------------------------------
-    def steer(self, message: str, request: SteerIn | None = None) -> str | None:
+    def steer(self, message: str, request: SteerIn | None = None, *, session_id: str | None = None) -> str | None:
         """Send a message into the run in progress; the text the run reports it by, or ``None`` when nothing took it.
 
         ``request`` carries the pictures and the ``mentions`` switch, as a prompt's does.
         """
+        target = self.slot if session_id is None else self._slot_for(session_id)
+        if target is None:
+            return None
         images = images_of(request) if request is not None else ()
         mentions = bool(getattr(request, "mentions", False))
-        return self.client.session.steer(message, images=images, mentions=mentions)
+        return target.client.session.steer(message, images=images, mentions=mentions)
 
     async def resumable(self) -> ResumeInfo | None:
         """Return where the conversation was interrupted, or ``None`` when it was not."""
@@ -807,7 +1273,13 @@ class Runner:
         return None if self._client is None else self._client.model.name
 
     async def _open_client(
-        self, *, model: str | None, effort: str | None, permission: str, harness: bool | None, resume: str | None = None
+        self,
+        *,
+        model: str | None,
+        effort: str | None,
+        permission: str | None,
+        harness: bool | None,
+        resume: str | None = None,
     ) -> Client | None:
         """Make a client for this workspace that works the way the arguments say; ``None`` when no model is configured.
 
@@ -892,20 +1364,52 @@ class Runner:
     def _hold_message(self, slot: Slot, message: IncomingMessage) -> None:
         """Put a message in the chat's inbox, with the id its client answers it by."""
         self._sequence += 1
-        slot.messages.append(Waiting(f"message-{self._sequence}", message))
+        waiting = Waiting(f"message-{self._sequence}", message)
+        slot.messages.append(waiting)
+        for subscriber in self._inbox_subscribers:
+            subscriber.put_nowait((slot.session_id, waiting))
 
-    def _settle_steered(self, slot: Slot, event: AnyEvent) -> None:
-        """Forget the message the run just adopted.
+    @staticmethod
+    def _message_frame(session_id: str, waiting: Waiting) -> Frame:
+        return (
+            "message",
+            {
+                "id": waiting.id,
+                "session_id": session_id,
+                "sender_id": waiting.message.sender_id,
+                "sender": waiting.message.sender,
+                "text": waiting.message.text,
+                "via": waiting.message.via,
+                "hops": waiting.message.hops,
+            },
+        )
+
+    async def inbox_events(self) -> AsyncIterator[Frame]:
+        """Yield ``message`` frames as incoming broker messages wait in any open slot's inbox."""
+        queue: asyncio.Queue[tuple[str, Waiting]] = asyncio.Queue()
+        self._inbox_subscribers.add(queue)
+        try:
+            for session_id, waiting in self.waiting_entries(all_slots=True):
+                yield self._message_frame(session_id, waiting)
+            while True:
+                session_id, waiting = await queue.get()
+                yield self._message_frame(session_id, waiting)
+        finally:
+            self._inbox_subscribers.discard(queue)
+
+    def _settle_steered(self, slot: Slot, event: AnyEvent) -> IncomingMessage | None:
+        """Forget the message the run just adopted and return it when it came from another session.
 
         The run reports an adoption as ``Steered``, and only then has the model read it; a message it reports as
         interrupted was adopted first, so there is nothing left here for that event. What no event took is recovered
         when the run ends.
         """
         if isinstance(event, Steered):
-            for index, (key, _message) in enumerate(slot.steered):
+            for index, (key, message) in enumerate(slot.steered):
                 if key == event.text:
                     del slot.steered[index]
-                    break
+                    return message
+        return None
 
     def _recover_steered(self, slot: Slot) -> None:
         """A run that ended without reading a message leaves it for the next answer instead of losing it."""
@@ -916,9 +1420,17 @@ class Runner:
         for message in waiting:
             self._hold_message(slot, message)
 
-    def waiting(self) -> tuple[Waiting, ...]:
-        """Return the messages the current conversation has not answered yet, oldest first."""
-        return () if self._slot is None else tuple(self._slot.messages)
+    def waiting(self, *, session_id: str | None = None) -> tuple[Waiting, ...]:
+        """Return the messages the target conversation has not answered yet, oldest first."""
+        slot = self._slot_for(session_id)
+        return () if slot is None else tuple(slot.messages)
+
+    def waiting_entries(
+        self, *, session_id: str | None = None, all_slots: bool = False
+    ) -> tuple[tuple[str, Waiting], ...]:
+        """Return ``(session_id, waiting)`` pairs across the requested slot(s)."""
+        targets = self.slots if all_slots else ([slot] if (slot := self._slot_for(session_id)) is not None else [])
+        return tuple((slot.session_id, item) for slot in targets for item in slot.messages)
 
     # -- what a terminal shows around the conversation -----------------------
     async def mentions(self, query: str, limit: int) -> tuple[MentionInfo, ...]:

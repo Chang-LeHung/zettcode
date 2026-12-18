@@ -49,12 +49,22 @@ _APPROVAL_TIMEOUT = 60.0
 _QUESTION_TIMEOUT = 60.0
 
 
+class _UnsetType:
+    """Sentinel distinguishing an omitted timeout from ``None`` (wait without deadline)."""
+
+
+_UNSET = _UnsetType()
+
+
 class _TurnQuestions:
     """One local batch at a time, on a callback owned by this turn only."""
 
-    def __init__(self, session_id: str, present: QuestionHandler) -> None:
+    def __init__(
+        self, session_id: str, present: QuestionHandler, *, timeout: float | None | _UnsetType = _UNSET
+    ) -> None:
         self.session_id = session_id
         self.present = present
+        self.timeout = _QUESTION_TIMEOUT if isinstance(timeout, _UnsetType) else timeout
         self.active = False
         self.pending: asyncio.Future[tuple[QuestionAnswer, ...] | None] | None = None
         self.seen: set[str] = set()
@@ -76,12 +86,13 @@ class _TurnQuestions:
         if self.pending is not None:
             return None
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + _QUESTION_TIMEOUT
+        deadline = None if self.timeout is None else loop.time() + self.timeout
         try:
             task = self.pending = asyncio.ensure_future(self.present(request))
             task.add_done_callback(self._settled)
-            done, _ = await asyncio.wait((task,), timeout=_QUESTION_TIMEOUT)
-            if self.active and loop.time() < deadline and done and not task.cancelled():
+            done, _ = await asyncio.wait((task,), timeout=self.timeout)
+            in_time = deadline is None or loop.time() < deadline
+            if self.active and in_time and done and not task.cancelled():
                 # The adapter checks each answer against the original, parsed vendor input.
                 answers = task.result()
                 if isinstance(answers, tuple) and len(answers) == len(request.questions):
@@ -116,10 +127,18 @@ class _TurnQuestions:
 class _TurnApprovals:
     """One opt-in route, active only while the vendor turn is being read."""
 
-    def __init__(self, session_id: str, capability: ApprovalCapability, present: ForegroundApproval) -> None:
+    def __init__(
+        self,
+        session_id: str,
+        capability: ApprovalCapability,
+        present: ForegroundApproval,
+        *,
+        timeout: float | None | _UnsetType = _UNSET,
+    ) -> None:
         self.session_id = session_id
         self.capability = capability
         self.present = present
+        self.timeout = _APPROVAL_TIMEOUT if isinstance(timeout, _UnsetType) else timeout
         self.active = False
         self.pending: asyncio.Future[ApprovalDecision] | None = None
         self.seen: set[str] = set()
@@ -141,11 +160,12 @@ class _TurnApprovals:
         if self.pending is not None:
             return ApprovalDecision.DENY
         loop = asyncio.get_running_loop()
-        deadline = loop.time() + _APPROVAL_TIMEOUT
+        deadline = None if self.timeout is None else loop.time() + self.timeout
         try:
             self.pending = asyncio.ensure_future(self.present(request, self.capability))
-            done, _ = await asyncio.wait((self.pending,), timeout=_APPROVAL_TIMEOUT)
-            if self.active and loop.time() < deadline and done and not self.pending.cancelled():
+            done, _ = await asyncio.wait((self.pending,), timeout=self.timeout)
+            in_time = deadline is None or loop.time() < deadline
+            if self.active and in_time and done and not self.pending.cancelled():
                 decision = self.pending.result()
                 if decision is ApprovalDecision.ALLOW_ONCE or (
                     decision is ApprovalDecision.FULL and self.capability is ApprovalCapability.FULL
@@ -593,6 +613,8 @@ class ForegroundSession:
         on_commands: Callable[[tuple[HarnessCommand, ...]], None] | None = None,
         on_approval: ForegroundApproval | None = None,
         on_question: QuestionHandler | None = None,
+        approval_timeout: float | None | _UnsetType = _UNSET,
+        question_timeout: float | None | _UnsetType = _UNSET,
         stop: asyncio.Event | None = None,
         tools: tuple[Tool, ...] = (),
         is_current: Callable[[], bool] | None = None,
@@ -690,14 +712,14 @@ class ForegroundSession:
 
             capability = capabilities.foreground_approval
             approvals = (
-                _TurnApprovals(self.id, capability, on_approval)
+                _TurnApprovals(self.id, capability, on_approval, timeout=approval_timeout)
                 if isinstance(capability, ApprovalCapability)
                 and on_approval is not None
                 and (self.workspace_write or not capabilities.foreground_workspace_write)
                 else None
             )
             questions = (
-                _TurnQuestions(self.id, on_question)
+                _TurnQuestions(self.id, on_question, timeout=question_timeout)
                 if capabilities.user_questions
                 and (
                     self.collaboration_mode == "plan" or not (capabilities.foreground_plan or capabilities.daemon_plan)
