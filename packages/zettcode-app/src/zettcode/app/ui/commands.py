@@ -18,6 +18,7 @@ from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
 from zettcode.config_edit import ConfigEditError
+from zettcode.keybinds import KEYBIND_SPECS, KEYBIND_SPECS_BY_ACTION, format_keybind
 from zettcode.plugin_api.commands import (
     BusyPolicy,
     Command,
@@ -32,9 +33,11 @@ from zettcode.wire import HARNESS_ZETTCODE
 
 from .foreground import codex_workspace_write_supported
 from .widgets import (
+    KeybindsPage,
     PetPage,
     StatuslinePage,
     bottom_panel,
+    keybinds_rows,
     pet_rows,
     statusline_rows,
 )
@@ -136,6 +139,21 @@ class ShellCommands(CommandProvider):
                 "app",
                 self.statusline,
                 when_busy="now",
+            ),
+            Command(
+                "/sidebar",
+                "toggle the workspace and session sidebar",
+                "app",
+                self.sidebar,
+                when_busy="now",
+            ),
+            Command(
+                "/keybinds",
+                "inspect or customize keyboard shortcuts: /keybinds [<action> <key> | reset]",
+                "app",
+                self.keybinds,
+                when_busy="now",
+                subcommands=self.keybind_words,
             ),
         )
 
@@ -358,9 +376,38 @@ class ShellCommands(CommandProvider):
         if context.argument:
             raise ValueError("Usage: /tree")
         shell = self.shell
+        host = context.host
         config = shell.client.config
         local = None
-        if shell.native_session_visible:
+        if host is not None and getattr(host, "is_remote", False):
+            remote_session = host.client.session
+            current_id = remote_session.id or None
+            if current_id is not None:
+                remote_model = host.client.active_model
+                active_wb = shell._workbench.active_session() if shell._workbench is not None else None
+                harness_name = (
+                    (active_wb.harness_id or HARNESS_ZETTCODE)
+                    if active_wb is not None and active_wb.runtime_kind == "external"
+                    else HARNESS_ZETTCODE
+                )
+                local = TreeSession(
+                    session_id=current_id,
+                    workspace=str(host.client.workspace),
+                    harness=harness_name,
+                    active=not remote_session.locked,
+                    telemetry=TreeTelemetry(
+                        model=(
+                            remote_model.name
+                            if remote_model is not None
+                            else (active_wb.model if active_wb is not None else None)
+                        ),
+                        effort=(host.client.effort or None) if remote_model is not None else None,
+                        context_window=remote_model.context_window if remote_model is not None else None,
+                    )
+                    if not remote_session.locked
+                    else TreeTelemetry(),
+                )
+        elif shell.native_session_visible:
             session = shell.client.session
             current_id = session.id
             model = shell.model
@@ -397,6 +444,74 @@ class ShellCommands(CommandProvider):
             shell.flash("Session tree not opened: another panel is open", level="info")
             return CommandResult()
         return CommandResult(widget=SessionTreePage(snapshot, on_cancel=shell.close_page))
+
+    async def sidebar(self, context: CommandContext) -> CommandResult:
+        """Toggle the multi-workspace left sidebar."""
+        del context
+        self.shell._toggle_sidebar()
+        return CommandResult()
+
+    def keybind_words(self) -> tuple[Subcommand, ...]:
+        """Offer keybind actions and ``reset`` for ``/keybinds`` completion."""
+        current = getattr(self.shell, "_keybinds", {})
+        items = [
+            Subcommand(
+                spec.action,
+                f"{spec.label} ({format_keybind(current.get(spec.action, spec.default))})",
+                needs_more=True,
+            )
+            for spec in KEYBIND_SPECS
+        ]
+        items.append(Subcommand("reset", "restore all shortcuts to their defaults"))
+        return tuple(items)
+
+    async def keybinds(self, context: CommandContext) -> CommandResult:
+        """Open the interactive keybinds panel, or rebind one action directly from arguments."""
+        shell = self.shell
+        arg = context.argument.strip()
+        if arg:
+            head, _, rest = arg.partition(" ")
+            action = head.strip().lower()
+            raw_key = rest.strip()
+            if action == "reset":
+                unsaved = shell.reset_keybinds()
+                suffix = f" (not saved: {unsaved})" if unsaved else ""
+                return CommandResult(message=f"Reset all keybinds to defaults{suffix}.", relayout=True)
+            if action not in KEYBIND_SPECS_BY_ACTION:
+                names = ", ".join(spec.action for spec in KEYBIND_SPECS)
+                return CommandResult(message=f"Unknown action {action!r}. Available: {names}, reset")
+            if not raw_key:
+                spec = KEYBIND_SPECS_BY_ACTION[action]
+                cur = format_keybind(shell._keybinds.get(action, spec.default))
+                return CommandResult(
+                    message=f"`{action}` is bound to **{cur}** (default: {format_keybind(spec.default)}). "
+                    f"Use `/keybinds {action} <key>` or `/keybinds {action} none`."
+                )
+            try:
+                canonical, unsaved = shell.rebind_key(action, raw_key)
+            except ValueError as error:
+                return CommandResult(message=str(error))
+            label = format_keybind(canonical)
+            suffix = f" (not saved: {unsaved})" if unsaved else ""
+            return CommandResult(message=f"Bound `{action}` to **{label}**{suffix}.", relayout=True)
+
+        def on_change(action: str, canonical: str) -> None:
+            _, unsaved = shell.rebind_key(action, canonical)
+            if unsaved:
+                shell.flash(f"Applied {action} -> {format_keybind(canonical)} (not saved: {unsaved})", level="info")
+
+        def on_reset_all() -> None:
+            unsaved = shell.reset_keybinds()
+            if unsaved:
+                shell.flash(f"Reset keybinds (not saved: {unsaved})", level="info")
+
+        page = KeybindsPage(
+            shell._keybinds,
+            on_change=on_change,
+            on_reset_all=on_reset_all,
+            on_cancel=shell.close_page,
+        )
+        return CommandResult(widget=bottom_panel(page, rows=keybinds_rows(shell.app.height)))
 
     async def statusline(self, context: CommandContext) -> CommandResult:
         """Hide or show parts from the words it takes, or open the panel with a switch for each part.

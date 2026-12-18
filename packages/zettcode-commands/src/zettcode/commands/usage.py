@@ -36,12 +36,18 @@ class UsageCommand(TuiPlugin):
 
         async def show(context: CommandContext) -> CommandResult:
             """Open the usage page, or say that nothing has been spent yet."""
-            service = ctx.agent.usage_ledger_service()
-            if service is None:
-                raise LookupError(f"No plugin provides the {USAGE_LEDGER!r} service")
-            usage = ledger_from(await service.ledger())
+            host = context.host
+            if host is not None and getattr(host, "is_remote", False):
+                usage = await host.client.usage_ledger()
+                active_workspace = host.client.workspace
+            else:
+                service = ctx.agent.usage_ledger_service()
+                if service is None:
+                    raise LookupError(f"No plugin provides the {USAGE_LEDGER!r} service")
+                usage = ledger_from(await service.ledger())
+                active_workspace = config.workspace
             if usage.total.requests == 0:
                 return CommandResult(message="No model replies are recorded in this workspace yet.")
-            return CommandResult(widget=UsagePage(usage, workspace=labels.compact_path(config.workspace, limit=None)))
+            return CommandResult(widget=UsagePage(usage, workspace=labels.compact_path(active_workspace, limit=None)))
 
         tui.register_command("usage", "Token use by model, by session and by day", show, when_busy="now")

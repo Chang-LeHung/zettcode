@@ -1,0 +1,852 @@
+"""Multi-workspace, multi-session workbench state, priority sorting, and persistence."""
+
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import tempfile
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
+
+from zettcode.paths import DEFAULT_STORE
+from zettcode.plugin_api.state import TurnContext
+from zettcode.sdk.types import Usage
+from zettcode.wording import UNTITLED_SESSION
+
+from .conversation.transcript import Transcript
+
+if TYPE_CHECKING:  # pragma: no cover - annotations only
+    import asyncio
+
+    from .session_driver import PendingApproval, PendingQuestion, SessionDriver
+
+SessionStatus = Literal[
+    "unloaded",
+    "idle",
+    "starting",
+    "working",
+    "waiting_approval",
+    "waiting_question",
+    "error",
+]
+RuntimeKind = Literal["native", "external"]
+
+#: Default file storing pinned/added workspaces and sidebar geometry.
+DEFAULT_WORKSPACES_FILE = DEFAULT_STORE.parent / "workspaces.json"
+
+#: Default maximum number of Tier 4 (idle / unloaded) sessions shown per workspace before folding.
+TIER4_DISPLAY_CAP = 5
+#: Number of additional historical sessions revealed on each "+N more" expansion click.
+HISTORY_PAGE_STEP = 5
+
+DEFAULT_SIDEBAR_WIDTH = 28
+MIN_SIDEBAR_WIDTH = 18
+MAX_SIDEBAR_WIDTH = 60
+
+
+def clamp_sidebar_width(width: int, terminal_width: int = 120) -> int:
+    """Clamp requested sidebar width within readable bounds for both panes."""
+    upper = max(MIN_SIDEBAR_WIDTH, min(MAX_SIDEBAR_WIDTH, terminal_width - 36))
+    return max(MIN_SIDEBAR_WIDTH, min(upper, width))
+
+
+def normalize_workspace(workspace: Path | str) -> Path:
+    """Return the normalized absolute path for a workspace key."""
+    return Path(workspace).expanduser().resolve()
+
+
+def native_session_key(session_id: str) -> str:
+    """Return the canonical workbench key for a native ZettCode session."""
+    return f"native:{session_id}"
+
+
+def external_session_key(harness_id: str, session_id: str) -> str:
+    """Return the canonical workbench key for an external harness session."""
+    return f"ext:{harness_id}:{session_id}"
+
+
+@dataclass
+class WorkspaceEntry:
+    """One project directory tracked in the workbench sidebar."""
+
+    path: Path
+    pinned: bool = False
+    collapsed: bool = False
+    added_at: float = 0.0
+    default_harness: str | None = None
+    default_model: str | None = None
+    show_all_history: bool = False
+    history_limit: int = TIER4_DISPLAY_CAP
+    has_more_on_disk: bool = False
+
+    @property
+    def label(self) -> str:
+        return self.path.name or str(self.path)
+
+
+@dataclass
+class TuiSessionState:
+    """Isolated runtime and presentation state for one session in the workbench."""
+
+    key: str
+    workspace: Path
+    runtime_kind: RuntimeKind = "native"
+    session_id: str | None = None
+    harness_id: str | None = None
+    model: str | None = None
+    effort: str | None = None
+    title: str = UNTITLED_SESSION
+    transcript: Transcript = field(default_factory=Transcript)
+    scroll_top: int = 0
+    follow_tail: bool = True
+    draft: str = ""
+    draft_images: dict[str, tuple[bytes, str]] = field(default_factory=dict)
+    draft_pastes: dict[str, str] = field(default_factory=dict)
+    follow_ups: list[Any] = field(default_factory=list)
+    follow_up_selected: int | None = None
+    follow_ups_held: bool = False
+    editing_slot: int | None = None
+    steering: list[str] = field(default_factory=list)
+    steering_meta: list[tuple[str, Any]] = field(default_factory=list)
+    steering_sent: int = 0
+    tasks: tuple[tuple[str, str], ...] = ()
+    usage: Usage = field(default_factory=Usage)
+    status: SessionStatus = "idle"
+    unread: bool = False
+    sticky_tier2: bool = False
+    pinned: bool = False
+    attention_since: float | None = None
+    turn_started_at: float | None = None
+    last_activity_at: float = 0.0
+    pending_approval: PendingApproval | None = None
+    pending_question: PendingQuestion | None = None
+    driver: SessionDriver | None = None
+    run_task: asyncio.Task[None] | None = None
+    command_task: asyncio.Task[None] | None = None
+    side_task: asyncio.Task[None] | None = None
+    queued_commands: list[tuple[Any, str, str]] = field(default_factory=list)
+    permission: str | None = None
+    effective_permission: str | None = None
+    side_answer: Any = None
+    is_primary_local: bool = False
+    locked: bool = False
+    outcome: str | None = None
+    last_turn: TurnContext | None = None
+
+    @property
+    def is_attention(self) -> bool:
+        return self.status in ("waiting_approval", "waiting_question")
+
+    @property
+    def is_working(self) -> bool:
+        return self.status in ("working", "starting")
+
+    @property
+    def is_live(self) -> bool:
+        return self.is_attention or self.is_working or self.run_task is not None and not self.run_task.done()
+
+
+def session_priority_tier(session: TuiSessionState) -> int:
+    """Return the 0..4 priority tier (live state strictly beats pinned)."""
+    if session.is_attention:
+        return 0
+    if session.is_working:
+        return 1
+    if session.unread or session.sticky_tier2:
+        return 2
+    if session.pinned:
+        return 3
+    return 4
+
+
+def session_sort_key(session: TuiSessionState) -> tuple[int, float, str]:
+    """Return the deterministic sort key for ``session`` inside its workspace."""
+    tier = session_priority_tier(session)
+    if tier == 0:
+        # FIFO by attention_since so older blocked approvals/questions never starve.
+        return (
+            0,
+            session.attention_since if session.attention_since is not None else session.last_activity_at,
+            session.key,
+        )
+    if tier == 1:
+        # Sort by turn_started_at descending (never by streaming token timestamps).
+        started = session.turn_started_at if session.turn_started_at is not None else session.last_activity_at
+        return (1, -started, session.key)
+    return (tier, -session.last_activity_at, session.key)
+
+
+def workspace_sort_key(
+    workspace: WorkspaceEntry, sessions: list[TuiSessionState]
+) -> tuple[int, int, int, int, float, str]:
+    """Return the deterministic sort key for a workspace (live-first over pinned)."""
+    has_attention = any(s.is_attention for s in sessions)
+    has_working = any(s.is_working for s in sessions)
+    has_unread = any(s.unread or s.sticky_tier2 for s in sessions)
+    latest = max([workspace.added_at, *(s.last_activity_at for s in sessions)])
+    return (
+        0 if has_attention else 1,
+        0 if has_working else 1,
+        0 if has_unread else 1,
+        0 if workspace.pinned else 1,
+        -latest,
+        str(workspace.path),
+    )
+
+
+class WorkbenchState:
+    """In-memory multi-workspace, multi-session state with anti-jitter ordering."""
+
+    def __init__(self, primary_workspace: Path, *, now: float = 0.0) -> None:
+        self.workspaces: dict[Path, WorkspaceEntry] = {}
+        self.sessions: dict[str, TuiSessionState] = {}
+        self.hidden_keys: set[str] = set()
+        self.pinned_session_keys: set[str] = set()
+        self.active_session_key: str | None = None
+        self.sidebar_visible: bool = False
+        self.sidebar_width: int = DEFAULT_SIDEBAR_WIDTH
+        self.sort_frozen: bool = False
+        self.discovered: bool = False
+        self._frozen_workspaces: list[Path] | None = None
+        self._frozen_sessions: dict[Path, list[str]] = {}
+        self.ensure_workspace(primary_workspace, added_at=now)
+
+    def ensure_workspace(
+        self,
+        workspace: Path | str,
+        *,
+        pinned: bool = False,
+        collapsed: bool = False,
+        added_at: float = 0.0,
+        default_harness: str | None = None,
+        default_model: str | None = None,
+        show_all_history: bool = False,
+    ) -> WorkspaceEntry:
+        norm = normalize_workspace(workspace)
+        existing = self.workspaces.get(norm)
+        if existing is not None:
+            if pinned:
+                existing.pinned = True
+            if collapsed:
+                existing.collapsed = True
+            if added_at > existing.added_at:
+                existing.added_at = added_at
+            if default_harness is not None:
+                existing.default_harness = default_harness
+            if default_model is not None:
+                existing.default_model = default_model
+            if show_all_history:
+                existing.show_all_history = True
+            return existing
+        entry = WorkspaceEntry(
+            path=norm,
+            pinned=pinned,
+            collapsed=collapsed,
+            added_at=added_at,
+            default_harness=default_harness,
+            default_model=default_model,
+            show_all_history=show_all_history,
+        )
+        self.workspaces[norm] = entry
+        return entry
+
+    def add_session(self, session: TuiSessionState) -> TuiSessionState:
+        """Register or update ``session`` and ensure its workspace exists."""
+        norm = normalize_workspace(session.workspace)
+        session.workspace = norm
+        if session.key in self.pinned_session_keys:
+            session.pinned = True
+        elif session.pinned:
+            self.pinned_session_keys.add(session.key)
+        self.ensure_workspace(norm, added_at=session.last_activity_at)
+        self.hidden_keys.discard(session.key)
+        self.sessions[session.key] = session
+        return session
+
+    def remove_session(self, session_key: str, *, hide_only: bool = True) -> TuiSessionState | None:
+        """Close/hide ``session_key`` from the active list without deleting disk history."""
+        removed = self.sessions.pop(session_key, None)
+        if hide_only:
+            self.hidden_keys.add(session_key)
+        if self.active_session_key == session_key:
+            self.active_session_key = None
+        return removed
+
+    def rebind_session_id(self, session_key: str, session_id: str) -> None:
+        """Record the concrete backend id for an unstarted draft."""
+        if (session := self.sessions.get(session_key)) is not None:
+            session.session_id = session_id
+
+    def rekey_session(self, old_key: str, new_key: str, *, session_id: str | None = None) -> TuiSessionState | None:
+        """Move ``old_key`` to ``new_key`` in-place when a draft binds to a concrete session id."""
+        session = self.sessions.get(old_key)
+        if session is None:
+            return None
+        if session_id is not None:
+            session.session_id = session_id
+        if old_key != new_key and new_key not in self.sessions:
+            del self.sessions[old_key]
+            session.key = new_key
+            if old_key in self.pinned_session_keys:
+                self.pinned_session_keys.discard(old_key)
+                self.pinned_session_keys.add(new_key)
+            if new_key in self.pinned_session_keys:
+                session.pinned = True
+            if session.driver is not None and hasattr(session.driver, "session_key"):
+                session.driver.session_key = new_key
+            self.sessions[new_key] = session
+            if self.active_session_key == old_key:
+                self.active_session_key = new_key
+        return session
+
+    def active_session(self) -> TuiSessionState | None:
+        if self.active_session_key is None:
+            return None
+        return self.sessions.get(self.active_session_key)
+
+    def activate_session(self, session_key: str) -> TuiSessionState | None:
+        """Switch ``active_session_key`` to ``session_key``, applying sticky-reading rules."""
+        target = self.sessions.get(session_key)
+        if target is None:
+            return None
+        previous = self.active_session()
+        if previous is not None and previous.key != session_key:
+            previous.sticky_tier2 = False
+        self.active_session_key = session_key
+        if target.unread:
+            target.unread = False
+            target.sticky_tier2 = True
+        return target
+
+    def set_sort_frozen(self, frozen: bool) -> None:
+        """Freeze or unfreeze sidebar ordering to prevent rows from jumping under the cursor."""
+        if frozen == self.sort_frozen:
+            return
+        if frozen:
+            self._frozen_workspaces = self.ordered_workspaces()
+            self._frozen_sessions = {
+                ws_path: [s.key for s in self.ordered_sessions(ws_path)] for ws_path in self._frozen_workspaces
+            }
+            self.sort_frozen = True
+        else:
+            self.sort_frozen = False
+            self._frozen_workspaces = None
+            self._frozen_sessions.clear()
+
+    def sessions_in(self, workspace: Path) -> list[TuiSessionState]:
+        norm = normalize_workspace(workspace)
+        return [s for s in self.sessions.values() if s.workspace == norm and s.key not in self.hidden_keys]
+
+    def ordered_workspaces(self) -> list[Path]:
+        """Return workspace paths sorted by live priority, or frozen snapshot order."""
+        if self.sort_frozen and self._frozen_workspaces is not None:
+            kept = [path for path in self._frozen_workspaces if path in self.workspaces]
+            seen = set(kept)
+            extras = [path for path in self.workspaces if path not in seen]
+            extras.sort(key=lambda path: workspace_sort_key(self.workspaces[path], self.sessions_in(path)))
+            return kept + extras
+        return sorted(
+            self.workspaces.keys(),
+            key=lambda path: workspace_sort_key(self.workspaces[path], self.sessions_in(path)),
+        )
+
+    def ordered_sessions(self, workspace: Path) -> list[TuiSessionState]:
+        """Return sessions in ``workspace`` sorted by 5-tier priority, or frozen snapshot order."""
+        norm = normalize_workspace(workspace)
+        items = self.sessions_in(norm)
+        if self.sort_frozen and norm in self._frozen_sessions:
+            by_key = {s.key: s for s in items}
+            ordered: list[TuiSessionState] = []
+            for key in self._frozen_sessions[norm]:
+                if (item := by_key.pop(key, None)) is not None:
+                    ordered.append(item)
+            if by_key:
+                ordered.extend(sorted(by_key.values(), key=session_sort_key))
+            return ordered
+        return sorted(items, key=session_sort_key)
+
+    def visible_sessions(self, workspace: Path, *, cap: int = TIER4_DISPLAY_CAP) -> tuple[list[TuiSessionState], int]:
+        """Return ``(visible, hidden_tier4_count)`` enforcing the paginated Tier 4 display limit."""
+        norm = normalize_workspace(workspace)
+        entry = self.workspaces.get(norm)
+        ordered = self.ordered_sessions(norm)
+        if entry is not None and entry.show_all_history:
+            return ordered, 0
+        limit = max(cap, entry.history_limit) if entry is not None else cap
+        visible: list[TuiSessionState] = []
+        tier4_seen = 0
+        hidden = 0
+        for session in ordered:
+            if session_priority_tier(session) < 4 or session.key == self.active_session_key:
+                visible.append(session)
+            elif tier4_seen < limit:
+                visible.append(session)
+                tier4_seen += 1
+            else:
+                hidden += 1
+        return visible, hidden
+
+    def can_collapse_history(self, workspace: Path, *, cap: int = TIER4_DISPLAY_CAP) -> bool:
+        """Return whether ``workspace`` has expanded beyond its initial history page."""
+        norm = normalize_workspace(workspace)
+        entry = self.workspaces.get(norm)
+        if entry is None:
+            return False
+        if not entry.show_all_history and entry.history_limit <= cap:
+            return False
+        tier4_total = sum(
+            1 for s in self.sessions_in(norm) if session_priority_tier(s) >= 4 and s.key != self.active_session_key
+        )
+        return tier4_total > cap
+
+    def expand_workspace_history(self, workspace: Path, *, step: int = HISTORY_PAGE_STEP) -> int:
+        """Reveal up to ``step`` more Tier 4 sessions for ``workspace`` and return the new limit."""
+        entry = self.ensure_workspace(workspace)
+        entry.history_limit = max(TIER4_DISPLAY_CAP, entry.history_limit) + max(1, step)
+        return entry.history_limit
+
+    def collapse_workspace_history(self, workspace: Path, *, cap: int = TIER4_DISPLAY_CAP) -> None:
+        """Reset ``workspace`` back to the compact initial Tier 4 history page."""
+        entry = self.ensure_workspace(workspace)
+        entry.show_all_history = False
+        entry.history_limit = cap
+
+    def workspace_summary(self, workspace: Path) -> tuple[int, int, int]:
+        """Return ``(attention_count, working_count, unread_count)`` for ``workspace``."""
+        items = self.sessions_in(workspace)
+        attention = sum(1 for s in items if s.is_attention)
+        working = sum(1 for s in items if s.is_working)
+        unread = sum(1 for s in items if s.unread)
+        return attention, working, unread
+
+    def global_summary(self) -> tuple[int, int, int]:
+        """Return ``(attention_count, working_count, unread_count)`` across all sessions."""
+        items = [s for s in self.sessions.values() if s.key not in self.hidden_keys]
+        attention = sum(1 for s in items if s.is_attention)
+        working = sum(1 for s in items if s.is_working)
+        unread = sum(1 for s in items if s.unread)
+        return attention, working, unread
+
+    def next_attention_or_unread(self) -> TuiSessionState | None:
+        """Return the highest-priority session waiting on user action, or newest unread."""
+        candidates = [
+            s
+            for s in self.sessions.values()
+            if s.key not in self.hidden_keys and s.key != self.active_session_key and (s.is_attention or s.unread)
+        ]
+        if not candidates:
+            return None
+        return min(candidates, key=session_sort_key)
+
+    def workspace_labels(self) -> dict[Path, str]:
+        """Compute disambiguated display labels when multiple workspaces share a basename."""
+        paths = list(self.workspaces.keys())
+        counts: dict[str, int] = {}
+        for path in paths:
+            base = path.name or str(path)
+            counts[base] = counts.get(base, 0) + 1
+        labels: dict[Path, str] = {}
+        for path in paths:
+            base = path.name or str(path)
+            if counts[base] <= 1:
+                labels[path] = base
+            else:
+                parent = path.parent.name
+                labels[path] = f"{parent}/{base}" if parent else str(path)
+        return labels
+
+
+def load_workbench_prefs(workbench: WorkbenchState, path: Path = DEFAULT_WORKSPACES_FILE) -> None:
+    """Populate saved workspaces and sidebar width from ``workspaces.json`` if present."""
+    if not path.is_file():
+        return
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return
+    if not isinstance(raw, dict):
+        return
+    width = raw.get("sidebar_width")
+    if isinstance(width, int) and 18 <= width <= 60:
+        workbench.sidebar_width = width
+    hidden = raw.get("hidden_keys")
+    if isinstance(hidden, list):
+        workbench.hidden_keys.update(item for item in hidden if isinstance(item, str))
+    pinned_sessions = raw.get("pinned_sessions")
+    if isinstance(pinned_sessions, list):
+        for key in pinned_sessions:
+            if isinstance(key, str):
+                workbench.pinned_session_keys.add(key)
+                if key in workbench.sessions:
+                    workbench.sessions[key].pinned = True
+    entries = raw.get("workspaces")
+    if not isinstance(entries, list):
+        return
+    for item in entries:
+        if not isinstance(item, dict) or not isinstance(item.get("path"), str):
+            continue
+        ws_path = item["path"].strip()
+        if not ws_path:
+            continue
+        try:
+            norm = normalize_workspace(ws_path)
+        except OSError:
+            continue
+        if norm not in workbench.workspaces and not norm.is_dir():
+            continue
+        entry = workbench.ensure_workspace(
+            norm,
+            pinned=bool(item.get("pinned", False)),
+            collapsed=bool(item.get("collapsed", False)),
+            added_at=float(item.get("added_at", 0.0)),
+            default_harness=item.get("default_harness") if isinstance(item.get("default_harness"), str) else None,
+            default_model=item.get("default_model") if isinstance(item.get("default_model"), str) else None,
+            show_all_history=bool(item.get("show_all_history", False)),
+        )
+        entry.collapsed = bool(item.get("collapsed", False))
+        entry.pinned = bool(item.get("pinned", False))
+
+
+def save_workbench_prefs(workbench: WorkbenchState, path: Path = DEFAULT_WORKSPACES_FILE) -> None:
+    """Atomically write workspace preferences to ``path``."""
+    pinned = (workbench.pinned_session_keys | {k for k, item in workbench.sessions.items() if item.pinned}) - {
+        k for k, item in workbench.sessions.items() if not item.pinned
+    }
+    payload: dict[str, Any] = {
+        "version": 1,
+        "sidebar_width": workbench.sidebar_width,
+        "hidden_keys": sorted(workbench.hidden_keys)[-500:],
+        "pinned_sessions": sorted(pinned)[-200:],
+        "workspaces": [
+            {
+                "path": str(entry.path),
+                "pinned": entry.pinned,
+                "collapsed": entry.collapsed,
+                "added_at": entry.added_at,
+                "default_harness": entry.default_harness,
+                "default_model": entry.default_model,
+                "show_all_history": entry.show_all_history,
+            }
+            for entry in sorted(workbench.workspaces.values(), key=lambda item: str(item.path))
+        ],
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=".workspaces-", suffix=".tmp", dir=str(path.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle, indent=2)
+            handle.write("\n")
+        os.replace(tmp_name, path)
+    except Exception:
+        with contextlib.suppress(OSError):
+            os.unlink(tmp_name)
+        raise
+
+
+@dataclass(frozen=True, slots=True)
+class DiscoveredSession:
+    """Lightweight disk summary of a historical native or external session."""
+
+    key: str
+    session_id: str
+    workspace: Path
+    runtime_kind: RuntimeKind
+    title: str
+    harness_id: str | None
+    model: str | None
+    effort: str | None
+    updated_at: float
+    has_more_on_disk: bool = False
+
+
+MAX_DISCOVERED_WORKSPACES = 25
+MAX_DISCOVERED_SESSIONS_PER_WORKSPACE = 12
+
+
+def _folder_mtime(path: Path) -> float:
+    try:
+        return path.stat().st_mtime
+    except OSError:
+        return 0.0
+
+
+def _daemon_session_ids(registry_root: Path | None) -> tuple[Any, set[str]]:
+    from zettcode.daemon.state import Registry
+
+    registry = Registry() if registry_root is None else Registry(registry_root)
+    daemon_ids: set[str] = set()
+    for record in registry.all():
+        daemon_ids.add(record.session_id)
+        daemon_ids.add(record.folder.name)
+        if record.state is not None:
+            daemon_ids.add(record.state.session_id)
+    return registry, daemon_ids
+
+
+def _scan_native_folder(
+    folder: Path,
+    ws_path: Path,
+    daemon_ids: set[str],
+    *,
+    limit: int | None,
+) -> tuple[list[DiscoveredSession], bool]:
+    from zettcode.engine.storage.layout import workspace_folders
+    from zettcode.engine.storage.metadata import SESSION_METADATA_FILE, effective_updated_at, read_session_metadata
+    from zettcode.engine.storage.records import STORE_FILE
+
+    def _mtime(s_dir: Path) -> float:
+        return max(_folder_mtime(s_dir), _folder_mtime(s_dir / STORE_FILE))
+
+    items: list[DiscoveredSession] = []
+    more = False
+    session_dirs = sorted(workspace_folders(folder), key=_mtime, reverse=True)
+    for idx, s_dir in enumerate(session_dirs):
+        sid = s_dir.name
+        data_path = s_dir / STORE_FILE
+        if sid in daemon_ids or not data_path.is_file():
+            continue
+        meta_path = s_dir / SESSION_METADATA_FILE
+        metadata = read_session_metadata(meta_path, sid) if meta_path.is_file() else None
+        if metadata is not None and metadata.daemon_parent_session_id is not None:
+            continue
+        if limit is not None and len(items) >= limit:
+            more = idx < len(session_dirs)
+            break
+        updated_at = (
+            effective_updated_at(metadata, data_path).timestamp() if metadata is not None else _folder_mtime(data_path)
+        )
+        items.append(
+            DiscoveredSession(
+                key=native_session_key(sid),
+                session_id=sid,
+                workspace=ws_path,
+                runtime_kind="native",
+                title=(metadata.title if metadata is not None else None) or UNTITLED_SESSION,
+                harness_id=None,
+                model=metadata.model if metadata is not None else None,
+                effort=metadata.effort if metadata is not None else None,
+                updated_at=updated_at,
+            )
+        )
+    return items, more
+
+
+def _scan_external_folder(
+    folder: Path,
+    ws_path: Path,
+    daemon_ids: set[str],
+    *,
+    limit: int | None,
+) -> tuple[list[DiscoveredSession], bool]:
+    from zettcode.engine.storage.layout import workspace_folders
+    from zettcode.sdk.external_history import ExternalHistory
+
+    def _mtime(directory: Path) -> float:
+        return max(_folder_mtime(directory), _folder_mtime(directory / "events.jsonl"))
+
+    items: list[DiscoveredSession] = []
+    more = False
+    ext_dirs = sorted(workspace_folders(folder), key=_mtime, reverse=True)
+    for directory in ext_dirs:
+        sid = directory.name
+        if sid in daemon_ids:
+            continue
+        events_path = directory / "events.jsonl"
+        if not events_path.is_file():
+            continue
+        summary = ExternalHistory(events_path).summary(sid)
+        if summary is None or not summary.foreground:
+            continue
+        if limit is not None and len(items) >= limit:
+            more = True
+            break
+        items.append(
+            DiscoveredSession(
+                key=external_session_key(summary.harness, sid),
+                session_id=sid,
+                workspace=ws_path,
+                runtime_kind="external",
+                title=f"{summary.harness} {sid[:8]}",
+                harness_id=summary.harness,
+                model=summary.model if isinstance(summary.model, str) else None,
+                effort=summary.effort if isinstance(summary.effort, str) else None,
+                updated_at=_folder_mtime(events_path),
+            )
+        )
+    return items, more
+
+
+def discover_disk_sessions(
+    *,
+    store: Path = DEFAULT_STORE,
+    registry_root: Path | None = None,
+    max_workspaces: int = MAX_DISCOVERED_WORKSPACES,
+    max_per_workspace: int = MAX_DISCOVERED_SESSIONS_PER_WORKSPACE,
+) -> list[DiscoveredSession]:
+    """Scan local interactive native and external sessions, skipping deleted dirs and daemons."""
+    from dataclasses import replace
+
+    from zettcode.engine.storage.layout import read_workspace_owner, workspace_folders
+    from zettcode.engine.storage.records import STORE_FILE
+
+    registry, daemon_ids = _daemon_session_ids(registry_root)
+    seen_workspaces: dict[Path, list[DiscoveredSession]] = {}
+    has_more_map: dict[Path, bool] = {}
+
+    def _native_session_mtime(s_dir: Path) -> float:
+        return max(_folder_mtime(s_dir), _folder_mtime(s_dir / STORE_FILE))
+
+    if store.is_dir():
+        native_candidates: list[tuple[float, Path, Path]] = []
+        for folder in workspace_folders(store):
+            raw_ws = read_workspace_owner(folder)
+            if not raw_ws:
+                continue
+            try:
+                ws_path = normalize_workspace(raw_ws)
+            except OSError:
+                continue
+            if not ws_path.is_dir():
+                continue
+            session_dirs = list(workspace_folders(folder))
+            latest = max((_native_session_mtime(s_dir) for s_dir in session_dirs), default=_folder_mtime(folder))
+            native_candidates.append((latest, folder, ws_path))
+
+        native_candidates.sort(key=lambda item: item[0], reverse=True)
+        for _latest, folder, ws_path in native_candidates[:max_workspaces]:
+            items, more = _scan_native_folder(folder, ws_path, daemon_ids, limit=max_per_workspace)
+            seen_workspaces.setdefault(ws_path, []).extend(items)
+            if more:
+                has_more_map[ws_path] = True
+
+    def _ext_session_mtime(directory: Path) -> float:
+        return max(_folder_mtime(directory), _folder_mtime(directory / "events.jsonl"))
+
+    ext_root = registry.root / "external-history"
+    if ext_root.is_dir():
+        ext_candidates: list[tuple[float, Path, Path]] = []
+        for folder in workspace_folders(ext_root):
+            raw_ws = read_workspace_owner(folder)
+            if not raw_ws:
+                continue
+            try:
+                ws_path = normalize_workspace(raw_ws)
+            except OSError:
+                continue
+            if not ws_path.is_dir():
+                continue
+            ext_dirs = list(workspace_folders(folder))
+            latest = max((_ext_session_mtime(d) for d in ext_dirs), default=_folder_mtime(folder))
+            ext_candidates.append((latest, folder, ws_path))
+
+        ext_candidates.sort(key=lambda item: item[0], reverse=True)
+        for _latest, folder, ws_path in ext_candidates:
+            if ws_path not in seen_workspaces and len(seen_workspaces) >= max_workspaces:
+                continue
+            items, more = _scan_external_folder(folder, ws_path, daemon_ids, limit=max_per_workspace)
+            seen_workspaces.setdefault(ws_path, []).extend(items)
+            if more:
+                has_more_map[ws_path] = True
+
+    found: list[DiscoveredSession] = []
+    for ws_path, items in seen_workspaces.items():
+        if has_more_map.get(ws_path) and items:
+            items[-1] = replace(items[-1], has_more_on_disk=True)
+        found.extend(items)
+    return found
+
+
+def discover_workspace_sessions(
+    workspace: Path,
+    *,
+    limit: int | None = None,
+    store: Path = DEFAULT_STORE,
+    registry_root: Path | None = None,
+) -> tuple[list[DiscoveredSession], bool]:
+    """Load additional native + external sessions for a single ``workspace`` on demand."""
+    from zettcode.engine.storage.layout import read_workspace_owner, workspace_folders
+
+    norm_ws = normalize_workspace(workspace)
+    if not norm_ws.is_dir():
+        return [], False
+    registry, daemon_ids = _daemon_session_ids(registry_root)
+    collected: list[DiscoveredSession] = []
+    more = False
+
+    if store.is_dir():
+        for folder in workspace_folders(store):
+            raw_ws = read_workspace_owner(folder)
+            if not raw_ws:
+                continue
+            try:
+                if normalize_workspace(raw_ws) != norm_ws:
+                    continue
+            except OSError:
+                continue
+            items, native_more = _scan_native_folder(folder, norm_ws, daemon_ids, limit=limit)
+            collected.extend(items)
+            more = more or native_more
+
+    ext_root = registry.root / "external-history"
+    if ext_root.is_dir():
+        for folder in workspace_folders(ext_root):
+            raw_ws = read_workspace_owner(folder)
+            if not raw_ws:
+                continue
+            try:
+                if normalize_workspace(raw_ws) != norm_ws:
+                    continue
+            except OSError:
+                continue
+            items, ext_more = _scan_external_folder(folder, norm_ws, daemon_ids, limit=limit)
+            collected.extend(items)
+            more = more or ext_more
+
+    collected.sort(key=lambda item: (-item.updated_at, item.key))
+    if limit is not None and len(collected) > limit:
+        return collected[:limit], True
+    return collected, more
+
+
+def is_native_session_locked(workspace: Path, session_id: str, *, store: Path = DEFAULT_STORE) -> bool:
+    """Return whether another ZettCode process holds the OS session lock for ``session_id``."""
+    from zettcode.engine.storage import LOCK_FILE, SessionStore
+    from zettcode.filelock import is_held
+
+    try:
+        session_dir = SessionStore(store, normalize_workspace(workspace)).session_dir(session_id)
+    except OSError:
+        return False
+    return is_held(session_dir / LOCK_FILE)
+
+
+def load_native_session_transcript(
+    workspace: Path,
+    session_id: str,
+    *,
+    store: Path = DEFAULT_STORE,
+    presenters: Any = None,
+    max_entries: int | None = None,
+) -> Transcript:
+    """Read and replay one persisted native session into a fresh ``Transcript``."""
+    from zettcode.engine.storage.store import SessionStore
+
+    from .conversation.replay import replay
+
+    session_store = SessionStore(store, workspace)
+    stored = session_store.read(session_id)
+    kwargs: dict[str, Any] = {}
+    if presenters is not None:
+        kwargs["presenters"] = presenters
+    if max_entries is not None:
+        kwargs["max_entries"] = max_entries
+    return replay(stored, **kwargs).transcript
+
+
+def native_session_path(store: Path, workspace: Path, session_id: str) -> Path:
+    """Return the persisted JSONL conversation path for one native session."""
+    from zettcode.engine.storage.store import SessionStore
+
+    return SessionStore(store, normalize_workspace(workspace)).session_dir(session_id) / "data.jsonl"

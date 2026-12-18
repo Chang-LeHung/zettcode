@@ -44,7 +44,8 @@ class ContextPagePlugin(TuiPlugin):
                         "measure after the first request."
                     )
                 return CommandResult(message=message)
-            service = ctx.agent.context_report_service()
+            remote = getattr(host, "is_remote", False)
+            service = None if remote else ctx.agent.context_report_service()
             if service is None:
                 report = await host.client.session.context()
             else:
@@ -54,7 +55,8 @@ class ContextPagePlugin(TuiPlugin):
                     message="No request yet \u2014 send one (or resume a session), then `/context` shows the breakdown."
                 )
 
-            page_service = ctx.agent.context_page_service()
+            page_service = None if remote else ctx.agent.context_page_service()
+            active_workspace = host.client.workspace if remote else workspace
             if page_service is None:
                 model = host.client.model
                 model_name, path = model.name, host.client.session.path
@@ -93,7 +95,7 @@ class ContextPagePlugin(TuiPlugin):
                 widget=ContextPage(
                     report,
                     path=path,
-                    workspace=workspace,
+                    workspace=active_workspace,
                     model=model_name,
                     trigger=trigger,
                     compact_percent=compact,

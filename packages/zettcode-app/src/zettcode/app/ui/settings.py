@@ -61,6 +61,7 @@ class SettingsMixin(ShellState):
         # A machine whose first model is one a plugin offered had nothing to warm at launch; the choice is the
         # moment the runtime has something to build, exactly as the first `/config` entry is.
         self._warm_runtime()
+        self._sync_primary_workbench()
         self.app.request_layout()
         return selected
 

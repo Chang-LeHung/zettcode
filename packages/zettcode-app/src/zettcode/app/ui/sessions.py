@@ -140,6 +140,9 @@ class SessionMixin(ShellState):
         """Enter on a locked composer: try for the lock now, and say how it went."""
         if self._busy or self._updating:
             return
+        if not self._visible_is_primary():
+            self._retry_secondary_lock()
+            return
         session_id = self.client.session.id
         if self.client.session.retake():
             self._task = asyncio.create_task(self._lock_taken(session_id))
@@ -375,6 +378,7 @@ class SessionMixin(ShellState):
         self._sync_lock()
         self._refresh_tasks()
         self._return_follow_ups_to_draft()
+        self._sync_primary_workbench()
         self.app.request_layout()
 
     @property
@@ -463,6 +467,7 @@ class SessionMixin(ShellState):
         # fork's own rows, so a line written first would be wiped by the very thing it
         # is there to describe.
         stored = loaded.stored
+        self._sync_primary_workbench()
         self.transcript.notice(fork_notice(stored.id, stored.title, previous_id, previous_title, self.client.workspace))
         return stored.id
 
@@ -540,6 +545,7 @@ class SessionMixin(ShellState):
         # The held follow-ups continued the conversation being left; they are handed back
         # as text, after the new transcript is up so the line that says so is in it.
         self._return_follow_ups_to_draft()
+        self._sync_primary_workbench()
         self.app.request_layout()
 
     def _announce_restored_model(self, previous: ModelInfo | None, stored: StoredSession) -> None:
@@ -627,9 +633,14 @@ class SessionMixin(ShellState):
         if title is None:
             return
         if session_id == self.client.session.id:
-            self._session_title = title
+            if self._visible_is_primary():
+                self._session_title = title
+                self.app.invalidate()
+            if self._workbench is not None and self._primary_session_key is not None:
+                if (primary := self._workbench.sessions.get(self._primary_session_key)) is not None:
+                    primary.title = title
+                    self._invalidate_workbench()
             self._sync_messaging()
-            self.app.invalidate()
 
     async def _stop_title_task(self) -> None:
         """Stop a title request that is still in flight when the app exits."""

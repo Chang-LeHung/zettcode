@@ -13,8 +13,10 @@ call; each record is complete on its own.
 from __future__ import annotations
 
 import base64
+import contextlib
 import json
 import os
+import tempfile
 import time
 from collections.abc import AsyncIterator
 from dataclasses import asdict, is_dataclass
@@ -196,13 +198,22 @@ class MonitorExtension(AgentExtension):
         self.root = root if root is not None else default_root()
         self._state: dict[str, dict[str, bool]] = {}
         self._counts: dict[str, int] = {}
+        self._calls_sig: dict[str, tuple[int, int] | None] = {}
         self._stamps: dict[str, float] = {}
+
+    @staticmethod
+    def _file_sig(path: Path) -> tuple[int, int] | None:
+        try:
+            st = path.stat()
+        except OSError:
+            return None
+        return (st.st_mtime_ns, st.st_size)
 
     def folder(self, session_id: str) -> Path:
         return self.root / session_id
 
     def enabled(self, session_id: str) -> bool:
-        """Return whether the session is recorded; read from disk once, then remembered."""
+        """Return whether the session is recorded, refreshing if another process updated ``state.json``."""
         return self._load(session_id)["enabled"]
 
     def images(self, session_id: str) -> bool:
@@ -218,15 +229,29 @@ class MonitorExtension(AgentExtension):
         self._save(session_id, images=images)
 
     def _load(self, session_id: str) -> dict[str, bool]:
-        if session_id not in self._state:
-            self._state[session_id] = self._read_state(session_id)
+        path = self.folder(session_id) / STATE_FILE
+        if self._file_sig(path) is None:
+            self._state[session_id] = {"enabled": False, "images": False}
+            return self._state[session_id]
+        # ``state.json`` is ~34 bytes and can flip between equal-length payloads (``true``/``false``) within the same
+        # filesystem timestamp tick, so always refresh when the file exists.
+        self._state[session_id] = self._read_state(session_id)
         return self._state[session_id]
 
     def _save(self, session_id: str, **changes: bool) -> None:
         state = {**self._load(session_id), **changes}
         folder = self.folder(session_id)
         folder.mkdir(parents=True, exist_ok=True)
-        (folder / STATE_FILE).write_text(json.dumps(state), encoding="utf-8")
+        path = folder / STATE_FILE
+        fd, tmp_name = tempfile.mkstemp(prefix=".state-", suffix=".tmp", dir=str(folder))
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as handle:
+                json.dump(state, handle)
+            os.replace(tmp_name, path)
+        except Exception:
+            with contextlib.suppress(OSError):
+                os.unlink(tmp_name)
+            raise
         self._state[session_id] = state
 
     def calls(self, session_id: str) -> list[dict[str, Any]]:
@@ -245,9 +270,12 @@ class MonitorExtension(AgentExtension):
         return records
 
     def count(self, session_id: str) -> int:
-        """Return how many calls are recorded; the file is read once, then the count is kept as calls are added."""
-        if session_id not in self._counts:
+        """Return how many calls are recorded, refreshing if another process appended to ``calls.jsonl``."""
+        path = self.folder(session_id) / CALLS_FILE
+        sig = self._file_sig(path)
+        if session_id not in self._counts or self._calls_sig.get(session_id) != sig:
             self._counts[session_id] = len(self.calls(session_id))
+            self._calls_sig[session_id] = sig
         return self._counts[session_id]
 
     def _read_state(self, session_id: str) -> dict[str, bool]:
@@ -262,10 +290,12 @@ class MonitorExtension(AgentExtension):
     def _append(self, session_id: str, record: dict[str, Any]) -> None:
         folder = self.folder(session_id)
         folder.mkdir(parents=True, exist_ok=True)
+        path = folder / CALLS_FILE
         self._counts[session_id] = self.count(session_id) + 1
         record = {"number": self._counts[session_id], **record}
-        with (folder / CALLS_FILE).open("a", encoding="utf-8") as handle:
+        with path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False, default=str) + "\n")
+        self._calls_sig[session_id] = self._file_sig(path)
 
     async def before_model(self, context: AgentRunContext, request: ModelRequest) -> None:
         """Stamp the clock where the terminal's own token-rate measurement starts, so the two agree."""

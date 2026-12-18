@@ -163,6 +163,7 @@ def _plain_handler(plain: PlainCommand):
             f"a plain command returns a TextCommandResult or a TurnCommandResult, not {type(result).__name__}"
         )
 
+    run._plain_command_name = plain.name  # type: ignore[attr-defined]
     return run
 
 

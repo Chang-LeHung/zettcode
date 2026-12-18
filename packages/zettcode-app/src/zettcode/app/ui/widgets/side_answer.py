@@ -31,6 +31,7 @@ class SideAnswer:
     state: Literal["running", "answered", "stopped", "failed"] = "running"
     activity: str = "Waiting for model"
     tools: dict[str, str] = field(default_factory=dict)
+    body: str = ""
 
 
 class SideAnswerPanel(Widget):
@@ -60,9 +61,9 @@ class SideAnswerPanel(Widget):
         return 2 * VERTICAL_GAP + HEADER_ROWS + body_rows + BOTTOM_PADDING
 
     def set_answer(self, answer: SideAnswer | None) -> None:
-        """Replace the single slot and start the new answer at its tail."""
+        """Replace the single slot and show ``answer``'s accumulated body."""
         self.answer = answer
-        self.body.set_text("")
+        self.body.set_text("" if answer is None else answer.body)
         self.body.scroll_end()
         self.refresh()
 

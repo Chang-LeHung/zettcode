@@ -11,7 +11,7 @@ on its own and the runtime class stays the only implementation.
 from __future__ import annotations
 
 import asyncio
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 #: The animation token the effort gauge registers: one token, held while the gauge
 #: or its show runs and released when it is over, so the frame loop can sleep unless
@@ -87,19 +87,21 @@ MAX_FOLLOW_UPS = 8
 if TYPE_CHECKING:  # pragma: no cover - annotations only, so the imports stay lazy
     import asyncio
     from collections.abc import Sequence
+    from pathlib import Path
 
     from zettcode.daemon.external_usage import ExternalUsage
+    from zettcode.harness import HarnessCommand
     from zettcode.mentions import MentionRegistry
     from zettcode.messaging.relayed import Relayed
-    from zettcode.plugin_api.commands import Command
+    from zettcode.plugin_api.commands import Command, CommandResult
     from zettcode.plugin_api.pets import Pet
     from zettcode.plugin_api.state import Activity, UiRow
     from zettcode.prompt import PromptPart
     from zettcode.sdk.client import Client
-    from zettcode.sdk.events import QuestionAsked
+    from zettcode.sdk.events import ApprovalRequested, QuestionAsked
     from zettcode.sdk.external_session import ForegroundSession
     from zettcode.sdk.types import ModelInfo, Usage
-    from zettcode.tui import CompletionPopup, StatusBar, Theme, TuiApp
+    from zettcode.tui import CompletionPopup, StatusBar, TaskPanel, TextLine, Theme, TuiApp
     from zettcode.update import UpdateState
 
     from ..agent.agent import SessionLink, TerminalAgent
@@ -107,10 +109,12 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only, so the imports stay la
     from ..agent.conversation.projection import TranscriptProjector
     from ..agent.conversation.shimmer import ShimmerFrame
     from ..agent.conversation.transcript import Transcript
+    from ..agent.workbench import WorkbenchState
     from .followups import FollowUp
     from .foreground import ForegroundChoice
     from .gc_policy import CollectorPolicy
     from .widgets import Composer, FollowUpQueue, PetView, SteeringQueue, TranscriptView, ZettCodeRoot
+    from .widgets.side_answer import SideAnswerPanel
 
 
 class ShellState:
@@ -148,9 +152,11 @@ class ShellState:
     #: Messages queued to steer the running turn, and the ones held to follow it.
     steering: SteeringQueue
     follow_ups: FollowUpQueue
-    #: The two rows the plugin segments fill.
+    #: The two rows the plugin segments fill, and the active task panel.
     header: StatusBar
     status: StatusBar
+    panel: TaskPanel
+    side_answer_panel: SideAnswerPanel
     #: The event projector that fills the transcript, and the root widget.
     projector: TranscriptProjector
     root: ZettCodeRoot
@@ -222,8 +228,12 @@ class ShellState:
     _foreground_stop: asyncio.Event | None
     #: Cached total of pending personal inbox notes and authenticated live requests.
     _operator_pending: int
-    #: Whether a turn or a command is in flight.
+    #: Active customizable keybinds (action -> canonical key id) and keys currently bound per action.
+    _keybinds: dict[str, str]
+    _bound_custom_keys: dict[str, tuple[str, ...]]
+    #: Whether a turn or a command is in flight, or background warm-up ran.
     _busy: bool
+    _background_started: bool
     #: When the garbage collector may run: while work is in flight, and not while the reader types.
     collector: CollectorPolicy
     #: Steering messages queued for this run, and how many were queued in all.
@@ -299,6 +309,16 @@ class ShellState:
     def _refused_line(error: Exception) -> str:
         """Translate a refused operation into the shell's reader-facing wording."""
         raise NotImplementedError
+
+    def _send_while_busy(self, value: str, *, command: bool = False) -> bool:
+        """Decide whether a message typed during a request steers or queues as a follow-up."""
+        raise NotImplementedError
+
+    def _sync_follow_ups(self) -> None:
+        """Refresh the follow-up widget above the composer."""
+
+    def _return_to_draft(self, items: Sequence[tuple[str, Sequence[PromptPart]]], notice: str) -> None:
+        """Restore unread or held messages into the composer."""
 
     def _return_follow_ups_to_draft(self) -> None:
         """Hand the held follow-ups back as text, because their conversation is over."""
@@ -406,6 +426,9 @@ class ShellState:
         """Set how much of the shell may run unasked, and announce the change."""
         return name
 
+    def offer(self, command: str) -> None:
+        """Put a command and a trailing space in the composer so subcommands open."""
+
     def start_effort_animation(self, previous: str, current: str) -> None:
         """Animate the effort slot of the header for a few seconds."""
 
@@ -432,3 +455,127 @@ class ShellState:
 
     def _refresh_tasks(self) -> None:
         """Mirror the agent's plan into the panel above the composer."""
+
+    def _is_command(self, value: str) -> bool:
+        """Return whether ``value`` looks like a registered command."""
+        return False
+
+    def _lookup(self, value: str) -> tuple[Command | None, str]:
+        """Split ``value`` into its registered command and argument."""
+        raise NotImplementedError
+
+    def _apply_result(
+        self,
+        result: CommandResult,
+        *,
+        transcript: Transcript | None = None,
+        show_widget: bool = True,
+    ) -> None:
+        """Apply a command's Markdown, toast, modal widget, and relayout."""
+
+    async def wait_for_frame(self) -> None:
+        """Wait until the next frame has painted."""
+
+    def quit(self) -> None:
+        """Exit the terminal application."""
+
+    def _approval_requested(self, event: ApprovalRequested) -> None:
+        """Open the approval panel for one SDK approval request."""
+
+    def _ask_requested(self, event: QuestionAsked) -> None:
+        """Open the question panel for one SDK question request."""
+
+    def _update_foreground_commands(self, harness: str, commands: tuple[HarnessCommand, ...]) -> None:
+        """Publish slash commands discovered from an active external harness."""
+
+    def _visible_is_primary(self) -> bool:
+        """Return whether the active pane currently shows the in-process primary session."""
+        return True
+
+    def _park_primary_approval(self, event: ApprovalRequested) -> None:
+        """Park an approval requested while the primary session is in the background."""
+
+    def _park_primary_question(self, event: QuestionAsked) -> None:
+        """Park a question requested while the primary session is in the background."""
+
+    def _workbench_badge(self) -> TextLine:
+        """Render the background session status badge for the header bar."""
+        raise NotImplementedError
+
+    def _toggle_sidebar(self) -> None:
+        """Toggle visibility of the left workspace/session sidebar."""
+
+    def _toggle_sidebar_focus(self) -> None:
+        """Toggle keyboard focus between the composer and sidebar."""
+
+    def _focus_sidebar(self) -> None:
+        """Open the sidebar if closed and move focus into it."""
+
+    def _workbench_collapse_all(self) -> None:
+        """Collapse every workspace section in the sidebar."""
+
+    def _workbench_adjust_sidebar(self, delta: int) -> None:
+        """Adjust sidebar column width by ``delta``."""
+
+    def _retry_secondary_lock(self) -> bool:
+        """Attempt to acquire the lock on an active locked secondary workbench session."""
+        return False
+
+    def _capture_workbench_chord(self, event: object) -> bool:
+        """Consume the second key after a ``Ctrl+X`` prefix."""
+        return False
+
+    def _workbench_new_session(self, workspace: Path | None = None) -> None:
+        """Create a new native session inside the target or active workspace."""
+
+    def _workbench_quick_palette(self) -> None:
+        """Open the fuzzy quick-switcher modal for sessions and workspaces."""
+
+    def _workbench_jump_attention(self) -> None:
+        """Jump directly to the highest-priority session awaiting user action."""
+
+    def _workbench_step_session(self, delta: int) -> None:
+        """Cycle between active workbench sessions."""
+
+    def _workbench_quick_switch(self, ordinal: int) -> None:
+        """Switch directly to the ``ordinal``-th session in priority order."""
+
+    def _workbench_cancel_active(self) -> bool:
+        """Cancel the running turn of the active secondary workbench session."""
+        return False
+
+    def _workbench_confirm_exit(self) -> bool:
+        """Show an exit confirmation dialog when background sessions are still working."""
+        return False
+
+    #: Multi-session workbench state when lazily initialized, and primary session identity.
+    _workbench: WorkbenchState | None
+    _primary_session_key: str | None
+
+    def _invalidate_workbench(self) -> None:
+        """Schedule a redraw of the workbench sidebar and frame."""
+
+    def _sync_primary_workbench(self) -> None:
+        """Mirror primary session changes (``/new``, ``/resume``, ``/fork``, ``/model``) into workbench state."""
+
+    def _clear_primary_pending(self) -> None:
+        """Clear any parked approval or question on the primary session when its turn exits."""
+
+    def _primary_session_state(self) -> Any:
+        """Return the primary ``TuiSessionState`` when the workbench is initialized, else ``None``."""
+        return None
+
+    def _steer_secondary_now(self, session: Any, item: FollowUp) -> bool:
+        """Queue and dispatch a steering message for an active secondary session."""
+        return False
+
+    def _settle_session_queues(self, session: Any, *, completed: bool, turn: bool) -> None:
+        """Settle unread steering and held follow-ups for ``session`` after a turn ends."""
+
+    def _drop_session_steering(self, session: Any, text: str) -> FollowUp | None:
+        """Remove one adopted or interrupted steering message from ``session``."""
+        return None
+
+    def _active_session_model(self) -> ModelInfo | None:
+        """Return the active model for the currently visible session (primary or secondary)."""
+        return self.model

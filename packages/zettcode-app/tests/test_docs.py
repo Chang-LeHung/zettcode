@@ -283,7 +283,8 @@ def test_the_terminal_preview_is_offline_deterministic_and_leaves_no_workspace(r
     text = "\n".join("".join(cell.character for cell in row) for row in first.cells)
     assert "~/projects/api" in text
     assert "ZettCode" in text
-    assert "/help commands  ·  /resume sessions" in text
+    assert "Finish tasks faster with a token-saving JIT harness" in text
+    assert "/help  ·  Shift+Tab sidebar  ·  Ctrl+\\ toggle  ·  Ctrl+X k switch" in text
     assert "example-token" not in text
     assert "zettcode-docs-" not in text
 

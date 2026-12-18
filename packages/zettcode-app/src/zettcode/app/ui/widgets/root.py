@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from typing import TYPE_CHECKING
 
-from zettcode.tui import VBox, Widget
+from zettcode.tui import AnyEvent, Host, VBox, Widget
 
 if TYPE_CHECKING:  # pragma: no cover - the shell imports this module at runtime
     from ..app import ZettCodeApp
@@ -114,6 +114,12 @@ class ZettCodeRoot(Widget):
         """Forward the cursor request to the body."""
         return self.body.cursor()
 
+    def capture_event(self, event: AnyEvent, host: Host) -> bool:
+        """Intercept pending ``Ctrl+X`` chord keystrokes and pointer-leave transitions."""
+        if hasattr(self.controller, "_sync_sidebar_pointer_state"):
+            self.controller._sync_sidebar_pointer_state(event, host)
+        return self.controller._capture_workbench_chord(event)
+
     def on_tick(self) -> bool:
         """Advance the activity frame while a request is running.
 
@@ -128,6 +134,9 @@ class ZettCodeRoot(Widget):
         """
         self.controller.settle_flash()
         self.controller.settle_effort_animation()
+        changed = False
+        if self.controller._sidebar is not None and (self.app is None or not self.app.reduced_motion):
+            changed = self.controller._sidebar.advance_spinner()
         if self.controller.busy and (self.app is None or not self.app.reduced_motion):
-            return self.controller.transcript.advance_frame()
-        return False
+            return self.controller.transcript.advance_frame() or changed
+        return changed

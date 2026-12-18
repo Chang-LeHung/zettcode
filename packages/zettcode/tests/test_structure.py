@@ -338,6 +338,9 @@ AGENT_PARTS: dict[str, frozenset[str]] = {
     "export": frozenset({"dialogue", "extensions", "storage"}),
     "runtime": frozenset({"dialogue", "extensions", "permission", "storage"}),
     "agent": frozenset({"conversation", "dialogue", "export", "extensions", "permission", "runtime", "storage"}),
+    "worker_pool": frozenset(),
+    "workbench": frozenset({"conversation", "session_driver"}),
+    "session_driver": frozenset({"conversation", "worker_pool"}),
 }
 
 
@@ -685,6 +688,7 @@ ENGINE_LEAVES = frozenset(
         "config_edit",
         "error_text",
         "filelock",
+        "keybinds",
         "logging_setup",
         "mention",
         "modes",
