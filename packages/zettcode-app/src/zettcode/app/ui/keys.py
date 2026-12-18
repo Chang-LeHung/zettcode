@@ -9,10 +9,18 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
+from zettcode.config_edit import ConfigEditError, set_keybind
 from zettcode.error_text import describe_error
+from zettcode.keybinds import (
+    KEYBIND_DEFAULTS,
+    KEYBIND_SPECS_BY_ACTION,
+    effective_keybinds,
+    format_keybind,
+    normalize_keybind,
+)
 from zettcode.plugin_api.presenters import ToolDisplayMode
 from zettcode.presenters.labels import shortcut_choices
-from zettcode.tui import AnyEvent, Host
+from zettcode.tui import AnyEvent, Host, KeyEvent, TextEvent, event_key
 from zettcode.tui.clipboard import copy_route
 
 from .clipboard import read_image
@@ -21,6 +29,8 @@ from .widgets.completer import COMMAND_PREFIX
 from .widgets.transcript import MESSAGE_JUMP_KEYS
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
+    from collections.abc import Callable
+
     from zettcode.plugin_api.commands import Command
 
 
@@ -56,10 +66,28 @@ class KeysMixin(ShellState):
         self.app.commands.add("follow_up_delete", self._follow_up_delete)
         self.app.commands.add("follow_up_steer", self._follow_up_steer)
         self.app.commands.add("follow_up_done", self._follow_up_done)
+        self.app.commands.add("toggle_sidebar", self._toggle_sidebar_cmd)
+        self.app.commands.add("toggle_sidebar_focus", self._toggle_sidebar_focus_cmd)
+        self.app.commands.add("workbench_chord", self._workbench_chord_cmd)
+        self.app.commands.add("new_workbench_session", self._new_workbench_session_cmd)
+        self.app.commands.add("quick_workbench", self._quick_workbench_cmd)
+        self.app.commands.add("jump_attention_session", self._jump_attention_cmd)
+        self.app.commands.add("prev_workbench_session", self._prev_workbench_cmd)
+        self.app.commands.add("next_workbench_session", self._next_workbench_cmd)
+        for index in range(1, 10):
+            self.app.commands.add(f"switch_workbench_{index}", self._make_switch_workbench(index))
+        raw_overrides = getattr(getattr(self.agent.runtime, "config", None), "keybinds", None)
+        try:
+            self._keybinds = effective_keybinds(raw_overrides if isinstance(raw_overrides, dict) else None)
+        except ValueError:
+            self._keybinds = effective_keybinds(None)
+        self._bound_custom_keys = {}
+        self._install_custom_keybinds()
+        for index in range(1, 10):
+            self.app.keymap.bind(
+                f"alt_{index}", f"switch_workbench_{index}", priority="capture", when=self._on_base_workbench
+            )
         self.app.keymap.bind("ctrl_c", "interrupt", priority="capture")
-        self.app.keymap.bind("ctrl_l", "redraw", priority="capture")
-        self.app.keymap.bind("ctrl_t", "toggle_thinking", priority="capture")
-        self.app.keymap.bind("ctrl_o", "toggle_tool_display", priority="capture")
         # Capture priority is what lets the predicate win: the composer would
         # otherwise swallow Ctrl-D as "delete forward" even on an empty draft.
         self.app.keymap.bind("ctrl_d", "quit", priority="capture", when=self._can_quit_with_ctrl_d)
@@ -110,9 +138,12 @@ class KeysMixin(ShellState):
             self.app.keymap.bind(key, command, priority="capture", when=self._messages_can_be_walked)
         # Escape is the keyboard twin of the transcript's return badge; capture
         # priority lets it win, because the composer would otherwise swallow Esc.
-        self.app.keymap.bind("escape", "scroll_end", priority="capture", when=self._transcript_scrolled_up)
-        # The terminal cannot deliver a pasted image, so this asks the desktop.
-        self.app.keymap.bind("ctrl_v", "attach_image", priority="capture")
+        self.app.keymap.bind(
+            "escape",
+            "scroll_end",
+            priority="capture",
+            when=lambda: not self._sidebar_focused() and self._transcript_scrolled_up(),
+        )
         # Capture priority is what lets the menu win the keys it needs: the
         # composer would otherwise read Up and Down as history navigation and
         # would treat Tab as its own inline completion.
@@ -139,13 +170,150 @@ class KeysMixin(ShellState):
             and not self.view.has_selection()
         ):
             interrupt = "Ctrl+C interrupt"
-        return shortcut_choices(
+        base = shortcut_choices(
             jump=self._messages_can_be_walked(),
             exit_available=self._can_quit_with_ctrl_d(),
             interrupt=interrupt,
             tools_compact=self.transcript.presenters.tool_display is ToolDisplayMode.COMPACT,
             tools=self.transcript.has_foldable_tools,
         )
+        wb = getattr(self, "_workbench", None)
+        sidebar_visible = getattr(self, "_sidebar_visible", False)
+        sidebar = getattr(self, "_sidebar", None)
+        sidebar_focused = sidebar is not None and self.app.focused_widget() is sidebar
+        focus_key = format_keybind(self._keybinds.get("toggle_sidebar_focus", "backtab"))
+        toggle_key = format_keybind(self._keybinds.get("toggle_sidebar", "ctrl_backslash"))
+        tool_key = format_keybind(self._keybinds.get("toggle_tool_display", "ctrl_o"))
+        redraw_key = format_keybind(self._keybinds.get("redraw", "ctrl_l"))
+
+        def _rewrite_item(item: str) -> str:
+            if item == "Shift+Tab sidebar":
+                if sidebar_visible and focus_key != "(unbound)":
+                    return f"{focus_key} composer" if sidebar_focused else f"{focus_key} focus sidebar"
+                return f"{focus_key} sidebar" if focus_key != "(unbound)" else ""
+            if item == "Ctrl+\\ toggle":
+                return f"{toggle_key} toggle" if toggle_key != "(unbound)" else ""
+            if item.startswith("Ctrl+O "):
+                return f"{tool_key}{item[6:]}" if tool_key != "(unbound)" else ""
+            if item == "Ctrl+L redraw":
+                return f"{redraw_key} redraw" if redraw_key != "(unbound)" else ""
+            return item
+
+        rewritten = tuple(text for item in base if (text := _rewrite_item(item)))
+        if wb is None and not sidebar_visible:
+            return rewritten
+        attn, _work, unread = wb.global_summary() if wb is not None else (0, 0, 0)
+        chord_label = format_keybind(self._keybinds.get("workbench_chord", "ctrl_x"))
+        extra: list[str] = []
+        if chord_label != "(unbound)":
+            if attn or unread:
+                extra.append(f"{chord_label} ! next alert")
+            extra.extend((f"{chord_label} k switch", f"{chord_label} [/] prev/next", f"{chord_label} n new"))
+        return rewritten + tuple(extra)
+
+    def _not_capturing_keybind(self) -> bool:
+        """Return False while ``KeybindsPage`` is capturing the next keypress for rebinding."""
+        return not getattr(self.app.focused_widget(), "capturing", False)
+
+    def _custom_keybind_predicate(self, action: str) -> Callable[[], bool]:
+        if action == "toggle_sidebar_focus":
+            return self._can_toggle_sidebar_focus
+        if action in (
+            "toggle_sidebar",
+            "workbench_chord",
+            "quick_workbench",
+            "new_workbench_session",
+            "jump_attention_session",
+            "prev_workbench_session",
+            "next_workbench_session",
+        ):
+            return self._on_base_workbench
+        return self._not_capturing_keybind
+
+    def _keys_for_action(self, action: str) -> tuple[str, ...]:
+        primary = self._keybinds.get(action, "")
+        if not primary:
+            return ()
+        extras: list[str] = [primary]
+        # Keep ergonomic secondary aliases only while the action stays on its default binding.
+        if primary == KEYBIND_DEFAULTS.get(action):
+            if action == "toggle_sidebar":
+                extras.append("alt_s")
+            elif action == "prev_workbench_session":
+                extras.append("alt_,")
+            elif action == "next_workbench_session":
+                extras.append("alt_.")
+        return tuple(dict.fromkeys(extras))
+
+    def _bind_custom_action(self, action: str) -> None:
+        for old_key in self._bound_custom_keys.pop(action, ()):
+            self.app.keymap.unbind(old_key, action)
+        new_keys = self._keys_for_action(action)
+        predicate = self._custom_keybind_predicate(action)
+        for key in new_keys:
+            self.app.keymap.bind(key, action, priority="capture", when=predicate)
+        self._bound_custom_keys[action] = new_keys
+
+    def _install_custom_keybinds(self) -> None:
+        for action in KEYBIND_DEFAULTS:
+            self._bind_custom_action(action)
+        self._sync_sidebar_keybind_hints()
+
+    def _sync_sidebar_keybind_hints(self) -> None:
+        sidebar = getattr(self, "_sidebar", None)
+        if sidebar is not None and hasattr(sidebar, "set_keybind_hints"):
+            sidebar.set_keybind_hints(
+                focus=format_keybind(self._keybinds.get("toggle_sidebar_focus", "backtab")),
+                toggle=format_keybind(self._keybinds.get("toggle_sidebar", "ctrl_backslash")),
+                chord=format_keybind(self._keybinds.get("workbench_chord", "ctrl_x")),
+            )
+
+    def _persist_keybind(self, action: str, canonical: str) -> str | None:
+        """Persist one keybinding into ``config.toml`` when a writable config file exists."""
+        from pathlib import Path
+
+        path = getattr(self.client, "config_file", None)
+        if not isinstance(path, Path) or not path.is_file():
+            return "no writable config file"
+        try:
+            updated = set_keybind(path.read_text(encoding="utf-8"), action, canonical, where=path)
+            path.write_text(updated, encoding="utf-8")
+        except (OSError, ConfigEditError) as error:
+            return str(error)
+        return None
+
+    def rebind_key(self, action: str, raw_key: str, *, persist: bool = True) -> tuple[str, str | None]:
+        """Rebind ``action`` to ``raw_key`` live, unbinding any conflicting customizable action."""
+        if action not in KEYBIND_SPECS_BY_ACTION:
+            raise ValueError(f"Unknown keybind action {action!r}")
+        canonical = normalize_keybind(raw_key)
+        unsaved: str | None = None
+        if canonical:
+            for other, bound in list(self._keybinds.items()):
+                if other != action and bound == canonical:
+                    self._keybinds[other] = ""
+                    self._bind_custom_action(other)
+                    if persist and unsaved is None:
+                        unsaved = self._persist_keybind(other, "")
+        self._keybinds[action] = canonical
+        self._bind_custom_action(action)
+        self._sync_sidebar_keybind_hints()
+        self.app.invalidate()
+        if persist and unsaved is None:
+            unsaved = self._persist_keybind(action, canonical)
+        return canonical, unsaved
+
+    def reset_keybinds(self, *, persist: bool = True) -> str | None:
+        """Reset all customizable keybindings to their built-in defaults."""
+        unsaved: str | None = None
+        for action, default_key in KEYBIND_DEFAULTS.items():
+            self._keybinds[action] = default_key
+            self._bind_custom_action(action)
+            if persist and unsaved is None:
+                unsaved = self._persist_keybind(action, default_key)
+        self._sync_sidebar_keybind_hints()
+        self.app.invalidate()
+        return unsaved
 
     def _can_quit_with_ctrl_d(self) -> bool:
         """Whether Ctrl+D exits instead of editing the draft."""
@@ -156,9 +324,18 @@ class KeysMixin(ShellState):
             and not self._updating
         )
 
+    def _sidebar_focused(self) -> bool:
+        """Return whether keyboard focus is currently on the workspace/session sidebar."""
+        sidebar = getattr(self, "_sidebar", None)
+        return sidebar is not None and self.app.focused_widget() is sidebar
+
     def _messages_can_be_walked(self) -> bool:
         """Return whether Alt/Ctrl with Up or Down mean "another message of mine": no page is open, no follow-up list."""
-        return self.app.screens.top.name not in (PAGE_SCREEN, ASK_SCREEN) and not self._follow_ups
+        return (
+            not self._sidebar_focused()
+            and self.app.screens.top.name not in (PAGE_SCREEN, ASK_SCREEN)
+            and not self._follow_ups
+        )
 
     def _previous_message(self, event: AnyEvent, host: Host) -> bool:
         """Scroll back to the message the reader sent before the one at the top of the view."""
@@ -172,11 +349,19 @@ class KeysMixin(ShellState):
 
     def _follow_ups_listed(self) -> bool:
         """Return whether there are follow-ups to move through, and nothing is on top of them."""
-        return bool(self._follow_ups) and self.app.screens.top.name not in (PAGE_SCREEN, ASK_SCREEN)
+        return (
+            not self._sidebar_focused()
+            and bool(self._follow_ups)
+            and self.app.screens.top.name not in (PAGE_SCREEN, ASK_SCREEN)
+        )
 
     def _follow_up_chosen(self) -> bool:
         """Return whether a follow-up is highlighted, and nothing is on top of the list."""
-        return self._follow_up_selecting and self.app.screens.top.name not in (PAGE_SCREEN, ASK_SCREEN)
+        return (
+            not self._sidebar_focused()
+            and self._follow_up_selecting
+            and self.app.screens.top.name not in (PAGE_SCREEN, ASK_SCREEN)
+        )
 
     def _follow_up_up(self, event: AnyEvent, host: Host) -> bool:
         """Option-Up: send the highlighted follow-up sooner, or walk into the list to begin."""
@@ -225,11 +410,16 @@ class KeysMixin(ShellState):
 
     def _menu_open(self) -> bool:
         """Return whether the slash-command menu is showing."""
-        return self.app.screens.top.name not in (PAGE_SCREEN, ASK_SCREEN) and self.completions.visible
+        return (
+            not self._sidebar_focused()
+            and self.app.screens.top.name not in (PAGE_SCREEN, ASK_SCREEN)
+            and self.completions.visible
+        )
 
     def _can_dismiss_side_answer(self) -> bool:
         return (
-            self.app.screens.top.name not in (PAGE_SCREEN, ASK_SCREEN)
+            not self._sidebar_focused()
+            and self.app.screens.top.name not in (PAGE_SCREEN, ASK_SCREEN)
             and not self._menu_open()
             and not self._transcript_scrolled_up()
             and not self.view.has_selection()
@@ -242,6 +432,20 @@ class KeysMixin(ShellState):
         host.invalidate()
         return True
 
+    def _secondary_active_busy(self) -> bool:
+        """Return whether the visible active session is a secondary session with active work."""
+        wb = getattr(self, "_workbench", None)
+        if wb is None:
+            return False
+        active = wb.active_session()
+        if active is None or active.is_primary_local:
+            return False
+        if active.is_working or active.is_attention:
+            return True
+        if active.command_task is not None and not active.command_task.done():
+            return True
+        return active.side_task is not None and not active.side_task.done()
+
     def _escaping_a_run(self) -> bool:
         """Return whether Escape means "stop the request" here.
 
@@ -252,9 +456,10 @@ class KeysMixin(ShellState):
         and a selection belongs to Ctrl-C, which copies. What is left is the case this binding exists for: a turn is in
         flight and Escape has nothing else to do.
         """
-        if not self._busy or self._task is None or self._task.done():
+        primary_busy = self._busy and self._task is not None and not self._task.done()
+        if not (primary_busy or self._secondary_active_busy()):
             return False
-        if self.app.screens.top.name in (PAGE_SCREEN, ASK_SCREEN):
+        if self._sidebar_focused() or self.app.screens.top.name in (PAGE_SCREEN, ASK_SCREEN):
             return False
         if self._menu_open() or self.view.has_selection() or self._follow_up_selecting:
             return False
@@ -267,6 +472,9 @@ class KeysMixin(ShellState):
         closes a panel, and clears a draft — and this is only the part of it a
         reader reaches for while the shell is busy.
         """
+        if self._workbench_cancel_active():
+            host.invalidate()
+            return True
         if not self._busy or self._task is None or self._task.done():
             return False
         if self._foreground_stop is not None:
@@ -300,8 +508,124 @@ class KeysMixin(ShellState):
         self.view.scroll_by(3)
         return True
 
+    def _on_base_workbench(self) -> bool:
+        if not self._not_capturing_keybind():
+            return False
+        sidebar = getattr(self, "_sidebar", None)
+        if sidebar is not None and getattr(sidebar, "is_renaming", False):
+            return False
+        top = next((screen for screen in reversed(self.app.screens) if screen.interactive), self.app.screens.base)
+        return top is self.app.screens.base and top.name not in (PAGE_SCREEN, ASK_SCREEN)
+
+    def _can_toggle_sidebar_focus(self) -> bool:
+        if not self._on_base_workbench() or self._menu_open():
+            return False
+        if self.app.focused_widget() is self.composer and self.composer._completion_state is not None:
+            return False
+        return True
+
+    def _toggle_sidebar_cmd(self, event: AnyEvent, host: Host) -> bool:
+        del event, host
+        self._workbench_chord = False
+        self._toggle_sidebar()
+        return True
+
+    def _toggle_sidebar_focus_cmd(self, event: AnyEvent, host: Host) -> bool:
+        del event, host
+        self._workbench_chord = False
+        self._toggle_sidebar_focus()
+        return True
+
+    def _workbench_chord_cmd(self, event: AnyEvent, host: Host) -> bool:
+        del event
+        self._workbench_chord = True
+        prefix = format_keybind(self._keybinds.get("workbench_chord", "ctrl_x"))
+        self.flash(
+            f"{prefix}: s/\\ sidebar · f focus · k switch · n new · ! alert · [/] step · c fold all · 1-9",
+            level="info",
+        )
+        host.invalidate()
+        return True
+
+    def _capture_workbench_chord(self, event: object) -> bool:
+        if not getattr(self, "_workbench_chord", False):
+            return False
+        if not isinstance(event, (KeyEvent, TextEvent)):
+            return False
+        self._workbench_chord = False
+        if not self._on_base_workbench():
+            return False
+        key = event_key(event)
+        if key in ("s", "b", "ctrl_x", "\\", "ctrl_backslash"):
+            self._toggle_sidebar()
+        elif key in ("f", "tab", "backtab"):
+            self._focus_sidebar()
+        elif key in ("k", "w"):
+            self._workbench_quick_palette()
+        elif key == "n":
+            self._workbench_new_session()
+        elif key in ("!", "a"):
+            self._workbench_jump_attention()
+        elif key in (",", "[", "left", "p"):
+            self._workbench_step_session(-1)
+        elif key in (".", "]", "right"):
+            self._workbench_step_session(1)
+        elif key in ("-", "_"):
+            self._workbench_adjust_sidebar(-2)
+        elif key in ("=", "+"):
+            self._workbench_adjust_sidebar(2)
+        elif key == "c":
+            self._workbench_collapse_all()
+        elif key is not None and len(key) == 1 and "1" <= key <= "9":
+            self._workbench_quick_switch(int(key))
+        elif key == "escape":
+            self.flash("")
+        elif key == "ctrl_c":
+            self.flash("")
+            return False
+        else:
+            self.flash(f"Unknown Ctrl+X key: {key}", level="info")
+        self.app.invalidate()
+        return True
+
+    def _new_workbench_session_cmd(self, event: AnyEvent, host: Host) -> bool:
+        del event, host
+        self._workbench_new_session()
+        return True
+
+    def _quick_workbench_cmd(self, event: AnyEvent, host: Host) -> bool:
+        del event, host
+        self._workbench_quick_palette()
+        return True
+
+    def _jump_attention_cmd(self, event: AnyEvent, host: Host) -> bool:
+        del event, host
+        self._workbench_jump_attention()
+        return True
+
+    def _make_switch_workbench(self, ordinal: int) -> Callable[[AnyEvent, Host], bool]:
+        def _handler(event: AnyEvent, host: Host) -> bool:
+            del event, host
+            self._workbench_quick_switch(ordinal)
+            return True
+
+        return _handler
+
+    def _prev_workbench_cmd(self, event: AnyEvent, host: Host) -> bool:
+        del event, host
+        self._workbench_step_session(-1)
+        return True
+
+    def _next_workbench_cmd(self, event: AnyEvent, host: Host) -> bool:
+        del event, host
+        self._workbench_step_session(1)
+        return True
+
     def _quit(self, event: AnyEvent, host: Host) -> bool:
-        """Leave the application."""
+        """Leave the application, confirming when background runs are active."""
+        del event
+        if self._workbench_confirm_exit():
+            return True
         host.exit()
         return True
 
@@ -318,7 +642,13 @@ class KeysMixin(ShellState):
         image" and sending the reader to copy it again. ``ZETTCODE_CLIPBOARD=system`` is the
         reader saying the server's clipboard is the right one.
         """
-        if (choice := self._foreground_choice) is not None:
+        wb = getattr(self, "_workbench", None)
+        active = wb.active_session() if wb is not None else None
+        if active is not None and not active.is_primary_local:
+            if active.runtime_kind == "external":
+                self.flash(f"{active.harness_id or 'External'} sessions take text only", level="error")
+                return True
+        elif (choice := self._foreground_choice) is not None:
             self.flash(f"{choice.title} foreground sessions take text only", level="error")
             return True
         if copy_route() == "terminal":
@@ -338,14 +668,15 @@ class KeysMixin(ShellState):
             self.transcript.error(f"could not read the clipboard: {describe_error(error)}")
             host.request_layout()
             return True
+        target_model = self._active_session_model()
         if image is None:
             self.transcript.notice("no image on the clipboard")
-        elif self.model is None:
+        elif target_model is None:
             # Nothing would take the picture: say what to set up rather than reporting the model's limits. A
             # machine whose plugin offers models has something to pick, so the picker is the instruction.
             self.transcript.error(NO_MODEL_CHOSEN_IMAGE if self.client.models else NO_MODEL_IMAGE)
-        elif not self.model.multimodal:
-            self.transcript.error(f"{self.model.name} does not take images")
+        elif not target_model.multimodal:
+            self.transcript.error(f"{target_model.name} does not take images")
         else:
             label = self.composer.attach_image(*image)
             self._note = f"attached {label}"
@@ -361,7 +692,7 @@ class KeysMixin(ShellState):
 
     def _stopping_work(self) -> bool:
         """Return whether Enter should stop a working command instead of sending an empty draft."""
-        return self._command_working and not self.composer.text.strip()
+        return not self._sidebar_focused() and self._command_working and not self.composer.text.strip()
 
     def _run_on_enter(self) -> bool:
         """Return whether Enter should take the highlighted word and send the draft.
@@ -369,6 +700,8 @@ class KeysMixin(ShellState):
         That is a word that says everything the command needs (a model, a palette, a level): picking
         it is the whole job, so a second Enter to run it would only be the reader asking again.
         """
+        if self._sidebar_focused() or self.app.screens.top.name in (PAGE_SCREEN, ASK_SCREEN):
+            return False
         item = self.completions.current
         return item is not None and item.final
 
@@ -391,6 +724,8 @@ class KeysMixin(ShellState):
         and a space nothing has been typed of the second word yet, so the menu
         is only a list of what could follow and Enter runs the command.
         """
+        if self._sidebar_focused() or self.app.screens.top.name in (PAGE_SCREEN, ASK_SCREEN):
+            return False
         item = self.completions.current
         token = self.composer.text[self.composer.token_start() : self.composer.position]
         return item is not None and not item.final and bool(token) and item.value != token
@@ -497,6 +832,9 @@ class KeysMixin(ShellState):
                 host.invalidate()
                 return True
             self.close_page()
+            host.invalidate()
+            return True
+        if self._workbench_cancel_active():
             host.invalidate()
             return True
         if self._busy and self._task is not None and not self._task.done():

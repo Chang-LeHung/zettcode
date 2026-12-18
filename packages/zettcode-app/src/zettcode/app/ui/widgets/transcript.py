@@ -313,6 +313,14 @@ class TranscriptView(ScrollView):
         self._back_badge = back_badge
         self._on_scroll_above = on_scroll_above
 
+    def set_transcript(self, transcript: Transcript) -> None:
+        """Bind this view to another ``Transcript`` model without rebuilding the widget."""
+        self.transcript = transcript
+        self.transcript_source = TranscriptSource(
+            transcript, theme=self.transcript_source.theme, frame=lambda: transcript.frame
+        )
+        self.set_source(self.transcript_source)
+
     def scroll_by(self, amount: int) -> None:
         if amount < 0 and self.top == 0 and self._on_scroll_above is not None:
             self._on_scroll_above()

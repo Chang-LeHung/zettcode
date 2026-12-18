@@ -22,7 +22,12 @@ KEY_HELP = (
     f"  While a request runs, Enter asks whether a message should steer it or follow up after it;\n"
     f"  {OPTION.capitalize()}-\u2191/\u2193 select a follow-up {SEPARATOR} \u2191/\u2193 move the highlight "
     f"{SEPARATOR} {OPTION.capitalize()}-\u2191/\u2193 reorder {SEPARATOR} Enter edit "
-    f"{SEPARATOR} Del remove {SEPARATOR} Esc done"
+    f"{SEPARATOR} Del remove {SEPARATOR} Esc done\n"
+    f"  Shift-Tab focus sidebar {SEPARATOR} Ctrl-\\ toggle sidebar (Click fold/open, Click [+] new, Drag edge resize)\n"
+    f"  Ctrl-X k quick switch {SEPARATOR} Ctrl-X n new {SEPARATOR} Ctrl-X ! next alert {SEPARATOR} Ctrl-X [/] prev/next\n"
+    f"  Sidebar focus: \u2191/\u2193 move {SEPARATOR} \u2190/\u2192 fold/open {SEPARATOR} c fold workspace {SEPARATOR} a fold all {SEPARATOR} "
+    f"i rename {SEPARATOR} Enter open {SEPARATOR} n new {SEPARATOR} p pin {SEPARATOR} x hide {SEPARATOR} [/] size\n"
+    f"  Use /keybinds to inspect or customize keyboard shortcuts."
 )
 
 

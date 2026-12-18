@@ -73,16 +73,13 @@ class NoticesMixin(CommandUi, ShellState):
             return
         model = self.model
         if model is not None and snapshot.context_tokens >= model.context_window:
-            # A request cannot carry more than the window it is measured against,
-            # so a figure that does is not this request's size: it belongs to
-            # another call or to a provider counting to a rule of its own, and
-            # painting it would pin the share at a hundred while the context has
-            # room to spare. The counters still move — they are cumulative and
-            # honest — but the size waits for a measurement to replace it, which
-            # is what the reader's next answer brings. The previous reading stands
-            # in the meantime rather than a number that cannot be true.
             snapshot = replace(snapshot, context_tokens=self._usage.context_tokens)
             self._remeasure_context_later()
+        if not self._visible_is_primary():
+            if self._workbench is not None and self._primary_session_key is not None:
+                if (primary := self._workbench.sessions.get(self._primary_session_key)) is not None:
+                    primary.usage = snapshot
+            return
         self._usage = snapshot
         self._sync_messaging()  # update the roster after each model call, not only at the end of the turn
         self.app.invalidate()
@@ -94,6 +91,9 @@ class NoticesMixin(CommandUi, ShellState):
         the command with its shell highlighting, and the numbered choices, so
         the transcript above stays readable while the command is reviewed.
         """
+        if not self._visible_is_primary():
+            self._park_primary_approval(event)
+            return
         page = ApprovalPage(
             event.command,
             on_choice=lambda choice: self._respond(event, choice),
@@ -143,7 +143,7 @@ class NoticesMixin(CommandUi, ShellState):
         tui = self.app
 
         def live() -> bool:
-            return self.app is tui and tui.presenting and is_current()
+            return self.app is tui and tui.presenting and is_current() and self._visible_is_primary()
 
         def top_interactive() -> Screen:
             return next(screen for screen in reversed(tui.screens) if screen.interactive)
@@ -199,7 +199,7 @@ class NoticesMixin(CommandUi, ShellState):
         tui = self.app
 
         def live() -> bool:
-            return self.app is tui and tui.presenting and is_current()
+            return self.app is tui and tui.presenting and is_current() and self._visible_is_primary()
 
         def top_interactive() -> Screen:
             return next(screen for screen in reversed(tui.screens) if screen.interactive)
@@ -276,6 +276,9 @@ class NoticesMixin(CommandUi, ShellState):
         may carry several questions; they queue behind the one on screen and are
         asked in turn, because each suspends the same run.
         """
+        if not self._visible_is_primary():
+            self._park_primary_question(question)
+            return
         if not self._asks:
             self._ask_total = 0
         self._asks.append(question)

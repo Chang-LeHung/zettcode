@@ -135,6 +135,8 @@ class MonitorPlugin(TuiPlugin):
         """Open the panel; whatever follows the command is ignored."""
         host = context.require_host()
         session_id = host.agent.session_id
+        if not session_id:
+            raise ValueError("Send a message first before enabling /monitor for this session.")
         return CommandResult(widget=self.panel(host, context.ui, session_id, Path(host.agent.workspace)))
 
     def panel(self, host: CommandHost, ui: CommandUi, session_id: str, workspace: Path) -> Widget:

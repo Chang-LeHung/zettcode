@@ -34,7 +34,7 @@ def shortcut_choices(
     (``tools_compact``) the expand hint leads either way, because the compact display is already in force before
     any tool row arrives.
     """
-    hints = ["PgUp/PgDn scroll", "Ctrl+O fold tools", "Ctrl+L redraw"]
+    hints = ["PgUp/PgDn scroll", "Shift+Tab sidebar", "Ctrl+\\ toggle", "Ctrl+O fold tools", "Ctrl+L redraw"]
     if jump:
         hints.insert(0, f"{OPTION.capitalize()}+↑/↓ jump to message")
     if tools_compact:

@@ -1,0 +1,2770 @@
+"""Multi-workspace, multi-session controller mixin for :class:`ZettCodeApp`."""
+
+from __future__ import annotations
+
+import asyncio
+import contextlib
+import logging
+from collections.abc import Sequence
+from pathlib import Path
+from time import time
+from typing import TYPE_CHECKING, Any
+from urllib.parse import quote, urlencode
+
+from zettcode.error_text import describe_error
+from zettcode.harness import ApprovalDecision, HarnessCommand, QuestionAnswer
+from zettcode.keybinds import format_keybind
+from zettcode.modes import approval_mode_for_permission
+from zettcode.plugin_api.state import Activity, TurnContext
+from zettcode.presenters.text import terminal_safe
+from zettcode.prompt import PromptPart, carries_image, mention_parts
+from zettcode.sdk.events import ApprovalRequested, QuestionAsked
+from zettcode.sdk.types import Usage
+from zettcode.tui import (
+    SEPARATOR,
+    Anchor,
+    Canvas,
+    Constraints,
+    Dialog,
+    DialogAction,
+    Overlay,
+    OverlaySlot,
+    Rect,
+    Screen,
+    Size,
+    Span,
+    Style,
+    Text,
+    TextLine,
+    Widget,
+)
+from zettcode.wording import UNTITLED_SESSION
+
+from ..agent.conversation.transcript import Transcript
+from .shell import APPROVAL_ROWS, ASK_SCREEN, PAGE_SCREEN, TOAST_SCREEN, ShellState
+from .widgets import ApprovalChoice, ApprovalPage, AskUserPage, InputPage, bottom_panel
+from .widgets.welcome import WELCOME
+
+if TYPE_CHECKING:  # pragma: no cover - annotations only
+    from ..agent.session_driver import PendingApproval, PendingQuestion, SessionSink
+    from ..agent.workbench import DiscoveredSession, TuiSessionState, WorkbenchState
+    from ..agent.worker_pool import WorkspaceWorkerPool
+    from .followups import FollowUp
+    from .widgets.workspace_sidebar import WorkspaceSidebar
+
+logger = logging.getLogger("zettcode.terminal.workbench")
+
+MIN_SIDEBAR_TERMINAL_WIDTH = 96
+
+
+class SidebarSlotWidget(Widget):
+    """Lightweight placeholder until ``WorkspaceSidebar`` is lazily constructed."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.child: Widget | None = None
+
+    @property
+    def children(self) -> tuple[Widget, ...]:
+        return () if self.child is None else (self.child,)
+
+    def set_child(self, widget: Widget | None) -> None:
+        self.child = widget
+        if widget is not None:
+            widget.parent = self
+            widget.app = self.app
+            if self._mounted:
+                widget.mount()
+        self.request_layout()
+
+    def measure(self, constraints: Constraints) -> Size:
+        if self.child is None:
+            return constraints.constrain(Size(0, 0))
+        return self.child.measure(constraints)
+
+    def layout(self, rect: Rect) -> None:
+        super().layout(rect)
+        if self.child is not None:
+            self.child.layout(rect)
+
+    def render(self, canvas: Canvas) -> None:
+        if self.child is not None and not self.rect.empty:
+            self.child.render(canvas)
+
+    def cursor(self):
+        return None if self.child is None else self.child.cursor()
+
+
+def _build_workbench_sink(host: WorkbenchMixin) -> SessionSink:
+    """Create a true :class:`SessionSink` subclass lazily so ``session_driver`` stays unimported at boot."""
+    from ..agent.session_driver import SessionSink
+
+    class _Sink(SessionSink):
+        def on_session_bound(self, session_key: str, session_id: str) -> None:
+            host._on_driver_session_bound(session_key, session_id)
+
+        def on_status(self, session_key: str, status: str) -> None:
+            host._on_driver_status(session_key, status)
+
+        def on_approval(self, session_key: str, pending: PendingApproval | None) -> None:
+            host._on_driver_approval(session_key, pending)
+
+        def on_question(self, session_key: str, pending: PendingQuestion | None) -> None:
+            host._on_driver_question(session_key, pending)
+
+        def on_usage(self, session_key: str, usage: Usage) -> None:
+            host._on_driver_usage(session_key, usage)
+
+        def on_title(self, session_key: str, title: str) -> None:
+            host._on_driver_title(session_key, title)
+
+        def on_finished(self, session_key: str, completed: bool, outcome: str, turn: TurnContext | None) -> None:
+            host._on_driver_finished(session_key, completed, outcome, turn)
+
+        def on_commands(self, harness_id: str, commands: tuple[HarnessCommand, ...]) -> None:
+            host._update_foreground_commands(harness_id, commands)
+
+        def on_tasks(self, session_key: str, tasks: tuple[tuple[str, str], ...]) -> None:
+            host._on_driver_tasks(session_key, tasks)
+
+        def format_turn(self, session_key: str, turn: TurnContext) -> tuple[str, ...]:
+            del session_key
+            return host._workbench_turn_parts(turn)
+
+        def on_steered(self, session_key: str, text: str) -> None:
+            host._on_driver_steered(session_key, text)
+
+        def on_steering_interrupted(self, session_key: str, text: str) -> None:
+            host._on_driver_steering_interrupted(session_key, text)
+
+        def on_permission(self, session_key: str, permission: str) -> None:
+            host._on_driver_permission(session_key, permission)
+
+        def on_changed(self, session_key: str) -> None:
+            host._on_driver_changed(session_key)
+
+    return _Sink()
+
+
+_SHELL_GLOBAL_COMMANDS = frozenset(
+    {
+        "/theme",
+        "/pet",
+        "/statusline",
+        "/keybinds",
+        "/config",
+        "/plugins",
+        "/sidebar",
+        "/inbox",
+        "/quit",
+        "/exit",
+    }
+)
+
+
+class WorkbenchMixin(ShellState):
+    """Multi-workspace sidebar, concurrent session pool, and background alert routing."""
+
+    _workbench: WorkbenchState | None
+    _worker_pool: WorkspaceWorkerPool | None
+    _sidebar: WorkspaceSidebar | None
+    _sidebar_slot: SidebarSlotWidget
+    _sidebar_vrule: SidebarSlotWidget
+    _sidebar_visible: bool
+    _primary_session_key: str | None
+    _primary_running: bool
+    _primary_transcript: Transcript
+    _workspaces_file: Path | None
+    _workbench_discovery_task: asyncio.Task[None] | None
+    _workbench_inbox_workers: dict[Path, Any]
+    _workbench_draft_seq: int
+    _workbench_activate_seq: int
+    _workbench_loaded_limits: dict[Path, int]
+    _workbench_quit_confirming: bool
+    _workbench_sink: SessionSink | None
+    _sidebar_pointer_enabled: bool
+
+    def _init_workbench(self, *, workspaces_file: Path | None = None) -> None:
+        """Initialize empty placeholders with zero extra imports or I/O at startup."""
+        self._workbench = None
+        self._worker_pool = None
+        self._sidebar = None
+        self._sidebar_slot = SidebarSlotWidget()
+        self._sidebar_vrule = SidebarSlotWidget()
+        self._sidebar_visible = False
+        self._primary_session_key = None
+        self._primary_running = False
+        self._primary_transcript = self._transcript
+        self._workspaces_file = workspaces_file
+        self._workbench_discovery_task = None
+        self._workbench_inbox_workers = {}
+        self._workbench_draft_seq = 0
+        self._workbench_activate_seq = 0
+        self._workbench_loaded_limits = {}
+        self._workbench_quit_confirming = False
+        self._workbench_sink = None
+        self._sidebar_pointer_enabled = False
+
+    def _workbench_store(self) -> Path:
+        from zettcode.paths import DEFAULT_STORE
+
+        configured = getattr(getattr(self.agent.runtime, "config", None), "store", None)
+        return configured if isinstance(configured, Path) else DEFAULT_STORE
+
+    def _new_secondary_transcript(self) -> Transcript:
+        max_entries = getattr(getattr(self.agent.runtime, "config", None), "transcript_max_entries", None)
+        kwargs: dict[str, Any] = {"presenters": self._primary_transcript.presenters}
+        if isinstance(max_entries, int) and max_entries > 0:
+            kwargs["max_entries"] = max_entries
+        return Transcript(**kwargs)
+
+    def _clear_sidebar_pointer_ui(self) -> None:
+        if self._sidebar is not None:
+            focused = self.app.focused_widget()
+            self._sidebar.clear_interaction_state()
+            if focused is self._sidebar:
+                self.app.focus(self.composer)
+        divider = self._sidebar_vrule.child
+        if divider is not None:
+            reset = getattr(divider, "reset_interaction", None)
+            if reset is not None:
+                reset()
+        self.app.set_pointer_shape(None)
+        if self._sidebar_pointer_enabled:
+            self._sidebar_pointer_enabled = False
+            self.app.set_hover_tracking(False)
+        else:
+            self.app.set_hover_tracking(False)
+
+    def _sidebar_shown_now(self) -> bool:
+        return self._sidebar_visible and self.app.width >= MIN_SIDEBAR_TERMINAL_WIDTH
+
+    def _sidebar_slot_width(self, _height: int) -> int:
+        if not self._sidebar_shown_now():
+            self._clear_sidebar_pointer_ui()
+            return 0
+        if not self._sidebar_pointer_enabled:
+            self._sidebar_pointer_enabled = True
+            self.app.set_hover_tracking(True)
+        raw_width = self._workbench.sidebar_width if self._workbench is not None else 28
+        from ..agent.workbench import clamp_sidebar_width
+
+        return clamp_sidebar_width(raw_width, self.app.width)
+
+    def _vrule_slot_width(self, _height: int) -> int:
+        return 1 if self._sidebar_shown_now() else 0
+
+    def _visible_is_primary(self) -> bool:
+        if self._workbench is None or self._primary_session_key is None:
+            return True
+        return self._workbench.active_session_key in (None, self._primary_session_key)
+
+    def _ensure_workbench(self) -> WorkbenchState:
+        """Lazily construct ``WorkbenchState`` and register the primary in-process session."""
+        if self._workbench is not None:
+            return self._workbench
+        from ..agent.workbench import (
+            DEFAULT_WORKSPACES_FILE,
+            WorkbenchState,
+            load_workbench_prefs,
+        )
+
+        now = time()
+        workbench = WorkbenchState(self.client.workspace, now=now)
+        prefs_path = self._workspaces_file or DEFAULT_WORKSPACES_FILE
+        load_workbench_prefs(workbench, prefs_path)
+
+        primary = self._build_primary_session_state(workbench, now=now)
+        self._primary_session_key = primary.key
+        workbench.add_session(primary)
+        workbench.activate_session(primary.key)
+        self._workbench = workbench
+        self._start_workbench_discovery()
+        return workbench
+
+    def _build_primary_session_state(self, workbench: WorkbenchState, *, now: float) -> TuiSessionState:
+        from ..agent.workbench import TuiSessionState, external_session_key, native_session_key
+
+        ws = self.client.workspace.expanduser().resolve()
+        primary_visible = self._visible_is_primary()
+        if self._foreground_choice is not None:
+            fg_id = self._foreground_session.id if self._foreground_session is not None else None
+            key = (
+                external_session_key(self._foreground_choice.harness, fg_id)
+                if fg_id is not None
+                else "primary:external-draft"
+            )
+            existing_ext = workbench.sessions.get(key)
+            return TuiSessionState(
+                key=key,
+                workspace=ws,
+                runtime_kind="external",
+                session_id=fg_id,
+                harness_id=self._foreground_choice.harness,
+                model=self._foreground_model or self._foreground_choice.model,
+                effort=self._foreground_effort,
+                title=self._session_title or self._foreground_choice.title,
+                transcript=self._primary_transcript,
+                follow_ups=self._follow_ups if primary_visible else (existing_ext.follow_ups if existing_ext else []),
+                follow_up_selected=self._follow_up_selected
+                if primary_visible
+                else (existing_ext.follow_up_selected if existing_ext else None),
+                follow_ups_held=self._follow_ups_held
+                if primary_visible
+                else (existing_ext.follow_ups_held if existing_ext else False),
+                editing_slot=self._editing_slot
+                if primary_visible
+                else (existing_ext.editing_slot if existing_ext else None),
+                steering=self._steering if primary_visible else (existing_ext.steering if existing_ext else []),
+                steering_meta=self._steering_meta
+                if primary_visible
+                else (existing_ext.steering_meta if existing_ext else []),
+                steering_sent=self._steering_sent
+                if primary_visible
+                else (existing_ext.steering_sent if existing_ext else 0),
+                tasks=existing_ext.tasks if existing_ext is not None else (),
+                pinned=existing_ext.pinned if existing_ext is not None else (key in workbench.pinned_session_keys),
+                side_answer=self.side_answer_panel.answer
+                if primary_visible
+                else (existing_ext.side_answer if existing_ext is not None else None),
+                status="working" if self._primary_running else "idle",
+                turn_started_at=now if self._primary_running else None,
+                last_activity_at=now,
+                is_primary_local=True,
+            )
+        sid = self.client.session.id
+        key = native_session_key(sid)
+        existing = workbench.sessions.get(key)
+        return TuiSessionState(
+            key=key,
+            workspace=ws,
+            runtime_kind="native",
+            session_id=sid,
+            model=self.model.name if self.model is not None else None,
+            effort=self.client.effort,
+            title=self._session_title or (existing.title if existing is not None else UNTITLED_SESSION),
+            transcript=self._primary_transcript,
+            follow_ups=self._follow_ups if primary_visible else (existing.follow_ups if existing else []),
+            follow_up_selected=self._follow_up_selected
+            if primary_visible
+            else (existing.follow_up_selected if existing else None),
+            follow_ups_held=self._follow_ups_held
+            if primary_visible
+            else (existing.follow_ups_held if existing else False),
+            editing_slot=self._editing_slot if primary_visible else (existing.editing_slot if existing else None),
+            steering=self._steering if primary_visible else (existing.steering if existing else []),
+            steering_meta=self._steering_meta if primary_visible else (existing.steering_meta if existing else []),
+            steering_sent=self._steering_sent if primary_visible else (existing.steering_sent if existing else 0),
+            tasks=existing.tasks if existing is not None else (),
+            usage=self._usage if primary_visible else (existing.usage if existing else Usage()),
+            pinned=existing.pinned if existing is not None else (key in workbench.pinned_session_keys),
+            side_answer=self.side_answer_panel.answer
+            if primary_visible
+            else (existing.side_answer if existing is not None else None),
+            status="working" if self._primary_running else "idle",
+            turn_started_at=now if self._primary_running else None,
+            last_activity_at=now,
+            is_primary_local=True,
+        )
+
+    def _primary_session_state(self) -> TuiSessionState | None:
+        if self._workbench is None or self._primary_session_key is None:
+            return None
+        return self._workbench.sessions.get(self._primary_session_key)
+
+    def _sync_primary_workbench(self) -> None:
+        """Keep the in-process primary session entry synchronized after /new, /resume, /fork, or /model."""
+        workbench = self._workbench
+        if workbench is None or self._primary_session_key is None:
+            return
+        old = workbench.sessions.get(self._primary_session_key)
+        updated = self._build_primary_session_state(workbench, now=time())
+        if old is not None and updated.key != old.key:
+            updated.pinned = old.pinned
+            updated.draft = old.draft
+            updated.draft_images = old.draft_images
+            updated.draft_pastes = old.draft_pastes
+            updated.follow_ups = old.follow_ups
+            updated.follow_up_selected = old.follow_up_selected
+            updated.follow_ups_held = old.follow_ups_held
+            updated.editing_slot = old.editing_slot
+            updated.steering = old.steering
+            updated.steering_meta = old.steering_meta
+            updated.steering_sent = old.steering_sent
+            updated.side_answer = old.side_answer
+            updated.scroll_top = old.scroll_top
+            updated.follow_tail = old.follow_tail
+            del workbench.sessions[old.key]
+            if workbench.active_session_key == old.key:
+                workbench.active_session_key = updated.key
+        workbench.sessions[updated.key] = updated
+        workbench.hidden_keys.discard(updated.key)
+        self._primary_session_key = updated.key
+        self._invalidate_workbench()
+
+    def _clear_primary_pending(self) -> None:
+        workbench = self._workbench
+        if workbench is None or self._primary_session_key is None:
+            return
+        if (primary := workbench.sessions.get(self._primary_session_key)) is not None:
+            if primary.pending_approval is not None or primary.pending_question is not None:
+                primary.pending_approval = None
+                primary.pending_question = None
+                primary.attention_since = None
+                if not self._primary_running:
+                    primary.status = "idle"
+                self._invalidate_workbench()
+
+    def _ensure_worker_pool(self) -> WorkspaceWorkerPool:
+        if self._worker_pool is None:
+            from ..agent.worker_pool import WorkspaceWorkerPool
+
+            cfg = getattr(self.client, "config_file", None)
+            if not isinstance(cfg, Path) or not cfg.is_file():
+                fallback = getattr(self.agent.runtime.config, "config_file", None)
+                cfg = fallback if isinstance(fallback, Path) and fallback.is_file() else None
+            self._worker_pool = WorkspaceWorkerPool(
+                config_path=cfg,
+                permission="session",
+                on_worker_started=self._attach_inbox_watch,
+            )
+        return self._worker_pool
+
+    def _ensure_sidebar(self) -> WorkspaceSidebar:
+        workbench = self._ensure_workbench()
+        if self._sidebar is None:
+            from .widgets.workspace_sidebar import SidebarDivider, WorkspaceSidebar
+
+            self._sidebar = WorkspaceSidebar(
+                workbench,
+                on_activate=self._request_activate,
+                on_new_session=self._workbench_new_session,
+                on_toggle_collapse=self._workbench_toggle_collapse,
+                on_toggle_show_all=self._workbench_toggle_show_all,
+                on_toggle_pin_workspace=self._workbench_toggle_pin_workspace,
+                on_toggle_pin_session=self._workbench_toggle_pin_session,
+                on_close_session=self._workbench_close_session,
+                on_add_workspace=self._workbench_prompt_add_workspace,
+                on_leave=self._focus_composer,
+                on_collapse_history=self._workbench_collapse_history,
+                on_collapse_all=self._workbench_collapse_all,
+                on_resize=self._workbench_adjust_sidebar,
+                on_rename_session=self._workbench_rename_session,
+            )
+            self._sidebar_slot.set_child(self._sidebar)
+            sync_hints = getattr(self, "_sync_sidebar_keybind_hints", None)
+            if callable(sync_hints):
+                sync_hints()
+            self._sidebar_vrule.set_child(
+                SidebarDivider(on_drag=self._workbench_resize_sidebar, on_drag_end=self._save_workbench)
+            )
+        return self._sidebar
+
+    def _sync_sidebar_pointer_state(self, event: Any, host: Any) -> None:
+        """Clear sidebar/divider hover when pointer leaves them, and cancel pending chord on click."""
+        from zettcode.tui import MouseAction, MouseEvent
+
+        if not isinstance(event, MouseEvent):
+            return
+        if event.action is MouseAction.DOWN:
+            self._workbench_chord = False
+        if event.action is MouseAction.MOVE:
+            if self._sidebar is not None and not self._sidebar.rect.contains(event.x, event.y):
+                self._sidebar.clear_hover(host)
+            divider = self._sidebar_vrule.child
+            if divider is not None and not divider.rect.contains(event.x, event.y):
+                clear = getattr(divider, "clear_hover", None)
+                if clear is not None:
+                    clear(host)
+
+    def _workbench_resize_sidebar(self, target_width: int) -> None:
+        workbench = self._ensure_workbench()
+        from ..agent.workbench import clamp_sidebar_width
+
+        clamped = clamp_sidebar_width(target_width, getattr(self.app, "width", 120))
+        if workbench.sidebar_width != clamped:
+            workbench.sidebar_width = clamped
+            self.app.request_layout()
+            self._invalidate_workbench()
+
+    def _workbench_adjust_sidebar(self, delta: int) -> None:
+        workbench = self._ensure_workbench()
+        self._workbench_resize_sidebar(workbench.sidebar_width + delta)
+        self._save_workbench()
+
+    def _save_workbench(self) -> None:
+        if self._workbench is None:
+            return
+        from ..agent.workbench import DEFAULT_WORKSPACES_FILE, save_workbench_prefs
+
+        try:
+            save_workbench_prefs(self._workbench, self._workspaces_file or DEFAULT_WORKSPACES_FILE)
+        except OSError as error:
+            logger.debug("workbench.save_failed: %s", error)
+
+    def _start_workbench_discovery(self) -> None:
+        workbench = self._workbench
+        if workbench is None or workbench.discovered:
+            return
+        if self._workbench_discovery_task is not None and not self._workbench_discovery_task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _scan() -> None:
+            from ..agent.workbench import discover_disk_sessions
+
+            items = await asyncio.to_thread(discover_disk_sessions)
+            self._merge_discovered_sessions(items)
+
+        self._workbench_discovery_task = loop.create_task(_scan())
+
+    def _merge_discovered_sessions(self, items: list[DiscoveredSession]) -> None:
+        workbench = self._workbench
+        if workbench is None:
+            return
+        from ..agent.workbench import TuiSessionState
+
+        workbench.discovered = True
+        for item in items:
+            if item.has_more_on_disk:
+                workbench.ensure_workspace(item.workspace).has_more_on_disk = True
+            if item.key in workbench.sessions or item.key in workbench.hidden_keys:
+                continue
+            workbench.add_session(
+                TuiSessionState(
+                    key=item.key,
+                    workspace=item.workspace,
+                    runtime_kind=item.runtime_kind,
+                    session_id=item.session_id,
+                    harness_id=item.harness_id,
+                    model=item.model,
+                    effort=item.effort,
+                    title=item.title,
+                    status="unloaded",
+                    last_activity_at=item.updated_at,
+                )
+            )
+        self._invalidate_workbench()
+
+    def _invalidate_workbench(self) -> None:
+        if self._sidebar is not None:
+            self._sidebar.invalidate()
+        self.app.invalidate()
+
+    def _focus_composer(self) -> None:
+        self.app.focus(self.composer)
+        self.app.invalidate()
+
+    def _warm_workspace_worker(self, workspace: Path) -> None:
+        """Pre-warm the workspace's stdio worker behind the UI without affecting cold boot or bare tests."""
+        if not self._background_started and self._worker_pool is None:
+            return
+        self._ensure_worker_pool().warm(workspace)
+
+    def _focus_sidebar(self) -> None:
+        """Open the sidebar if closed and move keyboard focus into it (``Shift+Tab``)."""
+        if not self._sidebar_visible:
+            self._toggle_sidebar()
+            return
+        sidebar = self._ensure_sidebar()
+        if not self._sidebar_shown_now():
+            self.flash(f"Terminal too narrow for sidebar (< {MIN_SIDEBAR_TERMINAL_WIDTH} cols)", level="info")
+            return
+        self.app.focus(sidebar)
+        self.app.invalidate()
+
+    def _toggle_sidebar_focus(self) -> None:
+        """Toggle focus cleanly between the sidebar and the composer (``Shift+Tab``)."""
+        if self._sidebar_visible and self._sidebar is not None and self.app.focused_widget() is self._sidebar:
+            self._focus_composer()
+            return
+        self._focus_sidebar()
+
+    def _toggle_sidebar(self) -> None:
+        """Toggle the left workspace/session sidebar (``Ctrl+\\`` or ``Ctrl+X s``)."""
+        if not self._sidebar_visible:
+            sidebar = self._ensure_sidebar()
+            if self.app.width < MIN_SIDEBAR_TERMINAL_WIDTH:
+                self.flash(f"Terminal too narrow for sidebar (< {MIN_SIDEBAR_TERMINAL_WIDTH} cols)", level="info")
+                return
+            self._sidebar_visible = True
+            self.app.set_hover_tracking(True)
+            active = self._ensure_workbench().active_session()
+            self._warm_workspace_worker(active.workspace if active is not None else self.client.workspace)
+            self.app.request_layout()
+            self.app.focus(sidebar)
+            self.app.invalidate()
+            return
+        self._sidebar_visible = False
+        self._clear_sidebar_pointer_ui()
+        self.app.request_layout()
+        self.app.focus(self.composer)
+        self.app.invalidate()
+
+    def _workbench_toggle_collapse(self, workspace: Path) -> None:
+        workbench = self._ensure_workbench()
+        if (entry := workbench.workspaces.get(workspace)) is not None:
+            entry.collapsed = not entry.collapsed
+            self._save_workbench()
+            self._invalidate_workbench()
+
+    def _workbench_collapse_all(self) -> None:
+        workbench = self._ensure_workbench()
+        any_expanded = any(not entry.collapsed for entry in workbench.workspaces.values())
+        target_collapsed = True if any_expanded else False
+        changed = False
+        for entry in workbench.workspaces.values():
+            if entry.collapsed != target_collapsed:
+                entry.collapsed = target_collapsed
+                changed = True
+        if changed:
+            self._save_workbench()
+        self._invalidate_workbench()
+
+    def _workbench_toggle_show_all(self, workspace: Path) -> None:
+        workbench = self._ensure_workbench()
+        workbench.expand_workspace_history(workspace)
+        entry = workbench.workspaces.get(workspace)
+        _, hidden = workbench.visible_sessions(workspace)
+        if entry is not None and entry.has_more_on_disk and hidden == 0:
+            self._load_more_workspace_sessions(workspace)
+        self._invalidate_workbench()
+
+    def _load_more_workspace_sessions(self, workspace: Path) -> None:
+        workbench = self._ensure_workbench()
+        from ..agent.workbench import HISTORY_PAGE_STEP, MAX_DISCOVERED_SESSIONS_PER_WORKSPACE, normalize_workspace
+
+        norm_ws = normalize_workspace(workspace)
+        prev_limit = self._workbench_loaded_limits.get(
+            norm_ws, max(MAX_DISCOVERED_SESSIONS_PER_WORKSPACE, len(workbench.sessions_in(norm_ws)))
+        )
+        target_limit = prev_limit + HISTORY_PAGE_STEP * 2
+        self._workbench_loaded_limits[norm_ws] = target_limit
+
+        async def _load() -> None:
+            from ..agent.workbench import TuiSessionState, discover_workspace_sessions
+
+            items, more = await asyncio.to_thread(
+                discover_workspace_sessions, workspace, store=self._workbench_store(), limit=target_limit
+            )
+            entry = workbench.workspaces.get(workspace)
+            if entry is not None:
+                entry.has_more_on_disk = more
+            for item in items:
+                if item.key in workbench.sessions or item.key in workbench.hidden_keys:
+                    continue
+                workbench.add_session(
+                    TuiSessionState(
+                        key=item.key,
+                        workspace=item.workspace,
+                        runtime_kind=item.runtime_kind,
+                        session_id=item.session_id,
+                        harness_id=item.harness_id,
+                        model=item.model,
+                        effort=item.effort,
+                        title=item.title,
+                        status="unloaded",
+                        last_activity_at=item.updated_at,
+                    )
+                )
+            self._invalidate_workbench()
+
+        try:
+            asyncio.get_running_loop().create_task(_load())
+        except RuntimeError:
+            pass
+
+    def _workbench_collapse_history(self, workspace: Path) -> None:
+        workbench = self._ensure_workbench()
+        workbench.collapse_workspace_history(workspace)
+        self._save_workbench()
+        self._invalidate_workbench()
+
+    def _workbench_toggle_pin_workspace(self, workspace: Path) -> None:
+        workbench = self._ensure_workbench()
+        if (entry := workbench.workspaces.get(workspace)) is not None:
+            entry.pinned = not entry.pinned
+            self._save_workbench()
+            self._invalidate_workbench()
+
+    def _workbench_toggle_pin_session(self, session_key: str) -> None:
+        workbench = self._ensure_workbench()
+        if (session := workbench.sessions.get(session_key)) is not None:
+            session.pinned = not session.pinned
+            if session.pinned:
+                workbench.pinned_session_keys.add(session_key)
+            else:
+                workbench.pinned_session_keys.discard(session_key)
+            self._save_workbench()
+            self._invalidate_workbench()
+
+    def _workbench_prompt_add_workspace(self) -> None:
+        def _add(raw: str) -> str | None:
+            candidate = raw.strip()
+            if not candidate:
+                return "Enter a workspace directory path."
+            path = Path(candidate).expanduser()
+            if not path.is_dir():
+                return f"Not a directory: {candidate}"
+            self.close_page()
+            workbench = self._ensure_workbench()
+            workbench.ensure_workspace(path, added_at=time(), pinned=True)
+            self._warm_workspace_worker(path)
+            self._save_workbench()
+            self._invalidate_workbench()
+            return None
+
+        page = InputPage(
+            "Add workspace directory",
+            placeholder="/path/to/project",
+            on_submit=_add,
+            on_cancel=self.close_page,
+        )
+        self.app.push_screen(Screen(bottom_panel(page, rows=8), name=PAGE_SCREEN, modal=True))
+
+    def _workbench_new_session(self, workspace: Path | None = None) -> None:
+        """Open a fresh draft session in ``workspace`` (inheriting default harness/model)."""
+        workbench = self._ensure_workbench()
+        active = workbench.active_session()
+        target_ws = workspace or (active.workspace if active is not None else self.client.workspace)
+        norm_ws = target_ws.expanduser().resolve()
+        entry = workbench.ensure_workspace(norm_ws, added_at=time())
+        entry.collapsed = False
+
+        from ..agent.workbench import TuiSessionState
+
+        self._workbench_draft_seq += 1
+        key = f"draft:{self._workbench_draft_seq}"
+        harness = entry.default_harness
+        runtime_kind = "external" if harness else "native"
+        model = entry.default_model or (self.model.name if (not harness and self.model is not None) else None)
+        transcript = self._new_secondary_transcript()
+        transcript.welcome(WELCOME)
+        session = TuiSessionState(
+            key=key,
+            workspace=norm_ws,
+            runtime_kind=runtime_kind,  # type: ignore[arg-type]
+            harness_id=harness,
+            model=model,
+            title="New session",
+            transcript=transcript,
+            status="idle",
+            last_activity_at=time(),
+        )
+        workbench.add_session(session)
+        if runtime_kind == "native":
+            self._warm_workspace_worker(norm_ws)
+        self._save_workbench()
+        self._switch_active_view(session)
+        self._focus_composer()
+
+    def _save_current_view_state(self) -> None:
+        workbench = self._workbench
+        if workbench is None:
+            return
+        current = workbench.active_session()
+        if current is None:
+            return
+        current.draft = self.composer.text
+        current.draft_images = dict(self.composer.images)
+        current.draft_pastes = dict(self.composer.pastes)
+        current.follow_ups = self._follow_ups
+        current.follow_up_selected = self._follow_up_selected
+        current.follow_ups_held = self._follow_ups_held
+        current.editing_slot = self._editing_slot
+        current.steering = self._steering
+        current.steering_meta = self._steering_meta
+        current.steering_sent = self._steering_sent
+        current.side_answer = self.side_answer_panel.answer
+        current.scroll_top = self.view.top
+        current.follow_tail = self.view.follow_tail
+        current.title = self._session_title or current.title
+        if current.is_primary_local:
+            current.usage = self._usage
+
+    def _switch_active_view(self, target: TuiSessionState) -> None:
+        self._workbench_activate_seq += 1
+        workbench = self._ensure_workbench()
+        self._save_current_view_state()
+        workbench.activate_session(target.key)
+        self._transcript = target.transcript
+        self.view.set_transcript(target.transcript)
+        self.view.follow_tail = target.follow_tail
+        if not target.follow_tail:
+            self.view.scroll_to(target.scroll_top)
+        else:
+            self.view.scroll_end()
+        self.composer.clear()
+        if target.draft:
+            self.composer.set_text(target.draft)
+        if target.draft_images:
+            self.composer.images.update(target.draft_images)
+        if target.draft_pastes:
+            self.composer.pastes.update(target.draft_pastes)
+        self.composer.locked = self.client.session.locked if target.is_primary_local else target.locked
+        self._session_title = target.title
+        self._usage = target.usage
+        self.panel.set_tasks(target.tasks)
+        self._busy = self._primary_running if target.is_primary_local else target.is_working
+        self._follow_ups = target.follow_ups
+        self._follow_up_selected = target.follow_up_selected
+        self._follow_ups_held = target.follow_ups_held
+        self._editing_slot = target.editing_slot
+        self._steering = target.steering
+        self._steering_meta = target.steering_meta
+        self._steering_sent = target.steering_sent
+        self.follow_ups.set_messages(
+            [item.text for item in self._follow_ups],
+            self._follow_up_selected,
+            held=not self._busy,
+        )
+        self.steering.set_messages(self._steering)
+        self.side_answer_panel.set_answer(target.side_answer)
+        self._activity = Activity.RUNNING if self._busy else Activity.READY
+        self.app.scheduler.animate("activity", active=self._busy)
+        self.composer._hits = None
+        self._refresh_completions()
+        self.app.request_layout()
+        self._invalidate_workbench()
+
+        if target.pending_approval is not None:
+            if target.pending_approval.native_event is not None:
+                event = target.pending_approval.native_event
+                target.pending_approval = None
+                target.status = "working" if self._primary_running else "idle"
+                self._approval_requested(event)
+            else:
+                self._present_pending_approval(target.pending_approval)
+        elif target.pending_question is not None:
+            if target.pending_question.native_event is not None:
+                q_event = target.pending_question.native_event
+                target.pending_question = None
+                target.status = "working" if self._primary_running else "idle"
+                self._ask_requested(q_event)
+            else:
+                self._present_pending_question(target.pending_question)
+        elif target.is_primary_local and not self._primary_running:
+            self._start_next_command()
+
+    def _park_primary_approval(self, event: ApprovalRequested) -> None:
+        workbench = self._ensure_workbench()
+        if self._primary_session_key is None:
+            return
+        session = workbench.sessions.get(self._primary_session_key)
+        if session is None:
+            return
+        from ..agent.session_driver import PendingApproval
+
+        session.pending_approval = PendingApproval(
+            session_key=session.key,
+            call_id=event.call_id,
+            command=event.command,
+            work_dir=event.work_dir,
+            remember_supported=event.remember_supported,
+            kind="native",
+            native_event=event,
+        )
+        session.status = "waiting_approval"
+        session.attention_since = time()
+        session.last_activity_at = session.attention_since
+        self.flash(f"Approval needed in {session.title} (Ctrl+X ! to jump)", level="info")
+        self._invalidate_workbench()
+
+    def _park_primary_question(self, event: QuestionAsked) -> None:
+        workbench = self._ensure_workbench()
+        if self._primary_session_key is None:
+            return
+        session = workbench.sessions.get(self._primary_session_key)
+        if session is None:
+            return
+        from ..agent.session_driver import PendingQuestion
+
+        session.pending_question = PendingQuestion(
+            session_key=session.key,
+            call_id=event.call_id,
+            question=event.question,
+            options=event.options,
+            allow_multiple=event.allow_multiple,
+            kind="native",
+            native_event=event,
+        )
+        session.status = "waiting_question"
+        session.attention_since = time()
+        session.last_activity_at = session.attention_since
+        self.flash(f"Question waiting in {session.title} (Ctrl+X ! to jump)", level="info")
+        self._invalidate_workbench()
+
+    def _request_activate(self, session_key: str) -> None:
+        asyncio.ensure_future(self._workbench_activate(session_key))
+
+    async def _workbench_activate(self, session_key: str) -> None:
+        workbench = self._ensure_workbench()
+        target = workbench.sessions.get(session_key)
+        if target is None:
+            return
+        self._workbench_activate_seq += 1
+        seq = self._workbench_activate_seq
+        if target.status == "unloaded":
+            await self._load_unloaded_session(target)
+        elif not target.is_primary_local and target.runtime_kind == "native":
+            try:
+                await self._sync_secondary_lock(target)
+            except Exception as error:  # noqa: BLE001 - surface worker error cleanly inside session
+                self.flash(f"Could not inspect session lock: {describe_error(error)}", level="error")
+        if seq != self._workbench_activate_seq or workbench.sessions.get(session_key) is not target:
+            return
+        self._switch_active_view(target)
+        if self.app.screens.top is self.app.screens.base:
+            self._focus_composer()
+
+    async def _sync_secondary_lock(self, session: TuiSessionState) -> None:
+        """Check or claim the OS lock for a non-primary native session when viewing/opening it."""
+        if session.is_primary_local or session.runtime_kind != "native" or not session.session_id:
+            session.locked = False
+            return
+        if session.is_working or session.is_attention:
+            session.locked = False
+            return
+        was_locked = session.locked
+        worker = self._worker_pool.get(session.workspace) if self._worker_pool is not None else None
+        if worker is not None and getattr(worker, "usable", True):
+            current_fn = getattr(worker, "current_session", None)
+            if callable(current_fn):
+                info = await current_fn(session.session_id)
+            else:
+                query = urlencode({"session_id": session.session_id})
+                reply = await worker.request("GET", f"/sessions/current?{query}")
+                info = reply.body if isinstance(reply.body, dict) else {}
+            session.locked = bool(info.get("locked", False))
+        else:
+            from ..agent.workbench import is_native_session_locked
+
+            session.locked = await asyncio.to_thread(
+                is_native_session_locked, session.workspace, session.session_id, store=self._workbench_store()
+            )
+        if session.locked and not was_locked:
+            chord = format_keybind(self._keybinds.get("workbench_chord", "ctrl_x"))
+            hint = f"{chord} n" if chord != "(unbound)" else "/new"
+            session.transcript.notice(
+                "This session is open in another ZettCode process, so it is read-only here. "
+                f"Press Enter on the empty prompt to retry, or {hint} for a new session."
+            )
+
+    def _retry_secondary_lock(self) -> bool:
+        """Attempt to claim the lock for the currently active locked secondary session."""
+        workbench = self._workbench
+        if workbench is None:
+            return False
+        session = workbench.active_session()
+        if session is None or session.is_primary_local or not session.locked:
+            return False
+
+        async def _retry() -> None:
+            was_locked = session.locked
+            try:
+                await self._sync_secondary_lock(session)
+                if not session.locked and session.session_id:
+                    from ..agent.workbench import load_native_session_transcript
+
+                    max_entries = getattr(getattr(self.agent.runtime, "config", None), "transcript_max_entries", None)
+                    session.transcript = await asyncio.to_thread(
+                        load_native_session_transcript,
+                        session.workspace,
+                        session.session_id,
+                        store=self._workbench_store(),
+                        presenters=self._primary_transcript.presenters,
+                        max_entries=max_entries if isinstance(max_entries, int) else None,
+                    )
+                    if session.driver is not None and hasattr(session.driver, "transcript"):
+                        session.driver.transcript = session.transcript
+                    session.transcript.notice("The other process has let go of this session; it is yours now.")
+                    if workbench.active_session_key == session.key:
+                        self._switch_active_view(session)
+                elif was_locked:
+                    self.flash("still open in another ZettCode process", level="error")
+            except Exception as error:  # noqa: BLE001 - surface retake error cleanly
+                self.flash(f"Could not retake session lock: {describe_error(error)}", level="error")
+            self._invalidate_workbench()
+
+        asyncio.ensure_future(_retry())
+        return True
+
+    async def _load_unloaded_session(self, session: TuiSessionState) -> None:
+        if session.session_id is None:
+            session.status = "idle"
+            return
+        try:
+            if session.runtime_kind == "external" and session.harness_id is not None:
+                from zettcode.sdk.external_session import ForegroundSession
+
+                from ..agent.conversation.external_replay import replay_external
+
+                fg = await asyncio.to_thread(ForegroundSession.read, session.workspace, session.session_id)
+                page = await asyncio.to_thread(fg.history, limit=200)
+                transcript = self._new_secondary_transcript()
+                replay_external(transcript, page.events, harness=fg.harness, has_older=page.older is not None)
+                session.transcript = transcript
+                session.driver = self._build_external_driver(session, fg)
+            else:
+                from ..agent.workbench import load_native_session_transcript
+
+                max_entries = getattr(getattr(self.agent.runtime, "config", None), "transcript_max_entries", None)
+                transcript = await asyncio.to_thread(
+                    load_native_session_transcript,
+                    session.workspace,
+                    session.session_id or "",
+                    store=self._workbench_store(),
+                    presenters=self._primary_transcript.presenters,
+                    max_entries=max_entries if isinstance(max_entries, int) else None,
+                )
+                session.transcript = transcript
+                session.usage = Usage()
+                session.driver = self._build_native_driver(session)
+                await self._sync_secondary_lock(session)
+            session.status = "idle"
+        except Exception as error:  # noqa: BLE001 - surface load error cleanly inside session
+            session.transcript = self._new_secondary_transcript()
+            session.transcript.error(f"Could not load session: {describe_error(error)}")
+            session.status = "error"
+
+    def _ensure_sink(self) -> SessionSink:
+        if self._workbench_sink is None:
+            self._workbench_sink = _build_workbench_sink(self)
+        return self._workbench_sink
+
+    def _session_model_info(self, session: TuiSessionState):
+        """Return the configured ``ModelInfo`` for ``session`` (or ``None`` for external/unconfigured)."""
+        if session.runtime_kind == "external":
+            return None
+        if session.model:
+            for item in self.client.models:
+                if item.name == session.model or item.model == session.model:
+                    return item
+        return self.model
+
+    def _active_session_model(self):
+        workbench = self._workbench
+        active = workbench.active_session() if workbench is not None else None
+        if active is None or active.is_primary_local:
+            return self.model
+        return self._session_model_info(active)
+
+    def _build_native_driver(self, session: TuiSessionState):
+        from ..agent.session_driver import NativeServerDriver
+
+        pool = self._ensure_worker_pool()
+        explicit_permission = session.permission
+        return NativeServerDriver(
+            session.key,
+            session.workspace,
+            session.transcript,
+            pool,
+            self._ensure_sink(),
+            session_id=session.session_id,
+            permission=explicit_permission,
+            approvals_mode=(
+                approval_mode_for_permission(explicit_permission) if explicit_permission is not None else None
+            ),
+            model=session.model,
+            effort=session.effort,
+        )
+
+    def _build_external_driver(self, session: TuiSessionState, fg=None):
+        from ..agent.session_driver import ExternalSessionDriver
+
+        return ExternalSessionDriver(
+            session_key=session.key,
+            workspace=session.workspace,
+            harness_id=session.harness_id or "codex",
+            model=session.model or "",
+            transcript=session.transcript,
+            sink=self._ensure_sink(),
+            session=fg,
+        )
+
+    def _workbench_submit(self, value: str, *, command: bool | None = None) -> bool | None:
+        """Handle input submission when viewing a secondary (non-primary) session."""
+        workbench = self._workbench
+        if workbench is None:
+            return None
+        session = workbench.active_session()
+        if session is None or session.is_primary_local:
+            return None
+
+        is_cmd = self._is_command(value) if command is None else command
+        if is_cmd:
+            return self._workbench_run_command(session, value)
+        if not value.strip():
+            return False
+        if session.locked:
+            self.flash("Session is open in another ZettCode process (read-only)", level="error")
+            return False
+        if session.is_working or session.is_attention:
+            return self._send_while_busy(value)
+
+        parts = mention_parts(self.composer.parts(), self.mentions)
+        if session.runtime_kind == "external":
+            if carries_image(parts):
+                self.flash(
+                    f"{session.harness_id or 'External'} sessions take plain text only (no images).", level="error"
+                )
+                return False
+            if not (session.model or "").strip():
+                self.flash("Select a model with /model before starting an external session.", level="error")
+                return False
+        elif carries_image(parts):
+            target_model = self._session_model_info(session)
+            if target_model is not None and not target_model.multimodal:
+                session.transcript.error(f"{target_model.name} does not take images")
+                self.app.invalidate()
+                return False
+        if session.driver is None:
+            if session.runtime_kind == "external":
+                session.driver = self._build_external_driver(session)
+            else:
+                session.driver = self._build_native_driver(session)
+
+        session.status = "starting"
+        session.turn_started_at = time()
+        session.last_activity_at = session.turn_started_at
+        if session.title in ("New session", UNTITLED_SESSION):
+            session.title = terminal_safe(value.strip().splitlines()[0])[:48]
+            self._session_title = session.title
+        self._busy = True
+        self._activity = Activity.RUNNING
+        self.app.scheduler.animate("activity", active=True)
+
+        async def _run() -> None:
+            assert session.driver is not None
+            try:
+                await session.driver.send_prompt(value, parts)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:  # noqa: BLE001 - guarantee UI never stays stuck busy
+                logger.exception("workbench.submit_failed", extra={"session": session.key})
+                session.transcript.error(describe_error(error))
+                self._on_driver_finished(session.key, False, "failed", None)
+
+        session.run_task = asyncio.ensure_future(_run())
+        self._ensure_inbox_watch(session.workspace)
+        self._invalidate_workbench()
+        return True
+
+    def _workbench_submit_secondary_prompt(
+        self,
+        session: TuiSessionState,
+        text: str,
+        parts: Sequence[PromptPart] = (),
+        *,
+        shown: str | None = None,
+        instructions: str | None = None,
+        cache: str | None = None,
+    ) -> bool:
+        """Send a prompt turn on ``session`` (used by turn-producing plugin commands and follow-ups)."""
+        if session.runtime_kind == "external":
+            if carries_image(parts):
+                session.transcript.error(
+                    f"{session.harness_id or 'External'} sessions take plain text only (no images)."
+                )
+                self._invalidate_workbench()
+                return False
+            if not (session.model or "").strip():
+                session.transcript.error("Select a model with /model before starting an external session.")
+                self._invalidate_workbench()
+                return False
+        if session.driver is None:
+            session.driver = (
+                self._build_external_driver(session)
+                if session.runtime_kind == "external"
+                else self._build_native_driver(session)
+            )
+        session.status = "starting"
+        session.turn_started_at = time()
+        session.last_activity_at = session.turn_started_at
+        display = shown or text
+        if session.title in ("New session", UNTITLED_SESSION):
+            session.title = terminal_safe(display.strip().splitlines()[0])[:48]
+            if self._workbench is not None and self._workbench.active_session_key == session.key:
+                self._session_title = session.title
+        if self._workbench is not None and self._workbench.active_session_key == session.key:
+            self._busy = True
+            self._activity = Activity.RUNNING
+            self.app.scheduler.animate("activity", active=True)
+
+        async def _run() -> None:
+            assert session.driver is not None
+            try:
+                await session.driver.send_prompt(text, parts, shown=shown, instructions=instructions, cache=cache)
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:  # noqa: BLE001 - guarantee UI never stays stuck busy
+                logger.exception("workbench.secondary_prompt_failed", extra={"session": session.key})
+                session.transcript.error(describe_error(error))
+                self._on_driver_finished(session.key, False, "failed", None)
+
+        session.run_task = asyncio.ensure_future(_run())
+        self._ensure_inbox_watch(session.workspace)
+        self._invalidate_workbench()
+        return True
+
+    def _workbench_run_command(self, session: TuiSessionState, raw: str) -> bool | None:
+        """Dispatch any slash command in a secondary session through the real command & plugin pipeline.
+
+        TUI commands and third-party plugins run in-process against :class:`SecondaryCommandHost`,
+        fetching and mutating session state over the workspace's stdio JSON-RPC worker while building
+        their own TUI widgets directly.
+        """
+        name, _, arg = raw.strip().partition(" ")
+        name = name.lower()
+        arg = arg.strip()
+
+        # Shell-global commands that act on the terminal UI itself run on the shell directly.
+        if name in _SHELL_GLOBAL_COMMANDS:
+            return None
+
+        # Secondary-session lifecycle commands owned by the workbench rather than the primary engine.
+        if name == "/new":
+            self._workbench_new_session(session.workspace)
+            return True
+        if name == "/harness":
+            from zettcode.sdk.harnesses import external_backends
+
+            head = arg.split()[0].lower() if arg else ""
+            if head == "zettcode" or head in external_backends():
+                if session.session_id is not None or session.is_working:
+                    self.flash("Switch harness only before sending the first prompt in a draft.", level="error")
+                    return False
+                if head == "zettcode":
+                    session.runtime_kind = "native"
+                    session.harness_id = None
+                    session.model = self.model.name if self.model is not None else None
+                    session.driver = None
+                    self.flash("Draft switched to native ZettCode", level="success")
+                else:
+                    backend = external_backends()[head]
+                    session.runtime_kind = "external"
+                    session.harness_id = head
+                    models = backend.descriptor.models
+                    session.model = models[0].id if models else ""
+                    session.driver = None
+                    self.flash(f"Draft switched to {backend.title}", level="success")
+                self._invalidate_workbench()
+                return True
+        if name == "/clear":
+            if session.runtime_kind == "external":
+                title = session.harness_id or "this external harness"
+                session.transcript.error(f"/clear is not available with {title}. Use /new to start a fresh session.")
+                self.app.request_layout()
+                return False
+            if session.is_working or session.is_attention:
+                self.flash("Stop or finish the current turn before /clear.", level="error")
+                return False
+            if session.driver is not None:
+                asyncio.ensure_future(session.driver.close())
+                session.driver = None
+            session.session_id = None
+            session.locked = False
+            self.composer.locked = False
+            if not session.key.startswith("draft:"):
+                self._workbench_draft_seq += 1
+                self._ensure_workbench().rekey_session(session.key, f"draft:{self._workbench_draft_seq}")
+            session.transcript.clear()
+            session.transcript.welcome(WELCOME)
+            self._return_follow_ups_to_draft()
+            self._invalidate_workbench()
+            return True
+        if name == "/export":
+            if session.runtime_kind != "native":
+                self.flash("/export is available for native ZettCode sessions.", level="info")
+                return False
+            if not session.session_id:
+                self.flash("Nothing to export yet — send a message first.", level="info")
+                return False
+            asyncio.ensure_future(self._workbench_export_remote(session, arg))
+            return True
+        if name == "/model" and session.runtime_kind == "external":
+            if session.session_id is not None:
+                self.flash(
+                    "External session model is fixed once started. Use /new to start a fresh session.", level="error"
+                )
+                return False
+            if arg:
+                return self._workbench_set_model(session, arg)
+            return self._workbench_pick_external_model(session)
+
+        command, argument = self._lookup(raw)
+        if command is None:
+            session.transcript.error(f"Unknown command: {name}. Try /help.")
+            self.app.request_layout()
+            return True
+
+        busy = session.is_working or session.is_attention
+        try:
+            policy = command.busy_policy(argument)
+        except Exception as error:  # noqa: BLE001 - report misbehaving plugin busy policy cleanly
+            logger.warning("workbench.command_policy_failed", extra={"command": command.name, "reason": str(error)})
+            session.transcript.error(f"{command.name}: {describe_error(error)}")
+            self.app.request_layout()
+            return False
+        if busy:
+            if policy == "refuse":
+                self.flash(f"{command.name}: wait for the current turn to finish or press Esc to stop it", level="info")
+                return False
+            if policy == "queue":
+                session.queued_commands.append((command, argument, raw))
+                self.flash(f"Queued {command.name} to run after this turn", level="info")
+                return True
+            if policy == "prompt":
+                if command.build_prompt is not None:
+                    return self._send_while_busy(raw, command=True)
+                session.queued_commands.append((command, argument, raw))
+                self.flash(f"Queued {command.name} to run after this turn", level="info")
+                return True
+
+        if session.command_task is not None and not session.command_task.done():
+            self.flash(f"{command.name}: wait for the current command to finish or press Esc to stop it", level="info")
+            return False
+
+        session.command_task = asyncio.ensure_future(self._execute_workbench_command(session, command, argument, raw))
+        return True
+
+    async def _run_remote_plain_command(
+        self, session: TuiSessionState, plain_name: str, argument: str, cmd_host: Any
+    ) -> Any:
+        """Execute a headless ``ctx.commands`` plugin command inside the target workspace worker.
+
+        Returns a :class:`CommandResult` when handled by the worker, or ``None`` if the worker
+        reports ``404`` so the caller can fall back to the local handler.
+        """
+        from zettcode.plugin_api.commands import CommandResult
+
+        from ..agent.worker_pool import StdioServerError
+
+        worker = await self._ensure_worker_pool().acquire(session.workspace)
+        slug = quote(plain_name.lstrip("/"), safe="")
+        payload: dict[str, Any] = {"argument": argument}
+        if session.session_id:
+            payload["session_id"] = session.session_id
+        try:
+            reply = await worker.request("POST", f"/commands/{slug}", payload)
+        except StdioServerError as error:
+            if error.status == 404:
+                return None
+            raise
+        body = reply.body if isinstance(reply.body, dict) else {}
+        prompt_text = str(body.get("prompt") or "")
+        if prompt_text:
+            shown = str(body.get("shown") or "") or None
+            cache = str(body.get("cache") or "") or None
+            started = await cmd_host.prompt(prompt_text, shown=shown, cache=cache)
+            if not started:
+                reason = "session is read-only" if session.locked else "session is busy"
+                raise RuntimeError(f"Could not start {plain_name} ({reason}).")
+        widget = None
+        markdown = str(body.get("markdown") or "")
+        if markdown:
+            from .widgets import DocumentPage
+
+            widget = DocumentPage(markdown, title=plain_name)
+        return CommandResult(
+            message=str(body.get("message") or ""),
+            notification=str(body.get("notification") or ""),
+            widget=widget,
+        )
+
+    async def _execute_workbench_command(self, session: TuiSessionState, command: Any, argument: str, raw: str) -> None:
+        """Run any built-in or plugin command handler against ``SecondaryCommandHost``."""
+        from zettcode.plugin_api.commands import CommandContext
+
+        from .secondary_host import SecondaryCommandHost
+
+        cmd_host = SecondaryCommandHost(self, session)
+        cancelled = False
+        try:
+            if command.name == "/compact":
+                await self._workbench_compact_remote(session)
+                return
+            plain_name = getattr(command.handler, "_plain_command_name", None)
+            result = None
+            if isinstance(plain_name, str) and session.runtime_kind == "native":
+                result = await self._run_remote_plain_command(session, plain_name, argument, cmd_host)
+            if result is None:
+                result = await command.handler(CommandContext(argument=argument, ui=cmd_host, host=cmd_host, draft=raw))
+            if result.run is not None:
+                if result.intro:
+                    self.flash(result.intro)
+                result = await result.run
+        except asyncio.CancelledError:
+            cancelled = True
+            session.transcript.notice("stopped")
+            raise
+        except Exception as error:  # noqa: BLE001 - report any command or plugin failure into the session
+            logger.warning("workbench.command_failed", extra={"command": command.name, "reason": str(error)})
+            session.transcript.error(f"{command.name}: {describe_error(error)}")
+        else:
+            if result.message:
+                session.transcript.markdown(result.message)
+            if result.notification:
+                self.notify(result.notification, level="success")
+            if result.widget is not None:
+                if self._workbench is not None and self._workbench.active_session_key == session.key:
+                    self.app.push_screen(Screen(result.widget, name=PAGE_SCREEN, modal=True))
+            if result.relayout:
+                self.app.request_layout()
+        finally:
+            if session.command_task is asyncio.current_task():
+                session.command_task = None
+            self.app.invalidate()
+            self._invalidate_workbench()
+            if (
+                not cancelled
+                and not session.is_working
+                and not session.is_attention
+                and (session.run_task is None or session.run_task.done())
+            ):
+                self._drain_secondary_after_work(session)
+
+    async def _reload_secondary_native_session(self, session: TuiSessionState) -> None:
+        """Reload a secondary native session's transcript (e.g. after ``/rewind``)."""
+        if not session.session_id:
+            return
+        from ..agent.workbench import load_native_session_transcript
+
+        max_entries = getattr(getattr(self.agent.runtime, "config", None), "transcript_max_entries", None)
+        reloaded: Transcript | None = None
+        try:
+            reloaded = await asyncio.to_thread(
+                load_native_session_transcript,
+                session.workspace,
+                session.session_id,
+                store=self._workbench_store(),
+                presenters=self._primary_transcript.presenters,
+                max_entries=max_entries if isinstance(max_entries, int) else None,
+            )
+        except Exception:  # noqa: BLE001 - fall back to worker history when store file is mocked/remote
+            reloaded = None
+        if reloaded is None or not reloaded.entries:
+            try:
+                worker = await self._ensure_worker_pool().acquire(session.workspace)
+                query = urlencode({"session_id": session.session_id})
+                reply = await worker.request("GET", f"/sessions/current/history?{query}")
+                body = reply.body if isinstance(reply.body, dict) else {}
+                messages = body.get("messages") or []
+                reloaded = self._new_secondary_transcript()
+                for msg in messages:
+                    if not isinstance(msg, dict):
+                        continue
+                    role = msg.get("role")
+                    text = str(msg.get("text", ""))
+                    if role == "user":
+                        reloaded.begin_turn(text)
+                    elif role == "assistant" and text:
+                        reloaded.markdown(text)
+            except Exception as error:  # noqa: BLE001
+                session.transcript.error(f"Could not reload session: {describe_error(error)}")
+                return
+        session.transcript = reloaded
+        if session.driver is not None and hasattr(session.driver, "transcript"):
+            session.driver.transcript = reloaded
+        if self._workbench is not None and self._workbench.active_session_key == session.key:
+            self._switch_active_view(session)
+        self._invalidate_workbench()
+
+    def _workbench_set_model(self, session: TuiSessionState, model_name: str) -> bool:
+        if session.runtime_kind == "external" and session.session_id is not None:
+            self.flash("External session model is fixed once started. Use /clear or /new.", level="error")
+            return False
+        previous = session.model or (self.model.name if self.model is not None else "")
+        session.model = model_name
+        if previous != model_name:
+            session.transcript.model_changed(previous, model_name)
+        if session.session_id is None:
+            session.driver = None
+        elif session.runtime_kind == "native":
+            from ..agent.session_driver import NativeServerDriver
+
+            if isinstance(session.driver, NativeServerDriver):
+                session.driver.model = model_name
+                session.driver._synced_settings = None
+            if self._background_started or self._worker_pool is not None:
+                asyncio.ensure_future(self._workbench_patch_worker_settings(session, model=model_name))
+        self.app.request_layout()
+        self._invalidate_workbench()
+        return True
+
+    def _workbench_set_effort(self, session: TuiSessionState, level: str) -> bool:
+        if session.runtime_kind == "external":
+            self.flash("Reasoning effort is managed by the external harness for this session.", level="info")
+            return False
+        target_model = self._session_model_info(session)
+        efforts = target_model.efforts if target_model is not None else self.client.efforts
+        if target_model is not None and not efforts:
+            self.flash(f"{target_model.name} does not support reasoning effort.", level="error")
+            return False
+        if efforts and level not in efforts:
+            self.flash(f"Unknown effort {level!r}; choose from {', '.join(efforts)}", level="error")
+            return False
+        previous = session.effort or self.client.effort or ""
+        session.effort = level
+        if level != previous:
+            session.transcript.effort_changed(previous, level)
+            self.start_effort_animation(previous, level)
+        if session.runtime_kind == "native":
+            from ..agent.session_driver import NativeServerDriver
+
+            if isinstance(session.driver, NativeServerDriver):
+                session.driver.effort = level
+                session.driver._synced_settings = None
+            if session.session_id and (self._background_started or self._worker_pool is not None):
+                asyncio.ensure_future(self._workbench_patch_worker_settings(session, effort=level))
+        self.app.request_layout()
+        self._invalidate_workbench()
+        return True
+
+    def _workbench_pick_external_model(self, session: TuiSessionState) -> bool:
+        from zettcode.sdk.harnesses import external_backends
+        from zettcode.tui import ListItem, ListPage
+
+        backend = external_backends().get(session.harness_id or "")
+        items = [ListItem(m.id, m.id, "") for m in backend.descriptor.models] if backend is not None else []
+        if not items:
+            self.flash("No models available to select.", level="error")
+            return False
+
+        def _choose(value: object) -> None:
+            self.close_page()
+            if isinstance(value, str):
+                self._workbench_set_model(session, value)
+
+        list_page = ListPage(items, title="Select model", on_select=_choose, on_cancel=self.close_page)
+        self.app.push_screen(Screen(bottom_panel(list_page, rows=12), name=PAGE_SCREEN, modal=True))
+        return True
+
+    async def _workbench_patch_worker_settings(
+        self,
+        session: TuiSessionState,
+        *,
+        model: str | None = None,
+        effort: str | None = None,
+        permission: str | None = None,
+    ) -> None:
+        sid = session.session_id
+        workspace = session.workspace
+        if not sid:
+            return
+        try:
+            worker = await self._ensure_worker_pool().acquire(workspace)
+            if session.session_id != sid:
+                return
+            payload: dict[str, Any] = {"session_id": sid}
+            if model is not None:
+                payload["model"] = model
+            if effort is not None:
+                payload["effort"] = effort
+            if permission is not None:
+                payload["permission"] = permission
+            if len(payload) > 1:
+                await worker.request("PATCH", "/settings", payload)
+        except Exception as error:  # noqa: BLE001 - surface error in flash
+            self.flash(f"Could not update setting: {describe_error(error)}", level="error")
+
+    def _workbench_rename_session(self, session_key: str, new_title: str) -> None:
+        """Rename a session from the sidebar inline editor or ``/title`` and persist it."""
+        workbench = self._ensure_workbench()
+        session = workbench.sessions.get(session_key)
+        if session is None:
+            return
+        cleaned = terminal_safe(new_title.strip())[:64]
+        if not cleaned:
+            return
+        session.title = cleaned
+        if workbench.active_session_key == session.key:
+            self._session_title = cleaned
+        self.flash(f"renamed to {cleaned}", level="info")
+        self._invalidate_workbench()
+        if session.is_primary_local:
+            rename = getattr(self, "rename_session", None)
+            if callable(rename):
+
+                async def _rename_primary() -> None:
+                    try:
+                        await rename(cleaned)
+                    except Exception as error:  # noqa: BLE001 - show inline save failure
+                        self.flash(f"Could not save title: {describe_error(error)}", level="error")
+
+                asyncio.ensure_future(_rename_primary())
+        elif session.runtime_kind == "native" and session.session_id:
+            asyncio.ensure_future(self._workbench_rename_remote(session, cleaned))
+
+    async def _workbench_rename_remote(self, session: TuiSessionState, title: str) -> None:
+        sid = session.session_id
+        workspace = session.workspace
+        if not sid:
+            return
+        try:
+            worker = await self._ensure_worker_pool().acquire(workspace)
+            if session.session_id != sid:
+                return
+            await worker.request("POST", "/sessions/current/rename", {"title": title, "session_id": sid})
+        except Exception as error:  # noqa: BLE001
+            self.flash(f"Could not save title: {describe_error(error)}", level="error")
+
+    async def _workbench_apply_compact_percent(self, session: TuiSessionState, percent: float) -> None:
+        sid = session.session_id
+        workspace = session.workspace
+        if not sid:
+            return
+        try:
+            worker = await self._ensure_worker_pool().acquire(workspace)
+            if session.session_id != sid:
+                return
+            reply = await worker.request("PATCH", "/settings", {"compact_percent": percent, "session_id": sid})
+            body = reply.body if isinstance(reply.body, dict) else {}
+            unsaved = body.get("unsaved")
+            if isinstance(unsaved, str) and unsaved:
+                self.flash(f"Compaction set to {percent:g}% (not saved: {unsaved})", level="info")
+            else:
+                self.flash(f"Compaction threshold set to {percent:g}%", level="success")
+        except Exception as error:  # noqa: BLE001
+            self.flash(f"Could not update compaction point: {describe_error(error)}", level="error")
+
+    async def _workbench_side_question(self, session: TuiSessionState, question: str) -> None:
+        """Stream a ``/btw`` side question into the shared :attr:`side_answer_panel`."""
+        from time import monotonic
+
+        from .widgets.side_answer import SideAnswer
+
+        if not session.session_id:
+            return
+        # Cancel any prior side question on this session (both local task and server-side run).
+        prev = session.side_task
+        if prev is not None and not prev.done() and prev is not asyncio.current_task():
+            prev.cancel()
+            with contextlib.suppress(asyncio.CancelledError, Exception):
+                await asyncio.wait_for(prev, timeout=1.5)
+        answer = SideAnswer(question=question)
+        session.side_answer = answer
+        if self._workbench is not None and self._workbench.active_session_key == session.key:
+            self.side_answer_panel.set_answer(answer)
+
+        def _sync_panel() -> None:
+            if self.side_answer_panel.answer is answer:
+                if self.side_answer_panel.body.markdown.text != answer.body:
+                    self.side_answer_panel.body.set_text(answer.body)
+                self.side_answer_panel.refresh()
+
+        async def _stream_side() -> None:
+            sid = session.session_id or ""
+            try:
+                worker = await self._ensure_worker_pool().acquire(session.workspace)
+                # Closing the stream cancels ONLY this /btw JSON-RPC request id via stdio cancel,
+                # never sending a session-wide /runs/cancel that could kill an active main turn.
+                async with contextlib.aclosing(worker.ask_side_question_stream(question, session_id=sid)) as stream:
+                    async for event_name, payload in stream:
+                        if session.side_answer is not answer:
+                            break
+                        kind = str(payload.get("type", event_name))
+                        if kind == "text_delta":
+                            text = str(payload.get("text", ""))
+                            if text:
+                                answer.body += text
+                                answer.activity = "Writing answer"
+                                _sync_panel()
+                        elif kind in ("tool_started", "server_tool_started"):
+                            call_id = str(payload.get("call_id", ""))
+                            tool_name = str(payload.get("name", "tool"))
+                            answer.tools[call_id] = tool_name
+                            answer.activity = f"Running {tool_name}"
+                            _sync_panel()
+                        elif kind in ("tool_finished", "server_tool_finished"):
+                            call_id = str(payload.get("call_id", ""))
+                            answer.tools.pop(call_id, None)
+                            answer.activity = "Waiting for model"
+                            _sync_panel()
+                        elif kind == "reasoning_started":
+                            answer.activity = "Thinking"
+                            _sync_panel()
+                        elif kind == "reasoning_finished":
+                            answer.activity = "Waiting for model"
+                            _sync_panel()
+                        elif kind == "model_stopped":
+                            answer.state = "stopped"
+                            answer.activity = str(payload.get("message") or payload.get("reason") or "").replace(
+                                "_", " "
+                            )
+                            _sync_panel()
+                        elif event_name == "result":
+                            text = str(payload.get("text", ""))
+                            if text and not answer.body:
+                                answer.body = text
+                            answer.state = "answered"
+                            answer.activity = ""
+                            answer.ended = monotonic()
+                            _sync_panel()
+                        elif event_name == "cancelled":
+                            answer.state = "stopped"
+                            answer.activity = ""
+                            answer.ended = monotonic()
+                            _sync_panel()
+                        elif event_name == "error":
+                            answer.state = "failed"
+                            answer.activity = ""
+                            answer.ended = monotonic()
+                            answer.body = str(payload.get("message", "Side question failed"))
+                            _sync_panel()
+                if answer.ended is None:
+                    answer.state = "answered"
+                    answer.activity = ""
+                    answer.ended = monotonic()
+                    _sync_panel()
+            except asyncio.CancelledError:
+                answer.state = "stopped"
+                answer.activity = ""
+                answer.ended = monotonic()
+                _sync_panel()
+                raise
+            except Exception as error:  # noqa: BLE001
+                answer.state = "failed"
+                answer.activity = ""
+                answer.ended = monotonic()
+                answer.body = describe_error(error)
+                _sync_panel()
+            finally:
+                if session.side_task is asyncio.current_task():
+                    session.side_task = None
+
+        task = asyncio.create_task(_stream_side())
+        session.side_task = task
+        with contextlib.suppress(asyncio.CancelledError):
+            await task
+
+    async def _workbench_export_remote(self, session: TuiSessionState, raw_path: str) -> None:
+        sid = session.session_id
+        workspace = session.workspace
+        if not sid:
+            return
+        try:
+            worker = await self._ensure_worker_pool().acquire(workspace)
+            query = urlencode({"session_id": sid})
+            reply = await worker.request("GET", f"/sessions/current/export?{query}")
+            html = reply.body if isinstance(reply.body, str) else ""
+            if not html:
+                self.flash("Export returned empty output.", level="error")
+                return
+            if raw_path:
+                target = Path(raw_path).expanduser()
+                if not target.is_absolute():
+                    target = workspace / target
+            else:
+                target = workspace / f"zettcode-{sid[:8]}.html"
+            target.parent.mkdir(parents=True, exist_ok=True)
+            await asyncio.to_thread(target.write_text, html, "utf-8")
+            session.transcript.notice(f"Exported conversation to {target}")
+        except Exception as error:  # noqa: BLE001
+            session.transcript.error(f"Could not export session: {describe_error(error)}")
+        self.app.request_layout()
+        self._invalidate_workbench()
+
+    async def _workbench_fork_remote(self, session: TuiSessionState) -> str | None:
+        sid = session.session_id
+        workspace = session.workspace
+        if not sid:
+            return None
+        try:
+            worker = await self._ensure_worker_pool().acquire(workspace)
+            query = urlencode({"session_id": sid})
+            reply = await worker.request("POST", f"/sessions/current/fork?{query}")
+            body = reply.body if isinstance(reply.body, dict) else {}
+            new_id = str(body.get("id", ""))
+            if not new_id:
+                self.flash("Fork failed: server did not return a session id.", level="error")
+                return None
+            from ..agent.workbench import TuiSessionState, native_session_key
+
+            workbench = self._ensure_workbench()
+            fork_key = native_session_key(new_id)
+            title = str(body.get("title") or session.title or UNTITLED_SESSION)
+            forked = TuiSessionState(
+                key=fork_key,
+                workspace=session.workspace,
+                runtime_kind="native",
+                session_id=new_id,
+                model=session.model,
+                effort=session.effort,
+                title=title,
+                status="unloaded",
+                last_activity_at=time(),
+            )
+            workbench.add_session(forked)
+            self._request_activate(fork_key)
+            self.flash(f"Forked into session {new_id[:8]}", level="success")
+            return new_id
+        except Exception as error:  # noqa: BLE001
+            self.flash(f"Could not fork session: {describe_error(error)}", level="error")
+            return None
+
+    def _workbench_continue_remote(self, session: TuiSessionState) -> None:
+        if session.runtime_kind != "native":
+            self.flash("/continue is only supported for native ZettCode sessions.", level="info")
+            return
+        from ..agent.session_driver import NativeServerDriver
+
+        if session.driver is None or not isinstance(session.driver, NativeServerDriver):
+            session.driver = self._build_native_driver(session)
+        driver = session.driver
+        assert isinstance(driver, NativeServerDriver)
+        session.status = "starting"
+        session.turn_started_at = time()
+        session.last_activity_at = session.turn_started_at
+        self._busy = True
+        self._activity = Activity.RUNNING
+        self.app.scheduler.animate("activity", active=True)
+
+        async def _resume() -> None:
+            try:
+                await driver.resume_turn()
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:  # noqa: BLE001
+                session.transcript.error(describe_error(error))
+                self._on_driver_finished(session.key, False, "failed", None)
+
+        session.run_task = asyncio.ensure_future(_resume())
+        self._ensure_inbox_watch(session.workspace)
+        self._invalidate_workbench()
+
+    async def _workbench_compact_remote(self, session: TuiSessionState) -> None:
+        if session.runtime_kind != "native":
+            session.transcript.notice("/compact is available for native ZettCode sessions.")
+            return
+        if session.locked:
+            session.transcript.error("Session is open in another ZettCode process (read-only).")
+            return
+        sid = session.session_id
+        workspace = session.workspace
+        if not sid:
+            session.transcript.notice("Nothing to compact yet.")
+            return
+        session.transcript.start_compaction()
+        session.status = "working"
+        if self._workbench is not None and self._workbench.active_session_key == session.key:
+            self._busy = True
+            self._activity = Activity.RUNNING
+            self._note = "/compact …"
+            self.app.scheduler.animate("activity", active=True)
+        self.app.request_layout()
+        self._invalidate_workbench()
+        completed = False
+        try:
+            await self.wait_for_frame()
+            worker = await self._ensure_worker_pool().acquire(workspace)
+            if (session.model or session.effort or session.permission) and callable(
+                getattr(worker, "patch_settings", None)
+            ):
+                await worker.patch_settings(
+                    session_id=sid,
+                    model=session.model,
+                    effort=session.effort,
+                    permission=session.permission,
+                )
+            query = urlencode({"session_id": sid})
+            reply = await worker.request("POST", f"/sessions/current/compact?{query}", timeout=None)
+            body = reply.body if isinstance(reply.body, dict) else {}
+            if body.get("applied"):
+                summary = str(body.get("summary") or "").strip()
+                if summary:
+                    session.transcript.append_compaction(summary)
+                session.transcript.complete_compaction()
+                session.transcript.notice(
+                    f"Compacted: compressed {body.get('compressed', 0)} messages, kept {body.get('kept', 0)}."
+                )
+            else:
+                session.transcript.complete_compaction()
+                session.transcript.notice(
+                    "Nothing compacted — only turns before the latest turn can be summarized (when the summary is smaller)."
+                )
+            completed = True
+        except asyncio.CancelledError:
+            session.transcript.complete_compaction("Compacting stopped")
+            raise
+        except Exception as error:  # noqa: BLE001
+            session.transcript.complete_compaction()
+            session.transcript.error(f"/compact: {describe_error(error)}")
+        finally:
+            session.status = "idle"
+            if self._workbench is not None and self._workbench.active_session_key == session.key:
+                self._busy = False
+                self._activity = Activity.READY
+                self._note = None
+                self.app.scheduler.animate("activity", active=False)
+            self._settle_session_queues(session, completed=completed, turn=False)
+            self.app.request_layout()
+            self._invalidate_workbench()
+
+    def _steer_secondary_now(self, session: TuiSessionState, item: FollowUp) -> bool:
+        """Queue and send one steering message or prompt command on an active secondary session."""
+        if session.runtime_kind != "native" or session.driver is None:
+            return False
+        if item.command:
+            from zettcode.plugin_api.commands import CommandContext
+
+            from .secondary_host import SecondaryCommandHost
+
+            command, argument = self._lookup(item.text)
+            if command is None or command.build_prompt is None:
+                return False
+            cmd_host = SecondaryCommandHost(self, session)
+            try:
+                built = command.build_prompt(
+                    CommandContext(argument=argument, ui=cmd_host, host=cmd_host, draft=item.text)
+                )
+            except Exception as error:  # noqa: BLE001
+                session.transcript.error(f"{command.name}: {describe_error(error)}")
+                self.app.request_layout()
+                return False
+            if not built.prompt.strip():
+                return False
+            steer_text = built.prompt
+            self._queue_steering(item.text, steer_text, (item.text,), command=True)
+            session.steering_sent = self._steering_sent
+            if built.notification:
+                self.notify(built.notification, level="success")
+            asyncio.ensure_future(self._steer_secondary(session, steer_text, item))
+            return True
+
+        parts = mention_parts(item.parts, self.mentions)
+        if carries_image(parts):
+            chosen_model = self._session_model_info(session)
+            if chosen_model is not None and not chosen_model.multimodal:
+                session.transcript.error(f"{chosen_model.name} does not take images")
+                self.app.invalidate()
+                return False
+        self._queue_steering(item.text, item.text, parts)
+        session.steering_sent = self._steering_sent
+        asyncio.ensure_future(self._steer_secondary(session, item.text, item, parts=parts))
+        return True
+
+    async def _steer_secondary(
+        self,
+        session: TuiSessionState,
+        steer_text: str,
+        item: FollowUp,
+        *,
+        parts: Sequence[PromptPart] = (),
+    ) -> None:
+        adopted: str | None = None
+        if session.driver is not None:
+            try:
+                adopted = await session.driver.steer(steer_text, parts)
+            except Exception as error:  # noqa: BLE001 - fall back to follow-up so the message is never lost
+                logger.warning("workbench.steer_failed", extra={"session": session.key, "reason": str(error)})
+                adopted = None
+        is_active = self._workbench is not None and self._workbench.active_session_key == session.key
+        if adopted is not None:
+            if adopted != steer_text:
+                for idx, (key, meta_item) in enumerate(session.steering_meta):
+                    if key == steer_text and meta_item == item:
+                        session.steering_meta[idx] = (adopted, meta_item)
+                        break
+            return
+        # Steer was rejected or failed: pull it out of steering and queue as a follow-up so it is never lost.
+        removed = False
+        for idx, (key, meta_item) in enumerate(session.steering_meta):
+            if key == steer_text and meta_item == item:
+                del session.steering_meta[idx]
+                if idx < len(session.steering):
+                    del session.steering[idx]
+                removed = True
+                break
+        if not removed:
+            return
+        if is_active:
+            self._steering_sent = max(0, self._steering_sent - 1)
+            session.steering_sent = self._steering_sent
+            self.steering.set_messages(self._steering)
+        else:
+            session.steering_sent = max(0, session.steering_sent - 1)
+        if is_active:
+            session.follow_up_selected = self._follow_up_selected
+            session.editing_slot = self._editing_slot
+        session.follow_ups.insert(0, item)
+        if session.follow_up_selected is not None:
+            session.follow_up_selected += 1
+        if session.editing_slot is not None:
+            session.editing_slot += 1
+        session.transcript.notice("could not steer — queued as a follow-up")
+        if is_active:
+            self._follow_up_selected = session.follow_up_selected
+            self._editing_slot = session.editing_slot
+            self._sync_follow_ups()
+            self.app.request_layout()
+        self._invalidate_workbench()
+
+    def _drop_session_steering(self, session: TuiSessionState, text: str) -> FollowUp | None:
+        """Remove one adopted or interrupted steering message from ``session``."""
+        index: int | None = None
+        for idx, value in enumerate(session.steering):
+            key = session.steering_meta[idx][0] if idx < len(session.steering_meta) else value
+            if key == text or value == text:
+                index = idx
+                break
+        if index is None:
+            return None
+        item = session.steering_meta[index][1] if index < len(session.steering_meta) else None
+        del session.steering[index]
+        if index < len(session.steering_meta):
+            del session.steering_meta[index]
+        if self._workbench is not None and self._workbench.active_session_key == session.key:
+            self.steering.set_messages(self._steering)
+            self.app.request_layout()
+            self.app.invalidate()
+        return item
+
+    def _settle_session_queues(self, session: TuiSessionState, *, completed: bool, turn: bool) -> None:
+        """Settle unread steering and held follow-ups for ``session`` after a turn ends."""
+        from .followups import FollowUp
+
+        is_active = self._workbench is not None and self._workbench.active_session_key == session.key
+        if is_active:
+            session.follow_up_selected = self._follow_up_selected
+            session.follow_ups_held = self._follow_ups_held
+            session.editing_slot = self._editing_slot
+            session.steering_sent = self._steering_sent
+
+        unread = [
+            session.steering_meta[idx][1] if idx < len(session.steering_meta) else FollowUp(value, (value,))
+            for idx, value in enumerate(session.steering)
+        ]
+        session.steering_sent = 0
+        session.steering.clear()
+        session.steering_meta.clear()
+        if completed and turn:
+            session.follow_ups_held = False
+        if completed:
+            if unread:
+                session.follow_ups[:0] = unread
+                if session.follow_up_selected is not None:
+                    session.follow_up_selected += len(unread)
+                if session.editing_slot is not None:
+                    session.editing_slot += len(unread)
+        else:
+            if unread:
+                noun = "steering message was" if len(unread) == 1 else "steering messages were"
+                notice = (
+                    f"{len(unread)} {noun} never read by the agent and "
+                    f"{'is' if len(unread) == 1 else 'are'} back in the draft"
+                )
+                if is_active:
+                    self._return_to_draft([(item.text, item.parts) for item in unread], notice)
+                else:
+                    restored = "\n\n".join(item.text for item in unread)
+                    session.draft = f"{session.draft}\n\n{restored}" if session.draft.strip() else restored
+                    session.transcript.notice(notice)
+            if session.follow_ups:
+                session.follow_ups_held = True
+                held = len(session.follow_ups)
+                noun = "follow-up is" if held == 1 else "follow-ups are"
+                session.transcript.notice(f"{held} {noun} held and will be sent after your next reply completes")
+
+        if is_active:
+            self._follow_up_selected = session.follow_up_selected
+            self._follow_ups_held = session.follow_ups_held
+            self._editing_slot = session.editing_slot
+            self._steering_sent = session.steering_sent
+            self.steering.set_messages(self._steering)
+            self._sync_follow_ups()
+            self.app.request_layout()
+
+    def _attach_inbox_watch(self, workspace: Path, worker: Any) -> None:
+        """Start broker inbox streaming on ``worker`` whenever a workspace worker starts or respawns."""
+        norm = workspace.expanduser().resolve()
+        if self._workbench_inbox_workers.get(norm) is worker:
+            return
+        start_fn = getattr(worker, "start_inbox_watch", None)
+        if not callable(start_fn):
+            return
+        self._workbench_inbox_workers[norm] = worker
+
+        def _on_closed() -> None:
+            if self._workbench_inbox_workers.get(norm) is worker:
+                self._workbench_inbox_workers.pop(norm, None)
+
+        start_fn(
+            lambda sid, msg: self._on_worker_inbox_message(norm, sid, msg),
+            on_closed=_on_closed,
+        )
+
+    def _ensure_inbox_watch(self, workspace: Path) -> None:
+        if self._worker_pool is None:
+            return
+        norm = workspace.expanduser().resolve()
+        worker = self._worker_pool.get(norm)
+        if worker is None:
+            return
+        self._attach_inbox_watch(norm, worker)
+
+    def _on_worker_inbox_message(self, workspace: Path, session_id: str, msg: dict[str, Any]) -> None:
+        del workspace
+        workbench = self._workbench
+        if workbench is None:
+            return
+        from ..agent.session_driver import NativeServerDriver
+        from ..agent.workbench import native_session_key
+
+        key = native_session_key(session_id)
+        session = workbench.sessions.get(key)
+        if session is None or not isinstance(session.driver, NativeServerDriver):
+            return
+        if session.is_working or session.is_attention or (session.run_task is not None and not session.run_task.done()):
+            return
+        msg_id = str(msg.get("id", ""))
+        sender = str(msg.get("sender", "peer"))
+        sender_id = str(msg.get("sender_id", ""))
+        via = str(msg.get("via", "agent"))
+        hops = int(msg.get("hops", 1) or 1)
+        group = str(msg.get("group", ""))
+        text = str(msg.get("text", ""))
+        if not msg_id:
+            return
+        session.status = "starting"
+        session.turn_started_at = time()
+        session.last_activity_at = session.turn_started_at
+        driver = session.driver
+
+        async def _run_msg() -> None:
+            try:
+                await driver.run_broker_message(
+                    msg_id, sender, text, sender_id=sender_id, via=via, hops=hops, group=group
+                )
+            except asyncio.CancelledError:
+                raise
+            except Exception as error:  # noqa: BLE001
+                session.transcript.error(describe_error(error))
+                self._on_driver_finished(session.key, False, "failed", None)
+
+        session.run_task = asyncio.ensure_future(_run_msg())
+        self._invalidate_workbench()
+
+    async def _drain_secondary_inbox(self, session: TuiSessionState) -> None:
+        """Check for any broker messages that arrived while ``session`` was busy."""
+        if (
+            session.runtime_kind != "native"
+            or not session.session_id
+            or session.is_working
+            or session.is_attention
+            or (session.run_task is not None and not session.run_task.done())
+            or self._worker_pool is None
+        ):
+            return
+        worker = self._worker_pool.get(session.workspace)
+        if worker is None:
+            return
+        try:
+            query = urlencode({"session_id": session.session_id})
+            reply = await worker.request("GET", f"/messages?{query}", timeout=5.0)
+        except Exception:  # noqa: BLE001
+            return
+        body = reply.body if isinstance(reply.body, dict) else {}
+        messages = body.get("messages") or []
+        if messages and isinstance(messages[0], dict):
+            self._on_worker_inbox_message(session.workspace, session.session_id, messages[0])
+
+    def _workbench_cancel_active(self) -> bool:
+        """Cancel ONLY the currently visible secondary session; returns ``True`` if handled."""
+        workbench = self._workbench
+        if workbench is None:
+            return False
+        session = workbench.active_session()
+        if session is None or session.is_primary_local:
+            return False
+        if session.side_task is not None and not session.side_task.done():
+            session.side_task.cancel()
+            return True
+        if session.command_task is not None and not session.command_task.done():
+            session.command_task.cancel()
+            return True
+        if session.driver is not None and session.is_working:
+            asyncio.ensure_future(session.driver.cancel())
+            return True
+        if session.is_attention:
+            if session.pending_approval is not None and session.driver is not None:
+                asyncio.ensure_future(session.driver.resolve_approval(session.pending_approval, approve=False))
+            elif session.pending_question is not None and session.driver is not None:
+                asyncio.ensure_future(session.driver.resolve_question(session.pending_question, answer=None))
+            return True
+        return False
+
+    def _workbench_close_session(self, session_key: str) -> None:
+        workbench = self._workbench
+        if workbench is None:
+            return
+        session = workbench.sessions.get(session_key)
+        if session is None:
+            return
+        if session.is_primary_local:
+            self.flash("Cannot close the primary session", level="info")
+            return
+        if session.is_working or session.is_attention:
+            dialog = Dialog(
+                Text(f"Cancel active run and close {session.title!r}?"),
+                title="Close active session",
+                actions=[
+                    DialogAction("Cancel run & close", lambda: self._confirm_close_session(session_key)),
+                    DialogAction("Keep", self.close_page),
+                ],
+                on_cancel=self.close_page,
+            )
+            self.app.push_screen(Screen(dialog, name=PAGE_SCREEN, modal=True))
+            return
+        self._finish_close_session(session_key)
+
+    def _confirm_close_session(self, session_key: str) -> None:
+        self.close_page()
+        self._finish_close_session(session_key)
+
+    def _finish_close_session(self, session_key: str) -> None:
+        workbench = self._workbench
+        if workbench is None:
+            return
+        was_active = workbench.active_session_key == session_key
+        removed = workbench.remove_session(session_key, hide_only=True)
+        if removed is not None:
+
+            async def _cleanup() -> None:
+                if removed.driver is not None:
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(removed.driver.close(), timeout=1.5)
+                for task in (removed.side_task, removed.command_task, removed.run_task):
+                    if task is not None and not task.done():
+                        task.cancel()
+                        with contextlib.suppress(asyncio.CancelledError, asyncio.TimeoutError):
+                            await asyncio.wait_for(task, timeout=1.5)
+
+            asyncio.ensure_future(_cleanup())
+        if was_active and self._primary_session_key is not None:
+            if (primary := workbench.sessions.get(self._primary_session_key)) is not None:
+                self._switch_active_view(primary)
+        self._save_workbench()
+        self._invalidate_workbench()
+
+    def _ordered_visible_sessions(self) -> list[TuiSessionState]:
+        workbench = self._ensure_workbench()
+        ordered: list[TuiSessionState] = []
+        for ws in workbench.ordered_workspaces():
+            if workbench.workspaces[ws].collapsed:
+                continue
+            visible, _ = workbench.visible_sessions(ws)
+            ordered.extend(visible)
+        return ordered
+
+    def _workbench_quick_switch(self, index: int) -> None:
+        """Jump to the Nth (1-based) visible session across workspaces (``Alt+1..9``)."""
+        ordered = self._ordered_visible_sessions()
+        if 0 <= index - 1 < len(ordered):
+            asyncio.ensure_future(self._workbench_activate(ordered[index - 1].key))
+
+    def _workbench_step_session(self, delta: int) -> None:
+        """Cycle active session forward/backward across visible sessions (``Alt+,`` / ``Alt+.``)."""
+        workbench = self._ensure_workbench()
+        ordered = self._ordered_visible_sessions()
+        if not ordered:
+            return
+        current = workbench.active_session_key
+        pos = next((idx for idx, item in enumerate(ordered) if item.key == current), 0)
+        target = ordered[(pos + delta) % len(ordered)]
+        asyncio.ensure_future(self._workbench_activate(target.key))
+
+    def _workbench_jump_attention(self) -> None:
+        """Jump straight to the next background session waiting on approval or unread (``Alt+!``)."""
+        workbench = self._ensure_workbench()
+        target = workbench.next_attention_or_unread()
+        if target is None:
+            self.flash("No background sessions waiting or unread", level="info")
+            return
+        asyncio.ensure_future(self._workbench_activate(target.key))
+
+    def _workbench_quick_palette(self) -> None:
+        """Open fuzzy search over workspaces and sessions, or add a workspace (``Ctrl+K``)."""
+        from zettcode.tui import ListItem, ListPage
+
+        workbench = self._ensure_workbench()
+        labels = workbench.workspace_labels()
+        items: list[ListItem] = []
+        for ws in workbench.ordered_workspaces():
+            ws_label = labels.get(ws, str(ws))
+            for session in workbench.ordered_sessions(ws):
+                tag = f"[{session.harness_id}] " if session.harness_id else ""
+                items.append(ListItem(session.key, f"{ws_label} · {tag}{session.title}", session.status))
+        items.append(ListItem("__add__", "+ Add workspace directory", "Register a new folder in the sidebar"))
+
+        def _choose(value: object) -> None:
+            self.close_page()
+            if value == "__add__":
+                self._workbench_prompt_add_workspace()
+            elif isinstance(value, str):
+                asyncio.ensure_future(self._workbench_activate(value))
+
+        chord = format_keybind(self._keybinds.get("workbench_chord", "ctrl_x"))
+        step_hint = f"{chord} [/] step {SEPARATOR} {chord} n new" if chord != "(unbound)" else "↑↓ select"
+        page = ListPage(
+            items,
+            title="Switch workspace or session",
+            footer=f"enter/click select {SEPARATOR} {step_hint} {SEPARATOR} esc back",
+            on_select=_choose,
+            on_cancel=self.close_page,
+        )
+        self.app.push_screen(Screen(bottom_panel(page, rows=16), name=PAGE_SCREEN, modal=True))
+
+    def _workbench_has_live_runs(self) -> int:
+        count = 1 if self._primary_running else 0
+        if self._workbench is None:
+            return count
+        return sum(
+            1
+            for s in self._workbench.sessions.values()
+            if (s.is_primary_local and self._primary_running)
+            or (not s.is_primary_local and (s.is_working or s.is_attention))
+        )
+
+    def _workbench_confirm_exit(self) -> bool:
+        """Return ``True`` if a confirmation dialog was opened instead of exiting immediately."""
+        if self._workbench_quit_confirming:
+            return False
+        live = self._workbench_has_live_runs()
+        # Single foreground primary session keeps existing instant Ctrl-D behavior unless multiple/bg runs exist.
+        if live == 0 or (self._workbench is None and self._primary_running):
+            return False
+        if live == 1 and self._visible_is_primary() and self._primary_running and self._workbench is None:
+            return False
+        if self._workbench is None:
+            return False
+        bg_or_multi = sum(1 for s in self._workbench.sessions.values() if s.is_working or s.is_attention)
+        if bg_or_multi == 0:
+            return False
+
+        def _proceed() -> None:
+            self._workbench_quit_confirming = True
+            self.close_page()
+            self.app.exit()
+
+        dialog = Dialog(
+            Text(f"{bg_or_multi} active session(s) running. Cancel them and exit?"),
+            title="Exit ZettCode",
+            actions=[DialogAction("Cancel runs & exit", _proceed), DialogAction("Stay", self.close_page)],
+            on_cancel=self.close_page,
+        )
+        self.app.push_screen(Screen(dialog, name=PAGE_SCREEN, modal=True))
+        return True
+
+    def _workbench_badge(self) -> TextLine:
+        """Header status pill summarizing background sessions when multiple exist."""
+        if self._workbench is None:
+            return TextLine(())
+        attn, work, unread = self._workbench.global_summary()
+        if not (attn or work or unread) and len(self._workbench.sessions) <= 1:
+            return TextLine(())
+        theme = self.app.theme
+        spans: list[Span] = []
+        parts: list[tuple[str, str]] = []
+        if attn:
+            parts.append((f"{attn}!", theme.warning))
+        if work:
+            parts.append((f"{work}⚡", theme.accent))
+        if unread:
+            parts.append((f"{unread}●", theme.addition))
+        chord = format_keybind(self._keybinds.get("workbench_chord", "ctrl_x"))
+        focus_key = format_keybind(self._keybinds.get("toggle_sidebar_focus", "backtab"))
+        toggle_key = format_keybind(self._keybinds.get("toggle_sidebar", "ctrl_backslash"))
+        sidebar_key = focus_key if focus_key != "(unbound)" else (toggle_key if toggle_key != "(unbound)" else "")
+        if not parts and not self._sidebar_shown_now():
+            bits = []
+            if sidebar_key:
+                bits.append(f"{sidebar_key} {len(self._workbench.sessions)}s")
+            else:
+                bits.append(f"{len(self._workbench.sessions)}s")
+            if chord != "(unbound)":
+                bits.append(f"{chord} k")
+            return TextLine((Span(" · ".join(bits), Style(foreground=theme.muted)),))
+        for idx, (text, color) in enumerate(parts):
+            if idx:
+                spans.append(Span(" ", Style(foreground=theme.muted)))
+            spans.append(Span(text, Style(foreground=color, bold=True)))
+        if (attn or unread) and chord != "(unbound)":
+            spans.append(Span(f" {chord} !", Style(foreground=theme.muted)))
+        if not self._sidebar_shown_now() and sidebar_key:
+            spans.append(Span(f" {SEPARATOR} {sidebar_key}", Style(foreground=theme.muted)))
+        return TextLine(tuple(spans))
+
+    def _present_pending_approval(self, pending: PendingApproval) -> None:
+        workbench = self._workbench
+        if workbench is None:
+            return
+        session = workbench.sessions.get(pending.session_key)
+        if session is None or session.driver is None:
+            return
+
+        if (
+            pending.kind == "external"
+            and pending.external_request is not None
+            and pending.external_capability is not None
+        ):
+            from .widgets.harness_approval_page import HarnessApprovalPage, painted_over
+
+            tui = self.app
+            codex = pending.harness_id == "codex"
+            answered = False
+
+            def _external_answer(decision: ApprovalDecision) -> None:
+                nonlocal answered
+                if answered:
+                    return
+                answered = True
+                self.close_page()
+                asyncio.ensure_future(
+                    session.driver.resolve_approval(  # type: ignore[union-attr]
+                        pending, approve=(decision is not ApprovalDecision.DENY), decision=decision
+                    )
+                )
+
+            page = HarnessApprovalPage(
+                pending.harness_id or "external",
+                pending.external_request,
+                pending.external_capability,
+                on_answer=_external_answer,
+                formatted_details=codex,
+                occluded=lambda: painted_over(tui.screens, screen, page.rect),
+            )
+            screen = Screen(page.panel(), name=PAGE_SCREEN, modal=True)
+            self.app.push_screen(screen)
+            return
+
+        def _choose(choice: ApprovalChoice) -> None:
+            self.close_page()
+            approve = choice is not ApprovalChoice.ABORT
+            remember = choice is ApprovalChoice.ALWAYS
+            if choice is ApprovalChoice.RUN_SAFE:
+                from .secondary_host import SecondaryCommandHost
+
+                with contextlib.suppress(Exception):
+                    SecondaryCommandHost(self, session).change_permission("safe")
+            elif choice is ApprovalChoice.RUN_AUTO:
+                from .secondary_host import SecondaryCommandHost
+
+                with contextlib.suppress(Exception):
+                    SecondaryCommandHost(self, session).change_permission("full")
+            decision = (
+                ApprovalDecision.DENY
+                if choice is ApprovalChoice.ABORT
+                else (ApprovalDecision.FULL if choice is ApprovalChoice.ALWAYS else ApprovalDecision.ALLOW_ONCE)
+            )
+            asyncio.ensure_future(
+                session.driver.resolve_approval(pending, approve=approve, remember=remember, decision=decision)  # type: ignore[union-attr]
+            )
+
+        native_page = ApprovalPage(
+            pending.command,
+            on_choice=_choose,
+            remember_supported=pending.remember_supported,
+            permission=session.permission or session.effective_permission or "ask",
+            work_dir=pending.work_dir,
+        )
+        self.app.push_screen(Screen(bottom_panel(native_page, rows=APPROVAL_ROWS), name=PAGE_SCREEN, modal=True))
+
+    def _present_pending_question(self, pending: PendingQuestion) -> None:
+        workbench = self._workbench
+        if workbench is None:
+            return
+        session = workbench.sessions.get(pending.session_key)
+        if session is None or session.driver is None:
+            return
+
+        if pending.kind == "external" and pending.external_request is not None:
+            asyncio.ensure_future(self._present_external_question_batch(session, pending))
+            return
+
+        def _answer(text: str | None) -> None:
+            self.close_page()
+            asyncio.ensure_future(session.driver.resolve_question(pending, answer=text))  # type: ignore[union-attr]
+
+        sdk_event = pending.as_sdk_event(session.session_id or session.key)
+        page = AskUserPage(sdk_event, on_answer=lambda answer: _answer(answer), on_cancel=lambda: _answer(None))
+        panel = Overlay([OverlaySlot(page, Anchor(horizontal="stretch", vertical="end"))])
+        self.app.push_screen(Screen(panel, name=ASK_SCREEN, modal=True))
+
+    async def _present_external_question_batch(self, session: TuiSessionState, pending: PendingQuestion) -> None:
+        """Present every question of an external harness batch sequentially, preserving option-index answers."""
+        from .widgets.live_question_page import LiveQuestionPage
+
+        request = pending.external_request
+        driver = session.driver
+        if request is None or driver is None:
+            return
+        tui = self.app
+        harness = pending.harness_id or "external"
+
+        def top_interactive() -> Screen:
+            return next(screen for screen in reversed(tui.screens) if screen.interactive)
+
+        async def show(index: int) -> QuestionAnswer | None:
+            question = request.questions[index]
+            answer: asyncio.Future[QuestionAnswer | None] = asyncio.get_running_loop().create_future()
+
+            def respond(value: QuestionAnswer | None) -> None:
+                if not answer.done():
+                    answer.set_result(value)
+
+            labels = tuple(terminal_safe(option.label).replace("\n", "\ufffd") for option in question.options)
+            prompt = [
+                f"{terminal_safe(harness)} \u00b7 Question {index + 1}/{len(request.questions)}",
+                terminal_safe(question.title),
+                terminal_safe(question.text),
+            ]
+            if labels:
+                prompt.extend(("", "Options:"))
+            for number, (label, option) in enumerate(zip(labels, question.options, strict=True), 1):
+                description = terminal_safe(option.description)
+                prompt.append(f"{number}. {label}" + (f" \u2014 {description}" if description else ""))
+            page = LiveQuestionPage(
+                "\n".join(prompt),
+                labels,
+                on_option=lambda option: respond((option,)),
+                on_answer=respond if question.allow_text else None,
+                on_cancel=lambda: respond(None),
+                on_multiple=respond if question.multi_select else None,
+                foreground=True,
+            )
+            screen = Screen(page.panel(), name=PAGE_SCREEN, modal=True)
+            try:
+                tui.push_screen(screen)
+                return await answer
+            finally:
+                answer.cancel()
+                if top_interactive() is screen:
+                    while tui.screens.top is not screen and tui.screens.top.name == TOAST_SCREEN:
+                        tui.pop_screen()
+                    if tui.screens.top is screen:
+                        tui.pop_screen()
+
+        answers: list[QuestionAnswer] = []
+        for index in range(len(request.questions)):
+            if session.pending_question is not pending or self._workbench is None:
+                return
+            if self._workbench.active_session_key != session.key:
+                return
+            if top_interactive() is not tui.screens.base:
+                await driver.resolve_question(pending, external_answers=None, answer=None)
+                return
+            picked = await show(index)
+            if picked is None:
+                await driver.resolve_question(pending, external_answers=None, answer=None)
+                return
+            answers.append(picked)
+        await driver.resolve_question(pending, external_answers=tuple(answers))
+
+    # -- driver sink callbacks ----------------------------------------------
+    def _on_driver_session_bound(self, session_key: str, session_id: str) -> None:
+        if self._workbench is None:
+            return
+        from ..agent.workbench import external_session_key, native_session_key
+
+        sess = self._workbench.sessions.get(session_key)
+        if sess is not None and session_key.startswith("draft:"):
+            if sess.runtime_kind == "native":
+                new_key = native_session_key(session_id)
+            elif sess.harness_id:
+                new_key = external_session_key(sess.harness_id, session_id)
+            else:
+                new_key = ""
+            if new_key:
+                self._workbench.rekey_session(session_key, new_key, session_id=session_id)
+                if sess.driver is not None and hasattr(sess.driver, "session_key"):
+                    sess.driver.session_key = new_key
+            else:
+                self._workbench.rebind_session_id(session_key, session_id)
+        else:
+            self._workbench.rebind_session_id(session_key, session_id)
+        if sess is not None and sess.runtime_kind == "native":
+            self._ensure_inbox_watch(sess.workspace)
+        self._invalidate_workbench()
+
+    def _on_driver_status(self, session_key: str, status: str) -> None:
+        workbench = self._workbench
+        if workbench is None or (session := workbench.sessions.get(session_key)) is None:
+            return
+        session.status = status  # type: ignore[assignment]
+        if session.key == workbench.active_session_key:
+            self._busy = session.is_working
+            self._activity = Activity.RUNNING if self._busy else Activity.READY
+            self.app.scheduler.animate("activity", active=self._busy)
+        any_working = any(s.is_working for s in workbench.sessions.values())
+        self.app.scheduler.animate("workbench", active=any_working)
+        self._invalidate_workbench()
+
+    def _on_driver_approval(self, session_key: str, pending: PendingApproval | None) -> None:
+        workbench = self._workbench
+        if workbench is None or (session := workbench.sessions.get(session_key)) is None:
+            return
+        session.pending_approval = pending
+        if pending is not None:
+            session.status = "waiting_approval"
+            session.attention_since = time()
+            session.last_activity_at = session.attention_since
+            if session.key == workbench.active_session_key:
+                self._present_pending_approval(pending)
+            else:
+                self.flash(f"Approval needed in {session.title} (Ctrl+X ! to jump)", level="info")
+        elif session.status == "waiting_approval":
+            session.status = "working"
+            session.attention_since = None
+        self._invalidate_workbench()
+
+    def _on_driver_question(self, session_key: str, pending: PendingQuestion | None) -> None:
+        workbench = self._workbench
+        if workbench is None or (session := workbench.sessions.get(session_key)) is None:
+            return
+        session.pending_question = pending
+        if pending is not None:
+            session.status = "waiting_question"
+            session.attention_since = time()
+            session.last_activity_at = session.attention_since
+            if session.key == workbench.active_session_key:
+                self._present_pending_question(pending)
+            else:
+                self.flash(f"Question waiting in {session.title} (Ctrl+X ! to jump)", level="info")
+        elif session.status == "waiting_question":
+            session.status = "working"
+            session.attention_since = None
+        self._invalidate_workbench()
+
+    def _on_driver_usage(self, session_key: str, usage: Usage) -> None:
+        workbench = self._workbench
+        if workbench is None or (session := workbench.sessions.get(session_key)) is None:
+            return
+        session.usage = usage
+        if session.key == workbench.active_session_key:
+            self._usage = usage
+            self.app.invalidate()
+
+    def _on_driver_title(self, session_key: str, title: str) -> None:
+        workbench = self._workbench
+        if workbench is None or (session := workbench.sessions.get(session_key)) is None:
+            return
+        session.title = title
+        if session.key == workbench.active_session_key:
+            self._session_title = title
+        self._invalidate_workbench()
+
+    def _on_driver_tasks(self, session_key: str, tasks: tuple[tuple[str, str], ...]) -> None:
+        workbench = self._workbench
+        if workbench is None or (session := workbench.sessions.get(session_key)) is None:
+            return
+        session.tasks = tasks
+        if session.key == workbench.active_session_key:
+            self.panel.set_tasks(tasks)
+            self.app.request_layout()
+
+    def _workbench_turn_parts(self, turn: TurnContext) -> tuple[str, ...]:
+        from .turns import turn_parts
+
+        return turn_parts(self.agent.turn_segments, turn, self.agent.statusline_hidden)
+
+    def _on_driver_steered(self, session_key: str, text: str) -> None:
+        workbench = self._workbench
+        if workbench is None or (session := workbench.sessions.get(session_key)) is None:
+            return
+        self._drop_session_steering(session, text)
+
+    def _on_driver_steering_interrupted(self, session_key: str, text: str) -> None:
+        workbench = self._workbench
+        if workbench is None or (session := workbench.sessions.get(session_key)) is None:
+            return
+        self._drop_session_steering(session, text)
+
+    def _on_driver_permission(self, session_key: str, permission: str) -> None:
+        workbench = self._workbench
+        if workbench is None or (session := workbench.sessions.get(session_key)) is None:
+            return
+        session.effective_permission = permission
+        if session.key == workbench.active_session_key:
+            self.app.invalidate()
+
+    def _on_driver_finished(self, session_key: str, completed: bool, outcome: str, turn: TurnContext | None) -> None:
+        workbench = self._workbench
+        if workbench is None or (session := workbench.sessions.get(session_key)) is None:
+            return
+        session.status = "idle"
+        session.turn_started_at = None
+        session.attention_since = None
+        session.last_activity_at = time()
+        session.outcome = outcome
+        session.last_turn = turn
+        is_active = session.key == workbench.active_session_key
+        if not is_active:
+            session.unread = True
+        else:
+            self._busy = False
+            self._activity = Activity.READY
+            self.app.scheduler.animate("activity", active=False)
+        self._settle_session_queues(session, completed=completed, turn=True)
+        any_working = any(s.is_working for s in workbench.sessions.values())
+        self.app.scheduler.animate("workbench", active=any_working)
+        self._invalidate_workbench()
+        self._drain_secondary_after_work(session)
+
+    def _drain_secondary_after_work(self, session: TuiSessionState) -> None:
+        """Start the next queued command, follow-up, or broker message after ``session`` settles."""
+        if session.command_task is not None and not session.command_task.done():
+            return
+        is_active = self._workbench is not None and self._workbench.active_session_key == session.key
+        if session.queued_commands:
+            next_cmd, next_arg, next_raw = session.queued_commands.pop(0)
+            session.command_task = asyncio.ensure_future(
+                self._execute_workbench_command(session, next_cmd, next_arg, next_raw)
+            )
+        elif session.follow_ups and not session.follow_ups_held:
+            item = session.follow_ups.pop(0)
+            if session.follow_up_selected is not None:
+                session.follow_up_selected = None if session.follow_up_selected == 0 else session.follow_up_selected - 1
+            if session.editing_slot:
+                session.editing_slot -= 1
+            if is_active:
+                self._follow_up_selected = session.follow_up_selected
+                self._editing_slot = session.editing_slot
+                self._sync_follow_ups()
+            if item.command:
+                self._workbench_run_command(session, item.text)
+            else:
+                parts = mention_parts(item.parts, self.mentions)
+                self._workbench_submit_secondary_prompt(session, item.text, parts)
+        elif session.runtime_kind == "native" and session.session_id:
+            asyncio.ensure_future(self._drain_secondary_inbox(session))
+
+    def _on_driver_changed(self, session_key: str) -> None:
+        if self._workbench is not None and self._workbench.active_session_key == session_key:
+            self.app.invalidate()
+
+    async def _stop_workbench(self) -> None:
+        task, self._workbench_discovery_task = self._workbench_discovery_task, None
+        if task is not None and not task.done():
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+        try:
+            if self._workbench is not None:
+                self._save_workbench()
+                for session in list(self._workbench.sessions.values()):
+                    if session.driver is not None:
+                        with contextlib.suppress(Exception):
+                            await asyncio.wait_for(session.driver.close(), timeout=1.5)
+                    for pending_task in (session.side_task, session.command_task, session.run_task):
+                        if pending_task is not None and not pending_task.done():
+                            pending_task.cancel()
+                            with contextlib.suppress(asyncio.CancelledError, asyncio.TimeoutError):
+                                await asyncio.wait_for(pending_task, timeout=1.5)
+        finally:
+            if self._worker_pool is not None:
+                await self._worker_pool.close_all()
+                self._worker_pool = None

@@ -412,6 +412,42 @@ async def test_a_screenless_recap_asks_through_the_model_service(tmp_path):
     assert result.notification == "Recap ready"
 
 
+async def test_recap_command_uses_remote_host_instead_of_primary_llm(tmp_path):
+    """In a secondary workbench session, ``/recap`` summarizes that session rather than the primary one."""
+    from zettcode.engine.plugins.llm import ModelAccess
+    from zettcode.engine.plugins.services import LLM
+
+    primary_calls: list[str] = []
+
+    async def primary_ask(question: str, **options: object) -> str:
+        primary_calls.append(question)
+        return "wrong primary summary"
+
+    access = ModelAccess(())
+    access.bind(primary_ask)
+    config = ZettCodeConfig(workspace=tmp_path, models=(ModelConfig(model="m", token="t"),))
+    link = HostLink()
+    ctx = terminal_context(config, {HOST_LINK: link, LLM: access}, name="recap")
+    plugin = RecapPlugin()
+    plugin.activate(ctx)
+    primary_host = FakeHost(FakeSession("wrong primary"))
+    link.attach(primary_host)  # type: ignore[arg-type]
+
+    remote_session = FakeSession("Refactoring sidebar; next, add tests.")
+    remote_host = FakeHost(remote_session)
+    remote_host.is_remote = True  # type: ignore[attr-defined]
+
+    (command,) = ctx.tui.registered_commands
+    pending = await command.handler(CommandContext(argument="", ui=FakeUi(), host=remote_host))  # type: ignore[arg-type]
+    assert pending.run is not None
+    result = await pending.run
+    assert primary_calls == []
+    assert len(remote_session.asked) == 1
+    assert remote_session.asked[0][0] == PROMPT
+    assert remote_session.asked[0][3] == "recap"
+    assert "Refactoring sidebar" in result.message
+
+
 def test_the_zettcode_range_admits_the_release_the_plugin_runs_on():
     """The plugin installs beside zettcode, so the range it declares has to admit the version in this checkout.
 

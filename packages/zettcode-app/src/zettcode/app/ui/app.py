@@ -11,7 +11,7 @@ import asyncio
 import logging
 from collections.abc import Callable, Sequence
 from contextlib import suppress
-from time import monotonic
+from time import monotonic, time
 from typing import TYPE_CHECKING, Any, cast
 
 from zettcode import logging_setup
@@ -31,6 +31,7 @@ from zettcode.tui import (
     CompletionItem,
     CompletionPopup,
     FocusEvent,
+    HBox,
     Rect,
     RichText,
     Screen,
@@ -91,6 +92,7 @@ from zettcode.sdk.harnesses import external_backends, sanitize_commands
 from zettcode.sdk.relay import incoming_of
 from zettcode.sdk.types import CacheMode, Usage
 from zettcode.wire import HARNESS_CLAUDE_CODE
+from zettcode.wording import UNTITLED_SESSION
 
 if TYPE_CHECKING:
     from zettcode.harness import (
@@ -178,6 +180,7 @@ from .widgets import (
 )
 from .widgets.completer import COMMAND_PREFIX
 from .widgets.side_answer import SideAnswer, SideAnswerPanel
+from .workbench_mixin import WorkbenchMixin
 
 logger = logging.getLogger("zettcode.terminal")
 
@@ -197,6 +200,7 @@ class ZettCodeApp(
     SettingsMixin,
     ConfigMixin,
     UpdateMixin,
+    WorkbenchMixin,
     CommandHost,
 ):
     """Own the application agent, widget tree, keymap, and slash commands."""
@@ -315,6 +319,7 @@ class ZettCodeApp(
             presenters=agent.presenters.with_tool_display(tool_display),
             max_entries=agent.runtime.config.transcript_max_entries,
         )
+        self._init_workbench()
         if agent.runtime.config.tips:
             self._transcript.tip_deck = TipDeck(agent.plugin_tips)
         self._transcript.welcome(WELCOME)
@@ -381,10 +386,8 @@ class ZettCodeApp(
             position=self.agent.runtime.config.pet_position,
             on_moved=self._remember_pet_position,
         )
-        body = VBox(
+        self._main_pane = main_pane = VBox(
             [
-                Slot(self.header, size=1),
-                Slot(Rule(), size=1),
                 Slot(self.view, flex=1),
                 Slot(self.panel, size=lambda width: self.panel.preferred_height()),
                 Slot(self.flash_line, size=1),
@@ -394,6 +397,20 @@ class ZettCodeApp(
                 # The question panel's editor replaces the composer without clearing its draft.
                 Slot(self.composer, size=lambda width: 0 if self._asks else self.composer.preferred_height(width)),
                 Slot(self.side_answer_panel, size=self._side_answer_height),
+            ]
+        )
+        content = HBox(
+            [
+                Slot(self._sidebar_slot, size=self._sidebar_slot_width),
+                Slot(self._sidebar_vrule, size=self._vrule_slot_width),
+                Slot(main_pane, flex=1),
+            ]
+        )
+        body = VBox(
+            [
+                Slot(self.header, size=1),
+                Slot(Rule(), size=1),
+                Slot(content, flex=1),
                 Slot(self.status, size=1),
             ]
         )
@@ -794,6 +811,7 @@ class ZettCodeApp(
             measure.cancel()
             await asyncio.gather(measure, return_exceptions=True)
         await self._stop_turn()
+        await self._stop_workbench()
         if side is not None:
             await asyncio.gather(side, return_exceptions=True)
         warm, self._warm = self._warm, None
@@ -925,7 +943,10 @@ class ZettCodeApp(
             self.app.invalidate()
             return
         answer = SideAnswer(question)
-        self.side_answer_panel.set_answer(answer)
+        if (primary := self._primary_session_state()) is not None:
+            primary.side_answer = answer
+        if self._visible_is_primary():
+            self.side_answer_panel.set_answer(answer)
         self._side_task = asyncio.create_task(self._stream_side_answer(self.client.session, answer))
         self._side_task.add_done_callback(self._side_answer_done)
 
@@ -935,10 +956,16 @@ class ZettCodeApp(
         try:
             async with session.side_stream(answer.question) as run:
                 async for event in run:
-                    if panel.answer is not answer:
+                    primary = self._primary_session_state()
+                    if primary is not None:
+                        if primary.side_answer is not answer:
+                            return
+                    elif panel.answer is not answer:
                         return
                     if isinstance(event, TextDelta):
-                        panel.body.append(event.text)
+                        answer.body += event.text
+                        if panel.answer is answer:
+                            panel.body.append(event.text)
                         answer.activity = "Writing answer"
                     elif isinstance(event, (ToolStarted, ServerToolStarted)):
                         answer.tools[event.call_id] = event.name
@@ -952,11 +979,14 @@ class ZettCodeApp(
                     elif isinstance(event, ModelStopped):
                         stop = event
                     elif isinstance(event, Finished) and event.text and stop is None:
-                        if panel.body.markdown.text != event.text:
-                            panel.body.set_text(event.text)
+                        if answer.body != event.text:
+                            answer.body = event.text
+                            if panel.answer is answer:
+                                panel.body.set_text(event.text)
                     else:
                         continue
-                    panel.refresh()
+                    if panel.answer is answer:
+                        panel.refresh()
         except asyncio.CancelledError:
             answer.state = "stopped"
             answer.activity = ""
@@ -998,11 +1028,10 @@ class ZettCodeApp(
             return 0
         # The box shrinks fixed slots proportionally on overflow. Bound this optional slot first so it cannot
         # crowd out the composer or status row on short terminals.
-        slots = self.root.body.slots
         height = self.root.rect.height
-        other_rows = sum(
-            slot.track().fixed(height, width) for slot in slots if slot.widget is not self.side_answer_panel
-        )
+        outer_slots = [slot for slot in self.root.body.slots if slot.flex == 0]
+        inner_slots = [slot for slot in self._main_pane.slots if slot.widget is not self.side_answer_panel]
+        other_rows = sum(slot.track().fixed(height, width) for slot in (*outer_slots, *inner_slots))
         available = height - other_rows - 1
         return min(preferred, available) if available >= self.side_answer_panel.minimum_visible_height else 0
 
@@ -1012,6 +1041,18 @@ class ZettCodeApp(
     def _clear_side_answer(self) -> asyncio.Task[None] | None:
         # Keep the task reachable until it unwinds, so shutdown can join it and a replacement
         # cannot race the old stream's cleanup.
+        if not self._visible_is_primary() and self._workbench is not None:
+            active = self._workbench.active_session()
+            if active is not None and not active.is_primary_local:
+                active.side_answer = None
+                side_task = active.side_task
+                if side_task is not None and not side_task.done():
+                    side_task.cancel()
+                if self.side_answer_panel.answer is not None:
+                    self.side_answer_panel.set_answer(None)
+                return side_task
+        if (primary := self._primary_session_state()) is not None:
+            primary.side_answer = None
         if self.side_answer_panel.answer is not None:
             self._interrupt_side_question()
             self.side_answer_panel.set_answer(None)
@@ -1112,6 +1153,11 @@ class ZettCodeApp(
                 self.transcript.settle_wait("Continue stopped" if stopped else "Continue failed")
             raise
         self.transcript.notice(info.description)
+        try:
+            if not self._visible_is_primary():
+                self._activity_bg = True  # Keep secondary status clean while primary starts.
+        except Exception:
+            pass
         started = monotonic()
         completed = False
         tally = TurnTally(self.client.usage)
@@ -1304,9 +1350,13 @@ class ZettCodeApp(
         self._sync_messaging()
         self.composer._hits = None
         self._refresh_completions()
+        self._sync_primary_workbench()
 
     def _input_surface(self) -> InputSurface:
         """Return the slash-command and ``@``-mention surface for the active harness."""
+        active = self._workbench.active_session() if self._workbench is not None else None
+        if active is not None and not active.is_primary_local:
+            return self._native_surface
         choice = self._foreground_choice
         if choice is None:
             return self._native_surface
@@ -1472,6 +1522,7 @@ class ZettCodeApp(
         self._sync_messaging()
         self.composer._hits = None
         self._refresh_completions()
+        self._sync_primary_workbench()
 
     def _lookup(self, value: str) -> tuple[Command | None, str]:
         """Split a typed line into the host command it names and its argument.
@@ -1543,6 +1594,8 @@ class ZettCodeApp(
 
     async def _execute_now(self, command: Command, argument: str, *, draft: str) -> None:
         """Await one handler and show what it returned, or why it could not."""
+        target_transcript = self.transcript
+        origin_key = self._workbench.active_session_key if self._workbench is not None else None
         try:
             result = self._harness_model(argument) if command.name == "/model" else None
             if result is None:
@@ -1553,12 +1606,15 @@ class ZettCodeApp(
                 result = await result.run
         except COMMAND_ERRORS as error:
             logger.warning("command.refused", extra={"command": command.name, "reason": str(error)})
-            self.transcript.error(self._refused_line(error))
+            target_transcript.error(self._refused_line(error))
         except Exception as error:  # noqa: BLE001 - a command's bug is reported, never swallowed
             logger.exception("command.failed", extra={"command": command.name})
-            self.transcript.error(f"{command.name}: {describe_error(error)}")
+            target_transcript.error(f"{command.name}: {describe_error(error)}")
         else:
-            self._apply_result(result)
+            still_visible = (
+                origin_key is None or self._workbench is None or self._workbench.active_session_key == origin_key
+            )
+            self._apply_result(result, transcript=target_transcript, show_widget=still_visible)
         self.app.invalidate()
 
     def _queue_command(self, value: str) -> None:
@@ -1581,7 +1637,7 @@ class ZettCodeApp(
         — the runtime counts a request as ended before the shell does — so it is asked again here, where nothing runs
         and :meth:`~zettcode.messaging.inbox.Inbox.start_with` drains what waited.
         """
-        if self._busy:
+        if self._primary_running or not self._visible_is_primary():
             return
         if self._foreground_choice is not None:
             self._start_next_relayed()
@@ -1625,6 +1681,17 @@ class ZettCodeApp(
             # half-installed package is not a thing to hand a prompt to.
             self.flash("updating ZettCode \u2014 this window takes no input until it is done", level="info")
             return False
+        if (handled := self._workbench_submit(value, command=command)) is not None:
+            return handled
+        if command and not self._visible_is_primary():
+            # Shell-global commands (/quit, /keybinds, /theme, /sidebar, /config, /statusline, /pet, /inbox)
+            # must stay available even while a secondary session is busy.
+            chosen, argument = self._lookup(value)
+            if chosen is not None:
+                if chosen.name in ("/quit", "/exit") and self._workbench_confirm_exit():
+                    return True
+                self._run_command_now(chosen, argument, draft=value)
+                return True
         if not self._busy and (self._harness_draft or self._foreground_choice is not None):
             if self._task is not None and not self._task.done() and self._task is not asyncio.current_task():
                 self._refuse_busy()
@@ -1783,7 +1850,8 @@ class ZettCodeApp(
         )
         self._turn_running = True
         self._set_busy(True)
-        self._activity = Activity.RUNNING
+        if self._visible_is_primary():
+            self._activity = Activity.RUNNING
         turn = self._run_foreground(value) if relayed is None else self._run_foreground(value, relayed=relayed)
         self._task = asyncio.create_task(turn)
         self._task.add_done_callback(self._foreground_done)
@@ -1800,9 +1868,11 @@ class ZettCodeApp(
         self._foreground_stop = None
         self._turn_running = False
         self._set_busy(False)
-        self._activity = Activity.READY
+        if self._visible_is_primary():
+            self._activity = Activity.READY
+        self._clear_primary_pending()
         self.app.invalidate()
-        if self._foreground_relay is not None:
+        if self._foreground_relay is not None and self._visible_is_primary():
             self._start_next_relayed()
 
     async def _run_foreground(self, value: str, *, relayed: Relayed | None = None) -> None:
@@ -1825,7 +1895,7 @@ class ZettCodeApp(
         def on_preview(delta: str | None) -> None:
             nonlocal preview
             if preview is not None or delta is not None:
-                preview = self.transcript.preview_answer(preview, delta)
+                preview = self._primary_transcript.preview_answer(preview, delta)
                 self.app.invalidate()
 
         def on_plan(items: tuple[tuple[str, str], ...]) -> None:
@@ -1841,7 +1911,7 @@ class ZettCodeApp(
                 tool_calls += 1
             elif isinstance(event, ToolOutcome) and event.error:
                 failed_tools += 1
-            draw_event(self.transcript, event, harness=choice.harness, on_plan=on_plan)
+            draw_event(self._primary_transcript, event, harness=choice.harness, on_plan=on_plan)
             self.app.invalidate()
 
         messenger: SessionLink | None = None
@@ -1862,10 +1932,10 @@ class ZettCodeApp(
 
         try:
             if relayed is None:
-                self.transcript.user_message(value)
+                self._primary_transcript.user_message(value)
             else:
-                self.transcript.relayed_message(relayed)
-            self.transcript.wait_for_model(choice.title, tips=False)
+                self._primary_transcript.relayed_message(relayed)
+            self._primary_transcript.wait_for_model(choice.title, tips=False)
             session = self._foreground_session
             if session is None:
                 session = ForegroundSession.create(
@@ -1892,7 +1962,7 @@ class ZettCodeApp(
                 # A busy /inbox command may be loading its page off-thread. Do not open a
                 # question underneath a panel that is already on its way.
                 if any(not task.done() for task in self._now_tasks):
-                    self.transcript.notice("External question declined because another panel is opening.")
+                    self._primary_transcript.notice("External question declined because another panel is opening.")
                     self.app.invalidate()
                     return None
                 return await self._foreground_question(
@@ -1969,24 +2039,24 @@ class ZettCodeApp(
             if end.interrupted:
                 outcome = f"{choice.title} stopped"
             elif end.error:
-                self.transcript.error(end.error)
+                self._primary_transcript.error(end.error)
             else:
                 elapsed = monotonic() - started
                 clock = clock_text()
                 outcome = f"Processed for {elapsed_text(elapsed)} {SEPARATOR} {clock}"
-                self.transcript.complete_thinking()
+                self._primary_transcript.complete_thinking()
                 if end.text and not streamed:
-                    self.transcript.append_answer(end.text)
-                if self.transcript.turn_said_nothing():
-                    self.transcript.notice(f"{choice.title} returned no reply.")
-                self.transcript.summarize_changes(self.client.workspace)
+                    self._primary_transcript.append_answer(end.text)
+                if self._primary_transcript.turn_said_nothing():
+                    self._primary_transcript.notice(f"{choice.title} returned no reply.")
+                self._primary_transcript.summarize_changes(self.client.workspace)
                 turn_usage = self._external_turn_usage(before_usage, end.telemetry)
                 turn_summary = TurnContext("Processed", elapsed, clock, turn_usage, tool_calls, failed_tools)
         except asyncio.CancelledError:
             outcome = f"{choice.title} stopped"
         except Exception as error:
             logger.exception("foreground_turn.failed")
-            self.transcript.error(f"{choice.title}: {describe_error(error)}")
+            self._primary_transcript.error(f"{choice.title}: {describe_error(error)}")
             if (
                 fresh_codex_write
                 and relayed is None
@@ -2001,7 +2071,9 @@ class ZettCodeApp(
                 self._foreground_retry_text = value
                 self.composer._hits = None
                 self._refresh_completions()
-                self.transcript.notice("Your prompt is saved. Run /codex read-only, then press Enter to resubmit.")
+                self._primary_transcript.notice(
+                    "Your prompt is saved. Run /codex read-only, then press Enter to resubmit."
+                )
         finally:
             on_preview(None)
             if not observed and session is not None and self._foreground_session is session:
@@ -2012,6 +2084,7 @@ class ZettCodeApp(
                 messenger.answering = None
             self._close_run()
             self._settle_wait(outcome, turn=turn_summary)
+            self._clear_primary_pending()
             self._finish_foreground()
 
     @staticmethod
@@ -2100,7 +2173,7 @@ class ZettCodeApp(
         or it failed — would otherwise keep saying ``Running…`` for the rest of
         the session, with a timer an animation step keeps bringing up.
         """
-        self.transcript.finish_running_rows("Result unavailable (request ended)")
+        self._primary_transcript.finish_running_rows("Result unavailable (request ended)")
 
     def _settle_wait(self, text: str, turn: TurnContext | None = None) -> None:
         """Leave the line a request ended on in the pinned row, or as a notice.
@@ -2117,8 +2190,8 @@ class ZettCodeApp(
                 ``text`` stands when no item is left to say anything.
         """
         parts = turn_parts(self.agent.turn_segments, turn, self.agent.statusline_hidden) if turn else ()
-        if not self.transcript.settle_wait(text, parts):
-            self.transcript.notice(f" {SEPARATOR} ".join(parts) or text)
+        if not self._primary_transcript.settle_wait(text, parts):
+            self._primary_transcript.notice(f" {SEPARATOR} ".join(parts) or text)
 
     def _clear_steering(self) -> None:
         """Drop the queue, for instance when the turn it belonged to ended."""
@@ -2140,6 +2213,10 @@ class ZettCodeApp(
 
     def _drop_steering(self, text: str) -> None:
         """Take one message out of the queue, wherever the agent's name for it puts it."""
+        if not self._visible_is_primary():
+            if (primary := self._primary_session_state()) is not None:
+                self._drop_session_steering(primary, text)
+            return
         index = self._steering_index(text)
         if index is not None:
             del self._steering[index]
@@ -2151,6 +2228,11 @@ class ZettCodeApp(
 
     def _steering_started(self, text: str) -> Relayed | str | None:
         """Drop the adopted message; echo commands as typed, without their expanded prompt."""
+        if not self._visible_is_primary():
+            primary = self._primary_session_state()
+            item = self._drop_session_steering(primary, text) if primary is not None else None
+            relayed = self._adopted_relayed(text)
+            return relayed if relayed is not None else (item.text if item is not None and item.command else None)
         index = self._steering_index(text)
         item = self._steering_meta[index][1] if index is not None and index < len(self._steering_meta) else None
         self._drop_steering(text)
@@ -2230,8 +2312,9 @@ class ZettCodeApp(
         tally = TurnTally(self.client.usage)
         self._turn_running = True
         self._set_busy(True)
-        self._activity = Activity.RUNNING
-        self._note = None
+        if self._visible_is_primary():
+            self._activity = Activity.RUNNING
+            self._note = None
         self.app.invalidate()
         try:
             self._refresh_tasks()
@@ -2258,16 +2341,16 @@ class ZettCodeApp(
                     self.app.invalidate()
             self._turn_answer = run.result.text if run.result is not None else None
         except asyncio.CancelledError:
-            self.transcript.complete_thinking()
-            self.transcript.notice("stopped")
+            self._primary_transcript.complete_thinking()
+            self._primary_transcript.notice("stopped")
         except Exception as error:
             logger.exception("turn.failed", extra={"session": session})
-            self.transcript.complete_thinking()
-            self.transcript.error(failure_line(error))
+            self._primary_transcript.complete_thinking()
+            self._primary_transcript.error(failure_line(error))
         else:
             completed = True
-            if self.transcript.turn_said_nothing():
-                self.transcript.notice(EMPTY_REPLY)
+            if self._primary_transcript.turn_said_nothing():
+                self._primary_transcript.notice(EMPTY_REPLY)
             self._title_session_later(self.client.session.id)
         finally:
             seconds = monotonic() - started
@@ -2286,18 +2369,20 @@ class ZettCodeApp(
             self._close_run()
             # Which files this request changed, said once and only when there are any, above the
             # line that says how long it took.
-            self.transcript.summarize_changes(self.client.workspace)
+            self._primary_transcript.summarize_changes(self.client.workspace)
             self._settle_wait(
                 f"Processed for {took} {SEPARATOR} {clock_text()}",
                 tally.context(self.client.usage, label="Processed", seconds=seconds, clock=clock_text()),
             )
             self._drop_ask()
+            self._clear_primary_pending()
             self._turn_running = False
             self._set_busy(False)
-            self._activity = Activity.READY
-            self._note = None
-            self._refresh_tasks()
-            self.app.invalidate()
+            if self._visible_is_primary():
+                self._activity = Activity.READY
+                self._note = None
+                self._refresh_tasks()
+                self.app.invalidate()
             # After the row the turn ended on is settled, so a plugin that reads the session or asks the model sees
             # the state the reader does.
             self._tell_plugins(self.agent.plugin_turn_end_handlers, completed)
@@ -2336,7 +2421,27 @@ class ZettCodeApp(
         command — `/compact` summarizes for seconds before its row is done — so
         the flag that says "busy" is what holds the animation token.
         """
-        self._busy = busy
+        self._primary_running = busy
+        if self._workbench is not None and self._primary_session_key is not None:
+            if (primary := self._workbench.sessions.get(self._primary_session_key)) is not None:
+                if busy:
+                    now = time()
+                    primary.status = "working"
+                    if primary.turn_started_at is None:
+                        primary.turn_started_at = now
+                    primary.last_activity_at = primary.turn_started_at
+                else:
+                    primary.status = "idle"
+                    primary.turn_started_at = None
+                    primary.last_activity_at = time()
+                    if not self._visible_is_primary():
+                        primary.unread = True
+                any_working = any(s.is_working for s in self._workbench.sessions.values())
+                self.app.scheduler.animate("workbench", active=any_working)
+                self._invalidate_workbench()
+        if self._visible_is_primary():
+            self._busy = busy
+            self.app.scheduler.animate("activity", active=busy)
         self._sync_messaging()
         # The collector runs while there is work and is off while there is none, so an idle shell
         # and the reader's typing are never interrupted by it.
@@ -2344,9 +2449,8 @@ class ZettCodeApp(
             self.collector.work_started()
         else:
             self.collector.work_ended()
-        self.app.scheduler.animate("activity", active=busy)
         self.root.sync_ultra_breathe()
-        if self._follow_ups:
+        if self._visible_is_primary() and self._follow_ups:
             # The list's keys line says what it is waiting for, which is a different thing
             # while a request runs and while none does.
             self._sync_follow_ups()
@@ -2357,17 +2461,26 @@ class ZettCodeApp(
             tasks = self._foreground_tasks
         else:
             tasks = plan_rows(self.client.session.tasks()) if self.native_session_visible else ()
+        if not self._visible_is_primary():
+            if self._workbench is not None and self._primary_session_key is not None:
+                if (primary := self._workbench.sessions.get(self._primary_session_key)) is not None:
+                    primary.tasks = tasks
+            return
         if self.panel.set_tasks(tasks):
             self.app.request_layout()
 
     async def _run_command(self, value: str) -> None:
-        """Execute the matching command's handler and present its result."""
+        """Execute the matching command's handler and present its result on the primary session."""
         command, argument = self._lookup(value)
         # An unknown name still needs one for the status note and the error, and
         # there is no command to borrow it from.
         name = command.name if command is not None else value.partition(" ")[0]
-        self._activity = Activity.RUNNING
-        self._note = f"{name} {ELLIPSIS}"
+        # Bind the primary transcript up front so switching to a secondary session mid-command never
+        # redirects output, errors, or /new clears into the visible secondary view.
+        target_transcript = self._primary_transcript
+        if self._visible_is_primary():
+            self._activity = Activity.RUNNING
+            self._note = f"{name} {ELLIPSIS}"
         # A command may take a while — `/compact` summarizes the conversation —
         # so it holds the same busy flag a turn does: the status glyph spins,
         # another submit is refused, and Ctrl-C cancels what is running.
@@ -2378,7 +2491,7 @@ class ZettCodeApp(
         try:
             previous_session = self.client.session.id
             if command is None:
-                self.transcript.error(f"Unknown command: {name}. Try /help.")
+                target_transcript.error(f"Unknown command: {name}. Try /help.")
                 completed = True
             else:
                 try:
@@ -2395,27 +2508,46 @@ class ZettCodeApp(
                             result = await command.handler(
                                 CommandContext(argument=argument, ui=self, host=self, draft=value)
                             )
-                    result = await self._finish_command(result)
+                    result = await self._finish_command(result, transcript=target_transcript)
                     if name == "/clear" or self.client.session.id != previous_session:
                         await self._stop_side_answer()
                     if name == "/new" and self.client.session.id != previous_session:
                         self._leave_foreground()
                         self._harness_draft = True
-                        self.composer._hits = None
-                        self._refresh_completions()
-                        self.transcript.clear()
-                        self.transcript.welcome(WELCOME)
-                        self.view.scroll_end()
-                        self.view.clear_selection()
-                        self._remember_session_title()
-                        self._sync_lock()
-                        self._usage = self.client.usage
+                        target_transcript.clear()
+                        target_transcript.welcome(WELCOME)
+                        if self._visible_is_primary():
+                            self.composer._hits = None
+                            self._refresh_completions()
+                            self.view.scroll_end()
+                            self.view.clear_selection()
+                            self._remember_session_title()
+                            self._sync_lock()
+                            self._usage = self.client.usage
+                            self._return_follow_ups_to_draft()
+                        elif (primary := self._primary_session_state()) is not None:
+                            primary.follow_tail = True
+                            primary.scroll_top = 0
+                            primary.usage = self.client.usage
+                            primary.locked = self.client.session.locked
+                            primary.title = self.client.session.title or UNTITLED_SESSION
+                            if primary.follow_ups:
+                                texts = [item.text for item in primary.follow_ups]
+                                primary.follow_ups.clear()
+                                primary.follow_up_selected = None
+                                primary.editing_slot = None
+                                restored = "\n\n".join(texts)
+                                primary.draft = f"{primary.draft}\n\n{restored}" if primary.draft.strip() else restored
+                                noun = "held follow-up" if len(texts) == 1 else "held follow-ups"
+                                target_transcript.notice(
+                                    f"{len(texts)} {noun} {'is' if len(texts) == 1 else 'are'} back in the draft"
+                                )
                         self._refresh_tasks()
-                        self._return_follow_ups_to_draft()
+                        self._sync_primary_workbench()
                         self.app.request_layout()
                 except COMMAND_ERRORS as error:
                     logger.warning("command.refused", extra={"command": name, "reason": str(error)})
-                    self.transcript.error(self._refused_line(error))
+                    target_transcript.error(self._refused_line(error))
                     cause = error.__cause__
                     if (
                         name == "/effort"
@@ -2426,26 +2558,27 @@ class ZettCodeApp(
                         and isinstance(cause, HarnessUnavailable)
                         and cause.kind == "permission"
                     ):
-                        self.transcript.notice("To proceed read-only, run /codex read-only and retry /effort.")
+                        target_transcript.notice("To proceed read-only, run /codex read-only and retry /effort.")
                     completed = True
                 except Exception as error:  # noqa: BLE001 - a command's bug must be reported and logged
                     logger.exception("command.failed", extra={"command": name})
-                    self.transcript.error(f"{name}: {describe_error(error)}")
+                    target_transcript.error(f"{name}: {describe_error(error)}")
                 else:
-                    self._apply_result(result)
+                    self._apply_result(result, transcript=target_transcript, show_widget=self._visible_is_primary())
                     completed = True
         finally:
             # A command stopped part-way is stopped like a turn is: what was queued behind
             # it was written for something that did not finish, and goes back to the draft.
             self._settle_queues(completed, turn=False)
             self._set_busy(False)
-            self._activity = Activity.READY
-            self._note = None
+            if self._visible_is_primary():
+                self._activity = Activity.READY
+                self._note = None
             self._command_working = False
             self.app.invalidate()
             # A draft typed while this command worked is what the reader meant instead; it starts before anything
             # that was queued behind the command.
-            if self._next_draft is not None:
+            if self._next_draft is not None and self._visible_is_primary():
                 value, was_command = self._next_draft
                 self._next_draft = None
                 self.submit(value, command=was_command)
@@ -2454,7 +2587,7 @@ class ZettCodeApp(
                 # flag down again, this is where it starts.
                 self._start_next_command()
 
-    async def _finish_command(self, result: CommandResult) -> CommandResult:
+    async def _finish_command(self, result: CommandResult, *, transcript: Transcript | None = None) -> CommandResult:
         """Await the rest of a command that returned work to do, showing what it is doing meanwhile.
 
         A command that takes seconds — a recap asks the model — returns ``run`` instead of awaiting it, so the
@@ -2463,8 +2596,9 @@ class ZettCodeApp(
         """
         if result.run is None:
             return result
+        dest = transcript if transcript is not None else self._primary_transcript
         intro = result.intro or "Working"
-        opened = self.transcript.wait_for_model(intro, tips=False)
+        opened = dest.wait_for_model(intro, tips=False)
         # A command that has handed over work is the one case where the composer is not the reader's to lose: a
         # finished command of milliseconds is not worth cancelling, a recap of twenty seconds is.
         self._command_working = True
@@ -2473,32 +2607,39 @@ class ZettCodeApp(
             done = await result.run
         except asyncio.CancelledError:
             if opened:
-                self.transcript.settle_wait(f"{intro} {SEPARATOR} stopped")
+                dest.settle_wait(f"{intro} {SEPARATOR} stopped")
             raise
         except Exception:
             # The row is what the reader is watching; a failure that leaves it spinning is worse than the failure.
             if opened:
-                self.transcript.settle_wait(f"{intro} {SEPARATOR} failed")
+                dest.settle_wait(f"{intro} {SEPARATOR} failed")
             raise
         else:
             if opened:
-                self.transcript.settle_wait(f"{intro} {SEPARATOR} done")
+                dest.settle_wait(f"{intro} {SEPARATOR} done")
             return done
         finally:
             self._command_working = False
 
-    def _apply_result(self, result: CommandResult) -> None:
+    def _apply_result(
+        self,
+        result: CommandResult,
+        *,
+        transcript: Transcript | None = None,
+        show_widget: bool = True,
+    ) -> None:
         """Show what a command returned: Markdown, a toast, a widget, a re-layout.
 
         The order mirrors how the screen stack paints: transcript content and
         the toast go up first, then the widget is stacked on top of them, and
         the re-layout happens last so it measures what was actually added.
         """
+        dest = transcript if transcript is not None else self.transcript
         if result.message:
-            self.transcript.markdown(result.message)
+            dest.markdown(result.message)
         if result.notification:
             self.notify(result.notification, level="success")
-        if result.widget is not None:
+        if result.widget is not None and show_widget:
             self.app.push_screen(Screen(result.widget, name=PAGE_SCREEN, modal=True))
         if result.relayout:
             self.app.request_layout()

@@ -594,8 +594,9 @@ async def test_the_mood_is_told_in_a_colour_of_the_palette_and_follows_both_pale
 async def test_a_narrow_screen_has_the_list_and_no_stage_and_a_short_one_scrolls_the_list(config_file):  # noqa: F811
     app, harness, _ = shell(width=MIN_WIDTH_FOR_BOX - 1)
     await _type_command(app, harness, "/pet")
-    text = harness.render().text
-    assert "cat" in text and "at work" not in text and "asleep" not in text
+    page = page_of(app)
+    panel_text = "\n".join(harness.render().text.splitlines()[page.rect.y : page.rect.bottom])
+    assert "cat" in panel_text and "at work" not in panel_text and "asleep" not in panel_text
 
     app, harness, _ = shell(height=22)
     await _type_command(app, harness, "/pet")

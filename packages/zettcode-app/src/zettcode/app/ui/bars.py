@@ -45,6 +45,14 @@ class BarsMixin(ShellState):
 
     def _terminal_title(self) -> str:
         """Keep the brand marker, active harness slug, and app name when the active session changes."""
+        active = self._workbench.active_session() if self._workbench is not None else None
+        if active is not None and not active.is_primary_local:
+            brand = (
+                f"{HEADER} zettcode {SEPARATOR} {active.harness_id}"
+                if active.runtime_kind == "external" and active.harness_id
+                else f"{HEADER} zettcode"
+            )
+            return f"{brand} {SEPARATOR} {active.title or UNTITLED_SESSION}"
         brand = (
             f"{HEADER} zettcode {SEPARATOR} {self._foreground_choice.harness}"
             if self._foreground_choice is not None
@@ -134,7 +142,11 @@ class BarsMixin(ShellState):
         return TextLine(tuple(spans))
 
     def _active_effort(self) -> str:
-        """Return the effective effort name for the active conversation (native or foreground harness)."""
+        """Return the effective effort name for the active conversation (native, secondary, or foreground harness)."""
+        wb = getattr(self, "_workbench", None)
+        active = wb.active_session() if wb is not None else None
+        if active is not None and not active.is_primary_local:
+            return active.effort or self.client.effort or ""
         if self._foreground_choice is not None:
             return self._foreground_effort or ""
         return self.client.effort or ""
@@ -182,12 +194,20 @@ class BarsMixin(ShellState):
         return line
 
     def _header_right(self) -> TextLine:
-        """Put the pending inbox hint first so it survives a narrow header."""
+        """Put pending inbox and workbench badges first so they survive a narrow header."""
         line = self._model_header_right()
-        badge = self._inbox_badge()
-        if not badge.spans:
+        parts: list[Span] = []
+        for badge in (self._inbox_badge(), self._workbench_badge()):
+            if badge.spans:
+                if parts:
+                    parts.append(Span(f" {SEPARATOR} "))
+                parts.extend(badge.spans)
+        if not parts:
             return line
-        return TextLine((*badge.spans, Span(f" {SEPARATOR} "), *line.spans)) if line.width else badge
+        if line.width:
+            parts.append(Span(f" {SEPARATOR} "))
+            parts.extend(line.spans)
+        return TextLine(tuple(parts))
 
     def _inbox_badge(self) -> TextLine:
         """One badge shared by the conversation header and the frame above panels."""
@@ -234,8 +254,14 @@ class BarsMixin(ShellState):
             # between, so the segments a plugin registered stand.
             return self._breathe_ultra(self._side("header", "right"))
         if isinstance(gauge, ShimmerFrame):
-            return self._shimmer_row(gauge, model.name)
-        return self._gauge_row(gauge, model.name)
+            wb = getattr(self, "_workbench", None)
+            active = wb.active_session() if wb is not None else None
+            label = (active.model if active is not None and not active.is_primary_local else None) or model.name
+            return self._shimmer_row(gauge, label)
+        wb = getattr(self, "_workbench", None)
+        active = wb.active_session() if wb is not None else None
+        label = (active.model if active is not None and not active.is_primary_local else None) or model.name
+        return self._gauge_row(gauge, label)
 
     def _gauge_row(self, gauge: object, model_name: str) -> TextLine:
         """Render the effort transition gauge beside ``model_name``."""
@@ -484,6 +510,52 @@ class BarsMixin(ShellState):
 
     def _shell_context(self) -> ShellContext:
         """Snapshot what a plugin's segment builder reads, rebuilt for one paint."""
+        active = self._workbench.active_session() if self._workbench is not None else None
+        if active is not None and not active.is_primary_local:
+            harness_id = (active.harness_id or "") if active.runtime_kind == "external" else ""
+            sec_model = (
+                None
+                if harness_id
+                else next(
+                    (m for m in self.client.models if active.model in (m.name, m.model)),
+                    self.model,
+                )
+            )
+            return ShellContext(
+                config=self.agent.runtime.config,
+                session=SessionState(
+                    id=active.session_id or active.key,
+                    title=active.title,
+                    name=active.title or UNTITLED_SESSION,
+                    workspace=active.workspace,
+                    handle="",
+                    harness=harness_id,
+                ),
+                model=ModelState(
+                    config=sec_model,
+                    name=active.model or ("" if self.model is None else self.model.name),
+                    effort=active.effort if active.effort is not None else self.client.effort,
+                    efforts=self.client.efforts,
+                ),
+                activity=ActivityState(
+                    busy=self._busy,
+                    status=self._activity,
+                    note=self._note,
+                    auto_shell=self.client.permission == "full",
+                    permission=self.client.permission,
+                    self_compact=self.client.self_compaction,
+                    usage=active.usage,
+                    tasks=active.tasks,
+                    frame=self.transcript.frame,
+                ),
+                display=DisplayState(
+                    theme=self.app.theme,
+                    width=self.app.width,
+                    height=self.app.height,
+                    screen=self.app.screens.top.name,
+                    scrolled_up=self.view.scrolled_up,
+                ),
+            )
         model = self.model
         choice = self._foreground_choice
         external = self._foreground_usage if choice is not None else None

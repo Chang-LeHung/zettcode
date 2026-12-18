@@ -345,3 +345,28 @@ def test_a_failed_export_keeps_the_panel_open_and_says_why():
     assert log["closed"] == 0 and log["done"] == [] and "Nothing recorded yet." in harness.render().text
     harness.press("down")
     assert page.error == "", "moving the marker clears the message"
+
+
+async def test_two_extensions_in_separate_processes_stay_in_sync(tmp_path):
+    """TUI toggling ``state.json`` and worker appending ``calls.jsonl`` stay visible across processes."""
+    tui_ext = MonitorExtension(tmp_path)
+    worker_ext = MonitorExtension(tmp_path)
+
+    # Both instances prime their caches before any cross-process mutation.
+    assert worker_ext.enabled(SESSION) is False
+    assert tui_ext.count(SESSION) == 0
+
+    # TUI turns recording + images on; worker must observe both without restart.
+    tui_ext.set_enabled(SESSION, True)
+    tui_ext.set_images(SESSION, True)
+    assert worker_ext.enabled(SESSION) is True
+    assert worker_ext.images(SESSION) is True
+
+    # Worker records a model call; TUI must observe the updated live count.
+    await _call(worker_ext)
+    assert tui_ext.count(SESSION) == 1
+    assert len(tui_ext.calls(SESSION)) == 1
+
+    # TUI flips recording off; worker observes the change even on same-length JSON.
+    tui_ext.set_enabled(SESSION, False)
+    assert worker_ext.enabled(SESSION) is False

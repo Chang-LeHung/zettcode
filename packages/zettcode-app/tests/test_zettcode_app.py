@@ -727,20 +727,26 @@ def _offer_update(app: ZettCodeApp, tmp_path: Path, latest: str = "99.0.0") -> P
 
 
 def test_welcome_mark_is_compact_and_readable_in_both_themes():
-    assert len(WELCOME.splitlines()) == 3
+    assert len(WELCOME.splitlines()) == 4
     for theme in (DARK, LIGHT):
         transcript = Transcript()
         transcript.welcome(WELCOME)
         source = TranscriptSource(transcript, theme=theme)
-        title, subtitle, hint = (source.line(index, 80) for index in range(3))
-        assert title.text.index("ZettCode") == subtitle.text.index("Type a task") == hint.text.index("/help")
+        title, tagline, subtitle, hint = (source.line(index, 100) for index in range(4))
+        assert (
+            title.text.index("ZettCode")
+            == tagline.text.index("Finish tasks")
+            == subtitle.text.index("Type a task")
+            == hint.text.index("/help")
+        )
         name = next(span for span in title.spans if span.text == "ZettCode")
         assert name.style.foreground == theme.text and name.style.bold
         assert title.text.endswith(f"ZettCode  v{__version__}")
         assert title.spans[-1].style.foreground == theme.subtle
         assert not title.spans[-1].style.bold
+        assert tagline.spans[-1].style.foreground == theme.text
         assert subtitle.spans[-1].style.foreground == theme.subtle
-        assert hint.text.endswith("/help commands  ·  /resume sessions")
+        assert hint.text.endswith("/help  ·  Shift+Tab sidebar  ·  Ctrl+\\ toggle  ·  Ctrl+X k switch")
 
 
 def test_brand_pixel_map_is_even_height_fixed_width_and_uses_every_palette_colour():
@@ -760,10 +766,10 @@ def test_welcome_labels_fit_narrow_windows(width):
 
     rows = WelcomePresenter().lines(TextEntry(id=0, kind="welcome", text=WELCOME), width, DARK, 0)
     assert all(row.width <= width for row in rows)
-    assert len(rows) == 3
-    if width >= 40:
+    assert len(rows) >= 4
+    if width >= 80:
         assert rows[0].text.startswith("  ◈ ZettCode")
-        assert rows[2].text.endswith("/help commands  ·  /resume sessions")
+        assert rows[-1].text.endswith("/help  ·  Shift+Tab sidebar  ·  Ctrl+\\ toggle  ·  Ctrl+X k switch")
 
 
 def test_brand_half_blocks_preserve_every_pixel_and_transparent_margin():
@@ -4082,7 +4088,7 @@ def test_blank_row_replaces_the_rule_above_completions():
     harness.write("/")
     harness.render()
 
-    spacer = app.root.body.slots[4].widget
+    spacer = app._main_pane.slots[2].widget
     # The row belongs to the shell rather than to a rule: it is the line a copy
     # notice is written on, and blank the rest of the time.
     assert spacer.rect.height == 1
@@ -10756,17 +10762,35 @@ async def test_status_shortcuts_rotate_without_continuous_frames_and_stop_on_clo
         assert wake.is_set() and scheduler.pending and not scheduler.animating
         bottom = harness.render().text.splitlines()[-1].rstrip()
         assert bottom.endswith(expected)
-        assert sum(key in bottom for key in ("PgUp/PgDn", "Ctrl+O", "Ctrl+L", "Ctrl+D", "+↑/↓")) == 1
+        assert (
+            sum(key in bottom for key in ("PgUp/PgDn", "Shift+Tab", "Ctrl+\\", "Ctrl+O", "Ctrl+L", "Ctrl+D", "+↑/↓"))
+            == 1
+        )
         assert "Ctrl+T" not in bottom
 
     try:
-        for expected in ("PgUp/PgDn scroll", "Ctrl+O fold tools", "Ctrl+L redraw", "Ctrl+D exit", "jump to message"):
+        for expected in (
+            "PgUp/PgDn scroll",
+            "Shift+Tab sidebar",
+            "Ctrl+\\ toggle",
+            "Ctrl+O fold tools",
+            "Ctrl+L redraw",
+            "Ctrl+D exit",
+            "jump to message",
+        ):
             next_hint(expected)
             assert app._status_right().width == right_width
             assert app._status_left().text == left
 
         harness.write("draft")
-        for expected in ("Ctrl+O fold tools", "Ctrl+L redraw", "jump to message", "PgUp/PgDn scroll"):
+        for expected in (
+            "Shift+Tab sidebar",
+            "Ctrl+\\ toggle",
+            "Ctrl+O fold tools",
+            "Ctrl+L redraw",
+            "jump to message",
+            "PgUp/PgDn scroll",
+        ):
             next_hint(expected)
     finally:
         timer = root._shortcut_timer
@@ -12070,11 +12094,13 @@ async def test_every_command_the_shell_runs_beside_a_request_is_one_that_cannot_
         "/help",
         "/hub",
         "/inbox",
+        "/keybinds",
         "/model",
         "/permission",
         "/pet",
         "/plugins",
         "/quit",
+        "/sidebar",
         "/statusline",
         "/theme",
         "/title",

@@ -21,6 +21,7 @@ _EXPORTS = {
     "Composer": ".composer",
     "LOCK_CAPTIONS": ".composer",
     "UPDATING_CAPTIONS": ".composer",
+    "ContextPage": ".context_page",
     "DocumentPage": ".document_page",
     "EFFORT_ROWS": ".effort_page",
     "EffortPage": ".effort_page",
@@ -56,6 +57,8 @@ _EXPORTS = {
     "ZettCodeRoot": ".root",
     "bottom_panel": "zettcode.plugin_api.panels",
     "format_ago": ".sessions_page",
+    "KeybindsPage": ".keybinds_page",
+    "keybinds_rows": ".keybinds_page",
     "pet_rows": ".pet_page",
     "statusline_rows": ".statusline_page",
 }
@@ -69,11 +72,13 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers, not the runtime
     from .bash_page import BashPage
     from .completer import CommandCompleter
     from .composer import LOCK_CAPTIONS, UPDATING_CAPTIONS, Composer
+    from .context_page import ContextPage
     from .document_page import DocumentPage
     from .effort_page import EFFORT_ROWS, EffortPage
     from .follow_up import FollowUpQueue
     from .form_page import FORM_CHROME_ROWS, Field, FormPage, form_rows
     from .input_page import INPUT_ROWS, InputPage
+    from .keybinds_page import KeybindsPage, keybinds_rows
     from .model_page import ModelPage
     from .model_settings_page import ModelSettingsPage, model_settings_rows
     from .pet import PetView
@@ -117,6 +122,7 @@ __all__ = [
     "BashPage",
     "CommandCompleter",
     "Composer",
+    "ContextPage",
     "DocumentPage",
     "EFFORT_ROWS",
     "EffortPage",
@@ -127,6 +133,8 @@ __all__ = [
     "form_rows",
     "INPUT_ROWS",
     "InputPage",
+    "KeybindsPage",
+    "keybinds_rows",
     "LATER",
     "LOCK_CAPTIONS",
     "ModelPage",

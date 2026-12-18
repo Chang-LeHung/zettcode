@@ -231,8 +231,8 @@ class RecapPlugin(TuiPlugin):
         if self.due() and (self._timer is None or self._timer.done()):
             self._schedule()
 
-    async def _ask(self) -> str:
-        """Ask the model for the summary through the front end's model service.
+    async def _ask(self, *, host: CommandHost | None = None) -> str:
+        """Ask the model for the summary through the target session's model service.
 
         ``origin="recap"``: the question is the plugin's, not the reader's, so nothing of the exchange is drawn — the
         projector drops it live — and nothing of it comes back when the session is resumed. The one line the reader
@@ -242,32 +242,35 @@ class RecapPlugin(TuiPlugin):
             RuntimeError: The model service is not ready yet.
             Exception: Whatever the ask raised — a run already going, the session locked, the provider failing.
         """
+        if host is not None and getattr(host, "is_remote", False):
+            return await host.client.session.ask(PROMPT, cache="read", timeout=TIMEOUT_SECONDS, origin="recap")
         if self._llm is not None:
             return await self._llm.ask(PROMPT, cache="read", timeout=TIMEOUT_SECONDS, origin="recap")
-        host = self._host()
-        if host is None:
+        target = host or self._host()
+        if target is None:
             raise RuntimeError("The shell is not ready yet")
-        return await host.client.session.ask(PROMPT, cache="read", timeout=TIMEOUT_SECONDS, origin="recap")
+        return await target.client.session.ask(PROMPT, cache="read", timeout=TIMEOUT_SECONDS, origin="recap")
 
-    async def _recap(self, *, cancellable: bool) -> str:
+    async def _recap(self, *, cancellable: bool, host: CommandHost | None = None) -> str:
         """Ask for the summary and return it, saying nothing itself.
 
         Args:
             cancellable: Whether a new turn may stop it. True for the recap nobody asked for, which would be news
                 about a conversation that has moved on; false for ``/recap``, which was asked for and is answered
                 whatever the conversation does next.
+            host: Optional session-scoped command host (e.g. a secondary workbench session).
 
         Raises:
             Exception: What the session's ``ask`` raised — refused because a run is going, the session locked by
                 another process, the provider failing — for a caller with a reader to tell.
         """
-        if self._llm is None and self._host() is None:
+        if self._llm is None and (host or self._host()) is None:
             return ""
         asking = asyncio.current_task() if cancellable else None
         if cancellable:
             self._asking = asking
         try:
-            answer = await self._ask()
+            answer = await self._ask(host=host)
         finally:
             if cancellable and self._asking is asking:
                 self._asking = None
@@ -282,14 +285,15 @@ class RecapPlugin(TuiPlugin):
         The answer takes a model call, so the handler hands the waiting to the shell: the pinned row says what is
         happening, and the reader can stop it while it works.
         """
-        if self._host() is None:
+        host = context.host or self._host()
+        if host is None:
             raise ValueError("The shell is not ready yet; try again in a moment")
-        return CommandResult(intro=f"{PREFIX} {ELLIPSIS} writing", run=self._write())
+        return CommandResult(intro=f"{PREFIX} {ELLIPSIS} writing", run=self._write(host=host))
 
-    async def _write(self) -> CommandResult:
+    async def _write(self, *, host: CommandHost | None = None) -> CommandResult:
         """Ask for the summary and answer with it, as the rest of ``/recap``."""
         try:
-            text = await self._recap(cancellable=False)
+            text = await self._recap(cancellable=False, host=host)
         except asyncio.CancelledError:
             raise
         except Exception as error:

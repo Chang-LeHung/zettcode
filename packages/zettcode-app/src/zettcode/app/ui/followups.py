@@ -81,6 +81,16 @@ class FollowUpsMixin(ShellState):
         An empty string means there is nothing to steer — a command is running, not a
         turn — which needs no explaining; any other text is shown to the reader.
         """
+        workbench = getattr(self, "_workbench", None)
+        active = workbench.active_session() if workbench is not None else None
+        if active is not None and not active.is_primary_local:
+            if active.runtime_kind == "external":
+                return "external sessions cannot be steered"
+            if active.status != "working" or active.driver is None or not getattr(active.driver, "is_running", False):
+                return ""
+            if self._steering_sent >= MAX_STEERING:
+                return f"steering limit reached ({MAX_STEERING}, messages from other sessions included)"
+            return None
         if not self._turn_running:
             return ""
         if self._steering_sent >= MAX_STEERING:
@@ -125,6 +135,10 @@ class FollowUpsMixin(ShellState):
         # the model is told what the @ means whether the turn started with it or it arrived mid-request.
         if self._steer_blocked() is not None:
             return False
+        workbench = getattr(self, "_workbench", None)
+        active = workbench.active_session() if workbench is not None else None
+        if active is not None and not active.is_primary_local:
+            return self._steer_secondary_now(active, item)
         if item.command:
             return self._steer_command(item.text)
         parts = mention_parts(item.parts, self.mentions)
@@ -322,6 +336,12 @@ class FollowUpsMixin(ShellState):
             completed: Whether the request ended by answering.
             turn: Whether it was a turn of the conversation, as opposed to a command.
         """
+        if not self._visible_is_primary():
+            primary = self._primary_session_state()
+            if primary is not None:
+                self._settle_session_queues(primary, completed=completed, turn=turn)
+            self._settle_relayed_steering()
+            return
         # Each with the parts it was sent as, so a picture is not lost on the way back.
         unread = [
             self._steering_meta[index][1] if index < len(self._steering_meta) else FollowUp(value, (value,))

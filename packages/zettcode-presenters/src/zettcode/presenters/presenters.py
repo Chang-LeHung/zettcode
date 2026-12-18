@@ -148,14 +148,14 @@ def _hook(index: int, count: int, more: bool) -> str:
 
 
 class WelcomePresenter(Presenter[TextEntry]):
-    """Draw a compact welcome with a brand glyph and short command hints."""
+    """Draw a compact welcome with a brand glyph, tagline, and short command hints."""
 
     def handle(self, entry: Entry, next: NextPresenter) -> Presenter[Any]:
         """Claim the welcome banner, and nothing else."""
         return self if entry.kind is EntryKind.WELCOME else next(entry)
 
     def lines(self, entry: TextEntry, width: int, theme: Theme, frame: int) -> list[TextLine]:
-        """Align the title and hints, clipping each row independently on narrow terminals."""
+        """Align the title, tagline, and hints, wrapping prose cleanly on narrow terminals."""
         if width <= 0:
             return []
         title, *body = entry.text.split("\n")
@@ -171,16 +171,21 @@ class WelcomePresenter(Presenter[TextEntry]):
         )
         lines = [heading]
         for line in body:
-            spans = [Span("    ")]
-            for index, part in enumerate(line.split("  ·  ")):
-                if index:
-                    spans.append(Span("  ·  ", quiet))
-                if part.startswith("/"):
-                    command, space, description = part.partition(" ")
-                    spans.extend((Span(command, accent), Span(space + description, quiet)))
-                else:
-                    spans.append(Span(part, quiet))
-            lines.append(TextLine(tuple(spans)))
+            if "  ·  " in line or line.startswith("/"):
+                spans = [Span("    ")]
+                for index, part in enumerate(line.split("  ·  ")):
+                    if index:
+                        spans.append(Span("  ·  ", quiet))
+                    if part.startswith("/"):
+                        command, space, description = part.partition(" ")
+                        spans.extend((Span(command, accent), Span(space + description, quiet)))
+                    else:
+                        spans.append(Span(part, quiet))
+                lines.append(TextLine(tuple(spans)))
+            else:
+                style = Style(foreground=theme.text) if line.startswith("Finish tasks") else quiet
+                for wrapped in self.text_lines(line, max(1, width - 4), style, words=True):
+                    lines.append(TextLine((Span("    "), *wrapped.spans)))
         return list(layout_rich_lines(lines, width, wrap=False))
 
 
@@ -326,6 +331,7 @@ class RelayPresenter(Presenter[RelayEntry]):
         else:
             tone = theme.warning
         style = Style(foreground=theme.text, background=theme.surface_peer)
+        head_style = Style(foreground=tone, background=theme.surface_peer, bold=True)
         margin = min(CONTENT_INDENT, max(0, width - 1))
         pad = " " * display_width(PROMPT)
         peer = terminal_safe(entry.peer).replace("\n", " ")
@@ -351,14 +357,18 @@ class RelayPresenter(Presenter[RelayEntry]):
         head = truncate(f"{pad} {label}", width)
         tail = truncate(detail, max(0, width - display_width(head)))
         header = row(
-            Span(head, Style(foreground=tone, background=theme.surface_peer)),
+            Span(head, head_style),
             Span(tail, Style(foreground=relay_detail(theme), background=theme.surface_peer)),
         )
         blank = row()
         lines = [TextLine(), blank, header]
         for index, text in enumerate(self.text_lines(terminal_safe(entry.text), max(1, width - margin), style)):
             prefix = f"{PROMPT} " if index == 0 else f"{pad} "
-            lines.append(row(Span(truncate(f"{prefix}{text.text}", width), style)))
+            body = truncate(f"{prefix}{text.text}", width)
+            if index == 0 and body.startswith(PROMPT):
+                lines.append(row(Span(PROMPT, head_style), Span(body[len(PROMPT) :], style)))
+            else:
+                lines.append(row(Span(body, style)))
         lines.append(blank)
         return lines
 

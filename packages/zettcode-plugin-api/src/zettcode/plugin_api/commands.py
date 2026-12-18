@@ -134,6 +134,11 @@ class CommandHost(ABC):
         return True
 
     @property
+    def is_remote(self) -> bool:
+        """Whether this host proxies a secondary/remote session instead of the in-process primary runtime."""
+        return False
+
+    @property
     @abstractmethod
     def commands(self) -> tuple[Command, ...]:
         """Return every command the shell knows, in the order ``/help`` lists them."""
