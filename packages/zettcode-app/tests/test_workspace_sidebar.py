@@ -19,7 +19,11 @@ from zettcode.app.agent.session_driver import (
 )
 from zettcode.app.agent.workbench import TuiSessionState, WorkbenchState
 from zettcode.app.agent.worker_pool import StdioTransport, WorkspaceWorkerPool
-from zettcode.app.ui.widgets.workspace_sidebar import WorkspaceSidebar
+from zettcode.app.ui.widgets.workspace_sidebar import (
+    _HINT_SLIDE_HOLD,
+    _HINT_SLIDE_SPEED,
+    WorkspaceSidebar,
+)
 from zettcode.harness import AssistantText, TurnEnd
 from zettcode.tui import KeyEvent, MouseAction, MouseEvent, TextEvent
 from zettcode.tui.testing import Harness
@@ -107,6 +111,12 @@ class _ScriptedStdioTransport(StdioTransport):
 def _canvas_text(app) -> str:
     canvas = app.app.render()
     return "\n".join("".join(cell.character for cell in row) for row in canvas.cells)
+
+
+def _sidebar_footer(app) -> list[str]:
+    """Return the two text rows of the sidebar's two-line footer."""
+    lines = _canvas_text(app).splitlines()
+    return [line.split("│", 1)[0].rstrip() for line in lines[-3:-1]]
 
 
 def test_sidebar_renders_mixed_harnesses_and_collapsed_rollup(tmp_path: Path):
@@ -4356,3 +4366,317 @@ async def test_switching_to_old_external_session_displays_context_and_cache_hit(
     status_line = "".join(span.text for span in app._status_left().spans)
     assert "75.0% cached" in status_line
     await app._stop_workbench()
+
+
+def test_sidebar_footer_keeps_focus_and_session_keys_fixed_while_the_rest_slides(tmp_path: Path, monkeypatch):
+    """The lower-left footer pins two keys and slides the other hints from right to left."""
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    app.app.mount()
+    app.app.dispatch(KeyEvent(key="backtab"))  # open and focus the sidebar
+    app.app.dispatch(KeyEvent(key="backtab"))  # focus the composer, leave the sidebar open
+    assert app._sidebar_visible is True and app.app.focused_widget() is app.composer
+    sidebar = app._sidebar
+    assert sidebar is not None
+    now = [1_000.0]
+    app.app.clock = lambda: now[0]
+
+    pinned, flow = _sidebar_footer(app)
+    width = sidebar.rect.width
+    assert "Shift+Tab" in pinned and "Ctrl+Shift+←/→" in pinned
+    assert "Shift+Tab" not in flow and "Ctrl+Shift" not in flow
+    assert flow == " Drag bar", "the first hint is held at the left edge before it leaves"
+    assert app._status_right().text == "", "the lower-left footer owns the shortcuts while the sidebar is shown"
+
+    # After the hold, the hint slides left one exact column even at the float boundary and clips at the edge.
+    now[0] = 1_000.0 + _HINT_SLIDE_HOLD + 1 / _HINT_SLIDE_SPEED
+    pinned_one, flow_one = _sidebar_footer(app)
+    assert pinned_one == pinned and flow_one == "Drag bar"
+    now[0] = 1_000.0 + _HINT_SLIDE_HOLD + 3.5 / _HINT_SLIDE_SPEED
+    pinned_moved, flow_moved = _sidebar_footer(app)
+    assert pinned_moved == pinned
+    assert flow_moved == "ag bar"
+
+    # The next hint enters from the right edge after the first has left.
+    now[0] = 1_000.0 + _HINT_SLIDE_HOLD + (9 + 5.5) / _HINT_SLIDE_SPEED
+    pinned_enter, flow_enter = _sidebar_footer(app)
+    assert pinned_enter == pinned
+    assert flow_enter == " " * (width - 4) + "Ctrl", "the next hint enters from the right edge"
+
+    # A wider sidebar spends spare columns on the labels; the fixed keys themselves never disappear.
+    app._workbench.sidebar_width = 60
+    app.app.resize(160, 30)
+    pinned_wide, _ = _sidebar_footer(app)
+    assert "Shift+Tab focus" in pinned_wide and "Ctrl+Shift+←/→ prev/next" in pinned_wide
+    assert sidebar.rect.width > width
+
+    # Focusing the sidebar itself brings back its own contextual keys.
+    app.app.dispatch(KeyEvent(key="backtab"))
+    assert app.app.focused_widget() is app._sidebar
+    assert "c fold" in _canvas_text(app)
+    assert sidebar._hint_animating is False
+
+    # Hiding the sidebar hands the rotating hint slot back to the status line.
+    app.root.shortcut_index = 0
+    app.app.dispatch(KeyEvent(key="ctrl_backslash"))
+    assert app._sidebar_visible is False
+    assert "jump to message" in app._status_right().text
+
+
+def test_sidebar_footer_steps_between_hints_with_reduced_motion(tmp_path: Path, monkeypatch):
+    """Reduced motion keeps the fixed row but switches whole hints instead of sliding them."""
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    app.app.mount()
+    app.app.reduced_motion = True
+    app.app.dispatch(KeyEvent(key="backtab"))
+    app.app.dispatch(KeyEvent(key="backtab"))
+
+    pinned, flow = _sidebar_footer(app)
+    assert "Shift+Tab" in pinned and flow == " Drag bar"
+    app.root.shortcut_index = 1
+    _, flow_next = _sidebar_footer(app)
+    assert flow_next.endswith("Ctrl+X menu")
+    assert app._sidebar is not None and app._sidebar._hint_animating is False
+
+
+def test_sidebar_single_row_footer_keeps_the_fixed_prefix_ahead_of_the_flowing_hint(tmp_path: Path, monkeypatch):
+    """A short terminal gives the sidebar one footer row: fixed keys first, hint only in spare room."""
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 8)
+    app.app.mount()
+    app.app.dispatch(KeyEvent(key="backtab"))
+    app.app.dispatch(KeyEvent(key="backtab"))
+    assert app.app.focused_widget() is app.composer
+
+    narrow = _canvas_text(app).splitlines()[-2].split("│", 1)[0].rstrip()
+    assert "Shift+Tab" in narrow and "Ctrl+Shift+←/→" in narrow
+    assert "…" not in narrow
+
+    app._workbench.sidebar_width = 60
+    app.app.resize(160, 8)
+    wide = _canvas_text(app).splitlines()[-2].split("│", 1)[0]
+    assert "Shift+Tab focus" in wide and "Ctrl+Shift+←/→ prev/next" in wide and "Drag bar" in wide
+    app.app.close()
+
+
+def test_sidebar_fixed_hints_follow_custom_keybinds(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    app.app.mount()
+    app.app.dispatch(KeyEvent(key="backtab"))
+    app.app.dispatch(KeyEvent(key="backtab"))
+    app._keybinds["toggle_sidebar_focus"] = "ctrl_g"
+    app._keybinds["prev_workbench_session"] = "ctrl_j"
+    app._keybinds["next_workbench_session"] = "ctrl_k"
+
+    pinned, flow = _sidebar_footer(app)
+    assert "Ctrl+G focus" in pinned and "Ctrl+J/K" in pinned
+    assert "Shift+Tab" not in pinned and "Ctrl+Shift" not in pinned
+    assert "Ctrl+G" not in " ".join(flow)
+
+
+async def test_sidebar_slide_animation_runs_only_while_the_footer_is_unfocused_and_stops_on_close(
+    tmp_path: Path, monkeypatch
+):
+    from zettcode.tui import Screen, Text
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    app.app.mount()
+    now = [1_000.0]
+    app.app.clock = lambda: now[0]
+    app.app.dispatch(KeyEvent(key="backtab"))  # open and focus the sidebar
+    sidebar = app._sidebar
+    assert sidebar is not None
+    token = sidebar._hint_token
+    assert token not in app.app.scheduler.animations
+
+    app.app.dispatch(KeyEvent(key="backtab"))  # blur: sliding starts on the next paint
+    _canvas_text(app)
+    assert token in app.app.scheduler.animations
+    assert sidebar.on_tick() is False, "no repaint while the hint is still held in place"
+    now[0] += _HINT_SLIDE_HOLD + 1.5 / _HINT_SLIDE_SPEED
+    assert sidebar.on_tick() is True, "the next column moved"
+    _canvas_text(app)
+    assert sidebar.on_tick() is False
+
+    app.app.dispatch(KeyEvent(key="backtab"))  # focus: the contextual sidebar keys replace the slide
+    assert token not in app.app.scheduler.animations
+
+    app.app.dispatch(KeyEvent(key="backtab"))  # blur again
+    _canvas_text(app)
+    assert token in app.app.scheduler.animations
+
+    page = app.app.push_screen(Screen(Text("covering page"), name="page", modal=True))
+    _canvas_text(app)
+    assert token not in app.app.scheduler.animations, "a covering page pauses the slide"
+    assert app._status_right().text.strip() != "", "a covered footer no longer takes the status line's keys slot"
+    app.app.pop_screen()
+    _canvas_text(app)
+    assert token in app.app.scheduler.animations and app.app.screens.top is not page
+
+    app.app.window_focused = False
+    _canvas_text(app)
+    assert token not in app.app.scheduler.animations, "an unfocused terminal pauses the slide"
+    app.app.window_focused = True
+    _canvas_text(app)
+    assert token in app.app.scheduler.animations
+
+    sidebar._reset_hint_scroll()
+    assert sidebar.on_tick() is False
+    assert token not in app.app.scheduler.animations, "missing scroll state releases the frame token"
+    _canvas_text(app)
+    assert token in app.app.scheduler.animations
+
+    app.app.dispatch(KeyEvent(key="ctrl_backslash"))  # hiding the sidebar stops the slide immediately
+    assert token not in app.app.scheduler.animations
+
+    app.app.dispatch(KeyEvent(key="backtab"))  # open and focus
+    app.app.dispatch(KeyEvent(key="backtab"))  # blur again
+    _canvas_text(app)
+    assert token in app.app.scheduler.animations
+
+    app.app.close()
+    assert token not in app.app.scheduler.animations
+
+
+def test_sidebar_footer_rescues_a_pinned_key_that_the_fixed_row_cannot_fit(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    now = [1_000.0]
+    app.app.clock = lambda: now[0]
+    app.app.resize(120, 30)
+    app.app.mount()
+    app.app.dispatch(KeyEvent(key="backtab"))
+    app.app.dispatch(KeyEvent(key="backtab"))
+    app._workbench.sidebar_width = 18
+    app.app.request_layout()
+
+    pinned_line, flow = _sidebar_footer(app)
+    assert app._sidebar is not None and app._sidebar.rect.width == 18
+    assert pinned_line == " Shift+Tab"
+    assert flow == " Ctrl+Shift+←/→", "the key the fixed row dropped is still advertised in the flow"
+
+    app._workbench.sidebar_width = 28
+    app.app.resize(120, 30)
+    app._keybinds["toggle_sidebar_focus"] = "ctrl_alt_shift_9"
+    app.app.request_layout()
+    from zettcode.keybinds import format_keybind
+
+    pinned_line, flow = _sidebar_footer(app)
+    assert format_keybind("ctrl_alt_shift_9") in pinned_line
+    assert "prev/next" in flow, "a long custom focus key pushes the session pair into the flow, not off screen"
+    app.app.close()
+
+
+def test_sidebar_footer_never_advertises_unbound_keys(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    app.app.mount()
+    app.app.dispatch(KeyEvent(key="backtab"))
+    app.app.dispatch(KeyEvent(key="backtab"))
+    sidebar = app._sidebar
+    assert sidebar is not None
+    app._keybinds["toggle_sidebar_focus"] = ""
+    app._keybinds["toggle_sidebar"] = ""
+    app._keybinds["workbench_chord"] = ""
+    app._sync_sidebar_keybind_hints()
+
+    pinned, flow = _sidebar_footer(app)
+    assert "(unbound)" not in pinned and "(unbound)" not in flow
+    assert "(unbound)" not in _canvas_text(app)
+
+    sidebar._shortcut_hints = None  # the fallback footer filters the same way
+    pinned, flow = _sidebar_footer(app)
+    assert "(unbound)" not in pinned and "(unbound)" not in flow
+    assert "Drag bar" in " ".join((pinned, flow))
+
+    app.app.dispatch(KeyEvent(key="backtab"))
+    assert "(unbound)" not in _canvas_text(app)
+    app.app.close()
+
+
+def test_sidebar_sliding_phase_survives_a_hint_list_change(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    now = [1_000.0]
+    app.app.clock = lambda: now[0]
+    app.app.resize(120, 30)
+    app.app.mount()
+    app.app.dispatch(KeyEvent(key="backtab"))
+    app.app.dispatch(KeyEvent(key="backtab"))
+    sidebar = app._sidebar
+    assert sidebar is not None
+    _sidebar_footer(app)
+    width = sidebar.rect.width
+    now[0] = 1_000.0 + _HINT_SLIDE_HOLD + (9 + width) / _HINT_SLIDE_SPEED
+    _, flow_before = _sidebar_footer(app)
+    assert flow_before == " Ctrl+X menu"
+    started = sidebar._hint_scroll_start
+    sidebar.set_keybind_hints(focus="Shift+Tab", toggle="Ctrl+\\", chord="Ctrl+X")
+    assert sidebar._hint_scroll_start == started, "changing keybind hints does not restart the slide"
+    pinned, sliding = app._sidebar_shortcut_hints()
+    sidebar._shortcut_hints = lambda: (pinned, (*sliding, ("Ctrl+C", "interrupt")))
+
+    now[0] += 0.1
+    _, flow_after = _sidebar_footer(app)
+    assert sidebar._hint_scroll_start == started
+    assert flow_after == " Ctrl+X menu", "a new hint at the end does not restart the slide at Drag bar"
+    app.app.close()
+
+
+def test_status_line_keeps_its_keys_when_the_sidebar_has_no_footer_rows(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 3)
+    app.app.mount()
+    app.app.dispatch(KeyEvent(key="backtab"))
+    app.app.dispatch(KeyEvent(key="backtab"))
+    _canvas_text(app)
+
+    assert app._sidebar_shown_now() is True
+    assert app._sidebar is not None and app._sidebar.footer_visible() is False
+    assert app._status_right().text.strip() != "", "without a footer the status line still advertises shortcuts"
+    app.app.close()
+
+
+def test_sidebar_footer_hides_status_keys_but_keeps_plugin_segments(tmp_path: Path, monkeypatch):
+    from test_zettcode_app import rows_and_commands
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    plugins = rows_and_commands(extra=(("status", "right", lambda _context: "plug-status"),))
+    app = build_app(plugins=plugins)
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    app.app.mount()
+    app.app.dispatch(KeyEvent(key="backtab"))
+    app.app.dispatch(KeyEvent(key="backtab"))
+
+    right = app._status_right().text
+    assert "plug-status" in right
+    assert "jump to message" not in right
+    app.app.close()
+
+
+def test_sidebar_hint_slicing_keeps_wide_glyphs_aligned():
+    from zettcode.tui import Span, Style
+
+    spans = (Span("a界b", Style()), Span("c", Style()))
+    clipped = WorkspaceSidebar._slice_hint_spans(spans, 2, 4)
+    assert "".join(span.text for span in clipped) == " bc"

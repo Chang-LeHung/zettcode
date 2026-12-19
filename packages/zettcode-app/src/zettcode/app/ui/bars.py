@@ -446,8 +446,23 @@ class BarsMixin(ShellState):
         return short
 
     def _status_right(self) -> TextLine:
-        """Show one shortcut at a time in the status line's existing keys slot."""
-        shortcut = shortcut_slot(self._status_shortcuts(), self.app.width, self.root.shortcut_index)
+        """Show one shortcut at a time in the keys slot unless the lower-left sidebar footer carries them."""
+        shortcut = ""
+        sidebar_shown = getattr(self, "_sidebar_shown_now", None)
+        sidebar = getattr(self, "_sidebar", None)
+        top = next((screen for screen in reversed(self.app.screens) if screen.interactive), self.app.screens.base)
+        footer_visible = (
+            sidebar is not None and callable(getattr(sidebar, "footer_visible", None)) and sidebar.footer_visible()
+        )
+        footer_owns_shortcuts = (
+            callable(sidebar_shown)
+            and sidebar_shown()
+            and footer_visible
+            and top is self.app.screens.base
+            and not (sidebar is not None and self.app.focused_widget() is sidebar)
+        )
+        if not footer_owns_shortcuts:
+            shortcut = shortcut_slot(self._status_shortcuts(), self.app.width, self.root.shortcut_index)
         return self._side("status", "right", shortcut=shortcut)
 
     def _side(

@@ -41,6 +41,23 @@ _HARNESS_TAGS: dict[str, str] = {
 }
 _SCROLLBAR_COLS = 2
 _TIME_MIN_WIDTH = 30
+_HintPair = tuple[str, str]
+_HINT_SEPARATOR = f" {SEPARATOR} "
+_HINT_SEPARATOR_WIDTH = display_width(_HINT_SEPARATOR)
+#: Columns a second the sliding hint moves left, and seconds it holds at the left edge before leaving.
+#: The speed is high enough that the frame loop can paint a column at a time instead of jumping between sparse
+#: timer ticks, which is what reads as stutter.
+_HINT_SLIDE_SPEED = 30.0
+_HINT_SLIDE_HOLD = 1.2
+#: Slack applied to the slide's clock arithmetic so an exact column boundary lands on the later phase.
+_HINT_EPSILON = 1e-6
+
+
+def _hint_key(value: str, default: str) -> str:
+    """Return a displayable footer key: empty when explicitly unbound, else the value or its default."""
+    if value == "(unbound)":
+        return ""
+    return value or default
 
 
 @dataclass(frozen=True, slots=True)
@@ -147,6 +164,8 @@ class WorkspaceSidebar(Widget):
         on_collapse_all: Callable[[], None] | None = None,
         on_resize: Callable[[int], None] | None = None,
         on_rename_session: Callable[[str, str], None] | None = None,
+        shortcut_hints: Callable[[], tuple[tuple[_HintPair, ...], tuple[_HintPair, ...]]] | None = None,
+        shortcut_index: Callable[[], int] | None = None,
         clock: Callable[[], float] | None = None,
     ) -> None:
         super().__init__()
@@ -183,6 +202,14 @@ class WorkspaceSidebar(Widget):
         self._hint_focus = "Shift+Tab"
         self._hint_toggle = "Ctrl+\\"
         self._hint_chord = "Ctrl+X"
+        self._shortcut_hints = shortcut_hints
+        self._shortcut_index = shortcut_index if shortcut_index is not None else (lambda: 0)
+        self._hint_token = f"sidebar-hints:{id(self)}"
+        self._hint_animating = False
+        self._hint_scroll_start: float | None = None
+        self._hint_scroll_key: int | None = None
+        self._hint_scroll_hints: tuple[_HintPair, ...] = ()
+        self._hint_drawn_frame: tuple[_HintPair, int, int] | None = None
 
     @property
     def is_renaming(self) -> bool:
@@ -191,10 +218,15 @@ class WorkspaceSidebar(Widget):
 
     def set_keybind_hints(self, *, focus: str, toggle: str, chord: str) -> None:
         """Update footer shortcut hints when the user customizes keybinds."""
-        self._hint_focus = focus or "Shift+Tab"
-        self._hint_toggle = toggle or "Ctrl+\\"
-        self._hint_chord = chord or "Ctrl+X"
+        self._hint_focus = _hint_key(focus, "Shift+Tab")
+        self._hint_toggle = _hint_key(toggle, "Ctrl+\\")
+        self._hint_chord = _hint_key(chord, "Ctrl+X")
+        self._request_repaint()
+
+    def _request_repaint(self) -> None:
         self.invalidate()
+        if self.app is not None:
+            self.app.invalidate()
 
     @property
     def focusable(self) -> bool:
@@ -234,6 +266,8 @@ class WorkspaceSidebar(Widget):
         self._renaming_key = None
         self._rename_text = ""
         self._rename_cursor = 0
+        self._release_hint_animation()
+        self._reset_hint_scroll()
         self._sync_freeze()
 
     def build_rows(self) -> list[SidebarRow]:
@@ -332,16 +366,24 @@ class WorkspaceSidebar(Widget):
         if rows:
             idx = self._selected_index(rows)
             self._selected = rows[idx].identity
+        self._release_hint_animation()
+        self._reset_hint_scroll()
         self._sync_freeze()
-        self.invalidate()
+        self._request_repaint()
 
     def on_blur(self) -> None:
         self._focused = False
         self._renaming_key = None
         self._rename_text = ""
         self._rename_cursor = 0
+        self._reset_hint_scroll()
         self._sync_freeze()
-        self.invalidate()
+        self._request_repaint()
+
+    def on_unmount(self) -> None:
+        """Release the slide's frame-loop animation when the sidebar leaves the tree."""
+        self._release_hint_animation()
+        self._reset_hint_scroll()
 
     def measure(self, constraints: Constraints) -> Size:
         width = constraints.max_width if constraints.max_width is not None else self.workbench.sidebar_width
@@ -528,29 +570,302 @@ class WorkspaceSidebar(Widget):
             in_thumb = thumb_y <= row < thumb_y + thumb_h
             canvas.draw_text(bar_x, list_y + row, "┃" if in_thumb else "│", thumb if in_thumb else track, max_width=1)
 
-    def _paint_hint_line(self, canvas: Canvas, x: int, y: int, width: int, pairs: Sequence[tuple[str, str]]) -> None:
+    def _paint_hint_line(self, canvas: Canvas, x: int, y: int, width: int, pairs: Sequence[_HintPair]) -> None:
         theme = self.theme
         key_style = Style(foreground=theme.accent_bright if self._focused else theme.subtle, bold=True)
         label_style = Style(foreground=theme.subtle if self._focused else theme.muted)
         sep_style = Style(foreground=theme.muted)
         spans: list[Span] = [Span(" ", label_style)]
         used = 1
-        sep_text = f" {SEPARATOR} "
-        sep_w = display_width(sep_text)
         for idx, (key, label) in enumerate(pairs):
-            piece_w = display_width(key) + (1 + display_width(label) if label else 0)
-            need = piece_w + (sep_w if idx else 0)
+            piece_w = self._hint_pair_width((key, label))
+            need = piece_w + (_HINT_SEPARATOR_WIDTH if idx else 0)
             if used + need > width:
                 break
             if idx:
-                spans.append(Span(sep_text, sep_style))
-                used += sep_w
+                spans.append(Span(_HINT_SEPARATOR, sep_style))
+                used += _HINT_SEPARATOR_WIDTH
             spans.append(Span(key, key_style))
             used += display_width(key)
             if label:
                 spans.append(Span(f" {label}", label_style))
                 used += 1 + display_width(label)
         canvas.draw_spans(x, y, tuple(spans), max_width=width)
+
+    @staticmethod
+    def _hint_pair_width(pair: _HintPair) -> int:
+        key, label = pair
+        return display_width(key) + (1 + display_width(label) if label else 0)
+
+    @classmethod
+    def _hint_line_width(cls, pairs: Sequence[_HintPair]) -> int:
+        if not pairs:
+            return 0
+        return 1 + sum(cls._hint_pair_width(pair) for pair in pairs) + _HINT_SEPARATOR_WIDTH * (len(pairs) - 1)
+
+    @classmethod
+    def _fit_fixed_pairs(cls, pairs: Sequence[_HintPair], width: int) -> tuple[_HintPair, ...]:
+        """Keep every fixed key that fits; labels spend only the columns the keys leave over."""
+        if not pairs:
+            return ()
+        keys_only = tuple((key, "") for key, _ in pairs)
+        keys_width = cls._hint_line_width(keys_only)
+        if keys_width > width:
+            fitted: list[_HintPair] = []
+            used = 1
+            for key, _ in pairs:
+                need = display_width(key) + (_HINT_SEPARATOR_WIDTH if fitted else 0)
+                if used + need > width:
+                    break
+                fitted.append((key, ""))
+                used += need
+            return tuple(fitted)
+        spare = width - keys_width
+        fitted = []
+        for key, label in pairs:
+            cost = 1 + display_width(label) if label else 0
+            if label and cost <= spare:
+                fitted.append((key, label))
+                spare -= cost
+            else:
+                fitted.append((key, ""))
+        return tuple(fitted)
+
+    @classmethod
+    def _fitting_hints(cls, pairs: Sequence[_HintPair], width: int) -> tuple[_HintPair, ...]:
+        """Keep the whole hints that fit a line, never a truncated one."""
+        if width <= 0:
+            return ()
+        return tuple(pair for pair in pairs if cls._hint_pair_width(pair) <= width - 1)
+
+    @classmethod
+    def _rotating_pair(cls, pairs: Sequence[_HintPair], index: int, width: int) -> _HintPair | None:
+        """Pick one whole rotating hint that fits the line, never a truncated one."""
+        fitting = cls._fitting_hints(pairs, width)
+        if not fitting:
+            return None
+        return fitting[index % len(fitting)]
+
+    def footer_visible(self) -> bool:
+        """Return whether the lower-left shortcut footer has at least one row on screen."""
+        return self.rect.width > 0 and self._footer_rows(self.rect.height) >= 1
+
+    def _footer_on_screen(self) -> bool:
+        """Whether no interactive page covers the base screen and the terminal window holds focus."""
+        app = self.app
+        if app is None:
+            return True
+        top = next((screen for screen in reversed(app.screens) if screen.interactive), app.screens.base)
+        return app.window_focused and top is app.screens.base
+
+    def _animation_now(self) -> float:
+        """Return the animation clock: the app's when mounted, otherwise the sidebar's injected clock."""
+        return self.app.clock() if self.app is not None else self._clock()
+
+    def _slides_hints(self) -> bool:
+        """Whether the lower-left flow row should slide right-to-left rather than step between hints."""
+        return (
+            self._footer_on_screen()
+            and not self._focused
+            and not self.is_renaming
+            and not (self.app is not None and self.app.reduced_motion)
+        )
+
+    def _hint_spans(self, pair: _HintPair) -> tuple[Span, ...]:
+        """Return one hint's styled spans, including its leading space."""
+        theme = self.theme
+        key_style = Style(foreground=theme.subtle, bold=True)
+        label_style = Style(foreground=theme.muted)
+        key, label = pair
+        spans = [Span(" ", label_style), Span(key, key_style)]
+        if label:
+            spans.append(Span(f" {label}", label_style))
+        return tuple(spans)
+
+    @staticmethod
+    def _slice_hint_spans(spans: Sequence[Span], skip: int, width: int) -> tuple[Span, ...]:
+        """Clip styled spans to ``width`` columns after dropping ``skip`` columns from the left."""
+        if width <= 0:
+            return ()
+        clipped: list[Span] = []
+        column = 0
+        used = 0
+        for span in spans:
+            characters: list[str] = []
+            for character in span.text:
+                size = display_width(character)
+                if size <= 0:
+                    if characters:
+                        characters.append(character)
+                    continue
+                start = column
+                column += size
+                if column <= skip:
+                    continue
+                if start < skip:
+                    # A wide glyph straddling the left edge leaves its visible columns blank.
+                    pad = min(column - skip, width - used)
+                    characters.append(" " * pad)
+                    used += pad
+                    continue
+                if used + size > width:
+                    break
+                characters.append(character)
+                used += size
+            if characters:
+                clipped.append(Span("".join(characters), span.style))
+            if used >= width:
+                break
+        return tuple(clipped)
+
+    @classmethod
+    def _hint_slide_frame(cls, pairs: Sequence[_HintPair], width: int, elapsed: float) -> tuple[_HintPair, int, int]:
+        """Return ``(hint, columns moved left from the right edge, hint width)`` for one instant."""
+        if not pairs:
+            return ("", ""), 0, 0
+        schedule: list[tuple[_HintPair, int, float, float]] = []
+        total = 0.0
+        for pair in pairs:
+            hint_width = cls._hint_line_width((pair,))
+            enter = max(1, width) / _HINT_SLIDE_SPEED
+            exit_ = hint_width / _HINT_SLIDE_SPEED
+            span = enter + _HINT_SLIDE_HOLD + exit_
+            schedule.append((pair, hint_width, enter, span))
+            total += span
+        cursor = elapsed % total if total > 0 else 0.0
+        for pair, hint_width, enter, span in schedule:
+            if cursor < span:
+                if cursor + _HINT_EPSILON < enter:
+                    offset = min(width, int((cursor + _HINT_EPSILON) * _HINT_SLIDE_SPEED))
+                elif cursor < enter + _HINT_SLIDE_HOLD - _HINT_EPSILON:
+                    offset = width
+                else:
+                    exited = int((cursor - enter - _HINT_SLIDE_HOLD + _HINT_EPSILON) * _HINT_SLIDE_SPEED)
+                    offset = width + min(hint_width, max(0, exited))
+                return pair, offset, hint_width
+            cursor -= span
+        pair, hint_width, _, _ = schedule[-1]
+        return pair, width + hint_width, hint_width
+
+    @staticmethod
+    def _hint_frame_signature(
+        pair: _HintPair, offset: int, hint_width: int, width: int
+    ) -> tuple[_HintPair, int, int] | None:
+        """Return what the frame actually shows, or ``None`` when the hint is completely off the row."""
+        start = width - offset
+        left = max(start, 0)
+        right = min(start + hint_width, width)
+        return (pair, offset, hint_width) if right > left else None
+
+    def _paint_sliding_hint(self, canvas: Canvas, x: int, y: int, width: int, pairs: Sequence[_HintPair]) -> bool:
+        """Paint one fitting hint sliding in from the right and out to the left; return whether it is active."""
+        fitting = self._fitting_hints(pairs, width)
+        if not fitting:
+            self._release_hint_animation()
+            self._reset_hint_scroll()
+            return False
+        now = self._animation_now()
+        if self._hint_scroll_start is None or self._hint_scroll_key != width:
+            self._hint_scroll_key = width
+            # Begin with the first hint held at the left edge; it leaves left and the next enters from the right.
+            self._hint_scroll_start = now - width / _HINT_SLIDE_SPEED
+        self._hint_scroll_hints = fitting
+        elapsed = max(0.0, now - self._hint_scroll_start)
+        pair, offset, hint_width = self._hint_slide_frame(fitting, width, elapsed)
+        signature = self._hint_frame_signature(pair, offset, hint_width, width)
+        self._hint_drawn_frame = signature
+        if signature is None:
+            return True
+        start = x + width - offset
+        left = max(start, x)
+        right = min(start + hint_width, x + width)
+        spans = self._slice_hint_spans(self._hint_spans(pair), left - start, right - left)
+        if spans:
+            canvas.draw_spans(left, y, spans, max_width=right - left)
+        return True
+
+    def _reset_hint_scroll(self) -> None:
+        self._hint_scroll_start = None
+        self._hint_scroll_key = None
+        self._hint_scroll_hints = ()
+        self._hint_drawn_frame = None
+
+    def _release_hint_animation(self) -> None:
+        if self._hint_animating:
+            self._hint_animating = False
+            if self.app is not None:
+                self.app.scheduler.animate(self._hint_token, active=False)
+
+    def _hint_slide_ready(self) -> bool:
+        """Whether a running shell should keep painting the sliding hint footer."""
+        return (
+            self.app is not None
+            and not self.app.reduced_motion
+            and self._footer_on_screen()
+            and not self._focused
+            and not self.is_renaming
+            and self.rect.width > 0
+            and self._footer_rows(self.rect.height) >= 2
+        )
+
+    def _sync_hint_animation(self, active: bool) -> None:
+        if self.app is None:
+            self._hint_animating = False
+            return
+        if active and self._hint_slide_ready():
+            if not self._hint_animating:
+                self._hint_animating = True
+                self.app.scheduler.animate(self._hint_token)
+            return
+        self._release_hint_animation()
+
+    def on_tick(self) -> bool:
+        """Ask for the next frame only when the sliding hint has moved to another column."""
+        if not self._hint_animating:
+            return False
+        if not self._hint_slide_ready():
+            self._release_hint_animation()
+            return False
+        if self._hint_scroll_start is None or not self._hint_scroll_hints:
+            self._release_hint_animation()
+            return False
+        elapsed = max(0.0, self._animation_now() - self._hint_scroll_start)
+        pair, offset, hint_width = self._hint_slide_frame(self._hint_scroll_hints, self.rect.width, elapsed)
+        signature = self._hint_frame_signature(pair, offset, hint_width, self.rect.width)
+        return signature != self._hint_drawn_frame
+
+    def _inactive_hint_groups(self) -> tuple[tuple[_HintPair, ...], tuple[_HintPair, ...]]:
+        """Return the fixed and flowing hints shown while focus is outside the sidebar."""
+        if self._shortcut_hints is None:
+            pinned: tuple[_HintPair, ...] = ((self._hint_focus, "focus"),) if self._hint_focus else ()
+            flow: list[_HintPair] = [("Drag", "bar")]
+            if self._hint_toggle:
+                flow.append((self._hint_toggle, "hide"))
+            if self._hint_chord:
+                flow.append((self._hint_chord, "menu"))
+            return pinned, tuple(flow)
+        pinned_hints, sliding = self._shortcut_hints()
+        extras: list[_HintPair] = [("Drag", "bar")]
+        if self._hint_chord and self._hint_chord != "(unbound)":
+            extras.append((self._hint_chord, "menu"))
+        flow_hints = tuple(dict.fromkeys((*extras, *sliding)))
+        return tuple(pinned_hints), flow_hints
+
+    def _rescue_dropped_pinned(
+        self, pinned: Sequence[_HintPair], fixed: Sequence[_HintPair], flow: Sequence[_HintPair], width: int
+    ) -> tuple[_HintPair, ...]:
+        """Put any pinned key the fixed row could not keep into the flow rather than hiding it."""
+        dropped = pinned[len(fixed) :]
+        if not dropped or width <= 0:
+            return tuple(flow)
+        rescued: list[_HintPair] = []
+        for pair in dropped:
+            key, _label = pair
+            if self._hint_pair_width(pair) <= width - 1:
+                rescued.append(pair)
+            elif display_width(key) <= width - 1:
+                rescued.append((key, ""))
+        return tuple(dict.fromkeys((*rescued, *flow)))
 
     def _paint_footer(self, canvas: Canvas, footer_rows: int) -> None:
         theme = self.theme
@@ -565,6 +880,9 @@ class WorkspaceSidebar(Widget):
                 max_width=width,
             )
             start_y += 1
+        if self.is_renaming or self._focused:
+            self._release_hint_animation()
+            self._reset_hint_scroll()
         if self.is_renaming:
             if footer_rows >= 2:
                 canvas.draw_spans(
@@ -582,6 +900,7 @@ class WorkspaceSidebar(Widget):
                 self._paint_hint_line(canvas, x, start_y, width, (("Enter", "save"), ("Esc", "cancel")))
             return
         if self._focused:
+            focus_hint = ((self._hint_focus, ""),) if self._hint_focus else ()
             if footer_rows >= 2:
                 self._paint_hint_line(
                     canvas,
@@ -595,18 +914,49 @@ class WorkspaceSidebar(Widget):
                     x,
                     start_y + 1,
                     width,
-                    (("Enter", ""), ("n", "new"), (self._hint_focus, "")),
+                    (("Enter", ""), ("n", "new"), *focus_hint),
                 )
             else:
-                self._paint_hint_line(canvas, x, start_y, width, (("↑↓", ""), ("p", "pin"), (self._hint_focus, "")))
+                self._paint_hint_line(canvas, x, start_y, width, (("↑↓", ""), ("p", "pin"), *focus_hint))
             return
+        pinned, sliding = self._inactive_hint_groups()
+        fixed = self._fit_fixed_pairs(pinned, width)
+        flow_hints = self._rescue_dropped_pinned(pinned, fixed, sliding, width)
         if footer_rows >= 2:
-            self._paint_hint_line(canvas, x, start_y, width, ((self._hint_focus, "focus"), ("Drag", "bar")))
-            self._paint_hint_line(
-                canvas, x, start_y + 1, width, ((self._hint_toggle, "hide"), (self._hint_chord, "menu"))
-            )
-        else:
-            self._paint_hint_line(canvas, x, start_y, width, ((self._hint_focus, "focus"), ("Drag", "bar")))
+            if self._slides_hints():
+                if fixed:
+                    self._paint_hint_line(canvas, x, start_y, width, fixed)
+                    active = self._paint_sliding_hint(canvas, x, start_y + 1, width, flow_hints)
+                else:
+                    active = self._paint_sliding_hint(canvas, x, start_y, width, flow_hints)
+                self._sync_hint_animation(active)
+            else:
+                self._release_hint_animation()
+                self._reset_hint_scroll()
+                flow = self._rotating_pair(flow_hints, self._shortcut_index(), width)
+                if fixed:
+                    self._paint_hint_line(canvas, x, start_y, width, fixed)
+                    if flow is not None:
+                        self._paint_hint_line(canvas, x, start_y + 1, width, (flow,))
+                elif flow is not None:
+                    self._paint_hint_line(canvas, x, start_y, width, (flow,))
+            return
+        # One row: keep the fixed prefix complete first, then spend whatever is left on one fitting hint.
+        self._release_hint_animation()
+        self._reset_hint_scroll()
+        index = self._shortcut_index()
+        pairs = fixed
+        if fixed and len(fixed) == len(pinned):
+            room = width - self._hint_line_width(fixed) - _HINT_SEPARATOR_WIDTH
+            flow = self._rotating_pair(flow_hints, index, room + 1) if room > 0 else None
+            if flow is not None:
+                pairs = (*fixed, flow)
+        elif not fixed:
+            flow = self._rotating_pair(flow_hints, index, width)
+            if flow is not None:
+                pairs = (flow,)
+        if pairs:
+            self._paint_hint_line(canvas, x, start_y, width, pairs)
 
     def _paint_row(
         self,

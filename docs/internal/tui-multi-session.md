@@ -275,9 +275,21 @@ behind the display cap. Break ties by newer `added_at`, then by newer session ac
 - **Hidden by default with on-screen discovery**: running `zettcode` starts with the sidebar collapsed (`width = 0`),
   preserving the clean single-column terminal experience. Users discover and open it via two on-screen cues:
   - **Welcome banner** (`app/ui/widgets/welcome.py`): adds `^B sidebar` alongside `/help commands  ·  /resume sessions`.
-  - **Status bar & header** (`app/ui/bars.py`): includes `^B sidebar` in the rotating right-hand shortcut slot, and when
-    multiple sessions exist or background runs are active while the sidebar is collapsed, keeps a compact status pill in
-    the header/status bar (e.g., `[2⚡ 1! · ^B]`).
+  - **Status bar & header** (`app/ui/bars.py`): while the sidebar is collapsed, includes `^B sidebar` in the rotating
+    right-hand shortcut slot, and when multiple sessions exist or background runs are active, keeps a compact status
+    pill in the header/status bar (e.g., `[2⚡ 1! · ^B]`).
+- **Shortcut strip**: while the sidebar is shown with its footer on screen, no interactive page covers it, and focus
+  is in the composer/main pane, the lower-left footer carries the shortcuts and the status line's right-hand keys
+  slot yields to it (other plugin segments on that side still show). The first footer row keeps the focus toggle and
+  previous/next session keys fixed (formatted from the active keybinds); the second row slides one whole remaining
+  hint in from the right edge at 30 columns a second, holds it at the left, and lets it leave left before the next
+  enters. The slide rides the frame loop's animation token and asks for a paint only when the hint reaches a new
+  column, so it moves smoothly instead of jumping on sparse timer ticks; it pauses while a page covers the footer or
+  the window is unfocused, and survives a change to the hint list without restarting. Reduced motion steps between
+  whole hints instead. Narrow sidebars drop hint labels before keys and move any fixed key the row cannot fit into
+  the flow, and a short sidebar uses one row that keeps the fixed prefix complete before appending one fitting hint.
+  Focusing the sidebar switches the footer back to its own contextual keys and returns the rotating hint to the
+  status line.
 - **Responsive width**: when opened (`Ctrl+B`, or an optional `--sidebar` CLI flag), the sidebar defaults to `26–30`
   columns + `1` column `VRule`; automatically collapses if terminal width drops below `96` columns.
 
