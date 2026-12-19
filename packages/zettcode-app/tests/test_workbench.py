@@ -623,6 +623,42 @@ async def test_discover_uses_effective_updated_at_and_sorts_latest_session_first
     assert ordered[0] == "older-created-active-now"
 
 
+async def test_discover_disk_sessions_ignores_usage_cache_directories_when_ranking_workspaces(
+    tmp_path: Path, monkeypatch
+):
+    import os
+    from time import time
+
+    from zett_agent.messages import UserMessage
+
+    from zettcode.engine.storage.ledger import LedgerReader
+
+    store = tmp_path / "sessions"
+    reg_root = tmp_path / "daemon"
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(reg_root))
+    old_repo = tmp_path / "old-repo"
+    new_repo = tmp_path / "new-repo"
+    old_repo.mkdir()
+    new_repo.mkdir()
+    old_store = SessionStore(store, old_repo)
+    new_store = SessionStore(store, new_repo)
+    await old_store.append("old-session", "r1", UserMessage(content="old"))
+    await new_store.append("new-session", "r2", UserMessage(content="new"))
+
+    LedgerReader(store, old_repo).read()
+    cache_dir = old_store.workspace_dir / ".usage"
+    assert cache_dir.is_dir()
+    old_data = old_store.session_path("old-session")
+    os.utime(old_data, (1000.0, 1000.0))
+    os.utime(old_data.parent, (1000.0, 1000.0))
+    future = time() + 600.0
+    os.utime(cache_dir, (future, future))
+
+    found = discover_disk_sessions(store=store, registry_root=reg_root, max_workspaces=1)
+
+    assert {item.session_id for item in found} == {"new-session"}
+
+
 async def test_discover_workspace_sessions_pages_on_demand_and_detects_os_lock(tmp_path: Path, monkeypatch):
     from zett_agent.messages import UserMessage
 

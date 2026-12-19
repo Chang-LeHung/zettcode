@@ -121,4 +121,4 @@ Window   103,241 / 200,000 tokens   51.6% full
 - **Sessions：** 当前工作区已保存的会话数，不含子代理会话及其用量；分叉会话不重复计算已有历史。
 - **日期：** 按本地时区汇总。
 
-首次打开 `/usage` 会扫描会话并在 `~/.zettcode/sessions` 下生成 `usage.json` 索引缓存；删除该文件即可在下次打开时重建。
+首次打开 `/usage` 会扫描会话并在 `~/.zettcode/sessions` 下生成 `usage.json` 索引缓存（每个会话的回复缓存在同目录隐藏的 `.usage` 文件夹中）；删除 `usage.json` 即可在下次打开时重建。

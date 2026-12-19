@@ -1473,9 +1473,16 @@ async def test_secondary_session_supports_global_and_session_commands(tmp_path: 
 
     # /usage runs the real UsageCommand plugin against the secondary workspace worker and opens UsagePage!
     assert app.submit("/usage") is True
-    await asyncio.sleep(0.02)
+    for _ in range(100):
+        await asyncio.sleep(0.02)
+        if isinstance(app.app.screens.top.widget, UsagePage):
+            break
     page = app.app.screens.top.widget
-    assert isinstance(page, UsagePage)
+    assert isinstance(page, UsagePage), (
+        f"expected UsagePage, got {type(page).__name__}; "
+        f"toast={getattr(getattr(page, 'toast', None), 'message', None)}; "
+        f"transcript={[getattr(entry, 'text', '') for entry in sec.transcript.entries]}"
+    )
     assert page.ledger.sessions[0].workspace == "/tmp/ws-sec"
     assert page.ledger.sessions[0].tokens.cache_write_tokens == 90
     assert page.ledger.days[-1].hours == ((12, 1430),)

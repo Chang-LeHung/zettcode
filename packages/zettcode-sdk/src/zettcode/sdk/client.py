@@ -1934,6 +1934,8 @@ class Client:
             from zettcode.engine.storage.ledger import LedgerReader
 
             self._ledger_reader = LedgerReader(self.config.store, self.config.workspace)
+            if self._global_ledger_reader is not None:
+                self._global_ledger_reader.share(self._ledger_reader)
         return self._ledger_reader
 
     async def usage_ledger(self) -> WorkspaceUsage:
@@ -1959,7 +1961,8 @@ class Client:
         if self._global_ledger_reader is None:
             from zettcode.engine.storage.ledger import GlobalLedgerReader
 
-            self._global_ledger_reader = GlobalLedgerReader(self.config.store)
+            shared = (self._ledger_reader,) if self._ledger_reader is not None else ()
+            self._global_ledger_reader = GlobalLedgerReader(self.config.store, readers=shared)
         return global_ledger_from(await asyncio.to_thread(self._global_ledger_reader.read))
 
     async def session_stats(self, session_ids: Sequence[str] | None = None) -> tuple[SessionStatsInfo, ...]:

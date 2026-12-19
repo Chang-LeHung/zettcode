@@ -23,35 +23,53 @@ below keeps the moment, not the day, so changing time zone changes nothing it st
 
 **The index.** Reading is a pass over every byte of every conversation, which is a fraction of a
 second for tens of megabytes and many seconds for gigabytes, so what a pass finds is kept in
-``usage.json`` beside the session folders. A conversation file is append-only, so the index
-records, for each one, how far it was read and a fingerprint of the bytes at its start and just
-before that point; the next read checks the fingerprints and reads only what came after. A file
-that no longer matches (replaced, or edited in the part already read) is read again from the
-beginning, and a damaged, foreign, or older index is ignored whole. The index is never the
-truth, only a way to avoid re-reading it: deleting it costs one slow read, and it is written
-best-effort, so a read-only store or two processes writing at once cost nothing but a re-read.
-A rewrite that keeps both fingerprinted ends is not noticed; nothing in this program makes one.
+``usage.json`` beside the session folders, with each session's replies in its own file under a
+hidden ``.usage`` folder. A conversation file is append-only, so the index records, for each one,
+how far it was read and a fingerprint of the bytes at its start and just before that point; the
+next read checks the fingerprints and reads only what came after. A file that no longer matches
+(replaced, or edited in the part already read) is read again from the beginning. When one
+conversation grows, only its cache file and the small ``usage.json`` that names it are rewritten;
+a damaged entry or cache file is dropped and only that conversation is read again, while a
+damaged, foreign, or unsupported index is ignored whole. An older single-file ``usage.json``,
+with the replies inline, is still read so upgrading does not rescan the conversations, and is
+rewritten in the split shape on the first change. The index is never the truth, only a way to
+avoid re-reading it: deleting it costs one slow read, and it is written best-effort, so a
+read-only store or two processes writing at once cost nothing but a re-read. A rewrite that
+keeps both fingerprinted ends is not noticed; nothing in this program makes one.
+
+**The fold cache.** ``.usage/.fold`` keeps each session's folded totals, the reply-key fingerprints of what
+was charged, the metadata stamps and the size and modification time of each session's cache file. A new
+process answers from it without opening unchanged session cache files, and folds only replies appended since;
+it is trusted only while the metadata, offsets, reply counts and cache-file stamps still agree, and a mismatch,
+a reply key seen before, a gone or rewritten session, or a new time zone falls back to folding the sessions
+from their cache files. Writing the fold cache is best-effort like the rest of the index.
 
 **Entries.** The same pass counts a session's message records (the system prompt, each user message,
 each reply and each tool result is one), which is what the sessions panel shows as its size. A line is
 recognised by its ``"kind": "message"`` field without being parsed, so counting costs a substring search.
 
-**The summary.** ``usage.json`` keeps every reply of every session, so it grows with the work. The sessions
-panel needs a handful of totals for each of twenty sessions, so :meth:`LedgerReader.stats` keeps those in a
-second, small file, ``sessions.json``, next to it: for each session the size and modification time of its
-conversation file, and the totals found at that size. A session whose file still has that size and time is
-answered from the summary alone, without opening ``usage.json`` or a conversation; any other is answered by the
-ordinary incremental read, which then rewrites the summary. It is a cache like the index and is treated the
-same way: damaged, foreign or older files are ignored whole, and writing it is best-effort.
+**The summary.** The per-session cache files keep every reply of every session, so they grow with the
+work. The sessions panel needs a handful of totals for each of twenty sessions, so
+:meth:`LedgerReader.stats` keeps those in a second, small file, ``sessions.json``, next to the index:
+for each session the size and modification time of its conversation file, and the totals found at that
+size. A session whose file still has that size and time is answered from the summary alone, without
+opening the index or a conversation; any other is answered by the ordinary incremental read, which
+then rewrites the summary. It is a cache like the index and is treated the same way: damaged, foreign
+or older files are ignored whole, and writing it is best-effort.
 """
 
 from __future__ import annotations
 
+import base64
+import binascii
+import hashlib
 import json
 import os
+import sys
 import threading
 import time
 import zlib
+from array import array
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timezone
@@ -71,9 +89,22 @@ UNKNOWN_MODEL = "unknown"
 #: ``metadata.jsonl`` already sits, so a session listing never mistakes it for a session).
 INDEX_FILE = "usage.json"
 
-#: Bumped when the index's shape changes; an index of another version is ignored. The fingerprint's width is part
-#: of the shape: a stored tail that was taken over other bytes never matches, and re-reading the file is the whole cost.
-INDEX_VERSION = 4
+#: Each session's replies, in a hidden directory beside ``usage.json``; a dot keeps it from ever being a session folder.
+INDEX_DIR = ".usage"
+
+#: The folded totals of every session, beside the per-session reply caches, so a new process can add to them without
+#: loading all replies again. The dot keeps its name apart from any session id's cache file.
+FOLD_FILE = ".fold"
+FOLD_VERSION = 1
+
+#: Bumped when the index's shape changes; an index of another version is ignored and rewritten. The fingerprint's
+#: width is part of the shape: a stored tail that was taken over other bytes never matches, and re-reading the file
+#: is the whole cost.
+INDEX_VERSION = 5
+
+#: The older single-file index, with each session's replies inline in ``usage.json``; still read so upgrading does
+#: not re-read a store's conversations, and rewritten in the current shape on the first change.
+LEGACY_INDEX_VERSION = 4
 
 #: The per-session totals the sessions panel reads, beside the index, and the version of its shape.
 SUMMARY_FILE = "sessions.json"
@@ -81,7 +112,7 @@ SUMMARY_VERSION = 2
 
 #: The root-level cache of every workspace's aggregated usage, beside the workspace folders.
 GLOBAL_INDEX_FILE = "global_usage.json"
-GLOBAL_INDEX_VERSION = 3
+GLOBAL_INDEX_VERSION = 4
 
 #: What marks a stored line as a message record, with and without the space after the colon. Keys are written
 #: in sorted order and a message's own text is escaped, so the pair never appears inside a message.
@@ -371,9 +402,45 @@ def _row_of(line: str) -> Row | None:
     )
 
 
-def _key_of(row: Row) -> tuple[str, str, str, int, int, int]:
+RowKey = tuple[str, str, str, int, int, int]
+
+
+def _key_of(row: Row) -> RowKey:
     """Return what identifies a reply across sessions: a copy of it has the same key."""
     return (row[0], row[1], row[3], row[4], row[5], row[6])
+
+
+def _hash_key(key: RowKey) -> int:
+    """Return a stable 64-bit fingerprint of a reply key, for the fold cache's ownership set.
+
+    Equal keys always hash equal; a collision only costs a full fold, never a wrong total.
+    """
+    return int.from_bytes(hashlib.blake2b(repr(key).encode("utf-8"), digest_size=8).digest(), "little")
+
+
+def _hashes_to_text(hashes: set[int]) -> str:
+    """Pack reply-key hashes into text the fold cache can carry."""
+    values = array("Q", hashes)
+    if sys.byteorder != "little":
+        values.byteswap()
+    return base64.b64encode(values.tobytes()).decode("ascii")
+
+
+def _hashes_from_text(text: object) -> set[int] | None:
+    """Read packed reply-key hashes back, or return ``None`` when the text is not one."""
+    if not isinstance(text, str):
+        return None
+    try:
+        raw = base64.b64decode(text.encode("ascii"), validate=True)
+    except (ValueError, binascii.Error):
+        return None
+    if len(raw) % 8:
+        return None
+    values = array("Q")
+    values.frombytes(raw)
+    if sys.byteorder != "little":
+        values.byteswap()
+    return set(values)
 
 
 @dataclass(frozen=True, slots=True)
@@ -390,6 +457,8 @@ class _File:
         counted: False for a subagent's session, whose replies are never read.
         rows: The replies found so far.
         entries: The message records found so far.
+        replies: How many replies the session's cache file holds; ``rows`` also has this length when loaded.
+        rows_loaded: False while only the fold cache was read and this session's reply cache is still unopened.
     """
 
     size: int
@@ -401,6 +470,8 @@ class _File:
     counted: bool
     rows: tuple[Row, ...]
     entries: int = 0
+    replies: int = 0
+    rows_loaded: bool = True
 
 
 def _fingerprint(handle: BinaryIO, start: int, end: int) -> int:
@@ -464,7 +535,9 @@ def _scan(path: Path, previous: _File | None) -> _File | None:
             tail = _fingerprint(handle, offset - TAIL_BYTES, offset)
     except OSError:
         return None
-    return _File(stat.st_size, stat.st_mtime_ns, offset, head, tail, started, counted, tuple(rows), entries)
+    return _File(
+        stat.st_size, stat.st_mtime_ns, offset, head, tail, started, counted, tuple(rows), entries, len(rows), True
+    )
 
 
 def _title_of(folder: Path) -> str | None:
@@ -514,32 +587,139 @@ def _row_from_index(row: object) -> Row:
     )
 
 
-def _file_from_index(item: object) -> _File | None:
-    """Rebuild one file's entry from the index, or ``None`` when it is not a well-formed one."""
+@dataclass(frozen=True, slots=True)
+class _IndexMeta:
+    """The fields one session keeps in ``usage.json``, apart from the replies in its own cache file."""
+
+    size: int
+    mtime_ns: int
+    offset: int
+    head: int
+    tail: int
+    started: str | None
+    counted: bool
+    entries: int
+
+
+def _meta_from_index(item: object) -> _IndexMeta | None:
+    """Check one session's metadata entry from the index, or return ``None`` when it is malformed."""
     if not isinstance(item, dict):
         return None
     try:
         size, mtime_ns, offset, head, tail = (item[name] for name in ("size", "mtime_ns", "offset", "head", "tail"))
         started, counted = item["started"], item["counted"]
         entries = item["entries"]
-        if not all(_whole(number) for number in (size, mtime_ns, offset, head, tail, entries)) or entries < 0:
-            return None
-        if not isinstance(counted, bool) or not (started is None or isinstance(started, str)):
-            return None
+    except (KeyError, TypeError):
+        return None
+    if not all(_whole(number) for number in (size, mtime_ns, offset, head, tail, entries)) or entries < 0:
+        return None
+    if not isinstance(counted, bool) or not (started is None or isinstance(started, str)):
+        return None
+    return _IndexMeta(size, mtime_ns, offset, head, tail, started, counted, entries)
+
+
+def _file_from_legacy_index(item: object) -> _File | None:
+    """Rebuild one file's entry from an old single-file index, with its replies inline."""
+    if not isinstance(item, dict):
+        return None
+    meta = _meta_from_index(item)
+    if meta is None:
+        return None
+    try:
         rows = tuple(_row_from_index(row) for row in item["rows"])
     except (KeyError, TypeError, ValueError):
         return None
-    return _File(size, mtime_ns, offset, head, tail, started, counted, rows, entries)
+    return _File(
+        meta.size,
+        meta.mtime_ns,
+        meta.offset,
+        meta.head,
+        meta.tail,
+        meta.started,
+        meta.counted,
+        rows,
+        meta.entries,
+        len(rows),
+        True,
+    )
+
+
+def _split_entries_from_index(
+    sessions: dict[object, object],
+) -> tuple[dict[str, tuple[_IndexMeta, int]], bool]:
+    """Check the metadata entries of a split index before any session cache file is opened."""
+    entries: dict[str, tuple[_IndexMeta, int]] = {}
+    dropped = False
+    for session_id, item in sessions.items():
+        if not isinstance(session_id, str) or not SAFE_SESSION_ID.match(session_id) or ".." in session_id:
+            dropped = True
+            continue
+        if not isinstance(item, dict):
+            dropped = True
+            continue
+        meta = _meta_from_index(item)
+        if meta is None:
+            dropped = True
+            continue
+        replies = item.get("replies")
+        if not isinstance(replies, int) or isinstance(replies, bool) or replies < 0:
+            dropped = True
+            continue
+        if not meta.counted and replies:
+            dropped = True
+            continue
+        entries[session_id] = (meta, replies)
+    return entries, dropped
+
+
+@dataclass(slots=True)
+class _SessionFold:
+    """What one session was charged for, kept so a later read folds only the replies appended since.
+
+    It holds live tallies, which :func:`_assemble` copies into a ledger; a ledger returned to a caller
+    therefore never shares a tally with the cache.
+    """
+
+    started: datetime
+    updated: datetime
+    title: str | None
+    entries: int
+    rows: tuple[Row, ...]
+    offset: int = 0
+    replies: int = 0
+    tally: Tally = field(default_factory=Tally)
+    models: dict[str, None] = field(default_factory=dict)
+    model_tallies: dict[str, Tally] = field(default_factory=dict)
+    days: dict[date, Tally] = field(default_factory=dict)
+    day_models: dict[date, dict[str, Tally]] = field(default_factory=dict)
+    day_hours: dict[date, dict[int, int]] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class _Fold:
+    """The per-session fold and who owns each reply, so a grown conversation costs only its new replies."""
+
+    tz: str
+    order: list[str] = field(default_factory=list)
+    sessions: dict[str, _SessionFold] = field(default_factory=dict)
+    owners: dict[RowKey, str] = field(default_factory=dict)
+    buckets: dict[int, tuple[date, int]] = field(default_factory=dict)
+    key_hashes: set[int] = field(default_factory=set)
+
+
+#: What ``read`` knows of one counted session: when it began, its id, folder, file state, and when it last changed.
+_Found = tuple[datetime, str, Path, _File, datetime]
 
 
 class LedgerReader:
     """Reads a workspace's ledger, reading as little as it can.
 
-    Two things are remembered. In memory, each file's result is kept while its size and
-    modification time are as they were, so opening ``/usage`` again a minute later reads the
-    session being worked in and nothing else. On disk, the index (see the module's notes) lets a
-    program that has just started pick up where the last one stopped, and lets a file that has
-    grown be read from where it was last read instead of from its first byte.
+    Three things are remembered. In memory, each file's result is kept while its size and
+    modification time are as they were, and the folded totals of each session are kept while its
+    replies only grow by appending, so opening ``/usage`` again a minute later folds the new
+    replies and nothing else. On disk, the index (see the module's notes) lets a program that has
+    just started pick up where the last one stopped, and lets a file that has grown be read from
+    where it was last read instead of from its first byte.
     """
 
     def __init__(self, root: str | Path, workspace: str | Path, *, index: bool = True) -> None:
@@ -566,25 +746,46 @@ class LedgerReader:
     def _place(self, directory: Path, index: bool) -> None:
         self.directory = directory
         self.index_path = self.directory / INDEX_FILE
+        self.rows_dir = self.directory / INDEX_DIR
+        self.fold_path = self.rows_dir / FOLD_FILE
         self.summary_path = self.directory / SUMMARY_FILE
         self._use_index = index
         self._files: dict[str, _File] = {}
+        self._saved: dict[str, _File] = {}
+        self._index_dirty = False
+        self._fold_cache_dirty = False
+        self._fold_lazy_rows = False
+        self._skip_fold_cache = False
+        self._meta: dict[str, tuple[int, int] | None] = {}
+        self._fold: _Fold | None = None
+        self._locked = threading.Lock()
         self._loaded = False
 
     def read(self) -> Ledger:
         """Return the ledger of every session the workspace holds right now."""
+        with self._locked:
+            return self._read()
+
+    def _read(self) -> Ledger:
         if not self._loaded:
             self._loaded = True
             if self._use_index:
                 self._files = self._load_index()
-        found: list[tuple[datetime, str, Path, _File]] = []
+        old_files = self._files
+        old_fold = self._fold
+        lazy = old_fold is not None and self._fold_lazy_rows
+        found: list[_Found] = []
         kept: dict[str, _File] = {}
+        meta: dict[str, tuple[int, int] | None] = {}
+        previous_rows: dict[str, tuple[Row, ...]] = {}
         changed = False
+        retitled: set[str] = set()
+        lazy_failed = False
         for path in sorted(self.directory.glob(f"*/{STORE_FILE}")):
             session_id = path.parent.name
             if not SAFE_SESSION_ID.match(session_id) or ".." in session_id:
                 continue
-            cached = self._files.get(session_id)
+            cached = old_files.get(session_id)
             try:
                 stat = path.stat()
             except OSError:
@@ -592,42 +793,485 @@ class LedgerReader:
             if cached is not None and cached.size == stat.st_size and cached.mtime_ns == stat.st_mtime_ns:
                 read: _File | None = cached
             else:
-                read = _scan(path, cached)
+                if cached is not None and not cached.rows_loaded:
+                    rows = self._load_rows(session_id, cached.offset, cached.replies)
+                    if rows is None:
+                        lazy_failed = True
+                        previous: _File | None = None
+                    else:
+                        previous = replace(cached, rows=rows, rows_loaded=True, replies=len(rows))
+                else:
+                    previous = cached
+                if lazy and cached is not None and previous is not None and cached.counted:
+                    previous_rows[session_id] = previous.rows
+                read = _scan(path, previous)
                 changed = True
             if read is None:
                 continue
             kept[session_id] = read
-            if read.counted:
-                began = parse_time(read.started) or datetime.fromtimestamp(0, tz=timezone.utc)
-                found.append((began, session_id, path, read))
+            if not read.counted:
+                continue
+            try:
+                meta_stat = (path.parent / SESSION_METADATA_FILE).stat()
+                stamp: tuple[int, int] | None = (meta_stat.st_mtime_ns, meta_stat.st_size)
+            except OSError:
+                stamp = None
+            meta[session_id] = stamp
+            if stamp != self._meta.get(session_id):
+                retitled.add(session_id)
+            began = parse_time(read.started) or datetime.fromtimestamp(0, tz=timezone.utc)
+            updated = datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc)
+            found.append((began, session_id, path, read, updated))
         # A session folder deleted since the last read is forgotten with it.
-        changed = changed or kept.keys() != self._files.keys()
+        changed = changed or kept.keys() != old_files.keys()
+        if self._index_dirty:
+            changed = True
+        tz = _tz_key()
+        if lazy and old_fold is not None:
+            if lazy_failed or old_fold.tz != tz:
+                lazy_failed = True
+            elif not changed and not retitled:
+                self._files = kept
+                self._meta = meta
+                self._maybe_save_fold_cache(old_fold)
+                return _assemble(old_fold)
+            else:
+                advanced = _advance_lazy_fold(old_fold, found, previous_rows, retitled, tz)
+                if advanced is not None:
+                    self._files = kept
+                    self._meta = meta
+                    if changed and self._use_index:
+                        self._index_dirty = not self._save_index(kept)
+                    if changed or retitled:
+                        self._fold_cache_dirty = True
+                    self._fold = advanced
+                    self._maybe_save_fold_cache(advanced)
+                    return _assemble(advanced)
+                lazy_failed = True
+        if lazy_failed:
+            self._skip_fold_cache = True
+            self._loaded = False
+            self._files = {}
+            self._meta = {}
+            self._fold = None
+            self._fold_lazy_rows = False
+            self._fold_cache_dirty = True
+            self._index_dirty = False
+            return self._read()
         self._files = kept
-        if changed and self._use_index and kept:
-            self._save_index(kept)
-        return _fold(found)
+        self._meta = meta
+        if changed and self._use_index:
+            self._index_dirty = not self._save_index(kept)
+        if old_fold is not None and old_fold.tz == tz and not self._fold_lazy_rows:
+            if not changed and not retitled:
+                self._maybe_save_fold_cache(old_fold)
+                return _assemble(old_fold)
+            fold = _advance_fold(old_fold, found, retitled)
+        else:
+            fold = None
+        if fold is None:
+            fold = _fold_all(found, tz)
+        self._fold = fold
+        if changed or retitled or fold is not old_fold:
+            self._fold_cache_dirty = True
+        self._maybe_save_fold_cache(fold)
+        return _assemble(fold)
 
     # -- the index ------------------------------------------------------------
+    def _rows_path(self, session_id: str) -> Path:
+        """Return the cache file holding one session's replies."""
+        return self.rows_dir / f"{session_id}.json"
+
     def _load_index(self) -> dict[str, _File]:
         """Return the files the index on disk describes, or none when it cannot be trusted."""
+        self._fold = None
+        self._fold_lazy_rows = False
+        self._fold_cache_dirty = True
+        self._saved = {}
+        skip_fold_cache = self._skip_fold_cache
+        self._skip_fold_cache = False
         try:
             data = json.loads(self.index_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except FileNotFoundError:
+            # A missing index costs nothing; a cache directory left behind without it is swept on read.
+            self._index_dirty = self.rows_dir.exists()
             return {}
-        if not isinstance(data, dict) or data.get("version") != INDEX_VERSION:
+        except (OSError, ValueError):
+            self._index_dirty = True
+            return {}
+        if not isinstance(data, dict):
+            self._index_dirty = True
             return {}
         sessions = data.get("sessions")
         if not isinstance(sessions, dict):
+            self._index_dirty = True
             return {}
+        version = data.get("version")
+        if version == INDEX_VERSION:
+            entries, dropped = _split_entries_from_index(sessions)
+            self._index_dirty = dropped
+            if not dropped and not skip_fold_cache:
+                folded = self._load_fold_cache(entries)
+                if folded is not None:
+                    files: dict[str, _File] = {}
+                    for session_id, (meta, replies) in entries.items():
+                        if meta.counted:
+                            files[session_id] = _File(
+                                meta.size,
+                                meta.mtime_ns,
+                                meta.offset,
+                                meta.head,
+                                meta.tail,
+                                meta.started,
+                                True,
+                                (),
+                                meta.entries,
+                                replies,
+                                False,
+                            )
+                        else:
+                            files[session_id] = _File(
+                                meta.size,
+                                meta.mtime_ns,
+                                meta.offset,
+                                meta.head,
+                                meta.tail,
+                                meta.started,
+                                False,
+                                (),
+                                meta.entries,
+                                0,
+                                True,
+                            )
+                    self._saved = dict(files)
+                    self._fold = folded
+                    self._fold_lazy_rows = True
+                    self._fold_cache_dirty = False
+                    return files
+            files = self._load_split_index(entries)
+            self._saved = dict(files)
+            self._fold_cache_dirty = True
+            return files
+        if version == LEGACY_INDEX_VERSION:
+            files, dropped = self._load_legacy_index(sessions)
+            # No per-session files exist yet; the first change writes the current shape whole.
+            self._saved = {}
+            self._index_dirty = dropped
+            return files
+        self._index_dirty = True
+        return {}
+
+    def _load_split_index(self, entries: dict[str, tuple[_IndexMeta, int]]) -> dict[str, _File]:
         files: dict[str, _File] = {}
-        for session_id, item in sessions.items():
-            entry = _file_from_index(item)
-            if entry is not None:
-                files[session_id] = entry
+        for session_id, (meta, replies) in entries.items():
+            if not meta.counted:
+                files[session_id] = _File(
+                    meta.size,
+                    meta.mtime_ns,
+                    meta.offset,
+                    meta.head,
+                    meta.tail,
+                    meta.started,
+                    False,
+                    (),
+                    meta.entries,
+                    0,
+                    True,
+                )
+                continue
+            rows = self._load_rows(session_id, meta.offset, replies)
+            if rows is None:
+                self._index_dirty = True
+                continue
+            files[session_id] = _File(
+                meta.size,
+                meta.mtime_ns,
+                meta.offset,
+                meta.head,
+                meta.tail,
+                meta.started,
+                True,
+                rows,
+                meta.entries,
+                len(rows),
+                True,
+            )
         return files
 
-    def _save_index(self, files: dict[str, _File]) -> None:
-        """Write the index whole and atomically; a store that cannot be written is left alone."""
+    def _load_rows(self, session_id: str, offset: int, replies: int) -> tuple[Row, ...] | None:
+        """Return the replies one session's cache file holds for this read point, or ``None`` when it is unusable."""
+        try:
+            data = json.loads(self._rows_path(session_id).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if (
+            not isinstance(data, dict)
+            or data.get("version") != INDEX_VERSION
+            or data.get("session") != session_id
+            or data.get("offset") != offset
+        ):
+            return None
+        raw_rows = data.get("rows")
+        if not isinstance(raw_rows, list) or len(raw_rows) != replies:
+            return None
+        try:
+            return tuple(_row_from_index(row) for row in raw_rows)
+        except (TypeError, ValueError):
+            return None
+
+    def _load_legacy_index(self, sessions: dict[object, object]) -> tuple[dict[str, _File], bool]:
+        files: dict[str, _File] = {}
+        dropped = False
+        for session_id, item in sessions.items():
+            if not isinstance(session_id, str) or not SAFE_SESSION_ID.match(session_id) or ".." in session_id:
+                dropped = True
+                continue
+            entry = _file_from_legacy_index(item)
+            if entry is None:
+                dropped = True
+                continue
+            files[session_id] = entry
+        return files, dropped
+
+    def _load_fold_cache(self, entries: dict[str, tuple[_IndexMeta, int]]) -> _Fold | None:
+        """Return the fold cache when it still matches the metadata and cache files, or ``None``."""
+        try:
+            data = json.loads(self.fold_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(data, dict) or data.get("version") != FOLD_VERSION:
+            return None
+        tz = _tz_key()
+        order = data.get("order")
+        raw_sessions = data.get("sessions")
+        raw_sidecars = data.get("sidecars")
+        raw_meta = data.get("meta")
+        hash_count = data.get("hash_count")
+        if (
+            data.get("tz") != tz
+            or not isinstance(order, list)
+            or not all(isinstance(session_id, str) for session_id in order)
+            or not isinstance(raw_sessions, dict)
+            or not isinstance(raw_sidecars, dict)
+            or not isinstance(raw_meta, dict)
+            or not isinstance(hash_count, int)
+            or isinstance(hash_count, bool)
+            or hash_count < 0
+        ):
+            return None
+        sessions: dict[str, _SessionFold] = {}
+        for session_id, raw in raw_sessions.items():
+            if not isinstance(session_id, str) or not SAFE_SESSION_ID.match(session_id) or ".." in session_id:
+                return None
+            state = _fold_session_from_index(raw)
+            if state is None:
+                return None
+            sessions[session_id] = state
+        counted = {session_id for session_id, (meta, _replies) in entries.items() if meta.counted}
+        if set(sessions) != counted or len(order) != len(sessions) or set(order) != counted:
+            return None
+        if sorted(sessions, key=lambda session_id: (sessions[session_id].started, session_id)) != order:
+            return None
+        if set(raw_sidecars) != counted:
+            return None
+        for session_id, (meta, replies) in entries.items():
+            if not meta.counted:
+                continue
+            state = sessions[session_id]
+            began = parse_time(meta.started) or datetime.fromtimestamp(0, tz=timezone.utc)
+            if (
+                state.started != began
+                or state.entries != meta.entries
+                or state.offset != meta.offset
+                or state.replies != replies
+            ):
+                return None
+            raw_stamp = raw_sidecars.get(session_id)
+            if (
+                not isinstance(raw_stamp, list)
+                or len(raw_stamp) != 2
+                or not all(_whole(number) and number >= 0 for number in raw_stamp)
+            ):
+                return None
+            try:
+                actual = self._rows_path(session_id).stat()
+            except OSError:
+                return None
+            if (raw_stamp[0], raw_stamp[1]) != (actual.st_size, actual.st_mtime_ns):
+                return None
+        hashes = _hashes_from_text(data.get("hashes"))
+        if hashes is None or len(hashes) != hash_count:
+            return None
+        if set(raw_meta) != counted:
+            return None
+        meta_stamps: dict[str, tuple[int, int] | None] = {}
+        for session_id in counted:
+            raw_stamp = raw_meta.get(session_id)
+            if raw_stamp is None:
+                meta_stamps[session_id] = None
+            elif (
+                isinstance(raw_stamp, list)
+                and len(raw_stamp) == 2
+                and all(_whole(number) and number >= 0 for number in raw_stamp)
+            ):
+                meta_stamps[session_id] = (raw_stamp[0], raw_stamp[1])
+            else:
+                return None
+        self._meta = meta_stamps
+        return _Fold(tz=tz, order=list(order), sessions=sessions, owners={}, buckets={}, key_hashes=hashes)
+
+    def _save_fold_cache(self, fold: _Fold, files: dict[str, _File]) -> bool:
+        """Write the folded totals and ownership fingerprints; answer whether they were written."""
+        counted = {session_id for session_id, item in files.items() if item.counted}
+        if set(fold.sessions) != counted:
+            return False
+        sidecars: dict[str, list[int]] = {}
+        for session_id in counted:
+            try:
+                stamp = self._rows_path(session_id).stat()
+            except OSError:
+                return False
+            sidecars[session_id] = [stamp.st_size, stamp.st_mtime_ns]
+        sessions: dict[str, dict[str, object]] = {}
+        for session_id in fold.order:
+            state = fold.sessions[session_id]
+            sessions[session_id] = {
+                "started": state.started.isoformat(),
+                "updated": state.updated.isoformat(),
+                "title": state.title,
+                "entries": state.entries,
+                "offset": state.offset,
+                "replies": state.replies,
+                "tally": _tally_to_list(state.tally),
+                "models": list(state.models),
+                "model_tallies": {name: _tally_to_list(tally) for name, tally in state.model_tallies.items()},
+                "days": {day.isoformat(): _tally_to_list(tally) for day, tally in state.days.items()},
+                "day_models": {
+                    day.isoformat(): {name: _tally_to_list(tally) for name, tally in model_map.items()}
+                    for day, model_map in state.day_models.items()
+                },
+                "day_hours": {
+                    day.isoformat(): {str(hour): tokens for hour, tokens in hour_map.items()}
+                    for day, hour_map in state.day_hours.items()
+                },
+            }
+        meta_payload: dict[str, list[int] | None] = {}
+        for session_id in counted:
+            meta_stamp = self._meta.get(session_id)
+            meta_payload[session_id] = None if meta_stamp is None else [meta_stamp[0], meta_stamp[1]]
+        payload: dict[str, object] = {
+            "version": FOLD_VERSION,
+            "tz": fold.tz,
+            "order": list(fold.order),
+            "hash_count": len(fold.key_hashes),
+            "hashes": _hashes_to_text(fold.key_hashes),
+            "sidecars": sidecars,
+            "meta": meta_payload,
+            "sessions": sessions,
+        }
+        return self._write(self.fold_path, payload)
+
+    def _maybe_save_fold_cache(self, fold: _Fold) -> None:
+        """Write the fold cache when it is dirty and the index it describes is on disk."""
+        if not self._use_index:
+            return
+        if not fold.sessions:
+            self._fold_cache_dirty = False
+            try:
+                self.fold_path.unlink()
+            except OSError:
+                pass
+            return
+        if not self._fold_cache_dirty or self._index_dirty:
+            return
+        if not self.rows_dir.is_dir():
+            return
+        if self._save_fold_cache(fold, self._files):
+            self._fold_cache_dirty = False
+
+    def _save_index(self, files: dict[str, _File]) -> bool:
+        """Write the session caches that changed and the small index naming them; answer whether the index was written."""
+        desired_counted = {session_id for session_id, item in files.items() if item.counted}
+        write: list[str] = []
+        for session_id in desired_counted:
+            item = files[session_id]
+            previous = self._saved.get(session_id)
+            if previous is item:
+                continue
+            if (
+                previous is None
+                or not previous.counted
+                or not previous.rows_loaded
+                or previous.offset != item.offset
+                or (previous.rows is not item.rows and previous.rows != item.rows)
+            ):
+                write.append(session_id)
+        if write:
+            try:
+                self.rows_dir.mkdir(parents=True, exist_ok=True)
+            except OSError:
+                return False
+        written: set[str] = set()
+        failed = False
+        for session_id in write:
+            item = files[session_id]
+            if not item.rows_loaded:
+                failed = True
+                continue
+            payload: dict[str, object] = {
+                "version": INDEX_VERSION,
+                "session": session_id,
+                "offset": item.offset,
+                "rows": [list(row) for row in item.rows],
+            }
+            if self._write(self._rows_path(session_id), payload):
+                written.add(session_id)
+            else:
+                failed = True
+        # Remove every cache file no counted session in ``files`` names, including stale ones and
+        # orphans left by a damaged or deleted index.
+        leftover: set[str] = set()
+        wanted = {f"{session_id}.json" for session_id in desired_counted}
+        try:
+            cache_files = list(self.rows_dir.glob("*.json"))
+        except OSError:
+            cache_files = []
+        for path in cache_files:
+            if path.name in wanted:
+                continue
+            session_id = path.name[: -len(".json")]
+            try:
+                path.unlink()
+            except FileNotFoundError:
+                pass
+            except OSError:
+                leftover.add(session_id)
+        saved = dict(self._saved)
+        for session_id, item in files.items():
+            previous = self._saved.get(session_id)
+            if item.counted:
+                if session_id in written or session_id not in write:
+                    saved[session_id] = item
+            elif previous is not None and previous.counted and session_id in leftover:
+                # Keep the counted entry so the next save retries removing its leftover cache file.
+                pass
+            else:
+                saved[session_id] = item
+        for session_id in list(saved):
+            if session_id not in files and (not saved[session_id].counted or session_id not in leftover):
+                del saved[session_id]
+        self._saved = saved
+        if not desired_counted:
+            try:
+                self.fold_path.unlink()
+            except OSError:
+                pass
+            try:
+                self.rows_dir.rmdir()
+            except OSError:
+                pass
+        if failed:
+            return False
         payload = {
             "version": INDEX_VERSION,
             "sessions": {
@@ -640,16 +1284,16 @@ class LedgerReader:
                     "started": item.started,
                     "counted": item.counted,
                     "entries": item.entries,
-                    "rows": [list(row) for row in item.rows],
+                    "replies": item.replies if item.counted else 0,
                 }
                 for session_id, item in files.items()
             },
         }
-        self._write(self.index_path, payload)
+        return self._write(self.index_path, payload)
 
-    def _write(self, path: Path, payload: dict[str, object]) -> None:
-        """Write a cache file whole and atomically; a store that cannot be written is left alone."""
-        _write_json(path, payload)
+    def _write(self, path: Path, payload: dict[str, object]) -> bool:
+        """Write a cache file whole and atomically; return whether it was written."""
+        return _write_json(path, payload)
 
     # -- the summary ----------------------------------------------------------
     def stats(self, session_ids: Iterable[str]) -> dict[str, SessionStats]:
@@ -663,6 +1307,10 @@ class LedgerReader:
 
         A session that is not counted (a subagent's) or cannot be read has no entry in the answer.
         """
+        with self._locked:
+            return self._stats(session_ids)
+
+    def _stats(self, session_ids: Iterable[str]) -> dict[str, SessionStats]:
         wanted = [
             session_id for session_id in session_ids if SAFE_SESSION_ID.match(session_id) and ".." not in session_id
         ]
@@ -679,7 +1327,7 @@ class LedgerReader:
                 break
             else:
                 return answer
-        ledger = self.read()
+        ledger = self._read()
         counted = {row.session_id: row for row in ledger.sessions}
         fresh: dict[str, tuple[tuple[int, int], SessionStats]] = {}
         for session_id, row in counted.items():
@@ -768,69 +1416,240 @@ class LedgerReader:
         self._write(self.summary_path, payload)
 
 
-def _fold(found: Iterable[tuple[datetime, str, Path, _File]]) -> Ledger:
-    """Fold sessions, oldest first, into a ledger that charges each reply once."""
-    ledger = Ledger()
-    seen: set[tuple[str, str, str, int, int, int]] = set()
-    buckets: dict[int, tuple[date, int]] = {}
-    for started, session_id, path, read in sorted(found, key=lambda item: (item[0], item[1])):
-        tally = Tally()
-        models: dict[str, None] = {}
-        session_days: dict[date, Tally] = {}
-        session_day_models: dict[date, dict[str, Tally]] = {}
+def _charge(state: _SessionFold, row: Row, fold: _Fold) -> None:
+    """Add one reply that a session owns to that session's totals."""
+    duration_ns, reasoning_duration_ns, ttft_ns = row[10], row[11], row[12]
+    gen_ns = (duration_ns - ttft_ns) if (0 < ttft_ns < duration_ns) else duration_ns
+    timed_out = row[5] if duration_ns > 0 and row[5] > 0 else 0
+    timed_dur = gen_ns if timed_out > 0 else 0
+    reply = Tally(
+        requests=1,
+        input_tokens=row[4],
+        output_tokens=row[5],
+        cache_read_tokens=row[6],
+        reasoning_tokens=row[7],
+        cache_reported=row[8],
+        cache_write_tokens=row[9],
+        duration_ns=duration_ns,
+        reasoning_duration_ns=reasoning_duration_ns,
+        timed_output_tokens=timed_out,
+        timed_duration_ns=timed_dur,
+        ttft_ns_sum=ttft_ns,
+        ttft_count=1 if ttft_ns > 0 else 0,
+    )
+    state.tally.add(reply)
+    model = row[3]
+    state.models[model] = None
+    state.model_tallies.setdefault(model, Tally()).add(reply)
+    bucket = row[2] // BUCKET_SECONDS
+    local = fold.buckets.get(bucket)
+    if local is None:
+        local_dt = datetime.fromtimestamp(bucket * BUCKET_SECONDS, tz=timezone.utc).astimezone()
+        local = (local_dt.date(), local_dt.hour)
+        fold.buckets[bucket] = local
+    day, hour = local
+    state.days.setdefault(day, Tally()).add(reply)
+    state.day_models.setdefault(day, {}).setdefault(model, Tally()).add(reply)
+    hours = state.day_hours.setdefault(day, {})
+    hours[hour] = hours.get(hour, 0) + reply.total
+
+
+def _fold_all(found: Iterable[_Found], tz: str) -> _Fold:
+    """Fold sessions, oldest first, into per-session totals that charge each reply once."""
+    fold = _Fold(tz=tz)
+    for started, session_id, path, read, updated in sorted(found, key=lambda item: (item[0], item[1])):
+        state = _SessionFold(
+            started,
+            updated,
+            _title_of(path.parent),
+            read.entries,
+            read.rows,
+            offset=read.offset,
+            replies=len(read.rows),
+        )
         for row in read.rows:
             key = _key_of(row)
-            if key in seen:
+            if key in fold.owners:
                 continue
-            seen.add(key)
-            duration_ns, reasoning_duration_ns, ttft_ns = row[10], row[11], row[12]
-            gen_ns = (duration_ns - ttft_ns) if (0 < ttft_ns < duration_ns) else duration_ns
-            timed_out = row[5] if duration_ns > 0 and row[5] > 0 else 0
-            timed_dur = gen_ns if timed_out > 0 else 0
-            reply = Tally(
-                requests=1,
-                input_tokens=row[4],
-                output_tokens=row[5],
-                cache_read_tokens=row[6],
-                reasoning_tokens=row[7],
-                cache_reported=row[8],
-                cache_write_tokens=row[9],
-                duration_ns=duration_ns,
-                reasoning_duration_ns=reasoning_duration_ns,
-                timed_output_tokens=timed_out,
-                timed_duration_ns=timed_dur,
-                ttft_ns_sum=ttft_ns,
-                ttft_count=1 if ttft_ns > 0 else 0,
+            fold.owners[key] = session_id
+            fold.key_hashes.add(_hash_key(key))
+            _charge(state, row, fold)
+        fold.sessions[session_id] = state
+        fold.order.append(session_id)
+    return fold
+
+
+def _advance_fold(fold: _Fold, found: list[_Found], retitled: set[str]) -> _Fold | None:
+    """Fold only the replies appended since the last read; return ``None`` when a full fold is needed.
+
+    A full fold is needed when a session is gone, changed its start, or lost replies; when an
+    appended reply belongs to a session that began later (so the earliest holder changes); or when
+    the time zone moved the local days.
+    """
+    ordered = sorted(found, key=lambda item: (item[0], item[1]))
+    order = [item[1] for item in ordered]
+    position = {session_id: number for number, session_id in enumerate(order)}
+    for began, session_id, _path, _read, _updated in ordered:
+        state = fold.sessions.get(session_id)
+        if state is not None and state.started != began:
+            return None
+    if any(session_id not in position for session_id in fold.sessions):
+        return None
+    plans: list[tuple[datetime, str, Path, _File, datetime, tuple[Row, ...]]] = []
+    for began, session_id, path, read, updated in ordered:
+        state = fold.sessions.get(session_id)
+        if state is None:
+            appended = read.rows
+        elif read.rows is state.rows:
+            appended = ()
+        else:
+            done = len(state.rows)
+            if len(read.rows) < done or read.rows[:done] != state.rows:
+                return None
+            appended = read.rows[done:]
+        here = position[session_id]
+        for row in appended:
+            key = _key_of(row)
+            owner = fold.owners.get(key)
+            if owner is not None and owner != session_id and position[owner] > here:
+                return None
+        plans.append((began, session_id, path, read, updated, appended))
+    # Everything checked: only now change the cached fold, so a refused advance leaves it as it was.
+    for began, session_id, path, read, updated, appended in plans:
+        state = fold.sessions.get(session_id)
+        if state is None:
+            state = _SessionFold(
+                began, updated, _title_of(path.parent), read.entries, (), offset=read.offset, replies=len(read.rows)
             )
-            tally.add(reply)
-            ledger.models.setdefault(row[3], Tally()).add(reply)
-            bucket = row[2] // BUCKET_SECONDS
-            if bucket not in buckets:
-                local_dt = datetime.fromtimestamp(bucket * BUCKET_SECONDS, tz=timezone.utc).astimezone()
-                buckets[bucket] = (local_dt.date(), local_dt.hour)
-            day, hour = buckets[bucket]
-            ledger.days.setdefault(day, Tally()).add(reply)
-            ledger.day_models.setdefault(day, {}).setdefault(row[3], Tally()).add(reply)
-            session_days.setdefault(day, Tally()).add(reply)
-            session_day_models.setdefault(day, {}).setdefault(row[3], Tally()).add(reply)
-            hour_map = ledger.day_hours.setdefault(day, {})
-            hour_map[hour] = hour_map.get(hour, 0) + reply.total
-            models[row[3]] = None
-        ledger.total.add(tally)
-        try:
-            updated = datetime.fromtimestamp(path.stat().st_mtime, tz=timezone.utc)
-        except OSError:
-            updated = started
-        title = _title_of(path.parent)
+            fold.sessions[session_id] = state
+        elif session_id in retitled:
+            state.title = _title_of(path.parent)
+        for row in appended:
+            key = _key_of(row)
+            if key in fold.owners:
+                continue
+            fold.owners[key] = session_id
+            fold.key_hashes.add(_hash_key(key))
+            _charge(state, row, fold)
+        state.rows = read.rows
+        state.entries = read.entries
+        state.updated = updated
+        state.offset = read.offset
+        state.replies = len(read.rows)
+    fold.order = order
+    return fold
+
+
+def _advance_lazy_fold(
+    fold: _Fold,
+    found: list[_Found],
+    previous_rows: dict[str, tuple[Row, ...]],
+    retitled: set[str],
+    tz: str,
+) -> _Fold | None:
+    """Add to a restored fold without opening the cache files of unchanged sessions.
+
+    Returns ``None`` when the change needs the full path; a new reply whose key was seen before
+    (a copy that could change who owns it), a gone session, changed history, or a moved time zone
+    falls back to folding every session again.
+    """
+    if fold.tz != tz:
+        return None
+    current = {item[1]: item for item in found}
+    if not set(fold.sessions) <= set(current):
+        return None
+    appended: dict[str, tuple[Row, ...]] = {}
+    new_hashes: set[int] = set()
+    for began, session_id, _path, read, _updated in found:
+        state = fold.sessions.get(session_id)
+        if state is None:
+            if not read.rows_loaded:
+                return None
+            added = read.rows
+        else:
+            if state.started != began:
+                return None
+            if not read.rows_loaded:
+                if read.offset != state.offset or read.replies != state.replies or read.entries != state.entries:
+                    return None
+                added = ()
+            else:
+                old_rows = previous_rows.get(session_id)
+                if old_rows is None:
+                    if read.offset == state.offset and read.replies == state.replies and read.entries == state.entries:
+                        added = ()
+                    else:
+                        return None
+                else:
+                    if len(read.rows) < len(old_rows) or read.rows[: len(old_rows)] != old_rows:
+                        return None
+                    added = read.rows[len(old_rows) :]
+        for row in added:
+            key_hash = _hash_key(_key_of(row))
+            if key_hash in fold.key_hashes or key_hash in new_hashes:
+                return None
+            new_hashes.add(key_hash)
+        appended[session_id] = added
+    for began, session_id, path, read, updated in found:
+        state = fold.sessions.get(session_id)
+        if state is None:
+            state = _SessionFold(
+                began, updated, _title_of(path.parent), read.entries, (), offset=read.offset, replies=read.replies
+            )
+            fold.sessions[session_id] = state
+        else:
+            if session_id in retitled:
+                state.title = _title_of(path.parent)
+            state.entries = read.entries
+            state.offset = read.offset
+            state.replies = read.replies
+        state.updated = updated
+        for row in appended.get(session_id, ()):
+            _charge(state, row, fold)
+            fold.key_hashes.add(_hash_key(_key_of(row)))
+    fold.order = sorted(fold.sessions, key=lambda session_id: (fold.sessions[session_id].started, session_id))
+    return fold
+
+
+def _assemble(fold: _Fold) -> Ledger:
+    """Return a fresh ledger from the folded sessions, copying the tallies the cache will keep changing."""
+    ledger = Ledger()
+    for session_id in fold.order:
+        state = fold.sessions[session_id]
+        ledger.total.add(state.tally)
+        for name, tally in state.model_tallies.items():
+            ledger.models.setdefault(name, Tally()).add(tally)
+        session_tally = Tally()
+        session_tally.add(state.tally)
+        session_days: dict[date, Tally] = {}
+        for day, day_tally in state.days.items():
+            ledger.days.setdefault(day, Tally()).add(day_tally)
+            copied = Tally()
+            copied.add(day_tally)
+            session_days[day] = copied
+        session_day_models: dict[date, dict[str, Tally]] = {}
+        for day, model_map in state.day_models.items():
+            target = ledger.day_models.setdefault(day, {})
+            copied_models: dict[str, Tally] = {}
+            for name, model_tally in model_map.items():
+                target.setdefault(name, Tally()).add(model_tally)
+                copied = Tally()
+                copied.add(model_tally)
+                copied_models[name] = copied
+            session_day_models[day] = copied_models
+        for day, hours in state.day_hours.items():
+            target_hours = ledger.day_hours.setdefault(day, {})
+            for hour, tokens in hours.items():
+                target_hours[hour] = target_hours.get(hour, 0) + tokens
         ledger.sessions.append(
             SessionUsage(
                 session_id,
-                title,
-                started,
-                updated,
-                tally,
-                tuple(models),
-                read.entries,
+                state.title,
+                state.started,
+                state.updated,
+                session_tally,
+                tuple(state.models),
+                state.entries,
                 days=session_days,
                 day_models=session_day_models,
             )
@@ -855,8 +1674,8 @@ def _stats_of(row: SessionUsage) -> SessionStats:
     )
 
 
-def _write_json(path: Path, payload: dict[str, object]) -> None:
-    """Write a cache file whole and atomically; a store that cannot be written is left alone."""
+def _write_json(path: Path, payload: dict[str, object]) -> bool:
+    """Write a cache file whole and atomically; return whether it was written."""
     temporary = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
     try:
         temporary.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
@@ -866,6 +1685,8 @@ def _write_json(path: Path, payload: dict[str, object]) -> None:
             temporary.unlink()
         except OSError:
             pass
+        return False
+    return True
 
 
 def _tz_key() -> str:
@@ -974,9 +1795,105 @@ def _day_model_tallies_from_index(raw: object) -> dict[date, dict[str, Tally]] |
     return found
 
 
-def _folder_stamps(folder: Path) -> dict[str, tuple[int, int, int]]:
-    """Return ``session_id -> (size, mtime_ns, metadata_mtime_ns)`` for every valid session in ``folder``."""
-    stamps: dict[str, tuple[int, int, int]] = {}
+def _day_hours_from_index(raw: object) -> dict[date, dict[int, int]] | None:
+    """Parse a ``day -> hour -> tokens`` map from the fold cache, or ``None`` when malformed."""
+    if not isinstance(raw, dict):
+        return None
+    found: dict[date, dict[int, int]] = {}
+    for day_str, hour_map in raw.items():
+        if not isinstance(day_str, str) or not isinstance(hour_map, dict):
+            return None
+        try:
+            day = date.fromisoformat(day_str)
+        except ValueError:
+            return None
+        parsed: dict[int, int] = {}
+        for hour_str, tokens in hour_map.items():
+            if not isinstance(hour_str, str) or not _whole(tokens) or tokens < 0:
+                return None
+            try:
+                hour = int(hour_str)
+            except ValueError:
+                return None
+            if not 0 <= hour <= 23:
+                return None
+            parsed[hour] = tokens
+        found[day] = parsed
+    return found
+
+
+def _fold_session_from_index(raw: object) -> _SessionFold | None:
+    """Parse one session's folded totals from the fold cache, or ``None`` when malformed."""
+    if not isinstance(raw, dict):
+        return None
+    started = parse_time(raw.get("started"))
+    updated = parse_time(raw.get("updated"))
+    if "title" not in raw:
+        return None
+    title = raw["title"]
+    entries = raw.get("entries")
+    offset = raw.get("offset")
+    replies = raw.get("replies")
+    if started is None or updated is None or not (title is None or isinstance(title, str)):
+        return None
+    if (
+        not isinstance(entries, int)
+        or isinstance(entries, bool)
+        or entries < 0
+        or not isinstance(offset, int)
+        or isinstance(offset, bool)
+        or offset < 0
+        or not isinstance(replies, int)
+        or isinstance(replies, bool)
+        or replies < 0
+    ):
+        return None
+    tally = _tally_from_list(raw.get("tally"))
+    models = raw.get("models")
+    raw_model_tallies = raw.get("model_tallies")
+    if (
+        tally is None
+        or not isinstance(models, list)
+        or not all(isinstance(name, str) for name in models)
+        or len(models) != len(set(models))
+        or not isinstance(raw_model_tallies, dict)
+    ):
+        return None
+    model_tallies: dict[str, Tally] = {}
+    for name, raw_tally in raw_model_tallies.items():
+        if not isinstance(name, str):
+            return None
+        parsed_tally = _tally_from_list(raw_tally)
+        if parsed_tally is None:
+            return None
+        model_tallies[name] = parsed_tally
+    if set(models) != set(model_tallies):
+        return None
+    days = _day_tallies_from_index(raw.get("days"))
+    day_models = _day_model_tallies_from_index(raw.get("day_models"))
+    day_hours = _day_hours_from_index(raw.get("day_hours"))
+    if days is None or day_models is None or day_hours is None:
+        return None
+    return _SessionFold(
+        started,
+        updated,
+        title,
+        entries,
+        (),
+        offset=offset,
+        replies=replies,
+        tally=tally,
+        models={name: None for name in models},
+        model_tallies=model_tallies,
+        days=days,
+        day_models=day_models,
+        day_hours=day_hours,
+    )
+
+
+def _folder_stamps(folder: Path) -> dict[str, tuple[int, int, int, int]]:
+    """Return ``session_id -> (size, mtime_ns, metadata_mtime_ns, metadata_size)`` for every valid session."""
+    stamps: dict[str, tuple[int, int, int, int]] = {}
     try:
         paths = sorted(folder.glob(f"*/{STORE_FILE}"))
     except OSError:
@@ -990,10 +1907,11 @@ def _folder_stamps(folder: Path) -> dict[str, tuple[int, int, int]]:
         except OSError:
             continue
         try:
-            meta_mtime_ns = (path.parent / SESSION_METADATA_FILE).stat().st_mtime_ns
+            meta_stat = (path.parent / SESSION_METADATA_FILE).stat()
+            meta_mtime_ns, meta_size = meta_stat.st_mtime_ns, meta_stat.st_size
         except OSError:
-            meta_mtime_ns = 0
-        stamps[session_id] = (stat.st_size, stat.st_mtime_ns, meta_mtime_ns)
+            meta_mtime_ns, meta_size = 0, 0
+        stamps[session_id] = (stat.st_size, stat.st_mtime_ns, meta_mtime_ns, meta_size)
     return stamps
 
 
@@ -1002,7 +1920,7 @@ class _CachedWorkspace:
     """One workspace folder's cached ledger and the file stamps that validate it."""
 
     owner: str
-    stamps: dict[str, tuple[int, int, int]]
+    stamps: dict[str, tuple[int, int, int, int]]
     ledger: Ledger
 
 
@@ -1031,16 +1949,16 @@ def _cached_workspace_from_index(item: object) -> _CachedWorkspace | None:
     total = _tally_from_list(raw_total)
     if total is None:
         return None
-    stamps: dict[str, tuple[int, int, int]] = {}
+    stamps: dict[str, tuple[int, int, int, int]] = {}
     for session_id, stamp in raw_stamps.items():
         if (
             not isinstance(session_id, str)
             or not isinstance(stamp, list)
-            or len(stamp) != 3
+            or len(stamp) != 4
             or not all(_whole(n) and n >= 0 for n in stamp)
         ):
             return None
-        stamps[session_id] = (stamp[0], stamp[1], stamp[2])
+        stamps[session_id] = (stamp[0], stamp[1], stamp[2], stamp[3])
     models: dict[str, Tally] = {}
     for name, raw_tally in raw_models.items():
         if not isinstance(name, str):
@@ -1151,7 +2069,7 @@ def _cached_workspace_to_index(entry: _CachedWorkspace) -> dict[str, object]:
     ledger = entry.ledger
     return {
         "owner": entry.owner,
-        "stamps": {sid: [stamp[0], stamp[1], stamp[2]] for sid, stamp in entry.stamps.items()},
+        "stamps": {sid: [stamp[0], stamp[1], stamp[2], stamp[3]] for sid, stamp in entry.stamps.items()},
         "total": _tally_to_list(ledger.total),
         "models": {name: _tally_to_list(tally) for name, tally in ledger.models.items()},
         "days": {day.isoformat(): _tally_to_list(tally) for day, tally in ledger.days.items()},
@@ -1193,15 +2111,30 @@ class GlobalLedgerReader:
     no recorded replies are omitted from the returned :class:`GlobalLedger`.
     """
 
-    def __init__(self, root: str | Path, *, index: bool = True) -> None:
+    def __init__(self, root: str | Path, *, index: bool = True, readers: Iterable[LedgerReader] = ()) -> None:
         self.root = Path(root).expanduser()
         self.index_path = self.root / GLOBAL_INDEX_FILE
         self._use_index = index
         self._lock = threading.Lock()
+        self._share_lock = threading.Lock()
         self._workspaces: dict[str, _CachedWorkspace] = {}
+        #: Readers by folder name; one the caller already keeps (see :meth:`share`) is used here too, so a
+        #: command that opens both the workspace and the global ledger reads and folds the current workspace once.
         self._readers: dict[str, LedgerReader] = {}
+        self._shared: set[str] = set()
+        for reader in readers:
+            self.share(reader)
         self._tz: str | None = None
         self._loaded = False
+
+    def share(self, reader: LedgerReader) -> None:
+        """Use ``reader`` for its workspace folder here too, when it belongs to this store root."""
+        if reader.directory.parent != self.root:
+            return
+        with self._share_lock:
+            name = reader.directory.name
+            self._readers[name] = reader
+            self._shared.add(name)
 
     def read(self) -> GlobalLedger:
         """Return the aggregated ledger across all owned workspaces right now."""
@@ -1234,18 +2167,21 @@ class GlobalLedgerReader:
             if cached is not None and cached.owner == owner and cached.stamps == stamps:
                 kept[folder.name] = cached
                 continue
-            reader = self._readers.get(folder.name)
+            with self._share_lock:
+                reader = self._readers.get(folder.name)
             if reader is None:
-                reader = LedgerReader.at(folder, index=self._use_index)
-                self._readers[folder.name] = reader
+                made = LedgerReader.at(folder, index=self._use_index)
+                with self._share_lock:
+                    reader = self._readers.setdefault(folder.name, made)
             ledger = reader.read()
             kept[folder.name] = _CachedWorkspace(owner=owner, stamps=stamps, ledger=ledger)
             changed = True
 
         changed = changed or kept.keys() != self._workspaces.keys()
         self._workspaces = kept
-        for stale in set(self._readers) - set(kept):
-            del self._readers[stale]
+        with self._share_lock:
+            for stale in set(self._readers) - set(kept) - self._shared:
+                del self._readers[stale]
         if changed and self._use_index:
             if kept:
                 self._save_index(tz, kept)
@@ -1289,6 +2225,37 @@ class GlobalLedgerReader:
             "workspaces": {name: _cached_workspace_to_index(entry) for name, entry in entries.items()},
         }
         _write_json(self.index_path, payload)
+
+
+def _copy_session_usage(row: SessionUsage, workspace: str) -> SessionUsage:
+    """Return a row tagged with its workspace whose tallies do not alias the cached workspace ledger."""
+    tally = Tally()
+    tally.add(row.tally)
+    days: dict[date, Tally] = {}
+    for day, day_tally in row.days.items():
+        copied = Tally()
+        copied.add(day_tally)
+        days[day] = copied
+    day_models: dict[date, dict[str, Tally]] = {}
+    for day, model_map in row.day_models.items():
+        copied_models: dict[str, Tally] = {}
+        for name, model_tally in model_map.items():
+            copied = Tally()
+            copied.add(model_tally)
+            copied_models[name] = copied
+        day_models[day] = copied_models
+    return SessionUsage(
+        row.session_id,
+        row.title,
+        row.started,
+        row.updated,
+        tally,
+        row.models,
+        row.entries,
+        workspace=workspace,
+        days=days,
+        day_models=day_models,
+    )
 
 
 def _fold_global(entries: dict[str, _CachedWorkspace]) -> GlobalLedger:
@@ -1338,7 +2305,7 @@ def _fold_global(entries: dict[str, _CachedWorkspace]) -> GlobalLedger:
                 target_ws_h[hour] = target_ws_h.get(hour, 0) + tokens
                 target_global_h[hour] = target_global_h.get(hour, 0) + tokens
         for row in ledger.sessions:
-            tagged = replace(row, workspace=owner)
+            tagged = _copy_session_usage(row, owner)
             ws_sessions.append(tagged)
             result.sessions.append(tagged)
 
