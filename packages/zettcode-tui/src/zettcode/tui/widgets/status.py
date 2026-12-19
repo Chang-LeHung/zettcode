@@ -48,6 +48,7 @@ class StatusBar(Widget):
         *,
         fit_left: Callable[[int], str | TextLine] | None = None,
         gap_fill: Callable[[int, int, int], str | TextLine] | None = None,
+        surface: bool = False,
     ) -> None:
         """Store both segments; either may be a callback evaluated at paint time.
 
@@ -58,12 +59,15 @@ class StatusBar(Widget):
             fit_left: If supplied, render the left segment with its actual column budget after reserving the right.
             gap_fill: Optional callback ``(start_col, gap_width, total_width)`` that paints the space between
                 the left and right segments (e.g. a full-width header light sweep).
+            surface: Fill the whole row with the theme's raised surface, so the bar reads as a component of its
+                own rather than as plain text on the page.
         """
         super().__init__()
         self.left = left
         self.right = right
         self.fit_left = fit_left
         self.gap_fill = gap_fill
+        self.surface = surface
 
     def measure(self, constraints: Constraints) -> Size:
         """Ask for one row and the combined width of both segments."""
@@ -77,6 +81,8 @@ class StatusBar(Widget):
         width = min(self.rect.width, canvas.width - self.rect.x)
         if width <= 0:
             return
+        if self.surface:
+            canvas.fill(self.rect.x, self.rect.y, width, 1, Style(background=self.theme.surface))
         right = self._line(self.right)
         right_width = right.width
         if right_width >= width:
@@ -126,7 +132,7 @@ class StatusBar(Widget):
     def _line(self, text: Text) -> TextLine:
         """Resolve a segment to a styled line, applying the bar style to bare spans."""
         value = text() if callable(text) else text
-        fallback = Style(foreground=self.theme.muted)
+        fallback = Style(foreground=self.theme.muted, background=self.theme.surface if self.surface else None)
         if isinstance(value, TextLine):
             return TextLine(tuple(self._tint(span, fallback) for span in value.spans), metadata=value.metadata)
         return TextLine((Span(value, fallback),))

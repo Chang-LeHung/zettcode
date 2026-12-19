@@ -24,6 +24,7 @@ from typing import TypeAlias, cast
 from zett_agent.agent import AgentRunContext
 from zett_agent.extensions.base import AgentExtension, ModelRequestNext
 from zett_agent.extensions.compaction import CompactedMessage
+from zett_agent.extensions.events import CompactionEvent, ExtensionEvent
 from zett_agent.messages import (
     AnyMessage,
     AssistantMessage,
@@ -461,6 +462,20 @@ class ContextExtension(AgentExtension):
         self._requests[session_id] = (tuple(request.messages), tuple(request.tools))
         self._pending.pop(session_id, None)
         self._template = (tuple(request.messages), tuple(request.tools))
+
+    async def on_event(self, context: AgentRunContext, event: ExtensionEvent) -> None:
+        """Replace the remembered request after a compaction with the compacted messages.
+
+        A manual compaction makes no model call, so ``before_model`` does not run and the remembered
+        request would keep describing the conversation the checkpoint folded away until the next turn.
+        """
+        if not isinstance(event, CompactionEvent) or is_ephemeral_side_run(context):
+            return
+        session_id = cast(str, context.config.session_id)
+        previous = self._requests.get(session_id)
+        tools = previous[1] if previous is not None else self.tools
+        self._pending.pop(session_id, None)
+        self._requests[session_id] = (tuple(context.state.messages), tools)
 
     @property
     def instructions(self) -> tuple[AnyMessage, ...]:

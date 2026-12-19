@@ -307,16 +307,15 @@ Collapsed workspace headers still show live rollup badges on the right, e.g. `�
   `/harness` or `/model` before sending the first prompt); click any session row to switch; wheel scrolls the sidebar
   independently of `TranscriptView`.
 - **Keyboard**:
-  - `Ctrl+B`: toggle sidebar visibility or move focus between `Composer` and `WorkspaceSidebar`.
+  - `Ctrl+\` / `Alt+S`: toggle sidebar visibility or move focus between `Composer` and `WorkspaceSidebar`.
   - Inside `WorkspaceSidebar`: `↑/↓` move, `←/→` collapse/expand workspace, `Enter` activate session and return focus
     to `Composer`, `n` new blank draft session in current workspace, `p` pin/unpin workspace or session, `x` close/hide
     the session tab from the active sidebar list (never deleting the persisted conversation on disk; if the session
     is currently `working`, prompt for confirmation before cancelling its active turn).
-  - Global fast-switch (without leaving `Composer`): `Alt+1`..`Alt+9`, `Alt+[` / `Alt+]`, `Ctrl+N` (new blank draft
-    session in active workspace), and `Alt+!` (jump directly to the next session in Tier 0
-    `waiting_approval`/`waiting_question`, or Tier 2 `unread`).
-  - `Ctrl+K`: fuzzy quick-switcher across all workspaces, active sessions, and disk history (also lets the user add a
-    new directory path to the sidebar).
+  - Global fast-switch (without leaving `Composer`): `Ctrl+Shift+←/→` previous/next session, `Ctrl+X [` / `Ctrl+X ]`
+    fallback previous/next, `Ctrl+X k` quick switcher, `Ctrl+X n` new blank draft session in the active workspace,
+    and `Ctrl+X !` jump directly to the next session in Tier 0 `waiting_approval`/`waiting_question`, or Tier 2
+    `unread`. Every shortcut can be rebound or unbound from `/keybinds`.
   - `Ctrl+C`: cancels **only** the active session's running turn (does not disturb background sessions).
   - `Ctrl+D` / TUI exit: if any session is `working`, `starting`, or waiting on approval, show a confirmation prompt
     before gracefully cancelling all running worker turns, flushing/saving history, and shutting down the subprocess
@@ -353,7 +352,7 @@ Session transcripts themselves remain in their existing stores (`SessionStore` f
 3. **Phase 3 — `WorkspaceSidebar` UI & persistence**:
    - Add `VRule` (if needed in `zettcode-tui`) and `WorkspaceSidebar` in `zettcode-app`, wired lazily into an `HBox`
      root layout (collapsed by default on launch with `^B sidebar` hints), responsive collapse, mouse interaction,
-     `Ctrl+B` / `Alt+1..9` / `Alt+!` / `Ctrl+K` bindings, and `workspaces.json` persistence.
+     `Ctrl+\` / `Ctrl+X` chord / `Ctrl+Shift+←/→` bindings, and `workspaces.json` persistence.
 4. **Phase 4 — Verification, startup budget & invariants**:
    - Headless `Harness` tests covering concurrent native + external turns, background approval non-interruption,
      anti-jitter freeze while navigating, and golden layout snapshots.

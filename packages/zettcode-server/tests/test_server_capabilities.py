@@ -64,10 +64,31 @@ async def test_the_workspace_usage_ledger_is_the_usage_pages_data():
     assert body["total"]["output_tokens"] == 180
     assert body["total"]["total_tokens"] == 1980
     assert body["total"]["cache_share"] == 700 / 1800
+    assert body["total"]["cache_write_tokens"] == 90
+    assert body["total"]["duration_ns"] == 3_000_000_000
+    assert body["total"]["timed_output_tokens"] == 150
+    assert body["total"]["ttft_count"] == 3
     assert body["sessions"][0]["id"] == "session-1" and body["sessions"][0]["entries"] == 4
     assert body["sessions"][0]["models"] == ["gpt-5"]
+    assert body["sessions"][0]["workspace"] == "/tmp/fake-workspace"
+    assert body["sessions"][0]["days"][0]["day"] == "2026-10-18"
     assert body["models"][0]["model"] == "gpt-5"
     assert body["days"][0]["day"] == "2026-10-18"
+    assert body["days"][0]["models"][0]["model"] == "gpt-5"
+    assert body["days"][0]["workspaces"][0]["workspace"] == "/tmp/fake-workspace"
+    assert body["days"][0]["hours"] == [{"hour": 12, "tokens": 1980}]
+
+
+async def test_the_global_usage_ledger_lists_workspaces_and_sessions():
+    async with serve(FakeClient()) as http:
+        body = (await http.get("/usage/global")).json()
+
+    assert body["total"]["total_tokens"] == 1980
+    assert body["workspaces"][0]["workspace"] == "/tmp/fake-workspace"
+    assert body["workspaces"][0]["sessions"] == 1
+    assert body["workspaces"][0]["model_totals"][0]["model"] == "gpt-5"
+    assert body["sessions"][0]["workspace"] == "/tmp/fake-workspace"
+    assert body["days"][0]["models"][0]["model"] == "gpt-5"
 
 
 async def test_session_stats_are_the_resume_panels_columns():

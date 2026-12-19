@@ -112,6 +112,8 @@ async def test_a_server_that_is_down_after_its_retries_says_what_it_answered(she
     seen: list[int] = []
 
     def handler(request):
+        if "You name conversations" in request.content.decode("utf-8"):
+            return httpx.Response(503, json={"error": {"message": "service unavailable, try later"}})
         seen.append(1)
         return httpx.Response(503, json={"error": {"message": "service unavailable, try later"}})
 

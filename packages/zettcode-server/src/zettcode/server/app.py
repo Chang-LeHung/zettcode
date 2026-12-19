@@ -11,7 +11,8 @@ import hmac
 import tempfile
 import weakref
 from collections.abc import AsyncIterator, Callable
-from contextlib import aclosing, asynccontextmanager
+from contextlib import aclosing, asynccontextmanager, suppress
+from functools import partial
 from pathlib import Path
 from typing import Annotated, Any
 
@@ -54,6 +55,7 @@ from .schemas import (
     DoctorOut,
     DoctorRequest,
     ErrorOut,
+    GlobalUsageOut,
     HarnessAddIn,
     HarnessAddPreviewIn,
     HarnessesOut,
@@ -72,6 +74,7 @@ from .schemas import (
     ModelUpdate,
     NodeCursorOut,
     NodesPageOut,
+    PinnedOut,
     PluginOut,
     PluginsOut,
     PluginSwitchIn,
@@ -89,6 +92,7 @@ from .schemas import (
     SendIn,
     SentOut,
     SessionCreate,
+    SessionOpen,
     SessionOut,
     SessionsOut,
     SessionStatsListOut,
@@ -108,6 +112,7 @@ from .serialize import (
     compaction_out,
     context_out,
     current_session_out,
+    global_ledger_out,
     harness_out,
     ledger_out,
     mention_out,
@@ -146,6 +151,33 @@ def failure_of(error: BaseException) -> tuple[int, str]:
         if isinstance(error, kind):
             return status, code
     return 500, "internal"
+
+
+async def _config_write(func: Callable[..., Any], /, *args: Any, **kwargs: Any) -> Any:
+    """Run one configuration-file write in a thread, keeping its caller's lock held through cancellation.
+
+    A cancelled endpoint must not release the shared config lock while the worker thread is still between its
+    read and its atomic replace: the next writer could complete first and then be overwritten by the stale
+    snapshot. Wait for the thread to finish before letting cancellation propagate.
+    """
+    loop = asyncio.get_running_loop()
+    future = loop.run_in_executor(None, partial(func, *args, **kwargs))
+    try:
+        return await asyncio.shield(future)
+    except asyncio.CancelledError:
+        while not future.done():
+            try:
+                await asyncio.shield(future)
+            except asyncio.CancelledError:
+                continue
+            except Exception:  # noqa: BLE001 - the caller is already cancelled; wait for the write to settle
+                break
+        if future.done():
+            try:
+                future.result()
+            except Exception:  # noqa: BLE001 - preserve cancellation as the outcome the caller asked for
+                pass
+        raise
 
 
 def error_body(code: str, message: str) -> dict[str, str]:
@@ -346,14 +378,22 @@ def create_app(settings: Settings, *, client_factory: ClientFactory | None = Non
         if runner.busy:
             raise SessionBusyError("A run is in progress; change the models when it ends")
         entry = body.entry()
-        if runner.ready:
-            # The client the runs use changes with the file, so the model it lists and the one the next prompt can
-            # choose are the file's at once; a rebuild would drop the conversation in progress and its settings.
-            await asyncio.to_thread(runner.client.add_model, entry)
-        else:
-            added = await asyncio.to_thread(add_model_entry, entry, path=settings.config_path)
-            await runner.start(model=added[-1].name)
-        return ModelsOut(models=[model_out(model) for model in runner.models_now()], current=runner.current_model)
+        async with runner.config_lock:
+            if runner.ready:
+                # The client the runs use changes with the file, so the model it lists and the one the next prompt can
+                # choose are the file's at once; a rebuild would drop the conversation in progress and its settings.
+                # The slot stays in use through the write and the refresh, so opening another session cannot
+                # tidy this client away under the file edit.
+                async with runner.session_slot() as held:
+                    edited = held.client
+                    try:
+                        await _config_write(edited.add_model, entry)
+                    finally:
+                        runner.refresh_model_catalogs(exclude=edited)
+            else:
+                added = await _config_write(add_model_entry, entry, path=settings.config_path)
+                await runner.start(model=added[-1].name)
+            return ModelsOut(models=[model_out(model) for model in runner.models_now()], current=runner.current_model)
 
     @protected.patch("/models/{name}", response_model=ModelsOut, tags=["models"])
     async def change_model(name: str, body: ModelUpdate, runner: RunnerDep) -> ModelsOut:
@@ -363,22 +403,38 @@ def create_app(settings: Settings, *, client_factory: ClientFactory | None = Non
         changes = body.changes()
         if not changes:
             raise ValueError("Name at least one field to change")
-        if runner.ready:
-            await asyncio.to_thread(runner.client.update_model, name, changes)
-        else:
-            await asyncio.to_thread(update_model_entry, name, changes, path=settings.config_path)
-        return ModelsOut(models=[model_out(model) for model in runner.models_now()], current=runner.current_model)
+        async with runner.config_lock:
+            if runner.ready:
+                # The slot stays in use through the write and the refresh, so opening another session cannot
+                # tidy this client away under the file edit.
+                async with runner.session_slot() as held:
+                    edited = held.client
+                    try:
+                        await _config_write(edited.update_model, name, changes)
+                    finally:
+                        runner.refresh_model_catalogs(exclude=edited)
+            else:
+                await _config_write(update_model_entry, name, changes, path=settings.config_path)
+            return ModelsOut(models=[model_out(model) for model in runner.models_now()], current=runner.current_model)
 
     @protected.delete("/models/{name}", response_model=ModelsOut, tags=["models"])
     async def delete_model(name: str, runner: RunnerDep) -> ModelsOut:
         """Remove one model from the configuration file; the last one cannot go, since a client needs one."""
         if runner.busy:
             raise SessionBusyError("A run is in progress; change the models when it ends")
-        if runner.ready:
-            await asyncio.to_thread(runner.client.remove_model, name)
-        else:
-            await asyncio.to_thread(remove_model_entry, name, path=settings.config_path)
-        return ModelsOut(models=[model_out(model) for model in runner.models_now()], current=runner.current_model)
+        async with runner.config_lock:
+            if runner.ready:
+                # The slot stays in use through the write and the refresh, so opening another session cannot
+                # tidy this client away under the file edit.
+                async with runner.session_slot() as held:
+                    edited = held.client
+                    try:
+                        await _config_write(edited.remove_model, name)
+                    finally:
+                        runner.refresh_model_catalogs(exclude=edited)
+            else:
+                await _config_write(remove_model_entry, name, path=settings.config_path)
+            return ModelsOut(models=[model_out(model) for model in runner.models_now()], current=runner.current_model)
 
     @protected.get("/settings", response_model=SettingsOut, tags=["models"])
     async def settings_out(runner: RunnerDep, session_id: str | None = None) -> SettingsOut:
@@ -408,36 +464,45 @@ def create_app(settings: Settings, *, client_factory: ClientFactory | None = Non
         ):
             raise ValueError("Name at least one of model, effort, permission, harness or compact_percent")
         async with runner.session_slot(update.session_id) as slot:
-            client = slot.client
-            if update.model is not None:
-                client.use_model(update.model)
-            if update.effort is not None:
-                client.use_effort(update.effort)
-            if update.permission is not None:
-                client.use_permission(update.permission)
-            if update.harness is not None:
-                client.use_harness(update.harness)
-            unsaved: str | None = None
-            if update.compact_percent is not None:
-                if slot.busy:
-                    raise SessionBusyError("A run is in progress; move the compaction point when it ends")
-                _, unsaved = await asyncio.to_thread(client.use_compact_percent, update.compact_percent)
-            runner.record_session_settings(
-                slot.session_id,
-                model=update.model,
-                effort=update.effort,
-                permission=update.permission,
-                harness=update.harness,
-            )
-            current = SettingsOut(
-                model=model_out(client.model),
-                effort=client.effort,
-                efforts=list(client.efforts),
-                permission=client.permission,
-                permissions=list(client.permissions),
-                harness=client.harness,
-            )
-            return current.model_copy(update={"unsaved": unsaved}) if unsaved else current
+            async with slot.settings_lock, runner.config_lock:
+                client = slot.client
+                if update.model is not None:
+                    wanted = update.model
+                    if not any(wanted in (model.name, model.model) for model in client.models):
+                        # The model may have been added by another process (the terminal's /config) since this
+                        # client was built; read the file's list before refusing it.
+                        refresh = getattr(client, "_refresh_models", None)
+                        if callable(refresh):
+                            with suppress(Exception):
+                                refresh()
+                    client.use_model(update.model)
+                if update.effort is not None:
+                    client.use_effort(update.effort)
+                if update.permission is not None:
+                    client.use_permission(update.permission)
+                if update.harness is not None:
+                    client.use_harness(update.harness)
+                unsaved: str | None = None
+                compact_model: Any = None
+                if update.compact_percent is not None:
+                    compact_model, unsaved = await _config_write(client.use_compact_percent, update.compact_percent)
+                runner.record_session_settings(
+                    slot.session_id,
+                    model=update.model,
+                    effort=update.effort,
+                    permission=update.permission,
+                    harness=update.harness,
+                    client=client,
+                )
+                current = SettingsOut(
+                    model=model_out(compact_model or client.model),
+                    effort=client.effort,
+                    efforts=list(client.efforts),
+                    permission=client.permission,
+                    permissions=list(client.permissions),
+                    harness=client.harness,
+                )
+                return current.model_copy(update={"unsaved": unsaved}) if unsaved else current
 
     @protected.get("/sessions", response_model=SessionsOut, tags=["sessions"])
     async def list_sessions(runner: RunnerDep, limit: Annotated[int, Query(ge=1, le=200)] = 20) -> SessionsOut:
@@ -453,7 +518,7 @@ def create_app(settings: Settings, *, client_factory: ClientFactory | None = Non
 
         A run in the conversation being left goes on there, and shows as running in the list.
         """
-        session = await runner.new_session()
+        session = await runner.new_session(pin=body.pin if body is not None else False)
         if body is not None and body.title:
             await session.rename(body.title)
         return SessionOut(id=session.id, title=session.title, current=True)
@@ -468,23 +533,35 @@ def create_app(settings: Settings, *, client_factory: ClientFactory | None = Non
             if was_locked:
                 slot.client.session.retake()
                 if not slot.client.session.locked:
+                    runner._reconcile_session_settings(session_id, slot.client)
                     runner._apply_session_settings(slot, session_id)
             return current_session_out(slot.client.session)
 
     @protected.post("/sessions/{session_id}/open", response_model=CurrentSessionOut, tags=["sessions"])
-    async def open_session(session_id: str, runner: RunnerDep) -> CurrentSessionOut:
+    async def open_session(session_id: str, runner: RunnerDep, body: SessionOpen | None = None) -> CurrentSessionOut:
         """Continue a stored conversation: the next prompt goes to it.
 
         A run in the conversation being left goes on there. Opening a conversation that is running brings it back as
-        it is, run and all.
+        it is, run and all. ``pin`` keeps the opened slot from being reused or tidied before the caller records it.
         """
-        session = await runner.open_session(session_id)
+        session = await runner.open_session(session_id, pin=body.pin if body is not None else False)
         return current_session_out(session)
 
     @protected.post("/sessions/{session_id}/close", response_model=ClosedOut, tags=["sessions"])
     async def close_session(session_id: str, runner: RunnerDep) -> ClosedOut:
         """Release an idle open slot for ``session_id`` so its session lock is freed."""
         return ClosedOut(closed=await runner.close_session(session_id))
+
+    @protected.post("/sessions/{session_id}/pin", response_model=PinnedOut, tags=["sessions"])
+    async def pin_session(session_id: str, runner: RunnerDep) -> PinnedOut:
+        """Keep ``session_id``'s slot open while a front end holds it, even when idle and aside."""
+        return PinnedOut(pinned=await runner.pin_session(session_id))
+
+    @protected.post("/sessions/{session_id}/unpin", response_model=PinnedOut, tags=["sessions"])
+    async def unpin_session(session_id: str, runner: RunnerDep) -> PinnedOut:
+        """Let an idle ``session_id`` slot be tidied, releasing it when nothing else needs it."""
+        await runner.unpin_session(session_id)
+        return PinnedOut(pinned=False)
 
     @protected.post("/sessions/current/rename", response_model=SessionOut, tags=["sessions"])
     async def rename_session(body: RenameRequest, runner: RunnerDep, session_id: str | None = None) -> SessionOut:
@@ -599,6 +676,11 @@ def create_app(settings: Settings, *, client_factory: ClientFactory | None = Non
         workspace and not only this one.
         """
         return ledger_out(await runner.usage_ledger())
+
+    @protected.get("/usage/global", response_model=GlobalUsageOut, tags=["usage"])
+    async def global_usage(runner: RunnerDep) -> GlobalUsageOut:
+        """Return what every owned workspace under the store root has spent: by workspace, session, model and day."""
+        return global_ledger_out(await runner.global_usage())
 
     @protected.get("/sessions/current/stats", response_model=SessionStatsOut | None, tags=["sessions"])
     async def stats_of_session(runner: RunnerDep) -> SessionStatsOut | None:
@@ -770,11 +852,11 @@ def create_app(settings: Settings, *, client_factory: ClientFactory | None = Non
         )
 
     @protected.post("/sessions/current/name", response_model=SessionOut, tags=["sessions"])
-    async def name_session(runner: RunnerDep, session_id: str | None = None) -> SessionOut:
+    async def name_session(runner: RunnerDep, session_id: str | None = None, question: str | None = None) -> SessionOut:
         """Ask the model for a name for this conversation, and give it one."""
         async with runner.session_slot(session_id) as slot:
             session = slot.client.session
-            title = await session.name_it()
+            title = await session.name_it(question=question)
             return SessionOut(id=session.id, title=title, current=slot is runner._slot)
 
     @protected.get("/sessions/current/export", tags=["sessions"], response_class=Response)
@@ -938,6 +1020,7 @@ def create_app(settings: Settings, *, client_factory: ClientFactory | None = Non
                     via=waiting.message.via,
                     hops=waiting.message.hops,
                     session_id=owner_id if include_session else None,
+                    group=waiting.message.group or None,
                 )
                 for owner_id, waiting in entries
             ]

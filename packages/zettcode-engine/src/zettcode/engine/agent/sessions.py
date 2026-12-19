@@ -198,41 +198,59 @@ class SessionsMixin(ContextMixin):
         await self.runtime.persistence.set_title(self.session_id, title)
         return title.strip()
 
-    async def title_session(self, session_id: str) -> str | None:
-        """Name a session from its first exchange, unless it already has a title.
+    async def title_session(self, session_id: str, *, question: str | None = None) -> str | None:
+        """Name a session from its first user message, unless it already has a title.
 
-        The call is a background nicety: it reads the stored branch, asks the
-        active model for a short title, and appends that title to the session.
+        The call is a background nicety: it reads the stored branch (or the question the caller
+        supplied before the first message is stored), asks the active model for a short title,
+        and appends that title to the session.
 
         Args:
             session_id: Session to name.
+            question: The reader's first message, used when the session has no stored user message yet.
 
         Returns:
             The stored title, or ``None`` when the session was already named, has
-            no first exchange yet, or the model replied with nothing usable.
+            no first message yet, or the model replied with nothing usable.
         """
         if self.runtime.persistence.session_title(session_id) is not None:
             return None
         if session_id == self.session_id and self.session_locked:
             return None  # a nicety, and not one that is worth writing into a session that is not ours
-        session = self.runtime.persistence.read(session_id)
-        branch = session.branch()
-        question = next(
+        try:
+            session = self.runtime.persistence.read(session_id)
+            branch = session.branch()
+        except (ValueError, OSError):
+            branch = ()
+        stored_question = next(
             (line.message[0].text for line in branch if isinstance(line.message[0], UserMessage)),
             None,
         )
+        first_question = stored_question or (question.strip() if question and question.strip() else None)
         answer = next(
             (line.message[0].content for line in reversed(branch) if isinstance(line.message[0], AssistantMessage)),
             None,
         )
-        if not question or not answer:
+        if not first_question:
             return None
-        await self.runtime.start()
+        if self.runtime.model is None:
+            await self.runtime.start()
         # A level the model takes, so naming the session cannot be what fails on an endpoint that lacks `low`.
         effort = self.runtime.required_model.accepted_effort(ReasoningEffort.LOW)
-        title = await summarize_title(self.runtime.provider, question=question, answer=answer, effort=effort)
+        title = await summarize_title(
+            self.runtime.provider,
+            question=first_question,
+            answer=answer or "",
+            effort=effort,
+        )
         # A reader can name the session while the summarizer is waiting on the model.
         if title is None or self.runtime.persistence.session_title(session_id) is not None:
             return None
+        try:
+            stored = self.runtime.persistence.read(session_id)
+        except (ValueError, OSError):
+            return None
+        if stored.header is None and stored.message_count == 0:
+            return None  # a cancelled/failed first turn must not leave an empty named session behind
         await self.runtime.persistence.set_title(session_id, title)
         return title

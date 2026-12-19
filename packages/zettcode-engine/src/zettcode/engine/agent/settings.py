@@ -135,18 +135,21 @@ class SettingsMixin(AgentBase):
         self._commit_models(text)
         return self.runtime.config.models[index]
 
-    def change_compact_percent(self, percent: float) -> tuple[ModelConfig, str | None]:
+    def change_compact_percent(self, percent: float, *, apply: bool = True) -> tuple[ModelConfig, str | None]:
         """Compact the model in use at ``percent`` of its window from the next request, and write it to the config file.
 
         The running session is changed whatever becomes of the file, since the reader asked for it now: a file
         that cannot be edited (no file, a layout the editor refuses) leaves the change for this run only, and the
-        reason is returned beside the model so it can be said.
+        reason is returned beside the model so it can be said. ``apply=False`` writes the configuration without
+        changing the live session, for a change that must wait until the current run ends.
 
         Args:
             percent: Share of the window, more than 0 and at most 100.
+            apply: Change the live session now; ``False`` persists the choice for a later call to apply.
 
         Returns:
-            The model now in use, and why the file was not changed (``None`` when it was).
+            The model now in use (or the chosen model when ``apply=False``), and why the file was not changed
+            (``None`` when it was).
 
         Raises:
             ValueError: The percentage is invalid, no model is configured, or a process override is active.
@@ -161,9 +164,30 @@ class SettingsMixin(AgentBase):
             raise ValueError(self.runtime.no_model_refusal)
         active = self.runtime.required_model
         value = int(percent) if float(percent).is_integer() else percent
+        if not apply:
+            try:
+                for index, (model, entry) in enumerate(self.file_models()):
+                    if model == active or replace(model, compact_percent=active.compact_percent) == active:
+                        text = replace_model(
+                            self._read_config_file(), index, {**entry, "compact_percent": value}, where=self.config_file
+                        )
+                        path = self.config_file
+                        try:
+                            write_text_atomically(path, text)
+                        except OSError as error:
+                            raise ConfigEditError(f"{path} could not be written: {error}") from error
+                        return replace(active, compact_percent=float(percent)), None
+            except ConfigEditError as error:
+                reason = str(error)
+            else:
+                reason = "the model in use is not in the config file"
+            edited = replace(active, compact_percent=float(percent))
+            if any(model == active for model in self.runtime.provided_models):
+                return edited, "a model a plugin offers has no line in the config file"
+            return edited, reason
         try:
             for index, (model, entry) in enumerate(self.file_models()):
-                if model == active:
+                if model == active or replace(model, compact_percent=active.compact_percent) == active:
                     return self.update_configured_model(index, {**entry, "compact_percent": value}), None
         except ConfigEditError as error:
             reason = str(error)
@@ -176,10 +200,41 @@ class SettingsMixin(AgentBase):
                 self.runtime.replace_provided(tuple(edited if model == active else model for model in provided)),
                 "a model a plugin offers has no line in the config file",
             )
+        configured = self.runtime.file_models or self.runtime.config.models
+        if any(model == active for model in configured):
+            return (
+                self.runtime.replace_models(tuple(edited if model == active else model for model in configured)),
+                reason,
+            )
         # The model in use came from neither list (a runtime a test built by hand): change it for this run.
         self.runtime.active_model = edited
         self.runtime.resize_compaction(edited)
         return edited, reason
+
+    def apply_pending_compact_percent(self, model: ModelConfig, percent: float) -> None:
+        """Adopt a compaction point already written for ``model`` into the live session, without writing the file.
+
+        The reader chose a threshold while a turn was running, and then another model was selected before that turn
+        ended. The write went to ``model``'s entry; this moves the live list (and the active model, when it is the
+        one) to match, and never touches another model's entry.
+        """
+        edited = replace(model, compact_percent=float(percent))
+
+        def matches(entry: ModelConfig) -> bool:
+            return entry == model or replace(entry, compact_percent=model.compact_percent) == model
+
+        provided = self.runtime.provided_models
+        if any(matches(entry) for entry in provided):
+            self.runtime.replace_provided(tuple(edited if matches(entry) else entry for entry in provided))
+            return
+        configured = self.runtime.file_models or self.runtime.config.models
+        if any(matches(entry) for entry in configured):
+            self.runtime.replace_models(tuple(edited if matches(entry) else entry for entry in configured))
+            return
+        # The model came from neither list (a runtime built by hand): change it for this run.
+        if self.runtime.active_model is not None and matches(self.runtime.active_model):
+            self.runtime.active_model = replace(self.runtime.active_model, compact_percent=float(percent))
+            self.runtime.resize_compaction(self.runtime.active_model)
 
     def remove_configured_model(self, index: int) -> ModelConfig:
         """Remove model number ``index`` (from zero) from the file and this session.

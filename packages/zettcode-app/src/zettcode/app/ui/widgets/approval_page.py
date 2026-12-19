@@ -221,6 +221,11 @@ class ApprovalPage(Widget):
         """Hand the highlighted row to the shell."""
         self.on_choice(self.choice)
 
+    def interrupt(self) -> bool:
+        """Treat Ctrl-C as the abort row, so the waiting run is answered instead of left suspended."""
+        self.on_choice(ApprovalChoice.ABORT)
+        return True
+
     def capture_event(self, event, host: Host) -> bool:
         """Commit a keyed row, or abort on Escape, before anything else sees it."""
         key = pressed(event)

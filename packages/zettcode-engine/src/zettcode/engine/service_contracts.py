@@ -15,7 +15,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
     from pathlib import Path
 
     from zettcode.engine.extensions.context import ContextReport
-    from zettcode.engine.storage.ledger import Ledger
+    from zettcode.engine.storage.ledger import GlobalLedger, Ledger
     from zettcode.engine.storage.metadata import SessionInfo
 
 SESSION_STORE = "session-store"
@@ -50,6 +50,10 @@ class UsageLedgerService(ABC):
     @abstractmethod
     async def ledger(self) -> Ledger:
         """Return the engine's ledger; a page translates it at its own edge."""
+
+    @abstractmethod
+    async def global_ledger(self) -> GlobalLedger:
+        """Return the aggregated ledger across every owned workspace under the store root."""
 
 
 @dataclass(frozen=True, slots=True)

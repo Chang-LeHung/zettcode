@@ -126,6 +126,11 @@ class TuiSessionState:
     run_task: asyncio.Task[None] | None = None
     command_task: asyncio.Task[None] | None = None
     side_task: asyncio.Task[None] | None = None
+    title_task: asyncio.Task[None] | None = None
+    #: Whether a secondary native session still waits for its model-generated title, and the first prompt to name it from.
+    auto_title_pending: bool = False
+    auto_title_question: str | None = None
+    auto_title_attempts: int = 0
     queued_commands: list[tuple[Any, str, str]] = field(default_factory=list)
     permission: str | None = None
     effective_permission: str | None = None
@@ -134,6 +139,18 @@ class TuiSessionState:
     locked: bool = False
     outcome: str | None = None
     last_turn: TurnContext | None = None
+    #: The single in-flight load of an unloaded secondary session, shared by duplicate activations.
+    load_task: asyncio.Task[None] | None = None
+    #: Older external-history cursor and loaded events for scrolling above the initial page.
+    external_older: int | None = None
+    external_events: tuple[Any, ...] = ()
+    external_anchors: dict[Any, Any] = field(default_factory=dict)
+    external_history_task: asyncio.Task[None] | None = None
+    #: Effective compaction share per model for this session when its worker reported one.
+    compact_percents: dict[str, float] = field(default_factory=dict)
+    #: Latest request sequence per model, so an older response cannot overwrite a newer threshold.
+    compact_requests: dict[str, int] = field(default_factory=dict)
+    compact_seq: int = 0
 
     @property
     def is_attention(self) -> bool:
@@ -180,8 +197,8 @@ def session_sort_key(session: TuiSessionState) -> tuple[int, float, str]:
 
 def workspace_sort_key(
     workspace: WorkspaceEntry, sessions: list[TuiSessionState]
-) -> tuple[int, int, int, int, float, str]:
-    """Return the deterministic sort key for a workspace (live-first over pinned)."""
+) -> tuple[int, int, int, int, float, float, str]:
+    """Return the deterministic sort key for a workspace (live-first, then pinned, then newest added/active)."""
     has_attention = any(s.is_attention for s in sessions)
     has_working = any(s.is_working for s in sessions)
     has_unread = any(s.unread or s.sticky_tier2 for s in sessions)
@@ -191,6 +208,7 @@ def workspace_sort_key(
         0 if has_working else 1,
         0 if has_unread else 1,
         0 if workspace.pinned else 1,
+        -workspace.added_at,
         -latest,
         str(workspace.path),
     )
@@ -231,8 +249,6 @@ class WorkbenchState:
                 existing.pinned = True
             if collapsed:
                 existing.collapsed = True
-            if added_at > existing.added_at:
-                existing.added_at = added_at
             if default_harness is not None:
                 existing.default_harness = default_harness
             if default_model is not None:
@@ -496,15 +512,21 @@ def load_workbench_prefs(workbench: WorkbenchState, path: Path = DEFAULT_WORKSPA
             continue
         if norm not in workbench.workspaces and not norm.is_dir():
             continue
+        raw_added = item.get("added_at")
+        saved_added = (
+            float(raw_added) if isinstance(raw_added, (int, float)) and not isinstance(raw_added, bool) else None
+        )
         entry = workbench.ensure_workspace(
             norm,
             pinned=bool(item.get("pinned", False)),
             collapsed=bool(item.get("collapsed", False)),
-            added_at=float(item.get("added_at", 0.0)),
+            added_at=saved_added if saved_added is not None else 0.0,
             default_harness=item.get("default_harness") if isinstance(item.get("default_harness"), str) else None,
             default_model=item.get("default_model") if isinstance(item.get("default_model"), str) else None,
             show_all_history=bool(item.get("show_all_history", False)),
         )
+        if saved_added is not None:
+            entry.added_at = saved_added
         entry.collapsed = bool(item.get("collapsed", False))
         entry.pinned = bool(item.get("pinned", False))
 

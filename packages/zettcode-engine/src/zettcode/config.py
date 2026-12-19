@@ -23,7 +23,7 @@ from zett_agent.extensions.shell_approval import ShellApprovalMode
 from zett_agent.model import ReasoningEffort
 
 from zettcode._compat import tomllib
-from zettcode.keybinds import KEYBIND_KEYS, normalize_keybind
+from zettcode.keybinds import KEYBIND_KEYS, is_explicit_unbind, normalize_keybind
 from zettcode.paths import (
     DEFAULT_HARNESS_DIR,
     DEFAULT_MCP_CONFIG,
@@ -598,6 +598,8 @@ class ZettCodeConfig:
     trusted_foreground_harnesses: tuple[str, ...] = DEFAULT_TRUSTED_FOREGROUND_HARNESSES
     #: User keybinding overrides from ``[keybinds]`` (action name -> canonical key id, or ``""`` for unbound).
     keybinds: Mapping[str, str] = field(default_factory=dict)
+    #: Actions explicitly written as ``"none"`` (unbound), which suppresses their default aliases.
+    keybinds_unbound: frozenset[str] = field(default_factory=frozenset)
 
     def __post_init__(self) -> None:
         """Normalize the paths and reject settings that cannot build a runtime.
@@ -634,9 +636,10 @@ class ZettCodeConfig:
             "trusted_foreground_harnesses",
             _read_names(self.trusted_foreground_harnesses, "trusted_foreground_harnesses"),
         )
-        if self.keybinds:
-            from .keybinds import KEYBIND_KEYS, normalize_keybind
+        if self.keybinds or self.keybinds_unbound:
+            from .keybinds import KEYBIND_KEYS, is_explicit_unbind, normalize_keybind
 
+            unbound = set(self.keybinds_unbound)
             normalized_kb: dict[str, str] = {}
             for kb_action, kb_val in self.keybinds.items():
                 if not isinstance(kb_action, str) or kb_action not in KEYBIND_KEYS:
@@ -645,8 +648,11 @@ class ZettCodeConfig:
                     )
                 if not isinstance(kb_val, str):
                     raise ValueError(f"keybinds[{kb_action!r}] must be a string")
+                if is_explicit_unbind(kb_val):
+                    unbound.add(kb_action)
                 normalized_kb[kb_action] = normalize_keybind(kb_val)
             object.__setattr__(self, "keybinds", normalized_kb)
+            object.__setattr__(self, "keybinds_unbound", frozenset(unbound))
         object.__setattr__(self, "workspace", workspace)
         object.__setattr__(self, "store", store)
         object.__setattr__(
@@ -1141,12 +1147,15 @@ def load_config(
     statusline = _read_table(raw_statusline, "statusline", source, STATUSLINE_KEYS | extra_parts)
     raw_keybinds = _read_table(data.get("keybinds"), "keybinds", source, KEYBIND_KEYS)
     keybinds: dict[str, str] = {}
+    keybinds_unbound: set[str] = set()
     for action, raw_key in raw_keybinds.items():
         text_key = _typed(raw_key, f"Config key 'keybinds.{action}' in {source}", str)
         try:
             keybinds[action] = normalize_keybind(text_key)
         except ValueError as error:
             raise ValueError(f"Config key 'keybinds.{action}' in {source}: {error}") from error
+        if is_explicit_unbind(text_key):
+            keybinds_unbound.add(action)
 
     return ZettCodeConfig(
         workspace=Path(workspace),
@@ -1211,4 +1220,5 @@ def load_config(
         ),
         update_enabled=bool(_setting(update, "enabled", bool, True)),
         keybinds=keybinds,
+        keybinds_unbound=frozenset(keybinds_unbound),
     )

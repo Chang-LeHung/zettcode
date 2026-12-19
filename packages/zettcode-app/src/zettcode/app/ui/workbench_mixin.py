@@ -8,7 +8,7 @@ import logging
 from collections.abc import Sequence
 from pathlib import Path
 from time import time
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 from urllib.parse import quote, urlencode
 
 from zettcode.error_text import describe_error
@@ -282,7 +282,14 @@ class WorkbenchMixin(ShellState):
         self._start_workbench_discovery()
         return workbench
 
-    def _build_primary_session_state(self, workbench: WorkbenchState, *, now: float) -> TuiSessionState:
+    def _build_primary_session_state(
+        self,
+        workbench: WorkbenchState,
+        *,
+        now: float,
+        title: str | None = None,
+        usage: Usage | None = None,
+    ) -> TuiSessionState:
         from ..agent.workbench import TuiSessionState, external_session_key, native_session_key
 
         ws = self.client.workspace.expanduser().resolve()
@@ -295,6 +302,12 @@ class WorkbenchMixin(ShellState):
                 else "primary:external-draft"
             )
             existing_ext = workbench.sessions.get(key)
+            resolved_title = (
+                title
+                if title is not None
+                else (self._session_title if primary_visible else (existing_ext.title if existing_ext else None))
+                or self._foreground_choice.title
+            )
             return TuiSessionState(
                 key=key,
                 workspace=ws,
@@ -303,7 +316,7 @@ class WorkbenchMixin(ShellState):
                 harness_id=self._foreground_choice.harness,
                 model=self._foreground_model or self._foreground_choice.model,
                 effort=self._foreground_effort,
-                title=self._session_title or self._foreground_choice.title,
+                title=resolved_title,
                 transcript=self._primary_transcript,
                 follow_ups=self._follow_ups if primary_visible else (existing_ext.follow_ups if existing_ext else []),
                 follow_up_selected=self._follow_up_selected
@@ -335,6 +348,21 @@ class WorkbenchMixin(ShellState):
         sid = self.client.session.id
         key = native_session_key(sid)
         existing = workbench.sessions.get(key)
+        resolved_title = (
+            title
+            if title is not None
+            else (
+                self._session_title
+                if primary_visible
+                else (existing.title if existing is not None else UNTITLED_SESSION)
+            )
+            or (existing.title if existing is not None else UNTITLED_SESSION)
+        )
+        resolved_usage = (
+            usage
+            if usage is not None
+            else (self._usage if primary_visible else (existing.usage if existing else Usage()))
+        )
         return TuiSessionState(
             key=key,
             workspace=ws,
@@ -342,7 +370,7 @@ class WorkbenchMixin(ShellState):
             session_id=sid,
             model=self.model.name if self.model is not None else None,
             effort=self.client.effort,
-            title=self._session_title or (existing.title if existing is not None else UNTITLED_SESSION),
+            title=resolved_title,
             transcript=self._primary_transcript,
             follow_ups=self._follow_ups if primary_visible else (existing.follow_ups if existing else []),
             follow_up_selected=self._follow_up_selected
@@ -356,7 +384,7 @@ class WorkbenchMixin(ShellState):
             steering_meta=self._steering_meta if primary_visible else (existing.steering_meta if existing else []),
             steering_sent=self._steering_sent if primary_visible else (existing.steering_sent if existing else 0),
             tasks=existing.tasks if existing is not None else (),
-            usage=self._usage if primary_visible else (existing.usage if existing else Usage()),
+            usage=resolved_usage,
             pinned=existing.pinned if existing is not None else (key in workbench.pinned_session_keys),
             side_answer=self.side_answer_panel.answer
             if primary_visible
@@ -372,14 +400,14 @@ class WorkbenchMixin(ShellState):
             return None
         return self._workbench.sessions.get(self._primary_session_key)
 
-    def _sync_primary_workbench(self) -> None:
+    def _sync_primary_workbench(self, *, title: str | None = None, usage: Usage | None = None) -> None:
         """Keep the in-process primary session entry synchronized after /new, /resume, /fork, or /model."""
         workbench = self._workbench
         if workbench is None or self._primary_session_key is None:
             return
         old = workbench.sessions.get(self._primary_session_key)
-        updated = self._build_primary_session_state(workbench, now=time())
-        if old is not None and updated.key != old.key:
+        updated = self._build_primary_session_state(workbench, now=time(), title=title, usage=usage)
+        if old is not None:
             updated.pinned = old.pinned
             updated.draft = old.draft
             updated.draft_images = old.draft_images
@@ -394,9 +422,26 @@ class WorkbenchMixin(ShellState):
             updated.side_answer = old.side_answer
             updated.scroll_top = old.scroll_top
             updated.follow_tail = old.follow_tail
-            del workbench.sessions[old.key]
-            if workbench.active_session_key == old.key:
-                workbench.active_session_key = updated.key
+            if updated.key == old.key:
+                updated.unread = old.unread
+                updated.sticky_tier2 = old.sticky_tier2
+                updated.attention_since = old.attention_since
+                updated.pending_approval = old.pending_approval
+                updated.pending_question = old.pending_question
+                if old.pending_approval is not None or old.pending_question is not None:
+                    updated.status = old.status
+                updated.queued_commands = old.queued_commands
+                updated.locked = old.locked
+                updated.permission = old.permission
+                updated.effective_permission = old.effective_permission
+                updated.outcome = old.outcome
+                updated.last_turn = old.last_turn
+                if usage is None:
+                    updated.usage = old.usage
+            else:
+                del workbench.sessions[old.key]
+                if workbench.active_session_key == old.key:
+                    workbench.active_session_key = updated.key
         workbench.sessions[updated.key] = updated
         workbench.hidden_keys.discard(updated.key)
         self._primary_session_key = updated.key
@@ -687,6 +732,9 @@ class WorkbenchMixin(ShellState):
         workbench = self._ensure_workbench()
         if (entry := workbench.workspaces.get(workspace)) is not None:
             entry.pinned = not entry.pinned
+            icon = "★" if entry.pinned else "☆"
+            state = "Pinned" if entry.pinned else "Unpinned"
+            self.flash(f"{icon} {state} workspace {entry.label}", level="success" if entry.pinned else "info")
             self._save_workbench()
             self._invalidate_workbench()
 
@@ -698,6 +746,9 @@ class WorkbenchMixin(ShellState):
                 workbench.pinned_session_keys.add(session_key)
             else:
                 workbench.pinned_session_keys.discard(session_key)
+            icon = "★" if session.pinned else "☆"
+            state = "Pinned" if session.pinned else "Unpinned"
+            self.flash(f"{icon} {state} {session.title}", level="success" if session.pinned else "info")
             self._save_workbench()
             self._invalidate_workbench()
 
@@ -711,9 +762,10 @@ class WorkbenchMixin(ShellState):
                 return f"Not a directory: {candidate}"
             self.close_page()
             workbench = self._ensure_workbench()
-            workbench.ensure_workspace(path, added_at=time(), pinned=True)
+            entry = workbench.ensure_workspace(path, added_at=time())
             self._warm_workspace_worker(path)
             self._save_workbench()
+            self.flash(f"Added workspace {entry.label}", level="success")
             self._invalidate_workbench()
             return None
 
@@ -797,13 +849,7 @@ class WorkbenchMixin(ShellState):
             self.view.scroll_to(target.scroll_top)
         else:
             self.view.scroll_end()
-        self.composer.clear()
-        if target.draft:
-            self.composer.set_text(target.draft)
-        if target.draft_images:
-            self.composer.images.update(target.draft_images)
-        if target.draft_pastes:
-            self.composer.pastes.update(target.draft_pastes)
+        self.composer.restore_draft(target.draft, images=target.draft_images, pastes=target.draft_pastes)
         self.composer.locked = self.client.session.locked if target.is_primary_local else target.locked
         self._session_title = target.title
         self._usage = target.usage
@@ -908,7 +954,11 @@ class WorkbenchMixin(ShellState):
         self._workbench_activate_seq += 1
         seq = self._workbench_activate_seq
         if target.status == "unloaded":
-            await self._load_unloaded_session(target)
+            task = target.load_task
+            if task is None or task.done():
+                task = asyncio.create_task(self._load_unloaded_session(target))
+                target.load_task = task
+            await task
         elif not target.is_primary_local and target.runtime_kind == "native":
             try:
                 await self._sync_secondary_lock(target)
@@ -1001,12 +1051,31 @@ class WorkbenchMixin(ShellState):
                 from zettcode.sdk.external_session import ForegroundSession
 
                 from ..agent.conversation.external_replay import replay_external
+                from ..agent.conversation.transcript import Transcript
+                from .sessions import FOREGROUND_REPLAY_LIMIT
 
                 fg = await asyncio.to_thread(ForegroundSession.read, session.workspace, session.session_id)
-                page = await asyncio.to_thread(fg.history, limit=200)
-                transcript = self._new_secondary_transcript()
-                replay_external(transcript, page.events, harness=fg.harness, has_older=page.older is not None)
-                session.transcript = transcript
+                page = await asyncio.to_thread(fg.history, limit=FOREGROUND_REPLAY_LIMIT)
+                rows = Transcript(
+                    renderers=self._primary_transcript.renderers,
+                    presenters=self._primary_transcript.presenters,
+                    max_entries=len(page.events) + 1,
+                )
+                if page.older is not None:
+                    rows.notice("Scroll up at the top to load older events.")
+                anchors: dict[Any, Any] = {}
+                replay_external(
+                    rows,
+                    page.events,
+                    harness=fg.harness,
+                    has_older=page.older is not None,
+                    anchors=anchors,
+                )
+                session.transcript.clear()
+                session.transcript.replace_history(rows.entries)
+                session.external_events = tuple(page.events)
+                session.external_older = page.older
+                session.external_anchors = anchors
                 session.driver = self._build_external_driver(session, fg)
             else:
                 from ..agent.workbench import load_native_session_transcript
@@ -1030,6 +1099,138 @@ class WorkbenchMixin(ShellState):
             session.transcript.error(f"Could not load session: {describe_error(error)}")
             session.status = "error"
 
+    def _load_older_secondary_external(self) -> None:
+        """Ask for the previous page of an active secondary external conversation's journal."""
+        workbench = self._workbench
+        if workbench is None:
+            return
+        session = workbench.active_session()
+        if (
+            session is None
+            or session.is_primary_local
+            or session.runtime_kind != "external"
+            or session.session_id is None
+            or session.external_older is None
+        ):
+            return
+        fg = getattr(session.driver, "session", None)
+        if fg is None:
+            return
+        task = session.external_history_task
+        if task is not None and not task.done():
+            return
+        session.external_history_task = asyncio.create_task(self._prepend_secondary_external(session, fg))
+
+    async def _prepend_secondary_external(self, session: TuiSessionState, fg: Any) -> None:
+        older = session.external_older
+        try:
+            if older is None or session.session_id is None or fg is None:
+                return
+            fg = cast(Any, fg)
+            from zettcode.plugin_api.entries import ToolEntry
+
+            from ..agent.conversation.external_replay import replay_external
+            from ..agent.conversation.transcript import Transcript
+            from .sessions import FOREGROUND_REPLAY_LIMIT
+
+            page = await asyncio.to_thread(fg.history, before=older, limit=FOREGROUND_REPLAY_LIMIT)
+            workbench = self._workbench
+            if workbench is None or workbench.sessions.get(session.key) is not session:
+                return
+            if session.driver is None or getattr(session.driver, "session", None) is not fg:
+                return
+            events = page.events + session.external_events
+            rows = Transcript(
+                renderers=self._primary_transcript.renderers,
+                presenters=self._primary_transcript.presenters,
+                max_entries=len(events) + 1,
+            )
+            if page.older is not None:
+                rows.notice("Scroll up at the top to load older events.")
+            anchors: dict[Any, Any] = {}
+            replay_external(
+                rows,
+                events,
+                harness=str(getattr(fg, "harness", "")),
+                has_older=page.older is not None,
+                anchors=anchors,
+            )
+            expanded = {
+                row.call_id for row in session.transcript.entries if isinstance(row, ToolEntry) and row.expanded
+            }
+            for row in rows.entries:
+                if isinstance(row, ToolEntry) and row.call_id in expanded:
+                    row.expanded = True
+
+            active = workbench.active_session_key == session.key
+            view = self.view if active else None
+            target_entry = None
+            width = 0
+            old_top = 0
+            old_start = 0
+            follow_tail = False
+            width = self.view.line_width
+            if view is None:
+                from .widgets.transcript import TranscriptSource
+
+                source = TranscriptSource(
+                    session.transcript, theme=self.view.transcript_source.theme, frame=lambda: session.transcript.frame
+                )
+                old_top = session.scroll_top
+                follow_tail = session.follow_tail and old_top > 0
+            else:
+                source = view.transcript_source
+                old_top = view.top
+                follow_tail = view.follow_tail and old_top > 0
+            if width > 0:
+                old_entry = source.entry_at(old_top, width)
+                old_start = (source.entry_start(old_entry, width) if old_entry is not None else None) or 0
+                if old_entry is not None:
+                    target_entry = next(
+                        (
+                            anchors[key]
+                            for key, row in session.external_anchors.items()
+                            if row is old_entry and key in anchors
+                        ),
+                        None,
+                    )
+                    if target_entry is None:
+                        target_entry = next((anchors[key] for key in session.external_anchors if key in anchors), None)
+            if view is not None:
+                view.clear_selection()
+
+            session.transcript.replace_history(rows.entries)
+            session.external_events = tuple(events)
+            session.external_older = page.older
+            session.external_anchors = anchors
+            if view is None and not follow_tail and width > 0:
+                new_source = TranscriptSource(
+                    session.transcript, theme=self.view.transcript_source.theme, frame=lambda: session.transcript.frame
+                )
+                new_start = new_source.entry_start(target_entry, width) if target_entry is not None else None
+                session.scroll_top = 0 if new_start is None else new_start + max(0, old_top - old_start)
+            if view is not None:
+                if not follow_tail:
+                    new_start = (
+                        view.transcript_source.entry_start(target_entry, width) if target_entry is not None else None
+                    )
+                    view.scroll_to(0 if new_start is None else new_start + max(0, old_top - old_start))
+                session.scroll_top = view.top
+                session.follow_tail = view.follow_tail
+                self.app.request_layout()
+            self._invalidate_workbench()
+        except Exception as error:  # noqa: BLE001 - surface the page read failure in the active session
+            workbench = self._workbench
+            if (
+                workbench is not None
+                and workbench.sessions.get(session.key) is session
+                and workbench.active_session_key == session.key
+            ):
+                self.flash(str(error), level="error")
+        finally:
+            if session.external_history_task is asyncio.current_task():
+                session.external_history_task = None
+
     def _ensure_sink(self) -> SessionSink:
         if self._workbench_sink is None:
             self._workbench_sink = _build_workbench_sink(self)
@@ -1052,9 +1253,47 @@ class WorkbenchMixin(ShellState):
             return self.model
         return self._session_model_info(active)
 
+    def _clamp_session_effort(self, session: TuiSessionState) -> None:
+        """Move a secondary session's effort to the nearest level its current model accepts."""
+        target = self._session_model_info(session)
+        if target is None or not target.efforts or not session.effort or session.effort in target.efforts:
+            return
+        try:
+            from zettcode.config import ReasoningEffort
+
+            order = tuple(level.value for level in ReasoningEffort)
+            position = order.index(session.effort)
+            clamped = min(target.efforts, key=lambda level: (abs(order.index(level) - position), order.index(level)))
+        except ValueError:
+            return
+        previous = session.effort
+        session.effort = clamped
+        session.transcript.effort_changed(previous, clamped)
+        from ..agent.session_driver import NativeServerDriver
+
+        if isinstance(session.driver, NativeServerDriver):
+            session.driver.effort = clamped
+            session.driver._synced_settings = None
+
+    def _reconcile_native_session_model(self, session: TuiSessionState) -> None:
+        """Drop a saved model/effort the current configuration no longer offers, letting the worker fall back."""
+        if session.runtime_kind != "native":
+            return
+        if (
+            session.model
+            and self.client.models
+            and not any(item.name == session.model or item.model == session.model for item in self.client.models)
+        ):
+            session.model = None
+            session.effort = None
+        target = self._session_model_info(session)
+        if target is not None and session.effort and (not target.efforts or session.effort not in target.efforts):
+            session.effort = None
+
     def _build_native_driver(self, session: TuiSessionState):
         from ..agent.session_driver import NativeServerDriver
 
+        self._reconcile_native_session_model(session)
         pool = self._ensure_worker_pool()
         explicit_permission = session.permission
         return NativeServerDriver(
@@ -1105,7 +1344,7 @@ class WorkbenchMixin(ShellState):
         if session.is_working or session.is_attention:
             return self._send_while_busy(value)
 
-        parts = mention_parts(self.composer.parts(), self.mentions)
+        parts = mention_parts(self.composer.parts(), self._mentions_for_workspace(session.workspace))
         if session.runtime_kind == "external":
             if carries_image(parts):
                 self.flash(
@@ -1130,9 +1369,13 @@ class WorkbenchMixin(ShellState):
         session.status = "starting"
         session.turn_started_at = time()
         session.last_activity_at = session.turn_started_at
-        if session.title in ("New session", UNTITLED_SESSION):
+        provisional = session.title in ("New session", UNTITLED_SESSION)
+        should_name = session.runtime_kind == "native" and (provisional or session.auto_title_pending)
+        if provisional:
             session.title = terminal_safe(value.strip().splitlines()[0])[:48]
             self._session_title = session.title
+        if should_name:
+            self._schedule_secondary_title(session, value)
         self._busy = True
         self._activity = Activity.RUNNING
         self.app.scheduler.animate("activity", active=True)
@@ -1185,10 +1428,14 @@ class WorkbenchMixin(ShellState):
         session.turn_started_at = time()
         session.last_activity_at = session.turn_started_at
         display = shown or text
-        if session.title in ("New session", UNTITLED_SESSION):
+        provisional = session.title in ("New session", UNTITLED_SESSION)
+        should_name = session.runtime_kind == "native" and (provisional or session.auto_title_pending)
+        if provisional:
             session.title = terminal_safe(display.strip().splitlines()[0])[:48]
             if self._workbench is not None and self._workbench.active_session_key == session.key:
                 self._session_title = session.title
+        if should_name:
+            self._schedule_secondary_title(session, display)
         if self._workbench is not None and self._workbench.active_session_key == session.key:
             self._busy = True
             self._activity = Activity.RUNNING
@@ -1209,6 +1456,47 @@ class WorkbenchMixin(ShellState):
         self._ensure_inbox_watch(session.workspace)
         self._invalidate_workbench()
         return True
+
+    def _schedule_secondary_title(self, session: TuiSessionState, question: str | None = None) -> None:
+        """Start (or retry) automatic naming for a secondary native session."""
+        if session.runtime_kind != "native":
+            return
+        session.auto_title_pending = True
+        if question and not session.auto_title_question:
+            session.auto_title_question = question
+        if session.title_task is not None and not session.title_task.done():
+            return
+        if not session.auto_title_question or session.auto_title_attempts >= 2:
+            return
+        session.auto_title_attempts += 1
+        session.title_task = asyncio.ensure_future(self._workbench_name_secondary(session, session.auto_title_question))
+
+    async def _workbench_name_secondary(self, session: TuiSessionState, question: str) -> None:
+        """Name a secondary native session from the reader's first message, off the turn's critical path."""
+        deadline = time() + 10.0
+        while session.session_id is None and session.status in ("starting", "working") and time() < deadline:
+            await asyncio.sleep(0.05)
+        sid = session.session_id
+        if not sid:
+            return
+        title: object = None
+        try:
+            worker = await self._ensure_worker_pool().acquire(session.workspace)
+            query = urlencode({"session_id": sid, "question": question})
+            reply = await worker.request("POST", f"/sessions/current/name?{query}")
+            body = reply.body if isinstance(reply.body, dict) else {}
+            title = body.get("title")
+        except Exception:  # noqa: BLE001 - naming is a nicety and never fails a turn
+            title = None
+        if session.session_id != sid or not session.auto_title_pending:
+            return
+        if isinstance(title, str) and title.strip():
+            self._on_driver_title(session.key, title.strip())
+            return
+        if session.title_task is asyncio.current_task():
+            session.title_task = None
+        if session.status == "idle" and session.auto_title_pending:
+            self._schedule_secondary_title(session)
 
     def _workbench_run_command(self, session: TuiSessionState, raw: str) -> bool | None:
         """Dispatch any slash command in a secondary session through the real command & plugin pipeline.
@@ -1262,19 +1550,9 @@ class WorkbenchMixin(ShellState):
             if session.is_working or session.is_attention:
                 self.flash("Stop or finish the current turn before /clear.", level="error")
                 return False
-            if session.driver is not None:
-                asyncio.ensure_future(session.driver.close())
-                session.driver = None
-            session.session_id = None
-            session.locked = False
-            self.composer.locked = False
-            if not session.key.startswith("draft:"):
-                self._workbench_draft_seq += 1
-                self._ensure_workbench().rekey_session(session.key, f"draft:{self._workbench_draft_seq}")
             session.transcript.clear()
-            session.transcript.welcome(WELCOME)
-            self._return_follow_ups_to_draft()
             self._invalidate_workbench()
+            self.app.request_layout()
             return True
         if name == "/export":
             if session.runtime_kind != "native":
@@ -1294,6 +1572,30 @@ class WorkbenchMixin(ShellState):
             if arg:
                 return self._workbench_set_model(session, arg)
             return self._workbench_pick_external_model(session)
+
+        if session.runtime_kind == "external":
+            from .input_surface import EXTERNAL_BLOCKED_COMMANDS, HOST_RESERVED_COMMANDS
+
+            if name not in HOST_RESERVED_COMMANDS and name not in EXTERNAL_BLOCKED_COMMANDS:
+                # A vendor command (Codex's /compact, /review, ...) belongs to the harness, not to the host.
+                from zettcode.sdk.harnesses import external_backends
+
+                harness = session.harness_id or ""
+                catalog = getattr(self, "_foreground_inputs", {}).get(harness)
+                found = external_backends().get(harness)
+                offered = {c.name for c in (catalog.commands if catalog is not None else ())}
+                if found is not None:
+                    offered |= {c.name for c in found.descriptor.commands}
+                if name not in offered:
+                    session.transcript.error(f"{name} is not available with {harness or 'this external harness'}.")
+                    self.app.request_layout()
+                    return False
+                if session.locked:
+                    self.flash("Session is open in another ZettCode process (read-only)", level="error")
+                    return False
+                if session.is_working or session.is_attention:
+                    return self._send_while_busy(raw)
+                return self._workbench_submit_secondary_prompt(session, raw)
 
         command, argument = self._lookup(raw)
         if command is None:
@@ -1345,9 +1647,14 @@ class WorkbenchMixin(ShellState):
 
         worker = await self._ensure_worker_pool().acquire(session.workspace)
         slug = quote(plain_name.lstrip("/"), safe="")
-        payload: dict[str, Any] = {"argument": argument}
-        if session.session_id:
-            payload["session_id"] = session.session_id
+        sid = session.session_id
+        if not sid:
+            # An untouched draft has no session id yet. Bind it before the worker command runs so the command
+            # cannot fall back to whichever unrelated session happens to be the worker's current slot.
+            sid = await worker.new_session(pin=True)
+            session.session_id = sid
+            self._on_driver_session_bound(session.key, sid)
+        payload: dict[str, Any] = {"argument": argument, "session_id": sid}
         try:
             reply = await worker.request("POST", f"/commands/{slug}", payload)
         except StdioServerError as error:
@@ -1477,10 +1784,22 @@ class WorkbenchMixin(ShellState):
         if session.runtime_kind == "external" and session.session_id is not None:
             self.flash("External session model is fixed once started. Use /clear or /new.", level="error")
             return False
+        if (
+            session.runtime_kind != "external"
+            and self.client.models
+            and not any(item.name == model_name or item.model == model_name for item in self.client.models)
+        ):
+            names = ", ".join(item.name for item in self.client.models)
+            self.flash(f"Unknown model {model_name!r}; choose from {names}", level="error")
+            return False
         previous = session.model or (self.model.name if self.model is not None else "")
+        previous_effort = session.effort
+        previous_driver_model = getattr(session.driver, "model", None)
+        previous_driver_effort = getattr(session.driver, "effort", None)
         session.model = model_name
         if previous != model_name:
             session.transcript.model_changed(previous, model_name)
+            self._clamp_session_effort(session)
         if session.session_id is None:
             session.driver = None
         elif session.runtime_kind == "native":
@@ -1490,7 +1809,16 @@ class WorkbenchMixin(ShellState):
                 session.driver.model = model_name
                 session.driver._synced_settings = None
             if self._background_started or self._worker_pool is not None:
-                asyncio.ensure_future(self._workbench_patch_worker_settings(session, model=model_name))
+                asyncio.ensure_future(
+                    self._workbench_patch_worker_settings(
+                        session,
+                        model=model_name,
+                        previous_model=previous,
+                        previous_effort=previous_effort,
+                        previous_driver_model=previous_driver_model,
+                        previous_driver_effort=previous_driver_effort,
+                    )
+                )
         self.app.request_layout()
         self._invalidate_workbench()
         return True
@@ -1498,6 +1826,9 @@ class WorkbenchMixin(ShellState):
     def _workbench_set_effort(self, session: TuiSessionState, level: str) -> bool:
         if session.runtime_kind == "external":
             self.flash("Reasoning effort is managed by the external harness for this session.", level="info")
+            return False
+        if session.locked:
+            self.flash("Session is open in another ZettCode process (read-only)", level="error")
             return False
         target_model = self._session_model_info(session)
         efforts = target_model.efforts if target_model is not None else self.client.efforts
@@ -1508,6 +1839,7 @@ class WorkbenchMixin(ShellState):
             self.flash(f"Unknown effort {level!r}; choose from {', '.join(efforts)}", level="error")
             return False
         previous = session.effort or self.client.effort or ""
+        previous_driver_effort = getattr(session.driver, "effort", None)
         session.effort = level
         if level != previous:
             session.transcript.effort_changed(previous, level)
@@ -1519,7 +1851,14 @@ class WorkbenchMixin(ShellState):
                 session.driver.effort = level
                 session.driver._synced_settings = None
             if session.session_id and (self._background_started or self._worker_pool is not None):
-                asyncio.ensure_future(self._workbench_patch_worker_settings(session, effort=level))
+                asyncio.ensure_future(
+                    self._workbench_patch_worker_settings(
+                        session,
+                        effort=level,
+                        previous_effort=previous,
+                        previous_driver_effort=previous_driver_effort,
+                    )
+                )
         self.app.request_layout()
         self._invalidate_workbench()
         return True
@@ -1550,15 +1889,19 @@ class WorkbenchMixin(ShellState):
         model: str | None = None,
         effort: str | None = None,
         permission: str | None = None,
-    ) -> None:
+        previous_model: str | None = None,
+        previous_effort: str | None = None,
+        previous_driver_model: str | None = None,
+        previous_driver_effort: str | None = None,
+    ) -> bool:
         sid = session.session_id
         workspace = session.workspace
         if not sid:
-            return
+            return True
         try:
             worker = await self._ensure_worker_pool().acquire(workspace)
             if session.session_id != sid:
-                return
+                return True
             payload: dict[str, Any] = {"session_id": sid}
             if model is not None:
                 payload["model"] = model
@@ -1567,9 +1910,49 @@ class WorkbenchMixin(ShellState):
             if permission is not None:
                 payload["permission"] = permission
             if len(payload) > 1:
-                await worker.request("PATCH", "/settings", payload)
+                requested_model = model or session.model
+                reply = await worker.request("PATCH", "/settings", payload)
+                if session.session_id != sid:
+                    return True
+                body = reply.body if isinstance(reply.body, dict) else {}
+                model_body = body.get("model")
+                if isinstance(model_body, dict) and requested_model == session.model:
+                    value = model_body.get("compact_percent")
+                    if isinstance(value, (int, float)) and not isinstance(value, bool) and requested_model:
+                        session.compact_percents[requested_model] = float(value)
+                if requested_model == session.model:
+                    effective_effort = body.get("effort")
+                    if isinstance(effective_effort, str) and effective_effort and effective_effort != session.effort:
+                        previous_effective = session.effort or ""
+                        session.effort = effective_effort
+                        session.transcript.effort_changed(previous_effective, effective_effort)
+                        from ..agent.session_driver import NativeServerDriver
+
+                        if isinstance(session.driver, NativeServerDriver):
+                            session.driver.effort = effective_effort
+                            session.driver._synced_settings = None
+            return True
         except Exception as error:  # noqa: BLE001 - surface error in flash
+            from ..agent.session_driver import NativeServerDriver
+
+            driver = session.driver if isinstance(session.driver, NativeServerDriver) else None
+            if model is not None and session.model == model and previous_model is not None:
+                session.model = previous_model
+                if previous_effort is not None:
+                    session.effort = previous_effort
+                if driver is not None:
+                    if previous_driver_model is not None:
+                        driver.model = previous_driver_model
+                    if previous_driver_effort is not None:
+                        driver.effort = previous_driver_effort
+                    driver._synced_settings = None
+            elif effort is not None and session.effort == effort and previous_effort is not None:
+                session.effort = previous_effort
+                if driver is not None and previous_driver_effort is not None:
+                    driver.effort = previous_driver_effort
+                    driver._synced_settings = None
             self.flash(f"Could not update setting: {describe_error(error)}", level="error")
+            return False
 
     def _workbench_rename_session(self, session_key: str, new_title: str) -> None:
         """Rename a session from the sidebar inline editor or ``/title`` and persist it."""
@@ -1580,6 +1963,12 @@ class WorkbenchMixin(ShellState):
         cleaned = terminal_safe(new_title.strip())[:64]
         if not cleaned:
             return
+        if session.title_task is not None and not session.title_task.done():
+            session.title_task.cancel()
+        session.title_task = None
+        session.auto_title_pending = False
+        session.auto_title_question = None
+        session.auto_title_attempts = 0
         session.title = cleaned
         if workbench.active_session_key == session.key:
             self._session_title = cleaned
@@ -1612,7 +2001,16 @@ class WorkbenchMixin(ShellState):
         except Exception as error:  # noqa: BLE001
             self.flash(f"Could not save title: {describe_error(error)}", level="error")
 
-    async def _workbench_apply_compact_percent(self, session: TuiSessionState, percent: float) -> None:
+    async def _workbench_apply_compact_percent(
+        self,
+        session: TuiSessionState,
+        percent: float,
+        *,
+        model_key: str,
+        model_id: str = "",
+        seq: int,
+        previous: float | None = None,
+    ) -> None:
         sid = session.session_id
         workspace = session.workspace
         if not sid:
@@ -1621,14 +2019,52 @@ class WorkbenchMixin(ShellState):
             worker = await self._ensure_worker_pool().acquire(workspace)
             if session.session_id != sid:
                 return
-            reply = await worker.request("PATCH", "/settings", {"compact_percent": percent, "session_id": sid})
+            reply = await worker.request(
+                "PATCH",
+                "/settings",
+                {"compact_percent": percent, "session_id": sid, "model": model_key},
+            )
             body = reply.body if isinstance(reply.body, dict) else {}
+            model_body = body.get("model")
+            effective = percent
+            response_name: str | None = None
+            response_id: str | None = None
+            if isinstance(model_body, dict):
+                value = model_body.get("compact_percent")
+                if isinstance(value, (int, float)) and not isinstance(value, bool):
+                    effective = float(value)
+                if isinstance(model_body.get("name"), str):
+                    response_name = model_body["name"]
+                if isinstance(model_body.get("model"), str):
+                    response_id = model_body["model"]
+            identified = response_name is not None or response_id is not None
+            matches_target = (response_name is not None and response_name == model_key) or (
+                response_id is not None and bool(model_id) and response_id == model_id
+            )
+            if identified and not matches_target:
+                if session.compact_requests.get(model_key) == seq:
+                    if previous is None:
+                        session.compact_percents.pop(model_key, None)
+                    else:
+                        session.compact_percents[model_key] = previous
+                self.flash(
+                    f"Could not update compaction point: worker changed {response_name or response_id!r} instead of {model_key!r}",
+                    level="error",
+                )
+                return
+            if session.compact_requests.get(model_key) == seq:
+                session.compact_percents[model_key] = effective
             unsaved = body.get("unsaved")
             if isinstance(unsaved, str) and unsaved:
                 self.flash(f"Compaction set to {percent:g}% (not saved: {unsaved})", level="info")
             else:
                 self.flash(f"Compaction threshold set to {percent:g}%", level="success")
         except Exception as error:  # noqa: BLE001
+            if session.compact_requests.get(model_key) == seq:
+                if previous is None:
+                    session.compact_percents.pop(model_key, None)
+                else:
+                    session.compact_percents[model_key] = previous
             self.flash(f"Could not update compaction point: {describe_error(error)}", level="error")
 
     async def _workbench_side_question(self, session: TuiSessionState, question: str) -> None:
@@ -1665,6 +2101,10 @@ class WorkbenchMixin(ShellState):
                 async with contextlib.aclosing(worker.ask_side_question_stream(question, session_id=sid)) as stream:
                     async for event_name, payload in stream:
                         if session.side_answer is not answer:
+                            answer.state = "stopped"
+                            answer.activity = ""
+                            answer.ended = monotonic()
+                            _sync_panel()
                             break
                         kind = str(payload.get("type", event_name))
                         if kind == "text_delta":
@@ -1935,7 +2375,7 @@ class WorkbenchMixin(ShellState):
             asyncio.ensure_future(self._steer_secondary(session, steer_text, item))
             return True
 
-        parts = mention_parts(item.parts, self.mentions)
+        parts = mention_parts(item.parts, self._mentions_for_workspace(session.workspace))
         if carries_image(parts):
             chosen_model = self._session_model_info(session)
             if chosen_model is not None and not chosen_model.multimodal:
@@ -2234,14 +2674,25 @@ class WorkbenchMixin(ShellState):
         if removed is not None:
 
             async def _cleanup() -> None:
-                if removed.driver is not None:
-                    with contextlib.suppress(Exception):
-                        await asyncio.wait_for(removed.driver.close(), timeout=1.5)
-                for task in (removed.side_task, removed.command_task, removed.run_task):
+                for task in (
+                    removed.side_task,
+                    removed.command_task,
+                    removed.run_task,
+                    removed.title_task,
+                    removed.external_history_task,
+                ):
                     if task is not None and not task.done():
                         task.cancel()
                         with contextlib.suppress(asyncio.CancelledError, asyncio.TimeoutError):
                             await asyncio.wait_for(task, timeout=1.5)
+                if removed.driver is not None:
+                    with contextlib.suppress(Exception):
+                        await asyncio.wait_for(removed.driver.close(), timeout=2.0)
+                elif removed.runtime_kind == "native" and removed.session_id and self._worker_pool is not None:
+                    worker = self._worker_pool.get(removed.workspace.expanduser().resolve())
+                    if worker is not None:
+                        with contextlib.suppress(Exception):
+                            await asyncio.wait_for(worker.close_session(removed.session_id), timeout=2.0)
 
             asyncio.ensure_future(_cleanup())
         if was_active and self._primary_session_key is not None:
@@ -2267,7 +2718,7 @@ class WorkbenchMixin(ShellState):
             asyncio.ensure_future(self._workbench_activate(ordered[index - 1].key))
 
     def _workbench_step_session(self, delta: int) -> None:
-        """Cycle active session forward/backward across visible sessions (``Alt+,`` / ``Alt+.``)."""
+        """Cycle active session forward/backward across visible sessions (``Ctrl+Shift+←`` / ``Ctrl+Shift+→``)."""
         workbench = self._ensure_workbench()
         ordered = self._ordered_visible_sessions()
         if not ordered:
@@ -2278,7 +2729,7 @@ class WorkbenchMixin(ShellState):
         asyncio.ensure_future(self._workbench_activate(target.key))
 
     def _workbench_jump_attention(self) -> None:
-        """Jump straight to the next background session waiting on approval or unread (``Alt+!``)."""
+        """Jump straight to the next background session waiting on approval or unread (``Ctrl+X !``)."""
         workbench = self._ensure_workbench()
         target = workbench.next_attention_or_unread()
         if target is None:
@@ -2381,12 +2832,14 @@ class WorkbenchMixin(ShellState):
         sidebar_key = focus_key if focus_key != "(unbound)" else (toggle_key if toggle_key != "(unbound)" else "")
         if not parts and not self._sidebar_shown_now():
             bits = []
+            count = len(self._workbench.sessions)
+            noun = "session" if count == 1 else "sessions"
             if sidebar_key:
-                bits.append(f"{sidebar_key} {len(self._workbench.sessions)}s")
+                bits.append(f"{sidebar_key} {count} {noun}")
             else:
-                bits.append(f"{len(self._workbench.sessions)}s")
+                bits.append(f"{count} {noun}")
             if chord != "(unbound)":
-                bits.append(f"{chord} k")
+                bits.append(f"{chord} k switch")
             return TextLine((Span(" · ".join(bits), Style(foreground=theme.muted)),))
         for idx, (text, color) in enumerate(parts):
             if idx:
@@ -2653,6 +3106,9 @@ class WorkbenchMixin(ShellState):
         if workbench is None or (session := workbench.sessions.get(session_key)) is None:
             return
         session.title = title
+        session.auto_title_pending = False
+        session.auto_title_question = None
+        session.auto_title_attempts = 0
         if session.key == workbench.active_session_key:
             self._session_title = title
         self._invalidate_workbench()
@@ -2709,6 +3165,8 @@ class WorkbenchMixin(ShellState):
             self._activity = Activity.READY
             self.app.scheduler.animate("activity", active=False)
         self._settle_session_queues(session, completed=completed, turn=True)
+        if session.session_id is not None and session.auto_title_pending:
+            self._schedule_secondary_title(session)
         any_working = any(s.is_working for s in workbench.sessions.values())
         self.app.scheduler.animate("workbench", active=any_working)
         self._invalidate_workbench()
@@ -2737,7 +3195,7 @@ class WorkbenchMixin(ShellState):
             if item.command:
                 self._workbench_run_command(session, item.text)
             else:
-                parts = mention_parts(item.parts, self.mentions)
+                parts = mention_parts(item.parts, self._mentions_for_workspace(session.workspace))
                 self._workbench_submit_secondary_prompt(session, item.text, parts)
         elif session.runtime_kind == "native" and session.session_id:
             asyncio.ensure_future(self._drain_secondary_inbox(session))
@@ -2756,14 +3214,14 @@ class WorkbenchMixin(ShellState):
             if self._workbench is not None:
                 self._save_workbench()
                 for session in list(self._workbench.sessions.values()):
-                    if session.driver is not None:
-                        with contextlib.suppress(Exception):
-                            await asyncio.wait_for(session.driver.close(), timeout=1.5)
-                    for pending_task in (session.side_task, session.command_task, session.run_task):
+                    for pending_task in (session.side_task, session.command_task, session.run_task, session.title_task):
                         if pending_task is not None and not pending_task.done():
                             pending_task.cancel()
                             with contextlib.suppress(asyncio.CancelledError, asyncio.TimeoutError):
                                 await asyncio.wait_for(pending_task, timeout=1.5)
+                    if session.driver is not None:
+                        with contextlib.suppress(Exception):
+                            await asyncio.wait_for(session.driver.close(), timeout=2.0)
         finally:
             if self._worker_pool is not None:
                 await self._worker_pool.close_all()

@@ -311,7 +311,7 @@ class WorkspaceSidebar(Widget):
                 )
             elif self._focused:
                 hint_lines = (
-                    "↑↓ · ←→ · c fold · i rename",
+                    "↑↓ ←→ c fold p pin i rename",
                     f"Enter · n new · {self._hint_focus}",
                 )
             else:
@@ -327,7 +327,7 @@ class WorkspaceSidebar(Widget):
                 )
             elif self._focused:
                 hint_lines = (
-                    "↑↓ · ←→ · c fold · i rename",
+                    "↑↓ ←→ c fold p pin i rename",
                     f"Enter · n new · {self._hint_focus}",
                 )
             else:
@@ -340,7 +340,7 @@ class WorkspaceSidebar(Widget):
                 hint_lines = ("Enter save · Esc cancel",)
             else:
                 hint_lines = (
-                    f"↑↓ · i rename · {self._hint_focus}" if self._focused else f"{self._hint_focus} focus · Drag bar",
+                    f"↑↓ · p pin · {self._hint_focus}" if self._focused else f"{self._hint_focus} focus · Drag bar",
                 )
         hint_fg = theme.subtle if self._focused else theme.muted
         for offset, raw in enumerate(hint_lines):
@@ -366,7 +366,7 @@ class WorkspaceSidebar(Widget):
         if row.kind == "workspace" and row.workspace is not None:
             entry = self.workbench.workspaces[row.workspace]
             arrow = "▸" if entry.collapsed else "▾"
-            pin = "★" if entry.pinned else ""
+            pin = "★" if entry.pinned else "☆"
             attn, work, unread = self.workbench.workspace_summary(row.workspace)
             rollup = ""
             if entry.collapsed:
@@ -383,13 +383,28 @@ class WorkspaceSidebar(Widget):
             right_text = f"{rollup}{plus}"
             right_w = display_width(right_text)
             left_budget = max(1, width - right_w - 1)
-            prefix = f"{arrow} {pin}"
+            prefix = f"{arrow} {pin} "
             name = truncate(
                 labels.get(row.workspace, entry.label), max(1, left_budget - display_width(prefix)), ellipsis=ELLIPSIS
             )
-            left_text = f"{prefix}{name}"
             left_style = Style(foreground=theme.text, background=bg, bold=True)
-            canvas.draw_spans(x, y, (Span(left_text, left_style),), max_width=left_budget)
+            canvas.draw_spans(
+                x,
+                y,
+                (
+                    Span(f"{arrow} ", Style(foreground=theme.muted, background=bg)),
+                    Span(
+                        f"{pin} ",
+                        Style(
+                            foreground=theme.accent_bright if entry.pinned else theme.muted,
+                            background=bg,
+                            bold=entry.pinned,
+                        ),
+                    ),
+                    Span(name, left_style),
+                ),
+                max_width=left_budget,
+            )
             plus_x = x + max(0, width - display_width(plus))
             if rollup:
                 rollup_x = max(x + left_budget, plus_x - display_width(rollup))
@@ -424,8 +439,10 @@ class WorkspaceSidebar(Widget):
                 self._paint_rename_row(canvas, x, y, width, bg)
                 return
             glyph, glyph_fg = self._session_glyph(session)
+            pin = "★" if session.pinned else "☆"
+            pin_w = display_width(pin)
             tag = _harness_tag(session)
-            tag_w = display_width(tag) + 1 if tag else 0
+            tag_w = pin_w + (1 + display_width(tag) if tag else 0)
             title_budget = max(1, width - 4 - tag_w)
             title = truncate(session.title, title_budget, ellipsis=ELLIPSIS)
             fg = (
@@ -442,8 +459,24 @@ class WorkspaceSidebar(Widget):
                 Span(title, Style(foreground=fg, background=bg, bold=active or session.unread)),
             ]
             canvas.draw_spans(x, y, tuple(spans), max_width=max(1, width - tag_w))
+            pin_x = x + max(0, width - pin_w)
+            canvas.draw_spans(
+                pin_x,
+                y,
+                (
+                    Span(
+                        pin,
+                        Style(
+                            foreground=theme.accent_bright if session.pinned else theme.muted,
+                            background=bg,
+                            bold=session.pinned,
+                        ),
+                    ),
+                ),
+                max_width=pin_w,
+            )
             if tag:
-                tag_x = x + max(0, width - display_width(tag))
+                tag_x = x + max(0, width - pin_w - 1 - display_width(tag))
                 canvas.draw_spans(
                     tag_x,
                     y,
@@ -505,8 +538,6 @@ class WorkspaceSidebar(Widget):
             return ("⚡" if reduced else SPINNER[self._spinner_index % len(SPINNER)]), theme.accent
         if session.unread:
             return "●", theme.addition
-        if session.pinned:
-            return "★", theme.accent_bright
         if session.key == self.workbench.active_session_key:
             return "▸", theme.accent
         return "○", theme.muted

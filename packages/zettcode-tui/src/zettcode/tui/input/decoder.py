@@ -42,6 +42,8 @@ class InputDecoder:
     def __init__(self) -> None:
         """Start with an empty buffer."""
         self.buffer = bytearray()
+        #: Whether a valid UTF-8 lead byte was already given one extra timeout for its continuation.
+        self._deferred_lead = False
 
     def feed(self, data: bytes) -> list[InputEvent]:
         """Decode everything buffered, holding back a sequence that is still incomplete.
@@ -51,6 +53,8 @@ class InputDecoder:
                 a UTF-8 character anywhere, so the leftover stays in ``buffer``
                 until the next call or ``flush_escape``.
         """
+        if data:
+            self._deferred_lead = False
         self.buffer.extend(data)
         events: list[InputEvent] = []
         while self.buffer:
@@ -73,16 +77,40 @@ class InputDecoder:
         if not self.buffer:
             return None
         data = bytes(self.buffer)
+        if data[0] != 0x1B:
+            # Some terminals (iTerm2's "Option key acts as Meta") send Alt by setting the
+            # high bit of the byte instead of prefixing ESC: 0xDB is Option+[, 0xAC is
+            # Option+,. A single such byte left on timeout is that Meta form, except when
+            # it could be the lead byte of a multi-byte UTF-8 character still arriving: a
+            # permuted / split UTF-8 stream must not turn into a synthetic Alt event. Leave
+            # such a lead byte for one more timeout so a continuation can merge with it, and
+            # only then fall back to Meta.
+            if len(data) == 1:
+                if _could_complete_utf8(data) and not self._deferred_lead:
+                    self._deferred_lead = True
+                    return None
+                self._deferred_lead = False
+                meta_key = _meta_ascii(data[0])
+                self.buffer.clear()
+                return InputEvent(EventType.KEY, key=meta_key, alt=True) if meta_key is not None else None
+            if _could_complete_utf8(data):
+                return None
+            self._deferred_lead = False
+            self.buffer.clear()
+            return None
         if data.startswith(b"\x1b\x1b"):
             # Escape pressed more than once: the first is reported and the rest stays, so
             # each press is its own event. The caller asks again while anything is left.
             del self.buffer[:1]
             return InputEvent(EventType.KEY, key="escape")
         self.buffer.clear()
-        # A reply cut off mid-sequence is a terminal that stopped talking, not
-        # the Escape key followed by Alt-]: dropping it is the only reading that
-        # cannot type the answer into the reader's draft.
+        # A reply cut off mid-sequence is a terminal that stopped talking, not the Escape
+        # key followed by Alt-]: dropping it is the only reading that cannot type the
+        # answer into the reader's draft. A bare ESC ] with no body at all is the one
+        # exception — that is how a terminal without the kitty protocol spells Alt-].
         if data.startswith(_OSC):
+            if data == _OSC:
+                return InputEvent(EventType.KEY, key="]", alt=True)
             return None
         # "ESC <printable>" is how a terminal spells Alt-<key>; anything else
         # left over is the Escape key on its own.
@@ -203,13 +231,40 @@ class InputDecoder:
 
         length = _utf8_length(first)
         if len(data) < length:
+            if any((byte & 0xC0) != 0x80 for byte in data[1:]):
+                meta_key = _meta_ascii(first)
+                if meta_key is not None:
+                    return InputEvent(EventType.KEY, key=meta_key, alt=True), 1, False
             return None, 0, True
         try:
             text = data[:length].decode("utf-8")
         except UnicodeDecodeError:
+            # iTerm2's "Option key acts as Meta" sets the high bit of an ASCII byte
+            # instead of prefixing ESC: 0xAC is Option+, and 0xDB is Option+[. Such
+            # a byte is not valid UTF-8, so read the printable ASCII it masks.
+            meta_key = _meta_ascii(first)
+            if meta_key is not None:
+                return InputEvent(EventType.KEY, key=meta_key, alt=True), 1, False
             text = "�"
             length = 1
         return InputEvent(EventType.TEXT, text=text), length, False
+
+
+def _meta_ascii(byte: int) -> str | None:
+    """Return the printable ASCII character a high-bit Meta byte encodes, if any."""
+    if not 0x80 <= byte <= 0xFF:
+        return None
+    masked = byte & 0x7F
+    return chr(masked) if 0x20 <= masked < 0x7F else None
+
+
+def _could_complete_utf8(data: bytes) -> bool:
+    """Whether ``data`` is a prefix of a valid multi-byte UTF-8 character."""
+    first = data[0]
+    length = _utf8_length(first)
+    if length == 1 or first < 0xC2 or first > 0xF4:
+        return False
+    return all((byte & 0xC0) == 0x80 for byte in data[1:length])
 
 
 def _utf8_length(first: int) -> int:

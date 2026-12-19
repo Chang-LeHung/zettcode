@@ -124,6 +124,132 @@ async def test_the_compaction_point_moves_for_the_run_and_a_bad_share_is_refused
         assert client.model.compact_percent == 55
 
 
+async def test_a_compaction_point_moved_during_a_run_waits_for_the_run_to_end(tmp_path):
+    async with client_for(tmp_path, models=models("alpha")) as client:
+        runtime = client._agent.runtime
+        before = runtime.compaction.max_tokens
+        assert runtime.active_model is not None
+        client._stream = object()  # type: ignore[assignment] - a run is in progress
+        try:
+            model, _ = client.use_compact_percent(50)
+
+            assert model.compact_percent == 50
+            assert client.model.compact_percent == 50, "the chosen point is visible while the run continues"
+            assert runtime.compaction.max_tokens == before, "the running turn keeps its threshold"
+            assert runtime.active_model.compact_percent == 80
+        finally:
+            client._release(client._stream)  # type: ignore[arg-type]
+
+        assert runtime.active_model.compact_percent == 50
+        assert runtime.compaction.max_tokens == round(runtime.active_model.context_window * 0.5)
+        assert not client._pending_compact
+        assert [(m.name, m.compact_percent, m.active) for m in client.models[:1]] == [("alpha", 50, True)]
+        assert [(m.model, m.compact_percent) for m in runtime.file_models][:1] == [("alpha", 50)]
+        assert [(m.model, m.compact_percent) for m in runtime.config.models][:1] == [("alpha", 50)]
+        assert client.use_model("alpha").compact_percent == 50, "choosing it again keeps the new point"
+
+
+async def test_a_compaction_point_moved_during_a_run_is_adopted_by_the_model_list_when_it_ends(tmp_path, monkeypatch):
+    path = tmp_path / "config.toml"
+    path.write_text(
+        '[[models]]\nmodel = "alpha"\ntoken = "test-token"\ncompact_percent = 80\n'
+        '\n[[models]]\nmodel = "beta"\ntoken = "test-token"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ZETTCODE_CONFIG", str(path))
+    async with client_for(tmp_path, models=models("alpha", "beta")) as client:
+        runtime = client._agent.runtime
+        client._stream = object()  # type: ignore[assignment] - a run is in progress
+        try:
+            model, unwritten = client.use_compact_percent(50)
+            assert unwritten is None
+            assert model.compact_percent == 50
+            assert [(m.name, m.compact_percent, m.active) for m in client.models[:2]] == [
+                ("alpha", 50, True),
+                ("beta", 80, False),
+            ]
+            model, unwritten = client.use_compact_percent(60)
+            assert unwritten is None, "a second change in the same run still finds the file model"
+            assert model.compact_percent == 60
+            assert "compact_percent = 60" in path.read_text(encoding="utf-8")
+        finally:
+            client._release(client._stream)  # type: ignore[arg-type]
+
+        assert client.model.compact_percent == 60
+        assert [(m.name, m.compact_percent, m.active) for m in client.models[:2]] == [
+            ("alpha", 60, True),
+            ("beta", 80, False),
+        ]
+        assert [(m.model, m.compact_percent) for m in runtime.file_models] == [("alpha", 60), ("beta", 80)]
+        assert [(m.model, m.compact_percent) for m in runtime.config.models] == [("alpha", 60), ("beta", 80)]
+        assert [(m.model, m.compact_percent) for m in runtime.plugins.find(LLM, ModelAccess).models[:2]] == [
+            ("alpha", 60),
+            ("beta", 80),
+        ]
+        assert runtime.active_model.compact_percent == 60
+        assert runtime.compaction.max_tokens == round(runtime.active_model.context_window * 0.6)
+
+        client.use_model("beta")
+        assert client.use_model("alpha").compact_percent == 60, "choosing it again keeps the new point"
+        assert runtime.compaction.max_tokens == round(runtime.active_model.context_window * 0.6)
+
+
+async def test_a_compaction_point_chosen_during_a_run_is_adopted_by_its_model_after_a_switch(tmp_path, monkeypatch):
+    """Selecting another model before the run ends must not let the deferred refresh write that model's entry."""
+    path = tmp_path / "config.toml"
+    path.write_text(
+        '[[models]]\nmodel = "alpha"\ntoken = "test-token"\ncompact_percent = 80\n'
+        '\n[[models]]\nmodel = "beta"\ntoken = "test-token"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ZETTCODE_CONFIG", str(path))
+    async with client_for(tmp_path, models=models("alpha", "beta")) as client:
+        runtime = client._agent.runtime
+        client._stream = object()  # type: ignore[assignment] - a run is in progress
+        try:
+            model, unwritten = client.use_compact_percent(55)
+            assert unwritten is None and model.compact_percent == 55
+            client.use_model("beta")
+        finally:
+            client._release(client._stream)  # type: ignore[arg-type]
+
+        text = path.read_text(encoding="utf-8")
+        assert 'model = "alpha"\ntoken = "test-token"\ncompact_percent = 55' in text
+        assert 'model = "beta"\ntoken = "test-token"\n' in text, "beta's entry must not gain alpha's threshold"
+        assert [(entry.model, entry.compact_percent) for entry in runtime.file_models] == [("alpha", 55), ("beta", 80)]
+        assert client.model.name == "beta" and client.model.compact_percent == 80
+        assert client.use_model("alpha").compact_percent == 55, "alpha keeps the point chosen under it"
+
+
+async def test_compaction_points_chosen_for_two_models_during_one_run_are_both_adopted(tmp_path, monkeypatch):
+    """Changing two models while a run is in progress must keep both pending thresholds live."""
+    path = tmp_path / "config.toml"
+    path.write_text(
+        '[[models]]\nmodel = "alpha"\ntoken = "test-token"\ncompact_percent = 80\n'
+        '\n[[models]]\nmodel = "beta"\ntoken = "test-token"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.setenv("ZETTCODE_CONFIG", str(path))
+    async with client_for(tmp_path, models=models("alpha", "beta")) as client:
+        runtime = client._agent.runtime
+        client._stream = object()  # type: ignore[assignment] - a run is in progress
+        try:
+            client.use_compact_percent(55)
+            client.use_model("beta")
+            client.use_compact_percent(65)
+        finally:
+            client._release(client._stream)  # type: ignore[arg-type]
+
+        assert [(entry.model, entry.compact_percent) for entry in runtime.file_models] == [("alpha", 55), ("beta", 65)]
+        assert [(m.name, m.compact_percent, m.active) for m in client.models[:2]] == [
+            ("alpha", 55, False),
+            ("beta", 65, True),
+        ]
+        assert client.model.compact_percent == 65
+        assert client.use_model("alpha").compact_percent == 55
+        assert runtime.active_model is not None and runtime.active_model.compact_percent == 55
+
+
 async def test_effort_can_be_changed_and_listed(tmp_path):
     async with client_for(tmp_path) as client:
         assert client.use_effort("high") == "high" and client.effort == "high"
@@ -225,6 +351,19 @@ async def test_the_models_can_be_listed_added_changed_and_removed_while_the_clie
         assert now.name in ("alpha", "beta") and client.model.name == now.name, "it moves to one that is left"
         assert [m.name for m in client.models] == ["alpha", "beta"]
     assert "gamma" not in path.read_text(encoding="utf-8"), "the file was edited, not only the client"
+
+
+async def test_refresh_models_adopts_edits_made_by_another_client(tmp_path, monkeypatch):
+    _file_with_models(tmp_path, monkeypatch)
+    config = config_for(tmp_path, models=models("alpha", "beta"))
+    async with zc.Client(config=config) as first, zc.Client(config=config) as second:
+        first.add_model({"model": "gamma", "token": "t3", "display_model": "Gamma"})
+        assert [model.name for model in second.models] == ["alpha", "beta"]
+        assert [model.name for model in second._refresh_models()] == ["alpha", "beta", "Gamma"]
+
+        first.remove_model("beta")
+        second._refresh_models()
+        assert [model.name for model in second.models] == ["alpha", "Gamma"]
 
 
 async def test_the_live_client_clears_defer_loading_when_switching_the_entry_to_chat(tmp_path, monkeypatch):
@@ -691,3 +830,25 @@ async def test_client_warm_starts_runtime_in_background_and_respects_closed(tmp_
         await task
         assert runtime.client is not None
     assert client.warm() is None
+
+
+async def test_switching_the_current_session_tells_the_broker_at_once(tmp_path):
+    described: list[str] = []
+
+    class Messenger:
+        client = type("Wire", (), {"watched": False})()
+
+        def describe(self, session_id, title, *, busy, work_started_at=None, **metadata):
+            described.append(session_id)
+
+        def stream(self, kind, **fields):
+            pass
+
+        async def close(self):
+            pass
+
+    async with client_for(tmp_path) as client:
+        client._messenger = Messenger()
+        first = client.session.id
+        second = client.sessions.new().id
+        assert described[-1] == second != first

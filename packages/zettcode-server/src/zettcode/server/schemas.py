@@ -338,6 +338,13 @@ class SessionCreate(BaseModel):
     """The body of a new session: a name for it, or none until one is written."""
 
     title: str | None = Field(default=None, max_length=500)
+    pin: bool = False
+
+
+class SessionOpen(BaseModel):
+    """The body of opening a session: whether the caller holds the opened slot open."""
+
+    pin: bool = False
 
 
 class RenameRequest(BaseModel):
@@ -467,6 +474,12 @@ class ClosedOut(BaseModel):
     """Whether a session slot was open and closed."""
 
     closed: bool
+
+
+class PinnedOut(BaseModel):
+    """Whether a session slot is open and pinned against idle tidying."""
+
+    pinned: bool
 
 
 class ApprovalAnswer(BaseModel):
@@ -674,6 +687,7 @@ class InboxMessageOut(BaseModel):
     via: str
     hops: int
     session_id: str | None = None
+    group: str | None = None
 
 
 class InboxOut(BaseModel):
@@ -692,6 +706,45 @@ class TotalsOut(BaseModel):
     reasoning_tokens: int = 0
     total_tokens: int = 0
     cache_share: float | None = None
+    cache_reported: bool = True
+    cache_write_tokens: int = 0
+    duration_ns: int = 0
+    reasoning_duration_ns: int = 0
+    timed_output_tokens: int = 0
+    timed_duration_ns: int = 0
+    ttft_ns_sum: int = 0
+    ttft_count: int = 0
+
+
+class ModelTotalsOut(BaseModel):
+    """What one model was charged across the workspace."""
+
+    model: str
+    tokens: TotalsOut
+
+
+class DayWorkspaceTotalsOut(BaseModel):
+    """What one workspace spent on one day."""
+
+    workspace: str
+    tokens: TotalsOut
+
+
+class DayHourTotalsOut(BaseModel):
+    """Tokens spent in one local hour of a day."""
+
+    hour: int
+    tokens: int
+
+
+class DayTotalsOut(BaseModel):
+    """What one day spent across the workspace, with optional per-model, workspace and hour breakdowns."""
+
+    day: date
+    tokens: TotalsOut
+    models: list[ModelTotalsOut] = Field(default_factory=list)
+    workspaces: list[DayWorkspaceTotalsOut] = Field(default_factory=list)
+    hours: list[DayHourTotalsOut] = Field(default_factory=list)
 
 
 class SessionTotalsOut(BaseModel):
@@ -704,25 +757,36 @@ class SessionTotalsOut(BaseModel):
     tokens: TotalsOut
     models: list[str] = Field(default_factory=list)
     entries: int = 0
-
-
-class ModelTotalsOut(BaseModel):
-    """What one model was charged across the workspace."""
-
-    model: str
-    tokens: TotalsOut
-
-
-class DayTotalsOut(BaseModel):
-    """What one day spent across the workspace."""
-
-    day: date
-    tokens: TotalsOut
+    workspace: str | None = None
+    days: list[DayTotalsOut] = Field(default_factory=list)
 
 
 class WorkspaceUsageOut(BaseModel):
     """What the workspace's stored sessions have spent, as the terminal's ``/usage`` page shows it."""
 
+    sessions: list[SessionTotalsOut]
+    models: list[ModelTotalsOut]
+    days: list[DayTotalsOut]
+    total: TotalsOut
+
+
+class WorkspaceTotalsOut(BaseModel):
+    """What one workspace spent across its sessions, in the global usage view."""
+
+    workspace: str
+    sessions: int
+    started: datetime | None = None
+    updated: datetime | None = None
+    tokens: TotalsOut
+    models: list[str] = Field(default_factory=list)
+    model_totals: list[ModelTotalsOut] = Field(default_factory=list)
+    days: list[DayTotalsOut] = Field(default_factory=list)
+
+
+class GlobalUsageOut(BaseModel):
+    """What every owned workspace under the store root has spent, as the terminal's ``/usage`` page shows it."""
+
+    workspaces: list[WorkspaceTotalsOut]
     sessions: list[SessionTotalsOut]
     models: list[ModelTotalsOut]
     days: list[DayTotalsOut]

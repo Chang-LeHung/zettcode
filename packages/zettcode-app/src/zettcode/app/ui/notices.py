@@ -62,6 +62,9 @@ def _corner(offset_y: int | None = None) -> Anchor:
 class NoticesMixin(CommandUi, ShellState):
     """Show approvals, toasts, and the usage counters."""
 
+    #: The primary session's ask screen, so a finished run closes only its own panel.
+    _ask_screen: Screen | None
+
     def _usage_updated(self, snapshot: Usage, session_id: str) -> None:
         """Mirror the usage extension's cumulative counters into the status line.
 
@@ -300,13 +303,16 @@ class NoticesMixin(CommandUi, ShellState):
         )
         # Re-measure on edits and terminal resizes instead of pinning the opening height.
         panel = Overlay([OverlaySlot(page, Anchor(horizontal="stretch", vertical="end"))])
-        self.app.push_screen(Screen(panel, name=ASK_SCREEN, modal=True))
+        screen = Screen(panel, name=ASK_SCREEN, modal=True)
+        self._ask_screen = screen
+        self.app.push_screen(screen)
         self.app.invalidate()
 
     def _answer_ask(self, question: QuestionAsked, answer: str) -> None:
         """Send the reader's answer to the suspended tool call, then ask the next."""
         self._forget_ask(question)
         self.close_page()
+        self._ask_screen = None
         try:
             question.answer(answer)
         except Exception as error:
@@ -317,6 +323,7 @@ class NoticesMixin(CommandUi, ShellState):
         """Decline the question, closing the panel that asked it."""
         self._forget_ask(question)
         self.close_page()
+        self._ask_screen = None
         try:
             question.decline()
         except Exception as error:
@@ -342,11 +349,22 @@ class NoticesMixin(CommandUi, ShellState):
 
         Nothing is emitted: the request that asked is already over, and the
         runtime has dropped its pending route, so an answer would go nowhere.
+        Only the primary session's own ask screen is closed; a secondary
+        session's question panel belongs to its own driver.
         """
         self._asks.clear()
         self._ask_total = 0
-        while self.app.screens.top.name == ASK_SCREEN:
-            self.app.pop_screen()
+        screen = self._ask_screen
+        self._ask_screen = None
+        if screen is not None:
+            while (
+                self.app.screens.top is not screen
+                and self.app.screens.top.name == TOAST_SCREEN
+                and len(self.app.screens) > 1
+            ):
+                self.app.pop_screen()
+            if self.app.screens.top is screen:
+                self.app.pop_screen()
 
     def notify(self, message: str, *, level: str = "info") -> None:
         """Show a toast, replacing any toast that is still on screen.
@@ -382,13 +400,13 @@ class NoticesMixin(CommandUi, ShellState):
         return None if approval is None or approval.rect.empty else approval.rect.y
 
     def markdown(self, text: str) -> None:
-        """Append Markdown to the transcript, parsed like an answer."""
-        self.transcript.markdown(text)
+        """Append Markdown to the primary transcript, parsed like an answer."""
+        getattr(self, "_primary_transcript", self.transcript).markdown(text)
 
     def notice(self, text: str) -> None:
-        """Append a muted one-line remark."""
-        self.transcript.notice(text)
+        """Append a muted one-line remark to the primary transcript."""
+        getattr(self, "_primary_transcript", self.transcript).notice(text)
 
     def error(self, text: str) -> None:
-        """Append a one-line failure, painted as an error."""
-        self.transcript.error(text)
+        """Append a one-line failure, painted as an error, to the primary transcript."""
+        getattr(self, "_primary_transcript", self.transcript).error(text)

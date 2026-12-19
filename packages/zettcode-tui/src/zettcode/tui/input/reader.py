@@ -100,10 +100,12 @@ class AsyncInput:
             self._escape_handle = None
         for event in self.decoder.feed(data):
             self.publish(event)
-        # A trailing ESC may still be growing into a control sequence, so give
-        # it a moment (30 ms, the usual terminal timeout) before reporting the
-        # Escape key itself.
-        if self.decoder.buffer.startswith(b"\x1b") and self.loop is not None:
+        # A trailing ESC may still be growing into a control sequence, and a single
+        # high-bit byte may be iTerm2's Meta form of Alt+<key>; give either a moment
+        # (30 ms, the usual terminal timeout) before reporting it.
+        pending = self.decoder.buffer
+        high_bit_meta = len(pending) == 1 and 0x80 <= pending[0] <= 0xFF
+        if (pending.startswith(b"\x1b") or high_bit_meta) and self.loop is not None:
             self._escape_handle = self.loop.call_later(0.03, self._flush_escape)
 
     def _pump(self) -> None:
@@ -145,3 +147,8 @@ class AsyncInput:
         # One event per call, so a run of escapes is reported press by press.
         while (event := self.decoder.flush_escape()) is not None:
             self.publish(event)
+        # A valid UTF-8 lead byte was given one extra timeout to receive its continuation;
+        # re-arm so a Meta byte that is really Option+<key> is not left waiting for a key.
+        pending = self.decoder.buffer
+        if len(pending) == 1 and 0x80 <= pending[0] <= 0xFF and self.loop is not None:
+            self._escape_handle = self.loop.call_later(0.03, self._flush_escape)

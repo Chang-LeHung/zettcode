@@ -8,7 +8,8 @@ description shown by ``/keybinds`` and ``/help``.
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+import sys
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 
 _SEPARATORS = re.compile(r"[-+\s_]+")
@@ -38,6 +39,7 @@ _MODIFIER_ALIASES: dict[str, str] = {
     "opt": "alt",
     "m": "alt",
     "cmd": "meta",
+    "command": "meta",
     "super": "meta",
 }
 
@@ -133,6 +135,8 @@ class KeybindSpec:
     label: str
     description: str
     group: str
+    #: Key that follows the workbench chord (``Ctrl+X``) for this action, when it has one.
+    chord: str = ""
 
 
 KEYBIND_SPECS: tuple[KeybindSpec, ...] = (
@@ -163,6 +167,7 @@ KEYBIND_SPECS: tuple[KeybindSpec, ...] = (
         "Quick session switcher",
         "Direct key for the cross-workspace switcher (also via chord + k)",
         "Workbench",
+        chord="k",
     ),
     KeybindSpec(
         "new_workbench_session",
@@ -170,6 +175,7 @@ KEYBIND_SPECS: tuple[KeybindSpec, ...] = (
         "New session",
         "Direct key to start a draft session (also via chord + n)",
         "Workbench",
+        chord="n",
     ),
     KeybindSpec(
         "jump_attention_session",
@@ -177,6 +183,7 @@ KEYBIND_SPECS: tuple[KeybindSpec, ...] = (
         "Next alert / unread",
         "Direct key to jump to the next alert or unread session (also via chord + !)",
         "Workbench",
+        chord="!",
     ),
     KeybindSpec(
         "prev_workbench_session",
@@ -184,6 +191,7 @@ KEYBIND_SPECS: tuple[KeybindSpec, ...] = (
         "Previous session",
         "Direct key for the previous session (also via chord + [)",
         "Workbench",
+        chord="[",
     ),
     KeybindSpec(
         "next_workbench_session",
@@ -191,6 +199,7 @@ KEYBIND_SPECS: tuple[KeybindSpec, ...] = (
         "Next session",
         "Direct key for the next session (also via chord + ])",
         "Workbench",
+        chord="]",
     ),
     KeybindSpec(
         "toggle_thinking",
@@ -225,6 +234,11 @@ KEYBIND_SPECS: tuple[KeybindSpec, ...] = (
 KEYBIND_SPECS_BY_ACTION: dict[str, KeybindSpec] = {spec.action: spec for spec in KEYBIND_SPECS}
 KEYBIND_DEFAULTS: dict[str, str] = {spec.action: spec.default for spec in KEYBIND_SPECS}
 KEYBIND_KEYS: frozenset[str] = frozenset(KEYBIND_DEFAULTS)
+
+
+def is_explicit_unbind(raw: str) -> bool:
+    """Return whether ``raw`` spells an explicit unbind rather than an absent/default value."""
+    return raw.strip().lower() in ("none", "off", "unbound")
 
 
 def normalize_keybind(raw: str) -> str:
@@ -263,12 +277,6 @@ def normalize_keybind(raw: str) -> str:
     raw_base = tokens[-1]
     raw_mods = tokens[:-1]
     base = _ALIASES.get(raw_base, raw_base)
-    if base == "\\":
-        base = "backslash"
-    elif base == "]":
-        base = "rbracket"
-    elif base == "_":
-        base = "underscore"
 
     mods: set[str] = set()
     for mod in raw_mods:
@@ -276,6 +284,17 @@ def normalize_keybind(raw: str) -> str:
         if canonical not in _MODIFIER_ORDER:
             raise ValueError(f"Unknown key modifier {mod!r} in {raw!r}")
         mods.add(canonical)
+
+    # The TUI keymap names Ctrl+punctuation by the legacy control key it sends
+    # (``ctrl_rbracket``), but Alt+punctuation by the character itself (``alt_]``),
+    # matching what InputDecoder and key_id produce.
+    ctrl_named = "ctrl" in mods
+    if base in ("\\", "backslash"):
+        base = "backslash" if ctrl_named else "\\"
+    elif base in ("]", "rbracket"):
+        base = "rbracket" if ctrl_named else "]"
+    elif base in ("_", "underscore"):
+        base = "underscore" if ctrl_named else "_"
 
     if base == "tab" and mods == {"shift"}:
         return "backtab"
@@ -301,20 +320,32 @@ def validate_keybind(canonical: str) -> None:
     is_fkey = canonical.startswith("f") and canonical[1:].isdigit() and 1 <= int(canonical[1:]) <= 12
     has_modifier = any(canonical.startswith(f"{mod}_") for mod in _MODIFIER_ORDER)
     if not has_modifier and not is_fkey and canonical != "backtab":
-        raise ValueError(f"Global shortcut {canonical!r} must include a modifier (Ctrl/Alt), be an F-key, or Shift+Tab")
+        raise ValueError(
+            f"Global shortcut {canonical!r} must include a modifier (Ctrl/Alt/Cmd), be an F-key, or Shift+Tab"
+        )
 
 
-def format_keybind(canonical: str) -> str:
-    """Format a canonical key id (e.g. ``"ctrl_backslash"``) for UI display (``"Ctrl+\\"``)."""
+def format_keybind(canonical: str, *, macos: bool | None = None) -> str:
+    """Format a canonical key id (e.g. ``"ctrl_backslash"``) for UI display (``"Ctrl+\\"``).
+
+    On macOS the physical modifier names are used: Option for ``alt`` and Cmd for ``meta``.
+    """
     if not canonical:
         return "(unbound)"
     if canonical in _DISPLAY_SPECIAL:
         return _DISPLAY_SPECIAL[canonical]
+    is_macos = sys.platform == "darwin" if macos is None else macos
+    labels = {
+        "ctrl": "Ctrl",
+        "alt": "Option" if is_macos else "Alt",
+        "shift": "Shift",
+        "meta": "Cmd" if is_macos else "Meta",
+    }
     parts = canonical.split("_")
     mods: list[str] = []
     idx = 0
     while idx < len(parts) - 1 and parts[idx] in _MODIFIER_ORDER:
-        mods.append(parts[idx].capitalize())
+        mods.append(labels[parts[idx]])
         idx += 1
     tail = "_".join(parts[idx:])
     if tail == "backslash":
@@ -332,6 +363,12 @@ def format_keybind(canonical: str) -> str:
     else:
         key_label = tail
     return "+".join([*mods, key_label]) if mods else key_label
+
+
+def format_keybind_keys(keys: Sequence[str], *, macos: bool | None = None) -> str:
+    """Format every effective key of one action, or ``"(unbound)"`` when it has none."""
+    labels = [format_keybind(key, macos=macos) for key in keys if key]
+    return " / ".join(dict.fromkeys(labels)) if labels else "(unbound)"
 
 
 def effective_keybinds(overrides: Mapping[str, str] | None = None) -> dict[str, str]:

@@ -20,7 +20,15 @@ from zettcode.plugin_api import USAGE_LEDGER
 from zettcode.plugin_api.commands import CommandContext
 from zettcode.presenters import usage_charts as charts
 from zettcode.sdk.client import Client
-from zettcode.sdk.types import DayTotals, ModelTotals, SessionTotals, Totals, WorkspaceUsage
+from zettcode.sdk.types import (
+    DayTotals,
+    GlobalUsage,
+    ModelTotals,
+    SessionTotals,
+    Totals,
+    WorkspaceTotals,
+    WorkspaceUsage,
+)
 from zettcode.tui import DARK, LIGHT, TuiApp
 from zettcode.tui.core.events import MouseAction, MouseEvent
 from zettcode.tui.render import blend, parse_hex
@@ -37,14 +45,10 @@ def tally(total_in: int, total_out: int = 0, requests: int = 1) -> Totals:
 def ledger_of(
     days: dict[date, Totals] | None = None, models: dict[str, Totals] | None = None, sessions=()
 ) -> WorkspaceUsage:
+    from zettcode.sdk.translation import sum_totals
+
     counted = list((models or days or {}).values())
-    total = Totals(
-        requests=sum(t.requests for t in counted),
-        input_tokens=sum(t.input_tokens for t in counted),
-        output_tokens=sum(t.output_tokens for t in counted),
-        cache_read_tokens=sum(t.cache_read_tokens for t in counted),
-        reasoning_tokens=sum(t.reasoning_tokens for t in counted),
-    )
+    total = sum_totals(counted)
     return WorkspaceUsage(
         sessions=tuple(sessions),
         models=tuple(ModelTotals(name, t) for name, t in (models or {}).items()),
@@ -203,23 +207,20 @@ def test_a_day_with_nothing_says_so_and_a_day_with_something_says_what():
 
 
 # -- the other two tabs ------------------------------------------------------
-def test_the_models_tab_ranks_by_total_and_scales_input_and_output_apart():
+def test_the_models_tab_ranks_by_total_and_aligns_table_columns():
     models = {"small": tally(100, 10), "big": tally(10_000, 100)}
-    head, body = charts.models_tab(ledger_of(models=models), 100)
+    _, body = charts.models_tab(ledger_of(models=models), 100)
 
     names = [piece for line in body for piece, role in line if role == "heading"]
     assert names == ["big", "small"]
+    table_rows = [line for line in body if any(role == "heading" for _, role in line)]
+    assert len(table_rows) == 2
+    assert charts.line_width(table_rows[0]) == charts.line_width(table_rows[1]) <= 100
 
-    def filled(line, role):
-        return sum(len(piece) for piece, name in line if name == role)
+    def filled(line):
+        return sum(len(piece) for piece, role in line if role in ("pie0", "pie1") and piece != "\u25cf ")
 
-    inputs = [line for line in body if text_of(line).startswith("  input")]
-    outputs = [line for line in body if text_of(line).startswith("  output")]
-    track = filled(inputs[0], "input")
-    assert track == filled(outputs[0], "output"), (
-        "the largest of each is a full bar, though one is a hundredth of the other"
-    )
-    assert filled(outputs[1], "output") > filled(inputs[1], "input"), "each direction has its own scale"
+    assert filled(table_rows[0]) > filled(table_rows[1]) > 0, "the larger model gets a longer fine bar"
 
 
 def test_the_models_tab_with_no_model_says_there_is_nothing():
@@ -477,12 +478,13 @@ def test_usage_is_its_own_plugin_and_a_command_that_may_run_beside_a_request(tmp
     assert command.description
 
 
-async def test_the_command_says_so_instead_of_opening_an_empty_page(tmp_path: Path):
+async def test_the_command_opens_an_empty_page_without_creating_the_store(tmp_path: Path):
     config, command = command_over(tmp_path)
 
     result = await command.handler(CommandContext(argument="", ui=Silent(), host=host_for(config)))
 
-    assert result.widget is None and "No model replies" in result.message
+    assert isinstance(result.widget, UsagePage)
+    assert result.widget.ledger.total.requests == 0
     assert not (tmp_path / "sessions").exists(), "looking must not create the store"
 
 
@@ -615,7 +617,7 @@ def test_a_cache_rate_is_written_to_two_decimals_everywhere_in_usage():
 
     assert "0.00%" in text_of(head[0]), "the workspace total"
     assert "0.00%" in text_of(body[0]), "the session"
-    assert any("0.00% cached" in text_of(line) for line in models_body), "each model"
+    assert any("0.00%" in text_of(line) for line in models_body), "each model"
 
 
 def test_the_cache_column_gives_way_before_the_counts_on_a_narrow_page():
@@ -668,3 +670,907 @@ def test_the_cache_bar_goes_with_the_other_bars_on_a_page_without_room_for_them(
 
     assert not any(role == "cached" for _, role in body[0]), "numbers alone, as for the token bars"
     assert "75.00%" in text_of(body[0])
+
+
+# -- global usage & workspaces tab -------------------------------------------
+def global_sample() -> GlobalUsage:
+    ws_entries = tuple(
+        WorkspaceTotals(
+            workspace=f"/tmp/ws-{idx}",
+            sessions=idx + 1,
+            started=_t(idx),
+            updated=_t(10 - idx),
+            tokens=Totals(
+                requests=(7 - idx) * 2,
+                input_tokens=(7 - idx) * 1000,
+                output_tokens=(idx + 1) * 100,
+                cache_read_tokens=(7 - idx) * 500,
+                reasoning_tokens=(idx + 1) * 20,
+                cache_write_tokens=(7 - idx) * 100,
+                duration_ns=(idx + 1) * 2_000_000_000,
+                reasoning_duration_ns=(idx + 1) * 400_000_000,
+                timed_output_tokens=(idx + 1) * 100,
+                timed_duration_ns=(idx + 1) * 1_500_000_000,
+                ttft_ns_sum=(7 - idx) * 1_000_000_000,
+                ttft_count=(7 - idx) * 2,
+            ),
+            models=("alpha",),
+            model_totals=(
+                ModelTotals(
+                    "alpha",
+                    Totals(
+                        requests=(7 - idx) * 2,
+                        input_tokens=(7 - idx) * 1000,
+                        output_tokens=(idx + 1) * 100,
+                        cache_read_tokens=(7 - idx) * 500,
+                        reasoning_tokens=(idx + 1) * 20,
+                    ),
+                ),
+            ),
+            days=(
+                DayTotals(
+                    TODAY - timedelta(days=idx * 5),
+                    Totals(
+                        requests=(7 - idx) * 2,
+                        input_tokens=(7 - idx) * 1000,
+                        output_tokens=(idx + 1) * 100,
+                        cache_read_tokens=(7 - idx) * 500,
+                        reasoning_tokens=(idx + 1) * 20,
+                    ),
+                    models=(
+                        ModelTotals(
+                            "alpha",
+                            Totals(
+                                requests=(7 - idx) * 2,
+                                input_tokens=(7 - idx) * 1000,
+                                output_tokens=(idx + 1) * 100,
+                            ),
+                        ),
+                    ),
+                    hours=((22 - idx, (7 - idx) * 1000 + (idx + 1) * 100),),
+                ),
+            ),
+        )
+        for idx in range(7)
+    )
+    sessions = tuple(
+        SessionTotals(
+            f"s{idx}",
+            f"work {idx}",
+            _t(idx),
+            _t(10 - idx),
+            ws_entries[idx].tokens,
+            ("alpha",),
+            workspace=ws_entries[idx].workspace,
+        )
+        for idx in range(7)
+    )
+    total = Totals(
+        requests=sum(w.tokens.requests for w in ws_entries),
+        input_tokens=sum(w.tokens.input_tokens for w in ws_entries),
+        output_tokens=sum(w.tokens.output_tokens for w in ws_entries),
+        cache_read_tokens=sum(w.tokens.cache_read_tokens for w in ws_entries),
+        reasoning_tokens=sum(w.tokens.reasoning_tokens for w in ws_entries),
+        cache_write_tokens=sum(w.tokens.cache_write_tokens for w in ws_entries),
+        duration_ns=sum(w.tokens.duration_ns for w in ws_entries),
+        reasoning_duration_ns=sum(w.tokens.reasoning_duration_ns for w in ws_entries),
+        timed_output_tokens=sum(w.tokens.timed_output_tokens for w in ws_entries),
+        timed_duration_ns=sum(w.tokens.timed_duration_ns for w in ws_entries),
+        ttft_ns_sum=sum(w.tokens.ttft_ns_sum for w in ws_entries),
+        ttft_count=sum(w.tokens.ttft_count for w in ws_entries),
+    )
+    days = tuple(
+        DayTotals(
+            day=w.days[0].day,
+            tokens=w.days[0].tokens,
+            models=w.days[0].models,
+            workspaces=((w.workspace, w.days[0].tokens),),
+            hours=w.days[0].hours,
+        )
+        for w in reversed(ws_entries)
+    )
+    return GlobalUsage(
+        workspaces=ws_entries,
+        sessions=sessions,
+        models=(ModelTotals("alpha", total),),
+        days=days,
+        total=total,
+    )
+
+
+def test_donut_chart_renders_braille_ring_with_center_label_and_distinct_slice_roles():
+    slices = [
+        ("~/empty", 0, "pie_other", "/tmp/empty"),
+        ("~/ws-0", 600, "pie0", "/tmp/ws-0"),
+        ("~/ws-1", 300, "pie1", "/tmp/ws-1"),
+        ("~/ws-2", 100, "pie2", "/tmp/ws-2"),
+    ]
+    rows = charts.donut_chart(slices, center_text="1.00K", cols=18, rows=9)
+
+    assert len(rows) == 9
+    assert all(charts.line_width(row) == 18 for row in rows)
+    roles = {role for row in rows for _, role in row}
+    assert {"pie0", "pie1", "pie2", "value"} <= roles
+    assert "pie_other" not in roles, "a zero-value slice must never paint any dot"
+    assert "1.00K" in text_of(rows[4])
+
+
+def test_stacked_share_bar_fills_exact_width():
+    slices = [
+        ("~/ws-0", 700, "pie0", "/tmp/ws-0"),
+        ("~/ws-1", 250, "pie1", "/tmp/ws-1"),
+        ("~/ws-2", 50, "pie2", "/tmp/ws-2"),
+    ]
+    bar = charts.stacked_share_bar(slices, 40)
+
+    assert charts.line_width(bar) == 40
+    assert {role for _, role in bar} == {"pie0", "pie1", "pie2"}
+
+
+def test_workspaces_tab_draws_donut_groups_other_highlights_current_and_supports_all_sorts():
+    data = global_sample()
+    head, body = charts.workspaces_tab(data, 104, current_workspace="/tmp/ws-0", sort_by="tokens")
+    rendered = "\n".join(text_of(line) for line in [*head, *body])
+
+    assert "Global" in rendered
+    assert "7 workspaces" in rendered
+    assert "Other (2)" in rendered, "more than 6 workspaces fold the tail into Other"
+    assert "*" in rendered
+
+    # Every workspace table row has identical aligned width <= available width.
+    rule_idx = next(i for i, line in enumerate(body) if text_of(line).startswith(charts.FINE_EMPTY * 10))
+    table_rows = body[rule_idx + 1 :]
+    assert len(table_rows) == 7
+    assert len({charts.line_width(row) for row in table_rows}) == 1
+    assert charts.line_width(table_rows[0]) <= 104
+
+    # Narrow terminal falls back to stacked bar cleanly and stays within width.
+    narrow_head, narrow_body = charts.workspaces_tab(data, 44, current_workspace="/tmp/ws-0", sort_by="tokens")
+    assert any("\u2588" in text_of(line) for line in narrow_body)
+    assert "Global" in text_of(narrow_head[0]) and "7 workspaces" in text_of(narrow_head[0])
+
+    # Every sort mode orders by its metric.
+    for sort_by, _ in charts.WORKSPACE_SORTS:
+        _, sorted_body = charts.workspaces_tab(data, 104, current_workspace="/tmp/ws-0", sort_by=sort_by)
+        sep = next(i for i, line in enumerate(sorted_body) if text_of(line).startswith(charts.FINE_EMPTY * 10))
+        rows = [text_of(line) for line in sorted_body[sep + 1 :]]
+        assert len(rows) == 7
+        if sort_by == "output":
+            assert "ws-6" in rows[0], "ws-6 has the largest output"
+        elif sort_by == "sessions":
+            assert "ws-6" in rows[0], "ws-6 has the most sessions"
+        elif sort_by == "recent":
+            assert "ws-0" in rows[0], "ws-0 is the most recently updated"
+
+
+def test_global_sessions_tab_includes_workspace_column_and_respects_width():
+    data = global_sample()
+    head, body = charts.sessions_tab(data, 120, show_workspace=True, scope_label="All workspaces", workspaces=7)
+
+    assert "Workspace" in text_of(head[1])
+    assert "ws-0" in text_of(body[0])
+    for width in (120, 100, 80, 60, 40, 30):
+        _, rows = charts.sessions_tab(data, width, show_workspace=True)
+        assert charts.line_width(rows[0]) <= width, width
+
+
+@pytest.mark.parametrize("tab", ["Models", "Sessions", "Calendar", "All Models", "Workspaces"])
+@pytest.mark.parametrize("size", [(100, 30), (60, 16), (20, 8), (8, 4)])
+def test_global_usage_page_paints_every_tab_at_every_size_without_error(tab, size):
+    page = UsagePage(
+        sample(),
+        workspace="~/ws-0",
+        workspace_path="/tmp/ws-0",
+        global_ledger=global_sample(),
+        today=TODAY,
+        tab=tab,
+    )
+    block = render_block(page, width=size[0], height=size[1])
+
+    assert "Usage" in block or tab in block or size[0] < 10
+
+
+def test_models_tab_draws_donut_chart_and_supports_sort_modes():
+    models = {
+        "claude-sonnet": Totals(requests=10, input_tokens=5000, output_tokens=200, cache_read_tokens=4000),
+        "gpt-5": Totals(requests=50, input_tokens=2000, output_tokens=900, cache_read_tokens=1000),
+    }
+    head, body = charts.models_tab(
+        ledger_of(models=models), 100, scope_label="~/api", scope_tag="Workspace", sort_by="tokens"
+    )
+    rendered = "\n".join(text_of(line) for line in [*head, *body])
+    assert "Workspace" in text_of(head[0])
+    assert "Share by model (tokens)" in rendered
+    assert any(role == "pie0" for line in body for _, role in line)
+
+    # Sort by output puts gpt-5 first and aligns row share % with pie share % (900 / 1100 = 81.8%).
+    _, out_body = charts.models_tab(ledger_of(models=models), 104, sort_by="output")
+    names = [piece for line in out_body for piece, role in line if role == "heading"]
+    assert names == ["gpt-5", "claude-sonnet"]
+    table_rows = [text_of(line) for line in out_body if any(role == "heading" for _, role in line)]
+    assert "81.8%" in table_rows[0] and "18.2%" in table_rows[1]
+
+    # Sort by requests puts gpt-5 first (50 / 60 = 83.3%).
+    _, req_body = charts.models_tab(ledger_of(models=models), 104, sort_by="requests")
+    names = [piece for line in req_body for piece, role in line if role == "heading"]
+    assert names == ["gpt-5", "claude-sonnet"]
+    req_rows = [text_of(line) for line in req_body if any(role == "heading" for _, role in line)]
+    assert "83.3%" in req_rows[0]
+
+    # Narrow terminal degrades cleanly to stacked share bar.
+    _, narrow_body = charts.models_tab(ledger_of(models=models), 44)
+    assert any("\u2588" in text_of(line) for line in narrow_body)
+
+
+def _pie_legend(body) -> list[tuple[str, str]]:
+    legend: list[tuple[str, str]] = []
+    for line in body:
+        rendered = "".join(text for text, _ in line)
+        if "Share" in rendered and "Total" in rendered:
+            break
+        start = next(
+            (idx for idx, (text, role) in enumerate(line) if text.startswith("\u25cf") and role.startswith("pie")),
+            None,
+        )
+        if start is not None:
+            legend.append((line[start][1], line[start + 1][0].strip()))
+    return legend
+
+
+def test_models_tab_speed_sort_keeps_the_tokens_pie_in_token_order():
+    models = {
+        "slow-big": Totals(
+            requests=10,
+            input_tokens=90_000,
+            output_tokens=10_000,
+            duration_ns=20_000_000_000,
+            timed_output_tokens=10_000,
+            timed_duration_ns=10_000_000_000,
+        ),
+        "fast-tiny": Totals(
+            requests=1,
+            input_tokens=995,
+            output_tokens=5,
+            duration_ns=1_000_000_000,
+            timed_output_tokens=5,
+            timed_duration_ns=1_000_000,
+        ),
+    }
+    _, body = charts.models_tab(ledger_of(models=models), 120, sort_by="speed")
+
+    headings = [piece for line in body for piece, role in line if role == "heading"]
+    assert headings[:2] == ["fast-tiny", "slow-big"], "the table is sorted by speed"
+    assert _pie_legend(body) == [("pie0", "slow-big"), ("pie1", "fast-tiny")], "the tokens share stays descending"
+    rendered = "\n".join(text_of(line) for line in body)
+    assert "Share by model (tokens)" in rendered
+
+
+def test_workspaces_tab_recent_sort_keeps_the_tokens_pie_in_token_order():
+    recent_small = WorkspaceTotals(
+        workspace="/tmp/recent-small",
+        sessions=1,
+        started=_t(1),
+        updated=_t(9),
+        tokens=Totals(requests=1, input_tokens=100),
+        models=("a",),
+        model_totals=(),
+        days=(),
+    )
+    old_big = WorkspaceTotals(
+        workspace="/tmp/old-big",
+        sessions=1,
+        started=_t(0),
+        updated=_t(0),
+        tokens=Totals(requests=1, input_tokens=1000),
+        models=("a",),
+        model_totals=(),
+        days=(),
+    )
+    usage = GlobalUsage(
+        workspaces=(recent_small, old_big),
+        sessions=(),
+        models=(),
+        days=(),
+        total=Totals(requests=2, input_tokens=1100),
+    )
+    _, body = charts.workspaces_tab(usage, 120, sort_by="recent")
+
+    sep = next(i for i, line in enumerate(body) if text_of(line).startswith(charts.FINE_EMPTY * 10))
+    rows = []
+    for line in body[sep + 1 :]:
+        start = next((idx for idx, (text, _role) in enumerate(line) if text.startswith("\u25cf")), None)
+        if start is not None:
+            rows.append(line[start + 1][0].strip())
+    assert [name.replace("\\", "/").rsplit("/", 1)[-1] for name in rows[:2]] == ["recent-small", "old-big"], (
+        "the table is sorted by recent"
+    )
+    assert [(role, name.replace("\\", "/").rsplit("/", 1)[-1]) for role, name in _pie_legend(body)] == [
+        ("pie0", "old-big"),
+        ("pie1", "recent-small"),
+    ], "the tokens share stays descending"
+
+
+def test_global_usage_page_switches_tabs_toggles_scope_and_cycles_sorts():
+    page = UsagePage(
+        sample(),
+        workspace="~/ws-0",
+        workspace_path="/tmp/ws-0",
+        global_ledger=global_sample(),
+        today=TODAY,
+    )
+    harness = Harness(page, width=110, height=28)
+    first_frame = harness.render().text
+
+    assert page.scope == "workspace" and page.tab_name == "Models"
+    assert len(page._tab_hitboxes) == 5
+    assert page._scope_hitbox is not None
+    assert "Workspace" in first_frame
+
+    # Pressing `g` on Models jumps to All Models without mutating Sessions/Calendar scope.
+    harness.write("g")
+    assert page.tab_name == "All Models" and page.scope == "workspace"
+    all_models_frame = harness.render().text
+    assert "Global" in all_models_frame and "7 workspaces" in all_models_frame
+
+    # Pressing `s` on All Models cycles model sort.
+    assert page.model_sort_by == "tokens"
+    harness.write("s")
+    assert page.model_sort_by == "input"
+
+    # Clicking the right-hand scope hitbox from All Models returns to workspace Models.
+    assert page._scope_hitbox is not None
+    s_start, s_end = page._scope_hitbox
+    harness.dispatch(MouseEvent(x=(s_start + s_end) // 2, y=page.rect.y + 1, action=MouseAction.DOWN))
+    assert page.tab_name == "Models" and page.scope == "workspace"
+
+    # On Sessions tab, `g` toggles scope in-place between Workspace and Global.
+    harness.write("2")
+    assert page.tab_name == "Sessions" and page.scope == "workspace"
+    harness.write("g")
+    assert page.tab_name == "Sessions" and page.scope == "global"
+    harness.write("g")
+    assert page.tab_name == "Sessions" and page.scope == "workspace"
+
+    # Jump to Workspaces tab via key `5`, cycle workspace sort via `s`.
+    harness.write("5")
+    assert page.tab_name == "Workspaces"
+    assert page.sort_by == "tokens"
+    harness.write("s")
+    assert page.sort_by == "input"
+    harness.write("s")
+    assert page.sort_by == "output"
+
+    # Pressing `g` on Workspaces returns to current workspace Models view.
+    harness.write("g")
+    assert page.scope == "workspace" and page.tab_name == "Models"
+
+
+async def test_usage_page_lazy_loads_global_data_once_on_demand():
+    import asyncio
+
+    calls = 0
+
+    async def loader() -> GlobalUsage:
+        nonlocal calls
+        calls += 1
+        return global_sample()
+
+    page = UsagePage(sample(), workspace="~/ws-0", workspace_path="/tmp/ws-0", load_global=loader, today=TODAY)
+    harness = Harness(page, width=110, height=28)
+    harness.render()
+    assert calls == 0, "opening current workspace must not trigger global load"
+
+    harness.write("4")
+    assert page.tab_name == "All Models"
+    await asyncio.sleep(0.02)
+    assert calls == 1 and page.global_ledger is not None
+    assert "Global" in harness.render().text
+
+    # Switching to Workspaces (`5`) reuses cached global data without reloading.
+    harness.write("5")
+    await asyncio.sleep(0.02)
+    assert calls == 1
+    assert "Other (2)" in harness.render().text
+
+
+async def test_a_failed_global_usage_load_waits_for_retry_instead_of_retrying_on_every_paint():
+    import asyncio
+
+    calls = 0
+
+    async def failing() -> GlobalUsage:
+        nonlocal calls
+        calls += 1
+        raise RuntimeError("ledger unavailable")
+
+    page = UsagePage(sample(), workspace="~/ws-0", workspace_path="/tmp/ws-0", load_global=failing, today=TODAY)
+    harness = Harness(page, width=110, height=28)
+    harness.write("4")
+    await asyncio.sleep(0.02)
+    assert calls == 1
+    text = harness.render().text
+    assert "Could not load global usage" in text and "ledger unavailable" in text
+
+    harness.render()
+    harness.render()
+    await asyncio.sleep(0.02)
+    assert calls == 1, "a failed load must not start again merely because the page repainted"
+    assert "Loading usage across all workspaces" not in harness.render().text
+
+    harness.write("g")
+    await asyncio.sleep(0.02)
+    assert calls == 2, "pressing g is the explicit retry"
+
+
+async def test_usage_command_supports_all_and_workspaces_arguments_across_multiple_workspaces(tmp_path: Path):
+    ws_one = tmp_path / "work"
+    ws_two = tmp_path / "other"
+    ws_one.mkdir()
+    ws_two.mkdir()
+    config, command = command_over(tmp_path)
+    usage_big = ModelUsage(
+        input_tokens=4000, output_tokens=400, cache_read_tokens=1000, cache_write_tokens=0, reasoning_tokens=0
+    )
+    usage_small = ModelUsage(
+        input_tokens=500, output_tokens=50, cache_read_tokens=0, cache_write_tokens=0, reasoning_tokens=0
+    )
+    await SessionStore(config.store, ws_one).append(
+        "a", "r1", AssistantMessage(content="x", model="m1"), usage=usage_small
+    )
+    await SessionStore(config.store, ws_two).append(
+        "b", "r2", AssistantMessage(content="y", model="m2"), usage=usage_big
+    )
+
+    host = host_for(config)
+    all_result = await command.handler(CommandContext(argument="all", ui=Silent(), host=host))
+    assert isinstance(all_result.widget, UsagePage)
+    assert all_result.widget.tab_name == "All Models"
+    assert all_result.widget.scope == "global"
+    assert all_result.widget.global_ledger is not None
+    assert all_result.widget.global_ledger.total.total_tokens == 4950
+    assert [w.workspace for w in all_result.widget.global_ledger.workspaces] == [
+        str(ws_two.resolve()),
+        str(ws_one.resolve()),
+    ]
+
+    ws_result = await command.handler(CommandContext(argument="workspaces", ui=Silent(), host=host))
+    assert isinstance(ws_result.widget, UsagePage)
+    assert ws_result.widget.tab_name == "Workspaces"
+    assert ws_result.widget.global_ledger is not None
+    assert len(ws_result.widget.global_ledger.workspaces) == 2
+
+    sessions_result = await command.handler(CommandContext(argument="sessions", ui=Silent(), host=host))
+    assert isinstance(sessions_result.widget, UsagePage)
+    assert sessions_result.widget.tab_name == "Sessions" and sessions_result.widget.scope == "workspace"
+
+    bad_result = await command.handler(CommandContext(argument="bogus", ui=Silent(), host=host))
+    assert bad_result.widget is None and "Usage: /usage" in bad_result.message
+
+
+async def test_usage_page_unmount_cancels_in_flight_global_load():
+    import asyncio
+
+    gate = asyncio.Event()
+
+    async def slow_loader() -> GlobalUsage:
+        await gate.wait()
+        return global_sample()
+
+    page = UsagePage(sample(), workspace="~/ws-0", workspace_path="/tmp/ws-0", load_global=slow_loader, today=TODAY)
+    harness = Harness(page, width=100, height=24)
+    harness.write("4")
+    task = page._load_task
+    assert task is not None and not task.done()
+
+    page.on_unmount()
+    await asyncio.sleep(0)
+    assert task.cancelled() and page._load_task is None
+
+
+def test_time_window_slicing_and_t_key_filter_models_and_workspaces():
+    from zettcode.sdk.translation import slice_global_usage
+
+    data = global_sample()
+    today_only = slice_global_usage(data, "today", TODAY)
+    assert [w.workspace for w in today_only.workspaces] == ["/tmp/ws-0"]
+    last_7d = slice_global_usage(data, "7d", TODAY)
+    assert [w.workspace for w in last_7d.workspaces] == ["/tmp/ws-0", "/tmp/ws-1"]
+
+    page = UsagePage(
+        sample(),
+        workspace="~/ws-0",
+        workspace_path="/tmp/ws-0",
+        global_ledger=data,
+        tab="Workspaces",
+        today=TODAY,
+    )
+    harness = Harness(page, width=116, height=28)
+    assert page.window == "all"
+    assert "7 workspaces" in harness.render().text
+
+    harness.write("t")
+    assert page.window == "30d"
+    harness.write("t")
+    assert page.window == "7d"
+    assert "2 workspaces" in harness.render().text
+    harness.write("t")
+    assert page.window == "today"
+    assert "1 workspace" in harness.render().text
+    harness.write("t")
+    assert page.window == "all"
+
+
+def test_workspaces_cursor_drilldown_and_escape_returns_to_workspaces_before_closing():
+    closed: list[str] = []
+    page = UsagePage(
+        sample(),
+        workspace="~/ws-0",
+        workspace_path="/tmp/ws-0",
+        global_ledger=global_sample(),
+        tab="Workspaces",
+        today=TODAY,
+        on_cancel=lambda: closed.append("closed"),
+    )
+    harness = Harness(page, width=116, height=28)
+    harness.render()
+
+    assert page.selected_workspace == 0
+    harness.press("down")
+    assert page.selected_workspace == 1
+
+    harness.press("enter")
+    assert page.inspected_workspace == "/tmp/ws-1"
+    assert page.tab_name == "Models"
+    frame = harness.render().text
+    assert "Inspect" in frame and "ws-1" in frame
+
+    # First Escape leaves drill-down and returns to Workspaces at the same cursor.
+    harness.press("escape")
+    assert page.inspected_workspace is None and page.tab_name == "Workspaces" and page.selected_workspace == 1
+    assert closed == []
+
+    # Second Escape closes the page.
+    harness.press("escape")
+    assert closed == ["closed"]
+
+
+def test_leaving_workspace_inspect_for_all_models_clears_inspect_and_resets_global_scope():
+    page = UsagePage(
+        sample(),
+        workspace="~/ws-0",
+        workspace_path="/tmp/ws-0",
+        global_ledger=global_sample(),
+        tab="Workspaces",
+        today=TODAY,
+    )
+    harness = Harness(page, width=116, height=28)
+    harness.render()
+    harness.press("down")
+    harness.press("enter")
+    assert page.inspected_workspace == "/tmp/ws-1" and page.tab_name == "Models"
+
+    harness.write("4")
+    assert page.tab_name == "All Models" and page.inspected_workspace is None
+    frame = harness.render().text
+    assert "Inspect" not in frame and "Global" in frame
+
+    # Returning from All Models restores workspace scope for Sessions/Calendar too.
+    page.scope = "global"
+    harness.write("g")
+    assert page.tab_name == "Models" and page.scope == "workspace"
+
+
+def test_inspected_workspace_sessions_omit_the_redundant_workspace_column():
+    page = UsagePage(
+        sample(),
+        workspace="~/ws-0",
+        workspace_path="/tmp/ws-0",
+        global_ledger=global_sample(),
+        tab="Workspaces",
+        today=TODAY,
+    )
+    harness = Harness(page, width=116, height=28)
+    harness.render()
+    harness.press("down")
+    harness.press("enter")
+    harness.write("2")
+    assert page.tab_name == "Sessions" and page.inspected_workspace == "/tmp/ws-1"
+    head, body = page.lines(110)
+    assert not any("Workspace" in text_of(line) for line in [*head, *body])
+
+
+def test_models_tab_renders_cache_strip_timing_strip_and_perf_columns():
+    models = {
+        "fast-model": Totals(
+            requests=10,
+            input_tokens=5000,
+            output_tokens=1000,
+            cache_read_tokens=4000,
+            cache_write_tokens=500,
+            reasoning_tokens=200,
+            duration_ns=15_000_000_000,
+            reasoning_duration_ns=3_000_000_000,
+            timed_output_tokens=1000,
+            timed_duration_ns=10_000_000_000,  # 100 tok/s
+            ttft_ns_sum=12_000_000_000,  # 1.2s avg
+            ttft_count=10,
+        ),
+        "slow-model": Totals(
+            requests=5,
+            input_tokens=2000,
+            output_tokens=400,
+            cache_read_tokens=1000,
+            cache_write_tokens=200,
+            duration_ns=20_000_000_000,
+            timed_output_tokens=400,
+            timed_duration_ns=16_000_000_000,  # 25 tok/s
+            ttft_ns_sum=10_000_000_000,  # 2.0s avg
+            ttft_count=5,
+        ),
+    }
+    _, body = charts.models_tab(ledger_of(models=models), 130, sort_by="speed")
+    rendered = "\n".join(text_of(line) for line in body)
+    assert "Cache" in rendered and "Read" in rendered and "Write" in rendered and "Fresh" in rendered
+    assert "Timing" in rendered and "avg TTFT" in rendered and "decode" in rendered
+    assert "TTFT" in rendered and "Speed" in rendered and "Time" in rendered
+    assert "100/s" in rendered and "1.2s" in rendered
+    names = [piece for line in body for piece, role in line if role == "heading"]
+    assert names == ["fast-model", "slow-model"]
+
+
+def test_models_tab_speed_column_fits_a_four_digit_rate_and_row_width_matches_the_header():
+    fast = Totals(
+        requests=10,
+        input_tokens=1000,
+        output_tokens=2000,
+        duration_ns=1_000_000_000,
+        timed_output_tokens=2000,
+        timed_duration_ns=1_000_000_000,  # 2000 tok/s -> 2.00K/s
+    )
+    _, body = charts.models_tab(ledger_of(models={"fast-model": fast}), 130, sort_by="speed")
+    rendered = "\n".join(text_of(line) for line in body)
+    assert "2.00K/s" in rendered
+    header = next(line for line in body if "Model" in text_of(line) and "Share" in text_of(line))
+    row = next(line for line in body if any(role == "heading" for _, role in line))
+    assert charts.line_width(row) == charts.line_width(header)
+
+
+def test_calendar_tab_renders_selected_day_breakdown_30d_trend_and_hourly_weekday_charts():
+    data = global_sample()
+    _, body, _, _ = charts.calendar_tab(
+        data, 110, TODAY, TODAY, scope_label="7 workspaces", scope_tag="Global", workspaces=7
+    )
+    rendered = "\n".join(text_of(line) for line in body)
+
+    assert "Models" in rendered and "alpha" in rendered
+    assert "Workspaces" in rendered and "ws-0" in rendered
+    assert "Last 26d" in rendered and "avg" in rendered
+    assert "By hour" in rendered and "peak 22:00" in rendered
+    assert "By day" in rendered and "peak" in rendered
+
+
+def test_long_workspace_path_fits_without_truncation_on_wide_terminal():
+    long_ws = "/Users/me/Desktop/workdir/changhu-site"
+    entry = WorkspaceTotals(
+        workspace=long_ws,
+        sessions=7,
+        started=_t(0),
+        updated=_t(1),
+        tokens=Totals(requests=100, input_tokens=612_000_000, output_tokens=1_220_000, cache_read_tokens=604_000_000),
+        models=("m",),
+    )
+    data = GlobalUsage(workspaces=(entry,), sessions=(), models=(), days=(), total=entry.tokens)
+    _, body = charts.workspaces_tab(data, 120, current_workspace=long_ws, selected_index=0)
+    rendered = "\n".join(text_of(line) for line in body).replace("\\", "/")
+    assert "Desktop/workdir/changhu-site" in rendered
+    assert "\u2026" not in rendered
+
+
+async def test_usage_command_accepts_time_window_shortcuts(tmp_path: Path):
+    config, command = command_over(tmp_path)
+    result = await command.handler(CommandContext(argument="7d", ui=Silent(), host=host_for(config)))
+    assert isinstance(result.widget, UsagePage)
+    assert result.widget.window == "7d"
+
+
+def test_format_duration_and_speed_stay_compact_at_large_values():
+    assert charts.format_duration(0) == "\u2014"
+    assert charts.format_duration(0.42) == "420ms"
+    assert charts.format_duration(12.34) == "12.3s"
+    assert charts.format_duration(1800) == "30.0m"
+    assert charts.format_duration(3600 * 42.3) == "42.3h"
+    assert charts.format_duration(3600 * 142.4) == "142h"
+    assert charts.format_duration(3600 * 1000) == "1000h"
+    assert len(charts.format_duration(3600 * 1000)) <= 6
+    assert charts.format_speed(1500.0) == "1.50K/s"
+
+
+def test_calendar_trends_adapt_to_active_time_window():
+    data = global_sample()
+    _, body_7d, _, _ = charts.calendar_tab(data, 110, TODAY, TODAY, window="7d")
+    text_7d = "\n".join(text_of(line) for line in body_7d)
+    assert "Last 6d" in text_7d and "Last 30d" not in text_7d
+    assert "00    06    12    18  23" in text_7d
+    assert "Mon Tue Wed Thu Fri Sat Sun" in text_7d
+    # Every category sits on its own row (By hour and By day are never side-by-side on the same line).
+    assert not any("By hour" in text_of(line) and "By day" in text_of(line) for line in body_7d)
+
+    _, body_today, _, _ = charts.calendar_tab(data, 110, TODAY, TODAY, window="today")
+    text_today = "\n".join(text_of(line) for line in body_today)
+    assert "Last " not in text_today
+    assert "By hour" in text_today
+
+
+def test_model_sort_skips_timing_modes_when_unmeasured_and_drilldown_restores_scroll():
+    # sample() has no timing data, so pressing `s` cycles only tokens -> input -> output -> requests -> tokens.
+    page_untimed = page_of(sample(), tab="Models")
+    harness_u = Harness(page_untimed, width=100, height=20)
+    seen = [page_untimed.model_sort_by]
+    for _ in range(4):
+        harness_u.write("s")
+        seen.append(page_untimed.model_sort_by)
+    assert seen == ["tokens", "input", "output", "requests", "tokens"]
+
+    # Drill down from a scrolled row in Workspaces, then Escape back: offset keeps that row visible.
+    page = UsagePage(
+        sample(),
+        workspace="~/ws-0",
+        workspace_path="/tmp/ws-0",
+        global_ledger=global_sample(),
+        tab="Workspaces",
+        today=TODAY,
+    )
+    harness = Harness(page, width=100, height=16)
+    harness.render()
+    harness.press("end")
+    assert page.selected_workspace == 6
+    offset_before = page.offset
+    assert offset_before > 0
+
+    harness.press("enter")
+    assert page.inspected_workspace == "/tmp/ws-6"
+    harness.press("escape")
+    assert page.tab_name == "Workspaces" and page.selected_workspace == 6
+    assert page.offset > 0, "returning from drill-down must keep the selected workspace scrolled into view"
+
+
+def test_slice_workspace_usage_respects_upper_date_bound():
+    from zettcode.sdk.translation import slice_workspace_usage
+
+    future_day = TODAY + timedelta(days=3)
+    usage = WorkspaceUsage(
+        sessions=(),
+        models=(ModelTotals("m", tally(200, 20, requests=2)),),
+        days=(
+            DayTotals(TODAY, tally(100, 10), models=(ModelTotals("m", tally(100, 10)),)),
+            DayTotals(future_day, tally(100, 10), models=(ModelTotals("m", tally(100, 10)),)),
+        ),
+        total=tally(200, 20, requests=2),
+    )
+    today_only = slice_workspace_usage(usage, "today", TODAY)
+    assert [d.day for d in today_only.days] == [TODAY]
+    assert today_only.total.total_tokens == 110
+
+
+def test_time_window_slices_session_totals_by_day_and_drops_sessions_without_spend_in_it():
+    from dataclasses import replace
+
+    from zettcode.sdk.translation import slice_global_usage, slice_workspace_usage
+
+    old = TODAY - timedelta(days=40)
+    recent = TODAY - timedelta(days=1)
+    mixed = SessionTotals(
+        "s1",
+        "Long running",
+        _t(40),
+        _t(0),
+        tally(300, 30, requests=3),
+        ("a", "b"),
+        days=(
+            DayTotals(old, tally(200, 20, requests=2), models=(ModelTotals("a", tally(200, 20, requests=2)),)),
+            DayTotals(recent, tally(100, 10), models=(ModelTotals("b", tally(100, 10)),)),
+        ),
+    )
+    touched_today = SessionTotals(
+        "s2",
+        "Old work",
+        _t(50),
+        _t(0),
+        tally(50, 5),
+        ("a",),
+        days=(DayTotals(old, tally(50, 5), models=(ModelTotals("a", tally(50, 5)),)),),
+    )
+    days = (
+        DayTotals(old, tally(250, 25), models=(ModelTotals("a", tally(250, 25)),)),
+        DayTotals(recent, tally(100, 10), models=(ModelTotals("b", tally(100, 10)),)),
+    )
+    models = (ModelTotals("a", tally(250, 25)), ModelTotals("b", tally(100, 10)))
+    ws = WorkspaceUsage(
+        sessions=(mixed, touched_today),
+        models=models,
+        days=days,
+        total=tally(350, 35, requests=3),
+    )
+
+    sliced = slice_workspace_usage(ws, "7d", TODAY)
+    assert [row.id for row in sliced.sessions] == ["s1"], "a session touched today has no spend in the window"
+    assert sliced.sessions[0].tokens == tally(100, 10)
+    assert sliced.sessions[0].models == ("b",)
+    assert [day.day for day in sliced.sessions[0].days] == [recent]
+    assert sliced.total == tally(100, 10)
+
+    global_usage = GlobalUsage(
+        workspaces=(
+            WorkspaceTotals(
+                workspace="/tmp/ws",
+                sessions=2,
+                started=_t(50),
+                updated=_t(0),
+                tokens=ws.total,
+                models=("a", "b"),
+                model_totals=models,
+                days=days,
+            ),
+        ),
+        sessions=(replace(mixed, workspace="/tmp/ws"), replace(touched_today, workspace="/tmp/ws")),
+        models=models,
+        days=days,
+        total=ws.total,
+    )
+    sliced_global = slice_global_usage(global_usage, "7d", TODAY)
+    assert [row.id for row in sliced_global.sessions] == ["s1"]
+    assert sliced_global.sessions[0].tokens == tally(100, 10)
+    assert sliced_global.workspaces[0].sessions == 1
+    assert sliced_global.workspaces[0].tokens == tally(100, 10)
+
+
+def test_time_window_drops_a_modern_session_with_no_spend_even_when_it_was_touched_in_it():
+    from datetime import datetime, timezone
+
+    from zettcode.sdk.translation import slice_global_usage, slice_workspace_usage
+
+    today = datetime(2026, 10, 16, tzinfo=timezone.utc)
+    old = TODAY - timedelta(days=40)
+    empty = SessionTotals("empty", "Never answered", today, today, Totals(), (), days=())
+    old_spend_touched_today = SessionTotals(
+        "old-today",
+        "Old work",
+        old,
+        today,
+        tally(50, 5),
+        ("a",),
+        days=(DayTotals(old, tally(50, 5), models=(ModelTotals("a", tally(50, 5)),)),),
+    )
+    legacy = SessionTotals("legacy", "Before days", old, today, tally(40, 4), ("a",))
+    days = (DayTotals(old, tally(90, 9), models=(ModelTotals("a", tally(90, 9)),)),)
+    models = (ModelTotals("a", tally(90, 9)),)
+    ws = WorkspaceUsage(
+        sessions=(empty, old_spend_touched_today, legacy),
+        models=models,
+        days=days,
+        total=tally(90, 9, requests=2),
+    )
+
+    sliced = slice_workspace_usage(ws, "today", TODAY)
+    assert [row.id for row in sliced.sessions] == ["legacy"], "zero-spend and old-spend sessions are dropped"
+
+    global_usage = GlobalUsage(
+        workspaces=(
+            WorkspaceTotals(
+                workspace="/tmp/ws",
+                sessions=3,
+                started=old,
+                updated=today,
+                tokens=ws.total,
+                models=("a",),
+                model_totals=models,
+                days=days,
+            ),
+        ),
+        sessions=tuple(row for row in ws.sessions),
+        models=models,
+        days=days,
+        total=ws.total,
+    )
+    sliced_global = slice_global_usage(global_usage, "today", TODAY)
+    assert [row.id for row in sliced_global.sessions] == ["legacy"]

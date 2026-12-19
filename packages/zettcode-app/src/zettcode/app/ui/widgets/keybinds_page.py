@@ -9,6 +9,7 @@ from zettcode.keybinds import (
     KEYBIND_SPECS,
     KeybindSpec,
     format_keybind,
+    format_keybind_keys,
     normalize_keybind,
 )
 from zettcode.tui import (
@@ -37,7 +38,7 @@ CHROME = 7
 LIST_TOP = 3
 MIN_LIST = 4
 LEFT_FOR_CONVERSATION = 8
-KEY_COL_WIDTH = 16
+KEY_COL_WIDTH = 36
 LABEL_COL_WIDTH = 24
 
 _IDLE_FOOTER: tuple[tuple[KeyHint, ...], ...] = (
@@ -75,6 +76,10 @@ class KeybindsPage(Widget):
         on_change: Callable[[str, str], None],
         on_reset_all: Callable[[], None],
         on_cancel: Callable[[], None],
+        keys_for: Callable[[str], tuple[str, ...]] | None = None,
+        default_keys_for: Callable[[str], tuple[str, ...]] | None = None,
+        on_reset: Callable[[str], object] | None = None,
+        chord_for: Callable[[str], str | None] | None = None,
     ) -> None:
         super().__init__()
         self._specs: tuple[KeybindSpec, ...] = KEYBIND_SPECS
@@ -82,10 +87,44 @@ class KeybindsPage(Widget):
         self._on_change = on_change
         self._on_reset_all = on_reset_all
         self._on_cancel = on_cancel
+        self._keys_for = keys_for
+        self._default_keys_for = default_keys_for
+        self._on_reset = on_reset
+        self._chord_for = chord_for
         self._selected = 0
         self._scroll = 0
         self._capturing = False
         self._note = ""
+
+    def _effective_keys(self, action: str) -> tuple[str, ...]:
+        """Return the keys that actually trigger ``action``, including default aliases."""
+        if self._keys_for is not None:
+            return self._keys_for(action)
+        value = self._current.get(action, "")
+        return (value,) if value else ()
+
+    def _default_keys(self, action: str) -> tuple[str, ...]:
+        if self._default_keys_for is not None:
+            return self._default_keys_for(action)
+        default = KEYBIND_DEFAULTS.get(action, "")
+        return (default,) if default else ()
+
+    def _chord_label(self, action: str) -> str | None:
+        """Return the chord shortcut for a default-empty action, if it has one."""
+        if self._chord_for is None:
+            return None
+        return self._chord_for(action)
+
+    def _display_keys(self, action: str) -> str:
+        """Return direct keys, or the chord shortcut when the action only has a chord."""
+        effective = self._effective_keys(action)
+        if effective:
+            return format_keybind_keys(effective)
+        if not self._default_keys(action):
+            chord = self._chord_label(action)
+            if chord:
+                return chord
+        return format_keybind_keys(effective)
 
     @property
     def focusable(self) -> bool:
@@ -195,13 +234,12 @@ class KeybindsPage(Widget):
             if is_sel:
                 canvas.fill(x + 1, ry, max(1, width - 2), 1, Style(background=bg))
             marker = "▸ " if is_sel else "  "
-            cur_key = self._current.get(payload.action, payload.default)
-            is_custom = cur_key != payload.default
+            is_custom = self._effective_keys(payload.action) != self._default_keys(payload.action)
             if is_sel and self._capturing:
                 key_text = "press key…"
                 key_fg = theme.warning
             else:
-                key_text = format_keybind(cur_key)
+                key_text = self._display_keys(payload.action)
                 key_fg = theme.accent if is_custom else theme.text
             label = truncate(payload.label, LABEL_COL_WIDTH - 1, ellipsis=ELLIPSIS).ljust(LABEL_COL_WIDTH)
             key_cell = truncate(key_text, KEY_COL_WIDTH - 1, ellipsis=ELLIPSIS).ljust(KEY_COL_WIDTH)
@@ -218,15 +256,33 @@ class KeybindsPage(Widget):
             canvas.draw_spans(x + 2, ry, tuple(spans), max_width=max(1, width - 4))
 
         spec = self._specs[self._selected]
+        tip = "Tip: shortcuts need an English input method; switch to ABC/English if keys do not respond."
+        canvas.draw_spans(
+            x + 2,
+            y + height - 4,
+            (
+                Span(
+                    truncate(tip, max(1, width - 4), ellipsis=ELLIPSIS),
+                    Style(foreground=theme.muted, background=theme.surface),
+                ),
+            ),
+            max_width=max(1, width - 4),
+        )
         note_y = y + height - 3
         if self._capturing:
-            note = f"Listening for '{spec.action}' — press a modifier combo (Ctrl/Alt/Shift+Tab/F-key), Backspace to unbind, Esc to cancel"
+            note = (
+                f"Listening for '{spec.action}' — press a modifier combo (Ctrl/Option/Cmd/Shift+Tab/F-key), "
+                "Backspace to unbind, Esc to cancel"
+            )
             note_fg = theme.warning
         elif self._note:
             note = self._note
             note_fg = theme.accent
         else:
-            default_disp = format_keybind(spec.default)
+            default_keys = self._default_keys(spec.action)
+            default_disp = format_keybind_keys(default_keys)
+            if not default_keys:
+                default_disp = self._chord_label(spec.action) or default_disp
             note = f"{spec.action} (default: {default_disp}) — {spec.description}"
             note_fg = theme.muted
         canvas.draw_spans(
@@ -254,7 +310,7 @@ class KeybindsPage(Widget):
         stolen: list[str] = []
         if canonical:
             for other in self._specs:
-                if other.action != spec.action and self._current.get(other.action) == canonical:
+                if other.action != spec.action and canonical in self._effective_keys(other.action):
                     self._current[other.action] = ""
                     stolen.append(other.action)
         self._current[spec.action] = canonical
@@ -264,6 +320,18 @@ class KeybindsPage(Widget):
             self._note = f"{verb} {spec.action} to {label} (unbound {', '.join(stolen)})"
         else:
             self._note = f"{verb} {spec.action} to {label}"
+
+    def _reset_binding(self, spec: KeybindSpec) -> None:
+        self._current[spec.action] = spec.default
+        unsaved: object = None
+        if self._on_reset is not None:
+            unsaved = self._on_reset(spec.action)
+        else:
+            self._on_change(spec.action, spec.default)
+        note = f"Reset {spec.action} to {format_keybind_keys(self._default_keys(spec.action))}"
+        if isinstance(unsaved, str) and unsaved:
+            note += f" (not saved: {unsaved})"
+        self._note = note
 
     def handle(self, event: AnyEvent, host: Host) -> bool:
         if isinstance(event, MouseEvent):
@@ -311,7 +379,8 @@ class KeybindsPage(Widget):
         spec = self._specs[self._selected]
         if isinstance(event, TextEvent):
             self._note = (
-                "Use a modifier key (Ctrl/Alt/Shift+Tab) or function key — bare letters are reserved for typing."
+                "Use a modifier key (Ctrl/Alt/Shift+Tab) or function key — bare letters are reserved for typing. "
+                "Switch to an English input method if keys are not received."
             )
             host.invalidate()
             return True
@@ -379,7 +448,7 @@ class KeybindsPage(Widget):
             return True
         if key == "r":
             spec = self._specs[self._selected]
-            self._apply_binding(spec, spec.default, verb="Reset")
+            self._reset_binding(spec)
             host.invalidate()
             return True
         if key == "escape":

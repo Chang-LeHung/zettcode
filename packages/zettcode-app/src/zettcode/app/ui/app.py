@@ -11,6 +11,7 @@ import asyncio
 import logging
 from collections.abc import Callable, Sequence
 from contextlib import suppress
+from pathlib import Path
 from time import monotonic, time
 from typing import TYPE_CHECKING, Any, cast
 
@@ -188,6 +189,21 @@ logger = logging.getLogger("zettcode.terminal")
 FOREGROUND_COMMANDS = HOST_RESERVED_COMMANDS
 
 
+class _PrimaryTranscriptHost:
+    """The shell as a command sees it while a secondary is visible: its transcript is still the primary's."""
+
+    def __init__(self, shell: Any, transcript: Transcript) -> None:
+        self._shell = shell
+        self._primary = transcript
+
+    @property
+    def transcript(self) -> Transcript:
+        return self._primary
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._shell, name)
+
+
 # The contract is last on purpose: the mixins above implement its methods and must be found first.
 class ZettCodeApp(
     BarsMixin,
@@ -227,7 +243,8 @@ class ZettCodeApp(
 
     @property
     def native_session_visible(self) -> bool:
-        return self._foreground_choice is None
+        """Return whether the visible conversation is the primary native session."""
+        return self._visible_is_primary() and self._foreground_choice is None
 
     @property
     def foreground_session(self) -> ForegroundSession | None:
@@ -314,6 +331,7 @@ class ZettCodeApp(
             if self.messenger is None
             else (SessionMentions(self.messenger.peers), *agent.plugin_mentions)
         )
+        self._workspace_mentions: dict[Path, MentionRegistry] = {}
         tool_display = ToolDisplayMode(getattr(agent.runtime.config, "tool_display", ToolDisplayMode.DETAILED))
         self._transcript = Transcript(
             presenters=agent.presenters.with_tool_display(tool_display),
@@ -346,7 +364,7 @@ class ZettCodeApp(
         )
         self._native_surface = NativeInputSurface(
             lambda: self._commands,
-            lambda: self.mentions,
+            lambda: self._active_mentions(),
             subcommand_items=self._subcommand_items,
         )
         self.composer = Composer(
@@ -369,7 +387,7 @@ class ZettCodeApp(
         self.steering = SteeringQueue()
         self.follow_ups = FollowUpQueue()
         self.header = StatusBar(self._header_left, self._header_right, gap_fill=self._header_gap)
-        self.status = StatusBar(self._status_left, self._status_right, fit_left=self._fit_status_left)
+        self.status = StatusBar(self._status_left, self._status_right, fit_left=self._fit_status_left, surface=True)
         self.side_answer_panel = SideAnswerPanel()
         self.panel = TaskPanel()
         #: The companion over the conversation and the composer, which the reader can drag, choose with ``/pet`` and
@@ -440,6 +458,9 @@ class ZettCodeApp(
         self._task: asyncio.Task[None] | None = None
         self._side_task: asyncio.Task[None] | None = None
         self._title_task: asyncio.Task[None] | None = None
+        self._title_tasks: dict[str, asyncio.Task[None]] = {}
+        self._title_questions: dict[str, str] = {}
+        self._title_attempts: dict[str, int] = {}
         #: A short-lived message for the row above the composer: the text and the
         #: moment it stops being true. It lives here rather than in the status line
         #: because the status line is a standing report of what the shell is doing,
@@ -490,6 +511,7 @@ class ZettCodeApp(
         self._messaging_start: asyncio.Future[None] | None = None
         self._asks: list[QuestionAsked] = []
         self._ask_total = 0
+        self._ask_screen: Screen | None = None
         #: Drafts typed while a request was in flight, in arrival order: only
         #: commands that declare ``when_busy="queue"`` land here.
         self._pending: list[str] = []
@@ -1065,6 +1087,24 @@ class ZettCodeApp(
             if self._side_task is task:
                 self._side_task = None
 
+    def _clear_primary_side_answer(self) -> asyncio.Task[None] | None:
+        """Clear only the primary session's side answer, leaving a visible secondary's answer untouched."""
+        if (primary := self._primary_session_state()) is not None:
+            primary.side_answer = None
+        task = self._side_task
+        if task is not None and not task.done():
+            self._interrupt_side_question()
+        if self._visible_is_primary() and self.side_answer_panel.answer is not None:
+            self.side_answer_panel.set_answer(None)
+        return task
+
+    async def _stop_primary_side_answer(self) -> None:
+        task = self._clear_primary_side_answer()
+        if task is not None:
+            await asyncio.gather(task, return_exceptions=True)
+            if self._side_task is task:
+                self._side_task = None
+
     def _side_question_running(self) -> bool:
         """Keep legacy plugin asks out of the transcript while retaining their SDK behavior."""
         return self.agent.runtime.sides.pending
@@ -1129,7 +1169,8 @@ class ZettCodeApp(
         path's. Unlike ``/btw`` it is part of the conversation, so it may be steered and what it ends on is a reply:
         the follow-ups a stop held go out behind it.
         """
-        opened = self.transcript.wait_for_model()
+        transcript = self._primary_transcript
+        opened = transcript.wait_for_model()
         session = self.client.session.id
         logger.info("continue.start", extra={"session": session})
         try:
@@ -1138,9 +1179,9 @@ class ZettCodeApp(
             if info is None:
                 message = await self.agent.resume_blocker() or "There is nothing to continue."
                 if opened:
-                    self.transcript.settle_wait(message)
+                    transcript.settle_wait(message)
                 else:
-                    self.transcript.notice(message)
+                    transcript.notice(message)
                 logger.info("continue.nothing", extra={"session": session})
                 return
         except BaseException as error:
@@ -1150,14 +1191,9 @@ class ZettCodeApp(
                 logger.exception("continue.preflight_failed", extra={"session": session})
             if opened:
                 stopped = isinstance(error, asyncio.CancelledError)
-                self.transcript.settle_wait("Continue stopped" if stopped else "Continue failed")
+                transcript.settle_wait("Continue stopped" if stopped else "Continue failed")
             raise
-        self.transcript.notice(info.description)
-        try:
-            if not self._visible_is_primary():
-                self._activity_bg = True  # Keep secondary status clean while primary starts.
-        except Exception:
-            pass
+        transcript.notice(info.description)
         started = monotonic()
         completed = False
         tally = TurnTally(self.client.usage)
@@ -1173,23 +1209,26 @@ class ZettCodeApp(
                     self.app.invalidate()
         except asyncio.CancelledError:
             logger.info("continue.stopped", extra={"session": session})
-            self.transcript.complete_thinking()
-            self.transcript.notice("stopped")
+            transcript.complete_thinking()
+            transcript.notice("stopped")
             raise
         except Exception as error:
             logger.exception("continue.failed", extra={"session": session})
-            self.transcript.complete_thinking()
-            self.transcript.error(failure_line(error))
+            transcript.complete_thinking()
+            transcript.error(failure_line(error))
         else:
             completed = True
-            self._follow_ups_held = False
-            if self.transcript.turn_said_nothing():
-                self.transcript.notice(EMPTY_REPLY)
+            if self._visible_is_primary():
+                self._follow_ups_held = False
+            elif (primary := self._primary_session_state()) is not None:
+                primary.follow_ups_held = False
+            if transcript.turn_said_nothing():
+                transcript.notice(EMPTY_REPLY)
             self._title_session_later(self.client.session.id)
         finally:
             self._close_run()
             if completed:
-                self.transcript.summarize_changes(self.client.workspace)
+                transcript.summarize_changes(self.client.workspace)
             seconds = monotonic() - started
             logger.info(
                 "continue.end",
@@ -1352,6 +1391,39 @@ class ZettCodeApp(
         self._refresh_completions()
         self._sync_primary_workbench()
 
+    def _mentions_for_workspace(self, workspace: Any) -> MentionRegistry:
+        """Return the mention registry with its file provider scoped to ``workspace``."""
+        try:
+            norm = Path(workspace).expanduser().resolve()
+        except (TypeError, OSError):
+            return self.mentions
+        cached = self._workspace_mentions.get(norm)
+        if cached is not None:
+            return cached
+        primary = Path(self.client.workspace).expanduser().resolve()
+        if norm == primary:
+            return self.mentions
+        providers: list[Any] = []
+        for provider in self.mentions.providers:
+            if isinstance(provider, MentionProvider) and provider.kind == "file":
+                try:
+                    provider_type: Any = type(provider)
+                    providers.append(provider_type(norm))
+                except Exception:  # noqa: BLE001 - a custom provider that cannot be rebuilt keeps the primary
+                    providers.append(provider)
+            else:
+                providers.append(provider)
+        registry = MentionRegistry(providers)
+        self._workspace_mentions[norm] = registry
+        return registry
+
+    def _active_mentions(self) -> MentionRegistry:
+        workbench = self._workbench
+        active = workbench.active_session() if workbench is not None else None
+        if active is not None and not active.is_primary_local:
+            return self._mentions_for_workspace(active.workspace)
+        return self.mentions
+
     def _input_surface(self) -> InputSurface:
         """Return the slash-command and ``@``-mention surface for the active harness."""
         active = self._workbench.active_session() if self._workbench is not None else None
@@ -1371,7 +1443,7 @@ class ZettCodeApp(
         file_mentions = next(
             (
                 provider
-                for provider in self.mentions.providers
+                for provider in self._active_mentions().providers
                 if isinstance(provider, MentionProvider) and provider.kind == "file"
             ),
             None,
@@ -2315,6 +2387,8 @@ class ZettCodeApp(
         if self._visible_is_primary():
             self._activity = Activity.RUNNING
             self._note = None
+        if self.client.session.title is None:
+            self._title_session_later(session, question=prompt)
         self.app.invalidate()
         try:
             self._refresh_tasks()
@@ -2351,7 +2425,22 @@ class ZettCodeApp(
             completed = True
             if self._primary_transcript.turn_said_nothing():
                 self._primary_transcript.notice(EMPTY_REPLY)
-            self._title_session_later(self.client.session.id)
+            primary_title = self.client.session.title
+            if (
+                primary_title is None
+                and self._visible_is_primary()
+                and self._session_title not in (None, UNTITLED_SESSION)
+            ):
+                primary_title = self._session_title
+            if (
+                primary_title is None
+                and self._workbench is not None
+                and self._primary_session_key is not None
+                and (primary_state := self._workbench.sessions.get(self._primary_session_key)) is not None
+            ):
+                primary_title = primary_state.title if primary_state.title != UNTITLED_SESSION else None
+            if primary_title is None:
+                self._title_session_later(session, question=prompt)
         finally:
             seconds = monotonic() - started
             logger.info(
@@ -2460,7 +2549,7 @@ class ZettCodeApp(
         if self._foreground_choice is not None:
             tasks = self._foreground_tasks
         else:
-            tasks = plan_rows(self.client.session.tasks()) if self.native_session_visible else ()
+            tasks = plan_rows(self.client.session.tasks())
         if not self._visible_is_primary():
             if self._workbench is not None and self._primary_session_key is not None:
                 if (primary := self._workbench.sessions.get(self._primary_session_key)) is not None:
@@ -2496,7 +2585,7 @@ class ZettCodeApp(
             else:
                 try:
                     if name in {"/new", "/clear"}:
-                        await self._stop_side_answer()
+                        await self._stop_primary_side_answer()
                     if name == "/new" and self._foreground_catalog is None:
                         # Discover before changing the visible session so cancellation cannot leave it half reset.
                         self._foreground_catalog = await asyncio.to_thread(foreground_choices)
@@ -2505,12 +2594,13 @@ class ZettCodeApp(
                     else:
                         result = self._harness_model(argument) if name == "/model" else None
                         if result is None:
+                            host: Any = _PrimaryTranscriptHost(self, target_transcript)
                             result = await command.handler(
-                                CommandContext(argument=argument, ui=self, host=self, draft=value)
+                                CommandContext(argument=argument, ui=self, host=host, draft=value)
                             )
                     result = await self._finish_command(result, transcript=target_transcript)
                     if name == "/clear" or self.client.session.id != previous_session:
-                        await self._stop_side_answer()
+                        await self._stop_primary_side_answer()
                     if name == "/new" and self.client.session.id != previous_session:
                         self._leave_foreground()
                         self._harness_draft = True

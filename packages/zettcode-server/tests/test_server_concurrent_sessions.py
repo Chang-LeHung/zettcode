@@ -23,6 +23,28 @@ class Pool:
     def __init__(self, first: FakeClient) -> None:
         self.made = [first]
         self._first = True
+        #: What the real SDK keeps in each session's metadata file: the permission a client chose for it.
+        self.disk: dict[str, str] = {}
+        self._persist(first)
+
+    def _persist(self, client: FakeClient) -> None:
+        """Make the stand-in remember a chosen permission per session on "disk", and load it when it opens one."""
+        choose, opened = client.use_permission, client.sessions.open
+
+        def use_permission(name: str, *, remember: bool = True) -> str:
+            chosen = choose(name, remember=remember)
+            if remember:
+                self.disk[client.session.id] = chosen
+            return chosen
+
+        async def open_session(session_id: str):
+            session = await opened(session_id)
+            if session_id in self.disk:
+                client.permission = self.disk[session_id]
+            return session
+
+        client.use_permission = use_permission  # type: ignore[method-assign]
+        client.sessions.open = open_session  # type: ignore[method-assign]
 
     def __call__(self) -> FakeClient:
         if self._first:
@@ -30,6 +52,7 @@ class Pool:
             return self.made[0]
         client = FakeClient()
         client.session = FakeSession(f"session-{len(self.made) + 1}", None)
+        self._persist(client)
         self.made.append(client)
         return client
 
@@ -906,3 +929,398 @@ async def test_ask_stream_forwards_cache_and_origin():
         assert "event: result" in resp.text
         assert first.session.asked_side_with[-1] == ("recap", None)
         assert first.session.asked_side_cache[-1] == "off"
+
+
+async def test_a_spawned_slot_uses_the_server_permission_not_the_current_session_grant(tmp_path: Path):
+    """A session patched to full must not leak that grant into the next fresh slot."""
+    from zettcode.server.runner import Runner
+
+    like = FakeClient()
+    like.permission = "full"
+    captured: dict[str, object] = {}
+    runner = Runner(Settings(workspace=tmp_path, permission="deny"), factory=lambda: FakeClient())
+
+    async def capture_open_client(**kwargs: object):
+        captured.update(kwargs)
+        return FakeClient()
+
+    runner._open_client = capture_open_client  # type: ignore[method-assign]
+    await runner._spawn(like)  # type: ignore[arg-type]
+    assert captured["permission"] == "deny"
+
+
+class _ClampingClient(FakeClient):
+    """A fake whose model switch clamps effort the way the real client does."""
+
+    def use_model(self, name: str):
+        model = super().use_model(name)
+        self.efforts = tuple(model.efforts)
+        if self.effort not in self.efforts:
+            self.effort = self.efforts[-1]
+        return model
+
+
+class _ClampingPool(Pool):
+    def __call__(self) -> FakeClient:
+        if self._first:
+            self._first = False
+            return self.made[0]
+        client = _ClampingClient()
+        client.session = FakeSession(f"session-{len(self.made) + 1}", None)
+        self.made.append(client)
+        return client
+
+
+async def test_a_model_only_patch_refreshes_the_cached_effort_after_clamping():
+    """Changing only the model must not leave a cached effort the new model refuses to replay."""
+    first = _ClampingClient()
+    async with serve(_ClampingPool(first)) as (http, _runner):
+        high = await http.patch("/settings", json={"session_id": "session-2", "effort": "high"})
+        assert high.status_code == 200 and high.json()["effort"] == "high"
+        switched = await http.patch("/settings", json={"session_id": "session-2", "model": "fast"})
+        assert switched.status_code == 200 and switched.json()["effort"] == "medium"
+        replay = await http.get("/settings", params={"session_id": "session-2"})
+        assert replay.status_code == 200 and replay.json()["effort"] == "medium"
+
+
+async def test_opening_a_fresh_draft_keeps_it_reachable_after_another_new_session():
+    """Opening an unwritten draft must not mark it disposable when a later POST /sessions spawns another one."""
+    first = FakeClient()
+    async with serve(Pool(first)) as (http, runner):
+        draft_a = (await http.post("/sessions")).json()["id"]
+        opened = await http.post(f"/sessions/{draft_a}/open")
+        assert opened.status_code == 200 and opened.json()["id"] == draft_a
+        draft_b = (await http.post("/sessions")).json()["id"]
+        assert draft_b != draft_a
+        assert draft_a in {slot.session_id for slot in runner.slots}
+        prompted = await http.post("/prompts", json={"session_id": draft_a, "text": "hello"})
+        assert prompted.status_code == 200
+
+
+async def test_a_pinned_aside_slot_stays_open_for_a_message_until_unpinned():
+    """A TUI-held secondary session keeps its worker slot across another session's tidy, then closes on unpin."""
+    first = FakeClient()
+    async with serve(Pool(first)) as (http, runner):
+        session_a = (await http.post("/sessions")).json()["id"]
+        pinned = await http.post(f"/sessions/{session_a}/pin")
+        assert pinned.status_code == 200 and pinned.json() == {"pinned": True}
+        session_b = (await http.post("/sessions")).json()["id"]
+        assert session_b != session_a
+        assert session_a in {slot.session_id for slot in runner.slots}
+        prompted = await http.post("/prompts", json={"session_id": session_a, "text": "hello"})
+        assert prompted.status_code == 200
+        assert session_a in {slot.session_id for slot in runner.slots}, (
+            "a pinned idle aside survives tidying after its run"
+        )
+        unpinned = await http.post(f"/sessions/{session_a}/unpin")
+        assert unpinned.status_code == 200 and unpinned.json() == {"pinned": False}
+        assert session_a not in {slot.session_id for slot in runner.slots}
+
+
+async def test_closing_or_reusing_the_current_slot_restores_server_startup_permission():
+    """A PATCHed permission must not outlive the session identity that was granted it."""
+    first = FakeClient()
+    ids = iter(["fresh-1", "fresh-2", "fresh-3"])
+
+    def new_session():
+        first.session = FakeSession(next(ids), None)
+        return first.session
+
+    first.sessions.new = new_session  # type: ignore[method-assign]
+    async with serve(Pool(first)) as (http, _runner):
+        current = (await http.get("/sessions/current")).json()["id"]
+        patched = await http.patch("/settings", json={"session_id": current, "permission": "full"})
+        assert patched.status_code == 200 and patched.json()["permission"] == "full"
+        closed = await http.post(f"/sessions/{current}/close")
+        assert closed.status_code == 200 and closed.json() == {"closed": True}
+        after_close = await http.get("/settings")
+        assert after_close.status_code == 200 and after_close.json()["permission"] == "deny"
+
+        patched = await http.patch("/settings", json={"permission": "full"})
+        assert patched.status_code == 200 and patched.json()["permission"] == "full"
+        created = await http.post("/sessions")
+        assert created.status_code == 201
+        after_new = await http.get("/settings")
+        assert after_new.status_code == 200 and after_new.json()["permission"] == "deny"
+
+
+async def test_opening_with_pin_keeps_the_slot_alive_across_another_open():
+    """Open+pin is atomic, so another open cannot reuse or tidy the slot the caller just took."""
+    first = FakeClient()
+    async with serve(Pool(first)) as (http, runner):
+        opened = await http.post("/sessions/session-1/open", json={"pin": True})
+        assert opened.status_code == 200
+        pinned = [slot for slot in runner.slots if slot.session_id == "session-1" and slot.pinned]
+        assert len(pinned) == 1
+        other = await http.post("/sessions/session-2/open")
+        assert other.status_code == 200
+        assert "session-1" in {slot.session_id for slot in runner.slots}
+        created = await http.post("/sessions", json={"pin": True})
+        assert created.status_code == 201
+        new_slot = runner._slot_for(created.json()["id"])
+        assert new_slot is not None and new_slot.pinned
+
+
+async def test_a_deleted_remembered_model_does_not_block_replaying_or_correcting_a_session():
+    """A cached model removed from configuration is dropped instead of making its session unreachable."""
+    first = FakeClient()
+    removed = False
+    original_remove = first.remove_model
+
+    def remove_model(which: str | int):
+        nonlocal removed
+        result = original_remove(which)
+        removed = True
+        return result
+
+    first.remove_model = remove_model  # type: ignore[method-assign]
+
+    class _Factory:
+        def __init__(self) -> None:
+            self.first = True
+            self.made = [first]
+
+        def __call__(self) -> FakeClient:
+            if self.first:
+                self.first = False
+                return first
+            client = FakeClient()
+            if removed:
+                client.models = tuple(model for model in client.models if model.name != "fast")
+                if client.model.name == "fast":
+                    client.model = client.models[0]
+            client.session = FakeSession(f"session-{len(self.made) + 1}", None)
+            self.made.append(client)
+            return client
+
+    async with serve(_Factory()) as (http, _runner):  # type: ignore[arg-type]
+        remembered = await http.patch("/settings", json={"session_id": "session-2", "model": "fast"})
+        assert remembered.status_code == 200 and remembered.json()["model"]["name"] == "fast"
+        deleted = await http.delete("/models/fast")
+        assert deleted.status_code == 200
+        settings = await http.get("/settings", params={"session_id": "session-2"})
+        assert settings.status_code == 200 and settings.json()["model"]["name"] == "gpt-5"
+        corrected = await http.patch("/settings", json={"session_id": "session-2", "model": "gpt-5"})
+        assert corrected.status_code == 200 and corrected.json()["model"]["name"] == "gpt-5"
+
+
+async def test_compaction_edits_on_two_pinned_slots_do_not_overlap_config_writes():
+    """The config file lock is runner-wide, so two slots' thresholds cannot lose each other's write."""
+    import threading
+    import time
+
+    class _SlowCompactClient(FakeClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.entered = threading.Event()
+            self.finished = threading.Event()
+            self.active = 0
+            self.peak = 0
+            self._guard = threading.Lock()
+
+        def use_compact_percent(self, percent: float):
+            with self._guard:
+                self.active += 1
+                self.peak = max(self.peak, self.active)
+            self.entered.set()
+            time.sleep(0.08)
+            with self._guard:
+                self.active -= 1
+            self.finished.set()
+            return super().use_compact_percent(percent)
+
+    first = _SlowCompactClient()
+    second = _SlowCompactClient()
+    second.session = FakeSession("session-2", None)
+    made = iter([first, second])
+
+    class _Factory:
+        def __call__(self) -> FakeClient:
+            return next(made)
+
+    async with serve(_Factory()) as (http, _runner):  # type: ignore[arg-type]
+        assert (await http.post("/sessions/session-1/open", json={"pin": True})).status_code == 200
+        assert (await http.post("/sessions/session-2/open", json={"pin": True})).status_code == 200
+
+        first_patch = asyncio.create_task(
+            http.patch("/settings", json={"session_id": "session-1", "compact_percent": 55})
+        )
+        await until(first.entered.is_set)
+        second_patch = asyncio.create_task(
+            http.patch("/settings", json={"session_id": "session-2", "compact_percent": 65})
+        )
+        await asyncio.sleep(0.03)
+        assert not second.entered.is_set(), "the second slot must wait for the config-file write lock"
+
+        first_reply, second_reply = await asyncio.gather(first_patch, second_patch)
+        assert first_reply.status_code == 200 and second_reply.status_code == 200
+        assert first.finished.is_set() and second.finished.is_set()
+        assert first.peak == 1 and second.peak == 1
+
+
+async def test_a_rejected_blank_prompt_keeps_an_unwritten_aside_draft_reachable():
+    """A failed first prompt must not clear the draft before cleanup decides the slot can be closed."""
+
+    class _StrictPool(Pool):
+        def __call__(self) -> FakeClient:
+            client = super().__call__()
+            original = client.prompt
+
+            def prompt(text: str, **options: object):
+                if not text.strip():
+                    raise ValueError("Prompt text cannot be empty")
+                return original(text, **options)
+
+            client.prompt = prompt  # type: ignore[method-assign]
+            return client
+
+    first = FakeClient()
+    async with serve(_StrictPool(first)) as (http, runner):
+        draft_a = (await http.post("/sessions")).json()["id"]
+        draft_b = (await http.post("/sessions")).json()["id"]
+        assert draft_a != draft_b
+        rejected = await http.post("/prompts", json={"text": "   ", "session_id": draft_a})
+        assert rejected.status_code == 200 and "event: error" in rejected.text
+        assert runner._slot_for(draft_a) is not None, "the unwritten draft slot must survive the rejected start"
+
+        retried = await http.post("/prompts", json={"text": "hello", "session_id": draft_a})
+        assert retried.status_code == 200 and "event: result" in retried.text
+
+
+async def test_retaking_a_locked_session_discards_stale_runner_permission_and_effort(tmp_path: Path):
+    """Taking ownership from another process must not replay a cached ask/high over its deny/low."""
+    from server_fakes import FakeSession
+
+    class _LockedSession(FakeSession):
+        def __init__(self, name: str) -> None:
+            super().__init__(name)
+            self.locked = True
+            self.retaken = 0
+
+        def retake(self) -> bool:
+            self.retaken += 1
+            self.locked = False
+            return True
+
+    first = FakeClient()
+    first.session = _LockedSession("session-1")
+    first.permission = "deny"
+    first.effort = "low"
+    settings = Settings(workspace=tmp_path, permission=None)
+    app = create_app(settings, client_factory=lambda: first)
+    async with app.router.lifespan_context(app):
+        runner = app.state.runner
+        runner.record_session_settings("session-1", permission="ask", effort="high")
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver", timeout=10) as http:
+            reply = await http.get("/sessions/current", params={"session_id": "session-1"})
+
+        assert reply.status_code == 200
+        assert first.session.retaken == 1
+        assert first.permission == "deny" and first.effort == "low"
+        overrides = runner._session_settings.get("session-1", {})
+        assert overrides.get("permission") == "deny" and overrides.get("effort") == "low"
+
+
+async def test_model_crud_refreshes_other_pinned_slots():
+    """A model added or removed on B's current client must appear/disappear in pinned A too."""
+    from server_fakes import FakeSession
+
+    catalog: list[object] = []
+
+    class _CatalogClient(FakeClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.refresh_calls = 0
+
+        def _refresh_models(self):
+            self.refresh_calls += 1
+            self.models = tuple(catalog)  # type: ignore[arg-type]
+            return self.models
+
+        def add_model(self, entry):
+            model = super().add_model(entry)
+            catalog[:] = list(self.models)
+            return model
+
+        def remove_model(self, which):
+            model = super().remove_model(which)
+            catalog[:] = list(self.models)
+            return model
+
+    first = _CatalogClient()
+    second = _CatalogClient()
+    second.session = FakeSession("session-2", None)
+    catalog[:] = list(first.models)
+    second.models = tuple(catalog)
+    made = iter([first, second])
+
+    class _Factory:
+        def __call__(self) -> FakeClient:
+            return next(made)
+
+    async with serve(_Factory()) as (http, _runner):  # type: ignore[arg-type]
+        assert (await http.post("/sessions/session-1/open", json={"pin": True})).status_code == 200
+        assert (await http.post("/sessions/session-2/open", json={"pin": True})).status_code == 200
+
+        added = await http.post("/models", json={"model": "c-model", "display_model": "C"})
+        assert added.status_code == 201
+        assert first.refresh_calls >= 1
+        assert any(model.name == "C" for model in first.models)
+        selected = await http.patch("/settings", json={"session_id": "session-1", "model": "C"})
+        assert selected.status_code == 200 and selected.json()["model"]["name"] == "C"
+
+        removed = await http.delete("/models/C")
+        assert removed.status_code == 200
+        assert not any(model.name == "C" for model in first.models)
+        rejected = await http.patch("/settings", json={"session_id": "session-1", "model": "C"})
+        assert rejected.status_code == 400
+
+
+async def test_cancelling_a_model_edit_holds_the_config_lock_until_its_thread_finishes():
+    """A cancelled PATCH /models must not let the next edit run while its stale config snapshot is still unwritten."""
+    import threading
+
+    class _BlockingClient(FakeClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.entered = threading.Event()
+            self.release = threading.Event()
+            self.guard = threading.Lock()
+            self.calls = 0
+            self.active = 0
+            self.peak = 0
+
+        def update_model(self, which, changes):
+            with self.guard:
+                self.calls += 1
+                self.active += 1
+                self.peak = max(self.peak, self.active)
+                first = self.calls == 1
+            if first:
+                self.entered.set()
+                assert self.release.wait(2)
+            with self.guard:
+                self.active -= 1
+            return super().update_model(which, changes)
+
+    client = _BlockingClient()
+
+    class _Factory:
+        def __call__(self) -> FakeClient:
+            return client
+
+    async with serve(_Factory()) as (http, _runner):  # type: ignore[arg-type]
+        first = asyncio.create_task(http.patch("/models/gpt-5", json={"display_model": "Renamed"}))
+        await until(client.entered.is_set)
+        first.cancel()
+        await asyncio.sleep(0.02)
+        second = asyncio.create_task(http.patch("/models/fast", json={"display_model": "Fast2"}))
+        await asyncio.sleep(0.05)
+        assert client.calls == 1, "the second edit must wait while the cancelled edit's thread is still paused"
+        assert not first.done(), "cancellation waits for the configuration write thread"
+        client.release.set()
+        results = await asyncio.gather(first, second, return_exceptions=True)
+        assert isinstance(results[0], asyncio.CancelledError)
+        assert results[1].status_code == 200  # type: ignore[union-attr]
+        assert client.calls == 2 and client.peak == 1

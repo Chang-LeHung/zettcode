@@ -145,6 +145,9 @@ class ShellState:
     def transcript(self) -> Transcript:
         raise NotImplementedError("the shell sets its transcript; a mixin only reads it")
 
+    #: The in-process primary session's transcript, kept separate from the visible one when a secondary is shown.
+    _primary_transcript: Transcript
+
     #: The scrollable transcript, and the composer with its completion menu.
     view: TranscriptView
     composer: Composer
@@ -197,6 +200,12 @@ class ShellState:
     async def _stop_side_answer(self) -> None:
         raise NotImplementedError
 
+    def _clear_primary_side_answer(self) -> asyncio.Task[None] | None:
+        raise NotImplementedError
+
+    async def _stop_primary_side_answer(self) -> None:
+        raise NotImplementedError
+
     #: The palette in force before the ``/theme`` menu started showing others, or ``None`` when nothing is previewed.
     _theme_before: Theme | None
     #: The pet in front of the one the ``/pet`` menu is previewing, or ``None`` when nothing is previewed.
@@ -231,6 +240,8 @@ class ShellState:
     #: Active customizable keybinds (action -> canonical key id) and keys currently bound per action.
     _keybinds: dict[str, str]
     _bound_custom_keys: dict[str, tuple[str, ...]]
+    #: Actions explicitly set to no key (``none`` / empty override), which suppresses their default aliases.
+    _unbound_keybinds: set[str]
     #: Whether a turn or a command is in flight, or background warm-up ran.
     _busy: bool
     _background_started: bool
@@ -256,6 +267,11 @@ class ShellState:
     _command_working: bool
     #: The in-flight request that names a session, if any.
     _title_task: asyncio.Task[None] | None
+    #: In-flight naming requests by session id, so a slow title for one session cannot block another.
+    _title_tasks: dict[str, asyncio.Task[None]]
+    #: The first question and attempt count kept for retrying a failed primary auto-title.
+    _title_questions: dict[str, str]
+    _title_attempts: dict[str, int]
     #: The in-flight re-measure of a context figure, if any.
     _measure_task: asyncio.Task[None] | None
     #: The in-flight release check or upgrade, if any.
@@ -552,10 +568,30 @@ class ShellState:
     _workbench: WorkbenchState | None
     _primary_session_key: str | None
 
+    def _switch_active_view(self, target: Any) -> None:
+        """Make ``target`` the visible workbench session without changing its transcript or driver."""
+        raise NotImplementedError
+
+    def _request_activate(self, session_key: str) -> None:
+        """Activate a workbench row, loading it first when it is still unloaded."""
+        raise NotImplementedError
+
+    async def _workbench_activate(self, session_key: str) -> None:
+        """Load ``session_key`` when needed, check its lock, then make it visible."""
+        raise NotImplementedError
+
+    def _load_older_secondary_external(self) -> None:
+        """Load the previous page of the visible secondary external conversation's history."""
+        raise NotImplementedError
+
+    def _mentions_for_workspace(self, workspace: Any) -> Any:
+        """Return the ``@`` mention registry scoped to ``workspace``."""
+        raise NotImplementedError
+
     def _invalidate_workbench(self) -> None:
         """Schedule a redraw of the workbench sidebar and frame."""
 
-    def _sync_primary_workbench(self) -> None:
+    def _sync_primary_workbench(self, *, title: str | None = None, usage: Usage | None = None) -> None:
         """Mirror primary session changes (``/new``, ``/resume``, ``/fork``, ``/model``) into workbench state."""
 
     def _clear_primary_pending(self) -> None:

@@ -1080,6 +1080,8 @@ class Session:
             raise RunError(describe_error(error), retryable=may_pass(error)) from error
         if event is None:
             return None
+        if client._messenger is not None and client._messenger.started:
+            client._describe(busy=client.busy)
         return Compaction(
             event.summary,
             max(0, event.compressed_to - event.compressed_from + 1),
@@ -1123,15 +1125,19 @@ class Session:
         store = self._client._agent.runtime.persistence
         await asyncio.to_thread(store.index_daemon_parent, self.id, parent_session_id)
 
-    async def name_it(self) -> str | None:
-        """Ask the model for a short title from the first exchange, unless one exists; return the session's title.
+    async def name_it(self, *, question: str | None = None) -> str | None:
+        """Ask the model for a short title from the first user message, unless one exists; return the session's title.
 
         A session that already has a title keeps it and the model is not asked. ``None`` means there was no
-        exchange to name yet, or the model gave nothing usable.
+        message to name yet, or the model gave nothing usable.
+
+        Args:
+            question: The reader's first message, used when it has not been stored yet (naming can start as
+                soon as the reader sends it, without waiting for the assistant's reply).
         """
         self._client._check_open()
         await self._activate()
-        return await self._client._agent.title_session(self.id) or self.title
+        return await self._client._agent.title_session(self.id, question=question) or self.title
 
     async def export(self, path: str | Path | None = None) -> Path:
         """Write the conversation out as a page and return where it went.

@@ -22,6 +22,7 @@ from weakref import WeakKeyDictionary
 from zett_agent.agent import AgentRunContext
 from zett_agent.events import AgentEvent, AgentEventType
 from zett_agent.extensions.base import AgentExtension
+from zett_agent.extensions.events import CompactionEvent, ExtensionEvent
 from zett_agent.model import AgentModel, ModelEvent, ModelEventType, ModelRequest, ModelResponse, ModelUsage
 
 from zettcode.wire import BranchCache, branch_cache_rate
@@ -361,6 +362,36 @@ class UsageExtension(AgentExtension):
         if not is_side_run(context):
             self.seed_cache_hit_rate(session_id, response.usage.cache_hit_rate)
         totals = self.snapshot(session_id).with_usage(response.usage, seconds, context_tokens=tokens)
+        self.seed(session_id, totals)
+        await context.emit(
+            AgentEvent(
+                type=AgentEventType.CUSTOM,
+                session_id=session_id,
+                name=USAGE_EVENT_NAME,
+                payload=totals.to_payload(),
+            )
+        )
+
+    async def on_event(self, context: AgentRunContext, event: ExtensionEvent) -> None:
+        """Re-count the context after compaction replaced the conversation.
+
+        A compaction runs no primary model call, so ``after_model`` does not run and the last
+        provider count would describe the conversation the checkpoint folded away. Counting the
+        messages now in the context updates the status line, ``/context`` and the broker figure
+        until the next model call reports its own input.
+        """
+        if not isinstance(event, CompactionEvent) or is_ephemeral_side_run(context):
+            return
+        session_id = cast(str, context.config.session_id)
+        messages = context.state.messages
+        tokens = self.count_context(messages) if self.count_context is not None else 0
+        self._baselines.pop(session_id, None)
+        self._lengths[session_id] = len(messages)
+        if tokens > 0:
+            self._baselines[session_id] = (tokens, len(messages))
+        model = self.model_config(context.model) if self.model_config is not None else None
+        self.seed_context(session_id, model, tokens or None)
+        totals = replace(self.snapshot(session_id), context_tokens=tokens)
         self.seed(session_id, totals)
         await context.emit(
             AgentEvent(

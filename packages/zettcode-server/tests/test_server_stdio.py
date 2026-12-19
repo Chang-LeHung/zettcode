@@ -267,6 +267,106 @@ async def test_runner_start_prewarms_stdio_client(tmp_path):
         assert runner.ready and warm_calls == 1
 
 
+async def test_stdio_eof_answers_a_reused_request_id_even_after_an_earlier_reply():
+    """The EOF dedupe is per live request, so reusing an already-completed id must still get -32001."""
+    started = asyncio.Event()
+
+    class _App:
+        async def __call__(self, scope, receive, send):
+            if scope["type"] != "http":
+                return
+            while True:
+                message = await receive()
+                if message["type"] == "http.request" and not message.get("more_body"):
+                    break
+            if scope["path"] == "/quick":
+                body = b"{}"
+                await send(
+                    {
+                        "type": "http.response.start",
+                        "status": 200,
+                        "headers": [(b"content-type", b"application/json")],
+                    }
+                )
+                await send({"type": "http.response.body", "body": body})
+                return
+            started.set()
+            await asyncio.Event().wait()
+
+    input_queue: asyncio.Queue[bytes] = asyncio.Queue()
+    messages: list[dict[str, object]] = []
+
+    def emit(message: dict[str, object]) -> None:
+        messages.append(message)
+
+    task = asyncio.create_task(serve(_App(), input_queue.get, emit))
+    input_queue.put_nowait(json.dumps(call(1, "/quick")).encode() + b"\n")
+    for _ in range(100):
+        if any(message.get("id") == 1 and "result" in message for message in messages):
+            break
+        await asyncio.sleep(0.01)
+    else:
+        raise AssertionError("the quick request did not finish")
+    input_queue.put_nowait(json.dumps(call(1, "/slow")).encode() + b"\n")
+    await asyncio.wait_for(started.wait(), 2)
+    input_queue.put_nowait(b"")
+    await asyncio.wait_for(task, 2)
+
+    replies = [message for message in messages if message.get("id") == 1]
+    assert "result" in replies[0]
+    assert len(replies) == 2 and replies[1]["error"]["code"] == -32001  # type: ignore[index]
+
+
+async def test_stdio_explicit_cancel_and_eof_emit_only_one_terminal_error_for_request():
+    """An explicit cancel whose cleanup suspends must not also get an EOF error for the same request id."""
+    started = asyncio.Event()
+
+    class _SlowCancelApp:
+        async def __call__(self, scope, receive, send):
+            if scope["type"] != "http":
+                return
+            while True:
+                message = await receive()
+                if message["type"] == "http.request" and not message.get("more_body"):
+                    break
+            started.set()
+            try:
+                await asyncio.Event().wait()
+            except asyncio.CancelledError:
+                try:
+                    await asyncio.sleep(0.05)
+                except asyncio.CancelledError:
+                    pass
+                raise
+
+    input_queue: asyncio.Queue[bytes] = asyncio.Queue()
+    messages: list[dict[str, object]] = []
+
+    def emit(message: dict[str, object]) -> None:
+        messages.append(message)
+
+    task = asyncio.create_task(serve(_SlowCancelApp(), input_queue.get, emit))
+    input_queue.put_nowait(json.dumps(call(1, "/wait")).encode() + b"\n")
+    await asyncio.wait_for(started.wait(), 2)
+    input_queue.put_nowait(
+        json.dumps({"jsonrpc": "2.0", "id": 2, "method": "cancel", "params": {"id": 1}}).encode() + b"\n"
+    )
+    for _ in range(100):
+        if any(message.get("id") == 2 for message in messages):
+            break
+        await asyncio.sleep(0.01)
+    else:
+        raise AssertionError("the cancel reply did not arrive")
+    input_queue.put_nowait(b"")
+    await asyncio.wait_for(task, 2)
+
+    terminal = [message for message in messages if message.get("id") == 1]
+    assert len(terminal) == 1 and terminal[0]["error"]["code"] == -32002  # type: ignore[index]
+    assert not any(
+        isinstance(message.get("error"), dict) and message["error"].get("code") == -32001 for message in messages
+    )
+
+
 async def test_stdio_cancel_emits_terminal_error_for_cancelled_request():
     """P2.2: JSON-RPC cancel replies to the cancel call AND emits a terminal error frame for the target request."""
     started = asyncio.Event()

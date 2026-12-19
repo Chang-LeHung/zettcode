@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import json
 import sys
 from datetime import datetime
@@ -11,8 +12,18 @@ import pytest
 from zett_agent.messages import AssistantMessage, UserMessage
 from zett_agent.model import ModelUsage
 
-from zettcode.engine.storage import SessionStore
-from zettcode.engine.storage.ledger import INDEX_VERSION, UNKNOWN_MODEL, LedgerReader, Tally, parse_time
+from zettcode.engine.storage import SessionStore, find_workspace
+from zettcode.engine.storage.layout import MAX_KEY_CHARS
+from zettcode.engine.storage.ledger import (
+    GLOBAL_INDEX_FILE,
+    GLOBAL_INDEX_VERSION,
+    INDEX_VERSION,
+    UNKNOWN_MODEL,
+    GlobalLedgerReader,
+    LedgerReader,
+    Tally,
+    parse_time,
+)
 
 WORK = "work"
 
@@ -452,3 +463,240 @@ async def test_an_edit_is_noticed_in_a_record_whose_excerpts_are_long(tmp_path: 
     path.write_text(text.replace('"cache_read_tokens": 40', '"cache_read_tokens": 77'), encoding="utf-8")
 
     assert reader(tmp_path).read().models["m"].cache_read_tokens == 77
+
+
+# -- global ledger across workspaces -----------------------------------------
+def test_global_ledger_on_missing_store_is_empty_and_creates_nothing(tmp_path: Path):
+    root = tmp_path / "sessions"
+    ledger = GlobalLedgerReader(root).read()
+
+    assert ledger.empty
+    assert ledger.workspaces == [] and ledger.sessions == [] and ledger.models == {} and ledger.days == {}
+    assert not root.exists(), "reading global usage must not create the store root"
+
+
+async def test_global_ledger_aggregates_owned_workspaces_ranks_them_and_filters_empty_and_unowned(tmp_path: Path):
+    root = tmp_path / "sessions"
+    ws_big = tmp_path / "proj-big"
+    ws_small = tmp_path / "proj-small"
+    ws_empty = tmp_path / "proj-empty"
+    for path in (ws_big, ws_small, ws_empty):
+        path.mkdir()
+
+    store_big = SessionStore(root, ws_big)
+    store_small = SessionStore(root, ws_small)
+    store_empty = SessionStore(root, ws_empty)
+
+    await answer(store_big, "s1", "r1", "claude", spent(2000, 200, cache=1000))
+    await answer(store_big, "s2", "r2", "gpt", spent(500, 50))
+    await answer(store_small, "s3", "r3", "claude", spent(400, 40, cache=200))
+    # Empty workspace: only a user message, zero model replies.
+    await store_empty.append("s4", "r4", UserMessage(content="hello"))
+
+    # Legacy folder with no workspace.txt must be ignored.
+    legacy_folder = root / "legacy-without-owner"
+    legacy_session = legacy_folder / "old"
+    legacy_session.mkdir(parents=True)
+    (legacy_session / "data.jsonl").write_text(
+        json.dumps({"kind": "header", "created_at": "2026-10-01T00:00:00Z"})
+        + "\n"
+        + json.dumps(
+            {
+                "kind": "message",
+                "request_id": "r-old",
+                "created_at": "2026-10-01T00:01:00Z",
+                "message": [{"data": {"model": "legacy-model"}}],
+                "usage": {"input_tokens": 99_999, "output_tokens": 999},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    ledger = GlobalLedgerReader(root).read()
+
+    assert [entry.workspace for entry in ledger.workspaces] == [str(ws_big.resolve()), str(ws_small.resolve())]
+    assert ledger.workspaces[0].tally.total == 2750
+    assert ledger.workspaces[0].sessions == 2
+    assert ledger.workspaces[1].tally.total == 440
+    assert ledger.workspaces[1].sessions == 1
+    assert ledger.total == Tally(requests=3, input_tokens=2900, output_tokens=290, cache_read_tokens=1200)
+    assert set(ledger.models) == {"claude", "gpt"}
+    assert ledger.models["claude"].input_tokens == 2400
+    assert len(ledger.sessions) == 3
+    assert {row.workspace for row in ledger.sessions} == {str(ws_big.resolve()), str(ws_small.resolve())}
+    assert (root / GLOBAL_INDEX_FILE).is_file()
+
+
+async def test_global_ledger_counts_a_workspace_stored_under_its_base64_key_after_a_name_collision(tmp_path: Path):
+    """The later of two paths that read the same key lives under its base64 name with no note; its usage counts."""
+    root = tmp_path / "sessions"
+    first = tmp_path / "a-b" / "c"
+    second = tmp_path / "a" / "b-c"
+    first.mkdir(parents=True)
+    second.mkdir(parents=True)
+    if len(base64.urlsafe_b64encode(str(second.resolve()).encode()).rstrip(b"=")) > MAX_KEY_CHARS:
+        pytest.skip("the base64 key of a path this long is hashed, so the folder name cannot name its owner")
+
+    store_first = SessionStore(root, first)
+    await answer(store_first, "s1", "r1", "m", spent(1000, 100))
+    store_second = SessionStore(root, second)
+    await answer(store_second, "s2", "r2", "m", spent(500, 50))
+
+    owned = {entry.workspace: entry.tally.total for entry in GlobalLedgerReader(root).read().workspaces}
+
+    assert owned == {str(first.resolve()): 1100, str(second.resolve()): 550}
+
+
+async def test_global_ledger_index_reuses_unchanged_workspaces_and_refreshes_only_changed_ones(
+    tmp_path: Path, monkeypatch
+):
+    root = tmp_path / "sessions"
+    ws_a = tmp_path / "ws-a"
+    ws_b = tmp_path / "ws-b"
+    ws_a.mkdir()
+    ws_b.mkdir()
+    store_a = SessionStore(root, ws_a)
+    store_b = SessionStore(root, ws_b)
+    await answer(store_a, "s1", "r1", "m", spent(1000, 100))
+    await answer(store_b, "s2", "r2", "m", spent(500, 50))
+
+    first = GlobalLedgerReader(root).read()
+    assert first.total.total == 1650
+
+    # A brand new reader loads global_usage.json and must not call LedgerReader.read at all when nothing changed.
+    reads: list[Path] = []
+    original_read = LedgerReader.read
+
+    def spy_read(self: LedgerReader):
+        reads.append(self.directory)
+        return original_read(self)
+
+    monkeypatch.setattr(LedgerReader, "read", spy_read)
+
+    fresh_reader = GlobalLedgerReader(root)
+    second = fresh_reader.read()
+    assert second.total.total == 1650
+    assert reads == [], "unchanged workspaces must hit global_usage.json without opening workspace ledgers"
+
+    # Mutate only ws_b: only ws_b should be re-read.
+    await answer(store_b, "s2", "r3", "m", spent(200, 20))
+    third = fresh_reader.read()
+    assert third.total.total == 1870
+    assert reads == [find_workspace(root, ws_b)]
+
+
+async def test_global_ledger_ignores_damaged_index_and_rebuilds(tmp_path: Path):
+    root = tmp_path / "sessions"
+    ws = tmp_path / "ws"
+    ws.mkdir()
+    store = SessionStore(root, ws)
+    await answer(store, "s1", "r1", "m", spent(300, 30))
+
+    (root / GLOBAL_INDEX_FILE).write_text("{not valid json", encoding="utf-8")
+
+    ledger = GlobalLedgerReader(root).read()
+    assert ledger.total.total == 330
+    rebuilt = json.loads((root / GLOBAL_INDEX_FILE).read_text(encoding="utf-8"))
+    assert rebuilt["version"] == GLOBAL_INDEX_VERSION and len(rebuilt["workspaces"]) == 1
+
+
+async def test_global_ledger_drops_deleted_workspace_from_results_and_index(tmp_path: Path):
+    import shutil
+
+    root = tmp_path / "sessions"
+    ws_a = tmp_path / "ws-a"
+    ws_b = tmp_path / "ws-b"
+    ws_a.mkdir()
+    ws_b.mkdir()
+    store_a = SessionStore(root, ws_a)
+    store_b = SessionStore(root, ws_b)
+    await answer(store_a, "s1", "r1", "m", spent(1000, 100))
+    await answer(store_b, "s2", "r2", "m", spent(500, 50))
+
+    global_reader = GlobalLedgerReader(root)
+    assert len(global_reader.read().workspaces) == 2
+
+    shutil.rmtree(find_workspace(root, ws_b))
+    after = global_reader.read()
+    assert [entry.workspace for entry in after.workspaces] == [str(ws_a.resolve())]
+    assert after.total.total == 1100
+
+
+async def test_global_ledger_concurrent_reads_are_thread_safe(tmp_path: Path):
+    import asyncio
+
+    root = tmp_path / "sessions"
+    ws_a = tmp_path / "ws-a"
+    ws_b = tmp_path / "ws-b"
+    ws_a.mkdir()
+    ws_b.mkdir()
+    await answer(SessionStore(root, ws_a), "s1", "r1", "m", spent(1000, 100))
+    await answer(SessionStore(root, ws_b), "s2", "r2", "m", spent(500, 50))
+
+    global_reader = GlobalLedgerReader(root)
+    results = await asyncio.gather(*(asyncio.to_thread(global_reader.read) for _ in range(8)))
+    assert all(result.total.total == 1650 for result in results)
+    assert all(len(result.workspaces) == 2 for result in results)
+
+
+async def test_ledger_and_global_index_track_cache_write_timing_ttft_day_models_and_hours(tmp_path: Path):
+    from datetime import timezone
+
+    from zett_agent.extensions.events import MessageTiming
+
+    root = tmp_path / "sessions"
+    ws = tmp_path / "proj"
+    ws.mkdir()
+    store = SessionStore(root, ws)
+    usage = ModelUsage(
+        input_tokens=1000,
+        output_tokens=200,
+        cache_read_tokens=600,
+        cache_write_tokens=150,
+        reasoning_tokens=50,
+        ttft_any_ns=500_000_000,  # 0.5s TTFT
+    )
+    t0 = datetime(2026, 10, 16, 12, 0, 0, tzinfo=timezone.utc)
+    t1 = datetime(2026, 10, 16, 12, 0, 2, 500_000, tzinfo=timezone.utc)
+    r1 = datetime(2026, 10, 16, 12, 0, 0, 800_000, tzinfo=timezone.utc)
+    timing = MessageTiming(
+        started_at=t0,
+        completed_at=t1,
+        duration_ns=2_500_000_000,  # 2.5s total -> 2.0s decode -> 100 tok/s
+        reasoning_started_at=t0,
+        reasoning_completed_at=r1,
+        reasoning_duration_ns=800_000_000,
+    )
+    await store.append("s1", "r1", UserMessage(content="q"))
+    await store.append("s1", "r1", AssistantMessage(content="a", model="claude"), timing=timing, usage=usage)
+
+    ledger = LedgerReader(root, ws).read()
+    assert ledger.total.cache_write_tokens == 150
+    assert ledger.total.duration_ns == 2_500_000_000
+    assert ledger.total.reasoning_duration_ns == 800_000_000
+    assert ledger.total.avg_ttft_s == pytest.approx(0.5)
+    assert ledger.total.tokens_per_second == pytest.approx(100.0)
+    assert len(ledger.day_models) == 1
+    assert len(ledger.day_hours) == 1
+    (only_day,) = ledger.days
+    assert ledger.day_models[only_day]["claude"].total == 1200
+    assert sum(ledger.day_hours[only_day].values()) == 1200
+    (only_session,) = ledger.sessions
+    assert only_session.days[only_day].total == 1200
+    assert only_session.day_models[only_day]["claude"].total == 1200
+
+    # Round-trip through global_usage.json in a brand-new GlobalLedgerReader.
+    first = GlobalLedgerReader(root).read()
+    second = GlobalLedgerReader(root).read()
+    for g in (first, second):
+        assert g.total.cache_write_tokens == 150
+        assert g.total.avg_ttft_s == pytest.approx(0.5)
+        assert g.total.tokens_per_second == pytest.approx(100.0)
+        assert g.day_models[only_day]["claude"].total == 1200
+        assert g.day_workspaces[only_day][str(ws.resolve())].total == 1200
+        assert sum(g.day_hours[only_day].values()) == 1200
+        assert g.workspaces[0].days[only_day].total == 1200
+        assert g.workspaces[0].model_tallies["claude"].total == 1200
+        assert g.sessions[0].days[only_day].total == 1200
+        assert g.sessions[0].day_models[only_day]["claude"].total == 1200

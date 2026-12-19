@@ -33,6 +33,7 @@ from zettcode.sdk.types import (
     ContextReport,
     ContextShare,
     DayTotals,
+    GlobalUsage,
     Message,
     ModelInfo,
     ModelTotals,
@@ -42,6 +43,7 @@ from zettcode.sdk.types import (
     ToolCallInfo,
     Totals,
     Usage,
+    WorkspaceTotals,
     WorkspaceUsage,
 )
 from zettcode.wording import UNTITLED_SESSION
@@ -96,6 +98,116 @@ def _parse_totals(raw: object) -> Totals:
         cache_read_tokens=int(raw.get("cache_read_tokens", 0) or 0),
         reasoning_tokens=int(raw.get("reasoning_tokens", 0) or 0),
         cache_reported=bool(raw.get("cache_reported", True)),
+        cache_write_tokens=int(raw.get("cache_write_tokens", 0) or 0),
+        duration_ns=int(raw.get("duration_ns", 0) or 0),
+        reasoning_duration_ns=int(raw.get("reasoning_duration_ns", 0) or 0),
+        timed_output_tokens=int(raw.get("timed_output_tokens", 0) or 0),
+        timed_duration_ns=int(raw.get("timed_duration_ns", 0) or 0),
+        ttft_ns_sum=int(raw.get("ttft_ns_sum", 0) or 0),
+        ttft_count=int(raw.get("ttft_count", 0) or 0),
+    )
+
+
+def _parse_day_totals(raw: object) -> DayTotals | None:
+    if not isinstance(raw, Mapping):
+        return None
+    day_raw = raw.get("day")
+    if not isinstance(day_raw, str) or not day_raw:
+        return None
+    models = tuple(
+        ModelTotals(model=str(item.get("model", "")), tokens=_parse_totals(item.get("tokens")))
+        for item in (raw.get("models") or ())
+        if isinstance(item, Mapping)
+    )
+    workspaces = tuple(
+        (str(item.get("workspace", "")), _parse_totals(item.get("tokens")))
+        for item in (raw.get("workspaces") or ())
+        if isinstance(item, Mapping)
+    )
+    hours = tuple(
+        (int(item.get("hour", 0) or 0), int(item.get("tokens", 0) or 0))
+        for item in (raw.get("hours") or ())
+        if isinstance(item, Mapping)
+    )
+    return DayTotals(
+        day=_parse_date(day_raw),
+        tokens=_parse_totals(raw.get("tokens")),
+        models=models,
+        workspaces=workspaces,
+        hours=hours,
+    )
+
+
+def _parse_days(raw: object) -> tuple[DayTotals, ...]:
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    return tuple(day for item in raw if (day := _parse_day_totals(item)) is not None)
+
+
+def _parse_models(raw: object) -> tuple[ModelTotals, ...]:
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    return tuple(
+        ModelTotals(model=str(item.get("model", "")), tokens=_parse_totals(item.get("tokens")))
+        for item in raw
+        if isinstance(item, Mapping)
+    )
+
+
+def _parse_sessions(raw: object) -> tuple[SessionTotals, ...]:
+    if not isinstance(raw, (list, tuple)):
+        return ()
+    sessions: list[SessionTotals] = []
+    for item in raw:
+        if not isinstance(item, Mapping):
+            continue
+        workspace = item.get("workspace")
+        sessions.append(
+            SessionTotals(
+                id=str(item.get("id", "")),
+                title=str(item["title"]) if item.get("title") else None,
+                started=_parse_datetime(item.get("started")),
+                updated=_parse_datetime(item.get("updated")),
+                tokens=_parse_totals(item.get("tokens")),
+                models=tuple(str(m) for m in (item.get("models") or ())),
+                entries=int(item.get("entries", 0) or 0),
+                workspace=str(workspace) if workspace else None,
+                days=_parse_days(item.get("days")),
+            )
+        )
+    return tuple(sessions)
+
+
+def _workspace_usage_from(body: Mapping[str, Any]) -> WorkspaceUsage:
+    return WorkspaceUsage(
+        sessions=_parse_sessions(body.get("sessions")),
+        models=_parse_models(body.get("models")),
+        days=_parse_days(body.get("days")),
+        total=_parse_totals(body.get("total")),
+    )
+
+
+def _global_usage_from(body: Mapping[str, Any]) -> GlobalUsage:
+    workspaces = tuple(
+        WorkspaceTotals(
+            workspace=str(item.get("workspace", "")),
+            sessions=int(item.get("sessions", 0) or 0),
+            started=_parse_optional_datetime(item.get("started")),
+            updated=_parse_optional_datetime(item.get("updated")),
+            tokens=_parse_totals(item.get("tokens")),
+            models=tuple(str(m) for m in (item.get("models") or ())),
+            model_totals=_parse_models(item.get("model_totals")),
+            days=_parse_days(item.get("days")),
+        )
+        for item in (body.get("workspaces") or ())
+        if isinstance(item, Mapping)
+    )
+    return GlobalUsage(
+        workspaces=workspaces,
+        sessions=_parse_sessions(body.get("sessions")),
+        models=_parse_models(body.get("models")),
+        days=_parse_days(body.get("days")),
+        total=_parse_totals(body.get("total")),
     )
 
 
@@ -445,9 +557,22 @@ class _RemoteClient:
     def models(self) -> tuple[ModelInfo, ...]:
         selected = self._session_state.model
         base = self._shell.client.models
+        percents = self._session_state.compact_percents
         if not selected:
-            return base
-        return tuple(dataclasses.replace(item, active=(item.name == selected)) for item in base)
+            active = self._shell.client.active_model
+            compact = percents.get(active.name) if active is not None else None
+            if compact is None:
+                return base
+            return tuple(dataclasses.replace(item, compact_percent=compact) if item.active else item for item in base)
+        compact = percents.get(selected)
+        return tuple(
+            dataclasses.replace(
+                item,
+                active=(item.name == selected),
+                compact_percent=compact if compact is not None and item.name == selected else item.compact_percent,
+            )
+            for item in base
+        )
 
     @property
     def active_model(self) -> ModelInfo | None:
@@ -458,7 +583,12 @@ class _RemoteClient:
             for item in self.models:
                 if item.name == selected:
                     return item
-        return self._shell.client.active_model
+        fallback = self._shell.client.active_model
+        if fallback is not None:
+            compact = self._session_state.compact_percents.get(fallback.name)
+            if compact is not None:
+                return dataclasses.replace(fallback, compact_percent=compact)
+        return fallback
 
     @property
     def model(self) -> ModelInfo:
@@ -566,43 +696,35 @@ class _RemoteClient:
     async def usage_ledger(self) -> WorkspaceUsage:
         worker = await self._shell._ensure_worker_pool().acquire(self.workspace)
         reply = await worker.request("GET", "/usage/ledger")
-        body = reply.body if isinstance(reply.body, Mapping) else {}
-        sessions = tuple(
-            SessionTotals(
-                id=str(item.get("id", "")),
-                title=str(item["title"]) if item.get("title") else None,
-                started=_parse_datetime(item.get("started")),
-                updated=_parse_datetime(item.get("updated")),
-                tokens=_parse_totals(item.get("tokens")),
-                models=tuple(str(m) for m in (item.get("models") or ())),
-                entries=int(item.get("entries", 0) or 0),
-            )
-            for item in (body.get("sessions") or ())
-            if isinstance(item, Mapping)
-        )
-        models = tuple(
-            ModelTotals(model=str(item.get("model", "")), tokens=_parse_totals(item.get("tokens")))
-            for item in (body.get("models") or ())
-            if isinstance(item, Mapping)
-        )
-        days = tuple(
-            DayTotals(day=_parse_date(item.get("day")), tokens=_parse_totals(item.get("tokens")))
-            for item in (body.get("days") or ())
-            if isinstance(item, Mapping)
-        )
-        return WorkspaceUsage(
-            sessions=sessions,
-            models=models,
-            days=days,
-            total=_parse_totals(body.get("total")),
-        )
+        return _workspace_usage_from(reply.body if isinstance(reply.body, Mapping) else {})
+
+    async def global_usage(self) -> GlobalUsage:
+        worker = await self._shell._ensure_worker_pool().acquire(self.workspace)
+        reply = await worker.request("GET", "/usage/global")
+        return _global_usage_from(reply.body if isinstance(reply.body, Mapping) else {})
 
     def use_compact_percent(self, percent: float) -> tuple[ModelInfo, str | None]:
         """Update compaction threshold on the secondary workspace worker."""
-        model = dataclasses.replace(self.model, compact_percent=percent)
+        model = self.model
+        model_key = self._session_state.model or model.name
+        previous = self._session_state.compact_percents.get(model_key)
+        self._session_state.compact_seq += 1
+        seq = self._session_state.compact_seq
+        self._session_state.compact_percents[model_key] = percent
+        self._session_state.compact_requests[model_key] = seq
+        updated = dataclasses.replace(model, compact_percent=percent)
         if self._session_state.session_id and (self._shell._background_started or self._shell._worker_pool is not None):
-            asyncio.ensure_future(self._shell._workbench_apply_compact_percent(self._session_state, percent))
-        return model, None
+            asyncio.ensure_future(
+                self._shell._workbench_apply_compact_percent(
+                    self._session_state,
+                    percent,
+                    model_key=model_key,
+                    model_id=model.model,
+                    seq=seq,
+                    previous=previous,
+                )
+            )
+        return updated, None
 
     def __getattr__(self, name: str) -> Any:
         raise AttributeError(
@@ -961,6 +1083,8 @@ class SecondaryCommandHost(CommandHost, CommandUi):
     def change_effort(self, name: str) -> str:
         if self._session.runtime_kind == "external":
             raise ValueError("Reasoning effort is managed by the external harness for this session.")
+        if self._session.locked:
+            raise ValueError("Session is open in another ZettCode process (read-only)")
         if not self._shell._workbench_set_effort(self._session, name):
             raise ValueError(f"Unknown effort {name!r}")
         return name
@@ -968,6 +1092,8 @@ class SecondaryCommandHost(CommandHost, CommandUi):
     def change_permission(self, name: str) -> str:
         from zettcode.modes import approval_mode_for_permission
 
+        if self._session.locked:
+            raise ValueError("Session is open in another ZettCode process (read-only)")
         raw = name.strip().lower()
         chosen = "full" if raw == "auto" else raw
         valid = self._shell.client.permissions

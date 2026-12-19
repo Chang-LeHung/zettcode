@@ -1205,7 +1205,16 @@ class ZettCodeEngine:
 
     def retake_session(self) -> bool:
         """Try again to lock the active session, and say whether this process holds it now."""
-        return self.session_locks.claim(self.session_id)
+        was_unlocked = self.session_locked
+        claimed = self.session_locks.claim(self.session_id)
+        if was_unlocked and claimed:
+            # Another process owned the session while we read it and may have changed its own settings;
+            # reread the stored levels now that their writes are ours to see and report.
+            self._permissions.pop(self.session_id, None)
+            self._efforts.pop(self.session_id, None)
+            self._adopt_permission()
+            self.adopt_effort()
+        return claimed
 
     async def aclose(self) -> None:
         """Release all resources owned by this runtime.

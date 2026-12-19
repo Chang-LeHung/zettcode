@@ -49,6 +49,8 @@ from __future__ import annotations
 
 import json
 import os
+import threading
+import time
 import zlib
 from collections.abc import Iterable
 from dataclasses import dataclass, field, replace
@@ -58,7 +60,7 @@ from typing import BinaryIO
 
 from zett_agent.model import FIRST_CHUNK_LIMIT
 
-from .layout import find_workspace
+from .layout import find_workspace, workspace_folders, workspace_owner
 from .metadata import SESSION_METADATA_FILE
 from .records import SAFE_SESSION_ID, STORE_FILE
 
@@ -71,11 +73,15 @@ INDEX_FILE = "usage.json"
 
 #: Bumped when the index's shape changes; an index of another version is ignored. The fingerprint's width is part
 #: of the shape: a stored tail that was taken over other bytes never matches, and re-reading the file is the whole cost.
-INDEX_VERSION = 3
+INDEX_VERSION = 4
 
 #: The per-session totals the sessions panel reads, beside the index, and the version of its shape.
 SUMMARY_FILE = "sessions.json"
 SUMMARY_VERSION = 2
+
+#: The root-level cache of every workspace's aggregated usage, beside the workspace folders.
+GLOBAL_INDEX_FILE = "global_usage.json"
+GLOBAL_INDEX_VERSION = 3
 
 #: What marks a stored line as a message record, with and without the space after the colon. Keys are written
 #: in sorted order and a message's own text is escaped, so the pair never appears inside a message.
@@ -94,14 +100,15 @@ TAIL_BYTES = 2 * FIRST_CHUNK_LIMIT * 4 + 1024
 #: for each and not once for each reply.
 BUCKET_SECONDS = 900
 
-#: One reply as the index keeps it: request id, stored timestamp, UTC seconds, model, then the
-#: input, output, cache-read and reasoning counters, and whether its call reported the cache.
-Row = tuple[str, str, int, str, int, int, int, int, bool]
+#: One reply as the index keeps it: request id, stored timestamp, UTC seconds, model, then
+#: input, output, cache-read, reasoning, cache_reported, cache-write, duration_ns,
+#: reasoning_duration_ns, and ttft_ns.
+Row = tuple[str, str, int, str, int, int, int, int, bool, int, int, int, int]
 
 
 @dataclass(slots=True)
 class Tally:
-    """Token counters added up over some replies.
+    """Token and timing counters added up over some replies.
 
     ``input_tokens`` already contains what came from the provider's cache and
     ``output_tokens`` already contains reasoning, as the provider reports them, so
@@ -115,6 +122,13 @@ class Tally:
     reasoning_tokens: int = 0
     #: Whether every reply here reported its cache reads; a reply that did not leaves the share unknown.
     cache_reported: bool = True
+    cache_write_tokens: int = 0
+    duration_ns: int = 0
+    reasoning_duration_ns: int = 0
+    timed_output_tokens: int = 0
+    timed_duration_ns: int = 0
+    ttft_ns_sum: int = 0
+    ttft_count: int = 0
 
     @property
     def total(self) -> int:
@@ -128,6 +142,27 @@ class Tally:
             return None
         return self.cache_read_tokens / self.input_tokens
 
+    @property
+    def cache_write_share(self) -> float | None:
+        """Return the cache-write share of all input, or ``None`` when cache was not measured."""
+        if not self.cache_reported or not self.input_tokens:
+            return None
+        return self.cache_write_tokens / self.input_tokens
+
+    @property
+    def avg_ttft_s(self) -> float | None:
+        """Return mean time-to-first-token in seconds across replies that reported it."""
+        if not self.ttft_count:
+            return None
+        return (self.ttft_ns_sum / self.ttft_count) / 1_000_000_000
+
+    @property
+    def tokens_per_second(self) -> float | None:
+        """Return decode output throughput in tokens/sec across timed replies."""
+        if self.timed_duration_ns <= 0 or self.timed_output_tokens <= 0:
+            return None
+        return self.timed_output_tokens / (self.timed_duration_ns / 1_000_000_000)
+
     def add(self, other: Tally) -> None:
         """Add another tally's counters into this one."""
         self.requests += other.requests
@@ -136,6 +171,13 @@ class Tally:
         self.cache_read_tokens += other.cache_read_tokens
         self.reasoning_tokens += other.reasoning_tokens
         self.cache_reported = self.cache_reported and other.cache_reported
+        self.cache_write_tokens += other.cache_write_tokens
+        self.duration_ns += other.duration_ns
+        self.reasoning_duration_ns += other.reasoning_duration_ns
+        self.timed_output_tokens += other.timed_output_tokens
+        self.timed_duration_ns += other.timed_duration_ns
+        self.ttft_ns_sum += other.ttft_ns_sum
+        self.ttft_count += other.ttft_count
 
 
 @dataclass(frozen=True, slots=True)
@@ -149,6 +191,57 @@ class SessionUsage:
     tally: Tally
     models: tuple[str, ...]
     entries: int = 0
+    workspace: str | None = None
+    #: What this session spent on each local calendar day, for time-windowed views.
+    days: dict[date, Tally] = field(default_factory=dict)
+    day_models: dict[date, dict[str, Tally]] = field(default_factory=dict)
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceEntry:
+    """What one workspace spent across its sessions, for the global ledger."""
+
+    workspace: str
+    folder: str
+    sessions: int
+    started: datetime | None
+    updated: datetime | None
+    tally: Tally
+    models: tuple[str, ...]
+    model_tallies: dict[str, Tally] = field(default_factory=dict)
+    days: dict[date, Tally] = field(default_factory=dict)
+    day_models: dict[date, dict[str, Tally]] = field(default_factory=dict)
+    day_hours: dict[date, dict[int, int]] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class GlobalLedger:
+    """Usage aggregated across every owned workspace under the store root.
+
+    Attributes:
+        workspaces: Active workspaces (at least one recorded reply), busiest first.
+        sessions: Sessions from active workspaces, most recently updated first, each carrying its workspace path.
+        models: Totals by model name across all active workspaces.
+        days: Totals by local calendar day across all active workspaces.
+        total: Everything combined.
+        day_models: Per-day breakdown by model name.
+        day_workspaces: Per-day breakdown by workspace path.
+        day_hours: Per-day sparse local hour (0..23) -> total tokens map.
+    """
+
+    workspaces: list[WorkspaceEntry] = field(default_factory=list)
+    sessions: list[SessionUsage] = field(default_factory=list)
+    models: dict[str, Tally] = field(default_factory=dict)
+    days: dict[date, Tally] = field(default_factory=dict)
+    total: Tally = field(default_factory=Tally)
+    day_models: dict[date, dict[str, Tally]] = field(default_factory=dict)
+    day_workspaces: dict[date, dict[str, Tally]] = field(default_factory=dict)
+    day_hours: dict[date, dict[int, int]] = field(default_factory=dict)
+
+    @property
+    def empty(self) -> bool:
+        """Return whether no reply has been counted across any workspace."""
+        return self.total.requests == 0
 
 
 @dataclass(frozen=True, slots=True)
@@ -204,6 +297,8 @@ class Ledger:
     models: dict[str, Tally] = field(default_factory=dict)
     days: dict[date, Tally] = field(default_factory=dict)
     total: Tally = field(default_factory=Tally)
+    day_models: dict[date, dict[str, Tally]] = field(default_factory=dict)
+    day_hours: dict[date, dict[int, int]] = field(default_factory=dict)
 
     @property
     def empty(self) -> bool:
@@ -253,6 +348,10 @@ def _row_of(line: str) -> Row | None:
     moment = parse_time(record.get("created_at"))
     if not isinstance(usage, dict) or moment is None:
         return None
+    timing = record.get("timing")
+    duration_ns = _count(timing.get("duration_ns")) if isinstance(timing, dict) else 0
+    reasoning_duration_ns = _count(timing.get("reasoning_duration_ns")) if isinstance(timing, dict) else 0
+    ttft_ns = _count(usage.get("ttft_any_ns")) or _count(usage.get("ttft_content_ns"))
     return (
         str(record.get("request_id")),
         str(record.get("created_at")),
@@ -265,6 +364,10 @@ def _row_of(line: str) -> Row | None:
         # A line written before the flag existed said what the provider said, so it keeps counting
         # as reported; only an explicit false leaves the share unknown.
         usage.get("cache_reported") is not False,
+        _count(usage.get("cache_write_tokens")),
+        duration_ns,
+        reasoning_duration_ns,
+        ttft_ns,
     )
 
 
@@ -381,16 +484,34 @@ def _whole(value: object) -> bool:
 
 def _row_from_index(row: object) -> Row:
     """Check one stored row's shape and return it as a tuple; raise ``ValueError`` if it is odd."""
-    if not isinstance(row, list) or len(row) != 9:
-        raise ValueError("a row has nine fields")
-    request, created, seconds, model, *rest = row
+    if not isinstance(row, list) or len(row) != 13:
+        raise ValueError("a row has thirteen fields")
+    request, created, seconds, model, sent, received, cache_read, reasoning, reported, cache_write, dur, r_dur, ttft = (
+        row
+    )
     if not (isinstance(request, str) and isinstance(created, str) and isinstance(model, str)):
         raise ValueError("a row's text fields are text")
-    if not all(_whole(number) for number in (seconds, *rest[:-1])):
+    if not all(
+        _whole(number) for number in (seconds, sent, received, cache_read, reasoning, cache_write, dur, r_dur, ttft)
+    ):
         raise ValueError("a row's counters are whole numbers")
-    if not isinstance(rest[-1], bool):
+    if not isinstance(reported, bool):
         raise ValueError("a row's cache flag is a boolean")
-    return (request, created, seconds, model, *rest)
+    return (
+        request,
+        created,
+        seconds,
+        model,
+        sent,
+        received,
+        cache_read,
+        reasoning,
+        reported,
+        cache_write,
+        dur,
+        r_dur,
+        ttft,
+    )
 
 
 def _file_from_index(item: object) -> _File | None:
@@ -528,15 +649,7 @@ class LedgerReader:
 
     def _write(self, path: Path, payload: dict[str, object]) -> None:
         """Write a cache file whole and atomically; a store that cannot be written is left alone."""
-        temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-        try:
-            temporary.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
-            os.replace(temporary, path)
-        except OSError:
-            try:
-                temporary.unlink()
-            except OSError:
-                pass
+        _write_json(path, payload)
 
     # -- the summary ----------------------------------------------------------
     def stats(self, session_ids: Iterable[str]) -> dict[str, SessionStats]:
@@ -659,23 +772,49 @@ def _fold(found: Iterable[tuple[datetime, str, Path, _File]]) -> Ledger:
     """Fold sessions, oldest first, into a ledger that charges each reply once."""
     ledger = Ledger()
     seen: set[tuple[str, str, str, int, int, int]] = set()
-    days: dict[int, date] = {}
+    buckets: dict[int, tuple[date, int]] = {}
     for started, session_id, path, read in sorted(found, key=lambda item: (item[0], item[1])):
         tally = Tally()
         models: dict[str, None] = {}
+        session_days: dict[date, Tally] = {}
+        session_day_models: dict[date, dict[str, Tally]] = {}
         for row in read.rows:
             key = _key_of(row)
             if key in seen:
                 continue
             seen.add(key)
-            reply = Tally(1, row[4], row[5], row[6], row[7], row[8])
+            duration_ns, reasoning_duration_ns, ttft_ns = row[10], row[11], row[12]
+            gen_ns = (duration_ns - ttft_ns) if (0 < ttft_ns < duration_ns) else duration_ns
+            timed_out = row[5] if duration_ns > 0 and row[5] > 0 else 0
+            timed_dur = gen_ns if timed_out > 0 else 0
+            reply = Tally(
+                requests=1,
+                input_tokens=row[4],
+                output_tokens=row[5],
+                cache_read_tokens=row[6],
+                reasoning_tokens=row[7],
+                cache_reported=row[8],
+                cache_write_tokens=row[9],
+                duration_ns=duration_ns,
+                reasoning_duration_ns=reasoning_duration_ns,
+                timed_output_tokens=timed_out,
+                timed_duration_ns=timed_dur,
+                ttft_ns_sum=ttft_ns,
+                ttft_count=1 if ttft_ns > 0 else 0,
+            )
             tally.add(reply)
             ledger.models.setdefault(row[3], Tally()).add(reply)
             bucket = row[2] // BUCKET_SECONDS
-            if bucket not in days:
-                moment = datetime.fromtimestamp(bucket * BUCKET_SECONDS, tz=timezone.utc)
-                days[bucket] = moment.astimezone().date()
-            ledger.days.setdefault(days[bucket], Tally()).add(reply)
+            if bucket not in buckets:
+                local_dt = datetime.fromtimestamp(bucket * BUCKET_SECONDS, tz=timezone.utc).astimezone()
+                buckets[bucket] = (local_dt.date(), local_dt.hour)
+            day, hour = buckets[bucket]
+            ledger.days.setdefault(day, Tally()).add(reply)
+            ledger.day_models.setdefault(day, {}).setdefault(row[3], Tally()).add(reply)
+            session_days.setdefault(day, Tally()).add(reply)
+            session_day_models.setdefault(day, {}).setdefault(row[3], Tally()).add(reply)
+            hour_map = ledger.day_hours.setdefault(day, {})
+            hour_map[hour] = hour_map.get(hour, 0) + reply.total
             models[row[3]] = None
         ledger.total.add(tally)
         try:
@@ -683,7 +822,19 @@ def _fold(found: Iterable[tuple[datetime, str, Path, _File]]) -> Ledger:
         except OSError:
             updated = started
         title = _title_of(path.parent)
-        ledger.sessions.append(SessionUsage(session_id, title, started, updated, tally, tuple(models), read.entries))
+        ledger.sessions.append(
+            SessionUsage(
+                session_id,
+                title,
+                started,
+                updated,
+                tally,
+                tuple(models),
+                read.entries,
+                days=session_days,
+                day_models=session_day_models,
+            )
+        )
     # The list answers "what was I working on", so it is ordered by the last change, not by the first word.
     ledger.sessions.sort(key=lambda row: (row.updated, row.started, row.session_id), reverse=True)
     return ledger
@@ -702,3 +853,524 @@ def _stats_of(row: SessionUsage) -> SessionStats:
         tally.reasoning_tokens,
         tally.cache_reported,
     )
+
+
+def _write_json(path: Path, payload: dict[str, object]) -> None:
+    """Write a cache file whole and atomically; a store that cannot be written is left alone."""
+    temporary = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    try:
+        temporary.write_text(json.dumps(payload, separators=(",", ":")), encoding="utf-8")
+        os.replace(temporary, path)
+    except OSError:
+        try:
+            temporary.unlink()
+        except OSError:
+            pass
+
+
+def _tz_key() -> str:
+    """Return a fingerprint of the current local time zone for cached day buckets."""
+    now = datetime.now().astimezone()
+    return f"{os.environ.get('TZ', '')}|{time.tzname}|{time.timezone}|{time.altzone}|{now.utcoffset()}"
+
+
+def _tally_to_list(tally: Tally) -> list[int]:
+    return [
+        tally.requests,
+        tally.input_tokens,
+        tally.output_tokens,
+        tally.cache_read_tokens,
+        tally.reasoning_tokens,
+        int(tally.cache_reported),
+        tally.cache_write_tokens,
+        tally.duration_ns,
+        tally.reasoning_duration_ns,
+        tally.timed_output_tokens,
+        tally.timed_duration_ns,
+        tally.ttft_ns_sum,
+        tally.ttft_count,
+    ]
+
+
+def _tally_from_list(raw: object) -> Tally | None:
+    if not isinstance(raw, list) or len(raw) != 13:
+        return None
+    if not all(_whole(number) and number >= 0 for number in raw):
+        return None
+    (
+        requests,
+        sent,
+        received,
+        cache,
+        reasoning,
+        reported,
+        cache_write,
+        dur,
+        r_dur,
+        t_out,
+        t_dur,
+        ttft_sum,
+        ttft_n,
+    ) = raw
+    if reported not in (0, 1):
+        return None
+    return Tally(
+        requests,
+        sent,
+        received,
+        cache,
+        reasoning,
+        bool(reported),
+        cache_write,
+        dur,
+        r_dur,
+        t_out,
+        t_dur,
+        ttft_sum,
+        ttft_n,
+    )
+
+
+def _day_tallies_from_index(raw: object) -> dict[date, Tally] | None:
+    """Parse a ``day -> tally`` map stored in the global index, or ``None`` when malformed."""
+    if not isinstance(raw, dict):
+        return None
+    found: dict[date, Tally] = {}
+    for day_str, raw_tally in raw.items():
+        if not isinstance(day_str, str):
+            return None
+        try:
+            day = date.fromisoformat(day_str)
+        except ValueError:
+            return None
+        tally = _tally_from_list(raw_tally)
+        if tally is None:
+            return None
+        found[day] = tally
+    return found
+
+
+def _day_model_tallies_from_index(raw: object) -> dict[date, dict[str, Tally]] | None:
+    """Parse a ``day -> model -> tally`` map stored in the global index, or ``None`` when malformed."""
+    if not isinstance(raw, dict):
+        return None
+    found: dict[date, dict[str, Tally]] = {}
+    for day_str, model_map in raw.items():
+        if not isinstance(day_str, str) or not isinstance(model_map, dict):
+            return None
+        try:
+            day = date.fromisoformat(day_str)
+        except ValueError:
+            return None
+        parsed: dict[str, Tally] = {}
+        for name, raw_tally in model_map.items():
+            if not isinstance(name, str):
+                return None
+            tally = _tally_from_list(raw_tally)
+            if tally is None:
+                return None
+            parsed[name] = tally
+        found[day] = parsed
+    return found
+
+
+def _folder_stamps(folder: Path) -> dict[str, tuple[int, int, int]]:
+    """Return ``session_id -> (size, mtime_ns, metadata_mtime_ns)`` for every valid session in ``folder``."""
+    stamps: dict[str, tuple[int, int, int]] = {}
+    try:
+        paths = sorted(folder.glob(f"*/{STORE_FILE}"))
+    except OSError:
+        return stamps
+    for path in paths:
+        session_id = path.parent.name
+        if not SAFE_SESSION_ID.match(session_id) or ".." in session_id:
+            continue
+        try:
+            stat = path.stat()
+        except OSError:
+            continue
+        try:
+            meta_mtime_ns = (path.parent / SESSION_METADATA_FILE).stat().st_mtime_ns
+        except OSError:
+            meta_mtime_ns = 0
+        stamps[session_id] = (stat.st_size, stat.st_mtime_ns, meta_mtime_ns)
+    return stamps
+
+
+@dataclass(frozen=True, slots=True)
+class _CachedWorkspace:
+    """One workspace folder's cached ledger and the file stamps that validate it."""
+
+    owner: str
+    stamps: dict[str, tuple[int, int, int]]
+    ledger: Ledger
+
+
+def _cached_workspace_from_index(item: object) -> _CachedWorkspace | None:
+    if not isinstance(item, dict):
+        return None
+    owner = item.get("owner")
+    raw_stamps = item.get("stamps")
+    raw_total = item.get("total")
+    raw_models = item.get("models")
+    raw_days = item.get("days")
+    raw_day_models = item.get("day_models")
+    raw_day_hours = item.get("day_hours")
+    raw_sessions = item.get("sessions")
+    if (
+        not isinstance(owner, str)
+        or not owner
+        or not isinstance(raw_stamps, dict)
+        or not isinstance(raw_models, dict)
+        or not isinstance(raw_days, dict)
+        or not isinstance(raw_day_models, dict)
+        or not isinstance(raw_day_hours, dict)
+        or not isinstance(raw_sessions, list)
+    ):
+        return None
+    total = _tally_from_list(raw_total)
+    if total is None:
+        return None
+    stamps: dict[str, tuple[int, int, int]] = {}
+    for session_id, stamp in raw_stamps.items():
+        if (
+            not isinstance(session_id, str)
+            or not isinstance(stamp, list)
+            or len(stamp) != 3
+            or not all(_whole(n) and n >= 0 for n in stamp)
+        ):
+            return None
+        stamps[session_id] = (stamp[0], stamp[1], stamp[2])
+    models: dict[str, Tally] = {}
+    for name, raw_tally in raw_models.items():
+        if not isinstance(name, str):
+            return None
+        parsed_tally = _tally_from_list(raw_tally)
+        if parsed_tally is None:
+            return None
+        models[name] = parsed_tally
+    days: dict[date, Tally] = {}
+    for day_str, raw_tally in raw_days.items():
+        if not isinstance(day_str, str):
+            return None
+        try:
+            day = date.fromisoformat(day_str)
+        except ValueError:
+            return None
+        parsed_tally = _tally_from_list(raw_tally)
+        if parsed_tally is None:
+            return None
+        days[day] = parsed_tally
+    day_models: dict[date, dict[str, Tally]] = {}
+    for day_str, model_map in raw_day_models.items():
+        if not isinstance(day_str, str) or not isinstance(model_map, dict):
+            return None
+        try:
+            day = date.fromisoformat(day_str)
+        except ValueError:
+            return None
+        parsed_map: dict[str, Tally] = {}
+        for m_name, raw_tally in model_map.items():
+            if not isinstance(m_name, str):
+                return None
+            parsed_tally = _tally_from_list(raw_tally)
+            if parsed_tally is None:
+                return None
+            parsed_map[m_name] = parsed_tally
+        day_models[day] = parsed_map
+    day_hours: dict[date, dict[int, int]] = {}
+    for day_str, hour_map in raw_day_hours.items():
+        if not isinstance(day_str, str) or not isinstance(hour_map, dict):
+            return None
+        try:
+            day = date.fromisoformat(day_str)
+        except ValueError:
+            return None
+        parsed_hours: dict[int, int] = {}
+        for h_str, tokens in hour_map.items():
+            if not isinstance(h_str, str) or not _whole(tokens) or tokens < 0:
+                return None
+            try:
+                hour = int(h_str)
+            except ValueError:
+                return None
+            if not 0 <= hour <= 23:
+                return None
+            parsed_hours[hour] = tokens
+        day_hours[day] = parsed_hours
+    sessions: list[SessionUsage] = []
+    for entry in raw_sessions:
+        if not isinstance(entry, list) or len(entry) != 9:
+            return None
+        session_id, title, started_raw, updated_raw, entries_count, model_names, tally_raw, days_raw, day_models_raw = (
+            entry
+        )
+        if not isinstance(session_id, str) or not (title is None or isinstance(title, str)):
+            return None
+        if not _whole(entries_count) or entries_count < 0:
+            return None
+        if not isinstance(model_names, list) or not all(isinstance(m, str) for m in model_names):
+            return None
+        started = parse_time(started_raw)
+        updated = parse_time(updated_raw)
+        row_tally = _tally_from_list(tally_raw)
+        session_days = _day_tallies_from_index(days_raw)
+        session_day_models = _day_model_tallies_from_index(day_models_raw)
+        if started is None or updated is None or row_tally is None:
+            return None
+        if session_days is None or session_day_models is None:
+            return None
+        sessions.append(
+            SessionUsage(
+                session_id=session_id,
+                title=title,
+                started=started,
+                updated=updated,
+                tally=row_tally,
+                models=tuple(model_names),
+                entries=entries_count,
+                days=session_days,
+                day_models=session_day_models,
+            )
+        )
+    return _CachedWorkspace(
+        owner=owner,
+        stamps=stamps,
+        ledger=Ledger(
+            sessions=sessions,
+            models=models,
+            days=days,
+            total=total,
+            day_models=day_models,
+            day_hours=day_hours,
+        ),
+    )
+
+
+def _cached_workspace_to_index(entry: _CachedWorkspace) -> dict[str, object]:
+    ledger = entry.ledger
+    return {
+        "owner": entry.owner,
+        "stamps": {sid: [stamp[0], stamp[1], stamp[2]] for sid, stamp in entry.stamps.items()},
+        "total": _tally_to_list(ledger.total),
+        "models": {name: _tally_to_list(tally) for name, tally in ledger.models.items()},
+        "days": {day.isoformat(): _tally_to_list(tally) for day, tally in ledger.days.items()},
+        "day_models": {
+            day.isoformat(): {name: _tally_to_list(tally) for name, tally in m_map.items()}
+            for day, m_map in ledger.day_models.items()
+        },
+        "day_hours": {
+            day.isoformat(): {str(hour): tokens for hour, tokens in h_map.items()}
+            for day, h_map in ledger.day_hours.items()
+        },
+        "sessions": [
+            [
+                row.session_id,
+                row.title,
+                row.started.isoformat(),
+                row.updated.isoformat(),
+                row.entries,
+                list(row.models),
+                _tally_to_list(row.tally),
+                {day.isoformat(): _tally_to_list(tally) for day, tally in row.days.items()},
+                {
+                    day.isoformat(): {name: _tally_to_list(tally) for name, tally in m_map.items()}
+                    for day, m_map in row.day_models.items()
+                },
+            ]
+            for row in ledger.sessions
+        ],
+    }
+
+
+class GlobalLedgerReader:
+    """Reads usage aggregated across every owned workspace under the store root.
+
+    Uses a root-level cache (``global_usage.json``) keyed by each workspace's session file sizes and
+    modification times. Unchanged workspaces are answered from the cache with only ``stat`` calls;
+    a changed workspace is refreshed incrementally through its own :class:`LedgerReader` and
+    ``usage.json``. Folders without a ``workspace.txt`` owner note are ignored, and workspaces with
+    no recorded replies are omitted from the returned :class:`GlobalLedger`.
+    """
+
+    def __init__(self, root: str | Path, *, index: bool = True) -> None:
+        self.root = Path(root).expanduser()
+        self.index_path = self.root / GLOBAL_INDEX_FILE
+        self._use_index = index
+        self._lock = threading.Lock()
+        self._workspaces: dict[str, _CachedWorkspace] = {}
+        self._readers: dict[str, LedgerReader] = {}
+        self._tz: str | None = None
+        self._loaded = False
+
+    def read(self) -> GlobalLedger:
+        """Return the aggregated ledger across all owned workspaces right now."""
+        with self._lock:
+            return self._read_locked()
+
+    def _read_locked(self) -> GlobalLedger:
+        if not self.root.is_dir():
+            return GlobalLedger()
+        tz = _tz_key()
+        tz_changed = self._tz is not None and self._tz != tz
+        index_dirty = False
+        if not self._loaded:
+            self._loaded = True
+            if self._use_index:
+                self._workspaces, loaded_tz, index_dirty = self._load_index(tz)
+                tz_changed = loaded_tz != tz
+        elif tz_changed:
+            self._workspaces = {}
+        self._tz = tz
+
+        kept: dict[str, _CachedWorkspace] = {}
+        changed = tz_changed or index_dirty
+        for folder in workspace_folders(self.root):
+            owner = workspace_owner(folder)
+            if owner is None:
+                continue
+            stamps = _folder_stamps(folder)
+            cached = self._workspaces.get(folder.name)
+            if cached is not None and cached.owner == owner and cached.stamps == stamps:
+                kept[folder.name] = cached
+                continue
+            reader = self._readers.get(folder.name)
+            if reader is None:
+                reader = LedgerReader.at(folder, index=self._use_index)
+                self._readers[folder.name] = reader
+            ledger = reader.read()
+            kept[folder.name] = _CachedWorkspace(owner=owner, stamps=stamps, ledger=ledger)
+            changed = True
+
+        changed = changed or kept.keys() != self._workspaces.keys()
+        self._workspaces = kept
+        for stale in set(self._readers) - set(kept):
+            del self._readers[stale]
+        if changed and self._use_index:
+            if kept:
+                self._save_index(tz, kept)
+            elif self.index_path.exists():
+                try:
+                    self.index_path.unlink()
+                except OSError:
+                    pass
+        return _fold_global(kept)
+
+    def _load_index(self, expected_tz: str) -> tuple[dict[str, _CachedWorkspace], str | None, bool]:
+        try:
+            data = json.loads(self.index_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}, None, False
+        if not isinstance(data, dict) or data.get("version") != GLOBAL_INDEX_VERSION:
+            return {}, None, True
+        saved_tz = data.get("tz")
+        if not isinstance(saved_tz, str) or saved_tz != expected_tz:
+            return {}, saved_tz if isinstance(saved_tz, str) else None, True
+        raw_workspaces = data.get("workspaces")
+        if not isinstance(raw_workspaces, dict):
+            return {}, saved_tz, True
+        found: dict[str, _CachedWorkspace] = {}
+        dirty = False
+        for folder_name, item in raw_workspaces.items():
+            if not isinstance(folder_name, str):
+                dirty = True
+                continue
+            entry = _cached_workspace_from_index(item)
+            if entry is not None:
+                found[folder_name] = entry
+            else:
+                dirty = True
+        return found, saved_tz, dirty
+
+    def _save_index(self, tz: str, entries: dict[str, _CachedWorkspace]) -> None:
+        payload: dict[str, object] = {
+            "version": GLOBAL_INDEX_VERSION,
+            "tz": tz,
+            "workspaces": {name: _cached_workspace_to_index(entry) for name, entry in entries.items()},
+        }
+        _write_json(self.index_path, payload)
+
+
+def _fold_global(entries: dict[str, _CachedWorkspace]) -> GlobalLedger:
+    """Fold per-workspace ledgers into one global ledger, omitting zero-request workspaces."""
+    result = GlobalLedger()
+    by_owner: dict[
+        str,
+        tuple[
+            str,
+            list[SessionUsage],
+            dict[str, Tally],
+            dict[date, Tally],
+            dict[date, dict[str, Tally]],
+            dict[date, dict[int, int]],
+            Tally,
+        ],
+    ] = {}
+    for folder_name, cached in sorted(entries.items()):
+        ledger = cached.ledger
+        if ledger.total.requests == 0:
+            continue
+        owner = cached.owner
+        bucket = by_owner.get(owner)
+        if bucket is None:
+            bucket = (folder_name, [], {}, {}, {}, {}, Tally())
+            by_owner[owner] = bucket
+        _, ws_sessions, ws_models, ws_days, ws_day_models, ws_day_hours, ws_total = bucket
+        ws_total.add(ledger.total)
+        result.total.add(ledger.total)
+        for name, tally in ledger.models.items():
+            ws_models.setdefault(name, Tally()).add(tally)
+            result.models.setdefault(name, Tally()).add(tally)
+        for day, tally in ledger.days.items():
+            ws_days.setdefault(day, Tally()).add(tally)
+            result.days.setdefault(day, Tally()).add(tally)
+            result.day_workspaces.setdefault(day, {}).setdefault(owner, Tally()).add(tally)
+        for day, m_map in ledger.day_models.items():
+            target_ws_m = ws_day_models.setdefault(day, {})
+            target_global_m = result.day_models.setdefault(day, {})
+            for name, tally in m_map.items():
+                target_ws_m.setdefault(name, Tally()).add(tally)
+                target_global_m.setdefault(name, Tally()).add(tally)
+        for day, h_map in ledger.day_hours.items():
+            target_ws_h = ws_day_hours.setdefault(day, {})
+            target_global_h = result.day_hours.setdefault(day, {})
+            for hour, tokens in h_map.items():
+                target_ws_h[hour] = target_ws_h.get(hour, 0) + tokens
+                target_global_h[hour] = target_global_h.get(hour, 0) + tokens
+        for row in ledger.sessions:
+            tagged = replace(row, workspace=owner)
+            ws_sessions.append(tagged)
+            result.sessions.append(tagged)
+
+    for owner, (
+        folder_name,
+        ws_sessions,
+        ws_models,
+        ws_days,
+        ws_day_models,
+        ws_day_hours,
+        ws_total,
+    ) in by_owner.items():
+        started = min((row.started for row in ws_sessions), default=None)
+        updated = max((row.updated for row in ws_sessions), default=None)
+        ordered_models = tuple(
+            name for name, _ in sorted(ws_models.items(), key=lambda pair: (-pair[1].total, pair[0]))
+        )
+        result.workspaces.append(
+            WorkspaceEntry(
+                workspace=owner,
+                folder=folder_name,
+                sessions=len(ws_sessions),
+                started=started,
+                updated=updated,
+                tally=ws_total,
+                models=ordered_models,
+                model_tallies=ws_models,
+                days=ws_days,
+                day_models=ws_day_models,
+                day_hours=ws_day_hours,
+            )
+        )
+    result.workspaces.sort(key=lambda entry: (-entry.tally.total, entry.workspace))
+    result.sessions.sort(key=lambda row: (row.updated, row.started, row.session_id), reverse=True)
+    return result

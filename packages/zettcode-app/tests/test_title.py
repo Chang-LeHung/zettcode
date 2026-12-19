@@ -103,6 +103,17 @@ async def test_summarize_title_asks_the_model_once_for_a_title():
     assert model.requests[0].tools == ()
 
 
+async def test_summarize_title_can_name_a_session_from_the_first_question_alone():
+    model = FakeModel("Parser crash fix")
+
+    title = await summarize_title(model, question="the parser crashes")
+
+    assert title == "Parser crash fix"
+    prompt = model.requests[0].messages[-1].text
+    assert "the parser crashes" in prompt
+    assert "Assistant:" not in prompt
+
+
 async def test_the_title_is_asked_for_at_a_level_the_model_takes(tmp_path):
     """An endpoint that lacks `low` would fail the request that only names the session."""
     from zett_agent.model import ReasoningEffort
@@ -137,13 +148,35 @@ async def test_title_session_names_the_first_exchange_once(tmp_path):
     assert len(model.requests) == 1
 
 
-async def test_title_session_waits_for_a_reply(tmp_path):
+async def test_title_session_names_the_first_question_before_any_reply(tmp_path):
     store = SessionStore(tmp_path)
     await store.append("alpha-2", "req", UserMessage(content="the parser crashes"))
+    model = FakeModel("Fix the parser crash")
+    agent = TerminalAgent(FakeRuntime(store, model))
+
+    assert await agent.title_session("alpha-2") == "Fix the parser crash"
+    assert store.session_title("alpha-2") == "Fix the parser crash"
+    assert len(model.requests) == 1
+    assert "the parser crashes" in model.requests[0].messages[-1].text
+    assert "Assistant:" not in model.requests[0].messages[-1].text
+
+
+async def test_title_session_does_not_create_an_empty_session_from_a_question_alone(tmp_path):
+    store = SessionStore(tmp_path)
+    model = FakeModel("Fix the parser crash")
+    agent = TerminalAgent(FakeRuntime(store, model))
+
+    assert await agent.title_session("alpha-new", question="the parser crashes") is None
+    assert store.session_title("alpha-new") is None
+    assert await store.list_sessions() == []
+
+
+async def test_title_session_waits_for_a_question(tmp_path):
+    store = SessionStore(tmp_path)
     model = FakeModel()
     agent = TerminalAgent(FakeRuntime(store, model))
 
-    assert await agent.title_session("alpha-2") is None
+    assert await agent.title_session("alpha-empty") is None
     assert model.requests == []
 
 
