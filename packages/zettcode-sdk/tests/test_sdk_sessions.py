@@ -1444,6 +1444,43 @@ async def test_compacting_replaces_the_older_messages_with_a_summary(tmp_path, m
     assert "SUMMARY of the work so far" in str(model.requests[-1].messages)
 
 
+async def test_compacting_refreshes_the_context_count_and_context_report(tmp_path, monkeypatch):
+    from zett_agent.events import AgentEventType
+
+    steps = [f"reply {number}" for number in range(6)] + ["SUMMARY of the work so far"]
+    wire(monkeypatch, ScriptedModel(*steps, tokens=(4_000, 20)))
+    async with make(tmp_path) as client:
+        for number in range(6):
+            await client.prompt(f"question {number} " + "padding " * 30)
+        before_usage = client.session.usage
+        before_context = await client.session.context()
+        assert before_usage.context_tokens == 4_000
+        assert before_context is not None and before_context.used == 4_000
+        dispatched = []
+
+        class Dispatcher:
+            async def dispatch(self, event):
+                dispatched.append(event)
+
+        client._agent.runtime.set_event_dispatcher(Dispatcher())
+        compaction = await client.session.compact()
+
+        after_usage = client.session.usage
+        after_context = await client.session.context()
+        assert compaction is not None
+        assert after_usage.context_tokens < before_usage.context_tokens
+        assert after_usage.requests == before_usage.requests, "a compaction is not a model call"
+        assert client.measured_context_tokens == after_usage.context_tokens
+        assert after_context is not None and after_context.used == after_usage.context_tokens
+        assert after_context.used < before_context.used
+        assert any(share.name == "Compaction summary" for share in after_context.shares)
+        assert not any(share.name == "Assistant messages" and share.items == 6 for share in after_context.shares)
+        updates = [
+            event for event in dispatched if event.type is AgentEventType.CUSTOM and event.name == "session_usage"
+        ]
+        assert updates and updates[-1].payload["context_tokens"] == after_usage.context_tokens
+
+
 async def test_the_history_of_a_compacted_session_starts_with_the_summary_not_a_user_message(tmp_path, monkeypatch):
     steps = [f"reply {number}" for number in range(6)] + ["SUMMARY of the work so far", "after"]
     wire(monkeypatch, ScriptedModel(*steps))

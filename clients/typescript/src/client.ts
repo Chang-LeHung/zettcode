@@ -38,6 +38,7 @@ import type {
   StreamFrame,
   Usage,
   WaitingMessage,
+  GlobalUsage,
   WorkspaceUsage,
 } from "./types.js";
 
@@ -237,6 +238,11 @@ export class ZettCodeClient {
   /** What every stored session of the workspace spent, as the terminal's `/usage` page shows it. */
   usageLedger(): Promise<WorkspaceUsage> {
     return this.request<WorkspaceUsage>("/usage/ledger");
+  }
+
+  /** What every owned workspace under the store root spent, as the terminal's `/usage all` page shows it. */
+  globalUsage(): Promise<GlobalUsage> {
+    return this.request<GlobalUsage>("/usage/global");
   }
 
   /** The stored totals of some sessions, or of the current one: the `/resume` panel's columns. */

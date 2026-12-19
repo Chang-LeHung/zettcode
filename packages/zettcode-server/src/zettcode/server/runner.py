@@ -31,7 +31,7 @@ from typing import TYPE_CHECKING, Any, Literal, cast
 
 from zettcode.modes import MODE_STEER
 from zettcode.sdk.commands import PlainCommandHost
-from zettcode.sdk.errors import RunError, SessionBusyError
+from zettcode.sdk.errors import ConfigurationError, RunError, SessionBusyError
 from zettcode.sdk.events import AnyEvent, ApprovalRequested, QuestionAsked, Steered
 from zettcode.sdk.handlers import ApprovalHandler, approve_all, approve_commands, deny_all
 from zettcode.sdk.types import Receipt
@@ -45,6 +45,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.sdk.harness_library import HarnessLibrary
     from zettcode.sdk.session import Session
     from zettcode.sdk.types import (
+        GlobalUsage,
         Image,
         IncomingMessage,
         MentionInfo,
@@ -100,6 +101,7 @@ class Slot:
 
     client: Client
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    settings_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     run: RunStream | None = None
     ask_task: asyncio.Task[str] | None = None
     ask_cancelled: bool = False
@@ -108,8 +110,10 @@ class Slot:
     steered: list[tuple[str, IncomingMessage]] = field(default_factory=list)
     side: bool = False
     draft: bool = False
+    pinned: bool = False
     reserved_by: object | None = None
     in_use: int = 0
+    catalog_stale: bool = False
 
     @property
     def reserved(self) -> bool:
@@ -343,10 +347,10 @@ class Runner:
         #: Detached aside slots whose clients are currently closing; tracked so shutdown closes them even on cancel.
         self._closing_slots: set[Slot] = set()
         self._sequence = 0
-        #: Per-session locks serialize concurrent slot creation for the same unopened session.
-        self._open_locks: dict[str, asyncio.Lock] = {}
         #: Runner-wide lock serializing current-slot switches, spawns, and reservations.
         self._switch_lock = asyncio.Lock()
+        #: Lock serializing configuration-file writes across slots so concurrent edits do not lose one another.
+        self.config_lock = asyncio.Lock()
         self._closing = False
         #: The one harness library of this process, made when first asked for.
         self._harnesses: HarnessLibrary | None = None
@@ -363,17 +367,114 @@ class Runner:
         effort: str | None = None,
         permission: str | None = None,
         harness: bool | None = None,
+        client: Client | None = None,
     ) -> None:
-        """Remember per-session runtime overrides so a later slot open for ``session_id`` restores them."""
+        """Remember per-session runtime overrides so a later slot open for ``session_id`` restores them.
+
+        When ``client`` is given and the model changed, an effort already remembered is refreshed from the client's
+        effective effort: switching to a model that caps effort clamps it, and replaying the uncapped value against
+        that model later would fail. With no effort remembered, none is recorded — the clamp is not a choice, and
+        switching back to a wider model should not stay capped.
+        """
         stored = self._session_settings.setdefault(session_id, {})
         if model is not None:
             stored["model"] = model
+            if client is not None and "effort" in stored and effort is None:
+                effective = getattr(client, "effort", None)
+                if effective:
+                    stored["effort"] = str(effective)
         if effort is not None:
             stored["effort"] = effort
         if permission is not None:
             stored["permission"] = permission
         if harness is not None:
             stored["harness"] = harness
+
+    def _reconcile_session_settings(self, session_id: str, client: Client) -> None:
+        """Make the remembered permission and effort follow what ``client`` just loaded from disk.
+
+        Both are written to the session's metadata; another owner may have changed them while this process did not
+        hold the session, so the disk value, which the client has just read, outranks the cached one. A session that
+        had a remembered grant keeps having one (the value is what the disk says), so the startup policy is not
+        applied over it.
+        """
+        overrides = self._session_settings.get(session_id)
+        if not overrides:
+            return
+        runtime = getattr(getattr(client, "_agent", None), "runtime", None)
+        # The runtime keeps what it read for a session until told otherwise, and taking another session's lock does
+        # not tell it; the file may have changed since, so read it again.
+        for cache in ("_permissions", "_efforts"):
+            getattr(runtime, cache, {}).pop(session_id, None)
+        for adopt in ("_adopt_permission", "adopt_effort"):
+            # The level now in force may be the cache's; put the file's in force.
+            hook = getattr(runtime, adopt, None)
+            if callable(hook) and getattr(runtime, "session_id", session_id) == session_id:
+                with suppress(Exception):
+                    hook()
+        if "permission" in overrides:
+            # What the file holds, read apart from the effective level: with a startup policy the client's level is
+            # that policy, which says nothing of the file.
+            choice = getattr(runtime, "permission_choice", None)
+            if callable(choice):
+                stored = choice(session_id)
+                if stored is None:
+                    # Nothing is written for the workspace default, so a remembered choice that equals it is still
+                    # the reader's; any other remembered level was changed elsewhere to the default.
+                    default = getattr(runtime, "default_permission", None)
+                    if str(getattr(default, "value", default)) != str(overrides["permission"]):
+                        overrides.pop("permission", None)
+                else:
+                    overrides["permission"] = str(stored)
+            elif self.settings.permission is None:
+                overrides["permission"] = client.permission
+        if "effort" in overrides:
+            effort_choice = getattr(runtime, "effort_choice", None)
+            stored_effort = effort_choice(session_id) if callable(effort_choice) else client.effort
+            if stored_effort is None:
+                default_effort = getattr(runtime, "default_effort", None)
+                if str(getattr(default_effort, "value", default_effort)) != str(overrides["effort"]):
+                    overrides.pop("effort", None)
+            else:
+                overrides["effort"] = str(stored_effort)
+
+    def _refresh_stale_catalog(self, slot: Slot) -> None:
+        """Adopt the file's model list into a slot that was busy when it last changed."""
+        if slot.catalog_stale and not slot.busy and not getattr(slot.client, "busy", False):
+            slot.catalog_stale = False
+            refresh = getattr(slot.client, "_refresh_models", None)
+            if callable(refresh):
+                with suppress(Exception):
+                    refresh()
+
+    def refresh_model_catalogs(self, *, exclude: Client | None = None) -> None:
+        """Refresh every other open slot's model list after a model add/edit/remove."""
+        seen: set[int] = set()
+        for slot in self.slots:
+            client = slot.client
+            if client is exclude or id(client) in seen:
+                continue
+            seen.add(id(client))
+            if slot.busy or getattr(client, "busy", False):
+                # Adopting a new threshold now would change the turn in flight; it is read when the slot is next used.
+                slot.catalog_stale = True
+                continue
+            refresh = getattr(client, "_refresh_models", None)
+            if callable(refresh):
+                try:
+                    refresh()
+                except Exception:  # noqa: BLE001 - one stale catalog must not fail the successful file edit
+                    logging.getLogger(__name__).warning("slot model catalog refresh failed", exc_info=True)
+
+    def _adopt_session_settings(self, slot: Slot, session_id: str) -> None:
+        """Apply remembered overrides to a slot that has just opened ``session_id`` from disk.
+
+        What the fresh client loaded is what the last owner wrote; a cached permission or effort from an earlier
+        slot of this process must not be replayed over it. A read-only slot keeps the cache, as it cannot persist.
+        """
+        if not getattr(slot.client.session, "locked", False):
+            self._reconcile_session_settings(session_id, slot.client)
+        self._apply_session_settings(slot, session_id)
 
     def _apply_session_settings(self, slot: Slot, session_id: str) -> None:
         """Apply any remembered per-session overrides onto ``slot.client``.
@@ -382,19 +483,32 @@ class Runner:
         overrides are skipped while locked and re-applied if the lock is later retaken.
         """
         overrides = self._session_settings.get(session_id)
-        if not overrides:
-            return
         client = slot.client
         locked = bool(getattr(client.session, "locked", False))
-        if (model := overrides.get("model")) is not None:
-            client.use_model(str(model))
-        if not locked:
-            if (effort := overrides.get("effort")) is not None:
-                client.use_effort(str(effort))
-            if (permission := overrides.get("permission")) is not None:
-                client.use_permission(str(permission))
-        if (harness := overrides.get("harness")) is not None:
-            client.use_harness(bool(harness))
+        if overrides:
+            if (model := overrides.get("model")) is not None:
+                try:
+                    client.use_model(str(model))
+                except (ConfigurationError, ValueError):
+                    # The remembered model was removed from the configuration; fall back to the current one
+                    # rather than making the session unreachable. The effort belonged to that model too.
+                    overrides.pop("model", None)
+                    overrides.pop("effort", None)
+            if not locked:
+                if (effort := overrides.get("effort")) is not None:
+                    try:
+                        client.use_effort(str(effort))
+                    except (ConfigurationError, ValueError):
+                        overrides.pop("effort", None)
+                if (permission := overrides.get("permission")) is not None:
+                    client.use_permission(str(permission))
+            if (harness := overrides.get("harness")) is not None:
+                client.use_harness(bool(harness))
+        if self.settings.permission is not None and not (overrides and overrides.get("permission") is not None):
+            # A PATCH that remembered a permission cleared the process override the server started the client
+            # with; a session switched onto that same client without its own grant must get the startup policy
+            # again, not the policy of whichever session happened to be open before it.
+            client.use_permission(self.settings.permission, remember=False)
 
     # -- the slots ------------------------------------------------------------
     @property
@@ -443,6 +557,7 @@ class Runner:
         if session_id is None:
             session = slot.client.sessions.new()
             slot.draft = True
+            self._apply_session_settings(slot, session.id)
             slot.messages.clear()
             slot.steered.clear()
             return session
@@ -451,6 +566,7 @@ class Runner:
             if was_locked:
                 slot.client.session.retake()
                 if not slot.client.session.locked:
+                    self._reconcile_session_settings(session_id, slot.client)
                     self._apply_session_settings(slot, session_id)
             slot.draft = False
             return slot.client.session
@@ -458,7 +574,7 @@ class Runner:
         if slot.client.session.id != session_id:
             raise SessionBusyError("Session switched concurrently; retry the request")
         slot.draft = False
-        self._apply_session_settings(slot, session_id)
+        self._adopt_session_settings(slot, session_id)
         slot.messages.clear()
         slot.steered.clear()
         return session
@@ -483,26 +599,26 @@ class Runner:
                 raise SessionBusyError("Server is shutting down")
             if session_id is None:
                 slot = self.slot
+                self._refresh_stale_catalog(slot)
             else:
                 found = self._slot_for(session_id)
                 if found is None:
-                    fresh = await self._spawn(self.slot.client)
+                    fresh = await self._spawn(self.slot.client, stored=True)
                     try:
                         await fresh.client.sessions.open(session_id)
+                        if self._closing:
+                            raise SessionBusyError("Server is shutting down")
+                        if fresh.client.session.id != session_id:
+                            raise SessionBusyError("Session switched concurrently; retry the request")
+                        self._adopt_session_settings(fresh, session_id)
                     except BaseException:
                         await fresh.client.aclose()
                         raise
-                    if self._closing:
-                        await fresh.client.aclose()
-                        raise SessionBusyError("Server is shutting down")
-                    if fresh.client.session.id != session_id:
-                        await fresh.client.aclose()
-                        raise SessionBusyError("Session switched concurrently; retry the request")
-                    self._apply_session_settings(fresh, session_id)
                     self._aside.append(fresh)
                     slot = fresh
                 else:
                     slot = found
+                    self._refresh_stale_catalog(slot)
             slot.in_use += 1
         try:
             yield slot
@@ -517,25 +633,25 @@ class Runner:
                 raise SessionBusyError("Server is shutting down")
             if session_id is None:
                 target = self.slot
+                self._refresh_stale_catalog(target)
                 token = self.try_reserve_slot(target)
                 return target, token
             if (existing := self._slot_for(session_id)) is not None:
+                self._refresh_stale_catalog(existing)
                 token = self.try_reserve_slot(existing)
                 return existing, token
-            fresh = await self._spawn(self.slot.client)
+            fresh = await self._spawn(self.slot.client, stored=True)
             try:
                 await fresh.client.sessions.open(session_id)
+                if self._closing:
+                    raise SessionBusyError("Server is shutting down")
+                if fresh.client.session.id != session_id:
+                    raise SessionBusyError("Session switched concurrently; retry the request")
+                self._adopt_session_settings(fresh, session_id)
+                token = self.try_reserve_slot(fresh)
             except BaseException:
                 await fresh.client.aclose()
                 raise
-            if self._closing:
-                await fresh.client.aclose()
-                raise SessionBusyError("Server is shutting down")
-            if fresh.client.session.id != session_id:
-                await fresh.client.aclose()
-                raise SessionBusyError("Session switched concurrently; retry the request")
-            self._apply_session_settings(fresh, session_id)
-            token = self.try_reserve_slot(fresh)
             self._aside.append(fresh)
             return fresh, token
 
@@ -894,9 +1010,11 @@ class Runner:
         if reservation is None or slot.reserved_by is reservation:
             slot.reserved_by = None
         slot.side = side
-        slot.draft = False
         try:
             run = start()
+            # Only now is the draft consumed: if the SDK rejects the prompt before starting, the slot is still
+            # an unwritten draft and must survive so a corrected retry can find it.
+            slot.draft = False
             slot.run = run
             async for event in run:
                 steered_msg = self._settle_steered(slot, event)
@@ -1042,12 +1160,13 @@ class Runner:
         return False
 
     # -- looking at another conversation -------------------------------------
-    async def open_session(self, session_id: str) -> Session:
+    async def open_session(self, session_id: str, *, pin: bool = False) -> Session:
         """Make a stored conversation the current one, whatever the current one is doing.
 
         Idle, the client simply moves to it. Running, holding unread mail, or holding an unstarted draft, the client
         stays aside and a new one takes the reader to the other conversation; and a conversation that is aside is
-        brought back as it is, run and all.
+        brought back as it is, run and all. ``pin`` keeps the opened slot open under the same switch lock, so a
+        concurrent open cannot reuse or tidy it before the caller records that it holds it.
 
         Raises:
             SessionNotFoundError: No such session is stored.
@@ -1062,8 +1181,10 @@ class Runner:
                 if was_locked:
                     slot.client.session.retake()
                     if not slot.client.session.locked:
+                        self._reconcile_session_settings(session_id, slot.client)
                         self._apply_session_settings(slot, session_id)
-                slot.draft = False
+                if pin:
+                    slot.pinned = True
                 return slot.client.session
             aside = next((other for other in self._aside if other.session_id == session_id), None)
             if aside is not None:
@@ -1071,44 +1192,77 @@ class Runner:
                 if was_locked:
                     aside.client.session.retake()
                     if not aside.client.session.locked:
+                        self._reconcile_session_settings(session_id, aside.client)
                         self._apply_session_settings(aside, session_id)
-                aside.draft = False
                 await self._make_current(aside)
+                if pin:
+                    aside.pinned = True
                 return aside.client.session
-            if not slot.busy and slot.in_use == 0 and not slot.messages and not slot.draft:
-                return await self._switch_slot_session(slot, session_id)
-            fresh = await self._spawn(slot.client)
+            if not slot.busy and slot.in_use == 0 and not slot.messages and not slot.draft and not slot.pinned:
+                session = await self._switch_slot_session(slot, session_id)
+                if pin:
+                    slot.pinned = True
+                return session
+            fresh = await self._spawn(slot.client, stored=True)
             try:
                 session = await fresh.client.sessions.open(session_id)
+                if self._closing:
+                    raise SessionBusyError("Server is shutting down")
+                if fresh.client.session.id != session_id:
+                    raise SessionBusyError("Session switched concurrently; retry the request")
+                fresh.draft = False
+                self._adopt_session_settings(fresh, session_id)
             except BaseException:
                 await fresh.client.aclose()
                 raise
-            if self._closing:
-                await fresh.client.aclose()
-                raise SessionBusyError("Server is shutting down")
-            if fresh.client.session.id != session_id:
-                await fresh.client.aclose()
-                raise SessionBusyError("Session switched concurrently; retry the request")
-            fresh.draft = False
-            self._apply_session_settings(fresh, session_id)
             await self._make_current(fresh)
+            if pin:
+                fresh.pinned = True
             return session
 
-    async def new_session(self) -> Session:
+    async def new_session(self, *, pin: bool = False) -> Session:
         """Start an empty conversation and make it the current one, preserving runs, unread mail, and open drafts."""
         async with self._switch_lock:
             if self._closing:
                 raise SessionBusyError("Server is shutting down")
             slot = self.slot
-            if not slot.busy and slot.in_use == 0 and not slot.messages and not slot.draft:
-                return await self._switch_slot_session(slot, None)
+            if not slot.busy and slot.in_use == 0 and not slot.messages and not slot.draft and not slot.pinned:
+                session = await self._switch_slot_session(slot, None)
+                if pin:
+                    slot.pinned = True
+                return session
             fresh = await self._spawn(slot.client)
             if self._closing:
                 await fresh.client.aclose()
                 raise SessionBusyError("Server is shutting down")
             fresh.draft = True
             await self._make_current(fresh)
+            if pin:
+                fresh.pinned = True
             return fresh.client.session
+
+    async def pin_session(self, session_id: str) -> bool:
+        """Keep ``session_id``'s slot open while a front end holds it, even when it is idle and aside."""
+        async with self._switch_lock:
+            if self._closing:
+                return False
+            slot = self._slot_for(session_id)
+            if slot is None:
+                return False
+            slot.pinned = True
+            return True
+
+    async def unpin_session(self, session_id: str) -> bool:
+        """Let ``session_id``'s slot be tidied once idle, releasing it if nothing else needs it."""
+        async with self._switch_lock:
+            if self._closing:
+                return False
+            slot = self._slot_for(session_id)
+            if slot is None:
+                return False
+            slot.pinned = False
+            await self._tidy()
+            return True
 
     async def close_session(self, session_id: str) -> bool:
         """Release the open slot (and OS session lock) for ``session_id`` when idle."""
@@ -1119,10 +1273,12 @@ class Runner:
             if slot is None or slot.busy or slot.in_use > 0:
                 return False
             slot.draft = False
+            slot.pinned = False
             slot.messages.clear()
             slot.steered.clear()
             if slot is self._slot:
-                slot.client.sessions.new()
+                session = slot.client.sessions.new()
+                self._apply_session_settings(slot, session.id)
                 return True
             if slot in self._aside:
                 self._aside.remove(slot)
@@ -1141,6 +1297,7 @@ class Runner:
 
     async def _make_current(self, slot: Slot) -> None:
         """Look at ``slot``: what was current is put aside while it runs, and closed when it does not."""
+        self._refresh_stale_catalog(slot)
         previous = self._slot
         if slot in self._aside:
             self._aside.remove(slot)
@@ -1155,7 +1312,7 @@ class Runner:
         keep: list[Slot] = []
         idle_drafts: list[Slot] = []
         for slot in self._aside:
-            if slot is self._slot or slot.busy or slot.in_use > 0 or slot.messages:
+            if slot is self._slot or slot.busy or slot.in_use > 0 or slot.messages or slot.pinned:
                 keep.append(slot)
             elif slot.draft:
                 idle_drafts.append(slot)
@@ -1180,12 +1337,27 @@ class Runner:
             else:
                 self._closing_slots.discard(slot)
 
-    async def _spawn(self, like: Client) -> Slot:
-        """Open another client that works the way ``like`` does: the same model, effort, permission and harness."""
+    def _startup_effort_for(self, like: Client) -> str | None:
+        """Return the server's startup effort when ``like``'s model takes it, else ``None`` (the session's own)."""
+        wanted = self.settings.effort
+        if wanted is None:
+            return None
+        wanted = wanted.strip().lower()
+        efforts = getattr(like.model, "efforts", None)
+        return wanted if not efforts or wanted in efforts else None
+
+    async def _spawn(self, like: Client, *, stored: bool = False) -> Slot:
+        """Open another client, with its own fresh session, working the way ``like`` does.
+
+        The model, effort and harness are copied from ``like``; the permission level comes from the server's
+        startup policy, never from a session that merely happens to be ahead of it, so one session's grant
+        cannot leak into a new one via a reused client.
+        """
         client = await self._open_client(
             model=like.model.name,
-            effort=like.effort,
-            permission=None if self.settings.permission is None else like.permission,
+            # A stored session reads its own level from its file; another slot's is not a process-wide choice.
+            effort=self._startup_effort_for(like) if stored else like.effort,
+            permission=None if self.settings.permission is None else self.settings.permission,
             harness=like.harness,
         )
         if client is None:
@@ -1229,6 +1401,8 @@ class Runner:
     def models_now(self) -> tuple[ModelInfo, ...]:
         """Return the configured models, from the client when there is one and from the file when there is not."""
         if self._client is not None:
+            if self._slot is not None:
+                self._refresh_stale_catalog(self._slot)
             return tuple(self._client.models)
         from zettcode.sdk import list_models
 
@@ -1346,6 +1520,8 @@ class Runner:
         stream rather than in its inbox. Everything else is held, and the chat answers it when its next poll asks
         for one — holding is what lets the editor draw the turn as one of its own, with the sender's name on it.
         """
+        if getattr(slot.client.session, "locked", False):
+            return Receipt(False, "this session is open read-only in another process", busy=False)
         if message.mode == MODE_STEER and not message.direct and slot.busy and not slot.side:
             key = self._steer(slot, message)
             if key is not None:
@@ -1371,18 +1547,18 @@ class Runner:
 
     @staticmethod
     def _message_frame(session_id: str, waiting: Waiting) -> Frame:
-        return (
-            "message",
-            {
-                "id": waiting.id,
-                "session_id": session_id,
-                "sender_id": waiting.message.sender_id,
-                "sender": waiting.message.sender,
-                "text": waiting.message.text,
-                "via": waiting.message.via,
-                "hops": waiting.message.hops,
-            },
-        )
+        payload: dict[str, object] = {
+            "id": waiting.id,
+            "session_id": session_id,
+            "sender_id": waiting.message.sender_id,
+            "sender": waiting.message.sender,
+            "text": waiting.message.text,
+            "via": waiting.message.via,
+            "hops": waiting.message.hops,
+        }
+        if waiting.message.group:
+            payload["group"] = waiting.message.group
+        return ("message", payload)
 
     async def inbox_events(self) -> AsyncIterator[Frame]:
         """Yield ``message`` frames as incoming broker messages wait in any open slot's inbox."""
@@ -1440,6 +1616,10 @@ class Runner:
     async def usage_ledger(self) -> WorkspaceUsage:
         """Return what every stored session of the workspace spent."""
         return await self.client.usage_ledger()
+
+    async def global_usage(self) -> GlobalUsage:
+        """Return what every owned workspace under the store root spent."""
+        return await self.client.global_usage()
 
     async def session_stats(self, session_ids: list[str] | None) -> tuple[SessionStatsInfo, ...]:
         """Return the stored totals of some sessions, or of the current one."""

@@ -79,7 +79,7 @@ def boot_tree(
         max_height=COMPOSER_ROWS,
         surface=True,
     )
-    status = StatusBar(labels.status_left(IDLE_STATUS).text(hidden))
+    status = StatusBar(labels.status_left(IDLE_STATUS).text(hidden), surface=True)
     status.right = lambda: labels.status_right(
         status.rect.width, exit_available=not composer.text, tools_compact=tools_compact
     ).text(hidden)

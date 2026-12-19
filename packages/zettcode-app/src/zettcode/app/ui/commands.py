@@ -453,11 +453,10 @@ class ShellCommands(CommandProvider):
 
     def keybind_words(self) -> tuple[Subcommand, ...]:
         """Offer keybind actions and ``reset`` for ``/keybinds`` completion."""
-        current = getattr(self.shell, "_keybinds", {})
         items = [
             Subcommand(
                 spec.action,
-                f"{spec.label} ({format_keybind(current.get(spec.action, spec.default))})",
+                f"{spec.label} ({self.shell._keybind_label(spec.action)})",
                 needs_more=True,
             )
             for spec in KEYBIND_SPECS
@@ -481,10 +480,9 @@ class ShellCommands(CommandProvider):
                 names = ", ".join(spec.action for spec in KEYBIND_SPECS)
                 return CommandResult(message=f"Unknown action {action!r}. Available: {names}, reset")
             if not raw_key:
-                spec = KEYBIND_SPECS_BY_ACTION[action]
-                cur = format_keybind(shell._keybinds.get(action, spec.default))
+                cur = shell._keybind_label(action)
                 return CommandResult(
-                    message=f"`{action}` is bound to **{cur}** (default: {format_keybind(spec.default)}). "
+                    message=f"`{action}` is bound to **{cur}** (default: {shell._default_keybind_label(action)}). "
                     f"Use `/keybinds {action} <key>` or `/keybinds {action} none`."
                 )
             try:
@@ -510,6 +508,10 @@ class ShellCommands(CommandProvider):
             on_change=on_change,
             on_reset_all=on_reset_all,
             on_cancel=shell.close_page,
+            keys_for=shell._keys_for_action,
+            default_keys_for=shell._default_keys_for_action,
+            on_reset=shell.reset_key,
+            chord_for=shell._chord_keybind_label,
         )
         return CommandResult(widget=bottom_panel(page, rows=keybinds_rows(shell.app.height)))
 

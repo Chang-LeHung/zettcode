@@ -33,7 +33,7 @@ async def summarize_title(
     model: AgentModel,
     *,
     question: str,
-    answer: str,
+    answer: str = "",
     effort: ReasoningEffort = ReasoningEffort.LOW,
 ) -> str | None:
     """Return a short title for the first exchange, or ``None`` when there is none.
@@ -42,14 +42,18 @@ async def summarize_title(
         model: Model to ask; the request carries no tools, so the provider's own
             retry policy applies and no agent turn or session record is created.
         question: The user's first message.
-        answer: The assistant's reply to it.
+        answer: The assistant's reply to it, when one exists yet. Empty lets a
+            session be named from the reader's first message alone.
         effort: How hard the model thinks about it. Cheap by default; the caller moves it to a
             level the model takes, because an endpoint that rejects one fails the request.
     """
+    body = f"User: {excerpt(question)}"
+    if answer.strip():
+        body += f"\n\nAssistant: {excerpt(answer)}"
     request = ModelRequest(
         messages=[
             SystemMessage(content=INSTRUCTIONS),
-            UserMessage(content=f"User: {excerpt(question)}\n\nAssistant: {excerpt(answer)}"),
+            UserMessage(content=body),
         ],
         reasoning_effort=effort,
     )

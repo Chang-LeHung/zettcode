@@ -32,6 +32,11 @@ KEY_SEQUENCES: dict[bytes, str] = {
     b"\x1b[3~": "delete",
     b"\x1b[2~": "insert",
     b"\x1b[Z": "backtab",  # CSI Z: Shift-Tab
+    # SS3 P-S: F1-F4 in application mode, which is what xterm and most terminals send without being asked.
+    b"\x1bOP": "f1",
+    b"\x1bOQ": "f2",
+    b"\x1bOR": "f3",
+    b"\x1bOS": "f4",
     # CSI 1 ; m <letter>, where m encodes the modifiers: 3 = Alt, 5 = Ctrl.
     b"\x1b[1;5D": "ctrl_left",
     b"\x1b[1;5C": "ctrl_right",
@@ -96,6 +101,19 @@ TILDE_KEYS: dict[int, str] = {
     4: "end",
     5: "page_up",
     6: "page_down",
+    # The VT220 function keys; there is no 16 or 22 (the numbering skips what the VT220 never had).
+    11: "f1",
+    12: "f2",
+    13: "f3",
+    14: "f4",
+    15: "f5",
+    17: "f6",
+    18: "f7",
+    19: "f8",
+    20: "f9",
+    21: "f10",
+    23: "f11",
+    24: "f12",
 }
 
 #: Letter-final keys: the arrows and the Home/End family.
@@ -168,7 +186,9 @@ def modified(base: str, *, shift: bool = False, alt: bool = False, ctrl: bool = 
     """
     if base == "tab" and shift and not (alt or ctrl or super_):
         return "backtab"
-    prefix = "".join(name for name, on in (("ctrl", ctrl), ("alt", alt), ("shift", shift), ("super", super_)) if on)
+    # The Super bit is the Command key on macOS; bindings spell it ``meta`` (``cmd``/``super``
+    # normalize to ``meta`` in the keybind catalog), so the decoder uses the same name.
+    prefix = "_".join(name for name, on in (("ctrl", ctrl), ("alt", alt), ("shift", shift), ("meta", super_)) if on)
     return f"{prefix}_{base}" if prefix else base
 
 
@@ -265,7 +285,13 @@ def _code_event(code: int, mods: tuple[bool, bool, bool, bool]) -> tuple[str | N
         # outside ASCII is not something a terminal reports, and naming one after a
         # letter it is not would be worse than ignoring it.
         if character.isascii() and character.isprintable():
-            return (control_name(character), None)
+            if ctrl:
+                name = control_name(character)
+                if super_:
+                    name = f"ctrl_meta_{name[5:]}" if name.startswith("ctrl_") else f"meta_{name}"
+                return (name, None)
+            # Super alone (Command on macOS) with a printable key is a binding, not text.
+            return (modified(character.lower(), alt=alt, shift=shift, super_=True), None)
         return (None, None)
     if code in NAMED_CODES:
         base = NAMED_CODES[code]

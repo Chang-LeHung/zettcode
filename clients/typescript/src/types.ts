@@ -318,6 +318,10 @@ export interface WaitingMessage {
   text: string;
   via: string;
   hops: number;
+  /** Present when the server scoped the message listing to a session slot (single-slot or cross-slot query). */
+  session_id?: string;
+  /** Group chat name when the message was sent to a group rather than a direct session. */
+  group?: string;
 }
 
 /** Token counters added up over some replies, as the usage ledger records them. */
@@ -329,6 +333,14 @@ export interface Totals {
   reasoning_tokens: number;
   total_tokens: number;
   cache_share: number | null;
+  cache_reported?: boolean;
+  cache_write_tokens?: number;
+  duration_ns?: number;
+  reasoning_duration_ns?: number;
+  timed_output_tokens?: number;
+  timed_duration_ns?: number;
+  ttft_ns_sum?: number;
+  ttft_count?: number;
 }
 
 export interface SessionTotals {
@@ -339,6 +351,8 @@ export interface SessionTotals {
   tokens: Totals;
   models: string[];
   entries: number;
+  workspace?: string | null;
+  days?: DayTotals[];
 }
 
 export interface ModelTotals {
@@ -346,13 +360,47 @@ export interface ModelTotals {
   tokens: Totals;
 }
 
+export interface DayWorkspaceTotals {
+  workspace: string;
+  tokens: Totals;
+}
+
+export interface DayHourTotals {
+  hour: number;
+  tokens: number;
+}
+
 export interface DayTotals {
   day: string;
   tokens: Totals;
+  models?: ModelTotals[];
+  workspaces?: DayWorkspaceTotals[];
+  hours?: DayHourTotals[];
+}
+
+/** One workspace's row in the global usage ledger. */
+export interface WorkspaceTotals {
+  workspace: string;
+  sessions: number;
+  started: string | null;
+  updated: string | null;
+  tokens: Totals;
+  models: string[];
+  model_totals?: ModelTotals[];
+  days?: DayTotals[];
 }
 
 /** What the workspace's stored sessions have spent, as the terminal's `/usage` page shows it. */
 export interface WorkspaceUsage {
+  sessions: SessionTotals[];
+  models: ModelTotals[];
+  days: DayTotals[];
+  total: Totals;
+}
+
+/** What every owned workspace under the store root has spent, as the terminal's `/usage` page shows it. */
+export interface GlobalUsage {
+  workspaces: WorkspaceTotals[];
   sessions: SessionTotals[];
   models: ModelTotals[];
   days: DayTotals[];

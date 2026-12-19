@@ -240,6 +240,61 @@ def test_the_input_decoder_reads_a_terminal_reply_without_typing_it():
     assert truncated.flush_escape() is None
 
 
+def test_a_bare_escape_bracket_is_alt_right_bracket_on_timeout():
+    """Option+] without the kitty protocol sends ESC ] and nothing else; on timeout it is alt_]."""
+    from zettcode.tui.input import EventType, InputDecoder, InputEvent
+
+    decoder = InputDecoder()
+    assert decoder.feed(b"\x1b]") == []
+    assert decoder.flush_escape() == InputEvent(EventType.KEY, key="]", alt=True)
+
+
+def test_a_single_high_bit_byte_is_the_meta_form_of_option_bracket_on_timeout():
+    """iTerm2's "Option acts as Meta" sends Option+[ as 0xDB; it waits one extra timeout for UTF-8, then is alt_[."""
+    decoder = InputDecoder()
+    assert decoder.feed(b"\xdb") == []
+    assert decoder.flush_escape() is None, "it could still be the lead byte of a split UTF-8 character"
+    assert decoder.flush_escape() == InputEvent(EventType.KEY, key="[", alt=True)
+
+    decoder = InputDecoder()
+    assert decoder.feed(b"\xdd") == []
+    assert decoder.flush_escape() is None
+    assert decoder.flush_escape() == InputEvent(EventType.KEY, key="]", alt=True)
+
+    # Meta bytes that are never valid UTF-8 lead bytes resolve immediately.
+    assert [(event.key, event.alt) for event in InputDecoder().feed(b"\xac")] == [(",", True)]
+    assert [(event.key, event.alt) for event in InputDecoder().feed(b"\xae")] == [(".", True)]
+
+    # A Meta byte followed at once by an ordinary key does not swallow the key.
+    events = InputDecoder().feed(b"\xdb" + b"a")
+    assert [(event.type, event.key, event.alt, event.text) for event in events] == [
+        (EventType.KEY, "[", True, ""),
+        (EventType.TEXT, "", False, "a"),
+    ]
+    events = InputDecoder().feed(b"\xf3a")
+    assert [(event.type, event.key, event.alt, event.text) for event in events] == [
+        (EventType.KEY, "s", True, ""),
+        (EventType.TEXT, "", False, "a"),
+    ]
+
+    # Two bytes that form a real UTF-8 character still decode as text, not Meta.
+    assert [event.text for event in InputDecoder().feed("é".encode())] == ["é"]
+
+
+def test_a_split_utf8_character_survives_the_escape_timeout_without_becoming_meta():
+    """A multi-byte character split across reads with a pause must merge, not turn into Alt keys."""
+    decoder = InputDecoder()
+    assert decoder.feed(b"\xc3") == []
+    assert decoder.flush_escape() is None
+    assert [event.text for event in decoder.feed(b"\xa9")] == ["é"]
+
+    decoder = InputDecoder()
+    assert decoder.feed(b"\xe4") == []
+    assert decoder.flush_escape() is None
+    assert decoder.feed(b"\xb8") == []
+    assert [event.text for event in decoder.feed(b"\xad")] == ["中"]
+
+
 # -- the modified encoding: keys a terminal can only report after being asked -------
 
 
@@ -268,10 +323,17 @@ def test_the_input_decoder_reads_a_terminal_reply_without_typing_it():
         (b"\x1b[1;2B", "shift_down"),
         (b"\x1b[1;3C", "alt_right"),
         (b"\x1b[1;5D", "ctrl_left"),
+        (b"\x1b[1;6D", "ctrl_shift_left"),
+        (b"\x1b[1;6C", "ctrl_shift_right"),
         (b"\x1b[1;5H", "ctrl_home"),
         (b"\x1b[1;5F", "ctrl_end"),
         (b"\x1b[3;5~", "ctrl_delete"),
         (b"\x1b[5;2~", "shift_page_up"),
+        # Super is Command on macOS; bindings spell it ``meta``.
+        (b"\x1b[91;9u", "meta_["),
+        (b"\x1b[93;9u", "meta_]"),
+        (b"\x1b[49;9u", "meta_1"),
+        (b"\x1b[13;9u", "meta_enter"),
     ],
 )
 def test_the_modified_encoding_names_a_key_the_way_its_binding_spells_it(sequence, expected):
@@ -387,6 +449,35 @@ def test_the_decoded_names_are_the_ones_the_editor_waits_for():
 )
 def test_alt_and_shift_on_a_cursor_key_arrive_under_one_name_however_they_are_spelled(sequence, expected):
     """The shell binds ``alt_up`` once; every terminal's spelling has to land on it."""
+    assert [event.key for event in InputDecoder().feed(sequence)] == [expected]
+
+
+@pytest.mark.parametrize(
+    ("sequence", "expected"),
+    [
+        # F1-F4 arrive as SS3 P-S in application mode and as CSI 11-14 ~ elsewhere; F5-F12 only as CSI n ~.
+        (b"\x1bOP", "f1"),
+        (b"\x1bOQ", "f2"),
+        (b"\x1bOR", "f3"),
+        (b"\x1bOS", "f4"),
+        (b"\x1b[11~", "f1"),
+        (b"\x1b[12~", "f2"),
+        (b"\x1b[13~", "f3"),
+        (b"\x1b[14~", "f4"),
+        (b"\x1b[15~", "f5"),
+        (b"\x1b[17~", "f6"),
+        (b"\x1b[18~", "f7"),
+        (b"\x1b[19~", "f8"),
+        (b"\x1b[20~", "f9"),
+        (b"\x1b[21~", "f10"),
+        (b"\x1b[23~", "f11"),
+        (b"\x1b[24~", "f12"),
+        (b"\x1b[1;2P", "shift_f1"),
+        (b"\x1b[15;5~", "ctrl_f5"),
+    ],
+)
+def test_function_keys_arrive_under_one_name_however_the_terminal_spells_them(sequence, expected):
+    """A custom F-key binding is only usable if the bytes a standard terminal sends decode to its name."""
     assert [event.key for event in InputDecoder().feed(sequence)] == [expected]
 
 

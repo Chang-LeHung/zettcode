@@ -45,6 +45,7 @@ from .session import EventCallback, Prompt, RunStream, Session, messages_of
 from .types import (
     CacheMode,
     Delivered,
+    GlobalUsage,
     Image,
     IncomingMessage,
     MentionInfo,
@@ -150,6 +151,7 @@ SETTINGS: tuple[str, ...] = (
     "harness_dir",
     "harness_use",
     "keybinds",
+    "keybinds_unbound",
 )
 
 #: What a client switches off unless it is told otherwise. The terminal application joins the broker that lets
@@ -485,11 +487,16 @@ class Client:
         harness_dir: str | Path = _UNSET,
         harness_use: str = _UNSET,
         keybinds: Mapping[str, str] = _UNSET,
+        keybinds_unbound: frozenset[str] | Sequence[str] = _UNSET,
     ) -> None:
         self._closed = False
         self._work_started_at: float | None = None
         self._stream: RunStream | None = None
         self._side_run: RunStream | None = None
+        #: Compaction points chosen while a run was in progress, one per model: the file was written on the spot,
+        #: and these keep each model's pending point so the live refresh at the run's end lands on that model even
+        #: if another one has since been selected, and several models' edits are all adopted.
+        self._pending_compact: dict[ModelConfig, float] = {}
         self._handles: dict[str, Session] = {}
         self._switching = asyncio.Lock()
         self._messenger: Messenger | None = None
@@ -567,6 +574,8 @@ class Client:
         self._bind_llm()
         #: One reader for the workspace's ledger, so a second look at the usage reads only what changed.
         self._ledger_reader: Any = None
+        #: One reader for the store's global ledger, shared across looks at all workspaces.
+        self._global_ledger_reader: Any = None
 
     # -- process-wide bookkeeping --
     def _bind_llm(self) -> None:
@@ -609,6 +618,7 @@ class Client:
         client._closed = False
         client._stream = None
         client._side_run = None
+        client._pending_compact = {}
         client._handles = {}
         client._switching = asyncio.Lock()
         # The plugin built the line and provides it by name; a client over an agent the front end built has no
@@ -625,6 +635,7 @@ class Client:
         client.sessions = Sessions(client)
         client._bind_llm()
         client._ledger_reader = None
+        client._global_ledger_reader = None
         return client
 
     @property
@@ -769,6 +780,8 @@ class Client:
     def _claim(self, stream: RunStream) -> None:
         if self._stream is not None and self._stream is not stream:
             self._check_free()
+        if self._pending_compact:
+            self._apply_pending_compact()
         self._stream = stream
         self._describe(busy=True)
         self._stream_mark("begin")
@@ -776,8 +789,29 @@ class Client:
     def _release(self, stream: RunStream) -> None:
         if self._stream is stream:
             self._stream = None
+            if self._side_run is None:
+                self._apply_pending_compact()
             self._describe(busy=False)
             self._stream_mark("end")
+
+    @staticmethod
+    def _same_compact_model(entry: ModelConfig, target: ModelConfig) -> bool:
+        """Return whether two model entries name the same model, ignoring their compaction points."""
+        return entry == target or replace(entry, compact_percent=target.compact_percent) == target
+
+    def _apply_pending_compact(self) -> None:
+        """Refresh the live model lists with compaction points chosen during a run, now that no turn is running.
+
+        The file was already written for each model that was in use when its point was chosen. This never writes it
+        again: another model may be in use by now, and a second write through the active model would land on that
+        one. Every pending model is applied, so changing two models during one run keeps both edits live.
+        """
+        pending, self._pending_compact = self._pending_compact, {}
+        for model, percent in pending.items():
+            try:
+                self._agent.apply_pending_compact_percent(model, percent)
+            except Exception:  # noqa: BLE001 - the file was already written; a live refresh must not break teardown
+                pass
 
     def _check_side_free(self) -> None:
         if self._side_run is not None:
@@ -785,11 +819,15 @@ class Client:
 
     def _claim_side(self, stream: RunStream) -> None:
         self._check_side_free()
+        if self._stream is None and self._pending_compact:
+            self._apply_pending_compact()
         self._side_run = stream
 
     def _release_side(self, stream: RunStream) -> None:
         if self._side_run is stream:
             self._side_run = None
+            if self._stream is None:
+                self._apply_pending_compact()
 
     # -- sessions --
     @property
@@ -1229,6 +1267,11 @@ class Client:
         self._work_started_at = work_started_at
         self._describe(busy=self.busy)
 
+    def _describe_switch(self) -> None:
+        """Tell the broker which conversation is current the moment it changes, so mail for the old one is refused."""
+        if self._messenger is not None:
+            self._describe(busy=self.busy)
+
     def _describe(self, *, busy: bool) -> None:
         """Tell the broker what this session is, when there is a connection to tell it."""
         messenger = self._messenger
@@ -1281,8 +1324,10 @@ class Client:
                 if session_id not in self._fresh:
                     raise SessionNotFoundError(f"Cannot open session {session_id!r}: {error}") from error
                 self._agent.use_session(session_id)  # started here and never written: there is nothing to read
+                self._describe_switch()
                 return
             self._agent.install_session(stored)
+            self._describe_switch()
 
     # -- what to run on --
     @property
@@ -1295,10 +1340,16 @@ class Client:
 
         runtime = self._agent.runtime
         active = self._agent.active_model
-        return tuple(
-            model_info(runtime.compaction_model(entry), active=entry is active or entry == active)
-            for entry in self._agent.models
-        )
+        out: list[ModelInfo] = []
+        pending = self._pending_compact
+        for entry in self._agent.models:
+            is_active = entry is active or entry == active
+            for target, percent in pending.items():
+                if self._same_compact_model(entry, target):
+                    entry = replace(entry, compact_percent=percent)
+                    break
+            out.append(model_info(runtime.compaction_model(entry), active=is_active))
+        return tuple(out)
 
     @property
     def model(self) -> ModelInfo:
@@ -1321,7 +1372,13 @@ class Client:
         from .models import model_info
 
         entry = self._agent.active_model
-        return None if entry is None else model_info(self._agent.runtime.compaction_model(entry), active=True)
+        if entry is None:
+            return None
+        for target, percent in self._pending_compact.items():
+            if self._same_compact_model(entry, target):
+                entry = replace(entry, compact_percent=percent)
+                break
+        return model_info(self._agent.runtime.compaction_model(entry), active=True)
 
     @property
     def _compaction_max_tokens(self) -> int:
@@ -1378,6 +1435,34 @@ class Client:
             return (model.shown_name, model.model, model.base_url) == (active.shown_name, active.model, active.base_url)
 
         return tuple((model_info(model, active=is_active(model)), entry) for model, entry in found)
+
+    def _refresh_models(self) -> tuple[ModelInfo, ...]:
+        """Adopt the model list the configuration file currently holds, without writing it.
+
+        Another client or process may have added, edited or removed an entry; a pinned session's client
+        must see those changes before a targeted settings request names one of them.
+
+        Raises:
+            ConfigurationError: The file cannot be read, is not valid, or leaves no model configured.
+        """
+        self._check_open()
+        try:
+            found = self._agent.file_models()
+            models = tuple(model for model, _entry in found)
+            if models or self._agent.runtime.provided_models:
+                self._agent.runtime.replace_models(models)
+                # The file now holds the authoritative thresholds; a deferred live update queued before this read
+                # would put an older one back when the run ends.
+                # Only entries the file holds: a live-only edit (a plugin's model) was never on disk.
+                kept = {(m.shown_name, m.model, m.base_url) for m in models}
+                self._pending_compact = {
+                    model: percent
+                    for model, percent in self._pending_compact.items()
+                    if (model.shown_name, model.model, model.base_url) not in kept
+                }
+        except ValueError as error:
+            raise ConfigurationError(str(error)) from error
+        return self.models
 
     def add_model(self, entry: Mapping[str, object]) -> ModelInfo:
         """Add one model to the file and to this client, and return it. The model in use does not change.
@@ -1465,7 +1550,8 @@ class Client:
         """Summarize the conversation at ``percent`` of the active model's window, from the next request on.
 
         This is the terminal's ``/context`` slider. The running session changes at once; the configuration file is
-        rewritten too, so the point survives a restart.
+        rewritten too, so the point survives a restart. While a run is in progress the file is written now and the
+        live policy changes when that run ends, so the current turn is never compacted at a threshold chosen under it.
 
         Args:
             percent: Share of the window, more than 0 and at most 100.
@@ -1479,10 +1565,19 @@ class Client:
                 a ``compact_percent`` override.
         """
         self._check_open()
+        busy = self._stream is not None or self._side_run is not None
         try:
-            _, unwritten = self._agent.change_compact_percent(percent)
+            model, unwritten = self._agent.change_compact_percent(percent, apply=not busy)
         except ValueError as error:
             raise ConfigurationError(str(error)) from error
+        if busy:
+            for existing in list(self._pending_compact):
+                if self._same_compact_model(existing, model):
+                    del self._pending_compact[existing]
+            self._pending_compact[model] = percent
+            from .models import model_info
+
+            return model_info(model, active=True), unwritten
         return self.model, unwritten
 
     @property
@@ -1853,6 +1948,20 @@ class Client:
         self._check_open()
         return ledger_from(await asyncio.to_thread(self._ledger().read))
 
+    async def global_usage(self) -> GlobalUsage:
+        """Return what every owned workspace under this client's store root has spent, as ``/usage all`` shows it.
+
+        The read runs off the event loop and re-reads only workspaces whose session files changed since the last look.
+        """
+        from .translation import global_ledger_from
+
+        self._check_open()
+        if self._global_ledger_reader is None:
+            from zettcode.engine.storage.ledger import GlobalLedgerReader
+
+            self._global_ledger_reader = GlobalLedgerReader(self.config.store)
+        return global_ledger_from(await asyncio.to_thread(self._global_ledger_reader.read))
+
     async def session_stats(self, session_ids: Sequence[str] | None = None) -> tuple[SessionStatsInfo, ...]:
         """Return the stored totals of some sessions: entries, replies, tokens and the cached share.
 
@@ -2181,6 +2290,7 @@ class Sessions:
         client._check_free()
         session_id = client._agent.new_session()
         client._fresh.add(session_id)
+        client._describe_switch()
         return client._handle(session_id)
 
     async def open(self, session_id: str) -> Session:
@@ -2249,6 +2359,7 @@ class Sessions:
         client._check_open()
         client._check_free()
         client._agent.install_session(stored._engine)
+        client._describe_switch()
         return client._handle(stored.id)
 
     def _stored(self, stored: Any) -> StoredSession:

@@ -23,6 +23,7 @@ from zettcode.sdk.types import (
     ContextReport,
     ContextShare,
     DayTotals,
+    GlobalUsage,
     IncomingMessage,
     MentionInfo,
     Message,
@@ -35,6 +36,7 @@ from zettcode.sdk.types import (
     SessionTotals,
     Totals,
     Usage,
+    WorkspaceTotals,
     WorkspaceUsage,
 )
 
@@ -133,7 +135,8 @@ class FakeSession:
         self._title = title
         return title
 
-    async def name_it(self) -> str | None:
+    async def name_it(self, *, question: str | None = None) -> str | None:
+        del question
         self.named += 1
         self._title = "Named by the model"
         return self._title
@@ -435,7 +438,8 @@ class FakeClient:
         self.effort = name
         return name
 
-    def use_permission(self, name: str) -> str:
+    def use_permission(self, name: str, *, remember: bool = True) -> str:
+        del remember
         name = "full" if name == "auto" else name  # the SDK takes the old name of `full` and answers with the new
         if name not in self.permissions:
             raise ValueError(f"Unknown permission {name!r}")
@@ -537,12 +541,63 @@ class FakeClient:
         return tuple(item for item in found if query.lower() in item.name.lower())[:limit]
 
     async def usage_ledger(self) -> WorkspaceUsage:
-        tokens = Totals(requests=3, input_tokens=1800, output_tokens=180, cache_read_tokens=700)
-        return WorkspaceUsage(
-            sessions=(SessionTotals("session-1", "A conversation", WHEN, WHEN, tokens, ("gpt-5",), entries=4),),
+        tokens = Totals(
+            requests=3,
+            input_tokens=1800,
+            output_tokens=180,
+            cache_read_tokens=700,
+            cache_write_tokens=90,
+            duration_ns=3_000_000_000,
+            reasoning_duration_ns=400_000_000,
+            timed_output_tokens=150,
+            timed_duration_ns=2_000_000_000,
+            ttft_ns_sum=1_000_000_000,
+            ttft_count=3,
+        )
+        day = DayTotals(
+            date(2026, 10, 18),
+            tokens,
             models=(ModelTotals("gpt-5", tokens),),
-            days=(DayTotals(date(2026, 10, 18), tokens),),
+            workspaces=(("/tmp/fake-workspace", tokens),),
+            hours=((12, 1980),),
+        )
+        return WorkspaceUsage(
+            sessions=(
+                SessionTotals(
+                    "session-1",
+                    "A conversation",
+                    WHEN,
+                    WHEN,
+                    tokens,
+                    ("gpt-5",),
+                    entries=4,
+                    workspace="/tmp/fake-workspace",
+                    days=(day,),
+                ),
+            ),
+            models=(ModelTotals("gpt-5", tokens),),
+            days=(day,),
             total=tokens,
+        )
+
+    async def global_usage(self) -> GlobalUsage:
+        usage = await self.usage_ledger()
+        workspace = WorkspaceTotals(
+            workspace="/tmp/fake-workspace",
+            sessions=len(usage.sessions),
+            started=WHEN,
+            updated=WHEN,
+            tokens=usage.total,
+            models=("gpt-5",),
+            model_totals=usage.models,
+            days=usage.days,
+        )
+        return GlobalUsage(
+            workspaces=(workspace,),
+            sessions=usage.sessions,
+            models=usage.models,
+            days=usage.days,
+            total=usage.total,
         )
 
     async def session_stats(self, session_ids: Sequence[str] | None = None) -> tuple[SessionStatsInfo, ...]:

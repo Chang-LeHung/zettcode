@@ -48,6 +48,27 @@ async def test_the_workspace_ledger_is_read_back_from_the_stored_conversations(t
     assert ledger.models[0].tokens.requests == 2
     assert len(ledger.days) >= 1
     assert sum(day.tokens.requests for day in ledger.days) == 3
+    assert all(session.days for session in ledger.sessions)
+
+
+async def test_the_global_ledger_sums_every_owned_workspace(tmp_path: Path):
+    root = tmp_path / "store"
+    alpha = tmp_path / "alpha"
+    beta = tmp_path / "beta"
+    alpha.mkdir()
+    beta.mkdir()
+    await spent(SessionStore(root, alpha), "a", "r1", "big", usage(1000, 100, cache=500))
+    await spent(SessionStore(root, beta), "b", "r2", "small", usage(300, 30))
+    client = Client(alpha, models=[MODEL], store=root)
+    try:
+        global_usage = await client.global_usage()
+    finally:
+        await client.aclose()
+
+    assert global_usage.total == Totals(requests=2, input_tokens=1300, output_tokens=130, cache_read_tokens=500)
+    assert {entry.workspace for entry in global_usage.workspaces} == {str(alpha.resolve()), str(beta.resolve())}
+    assert all(entry.days for entry in global_usage.workspaces)
+    assert sum(len(entry.days) for entry in global_usage.workspaces) >= 2
 
 
 async def test_a_workspace_that_never_ran_anything_has_an_empty_ledger(tmp_path: Path):

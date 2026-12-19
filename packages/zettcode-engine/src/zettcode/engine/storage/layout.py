@@ -99,6 +99,31 @@ def read_workspace_owner(folder: Path) -> str | None:
         return None
 
 
+def legacy_folder_owner(folder: Path) -> str | None:
+    """Return the path an old base64-named folder stands for, or ``None`` when its name is not one.
+
+    A workspace whose readable name is taken by another path is stored under its base64 key, and no note is
+    written there (see :func:`claim_workspace`), so the name is the only record of whose it is. The name is
+    taken as a key only when it decodes to an absolute path that encodes back to exactly the same name; a
+    folder with any other name (a hand-made one, a truncated key whose path cannot be recovered) is nobody's.
+    """
+    name = folder.name
+    try:
+        text = base64.urlsafe_b64decode(name + "=" * (-len(name) % 4)).decode("utf-8")
+    except (ValueError, UnicodeError):
+        return None
+    if not text or not os.path.isabs(text):
+        return None
+    if base64.urlsafe_b64encode(text.encode()).decode().rstrip("=") != name:
+        return None
+    return text
+
+
+def workspace_owner(folder: Path) -> str | None:
+    """Return the path a workspace folder holds the sessions of: its note, or else its base64 name's path."""
+    return read_workspace_owner(folder) or legacy_folder_owner(folder)
+
+
 def _is_ours(folder: Path, path: Path) -> bool:
     """Say whether a folder under the readable name may hold this workspace's sessions.
 

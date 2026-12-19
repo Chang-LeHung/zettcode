@@ -337,6 +337,9 @@ async def test_the_terminal_client_binds_the_context_page_writer(agent):
     name, reason = service.set_compact_percent(60)
     assert name == "Fast"
     assert tomllib.loads(path.read_text(encoding="utf-8"))["models"][0]["compact_percent"] == 60, reason
+    after = await service.snapshot(shell.session_id)
+    assert after.compact_percent == 60
+    assert after.compaction_max_tokens == round(after.context_window * 0.6)
 
 
 def test_a_provided_model_keeps_the_share_for_the_run_and_says_that(agent):

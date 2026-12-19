@@ -445,6 +445,7 @@ class NativeServerDriver(SessionDriver):
         self._running = False
         self._cancelled = False
         self._closing = False
+        self._opened = False
 
     @property
     def session_id(self) -> str | None:
@@ -492,12 +493,31 @@ class NativeServerDriver(SessionDriver):
             self._bound_worker = None
             self._synced_settings = None
         if self._session_id is None:
-            created = await worker.new_session()
-            if self._cancelled or self._closing:
-                raise asyncio.CancelledError
+            created = await worker.new_session(pin=True)
             self._session_id = created
             self._bound_worker = worker
+            self._opened = True
+            if self._cancelled or self._closing:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(worker.close_session(created), timeout=1.0)
+                self._session_id = None
+                self._bound_worker = None
+                self._opened = False
+                self._synced_settings = None
+                raise asyncio.CancelledError
             self.sink.on_session_bound(self.session_key, created)
+        elif self._persisted:
+            # Reuse the worker's current slot/client for an existing session so its runtime
+            # (including MCP servers and tool caches) survives between turns instead of being
+            # rebuilt as an ephemeral aside slot on every prompt. Pin atomically so another
+            # open cannot reuse or tidy the slot before this driver records it.
+            await worker.open_session(self._session_id, pin=True)
+            self._opened = True
+            if self._cancelled or self._closing:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(worker.close_session(self._session_id), timeout=1.0)
+                self._opened = False
+                raise asyncio.CancelledError
         try:
             await self._sync_session_settings(worker, self._session_id)
         except StdioServerError as error:
@@ -597,8 +617,9 @@ class NativeServerDriver(SessionDriver):
                     completed = True
                     raw_usage = payload.get("usage")
                     if isinstance(raw_usage, dict):
+                        # The result's usage is this turn's alone, for the turn footer. The sink's usage is the
+                        # session's running total, which the `usage_updated` events already carry.
                         turn_usage = _usage_from_dict(raw_usage)
-                        self.sink.on_usage(self.session_key, turn_usage)
                     tools = payload.get("tools")
                     if isinstance(tools, list):
                         result_tools = len(tools)
@@ -718,16 +739,39 @@ class NativeServerDriver(SessionDriver):
     async def close(self) -> None:
         self._closing = True
         self._cancelled = True
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + 1.5
         if self._running:
             with contextlib.suppress(Exception):
-                await asyncio.wait_for(self.cancel(), timeout=1.5)
+                await asyncio.wait_for(self.cancel(), timeout=min(1.0, max(0.0, deadline - loop.time())))
         sid = self._session_id
         worker = self._worker or self.pool.get(self.workspace)
-        if sid is not None and worker is not None and worker.usable:
+        if sid is not None and worker is not None and worker.usable and self._opened:
             close_fn = getattr(worker, "close_session", None)
             if callable(close_fn):
-                with contextlib.suppress(Exception):
-                    await asyncio.wait_for(close_fn(sid), timeout=1.5)
+                closed = False
+                pause = 0.05
+                while True:
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        break
+                    try:
+                        closed = await asyncio.wait_for(close_fn(sid), timeout=min(1.0, remaining))
+                    except Exception:
+                        break
+                    if closed:
+                        break
+                    pause = min(pause, max(0.0, deadline - loop.time()))
+                    if pause <= 0:
+                        break
+                    await asyncio.sleep(pause)
+                    pause = min(pause * 1.5, 0.25)
+                if not closed:
+                    unpin_fn = getattr(worker, "unpin_session", None)
+                    if callable(unpin_fn):
+                        with contextlib.suppress(Exception):
+                            await asyncio.wait_for(unpin_fn(sid), timeout=0.5)
+                    logger.warning("driver.close_incomplete", extra={"session": sid})
 
 
 def draw_external_event(

@@ -152,6 +152,10 @@ class Overlay(Widget):
         for slot in self.slots:
             slot.widget.render(canvas)
 
+    def interrupt(self) -> bool:
+        """Let a child that handles Ctrl-C stop what it is doing before the page closes."""
+        return any(slot.widget.interrupt() for slot in self.slots)
+
 
 def centered(widget: Widget, *, horizontal: str = "center", vertical: str = "center") -> Overlay:
     """Wrap one widget in a full-rect overlay anchored at the given edges.

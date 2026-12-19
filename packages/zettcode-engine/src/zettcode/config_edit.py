@@ -402,6 +402,34 @@ def set_keybind(text: str, action: str, key: str, *, where: Path) -> str:
     return _set_key(text, "keybinds", action, toml_string(key), key, where=where, command="/keybinds")
 
 
+def remove_keybind(text: str, action: str, *, where: Path) -> str:
+    """Return ``text`` without ``[keybinds] <action>``, touching nothing else."""
+    before = _parse(text, where)
+    table = before.get("keybinds")
+    if not isinstance(table, dict) or action not in table:
+        return text
+    lines = text.split("\n")
+    header_pattern = re.compile(r"^\s*\[\s*keybinds\s*\]\s*(#.*)?$")
+    key_pattern = re.compile(rf"^\s*{re.escape(action)}\s*=")
+    header = next((index for index, item in enumerate(lines) if header_pattern.match(item)), None)
+    if header is None:
+        raise ConfigEditError(f"{where} writes [keybinds] in a way /keybinds cannot edit safely; edit the file by hand")
+    end = next((i for i in range(header + 1, len(lines)) if _HEADER.match(lines[i])), len(lines))
+    existing = next((i for i in range(header + 1, end) if key_pattern.match(lines[i])), None)
+    if existing is None:
+        return text
+    result = "\n".join([*lines[:existing], *lines[existing + 1 :]])
+    after = _parse(result, where)
+    expected_table = {name: item for name, item in table.items() if name != action}
+    others_before = {name: item for name, item in before.items() if name != "keybinds"}
+    others_after = {name: item for name, item in after.items() if name != "keybinds"}
+    if after.get("keybinds", {}) != expected_table or others_before != others_after:
+        raise ConfigEditError(
+            f"the edit would have changed something other than keybinds.{action}; nothing was written"
+        )
+    return result
+
+
 def set_pet_position(text: str, across: float, down: float, *, where: Path) -> str:
     """Return ``text`` with ``[ui] pet_position`` set to where the pet was left, touching nothing else.
 

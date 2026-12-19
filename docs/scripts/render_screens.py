@@ -150,12 +150,23 @@ REPLIES = (
 
 def tally(replies: tuple[Reply, ...] | list[Reply]) -> Totals:
     """Add some replies into one tally: the one place the page's arithmetic is written down."""
+    timed_output = sum(reply.output for reply in replies)
+    timed_duration = sum(round(reply.output * 18_000_000) for reply in replies)
+    ttft_count = len(replies)
+    ttft_sum = ttft_count * 350_000_000
     return Totals(
         requests=sum(reply.requests for reply in replies),
         input_tokens=sum(reply.input for reply in replies),
         output_tokens=sum(reply.output for reply in replies),
         cache_read_tokens=sum(reply.cached for reply in replies),
         reasoning_tokens=sum(reply.reasoning for reply in replies),
+        cache_write_tokens=sum(reply.input // 20 for reply in replies),
+        duration_ns=timed_duration + ttft_sum,
+        reasoning_duration_ns=sum(reply.reasoning * 5_000_000 for reply in replies),
+        timed_output_tokens=timed_output,
+        timed_duration_ns=timed_duration,
+        ttft_ns_sum=ttft_sum,
+        ttft_count=ttft_count,
     )
 
 
@@ -163,6 +174,31 @@ def moment(reply: Reply) -> datetime:
     """Return when a reply was written, with no time zone, so the clock the page shows is this clock everywhere."""
     day = TODAY - timedelta(days=reply.day)
     return datetime(day.year, day.month, day.day, reply.hour, 0)
+
+
+def _day_totals(rows: Sequence[Reply], *, with_workspaces: bool = False) -> tuple[DayTotals, ...]:
+    """Group sample replies into days, with the model, workspace and hour breakdowns the page draws."""
+    out: list[DayTotals] = []
+    for offset in sorted({reply.day for reply in rows}):
+        on_day = [reply for reply in rows if reply.day == offset]
+        tokens = tally(on_day)
+        models = tuple(
+            ModelTotals(name, tally([reply for reply in on_day if reply.model == name]))
+            for name in sorted({reply.model for reply in on_day})
+        )
+        hours: dict[int, int] = {}
+        for reply in on_day:
+            hours[reply.hour] = hours.get(reply.hour, 0) + reply.input + reply.output
+        out.append(
+            DayTotals(
+                TODAY - timedelta(days=offset),
+                tokens,
+                models=models,
+                workspaces=((WORKSPACE, tokens),) if with_workspaces else (),
+                hours=tuple(sorted(hours.items())),
+            )
+        )
+    return tuple(out)
 
 
 def sample_ledger() -> WorkspaceUsage:
@@ -178,17 +214,16 @@ def sample_ledger() -> WorkspaceUsage:
                 updated=max(moment(reply) for reply in rows),
                 tokens=tally(rows),
                 models=tuple(sorted({reply.model for reply in rows})),
+                days=_day_totals(rows),
             )
         )
     sessions.sort(key=lambda row: row.updated, reverse=True)
     models = tuple(
         ModelTotals(name, tally([r for r in REPLIES if r.model == name])) for name in sorted({r.model for r in REPLIES})
     )
-    days = tuple(
-        DayTotals(TODAY - timedelta(days=offset), tally([r for r in REPLIES if r.day == offset]))
-        for offset in sorted({r.day for r in REPLIES})
+    return WorkspaceUsage(
+        sessions=tuple(sessions), models=models, days=_day_totals(REPLIES, with_workspaces=True), total=tally(REPLIES)
     )
-    return WorkspaceUsage(sessions=tuple(sessions), models=models, days=days, total=tally(REPLIES))
 
 
 # -- the context report ------------------------------------------------------------------------------------------
@@ -292,7 +327,7 @@ def full_screen(widget_factory: Callable[[], object], width: int, height: int) -
 
 
 #: Rows each page takes, which is as many as its content and footer need: a taller terminal only adds blank lines.
-USAGE_ROWS = {"Models": 17, "Sessions": 13, "Calendar": 20}
+USAGE_ROWS = {"Models": 28, "Sessions": 14, "Calendar": 21}
 CONTEXT_ROWS = 30
 
 

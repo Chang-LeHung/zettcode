@@ -6,10 +6,12 @@ import asyncio
 import os
 import sys
 import time
+from types import SimpleNamespace
 
 import pytest
 from zett_agent.agent import AgentRunConfig
 from zett_agent.extensions.compaction import CompactedMessage
+from zett_agent.extensions.events import CompactionEvent
 from zett_agent.messages import (
     AssistantMessage,
     ImageContent,
@@ -507,6 +509,48 @@ async def test_the_extension_remembers_the_last_request_per_session():
     assert extension.assembled("s-1") == (second.messages, second.tools)
     assert extension.report("s-2", window=100, tokenizer=_counting_tokenizer()) is not None
     assert extension.report("missing", window=100, tokenizer=_counting_tokenizer()) is None
+
+
+async def test_a_compaction_event_replaces_the_remembered_request_with_the_compacted_messages():
+    extension = ContextExtension()
+    tools = (ToolDefinition(name="read", description="read a file", parameters={"type": "object"}),)
+    context = _Context("s-1")
+    await extension.before_model(
+        context,
+        _request(
+            (
+                SystemMessage(content="You are ZettCode."),
+                UserMessage(content="old question " * 20),
+                AssistantMessage(content="old answer " * 20),
+            ),
+            tools=tools,
+        ),
+    )
+    context.state = SimpleNamespace(
+        messages=[
+            SystemMessage(content="You are ZettCode."),
+            CompactedMessage(content="[Conversation checkpoint] summary"),
+            UserMessage(content="recent question"),
+        ]
+    )
+
+    await extension.on_event(
+        context,
+        CompactionEvent(compressed_from=1, compressed_to=2, kept_from=3, kept_to=3, summary="summary"),
+    )
+
+    assembled = extension.assembled("s-1")
+    assert assembled is not None
+    assert [message.content for message in assembled[0]] == [
+        "You are ZettCode.",
+        "[Conversation checkpoint] summary",
+        "recent question",
+    ]
+    assert assembled[1] == tools, "the tool schemas of the last request are still the ones offered"
+    report = extension.report("s-1", window=100_000, tokenizer=_counting_tokenizer())
+    assert report is not None
+    shares = {share.name: share.items for share in report.shares}
+    assert shares["Compaction summary"] == 1 and shares.get("Assistant messages", 0) == 0
 
 
 # -- a restored session's request is built when it is asked for ------------------

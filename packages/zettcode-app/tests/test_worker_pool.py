@@ -16,7 +16,7 @@ from zettcode.app.agent.session_driver import (
     PendingQuestion,
     SessionSink,
 )
-from zettcode.app.agent.worker_pool import StdioTransport, WorkspaceWorkerPool
+from zettcode.app.agent.worker_pool import StdioServerError, StdioTransport, WorkspaceWorkerPool
 from zettcode.plugin_api.state import TurnContext
 from zettcode.sdk.types import Usage
 
@@ -389,7 +389,7 @@ async def test_native_server_driver_ignores_subagent_usage_updates(tmp_path: Pat
                         "params": {
                             "id": req_id,
                             "event": "result",
-                            "data": {"text": "done", "session_id": "main-1", "usage": {"input_tokens": 42}},
+                            "data": {"text": "done", "session_id": "main-1", "usage": {"input_tokens": 7}},
                         },
                     },
                 ]
@@ -406,8 +406,9 @@ async def test_native_server_driver_ignores_subagent_usage_updates(tmp_path: Pat
     transcript = Transcript()
     driver = NativeServerDriver("k1", tmp_path, transcript, pool, sink)
     await driver.send_prompt("hello")
-    assert [u.input_tokens for u in seen_usage] == [42, 42]
-    assert transcript.entries[-1].parts == ("Processed for 1s", "↑42")
+    # The result's per-turn usage feeds the footer only; it must not replace the session's running total.
+    assert [u.input_tokens for u in seen_usage] == [42]
+    assert transcript.entries[-1].parts == ("Processed for 1s", "↑7")
     await pool.close_all()
 
 
@@ -863,4 +864,213 @@ async def test_worker_pool_on_worker_started_fires_on_cold_start_and_respawn_and
     assert second_worker is not first_worker
     assert len(started_workers) == 2 and started_workers[1][1] is second_worker
 
+    await pool.close_all()
+
+
+async def test_driver_close_retries_close_session_until_the_slot_is_released(tmp_path: Path):
+    """A close right after cancel may find the slot still busy; close retries until it is released."""
+    close_calls = 0
+
+    async def handle(req_id: int, params: dict[str, Any]) -> list[dict[str, Any]]:
+        nonlocal close_calls
+        if params["method"] == "POST" and params["path"].endswith("/close"):
+            close_calls += 1
+            return [
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"status": 200, "body": {"closed": close_calls >= 2}},
+                }
+            ]
+        return [{"jsonrpc": "2.0", "id": req_id, "result": {"status": 200, "body": {}}}]
+
+    pool = WorkspaceWorkerPool(transport_factory=lambda _ws, _cfg: _FakeStdioTransport(handle))
+    await pool.acquire(tmp_path)
+    driver = NativeServerDriver(
+        "native:s-retry",
+        tmp_path,
+        Transcript(),
+        pool,
+        _RecordingSink(),
+        session_id="s-retry",
+    )
+    await driver._ensure_worker_and_session()
+    await driver.close()
+    assert close_calls == 2
+    await pool.close_all()
+
+
+async def test_driver_close_retries_until_a_delayed_release_within_the_budget(tmp_path: Path):
+    """A slot released after more than the old 200ms retry window is still closed within the deadline."""
+    loop = asyncio.get_running_loop()
+    started = loop.time()
+    close_calls = 0
+
+    async def handle(req_id: int, params: dict[str, Any]) -> list[dict[str, Any]]:
+        nonlocal close_calls
+        if params["method"] == "POST" and params["path"].endswith("/close"):
+            close_calls += 1
+            closed = loop.time() - started >= 0.3
+            return [
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"status": 200, "body": {"closed": closed}},
+                }
+            ]
+        return [{"jsonrpc": "2.0", "id": req_id, "result": {"status": 200, "body": {}}}]
+
+    pool = WorkspaceWorkerPool(transport_factory=lambda _ws, _cfg: _FakeStdioTransport(handle))
+    driver = NativeServerDriver(
+        "native:s-delayed",
+        tmp_path,
+        Transcript(),
+        pool,
+        _RecordingSink(),
+        session_id="s-delayed",
+    )
+    await driver._ensure_worker_and_session()
+    await driver.close()
+    assert close_calls >= 2 and loop.time() - started >= 0.3
+    await pool.close_all()
+
+
+async def test_driver_close_releases_a_session_opened_before_settings_failed(tmp_path: Path):
+    """Opening the slot marks the driver opened even when settings sync then raises."""
+    calls: list[tuple[str, str]] = []
+
+    async def handle(req_id: int, params: dict[str, Any]) -> list[dict[str, Any]]:
+        method, path = params["method"], params["path"]
+        calls.append((method, path))
+        if path == "/sessions/s-open/open":
+            return [{"jsonrpc": "2.0", "id": req_id, "result": {"status": 200, "body": {"id": "s-open"}}}]
+        if path.startswith("/settings"):
+            return [
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {"status": 500, "body": {"error": "internal", "message": "boom"}},
+                }
+            ]
+        if path.endswith("/close"):
+            return [{"jsonrpc": "2.0", "id": req_id, "result": {"status": 200, "body": {"closed": True}}}]
+        return [{"jsonrpc": "2.0", "id": req_id, "result": {"status": 200, "body": {}}}]
+
+    pool = WorkspaceWorkerPool(transport_factory=lambda _ws, _cfg: _FakeStdioTransport(handle))
+    driver = NativeServerDriver(
+        "native:s-open",
+        tmp_path,
+        Transcript(),
+        pool,
+        _RecordingSink(),
+        session_id="s-open",
+        approvals_mode=None,
+    )
+    with pytest.raises(StdioServerError):
+        await driver._ensure_worker_and_session()
+    await driver.close()
+
+    assert ("POST", "/sessions/s-open/close") in calls
+    await pool.close_all()
+
+
+async def test_driver_opens_existing_session_on_worker_before_prompting(tmp_path: Path):
+    """An existing secondary session reuses the worker's current client instead of a fresh aside slot."""
+    calls: list[tuple[str, str, object]] = []
+
+    async def handle(req_id: int, params: dict[str, Any]) -> list[dict[str, Any]]:
+        calls.append((params["method"], params["path"], params.get("body")))
+        if params["path"] == "/sessions/s-existing/open":
+            return [{"jsonrpc": "2.0", "id": req_id, "result": {"status": 200, "body": {"id": "s-existing"}}}]
+        return [{"jsonrpc": "2.0", "id": req_id, "result": {"status": 200, "body": {}}}]
+
+    pool = WorkspaceWorkerPool(transport_factory=lambda _ws, _cfg: _FakeStdioTransport(handle))
+    driver = NativeServerDriver(
+        "native:s-existing",
+        tmp_path,
+        Transcript(),
+        pool,
+        _RecordingSink(),
+        session_id="s-existing",
+    )
+    _worker, sid = await driver._ensure_worker_and_session()
+    assert sid == "s-existing"
+    assert ("POST", "/sessions/s-existing/open", {"pin": True}) in calls
+    assert all(path != "/sessions" for _method, path, _body in calls)
+    await pool.close_all()
+
+
+async def test_driver_close_racing_new_session_releases_the_created_slot(tmp_path: Path):
+    """Cancel/close while POST /sessions is in flight must still close the session it creates."""
+    created = asyncio.Event()
+    release = asyncio.Event()
+    calls: list[tuple[str, str]] = []
+
+    async def handle(req_id: int, params: dict[str, Any]) -> list[dict[str, Any]]:
+        method, path = params["method"], params["path"]
+        calls.append((method, path))
+        if method == "POST" and path == "/sessions":
+            created.set()
+            await release.wait()
+            return [{"jsonrpc": "2.0", "id": req_id, "result": {"status": 201, "body": {"id": "late-1"}}}]
+        if path.endswith("/close"):
+            return [{"jsonrpc": "2.0", "id": req_id, "result": {"status": 200, "body": {"closed": True}}}]
+        return [{"jsonrpc": "2.0", "id": req_id, "result": {"status": 200, "body": {}}}]
+
+    pool = WorkspaceWorkerPool(transport_factory=lambda _ws, _cfg: _FakeStdioTransport(handle))
+    driver = NativeServerDriver("native:s-race", tmp_path, Transcript(), pool, _RecordingSink())
+    task = asyncio.create_task(driver._ensure_worker_and_session())
+    await created.wait()
+    await driver.close()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    assert ("POST", "/sessions/late-1/close") in calls
+    await pool.close_all()
+
+
+async def test_driver_cancel_during_new_session_lets_a_later_prompt_create_a_fresh_session(tmp_path: Path):
+    """A cancel while POST /sessions is in flight resets the draft driver so the next prompt works."""
+    created = asyncio.Event()
+    release = asyncio.Event()
+    created_ids: list[str] = []
+    prompts: list[str] = []
+
+    async def handle(req_id: int, params: dict[str, Any]) -> list[dict[str, Any]]:
+        method, path = params["method"], params["path"]
+        if method == "POST" and path == "/sessions":
+            session_id = f"fresh-{len(created_ids) + 1}"
+            created_ids.append(session_id)
+            if len(created_ids) == 1:
+                created.set()
+                await release.wait()
+            return [{"jsonrpc": "2.0", "id": req_id, "result": {"status": 201, "body": {"id": session_id}}}]
+        if path == "/prompts":
+            prompts.append(str((params.get("body") or {}).get("session_id")))
+            return [
+                {
+                    "jsonrpc": "2.0",
+                    "method": "event",
+                    "params": {"id": req_id, "event": "result", "data": {"text": "ok"}},
+                },
+                {"jsonrpc": "2.0", "id": req_id, "result": {"status": 200}},
+            ]
+        if path.endswith("/close"):
+            return [{"jsonrpc": "2.0", "id": req_id, "result": {"status": 200, "body": {"closed": True}}}]
+        return [{"jsonrpc": "2.0", "id": req_id, "result": {"status": 200, "body": {}}}]
+
+    pool = WorkspaceWorkerPool(transport_factory=lambda _ws, _cfg: _FakeStdioTransport(handle))
+    driver = NativeServerDriver("native:s-fresh", tmp_path, Transcript(), pool, _RecordingSink())
+    first = asyncio.create_task(driver.send_prompt("first"))
+    await created.wait()
+    await driver.cancel()
+    release.set()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    assert driver.session_id is None
+
+    await driver.send_prompt("second")
+    assert created_ids == ["fresh-1", "fresh-2"]
+    assert prompts == ["fresh-2"]
     await pool.close_all()

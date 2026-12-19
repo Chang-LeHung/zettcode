@@ -43,7 +43,13 @@ async def _request(
     params: dict[str, Any],
     emit: Emit,
     disconnect: asyncio.Event | None = None,
+    answered: set[Id] | None = None,
 ) -> None:
+    def reply(payload: dict[str, Any]) -> None:
+        if answered is not None:
+            answered.add(id_)
+        emit(payload)
+
     method, target = params.get("method"), params.get("path")
     if (
         not isinstance(method, str)
@@ -55,12 +61,12 @@ async def _request(
         or not target.isascii()
         or any(ord(char) <= 32 or ord(char) == 127 for char in target)
     ):
-        emit(_error(id_, -32602, "Expected a request method and an origin-relative path"))
+        reply(_error(id_, -32602, "Expected a request method and an origin-relative path"))
         return
     try:
         body = json.dumps(params["body"], allow_nan=False).encode("ascii") if "body" in params else b""
     except (ValueError, RecursionError):
-        emit(_error(id_, -32602, "Request body is not valid JSON"))
+        reply(_error(id_, -32602, "Request body is not valid JSON"))
         return
     path, _, query = target.partition("?")
     headers = [(b"host", b"localhost")]
@@ -124,11 +130,11 @@ async def _request(
         else:
             result["body"] = buffer.decode("utf-8")
         replied = True
-        emit({**_RPC, "id": id_, "result": result})
+        reply({**_RPC, "id": id_, "result": result})
     except asyncio.CancelledError:
         if not replied and disconnect.is_set():
             try:
-                emit(_error(id_, -32002, "Request cancelled"))
+                reply(_error(id_, -32002, "Request cancelled"))
             except OSError:
                 pass
         raise
@@ -136,23 +142,28 @@ async def _request(
         raise  # A closed protocol pipe ends the connection, not just this request.
     except Exception:  # noqa: BLE001 - never let a transport failure escape as protocol output
         _LOG.exception("stdio request failed")
-        emit(_error(id_, -32603, "Internal transport error"))
+        reply(_error(id_, -32603, "Internal transport error"))
 
 
 async def serve(app: ASGIApp, readline: Callable[[], Awaitable[bytes]], emit: Emit) -> None:
     """Serve one connection. The caller owns the app lifespan and the streams."""
     pending: dict[Id, asyncio.Task[None]] = {}
     disconnects: dict[Id, asyncio.Event] = {}
+    answered: set[Id] = set()
+    eof_finishing = False
     gone = asyncio.Event()
 
     async def dispatch(id_: Id, params: dict[str, Any], disconnect: asyncio.Event) -> None:
+        nonlocal eof_finishing
         try:
-            await _request(app, id_, params, emit, disconnect)
+            await _request(app, id_, params, emit, disconnect, answered)
         except OSError:
             gone.set()
         finally:
             pending.pop(id_, None)
             disconnects.pop(id_, None)
+            if not eof_finishing:
+                answered.discard(id_)
 
     async def read_requests() -> None:
         while line := await readline():
@@ -200,6 +211,7 @@ async def serve(app: ASGIApp, readline: Callable[[], Awaitable[bytes]], emit: Em
             else:
                 disconnect = asyncio.Event()
                 disconnects[id_] = disconnect
+                answered.discard(id_)
                 pending[id_] = asyncio.create_task(dispatch(id_, params, disconnect))
                 # Give a request a chance to start even when input is already buffered.
                 await asyncio.sleep(0)
@@ -216,16 +228,20 @@ async def serve(app: ASGIApp, readline: Callable[[], Awaitable[bytes]], emit: Em
     finally:
         reader.cancel()
         closed.cancel()
+        eof_finishing = True
         remaining = tuple(pending.items())
         for _, task in remaining:
             task.cancel()
         await asyncio.gather(reader, closed, *(task for _, task in remaining), return_exceptions=True)
     if input_closed:
         for id_, _ in remaining:
+            if id_ in answered:
+                continue
             try:
                 emit(_error(id_, -32001, "Connection ended before the request finished"))
             except OSError:
                 break
+    answered.clear()
 
 
 @contextmanager

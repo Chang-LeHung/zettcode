@@ -357,6 +357,8 @@ class FakeConfig:
     update_enabled: bool = True
     update_file: Path = Path("/tmp/zettcode-update.json")
     themes_dir: Path = Path("/tmp/zettcode-no-themes")
+    keybinds: dict[str, str] = field(default_factory=dict)
+    keybinds_unbound: frozenset[str] = frozenset()
 
     def skill_search_roots(self) -> tuple[Path, ...]:
         """Return no roots: the fake runs without a skills directory."""
@@ -3751,14 +3753,14 @@ async def test_the_page_is_left_to_the_terminal_and_only_surfaces_are_painted():
         backgrounds = {cell.style.background for row in canvas.cells for cell in row}
 
         assert theme.background is None
-        assert backgrounds == {None, theme.surface_alt}
+        assert backgrounds == {None, theme.surface_alt, theme.surface}
 
         # A theme file may name a page, and then it is painted everywhere.
         app.app.theme = replace(theme, background="#123456")
         harness.render()
         painted = {cell.style.background for row in app.app.render().cells for cell in row}
 
-        assert painted == {"#123456", theme.surface_alt}
+        assert painted == {"#123456", theme.surface_alt, theme.surface}
 
 
 async def test_app_slash_commands_change_theme_sessions_and_exit():
@@ -7252,7 +7254,8 @@ async def test_the_first_reply_names_the_session_in_the_background():
     harness = _harness(app)
     calls: list[str] = []
 
-    async def fake_title(session_id: str) -> str | None:
+    async def fake_title(session_id: str, *, question: str | None = None) -> str | None:
+        del question
         calls.append(session_id)
         return "Fix the parser crash"
 
@@ -7269,6 +7272,62 @@ async def test_the_first_reply_names_the_session_in_the_background():
     assert "Fix the parser crash" in app._header_left().text
     assert "session-0001" not in app._header_left().text
     assert app.app.title() == "◈ zettcode · Fix the parser crash"
+
+
+async def test_the_first_user_message_names_the_session_before_the_reply_finishes():
+    app = build_app(hold=True)
+    harness = _harness(app)
+    calls: list[tuple[str, str | None]] = []
+    entered = asyncio.Event()
+
+    async def fake_title(session_id: str, *, question: str | None = None) -> str | None:
+        calls.append((session_id, question))
+        entered.set()
+        return "Fix the parser crash"
+
+    app.agent.title_session = fake_title
+    harness.write("please fix the parser")
+    harness.press("enter")
+    await asyncio.wait_for(entered.wait(), 1.0)
+
+    assert calls == [("session-0001", "please fix the parser")]
+    assert not app.task.done(), "the title starts while the assistant's reply is still pending"
+
+    app.agent.runtime.client.released.set()
+    await asyncio.wait_for(app.task, 2.0)
+    assert app._title_task is not None
+    await asyncio.wait_for(app._title_task, 2.0)
+    assert "Fix the parser crash" in app._header_left().text
+
+
+async def test_a_slow_title_for_one_session_does_not_block_naming_the_next():
+    app = build_app()
+    calls: list[tuple[str, str | None]] = []
+    entered_a = asyncio.Event()
+    release_a = asyncio.Event()
+
+    async def fake_title(session_id: str, *, question: str | None = None) -> str | None:
+        calls.append((session_id, question))
+        if session_id == "session-0001":
+            entered_a.set()
+            await release_a.wait()
+        return f"Title {session_id[-4:]}"
+
+    app.agent.title_session = fake_title
+    app._title_session_later("session-0001", question="first")
+    await asyncio.wait_for(entered_a.wait(), 1.0)
+
+    app.client.sessions.new()
+    assert app.client.session.id == "session-0002"
+    app._title_session_later("session-0002", question="second")
+    for _ in range(50):
+        if len(calls) >= 2:
+            break
+        await asyncio.sleep(0.01)
+
+    assert calls == [("session-0001", "first"), ("session-0002", "second")]
+    release_a.set()
+    await app._stop_title_task()
 
 
 async def test_an_unnamed_session_reads_as_a_new_session(tmp_path):
@@ -10764,13 +10823,16 @@ async def test_status_shortcuts_rotate_without_continuous_frames_and_stop_on_clo
         assert bottom.endswith(expected)
         assert (
             sum(key in bottom for key in ("PgUp/PgDn", "Shift+Tab", "Ctrl+\\", "Ctrl+O", "Ctrl+L", "Ctrl+D", "+↑/↓"))
-            == 1
+            <= 1
         )
         assert "Ctrl+T" not in bottom
 
     try:
         for expected in (
             "PgUp/PgDn scroll",
+            "Ctrl+Shift+←/→ prev/next",
+            "Ctrl+X k switch",
+            "Ctrl+X n new",
             "Shift+Tab sidebar",
             "Ctrl+\\ toggle",
             "Ctrl+O fold tools",
@@ -10784,6 +10846,9 @@ async def test_status_shortcuts_rotate_without_continuous_frames_and_stop_on_clo
 
         harness.write("draft")
         for expected in (
+            "Ctrl+Shift+←/→ prev/next",
+            "Ctrl+X k switch",
+            "Ctrl+X n new",
             "Shift+Tab sidebar",
             "Ctrl+\\ toggle",
             "Ctrl+O fold tools",
@@ -12804,6 +12869,92 @@ async def test_harness_browsing_during_a_reply_does_not_queue_a_switch(tmp_path)
     assert choices.target(current).directory == target
     assert app.app.screens.top.name == "main"
     choices.release_all_locks()
+
+
+async def test_a_primary_resume_completing_while_a_secondary_is_visible_stays_on_primary(tmp_path):
+    """A resume started on the primary must not replace the rows of a secondary switched to meanwhile."""
+    from zettcode.app.agent.workbench import TuiSessionState
+
+    app = await _seeded_app(tmp_path, turns=2)
+    app._workspaces_file = tmp_path / "workspaces.json"
+    wb = app._ensure_workbench()
+    sec = TuiSessionState(
+        key="native:secondary",
+        workspace=app.client.workspace.resolve(),
+        runtime_kind="native",
+        session_id="secondary-1",
+        title="Secondary",
+    )
+    sec.transcript.notice("secondary sentinel")
+    wb.add_session(sec)
+    app._switch_active_view(sec)
+
+    await app.resume_session("previous")
+
+    assert app.transcript is sec.transcript
+    assert any("secondary sentinel" in getattr(entry, "text", "") for entry in sec.transcript.entries)
+    assert app._primary_transcript is not sec.transcript
+    assert any("answer 1" in getattr(entry, "text", "") for entry in app._primary_transcript.entries)
+    primary = app._primary_session_state()
+    assert primary is not None and primary.session_id == "previous"
+
+
+async def test_foreground_paging_does_not_start_or_replace_a_visible_secondary(tmp_path, monkeypatch):
+    """Page Up at the top of a secondary must not read the primary's older foreground history into it."""
+    import threading
+
+    from zettcode.app.agent.workbench import TuiSessionState
+    from zettcode.sdk.external_session import ForegroundSession
+
+    app = await _seeded_app(tmp_path, turns=1)
+    session_id = _saved_foreground_pages(app, tmp_path, monkeypatch)
+    await app.resume_session(session_id, allow_foreground=True)
+    assert app._foreground_history is not None and app._foreground_history.older is not None
+    app._workspaces_file = tmp_path / "workspaces.json"
+    wb = app._ensure_workbench()
+    sec = TuiSessionState(
+        key="native:secondary",
+        workspace=app.client.workspace.resolve(),
+        runtime_kind="native",
+        session_id="secondary-1",
+        title="Secondary",
+    )
+    sec.transcript.notice("secondary sentinel")
+    wb.add_session(sec)
+    app._switch_active_view(sec)
+
+    app.view.scroll_to(0)
+    app._load_older_foreground()
+    assert app._foreground_history_task is None
+    assert app.transcript is sec.transcript
+    assert any("secondary sentinel" in getattr(entry, "text", "") for entry in sec.transcript.entries)
+
+    # A page read already in flight when the reader switches away is discarded when it returns.
+    started, release = threading.Event(), threading.Event()
+    original = ForegroundSession.history
+
+    def slow_history(self, **kwargs):
+        if kwargs.get("before") is not None:
+            started.set()
+            assert release.wait(2)
+        return original(self, **kwargs)
+
+    monkeypatch.setattr(ForegroundSession, "history", slow_history)
+    primary = app._primary_session_state()
+    assert primary is not None
+    app._switch_active_view(primary)
+    app.view.scroll_to(0)
+    app._load_older_foreground()
+    task = app._foreground_history_task
+    assert task is not None
+    try:
+        assert await asyncio.to_thread(started.wait, 2)
+        app._switch_active_view(sec)
+    finally:
+        release.set()
+    await asyncio.gather(task, return_exceptions=True)
+    assert app.transcript is sec.transcript
+    assert any("secondary sentinel" in getattr(entry, "text", "") for entry in sec.transcript.entries)
 
 
 async def test_the_harness_command_lists_sessions_with_harnesses(tmp_path):

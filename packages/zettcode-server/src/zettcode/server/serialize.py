@@ -15,7 +15,10 @@ from .schemas import (
     ContextOut,
     ContextShareOut,
     CurrentSessionOut,
+    DayHourTotalsOut,
     DayTotalsOut,
+    DayWorkspaceTotalsOut,
+    GlobalUsageOut,
     HarnessOut,
     HarnessPreviewOut,
     HarnessRepositoryOut,
@@ -32,6 +35,7 @@ from .schemas import (
     ToolOut,
     TotalsOut,
     UsageOut,
+    WorkspaceTotalsOut,
     WorkspaceUsageOut,
 )
 
@@ -41,6 +45,8 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.sdk.types import (
         Compaction,
         ContextReport,
+        DayTotals,
+        GlobalUsage,
         HarnessEntry,
         HarnessPreview,
         MentionInfo,
@@ -50,9 +56,11 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
         RunResult,
         SessionInfo,
         SessionStatsInfo,
+        SessionTotals,
         ToolRecord,
         Totals,
         Usage,
+        WorkspaceTotals,
         WorkspaceUsage,
     )
 
@@ -67,26 +75,77 @@ def totals_out(totals: Totals) -> TotalsOut:
         reasoning_tokens=totals.reasoning_tokens,
         total_tokens=totals.total_tokens,
         cache_share=totals.cache_share,
+        cache_reported=totals.cache_reported,
+        cache_write_tokens=totals.cache_write_tokens,
+        duration_ns=totals.duration_ns,
+        reasoning_duration_ns=totals.reasoning_duration_ns,
+        timed_output_tokens=totals.timed_output_tokens,
+        timed_duration_ns=totals.timed_duration_ns,
+        ttft_ns_sum=totals.ttft_ns_sum,
+        ttft_count=totals.ttft_count,
+    )
+
+
+def day_totals_out(entry: DayTotals) -> DayTotalsOut:
+    """Return one day's totals with its model, workspace and hour breakdowns."""
+    return DayTotalsOut(
+        day=entry.day,
+        tokens=totals_out(entry.tokens),
+        models=[ModelTotalsOut(model=item.model, tokens=totals_out(item.tokens)) for item in entry.models],
+        workspaces=[
+            DayWorkspaceTotalsOut(workspace=workspace, tokens=totals_out(tokens))
+            for workspace, tokens in entry.workspaces
+        ],
+        hours=[DayHourTotalsOut(hour=hour, tokens=tokens) for hour, tokens in entry.hours],
+    )
+
+
+def session_totals_out(session: SessionTotals) -> SessionTotalsOut:
+    """Return one session row of the usage ledger."""
+    return SessionTotalsOut(
+        id=session.id,
+        title=session.title,
+        started=session.started,
+        updated=session.updated,
+        tokens=totals_out(session.tokens),
+        models=list(session.models),
+        entries=session.entries,
+        workspace=session.workspace,
+        days=[day_totals_out(day) for day in session.days],
+    )
+
+
+def workspace_totals_out(entry: WorkspaceTotals) -> WorkspaceTotalsOut:
+    """Return one workspace row of the global usage ledger."""
+    return WorkspaceTotalsOut(
+        workspace=entry.workspace,
+        sessions=entry.sessions,
+        started=entry.started,
+        updated=entry.updated,
+        tokens=totals_out(entry.tokens),
+        models=list(entry.models),
+        model_totals=[ModelTotalsOut(model=item.model, tokens=totals_out(item.tokens)) for item in entry.model_totals],
+        days=[day_totals_out(day) for day in entry.days],
     )
 
 
 def ledger_out(usage: WorkspaceUsage) -> WorkspaceUsageOut:
     """Return the workspace's usage the way the ``/usage`` page lays it out."""
     return WorkspaceUsageOut(
-        sessions=[
-            SessionTotalsOut(
-                id=session.id,
-                title=session.title,
-                started=session.started,
-                updated=session.updated,
-                tokens=totals_out(session.tokens),
-                models=list(session.models),
-                entries=session.entries,
-            )
-            for session in usage.sessions
-        ],
+        sessions=[session_totals_out(session) for session in usage.sessions],
         models=[ModelTotalsOut(model=item.model, tokens=totals_out(item.tokens)) for item in usage.models],
-        days=[DayTotalsOut(day=item.day, tokens=totals_out(item.tokens)) for item in usage.days],
+        days=[day_totals_out(item) for item in usage.days],
+        total=totals_out(usage.total),
+    )
+
+
+def global_ledger_out(usage: GlobalUsage) -> GlobalUsageOut:
+    """Return the aggregated usage across every owned workspace the way the ``/usage`` page lays it out."""
+    return GlobalUsageOut(
+        workspaces=[workspace_totals_out(entry) for entry in usage.workspaces],
+        sessions=[session_totals_out(session) for session in usage.sessions],
+        models=[ModelTotalsOut(model=item.model, tokens=totals_out(item.tokens)) for item in usage.models],
+        days=[day_totals_out(item) for item in usage.days],
         total=totals_out(usage.total),
     )
 

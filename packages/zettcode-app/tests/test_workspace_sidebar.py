@@ -146,12 +146,12 @@ def test_sidebar_renders_mixed_harnesses_and_collapsed_rollup(tmp_path: Path):
     text = snap.text
 
     # beta has waiting_approval, so it sorts above alpha even though collapsed.
-    assert "▸ beta" in text and "1!" in text and "[+]" in text
-    assert "▾ alpha" in text
+    assert "▸ ☆ beta" in text and "1!" in text and "[+]" in text
+    assert "▾ ☆ alpha" in text
     assert "Fix parser" in text
     assert "[cx]" in text
     assert "+ Add workspace" in text
-    assert "c fold" in text and "Shift+Tab" in text
+    assert "c fold" in text and "p pin" in text and "Shift+Tab" in text
     sidebar.on_blur()
     assert "Drag bar" in harness.render().text
 
@@ -414,9 +414,11 @@ class _RecordingSink(SessionSink):
 
 
 class _ScriptedCleanTransport(StdioTransport):
-    def __init__(self, gate: asyncio.Event) -> None:
+    def __init__(self, gate: asyncio.Event, name_titles: list[str | None] | None = None) -> None:
         self._outbound: asyncio.Queue[bytes] = asyncio.Queue()
         self._gate = gate
+        self._name_titles = list(name_titles) if name_titles is not None else None
+        self.name_calls = 0
 
     async def start(self) -> None:
         return None
@@ -427,6 +429,15 @@ class _ScriptedCleanTransport(StdioTransport):
         path = req["params"]["path"]
         if path == "/sessions":
             self._push({"jsonrpc": "2.0", "id": req_id, "result": {"status": 201, "body": {"id": "nat-1"}}})
+        elif path.startswith("/sessions/current/name"):
+            title: str | None = "Auto Named"
+            if self._name_titles is not None:
+                title = self._name_titles[min(self.name_calls, len(self._name_titles) - 1)]
+            self.name_calls += 1
+            body: dict[str, Any] = {"id": "nat-1"}
+            if title is not None:
+                body["title"] = title
+            self._push({"jsonrpc": "2.0", "id": req_id, "result": {"status": 200, "body": body}})
         elif path == "/prompts":
             asyncio.create_task(self._stream(req_id))
         else:
@@ -524,6 +535,101 @@ async def test_mixed_native_and_external_concurrent_execution(tmp_path: Path):
     assert "codex reply" in ext_text and "native reply" not in ext_text
 
     await pool.close_all()
+
+
+async def test_secondary_first_prompt_names_the_session_from_the_worker(tmp_path: Path, monkeypatch):
+    """A secondary native session gets a model title from its first message, not only a manual /title."""
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    gate = asyncio.Event()
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app._worker_pool = WorkspaceWorkerPool(transport_factory=lambda _ws, _cfg: _ScriptedCleanTransport(gate))
+    app.app.resize(120, 30)
+    app.app.mount()
+
+    app.app.dispatch(KeyEvent(key="ctrl_x"))
+    app.app.dispatch(KeyEvent(key="n"))
+    sec = app._workbench.active_session()
+    assert sec is not None and not sec.is_primary_local
+    assert sec.title == "New session"
+
+    assert app.submit("first user message") is True
+    await asyncio.sleep(0.05)
+    gate.set()
+    if sec.title_task is not None:
+        await asyncio.wait_for(sec.title_task, 2.0)
+    if sec.run_task is not None:
+        await asyncio.wait_for(sec.run_task, 2.0)
+
+    assert sec.title == "Auto Named"
+    await app._stop_workbench()
+
+
+async def test_secondary_title_retries_at_completion_after_the_first_attempt_returns_none(tmp_path: Path, monkeypatch):
+    """A failed/raced first naming attempt is retried when the turn settles."""
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    gate = asyncio.Event()
+    transport = _ScriptedCleanTransport(gate, name_titles=[None, "Auto Named"])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app._worker_pool = WorkspaceWorkerPool(transport_factory=lambda _ws, _cfg: transport)
+    app.app.resize(120, 30)
+    app.app.mount()
+
+    app.app.dispatch(KeyEvent(key="ctrl_x"))
+    app.app.dispatch(KeyEvent(key="n"))
+    sec = app._workbench.active_session()
+    assert sec is not None and not sec.is_primary_local
+
+    assert app.submit("first user message") is True
+    for _ in range(100):
+        await asyncio.sleep(0.01)
+        if transport.name_calls >= 1:
+            break
+    assert transport.name_calls == 1
+    assert sec.auto_title_pending is True
+
+    gate.set()
+    for _ in range(200):
+        await asyncio.sleep(0.01)
+        if sec.title == "Auto Named":
+            break
+
+    assert sec.title == "Auto Named"
+    assert transport.name_calls == 2
+    assert sec.auto_title_pending is False
+    await app._stop_workbench()
+
+
+async def test_secondary_clear_keeps_the_session_title_and_context(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    app.app.mount()
+    wb = app._ensure_workbench()
+    sec = TuiSessionState(
+        key="native:sec-clear",
+        workspace=tmp_path.resolve(),
+        runtime_kind="native",
+        session_id="sec-clear",
+        title="Old title",
+        status="idle",
+    )
+    sec.transcript.notice("visible turn")
+    wb.add_session(sec)
+    app._switch_active_view(sec)
+    driver = object()
+    sec.driver = driver  # type: ignore[assignment]
+
+    assert app.submit("/clear") is True
+
+    assert sec.session_id == "sec-clear" and sec.key == "native:sec-clear"
+    assert sec.title == "Old title"
+    assert sec.driver is driver, "/clear must not close the session's driver"
+    assert not sec.transcript.entries
+    await app._stop_workbench()
+    await app._stop_workbench()
 
 
 async def test_opening_sidebar_and_new_session_prewarm_worker_before_first_prompt(tmp_path: Path, monkeypatch):
@@ -673,6 +779,102 @@ def test_sidebar_incremental_more_less_and_quick_fold(tmp_path: Path):
 async def test_secondary_session_supports_global_and_session_commands(tmp_path: Path, monkeypatch):
     monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
 
+    from datetime import date, timedelta
+
+    today = date.today()
+    old_day = today - timedelta(days=40)
+    stamp = f"{today.isoformat()}T00:00:00+00:00"
+    old_totals = {
+        "requests": 1,
+        "input_tokens": 500,
+        "output_tokens": 50,
+        "cache_read_tokens": 0,
+        "reasoning_tokens": 0,
+        "total_tokens": 550,
+        "cache_share": None,
+    }
+    today_totals = {
+        "requests": 2,
+        "input_tokens": 1300,
+        "output_tokens": 130,
+        "cache_read_tokens": 700,
+        "cache_write_tokens": 90,
+        "reasoning_tokens": 0,
+        "total_tokens": 1430,
+        "cache_share": 700 / 1300,
+        "duration_ns": 3_000_000_000,
+        "timed_output_tokens": 150,
+        "timed_duration_ns": 2_000_000_000,
+        "ttft_ns_sum": 1_000_000_000,
+        "ttft_count": 2,
+    }
+    total_totals = {
+        "requests": 3,
+        "input_tokens": 1800,
+        "output_tokens": 180,
+        "cache_read_tokens": 700,
+        "cache_write_tokens": 90,
+        "reasoning_tokens": 0,
+        "total_tokens": 1980,
+        "cache_share": 700 / 1800,
+        "duration_ns": 3_000_000_000,
+        "timed_output_tokens": 150,
+        "timed_duration_ns": 2_000_000_000,
+        "ttft_ns_sum": 1_000_000_000,
+        "ttft_count": 2,
+    }
+    days_payload = [
+        {
+            "day": old_day.isoformat(),
+            "tokens": old_totals,
+            "models": [{"model": "old-model", "tokens": old_totals}],
+            "workspaces": [{"workspace": "/tmp/ws-sec", "tokens": old_totals}],
+            "hours": [{"hour": 10, "tokens": 550}],
+        },
+        {
+            "day": today.isoformat(),
+            "tokens": today_totals,
+            "models": [{"model": "fake-model", "tokens": today_totals}],
+            "workspaces": [{"workspace": "/tmp/ws-sec", "tokens": today_totals}],
+            "hours": [{"hour": 12, "tokens": 1430}],
+        },
+    ]
+    session_payload = {
+        "id": "sec-1",
+        "title": "Custom Title",
+        "started": "2026-12-18T00:00:00+00:00",
+        "updated": "2026-12-18T00:01:00+00:00",
+        "tokens": total_totals,
+        "models": ["fake-model", "old-model"],
+        "entries": 4,
+        "workspace": "/tmp/ws-sec",
+        "days": days_payload,
+    }
+    ledger_payload = {
+        "sessions": [session_payload],
+        "models": [{"model": "fake-model", "tokens": total_totals}],
+        "days": days_payload,
+        "total": total_totals,
+    }
+    global_payload = {
+        "workspaces": [
+            {
+                "workspace": "/tmp/ws-sec",
+                "sessions": 1,
+                "started": stamp,
+                "updated": stamp,
+                "tokens": total_totals,
+                "models": ["fake-model"],
+                "model_totals": [{"model": "fake-model", "tokens": total_totals}],
+                "days": days_payload,
+            }
+        ],
+        "sessions": [session_payload],
+        "models": [{"model": "fake-model", "tokens": total_totals}],
+        "days": days_payload,
+        "total": total_totals,
+    }
+
     class _CmdTransport(StdioTransport):
         def __init__(self) -> None:
             self._outbound: asyncio.Queue[bytes] = asyncio.Queue()
@@ -752,26 +954,9 @@ async def test_secondary_session_supports_global_and_session_commands(tmp_path: 
                     ]
                 }
             elif path == "/usage/ledger":
-                body = {
-                    "sessions": [
-                        {
-                            "id": "sec-1",
-                            "title": "Custom Title",
-                            "started": "2026-12-18T00:00:00+00:00",
-                            "updated": "2026-12-18T00:01:00+00:00",
-                            "tokens": {"requests": 2, "input_tokens": 500, "output_tokens": 120},
-                            "models": ["fake-model"],
-                            "entries": 4,
-                        }
-                    ],
-                    "models": [
-                        {"model": "fake-model", "tokens": {"requests": 2, "input_tokens": 500, "output_tokens": 120}}
-                    ],
-                    "days": [
-                        {"day": "2026-12-18", "tokens": {"requests": 2, "input_tokens": 500, "output_tokens": 120}}
-                    ],
-                    "total": {"requests": 2, "input_tokens": 500, "output_tokens": 120},
-                }
+                body = ledger_payload
+            elif path == "/usage/global":
+                body = global_payload
             elif path == "/sessions/current/ask/stream":
                 self._outbound.put_nowait(
                     (
@@ -845,15 +1030,51 @@ async def test_secondary_session_supports_global_and_session_commands(tmp_path: 
     assert app.submit("/title Custom Title") is True
     await asyncio.sleep(0.02)
     assert sec.title == "Custom Title"
+    sec.model = app.client.model.name
     assert app.submit("/context") is True
     await asyncio.sleep(0.02)
-    assert isinstance(app.app.screens.top.widget, ContextPage)
+    page = app.app.screens.top.widget
+    assert isinstance(page, ContextPage)
+    assert page.percent == 80.0
+    app.app.dispatch(KeyEvent(key="left"))
+    app.app.dispatch(KeyEvent(key="enter"))
+    await asyncio.sleep(0.02)
+    assert sec.compact_percents[sec.model] == 75.0
+    assert app.submit("/context") is True
+    for _ in range(200):
+        await asyncio.sleep(0.02)
+        if isinstance(app.app.screens.top.widget, ContextPage):
+            break
+    page = app.app.screens.top.widget
+    assert isinstance(page, ContextPage) and page.percent == 75.0
     app.app.dispatch(KeyEvent(key="escape"))
 
     # /usage runs the real UsageCommand plugin against the secondary workspace worker and opens UsagePage!
     assert app.submit("/usage") is True
     await asyncio.sleep(0.02)
-    assert isinstance(app.app.screens.top.widget, UsagePage)
+    page = app.app.screens.top.widget
+    assert isinstance(page, UsagePage)
+    assert page.ledger.sessions[0].workspace == "/tmp/ws-sec"
+    assert page.ledger.sessions[0].tokens.cache_write_tokens == 90
+    assert page.ledger.days[-1].hours == ((12, 1430),)
+    from zettcode.sdk.translation import TIME_WINDOWS
+
+    page.window_index = [key for key, _ in TIME_WINDOWS].index("today")
+    today_view = page._effective_workspace_ledger()
+    assert today_view.sessions[0].tokens.input_tokens == 1300
+    assert today_view.sessions[0].tokens.cache_write_tokens == 90
+    assert today_view.sessions[0].models == ("fake-model",)
+    assert today_view.total.input_tokens == 1300
+    app.app.dispatch(KeyEvent(key="escape"))
+
+    # /usage all loads global usage from the remote workspace worker, not from the local store.
+    assert app.submit("/usage all") is True
+    await asyncio.sleep(0.02)
+    all_page = app.app.screens.top.widget
+    assert isinstance(all_page, UsagePage)
+    assert all_page.global_ledger is not None
+    assert all_page.global_ledger.workspaces[0].workspace == "/tmp/ws-sec"
+    assert all_page.global_ledger.total.input_tokens == 1800
     app.app.dispatch(KeyEvent(key="escape"))
 
     # /rewind runs the real SessionCommands.rewind plugin, opens RewindPage, rewinds, and recalls prompt text!
@@ -934,10 +1155,13 @@ async def test_secondary_session_supports_global_and_session_commands(tmp_path: 
     app._request_activate(sec.key)
     await asyncio.sleep(0.02)
 
-    # /clear rekeys a bound native session back into a draft key and unlocks composer.
+    # /clear clears the visible transcript while continuing the same session and context.
+    sec.transcript.notice("visible sentinel")
     sec.locked = True
     assert app.submit("/clear") is True
-    assert sec.session_id is None and sec.key.startswith("draft:") and sec.locked is False
+    assert sec.session_id == "sec-1" and not sec.key.startswith("draft:")
+    assert sec.locked is True
+    assert not sec.transcript.entries
 
     await app._stop_workbench()
 
@@ -1028,6 +1252,20 @@ async def test_keybinds_command_panel_live_rebind_and_persistence(tmp_path: Path
     await asyncio.sleep(0.02)
     page = app.app.focused_widget()
     assert isinstance(page, KeybindsPage)
+    from zettcode.keybinds import format_keybind_keys
+
+    expected_prev = format_keybind_keys(("ctrl_shift_left",))
+    assert app._keybind_label("prev_workbench_session") == expected_prev
+    assert app._keybind_label("quick_workbench") == "Ctrl+X k"
+    assert app._default_keybind_label("new_workbench_session") == "Ctrl+X n"
+    assert app._keybind_label("jump_attention_session") == "Ctrl+X !"
+    assert "(unbound)" not in expected_prev
+    rendered = Harness(app=app.app).render().text
+    assert expected_prev in rendered
+    assert "Ctrl+X k" in rendered
+    assert "Ctrl+X n" in rendered
+    assert "Ctrl+X !" in rendered
+    assert "English input method" in rendered
     app.app.dispatch(KeyEvent(key="enter"))
     assert page.capturing is True
     app.app.dispatch(KeyEvent(key="g", control=True))
@@ -1044,6 +1282,16 @@ async def test_keybinds_command_panel_live_rebind_and_persistence(tmp_path: Path
     assert app.submit("/keybinds reset") is True
     await asyncio.sleep(0.02)
     assert app._keybinds["toggle_sidebar"] == "ctrl_backslash"
+    saved = cfg.read_text(encoding="utf-8")
+    assert 'prev_workbench_session = ""' not in saved
+    assert 'next_workbench_session = ""' not in saved
+    assert app._bound_custom_keys["prev_workbench_session"] == ("ctrl_shift_left",)
+
+    # An explicit unbind is written as "none" and survives a reload.
+    assert app.submit("/keybinds prev_workbench_session none") is True
+    await asyncio.sleep(0.02)
+    assert 'prev_workbench_session = "none"' in cfg.read_text(encoding="utf-8")
+    assert app._bound_custom_keys["prev_workbench_session"] == ()
 
     await app._stop_workbench()
 
@@ -2090,6 +2338,34 @@ async def test_secondary_external_question_batch_and_approval_protocol_parity(tm
     assert sec.permission == "full"
     assert resolved_approvals[-1][0] is True
 
+    # Ctrl-C answers a native approval with abort instead of only popping its overlay.
+    ctrl_c_approval = PendingApproval(
+        session_key=sec.key, call_id="ap-nat-2", command="pwd", remember_supported=True, kind="native"
+    )
+    app._present_pending_approval(ctrl_c_approval)
+    assert isinstance(app.app.focused_widget(), ApprovalPage)
+    app.app.dispatch(KeyEvent(key="c", control=True))
+    await asyncio.sleep(0.02)
+    assert resolved_approvals[-1][0] is False
+    assert resolved_approvals[-1][2] is ApprovalDecision.DENY
+    assert app.app.screens.top is app.app.screens.base
+
+    # Ctrl-C also declines a secondary native question and closes its modal.
+    native_question = PendingQuestion(
+        session_key=sec.key,
+        call_id="q-nat",
+        question="Proceed?",
+        options=("Yes", "No"),
+        kind="native",
+    )
+    sec.pending_question = native_question
+    app._present_pending_question(native_question)
+    assert app.app.screens.top.name == "ask"
+    app.app.dispatch(KeyEvent(key="c", control=True))
+    await asyncio.sleep(0.02)
+    assert resolved_questions[-1] == (None, None)
+    assert app.app.screens.top is app.app.screens.base
+
     await app._stop_workbench()
 
 
@@ -2232,4 +2508,1202 @@ async def test_drain_respects_active_command_task_patch_binds_sid_pins_and_btw_r
     assert ext.key == "ext:codex:e-clr"
     assert any("not available with codex" in getattr(e, "text", "") for e in ext.transcript.entries)
 
+    await app._stop_workbench()
+
+
+async def test_primary_continue_writes_to_primary_transcript_after_switching_to_secondary(tmp_path: Path, monkeypatch):
+    """Primary /continue binds its target transcript before switching to a secondary session."""
+    from zettcode.sdk.session import Session
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    ws_other = tmp_path / "ws-continue"
+    ws_other.mkdir()
+    entered = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def resumable(_session):
+        entered.set()
+        await gate.wait()
+        return None
+
+    monkeypatch.setattr(Session, "resumable", resumable, raising=False)
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    app.app.mount()
+
+    async def _no_frame() -> None:
+        return None
+
+    async def _blocker() -> str:
+        return "There is nothing to continue."
+
+    monkeypatch.setattr(app, "wait_for_frame", _no_frame)
+    monkeypatch.setattr(app.agent, "resume_blocker", _blocker, raising=False)
+    wb = app._ensure_workbench()
+    sec = TuiSessionState(
+        key="native:s-continue",
+        workspace=ws_other.resolve(),
+        runtime_kind="native",
+        session_id="s-continue",
+        title="Secondary Continue",
+        status="idle",
+    )
+    sec.transcript.notice("secondary marker")
+    wb.add_session(sec)
+
+    task = asyncio.create_task(app.run_continue())
+    await entered.wait()
+    app._switch_active_view(sec)
+    gate.set()
+    await task
+
+    assert any("There is nothing to continue." in getattr(e, "text", "") for e in app._primary_transcript.entries)
+    assert not any("There is nothing to continue." in getattr(e, "text", "") for e in sec.transcript.entries)
+    assert any("secondary marker" in getattr(e, "text", "") for e in sec.transcript.entries)
+    await app._stop_workbench()
+
+
+async def test_sync_primary_workbench_same_key_preserves_unrebuilt_state(tmp_path: Path, monkeypatch):
+    """Rebuilding the primary workbench entry in place keeps draft, scroll, lock and queue state."""
+    from zettcode.plugin_api.commands import Command, CommandResult
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    app.app.mount()
+    app._ensure_workbench()
+    primary = app._primary_session_state()
+    assert primary is not None
+    pending = PendingApproval(session_key=primary.key, call_id="c1", command="ls", kind="native")
+    command = Command("/q", "queued", "plugin", lambda _ctx: CommandResult())
+
+    primary.draft = "typed draft"
+    primary.scroll_top = 7
+    primary.follow_tail = False
+    primary.unread = True
+    primary.pending_approval = pending
+    primary.status = "waiting_approval"
+    primary.locked = True
+    primary.permission = "safe"
+    primary.queued_commands.append((command, "", "/q"))
+
+    app._sync_primary_workbench()
+    updated = app._primary_session_state()
+    assert updated is not None and updated is not primary
+    assert updated.draft == "typed draft"
+    assert updated.scroll_top == 7
+    assert updated.follow_tail is False
+    assert updated.unread is True
+    assert updated.pending_approval is pending
+    assert updated.status == "waiting_approval"
+    assert updated.locked is True
+    assert updated.permission == "safe"
+    assert updated.queued_commands == [(command, "", "/q")]
+    await app._stop_workbench()
+
+
+async def test_locked_secondary_refuses_permission_and_effort_changes(tmp_path: Path, monkeypatch):
+    """A read-only secondary session does not mutate local settings or PATCH a locked session."""
+    import pytest
+
+    from zettcode.app.ui.secondary_host import SecondaryCommandHost
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    ws_other = tmp_path / "ws-locked-settings"
+    ws_other.mkdir()
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    app.app.mount()
+    wb = app._ensure_workbench()
+    sec = TuiSessionState(
+        key="native:s-locked",
+        workspace=ws_other.resolve(),
+        runtime_kind="native",
+        session_id="s-locked",
+        title="Locked",
+        status="idle",
+        locked=True,
+        permission="ask",
+        effort="low",
+    )
+    wb.add_session(sec)
+    app._switch_active_view(sec)
+
+    assert app._workbench_set_effort(sec, "high") is False
+    assert sec.effort == "low"
+    host = SecondaryCommandHost(app, sec)
+    with pytest.raises(ValueError, match="read-only"):
+        host.change_permission("full")
+    with pytest.raises(ValueError, match="read-only"):
+        host.change_effort("high")
+    assert sec.permission == "ask"
+    assert sec.effort == "low"
+    await app._stop_workbench()
+
+
+async def test_primary_continue_completion_keeps_secondary_state_and_ask_panel(tmp_path: Path, monkeypatch):
+    """Completing a background primary /continue must not clear or close secondary UI state."""
+    from contextlib import asynccontextmanager
+
+    from zettcode.app.ui.shell import ASK_SCREEN
+    from zettcode.sdk.session import Session
+    from zettcode.sdk.types import ResumeInfo
+    from zettcode.tui import Screen, Text
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    ws_other = tmp_path / "ws-continue-complete"
+    ws_other.mkdir()
+    entered = asyncio.Event()
+    gate = asyncio.Event()
+
+    async def resumable(_session):
+        return ResumeInfo("stopped", "Resuming the interrupted request.")
+
+    @asynccontextmanager
+    async def resume_stream(_session, **kwargs):
+        del kwargs
+        entered.set()
+        await gate.wait()
+
+        async def events():
+            if False:
+                yield None
+
+        yield events()
+
+    monkeypatch.setattr(Session, "resumable", resumable, raising=False)
+    monkeypatch.setattr(Session, "resume_stream", resume_stream, raising=False)
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    app.app.mount()
+    monkeypatch.setattr(app, "wait_for_frame", lambda: asyncio.sleep(0))
+    wb = app._ensure_workbench()
+    sec = TuiSessionState(
+        key="native:s-continue-complete",
+        workspace=ws_other.resolve(),
+        runtime_kind="native",
+        session_id="s-continue-complete",
+        title="Secondary Continue Complete",
+        status="idle",
+    )
+    wb.add_session(sec)
+    primary = app._primary_session_state()
+    assert primary is not None
+    primary.follow_ups_held = True
+    sec.follow_ups_held = True
+
+    task = asyncio.create_task(app.run_continue())
+    await entered.wait()
+    app._switch_active_view(sec)
+    ask_screen = Screen(Text("secondary question"), name=ASK_SCREEN, modal=True)
+    app.app.push_screen(ask_screen)
+    gate.set()
+    await task
+
+    assert sec.follow_ups_held is True
+    assert primary.follow_ups_held is False
+    assert app.app.screens.top is ask_screen
+    assert any("Resuming the interrupted request." in getattr(e, "text", "") for e in app._primary_transcript.entries)
+    assert not any("Resuming the interrupted request." in getattr(e, "text", "") for e in sec.transcript.entries)
+    app.app.pop_screen()
+    await app._stop_workbench()
+
+
+async def test_pin_toggle_flashes_and_add_workspace_is_unpinned_but_first(tmp_path: Path, monkeypatch):
+    """Pin toggles announce their state; a newly added workspace is not pinned but sorts first."""
+    from zettcode.tui import walk
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    app.app.mount()
+    wb = app._ensure_workbench()
+    primary = app._primary_session_state()
+    assert primary is not None
+    wb.workspaces[primary.workspace].added_at = 1.0
+
+    app._workbench_toggle_pin_workspace(primary.workspace)
+    assert wb.workspaces[primary.workspace].pinned is True
+    assert "Pinned workspace" in (app._flash_text() or "")
+    app._workbench_toggle_pin_workspace(primary.workspace)
+    assert wb.workspaces[primary.workspace].pinned is False
+    assert "Unpinned workspace" in (app._flash_text() or "")
+
+    app._workbench_toggle_pin_session(primary.key)
+    assert primary.pinned is True
+    assert "Pinned" in (app._flash_text() or "")
+    app._workbench_toggle_pin_session(primary.key)
+    assert primary.pinned is False
+    assert "Unpinned" in (app._flash_text() or "")
+
+    other = tmp_path / "added-later"
+    other.mkdir()
+    app._workbench_prompt_add_workspace()
+    page = next(widget for widget in walk(app.app.screens.top.widget) if hasattr(widget, "on_submit"))
+    assert page.on_submit(str(other)) is None
+    entry = wb.workspaces[other.resolve()]
+    assert entry.pinned is False
+    assert wb.ordered_workspaces()[0] == other.resolve()
+    await app._stop_workbench()
+
+
+async def test_ctrl_shift_arrows_switch_sessions_by_default(tmp_path: Path, monkeypatch):
+    """Ctrl+Shift+←/→ are registered directly and arrive as ordinary CSI modifier sequences."""
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    app.app.mount()
+    app._workbench_new_session(tmp_path)
+    wb = app._workbench
+    assert wb is not None
+
+    assert app._bound_custom_keys["prev_workbench_session"] == ("ctrl_shift_left",)
+    assert app._bound_custom_keys["next_workbench_session"] == ("ctrl_shift_right",)
+    assert app._bound_custom_keys["jump_attention_session"] == ()
+    start = wb.active_session_key
+
+    from zettcode.tui.input import InputDecoder, translate
+
+    left_events = InputDecoder().feed(b"\x1b[1;6D")
+    assert len(left_events) == 1
+    app.app.dispatch(translate(left_events[0]))
+    await asyncio.sleep(0.01)
+    assert wb.active_session_key != start
+
+    right_events = InputDecoder().feed(b"\x1b[1;6C")
+    assert len(right_events) == 1
+    app.app.dispatch(translate(right_events[0]))
+    await asyncio.sleep(0.01)
+    assert wb.active_session_key == start
+    await app._stop_workbench()
+
+
+def test_pinned_active_session_shows_active_arrow_and_one_pin_icon(tmp_path: Path):
+    wb = WorkbenchState(tmp_path)
+    wb.add_session(TuiSessionState("pinned-active", tmp_path, title="Pinned active", status="idle", pinned=True))
+    wb.activate_session("pinned-active")
+    sidebar = WorkspaceSidebar(
+        wb,
+        on_activate=lambda _key: None,
+        on_new_session=lambda _ws: None,
+        on_toggle_collapse=lambda _ws: None,
+        on_toggle_show_all=lambda _ws: None,
+        on_toggle_pin_workspace=lambda _ws: None,
+        on_toggle_pin_session=lambda _key: None,
+        on_close_session=lambda _key: None,
+        on_add_workspace=lambda: None,
+        on_leave=lambda: None,
+    )
+    text = Harness(sidebar, width=40, height=10).render().text
+    row = next(line for line in text.splitlines() if "Pinned active" in line)
+
+    assert "▸" in row and row.count("★") == 1
+
+
+async def test_drop_ask_closes_a_primary_ask_screen_even_under_a_toast():
+    from zettcode.app.ui.shell import ASK_SCREEN, TOAST_SCREEN
+    from zettcode.tui import Screen, Text
+
+    app = build_app()
+    screen = Screen(Text("question"), name=ASK_SCREEN, modal=True)
+    app._ask_screen = screen
+    app._asks = [object()]  # type: ignore[list-item]
+    app.app.push_screen(screen)
+    app.notify("a toast")
+    assert app.app.screens.top.name == TOAST_SCREEN
+
+    app._drop_ask()
+
+    assert app.app.screens.top is app.app.screens.base
+    await app._stop_workbench()
+
+
+async def test_unbinding_a_default_empty_action_removes_aliases_and_conflicts_scan_aliases(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    app.app.mount()
+
+    assert app._bound_custom_keys["prev_workbench_session"] == ("ctrl_shift_left",)
+    app.rebind_key("prev_workbench_session", "none", persist=False)
+    assert app._bound_custom_keys["prev_workbench_session"] == ()
+    assert app._keys_for_action("prev_workbench_session") == ()
+
+    app.reset_keybinds(persist=False)
+    assert app._bound_custom_keys["prev_workbench_session"] == ("ctrl_shift_left",)
+
+    app.rebind_key("toggle_sidebar", "ctrl_shift_left", persist=False)
+    assert app._keybinds["prev_workbench_session"] == ""
+    assert app._bound_custom_keys["prev_workbench_session"] == ()
+    assert app._bound_custom_keys["toggle_sidebar"] == ("ctrl_shift_left",)
+    await app._stop_workbench()
+
+
+async def test_resetting_a_default_unbinds_another_action_holding_it(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    app.app.mount()
+
+    app.rebind_key("prev_workbench_session", "ctrl_g", persist=False)
+    app.rebind_key("toggle_sidebar", "ctrl_shift_left", persist=False)
+    assert app._bound_custom_keys["toggle_sidebar"] == ("ctrl_shift_left",)
+
+    assert app.reset_key("prev_workbench_session", persist=False) is None
+
+    assert app._bound_custom_keys["prev_workbench_session"] == ("ctrl_shift_left",)
+    assert app._bound_custom_keys["toggle_sidebar"] == ()
+    assert "toggle_sidebar" in app._unbound_keybinds
+    await app._stop_workbench()
+
+
+def test_keybinds_panel_reset_surfaces_an_unsaved_change():
+    from zettcode.app.ui.widgets import KeybindsPage
+    from zettcode.tui.testing import Harness
+
+    page = KeybindsPage(
+        {},
+        on_change=lambda _action, _key: None,
+        on_reset_all=lambda: None,
+        on_cancel=lambda: None,
+        on_reset=lambda _action: "disk full",
+    )
+    harness = Harness(page, width=100, height=30)
+    harness.render()
+    harness.press("r")
+
+    assert "Reset" in page._note and "not saved: disk full" in page._note
+
+
+async def test_legacy_empty_keybind_entries_do_not_unbind_default_aliases(tmp_path: Path):
+    """Empty strings written by an older reset mean default; only an explicit none unbinds."""
+    from test_zettcode_app import FakeClient, FakeConfig, FakeRuntime, rows_and_commands
+
+    from zettcode.app import ZettCodeApp
+    from zettcode.app.agent.agent import TerminalAgent
+
+    empty = {
+        "next_workbench_session": "",
+        "prev_workbench_session": "",
+        "jump_attention_session": "",
+        "new_workbench_session": "",
+        "quick_workbench": "",
+    }
+    runtime = FakeRuntime(
+        FakeClient([]),
+        plugins=rows_and_commands(),
+        config=FakeConfig(keybinds=empty, keybinds_unbound=frozenset()),
+    )
+    app = ZettCodeApp(TerminalAgent(runtime))
+    assert app._bound_custom_keys["prev_workbench_session"] == ("ctrl_shift_left",)
+    assert app._bound_custom_keys["next_workbench_session"] == ("ctrl_shift_right",)
+    assert app._bound_custom_keys["jump_attention_session"] == ()
+    await app._stop_workbench()
+
+    explicit = FakeRuntime(
+        FakeClient([]),
+        plugins=rows_and_commands(),
+        config=FakeConfig(
+            keybinds={"prev_workbench_session": ""},
+            keybinds_unbound=frozenset({"prev_workbench_session"}),
+        ),
+    )
+    app = ZettCodeApp(TerminalAgent(explicit))
+    assert app._bound_custom_keys["prev_workbench_session"] == ()
+    await app._stop_workbench()
+
+
+async def test_primary_completion_retries_title_while_a_titled_secondary_is_visible(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app(hold=True)
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    app.app.mount()
+    calls: list[tuple[str, str | None]] = []
+
+    async def fake_title(session_id: str, *, question: str | None = None) -> str | None:
+        calls.append((session_id, question))
+        if len(calls) == 1:
+            return None
+        return "Retried Primary Title"
+
+    app.agent.title_session = fake_title
+    assert app.submit("hello") is True
+    for _ in range(100):
+        await asyncio.sleep(0.01)
+        if calls:
+            break
+    assert calls == [("session-0001", "hello")]
+    await asyncio.sleep(0.01)
+
+    wb = app._ensure_workbench()
+    sec = TuiSessionState(
+        "native:sec-visible",
+        tmp_path.resolve(),
+        runtime_kind="native",
+        session_id="sec-visible",
+        title="Secondary Visible",
+        status="idle",
+    )
+    wb.add_session(sec)
+    app._switch_active_view(sec)
+    assert app._session_title == "Secondary Visible"
+
+    app.agent.runtime.client.released.set()
+    await asyncio.wait_for(app.task, 2.0)
+    for _ in range(100):
+        await asyncio.sleep(0.01)
+        if len(calls) >= 2:
+            break
+
+    assert calls == [("session-0001", "hello"), ("session-0001", "hello")]
+    primary = app._primary_session_state()
+    assert primary is not None and primary.title == "Retried Primary Title"
+    await app._stop_workbench()
+
+
+async def test_primary_completion_retries_title_after_switching_back_to_untitled_primary(tmp_path: Path, monkeypatch):
+    from zettcode.wording import UNTITLED_SESSION
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app(hold=True)
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    app.app.mount()
+    calls: list[tuple[str, str | None]] = []
+
+    async def fake_title(session_id: str, *, question: str | None = None) -> str | None:
+        calls.append((session_id, question))
+        return None if len(calls) == 1 else "Retried After Switch"
+
+    app.agent.title_session = fake_title
+    assert app.submit("hello") is True
+    for _ in range(100):
+        await asyncio.sleep(0.01)
+        if calls:
+            break
+    assert calls == [("session-0001", "hello")]
+
+    wb = app._ensure_workbench()
+    primary = app._primary_session_state()
+    assert primary is not None
+    sec = TuiSessionState(
+        "native:sec-away",
+        tmp_path.resolve(),
+        runtime_kind="native",
+        session_id="sec-away",
+        title="Secondary Away",
+        status="idle",
+    )
+    wb.add_session(sec)
+    app._switch_active_view(sec)
+    app._switch_active_view(primary)
+    assert app._session_title == UNTITLED_SESSION
+
+    app.agent.runtime.client.released.set()
+    await asyncio.wait_for(app.task, 2.0)
+    for _ in range(100):
+        await asyncio.sleep(0.01)
+        if len(calls) >= 2:
+            break
+
+    assert calls == [("session-0001", "hello"), ("session-0001", "hello")]
+    updated = app._primary_session_state()
+    assert updated is not None and updated.title == "Retried After Switch"
+    await app._stop_workbench()
+
+
+async def test_duplicate_activation_of_an_unloaded_session_shares_one_load(tmp_path: Path, monkeypatch):
+    """Two activations before the history read ends must not build two drivers for the same row."""
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    app.app.mount()
+    wb = app._ensure_workbench()
+    ws = tmp_path.resolve()
+    sec = TuiSessionState(
+        key="native:s-unloaded",
+        workspace=ws,
+        runtime_kind="native",
+        session_id="s-unloaded",
+        title="Unloaded",
+        status="unloaded",
+    )
+    wb.add_session(sec)
+
+    calls: list[str] = []
+    gate = asyncio.Event()
+
+    async def slow_load(session: TuiSessionState) -> None:
+        calls.append(session.key)
+        await gate.wait()
+        session.status = "idle"
+
+    monkeypatch.setattr(app, "_load_unloaded_session", slow_load)
+    first = asyncio.create_task(app._workbench_activate(sec.key))
+    await asyncio.sleep(0)
+    second = asyncio.create_task(app._workbench_activate(sec.key))
+    await asyncio.sleep(0)
+    assert calls == [sec.key], "the second activation must join the in-flight load"
+    gate.set()
+    await asyncio.gather(first, second)
+    assert calls == [sec.key]
+    assert sec.status == "idle"
+    await app._stop_workbench()
+
+
+async def test_primary_resume_routes_to_an_open_secondary_instead_of_replacing_it(tmp_path: Path, monkeypatch):
+    """Resuming a live secondary from primary must switch to that entry, not install a duplicate primary state."""
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    app.app.mount()
+    wb = app._ensure_workbench()
+    primary = app._primary_session_state()
+    assert primary is not None
+    ws = tmp_path.resolve()
+    secondary = TuiSessionState(
+        key="native:live-secondary",
+        workspace=ws,
+        runtime_kind="native",
+        session_id="live-secondary",
+        title="Live Secondary",
+        status="idle",
+    )
+    wb.add_session(secondary)
+    app._switch_active_view(secondary)
+    app._switch_active_view(primary)
+    before_session = app.client.session.id
+
+    await app.resume_session("live-secondary")
+
+    assert app._workbench is not None and app._workbench.active_session_key == secondary.key
+    assert app.transcript is secondary.transcript
+    assert app._workbench.sessions[secondary.key] is secondary
+    assert app.client.session.id == before_session
+    await app._stop_workbench()
+
+
+async def test_secondary_model_switch_clamps_effort_and_worker_reply_updates_driver(tmp_path: Path, monkeypatch):
+    """Switching a secondary to a model with lower effort limits must not leave a stale high effort on send."""
+    from dataclasses import replace
+
+    from zett_agent.model import ReasoningEffort
+
+    from zettcode.app.agent.conversation.transcript import Transcript
+    from zettcode.app.agent.worker_pool import StdioReply
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    wide = replace(
+        app.agent.active_model,
+        model="wide",
+        display_model=None,
+        reasoning_efforts=(ReasoningEffort.LOW, ReasoningEffort.MEDIUM, ReasoningEffort.HIGH),
+    )
+    narrow = replace(
+        app.agent.active_model,
+        model="narrow",
+        display_model=None,
+        reasoning_efforts=(ReasoningEffort.LOW, ReasoningEffort.MEDIUM),
+    )
+    app.agent.runtime.config = replace(app.agent.runtime.config, models=(wide, narrow))
+    app.agent.runtime.active_model = wide
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    app.app.mount()
+    wb = app._ensure_workbench()
+    ws = tmp_path.resolve()
+    driver = NativeServerDriver(
+        "native:s-eff",
+        ws,
+        Transcript(),
+        None,  # type: ignore[arg-type]
+        None,  # type: ignore[arg-type]
+        session_id="s-eff",
+        model="wide",
+        effort="high",
+    )
+    session = TuiSessionState(
+        key="native:s-eff",
+        workspace=ws,
+        runtime_kind="native",
+        session_id="s-eff",
+        model="wide",
+        effort="high",
+        driver=driver,
+    )
+    wb.add_session(session)
+    app._switch_active_view(session)
+
+    assert app._workbench_set_model(session, "narrow") is True
+    assert session.effort == "medium" and driver.effort == "medium"
+
+    class _Worker:
+        async def request(self, method: str, path: str, body: object = None) -> StdioReply:
+            return StdioReply(status=200, body={"effort": "low", "model": {"name": "narrow", "compact_percent": 65}})
+
+    class _Pool:
+        async def acquire(self, workspace: Path) -> _Worker:
+            return _Worker()
+
+        def get(self, workspace: Path) -> None:
+            return None
+
+        async def close_all(self) -> None:
+            return None
+
+    app._worker_pool = _Pool()  # type: ignore[assignment]
+    session.effort = "high"
+    driver.effort = "high"
+    await app._workbench_patch_worker_settings(session, model="narrow")
+    assert session.effort == "low" and driver.effort == "low"
+    assert session.compact_percents["narrow"] == 65.0
+    session.driver = None
+    await app._stop_workbench()
+
+
+async def test_switching_away_from_a_long_draft_preserves_its_image_attachment(tmp_path: Path, monkeypatch):
+    """Restoring a saved draft must keep its image chips instead of wrapping the whole draft in a paste chip."""
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    app.app.mount()
+    wb = app._ensure_workbench()
+    primary = app._primary_session_state()
+    assert primary is not None
+    ws = tmp_path.resolve()
+    secondary = TuiSessionState(
+        key="native:s-draft",
+        workspace=ws,
+        runtime_kind="native",
+        session_id="s-draft",
+        title="Draft",
+    )
+    wb.add_session(secondary)
+    app._switch_active_view(secondary)
+    app.composer.attach_image(b"image-bytes", "image/png")
+    app.composer._insert("x" * 600)
+    assert any(isinstance(part, tuple) for part in app.composer.parts())
+
+    app._switch_active_view(primary)
+    app._switch_active_view(secondary)
+
+    after = app.composer.parts()
+    assert any(isinstance(part, tuple) and part == (b"image-bytes", "image/png") for part in after)
+    await app._stop_workbench()
+
+
+async def test_a_plain_plugin_command_on_an_untouched_draft_binds_a_session_first(tmp_path: Path, monkeypatch):
+    """A worker-side plugin command must not fall back to another session when its draft has no id yet."""
+    from zettcode.app.agent.worker_pool import StdioReply
+    from zettcode.app.plugins.loader import plain_commands
+    from zettcode.config import ModelConfig, ZettCodeConfig
+    from zettcode.engine.plugins.commands import TextCommandResult
+    from zettcode.engine.plugins.context import PluginContext
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    ws_other = tmp_path / "ws-draft"
+    ws_other.mkdir()
+    ctx = PluginContext(ZettCodeConfig(workspace=tmp_path, models=(ModelConfig(model="fake-model", token="k"),)))
+    ctx.commands.register(
+        "/wsinfo",
+        "inspect workspace state",
+        lambda c: TextCommandResult(message=f"worker:{c.argument}"),
+    )
+    adapted = plain_commands(ctx)
+    created: list[bool] = []
+    closed: list[str] = []
+    worker_requests: list[tuple[str, str, object]] = []
+
+    class _DraftWorker:
+        async def new_session(self, *, pin: bool = False) -> str:
+            created.append(pin)
+            return "sess-bound-1"
+
+        async def close_session(self, session_id: str) -> bool:
+            closed.append(session_id)
+            return True
+
+        async def request(self, method: str, path: str, body: object = None) -> StdioReply:
+            worker_requests.append((method, path, body))
+            return StdioReply(status=200, body={"message": "bound"})
+
+    worker = _DraftWorker()
+
+    class _Pool:
+        async def acquire(self, workspace: Path) -> _DraftWorker:
+            return worker
+
+        def get(self, workspace: Path) -> _DraftWorker:
+            return worker
+
+        async def close_all(self) -> None:
+            return None
+
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app._worker_pool = _Pool()  # type: ignore[assignment]
+    app.commands = (*app.commands, *adapted)
+    app.app.resize(120, 30)
+    app.app.mount()
+    draft = TuiSessionState(
+        key="draft:1",
+        workspace=ws_other.resolve(),
+        runtime_kind="native",
+        title="New session",
+        status="idle",
+    )
+    workbench = app._ensure_workbench()
+    workbench.add_session(draft)
+    app._switch_active_view(draft)
+
+    assert app.submit("/wsinfo beta") is True
+    await asyncio.sleep(0.05)
+
+    assert created == [True]
+    assert ("POST", "/commands/wsinfo", {"argument": "beta", "session_id": "sess-bound-1"}) in worker_requests
+    assert draft.session_id == "sess-bound-1"
+    assert workbench.active_session_key == "native:sess-bound-1"
+    app._workbench_close_session(draft.key)
+    await asyncio.sleep(0.05)
+    assert closed == ["sess-bound-1"], "closing a driverless native row must release its pinned worker slot"
+    await app._stop_workbench()
+
+
+async def test_a_late_compact_percent_reply_stays_bound_to_its_model(tmp_path: Path, monkeypatch):
+    """A slow threshold reply for model A must not overwrite the cached threshold for model B."""
+    from zettcode.app.agent.worker_pool import StdioReply
+    from zettcode.app.ui.secondary_host import _RemoteClient
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    app.app.mount()
+    first_model, second_model = app.client.models[0].name, app.client.models[1].name
+    gates = {55: asyncio.Event(), 65: asyncio.Event()}
+    started = {55: asyncio.Event(), 65: asyncio.Event()}
+    payloads: list[dict[str, object]] = []
+
+    class _Worker:
+        async def request(self, method: str, path: str, body: object = None) -> StdioReply:
+            payloads.append(dict(body))  # type: ignore[arg-type]
+            percent = int(body["compact_percent"])  # type: ignore[index]
+            started[percent].set()
+            await gates[percent].wait()
+            name = first_model if percent == 55 else second_model
+            return StdioReply(status=200, body={"model": {"name": name, "compact_percent": percent}})
+
+    class _Pool:
+        async def acquire(self, workspace: Path) -> _Worker:
+            return _Worker()
+
+        def get(self, workspace: Path) -> None:
+            return None
+
+        async def close_all(self) -> None:
+            return None
+
+    app._worker_pool = _Pool()  # type: ignore[assignment]
+    wb = app._ensure_workbench()
+    session = TuiSessionState(
+        key="native:s-race",
+        workspace=tmp_path.resolve(),
+        runtime_kind="native",
+        session_id="s-race",
+        model=first_model,
+    )
+    wb.add_session(session)
+    app._switch_active_view(session)
+
+    _RemoteClient(app, session).use_compact_percent(55)
+    await started[55].wait()
+    session.model = second_model
+    _RemoteClient(app, session).use_compact_percent(65)
+    await started[65].wait()
+    gates[65].set()
+    await asyncio.sleep(0.02)
+    assert session.compact_percents[second_model] == 65.0
+    gates[55].set()
+    await asyncio.sleep(0.02)
+    assert session.compact_percents[first_model] == 55.0
+    assert session.compact_percents[second_model] == 65.0
+    assert _RemoteClient(app, session).model.compact_percent == 65.0
+    assert payloads == [
+        {"compact_percent": 55, "session_id": "s-race", "model": first_model},
+        {"compact_percent": 65, "session_id": "s-race", "model": second_model},
+    ]
+    await app._stop_workbench()
+
+
+async def test_primary_resume_loads_an_unloaded_sidebar_row_before_switching(tmp_path: Path, monkeypatch):
+    """A saved row discovered in the sidebar must have its history loaded, not show an empty placeholder."""
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    app.app.mount()
+    wb = app._ensure_workbench()
+    primary = app._primary_session_state()
+    assert primary is not None
+    loads: list[str] = []
+
+    def load_transcript(workspace: Path, session_id: str, **kwargs: object):
+        loads.append(session_id)
+        return app._new_secondary_transcript()
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.load_native_session_transcript", load_transcript)
+    monkeypatch.setattr(app, "_build_native_driver", lambda session: None)
+    row = TuiSessionState(
+        key="native:saved-unloaded",
+        workspace=tmp_path.resolve(),
+        runtime_kind="native",
+        session_id="saved-unloaded",
+        title="Saved",
+        status="unloaded",
+    )
+    wb.add_session(row)
+    app._switch_active_view(primary)
+    await app.resume_session("saved-unloaded")
+    assert loads == ["saved-unloaded"]
+    assert row.status == "idle"
+    assert app._workbench is not None and app._workbench.active_session_key == row.key
+    assert app.transcript is row.transcript
+    await app._stop_workbench()
+
+
+async def test_an_invalid_secondary_model_is_rejected_and_a_failed_patch_rolls_back(tmp_path: Path, monkeypatch):
+    """An invalid model must not be left in session/driver state to break the next prompt."""
+    from zettcode.app.agent.conversation.transcript import Transcript
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    app.app.mount()
+    wb = app._ensure_workbench()
+    ws = tmp_path.resolve()
+    first_model, second_model = app.client.models[0].name, app.client.models[1].name
+    driver = NativeServerDriver(
+        "native:s-bad",
+        ws,
+        Transcript(),
+        None,  # type: ignore[arg-type]
+        None,  # type: ignore[arg-type]
+        session_id="s-bad",
+        model=first_model,
+    )
+    session = TuiSessionState(
+        key="native:s-bad",
+        workspace=ws,
+        runtime_kind="native",
+        session_id="s-bad",
+        model=first_model,
+        driver=driver,
+    )
+    wb.add_session(session)
+    app._switch_active_view(session)
+
+    assert app._workbench_set_model(session, "no-such-model") is False
+    assert session.model == first_model and driver.model == first_model
+
+    class _FailingWorker:
+        async def request(self, method: str, path: str, body: object = None) -> object:
+            raise RuntimeError("worker rejected model")
+
+    class _Pool:
+        async def acquire(self, workspace: Path) -> _FailingWorker:
+            return _FailingWorker()
+
+        def get(self, workspace: Path) -> None:
+            return None
+
+        async def close_all(self) -> None:
+            return None
+
+    app._worker_pool = _Pool()  # type: ignore[assignment]
+    assert app._workbench_set_model(session, second_model) is True
+    await asyncio.sleep(0.02)
+    assert session.model == first_model and driver.model == first_model
+    session.driver = None
+    await app._stop_workbench()
+
+
+async def test_a_compact_reply_for_a_different_model_is_not_cached_under_the_requested_one(tmp_path: Path, monkeypatch):
+    """Even with a target model request, a worker reply naming another model must not poison the cache."""
+    from zettcode.app.agent.worker_pool import StdioReply
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    app.app.mount()
+    first_model, second_model = app.client.models[0].name, app.client.models[1].name
+
+    class _Worker:
+        async def request(self, method: str, path: str, body: object = None) -> StdioReply:
+            return StdioReply(status=200, body={"model": {"name": first_model, "compact_percent": 55}})
+
+    class _Pool:
+        async def acquire(self, workspace: Path) -> _Worker:
+            return _Worker()
+
+        def get(self, workspace: Path) -> None:
+            return None
+
+        async def close_all(self) -> None:
+            return None
+
+    app._worker_pool = _Pool()  # type: ignore[assignment]
+    wb = app._ensure_workbench()
+    session = TuiSessionState(
+        key="native:s-mismatch",
+        workspace=tmp_path.resolve(),
+        runtime_kind="native",
+        session_id="s-mismatch",
+        model=second_model,
+        compact_percents={second_model: 70.0},
+    )
+    wb.add_session(session)
+    app._switch_active_view(session)
+    await app._workbench_apply_compact_percent(
+        session,
+        55,
+        model_key=second_model,
+        model_id="gpt-5-mini",
+        seq=1,
+        previous=70.0,
+    )
+    assert session.compact_percents[second_model] == 70.0
+    await app._stop_workbench()
+
+
+async def test_renaming_a_hidden_primary_does_not_overwrite_the_visible_secondary_title(tmp_path: Path, monkeypatch):
+    """The async primary rename must not assign the shared title while a secondary is on screen."""
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    app.app.mount()
+    wb = app._ensure_workbench()
+    primary = app._primary_session_state()
+    assert primary is not None
+    secondary = TuiSessionState(
+        key="native:s-visible",
+        workspace=tmp_path.resolve(),
+        runtime_kind="native",
+        session_id="s-visible",
+        title="Visible Secondary",
+        status="idle",
+    )
+    wb.add_session(secondary)
+    app._switch_active_view(secondary)
+
+    async def rename(title: str) -> str:
+        return title
+
+    app.client.session.rename = rename  # type: ignore[method-assign]
+    app._workbench_rename_session(primary.key, "Hidden Primary Renamed")
+    await asyncio.sleep(0.02)
+    assert primary.title == "Hidden Primary Renamed"
+    assert app._session_title == "Visible Secondary"
+    await app._stop_workbench()
+
+
+async def test_external_draft_can_select_a_catalog_model_when_native_models_exist(tmp_path: Path, monkeypatch):
+    """The external model picker's ids are not native model names and must not be validated against them."""
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    app.app.mount()
+    wb = app._ensure_workbench()
+    draft = TuiSessionState(
+        key="ext:claude-code:draft",
+        workspace=tmp_path.resolve(),
+        runtime_kind="external",
+        harness_id="claude-code",
+        model="sonnet",
+        status="idle",
+    )
+    wb.add_session(draft)
+    app._switch_active_view(draft)
+
+    assert app._workbench_set_model(draft, "opus") is True
+    assert draft.model == "opus"
+    await app._stop_workbench()
+
+
+async def test_a_saved_secondary_with_a_removed_model_builds_a_driver_without_the_obsolete_override(
+    tmp_path: Path, monkeypatch
+):
+    """Discovery may remember a model the configuration no longer offers; the driver must not send it."""
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    app.app.mount()
+    wb = app._ensure_workbench()
+    session = TuiSessionState(
+        key="native:s-removed-model",
+        workspace=tmp_path.resolve(),
+        runtime_kind="native",
+        session_id="s-removed-model",
+        model="model-that-was-removed",
+        effort="high",
+        status="idle",
+    )
+    wb.add_session(session)
+    driver = app._build_native_driver(session)
+    assert session.model is None and session.effort is None
+    assert driver.model is None and driver.effort is None
+    session.driver = None
+    await app._stop_workbench()
+
+
+async def test_secondary_external_history_pages_older_events(tmp_path: Path, monkeypatch):
+    """Opening a saved external row through the workbench must load older pages on scroll, like primary."""
+    from zettcode.app.agent.workbench import external_session_key
+    from zettcode.harness import Prompt
+    from zettcode.sdk import external_session
+
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    monkeypatch.setattr("zettcode.app.ui.sessions.FOREGROUND_REPLAY_LIMIT", 2)
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    app.app.mount()
+    workspace = tmp_path.resolve()
+    session_id = "00112233-4455-6677-8899-aabbccddeeff"
+    journal = external_session._journal(workspace, session_id)
+    journal.initialize(session_id, "scripted", "fixed", foreground=True)
+    turn = journal.begin(Prompt("old question"), sender="User", via="user", group=None)
+    journal.append(turn, "end", text="old answer")
+    turn = journal.begin(Prompt("recent question"), sender="User", via="user", group=None)
+    journal.append(turn, "end", text="recent answer")
+    wb = app._ensure_workbench()
+    row = TuiSessionState(
+        key=external_session_key("scripted", session_id),
+        workspace=workspace,
+        runtime_kind="external",
+        session_id=session_id,
+        harness_id="scripted",
+        model="fixed",
+        title="External saved",
+        status="unloaded",
+    )
+    wb.add_session(row)
+    await app._workbench_activate(row.key)
+    assert row.external_older is not None
+    initial = " ".join(str(getattr(entry, "text", "")) for entry in app.transcript.entries)
+    assert "recent question" in initial and "old question" not in initial
+
+    app.view.scroll_to(0)
+    app._load_older_foreground()
+    task = row.external_history_task
+    assert task is not None
+    await asyncio.wait_for(task, 2)
+    loaded = " ".join(str(getattr(entry, "text", "")) for entry in app.transcript.entries)
+    assert "old question" in loaded and "old answer" in loaded
+    assert "recent question" in loaded and "recent answer" in loaded
+    assert row.external_older is None
+    await app._stop_workbench()
+
+
+async def test_file_mentions_complete_from_the_secondary_workspace(tmp_path: Path, monkeypatch):
+    """The `@` completion surface follows the visible secondary's workspace, not the launch workspace."""
+    from zettcode.files import FileMentions
+    from zettcode.mentions import MentionRegistry
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    first = tmp_path / "workspace-a"
+    second = tmp_path / "workspace-b"
+    first.mkdir()
+    second.mkdir()
+    (first / "only-a.txt").write_text("a", encoding="utf-8")
+    (second / "only-b.txt").write_text("b", encoding="utf-8")
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.mentions = MentionRegistry((FileMentions(first),))
+    app.app.resize(120, 30)
+    app.app.mount()
+    wb = app._ensure_workbench()
+    sec = TuiSessionState(
+        key="native:s-mentions",
+        workspace=second.resolve(),
+        runtime_kind="native",
+        session_id="s-mentions",
+        title="Second workspace",
+        status="idle",
+    )
+    wb.add_session(sec)
+    app._switch_active_view(sec)
+
+    tokens = [item.value for item in app._input_surface().mention_items("only-")]
+    assert tokens == ["@only-b.txt"]
+    assert app._mentions_for_workspace(second.resolve()).expand_token("@only-b.txt") is not None
+    assert app._mentions_for_workspace(second.resolve()).expand_token("@only-a.txt") is None
+    await app._stop_workbench()
+
+
+async def test_secondary_codex_compact_goes_to_the_vendor_not_the_native_handler(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    app.app.mount()
+    wb = app._ensure_workbench()
+    sec = TuiSessionState(
+        key="ext:codex:x",
+        workspace=tmp_path.resolve(),
+        runtime_kind="external",
+        harness_id="codex",
+        model="gpt",
+        session_id="00112233-4455-6677-8899-aabbccddeeff",
+        status="idle",
+    )
+    wb.add_session(sec)
+    app._switch_active_view(sec)
+    sent: list[str] = []
+    monkeypatch.setattr(
+        app, "_workbench_submit_secondary_prompt", lambda session, text, *a, **k: sent.append(text) or True
+    )
+
+    assert app._workbench_run_command(sec, "/compact") is True
+    assert sent == ["/compact"]
+    await app._stop_workbench()
+
+
+async def test_primary_clear_does_not_clear_a_visible_secondary(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    app.app.mount()
+    wb = app._ensure_workbench()
+    sec = TuiSessionState(
+        key="native:s-vis", workspace=tmp_path.resolve(), runtime_kind="native", session_id="s-vis", status="idle"
+    )
+    sec.transcript.notice("secondary sentinel")
+    wb.add_session(sec)
+    app._primary_transcript.notice("primary sentinel")
+    app._switch_active_view(sec)
+
+    await app._run_command("/clear")
+
+    assert any("secondary sentinel" in getattr(e, "text", "") for e in sec.transcript.entries)
+    assert not any("primary sentinel" in getattr(e, "text", "") for e in app._primary_transcript.entries)
     await app._stop_workbench()

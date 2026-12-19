@@ -449,6 +449,11 @@ class AskUserPage(VBox):
         return not self._typing and index == self.selected
 
     # -- input --------------------------------------------------------------
+    def interrupt(self) -> bool:
+        """Decline the question on Ctrl-C, the same as Escape, closing its panel."""
+        self.on_cancel()
+        return True
+
     def capture_event(self, event: AnyEvent, host: Host) -> bool:
         """Take the list keys and leave the editor everything else."""
         key = event_key(event)

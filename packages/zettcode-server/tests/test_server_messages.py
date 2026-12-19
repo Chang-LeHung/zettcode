@@ -173,6 +173,22 @@ async def test_a_message_from_another_session_waits_for_the_chat_and_is_answered
         assert (await http.post("/messages/message-1")).status_code == 404
 
 
+async def test_a_group_message_keeps_its_group_in_the_inbox_and_the_stream():
+    client = FakeClient()
+    async with serve(client) as (http, app):
+        app.state.runner.received(message("ship it", group="review"))
+
+        waiting = (await http.get("/messages")).json()["messages"]
+        assert waiting[0]["group"] == "review"
+
+        stream = app.state.runner.inbox_events()
+        try:
+            name, payload = await anext(stream)
+        finally:
+            await stream.aclose()
+        assert name == "message" and payload["group"] == "review" and payload["text"] == "ship it"
+
+
 async def test_a_message_is_refused_once_too_many_are_waiting():
     from zettcode.server.runner import MAX_INBOX
 

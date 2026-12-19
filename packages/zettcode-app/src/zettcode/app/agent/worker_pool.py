@@ -380,22 +380,36 @@ class StdioServerClient:
             if not completed and self.usable:
                 asyncio.ensure_future(self._send_cancel_rpc(req_id))
 
-    async def new_session(self, *, title: str | None = None) -> str:
+    async def new_session(self, *, title: str | None = None, pin: bool = False) -> str:
         """Create a fresh session in this workspace and return its id."""
-        payload = {"title": title} if title else None
-        reply = await self.request("POST", "/sessions", payload)
+        payload: dict[str, Any] = {}
+        if title:
+            payload["title"] = title
+        if pin:
+            payload["pin"] = True
+        reply = await self.request("POST", "/sessions", payload or None)
         assert isinstance(reply.body, dict)
         return str(reply.body["id"])
 
-    async def open_session(self, session_id: str) -> dict[str, Any]:
-        """Open a stored session on this workspace worker."""
-        reply = await self.request("POST", f"/sessions/{session_id}/open")
+    async def open_session(self, session_id: str, *, pin: bool = False) -> dict[str, Any]:
+        """Open a stored session on this workspace worker, optionally pinning its slot under the same lock."""
+        reply = await self.request("POST", f"/sessions/{session_id}/open", {"pin": True} if pin else None)
         return reply.body if isinstance(reply.body, dict) else {}
 
     async def close_session(self, session_id: str) -> bool:
         """Release the worker slot and OS lock for ``session_id`` when idle."""
         reply = await self.request("POST", f"/sessions/{session_id}/close", timeout=2.0)
         return bool(isinstance(reply.body, dict) and reply.body.get("closed"))
+
+    async def pin_session(self, session_id: str) -> bool:
+        """Keep ``session_id``'s worker slot open while the caller holds it, even when idle and aside."""
+        reply = await self.request("POST", f"/sessions/{session_id}/pin", timeout=2.0)
+        return bool(isinstance(reply.body, dict) and reply.body.get("pinned"))
+
+    async def unpin_session(self, session_id: str) -> bool:
+        """Stop pinning ``session_id`` so an idle slot can be tidied."""
+        reply = await self.request("POST", f"/sessions/{session_id}/unpin", timeout=2.0)
+        return bool(isinstance(reply.body, dict) and reply.body.get("pinned"))
 
     async def current_session(self, session_id: str | None = None) -> dict[str, Any]:
         """Inspect ``session_id`` (or current slot) status including lock state without mutating current."""

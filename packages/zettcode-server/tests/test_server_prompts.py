@@ -312,20 +312,20 @@ async def test_a_second_prompt_while_one_runs_is_refused_with_409_and_the_draft_
     assert client.asked == ["the long one"], "the refused prompt never started"
 
 
-async def test_the_compaction_point_cannot_move_while_a_run_is_going_and_other_settings_still_can():
+async def test_the_compaction_point_can_move_while_a_run_is_going_and_takes_effect_when_it_ends():
     hold = asyncio.Event()
     client = FakeClient(runs=[FakeRun([TextDelta(SESSION, "working")], hold=hold)])
 
     async with serve(client) as http:
         first = asyncio.ensure_future(http.post("/prompts", json={"text": "the long one"}))
         await until(lambda: client.asked)
-        refused = await http.patch("/settings", json={"compact_percent": 50})
+        moved = await http.patch("/settings", json={"compact_percent": 50})
         await http.post("/runs/cancel")
         await first
-        moved = await http.patch("/settings", json={"compact_percent": 50})
+        listed = await http.patch("/settings", json={"compact_percent": 55})
 
-    assert refused.status_code == 409 and refused.json()["error"] == "busy"
     assert moved.status_code == 200 and moved.json()["model"]["compact_percent"] == 50
+    assert listed.status_code == 200 and listed.json()["model"]["compact_percent"] == 55
 
 
 async def test_cancelling_a_run_ends_its_stream_as_cancelled_and_leaves_the_server_ready():

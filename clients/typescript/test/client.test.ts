@@ -458,6 +458,15 @@ describe("the JSON API", () => {
           total: { requests: 1, input_tokens: 10, output_tokens: 2, cache_read_tokens: 0, reasoning_tokens: 0, total_tokens: 12, cache_share: 0 },
         });
       }
+      if (request.url === "/usage/global") {
+        return json(response, {
+          workspaces: [],
+          sessions: [],
+          models: [],
+          days: [],
+          total: { requests: 1, input_tokens: 10, output_tokens: 2, cache_read_tokens: 0, reasoning_tokens: 0, total_tokens: 12, cache_share: 0 },
+        });
+      }
       if (request.url === "/sessions/stats?ids=a%2Cb") {
         return json(response, { stats: [{ id: "a", entries: 4, requests: 2, input_tokens: 10, output_tokens: 2, cache_read_tokens: 0, reasoning_tokens: 0, total_tokens: 12, cache_share: 0 }] });
       }
@@ -481,6 +490,7 @@ describe("the JSON API", () => {
 
     assert.equal((await client.mentions("cli", { limit: 5 }))[0]?.name, "src/cli.py");
     assert.equal((await client.usageLedger()).total.total_tokens, 12);
+    assert.equal((await client.globalUsage()).total.total_tokens, 12);
     assert.deepEqual((await client.sessionStats(["a", "b"])).map((item) => item.id), ["a"]);
     assert.equal((await client.sessionStats())[0]?.id, "a");
     assert.deepEqual(await client.sessionStats([]), []);

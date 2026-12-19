@@ -11,7 +11,9 @@ there is one translation: :func:`translate` for the events, :class:`AgentBridge`
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import replace
+from datetime import date, timedelta
 from typing import TYPE_CHECKING
 
 from zett_agent.events import AgentEvent, AgentEventType
@@ -24,7 +26,7 @@ from zettcode.engine.extensions.mcp_notice import notice_from, notice_level_from
 from zettcode.engine.extensions.relay import MAX_ACTIVITY, SUBAGENT_ACTIVITY
 from zettcode.engine.extensions.usage import USAGE_EVENT_NAME, UsageSnapshot
 from zettcode.engine.server_tools import ServerToolRun, describe_output, not_reported
-from zettcode.engine.storage.ledger import Ledger, SessionStats, SessionUsage, Tally
+from zettcode.engine.storage.ledger import GlobalLedger, Ledger, SessionStats, SessionUsage, Tally, WorkspaceEntry
 
 from .events import (
     AnyEvent,
@@ -56,12 +58,14 @@ from .types import (
     ContextReport,
     ContextShare,
     DayTotals,
+    GlobalUsage,
     ModelCheck,
     ModelTotals,
     SessionStatsInfo,
     SessionTotals,
     Totals,
     Usage,
+    WorkspaceTotals,
     WorkspaceUsage,
 )
 
@@ -181,18 +185,270 @@ def totals_from(tally: Tally) -> Totals:
         cache_read_tokens=tally.cache_read_tokens,
         reasoning_tokens=tally.reasoning_tokens,
         cache_reported=tally.cache_reported,
+        cache_write_tokens=tally.cache_write_tokens,
+        duration_ns=tally.duration_ns,
+        reasoning_duration_ns=tally.reasoning_duration_ns,
+        timed_output_tokens=tally.timed_output_tokens,
+        timed_duration_ns=tally.timed_duration_ns,
+        ttft_ns_sum=tally.ttft_ns_sum,
+        ttft_count=tally.ttft_count,
     )
+
+
+def _day_totals_from(
+    days: Mapping[date, Tally],
+    day_models: Mapping[date, Mapping[str, Tally]],
+    day_hours: Mapping[date, Mapping[int, int]],
+    day_workspaces: Mapping[date, Mapping[str, Tally]] | None = None,
+) -> tuple[DayTotals, ...]:
+    out: list[DayTotals] = []
+    for day, tally in sorted(days.items()):
+        m_map = day_models.get(day, {})
+        ordered_models = tuple(
+            ModelTotals(name, totals_from(m_tally))
+            for name, m_tally in sorted(m_map.items(), key=lambda pair: (-pair[1].total, pair[0]))
+        )
+        ws_map = day_workspaces.get(day, {}) if day_workspaces is not None else {}
+        ordered_ws = tuple(
+            (ws_name, totals_from(ws_tally))
+            for ws_name, ws_tally in sorted(ws_map.items(), key=lambda pair: (-pair[1].total, pair[0]))
+        )
+        h_map = day_hours.get(day, {})
+        ordered_hours = tuple(sorted(h_map.items()))
+        out.append(
+            DayTotals(
+                day=day,
+                tokens=totals_from(tally),
+                models=ordered_models,
+                workspaces=ordered_ws,
+                hours=ordered_hours,
+            )
+        )
+    return tuple(out)
 
 
 def ledger_from(ledger: Ledger) -> WorkspaceUsage:
     """Return the workspace ledger as plain SDK values, ordered the way a page shows it."""
     sessions = sorted(ledger.sessions, key=lambda item: item.updated, reverse=True)
-    models = sorted(ledger.models.items(), key=lambda pair: pair[1].total, reverse=True)
+    models = sorted(ledger.models.items(), key=lambda pair: (-pair[1].total, pair[0]))
     return WorkspaceUsage(
         sessions=tuple(_session_totals(item) for item in sessions),
         models=tuple(ModelTotals(name, totals_from(tally)) for name, tally in models),
-        days=tuple(DayTotals(day, totals_from(tally)) for day, tally in sorted(ledger.days.items())),
+        days=_day_totals_from(ledger.days, ledger.day_models, ledger.day_hours),
         total=totals_from(ledger.total),
+    )
+
+
+def global_ledger_from(ledger: GlobalLedger) -> GlobalUsage:
+    """Return the global ledger across all workspaces as plain SDK values."""
+    workspaces = sorted(ledger.workspaces, key=lambda item: (-item.tally.total, item.workspace))
+    sessions = sorted(ledger.sessions, key=lambda item: (item.updated, item.started, item.session_id), reverse=True)
+    models = sorted(ledger.models.items(), key=lambda pair: (-pair[1].total, pair[0]))
+    return GlobalUsage(
+        workspaces=tuple(_workspace_totals(item) for item in workspaces),
+        sessions=tuple(_session_totals(item) for item in sessions),
+        models=tuple(ModelTotals(name, totals_from(tally)) for name, tally in models),
+        days=_day_totals_from(ledger.days, ledger.day_models, ledger.day_hours, ledger.day_workspaces),
+        total=totals_from(ledger.total),
+    )
+
+
+def _workspace_totals(entry: WorkspaceEntry) -> WorkspaceTotals:
+    """Return one workspace's global ledger row."""
+    ordered_models = tuple(
+        ModelTotals(name, totals_from(tally))
+        for name, tally in sorted(entry.model_tallies.items(), key=lambda pair: (-pair[1].total, pair[0]))
+    )
+    return WorkspaceTotals(
+        workspace=entry.workspace,
+        sessions=entry.sessions,
+        started=entry.started,
+        updated=entry.updated,
+        tokens=totals_from(entry.tally),
+        models=entry.models,
+        model_totals=ordered_models,
+        days=_day_totals_from(entry.days, entry.day_models, entry.day_hours),
+    )
+
+
+#: Supported time windows for ``/usage``, in the order ``t`` cycles through them.
+TIME_WINDOWS: tuple[tuple[str, str], ...] = (
+    ("all", "All"),
+    ("30d", "30d"),
+    ("7d", "7d"),
+    ("today", "Today"),
+)
+
+
+def window_cutoff(window: str, today: date) -> date | None:
+    """Return the first local calendar day included in ``window``, or ``None`` for all time."""
+    if window == "today":
+        return today
+    if window == "7d":
+        return today - timedelta(days=6)
+    if window == "30d":
+        return today - timedelta(days=29)
+    return None
+
+
+def sum_totals(items: Iterable[Totals]) -> Totals:
+    """Combine multiple :class:`Totals` values into one."""
+    requests = input_tokens = output_tokens = cache_read = reasoning = 0
+    cache_write = duration_ns = reasoning_dur = timed_out = timed_dur = ttft_sum = ttft_count = 0
+    cache_reported = True
+    for item in items:
+        requests += item.requests
+        input_tokens += item.input_tokens
+        output_tokens += item.output_tokens
+        cache_read += item.cache_read_tokens
+        reasoning += item.reasoning_tokens
+        cache_reported = cache_reported and item.cache_reported
+        cache_write += item.cache_write_tokens
+        duration_ns += item.duration_ns
+        reasoning_dur += item.reasoning_duration_ns
+        timed_out += item.timed_output_tokens
+        timed_dur += item.timed_duration_ns
+        ttft_sum += item.ttft_ns_sum
+        ttft_count += item.ttft_count
+    return Totals(
+        requests=requests,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        cache_read_tokens=cache_read,
+        reasoning_tokens=reasoning,
+        cache_reported=cache_reported,
+        cache_write_tokens=cache_write,
+        duration_ns=duration_ns,
+        reasoning_duration_ns=reasoning_dur,
+        timed_output_tokens=timed_out,
+        timed_duration_ns=timed_dur,
+        ttft_ns_sum=ttft_sum,
+        ttft_count=ttft_count,
+    )
+
+
+def _models_from_days(days: Sequence[DayTotals]) -> tuple[ModelTotals, ...]:
+    grouped: dict[str, list[Totals]] = {}
+    for entry in days:
+        for model in entry.models:
+            grouped.setdefault(model.model, []).append(model.tokens)
+    combined = [(name, sum_totals(items)) for name, items in grouped.items()]
+    combined.sort(key=lambda pair: (-pair[1].total_tokens, pair[0]))
+    return tuple(ModelTotals(name, tokens) for name, tokens in combined)
+
+
+def _sliced_session(row: SessionTotals, cutoff: date, today: date) -> SessionTotals | None:
+    """Return one session restricted to days in the window, or ``None`` when it spent nothing there."""
+    if not row.days:
+        # A modern session that spent nothing has no day rows either. Unlike a legacy row, whose days
+        # are unknown, it must not be kept just because its file was touched inside the window.
+        if row.tokens.requests == 0 and row.tokens.total_tokens == 0:
+            return None
+        return row if cutoff <= row.updated.astimezone().date() <= today else None
+    days = tuple(entry for entry in row.days if cutoff <= entry.day <= today)
+    if not days:
+        return None
+    tokens = sum_totals(entry.tokens for entry in days)
+    if tokens.requests == 0 and tokens.total_tokens == 0:
+        return None
+    models = _models_from_days(days)
+    return replace(
+        row,
+        tokens=tokens,
+        models=tuple(model.model for model in models) or row.models,
+        days=days,
+    )
+
+
+def slice_workspace_usage(usage: WorkspaceUsage, window: str, today: date) -> WorkspaceUsage:
+    """Return a view of ``usage`` restricted to ``window`` (``all``/``30d``/``7d``/``today``)."""
+    cutoff = window_cutoff(window, today)
+    if cutoff is None:
+        return usage
+    days = tuple(entry for entry in usage.days if cutoff <= entry.day <= today)
+    sessions = tuple(closed for row in usage.sessions if (closed := _sliced_session(row, cutoff, today)) is not None)
+    if not days:
+        return WorkspaceUsage(sessions=sessions, models=(), days=(), total=Totals())
+    total = sum_totals(entry.tokens for entry in days)
+    has_day_models = any(entry.models for entry in days)
+    models = _models_from_days(days) if has_day_models else ()
+    return WorkspaceUsage(sessions=sessions, models=models, days=days, total=total)
+
+
+def slice_global_usage(usage: GlobalUsage, window: str, today: date) -> GlobalUsage:
+    """Return a view of ``usage`` restricted to ``window`` (``all``/``30d``/``7d``/``today``)."""
+    cutoff = window_cutoff(window, today)
+    if cutoff is None:
+        return usage
+    days = tuple(entry for entry in usage.days if cutoff <= entry.day <= today)
+    sessions = tuple(closed for row in usage.sessions if (closed := _sliced_session(row, cutoff, today)) is not None)
+    if not days:
+        return GlobalUsage(workspaces=(), sessions=sessions, models=(), days=(), total=Totals())
+    sessions_by_ws: dict[str, list[SessionTotals]] = {}
+    for row in sessions:
+        if row.workspace is not None:
+            sessions_by_ws.setdefault(row.workspace, []).append(row)
+    has_any_sessions = bool(usage.sessions)
+    workspaces: list[WorkspaceTotals] = []
+    for entry in usage.workspaces:
+        ws_days = tuple(d for d in entry.days if cutoff <= d.day <= today)
+        if not ws_days:
+            continue
+        ws_total = sum_totals(d.tokens for d in ws_days)
+        if ws_total.requests == 0:
+            continue
+        ws_sessions = sessions_by_ws.get(entry.workspace, [])
+        ws_model_totals = _models_from_days(ws_days)
+        started = min((row.started for row in ws_sessions), default=entry.started)
+        updated = max((row.updated for row in ws_sessions), default=entry.updated)
+        ws_session_count = len(ws_sessions) if has_any_sessions else entry.sessions
+        workspaces.append(
+            WorkspaceTotals(
+                workspace=entry.workspace,
+                sessions=ws_session_count,
+                started=started,
+                updated=updated,
+                tokens=ws_total,
+                models=tuple(m.model for m in ws_model_totals) or entry.models,
+                model_totals=ws_model_totals,
+                days=ws_days,
+            )
+        )
+    workspaces.sort(key=lambda item: (-item.tokens.total_tokens, item.workspace))
+    total = sum_totals(entry.tokens for entry in days)
+    has_day_models = any(entry.models for entry in days)
+    models = _models_from_days(days) if has_day_models else ()
+    return GlobalUsage(workspaces=tuple(workspaces), sessions=sessions, models=models, days=days, total=total)
+
+
+def workspace_usage_for(usage: GlobalUsage, workspace: str) -> WorkspaceUsage | None:
+    """Build a single-workspace :class:`WorkspaceUsage` from ``usage`` for drill-down inspection."""
+    entry = next((item for item in usage.workspaces if item.workspace == workspace), None)
+    if entry is None:
+        return None
+    sessions = tuple(row for row in usage.sessions if row.workspace == workspace)
+    return WorkspaceUsage(
+        sessions=sessions,
+        models=entry.model_totals,
+        days=entry.days,
+        total=entry.tokens,
+    )
+
+
+def _session_day_totals(usage: SessionUsage) -> tuple[DayTotals, ...]:
+    """Return one session's per-day spend, with its per-day model breakdown when known."""
+    return tuple(
+        DayTotals(
+            day=day,
+            tokens=totals_from(tally),
+            models=tuple(
+                ModelTotals(name, totals_from(model_tally))
+                for name, model_tally in sorted(
+                    usage.day_models.get(day, {}).items(), key=lambda pair: (-pair[1].total, pair[0])
+                )
+            ),
+        )
+        for day, tally in sorted(usage.days.items())
     )
 
 
@@ -206,6 +462,8 @@ def _session_totals(usage: SessionUsage) -> SessionTotals:
         tokens=totals_from(usage.tally),
         models=usage.models,
         entries=usage.entries,
+        workspace=usage.workspace,
+        days=_session_day_totals(usage),
     )
 
 

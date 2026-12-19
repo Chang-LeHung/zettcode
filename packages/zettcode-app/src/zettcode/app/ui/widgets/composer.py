@@ -347,6 +347,28 @@ class Composer(TextArea):
         self._leave_history()
         self._changed()
 
+    def restore_draft(
+        self,
+        text: str,
+        *,
+        images: dict[str, tuple[bytes, str]] | None = None,
+        pastes: dict[str, str] | None = None,
+    ) -> None:
+        """Put a saved draft back verbatim, with its chip and image maps intact.
+
+        Unlike :meth:`set_text`, a long saved draft is not wrapped into a new outer paste chip: its text already
+        holds the chip labels and image labels it was saved with, and the maps explain them again.
+        """
+        self.clear()
+        if pastes:
+            self.pastes.update(pastes)
+        if images:
+            self.images.update(images)
+        TextArea.show(self, text)
+        self._hits = None
+        self._leave_history()
+        self._changed()
+
     def _attach_image(self, data: bytes, media_type: str) -> str:
         """Stand one clipboard image in for itself and return its chip label.
 

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 from zett_agent.events import AgentEvent, AgentEventType
-from zett_agent.extensions.events import MessageTiming
+from zett_agent.extensions.events import CompactionEvent, MessageTiming
 from zett_agent.messages import AssistantMessage
 from zett_agent.model import ModelEvent, ModelResponse, ModelUsage, ServerToolCall
 
@@ -491,6 +491,42 @@ async def test_a_compaction_throws_the_baseline_away_and_counts_the_whole_conver
     await _call(extension, context, _response(input_tokens=0, output_tokens=10))
 
     assert extension.snapshot("s-1").context_tokens == 20
+
+
+async def test_a_compaction_event_recounts_the_context_without_counting_a_model_call():
+    model = ModelConfig(model="known", token="t")
+    provider = object()
+
+    def config_of(candidate):
+        return model if candidate is provider else None
+
+    extension = UsageExtension(
+        clock=_Clock(1.0, 2.0, 3.0, 4.0),
+        count_context=lambda messages: 10 * len(messages),
+        model_config=config_of,
+    )
+    context = _Context(messages=("a", "b", "r1"))
+    context.model = provider
+    await _call(extension, context, _response(input_tokens=5_000, output_tokens=10))
+    assert extension.snapshot("s-1").context_tokens == 5_000
+
+    context.state.messages = ("a", "summary", "recent")
+    await extension.on_event(
+        context,
+        CompactionEvent(compressed_from=1, compressed_to=2, kept_from=3, kept_to=3, summary="summary"),
+    )
+
+    snapshot = extension.snapshot("s-1")
+    assert snapshot.context_tokens == 30
+    assert (snapshot.requests, snapshot.input_tokens, snapshot.output_tokens) == (1, 5_000, 10)
+    assert extension.measured_context_tokens("s-1", model) == 30
+    event = context.emitted[-1]
+    assert event.type is AgentEventType.CUSTOM and event.name == USAGE_EVENT_NAME
+    assert event.payload["context_tokens"] == 30
+
+    context.state.messages = ("a", "summary", "recent", "r2")
+    await _call(extension, context, _response(input_tokens=0, output_tokens=10))
+    assert extension.snapshot("s-1").context_tokens == 40, "the next silent call grows from the new baseline"
 
 
 async def test_a_session_that_never_reported_any_input_is_counted_whole():

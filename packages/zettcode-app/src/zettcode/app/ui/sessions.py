@@ -175,7 +175,8 @@ class SessionMixin(ShellState):
         # No wait for the run slot: a title of the current conversation is a store write, which the SDK allows beside
         # a run (`Session.rename` checks only when the name would switch conversations).
         renamed = await self.client.session.rename(title)
-        self._session_title = renamed
+        if self._visible_is_primary():
+            self._session_title = renamed
         self._sync_messaging()
         self.app.invalidate()
         return renamed
@@ -214,6 +215,20 @@ class SessionMixin(ShellState):
             self.app.invalidate()
             self._start_next_command()
 
+    def _existing_secondary_session(self, session_id: str):
+        """Return an open secondary entry holding ``session_id``, so a primary resume can route to it."""
+        workbench = self._workbench
+        if workbench is None:
+            return None
+        return next(
+            (
+                item
+                for item in workbench.sessions.values()
+                if not item.is_primary_local and item.session_id == session_id
+            ),
+            None,
+        )
+
     async def resume_session(self, session_id: str, *, allow_foreground: bool = False) -> None:
         """Restore a session without holding the event loop for the work.
 
@@ -225,6 +240,12 @@ class SessionMixin(ShellState):
         """
         if self._foreground_choice is not None and not allow_foreground:
             raise ValueError(f"Use /resume or /new to leave the {self._foreground_choice.title} conversation.")
+        if (existing := self._existing_secondary_session(session_id)) is not None:
+            if existing.status == "unloaded":
+                await self._workbench_activate(existing.key)
+            else:
+                self._switch_active_view(existing)
+            return
         if allow_foreground:
             try:
                 session, history, status = await asyncio.to_thread(self._load_foreground, session_id)
@@ -233,11 +254,11 @@ class SessionMixin(ShellState):
             else:
                 if self.client.busy:
                     raise SessionBusyError("A run is already in progress on this client")
-                await self._stop_side_answer()
+                await self._stop_primary_side_answer()
                 self._install_foreground(session, history, status)
                 return
         stored = await asyncio.to_thread(self._load_session, session_id)
-        await self._stop_side_answer()
+        await self._stop_primary_side_answer()
         self._install_session(stored)
 
     _foreground_history: ForegroundHistory | None = None
@@ -254,7 +275,7 @@ class SessionMixin(ShellState):
     ) -> ForegroundHistory:
         page = session.history(before=history.older if history else None, limit=FOREGROUND_REPLAY_LIMIT)
         events = page.events + history.events if history is not None else page.events
-        live = self.transcript
+        live = self._primary_transcript
         # A loaded page stays visible; the normal display cap still applies to the live suffix.
         rows = Transcript(renderers=live.renderers, presenters=live.presenters, max_entries=len(events) + 1)
         if page.older is not None:
@@ -277,6 +298,9 @@ class SessionMixin(ShellState):
         return ForegroundHistory(events, page.older, rows.entries, anchors, latest_tasks)
 
     def _load_older_foreground(self) -> None:
+        if not self._visible_is_primary():
+            self._load_older_secondary_external()
+            return
         session, history = self._foreground_session, self._foreground_history
         if session is not None and history is not None and history.older is not None:
             if self._foreground_history_task is None:
@@ -303,7 +327,7 @@ class SessionMixin(ShellState):
     async def _prepend_foreground(self, session: ForegroundSession, previous: ForegroundHistory) -> None:
         try:
             history = await asyncio.to_thread(self._read_foreground_page, session, previous)
-            if self._foreground_history is not previous:
+            if self._foreground_history is not previous or not self._visible_is_primary():
                 return
             view = self.view
             source, width = view.transcript_source, view.line_width
@@ -330,14 +354,14 @@ class SessionMixin(ShellState):
                     target = next((history.anchors[key] for key in previous.anchors if key in history.anchors), None)
             follow_tail = view.follow_tail and top > 0
             view.clear_selection()
-            self.transcript.replace_history(history.rows)
+            self._primary_transcript.replace_history(history.rows)
             self._foreground_history = history
             if not follow_tail:
                 new_start = source.entry_start(target, width) if target is not None else None
                 view.scroll_to(0 if new_start is None else new_start + max(0, top - (start or 0)))
             self.app.request_layout()
         except COMMAND_ERRORS + (OSError,) as error:
-            if self._foreground_history is previous:
+            if self._foreground_history is previous and self._visible_is_primary():
                 self.flash(str(error), level="error")
         finally:
             if self._foreground_history_task is asyncio.current_task():
@@ -347,6 +371,32 @@ class SessionMixin(ShellState):
         """Restore a CLI-resolved binding without scheduling work or loading its adapter."""
         self._install_foreground(session, self._read_foreground_page(session), session.saved_status())
 
+    def _sync_hidden_primary_state(self, *, title: str | None, usage: Usage) -> None:
+        """Update the primary workbench entry when its session changed while a secondary is on screen."""
+        primary = self._primary_session_state()
+        if primary is None:
+            return
+        primary.title = title or primary.title
+        primary.usage = usage
+        primary.scroll_top = 0
+        primary.follow_tail = True
+        primary.side_answer = None
+        primary.locked = self.client.session.locked
+
+    def _return_hidden_primary_follow_ups(self) -> None:
+        """Give the hidden primary's held follow-ups back to its draft, without touching the visible secondary."""
+        primary = self._primary_session_state()
+        if primary is None or not primary.follow_ups:
+            return
+        texts = [item.text for item in primary.follow_ups]
+        primary.follow_ups.clear()
+        primary.follow_up_selected = None
+        primary.editing_slot = None
+        restored = "\n\n".join(texts)
+        primary.draft = f"{primary.draft}\n\n{restored}" if primary.draft.strip() else restored
+        noun = "held follow-up" if len(texts) == 1 else "held follow-ups"
+        self._primary_transcript.notice(f"{len(texts)} {noun} {'is' if len(texts) == 1 else 'are'} back in the draft")
+
     def _install_foreground(
         self,
         session: ForegroundSession,
@@ -354,7 +404,7 @@ class SessionMixin(ShellState):
         status: tuple[ExternalUsage, str | None, str | None],
     ) -> None:
         choice = saved_choice(session.harness, session.model)
-        self._clear_side_answer()
+        self._clear_primary_side_answer()
         self._cancel_foreground_history()
         self._foreground_session = session
         self._foreground_retry_text = None
@@ -365,29 +415,46 @@ class SessionMixin(ShellState):
         self._foreground_workspace_write = session.workspace_write
         self._foreground_collaboration = session.collaboration_mode
         self._harness_draft = False
-        self.transcript.clear()
-        self.transcript.replace_history(history.rows)
-        if not self.transcript.entries:
-            self.transcript.notice(f"{choice.title} session {session.id[:8]} has no recorded turns.")
-        self._session_title = choice.title
-        self._usage = Usage()
-        self.composer._hits = None
-        self._refresh_completions()
-        self.view.follow_tail = True
-        self.view.clear_selection()
-        self._sync_lock()
-        self._refresh_tasks()
-        self._return_follow_ups_to_draft()
-        self._sync_primary_workbench()
+        primary_visible = self._visible_is_primary()
+        transcript = self._primary_transcript
+        transcript.clear()
+        transcript.replace_history(history.rows)
+        if not transcript.entries:
+            transcript.notice(f"{choice.title} session {session.id[:8]} has no recorded turns.")
+        title = choice.title
+        usage = Usage()
+        if primary_visible:
+            self._session_title = title
+            self._usage = usage
+            self.composer._hits = None
+            self._refresh_completions()
+            self.view.follow_tail = True
+            self.view.clear_selection()
+            self._sync_lock()
+            self._refresh_tasks()
+            self._return_follow_ups_to_draft()
+            self._sync_primary_workbench(title=title, usage=usage)
+        else:
+            self._sync_primary_workbench(title=title, usage=usage)
+            self._sync_hidden_primary_state(title=title, usage=usage)
+            self._return_hidden_primary_follow_ups()
+            self._refresh_tasks()
         self.app.request_layout()
 
     @property
     def draft(self) -> str:
         """Return composer text for a plugin operation."""
+        if not self._visible_is_primary() and (primary := self._primary_session_state()) is not None:
+            return primary.draft
         return self.composer.text
 
     def set_draft(self, text: str) -> None:
         """Replace the draft without sending a request."""
+        if not self._visible_is_primary() and (primary := self._primary_session_state()) is not None:
+            # A secondary is on screen: the primary's own draft is what the operation meant, and the visible
+            # composer belongs to the other conversation.
+            primary.draft = text
+            return
         self.composer.set_text(text)
 
     def run_operation(self, label: str, operation: Callable[[], Awaitable[None] | None]) -> None:
@@ -454,7 +521,7 @@ class SessionMixin(ShellState):
         self._set_busy(True)
         self.app.invalidate()
         try:
-            await self._stop_side_answer()
+            await self._stop_primary_side_answer()
             forked = await self.client.session.fork()
             loaded = await asyncio.to_thread(self._load_session, forked.id)
         finally:
@@ -467,8 +534,9 @@ class SessionMixin(ShellState):
         # fork's own rows, so a line written first would be wiped by the very thing it
         # is there to describe.
         stored = loaded.stored
-        self._sync_primary_workbench()
-        self.transcript.notice(fork_notice(stored.id, stored.title, previous_id, previous_title, self.client.workspace))
+        self._primary_transcript.notice(
+            fork_notice(stored.id, stored.title, previous_id, previous_title, self.client.workspace)
+        )
         return stored.id
 
     def restore_session(self, session_id: str, *, window: Callable[[], tuple[int, Theme]] | None = None) -> None:
@@ -506,7 +574,7 @@ class SessionMixin(ShellState):
         """
         with collector_paused():
             stored = self.client.sessions.read_blocking(session_id)
-            transcript = self.transcript
+            transcript = self._primary_transcript
             replayed = replay(
                 stored.records,
                 renderers=transcript.renderers,
@@ -521,31 +589,48 @@ class SessionMixin(ShellState):
         return LoadedSession(stored, replayed)
 
     def _install_session(self, loaded: LoadedSession) -> None:
-        """Make a loaded session the visible one. Assignment only; runs on the loop."""
+        """Make a loaded session the visible one, or update the hidden primary if a secondary is on screen."""
+        if (existing := self._existing_secondary_session(loaded.stored.id)) is not None:
+            if existing.status == "unloaded":
+                self._request_activate(existing.key)
+            else:
+                self._switch_active_view(existing)
+            return
         previous = self.model
         previous_effort = self.client.effort
         self.client.sessions.install(loaded.stored)
-        self._clear_side_answer()
-        self.transcript.replace(loaded.replayed.transcript.entries)
+        primary_visible = self._visible_is_primary()
+        transcript = self._primary_transcript
+        self._clear_primary_side_answer()
+        transcript.replace(loaded.replayed.transcript.entries)
         if self._foreground_choice is not None:
             self._leave_foreground()
-            self.composer._hits = None
+            if primary_visible:
+                self.composer._hits = None
         self._harness_draft = False
-        self._refresh_completions()
-        if not self.transcript.entries:
-            self.transcript.welcome(WELCOME)
+        if not transcript.entries:
+            transcript.welcome(WELCOME)
         self._announce_restored_model(previous, loaded.stored)
         self._announce_restored_effort(previous_effort)
-        self.view.follow_tail = True
-        self.view.clear_selection()
-        self._session_title = loaded.stored.title
-        self._sync_lock()
-        self._usage = self.client.usage
-        self._refresh_tasks()
-        # The held follow-ups continued the conversation being left; they are handed back
-        # as text, after the new transcript is up so the line that says so is in it.
-        self._return_follow_ups_to_draft()
-        self._sync_primary_workbench()
+        title = loaded.stored.title
+        usage = self.client.usage
+        if primary_visible:
+            self._refresh_completions()
+            self.view.follow_tail = True
+            self.view.clear_selection()
+            self._session_title = title
+            self._sync_lock()
+            self._usage = usage
+            self._refresh_tasks()
+            # The held follow-ups continued the conversation being left; they are handed back
+            # as text, after the new transcript is up so the line that says so is in it.
+            self._return_follow_ups_to_draft()
+            self._sync_primary_workbench(title=title, usage=usage)
+        else:
+            self._sync_primary_workbench(title=title, usage=usage)
+            self._sync_hidden_primary_state(title=title, usage=usage)
+            self._return_hidden_primary_follow_ups()
+            self._refresh_tasks()
         self.app.request_layout()
 
     def _announce_restored_model(self, previous: ModelInfo | None, stored: StoredSession) -> None:
@@ -561,9 +646,9 @@ class SessionMixin(ShellState):
         if current is None:
             return
         if previous is None or current != previous:
-            self.transcript.announce(f"Model set to {current.name}, the one this session last used.")
+            self._primary_transcript.announce(f"Model set to {current.name}, the one this session last used.")
         elif stored.model and sum(stored.model in (m.name, m.model) for m in self.client.models) != 1:
-            self.transcript.notice(
+            self._primary_transcript.notice(
                 f"This session last used {stored.model}, which is not in your configuration; staying on {current.name}."
             )
 
@@ -577,7 +662,7 @@ class SessionMixin(ShellState):
         """
         current = self.client.effort
         if current and current != previous:
-            self.transcript.announce(f"Reasoning set to {current}, the level this session last used.")
+            self._primary_transcript.announce(f"Reasoning set to {current}, the level this session last used.")
 
     def _remeasure_context_later(self) -> None:
         """Measure the context again, for a figure that cannot be true.
@@ -616,22 +701,50 @@ class SessionMixin(ShellState):
         self._session_title = self.client.session.title
         self._sync_messaging()
 
-    def _title_session_later(self, session_id: str) -> None:
+    def _title_session_later(self, session_id: str, *, question: str | None = None) -> None:
         """Ask the agent to name a session once, off the composer's critical path."""
-        if self._title_task is not None and not self._title_task.done():
+        if question:
+            self._title_questions[session_id] = question
+        existing = self._title_tasks.get(session_id)
+        if existing is not None and not existing.done():
             return
-        self._title_task = asyncio.create_task(self._name_session(session_id))
+        attempts = self._title_attempts.get(session_id, 0)
+        if attempts >= 2:
+            return
+        self._title_attempts[session_id] = attempts + 1
+        task = asyncio.create_task(
+            self._name_session(session_id, question=question or self._title_questions.get(session_id))
+        )
+        self._title_tasks[session_id] = task
+        self._title_task = task
 
-    async def _name_session(self, session_id: str) -> None:
+        def _forget(finished: asyncio.Task[None], sid: str = session_id) -> None:
+            self._forget_title_task(sid, finished)
+
+        task.add_done_callback(_forget)
+
+    def _forget_title_task(self, session_id: str, task: asyncio.Task[None]) -> None:
+        """Drop a finished naming request from the per-session map."""
+        if self._title_tasks.get(session_id) is task:
+            del self._title_tasks[session_id]
+
+    async def _name_session(self, session_id: str, *, question: str | None = None) -> None:
         """Store the title the agent summarizes and show it in the status line."""
+        if session_id != self.client.session.id:
+            return  # the reader moved on; naming it from here would switch back to it
         try:
-            if session_id != self.client.session.id:
-                return  # the reader moved on; naming it from here would switch back to it
-            title = await self.client.session.name_it()
+            title = await self.client.session.name_it(question=question)
         except Exception:
-            return  # naming a session is a nicety; never report its failure
+            title = None  # naming a session is a nicety; never report its failure
         if title is None:
+            if self._title_tasks.get(session_id) is asyncio.current_task():
+                del self._title_tasks[session_id]
+            # If the turn already settled while the first attempt was running, retry once now.
+            if not self._turn_running and self.client.session.id == session_id and self.client.session.title is None:
+                self._title_session_later(session_id)
             return
+        self._title_attempts.pop(session_id, None)
+        self._title_questions.pop(session_id, None)
         if session_id == self.client.session.id:
             if self._visible_is_primary():
                 self._session_title = title
@@ -643,11 +756,16 @@ class SessionMixin(ShellState):
             self._sync_messaging()
 
     async def _stop_title_task(self) -> None:
-        """Stop a title request that is still in flight when the app exits."""
-        if self._title_task is None or self._title_task.done():
+        """Stop any title requests that are still in flight when the app exits."""
+        tasks = [task for task in self._title_tasks.values() if not task.done()]
+        if self._title_task is not None and not self._title_task.done() and self._title_task not in tasks:
+            tasks.append(self._title_task)
+        self._title_tasks.clear()
+        if not tasks:
             return
-        self._title_task.cancel()
-        await asyncio.gather(self._title_task, return_exceptions=True)
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 def fork_notice(

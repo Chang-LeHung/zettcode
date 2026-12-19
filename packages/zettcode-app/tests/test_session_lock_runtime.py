@@ -123,6 +123,23 @@ def test_the_lock_is_retaken_when_the_other_process_lets_go(pair):
     assert second.retake_session() is True and not second.session_locked
 
 
+def test_retaking_a_lock_rereads_permission_the_owner_changed_while_locked(pair):
+    """A locked reader saw the old session permission; retaking must adopt what the owner wrote, not the cache."""
+    from zettcode.engine.permission import Permission
+
+    first, second = pair
+    session_id = first.session_id
+    first.use_permission("full", remember=True)
+    second.use_session(session_id)
+    assert second.session_locked and second.permission is Permission.FULL
+
+    first.use_permission("deny", remember=True)
+    first.session_locks.release()
+
+    assert second.retake_session() is True and not second.session_locked
+    assert second.permission is Permission.DENY
+
+
 @pytest.mark.asyncio
 async def test_closing_the_runtime_lets_go_of_the_session(pair):
     first, second = pair

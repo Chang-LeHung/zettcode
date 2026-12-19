@@ -9,13 +9,14 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from zettcode.config_edit import ConfigEditError, set_keybind
+from zettcode.config_edit import ConfigEditError, remove_keybind, set_keybind
 from zettcode.error_text import describe_error
 from zettcode.keybinds import (
     KEYBIND_DEFAULTS,
     KEYBIND_SPECS_BY_ACTION,
     effective_keybinds,
     format_keybind,
+    format_keybind_keys,
     normalize_keybind,
 )
 from zettcode.plugin_api.presenters import ToolDisplayMode
@@ -27,6 +28,15 @@ from .clipboard import read_image
 from .shell import ASK_SCREEN, NO_MODEL_CHOSEN_IMAGE, NO_MODEL_IMAGE, PAGE_SCREEN, ShellState
 from .widgets.completer import COMMAND_PREFIX
 from .widgets.transcript import MESSAGE_JUMP_KEYS
+
+#: Ergonomic secondary keys active while an action still uses its built-in default binding.
+#: These use Ctrl+Shift+arrows, which terminals send as ordinary CSI modifier sequences, so
+#: they work without configuring Option/Alt as Meta (Option+[ types ``“`` on macOS otherwise).
+_DEFAULT_KEY_ALIASES: dict[str, tuple[str, ...]] = {
+    "toggle_sidebar": ("alt_s",),
+    "prev_workbench_session": ("ctrl_shift_left",),
+    "next_workbench_session": ("ctrl_shift_right",),
+}
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from collections.abc import Callable
@@ -81,6 +91,10 @@ class KeysMixin(ShellState):
             self._keybinds = effective_keybinds(raw_overrides if isinstance(raw_overrides, dict) else None)
         except ValueError:
             self._keybinds = effective_keybinds(None)
+        # Only an explicit ``none`` suppresses a default-empty action's aliases. An empty string
+        # written by an older reset is indistinguishable from an absent entry and means "default".
+        explicit_unbound = getattr(getattr(self.agent.runtime, "config", None), "keybinds_unbound", ())
+        self._unbound_keybinds = set(explicit_unbound or ())
         self._bound_custom_keys = {}
         self._install_custom_keybinds()
         for index in range(1, 10):
@@ -200,16 +214,36 @@ class KeysMixin(ShellState):
             return item
 
         rewritten = tuple(text for item in base if (text := _rewrite_item(item)))
-        if wb is None and not sidebar_visible:
-            return rewritten
         attn, _work, unread = wb.global_summary() if wb is not None else (0, 0, 0)
-        chord_label = format_keybind(self._keybinds.get("workbench_chord", "ctrl_x"))
         extra: list[str] = []
-        if chord_label != "(unbound)":
-            if attn or unread:
-                extra.append(f"{chord_label} ! next alert")
-            extra.extend((f"{chord_label} k switch", f"{chord_label} [/] prev/next", f"{chord_label} n new"))
-        return rewritten + tuple(extra)
+        prev_label = self._keybind_label("prev_workbench_session")
+        next_label = self._keybind_label("next_workbench_session")
+        if prev_label != "(unbound)" and next_label != "(unbound)":
+            shared = 0
+            while shared < min(len(prev_label), len(next_label)) and prev_label[shared] == next_label[shared]:
+                shared += 1
+            if 0 < shared < len(prev_label) and shared < len(next_label):
+                pair = f"{prev_label[:shared]}{prev_label[shared:]}/{next_label[shared:]}"
+            else:
+                pair = f"{prev_label}/{next_label}"
+            extra.append(f"{pair} prev/next")
+        quick_label = self._keybind_label("quick_workbench")
+        if quick_label != "(unbound)":
+            extra.append(f"{quick_label} switch")
+        new_label = self._keybind_label("new_workbench_session")
+        if new_label != "(unbound)":
+            extra.append(f"{new_label} new")
+        if attn or unread:
+            alert_label = self._keybind_label("jump_attention_session")
+            if alert_label != "(unbound)":
+                extra.append(f"{alert_label} next alert")
+        if not extra:
+            return rewritten
+        if not rewritten:
+            return tuple(extra)
+        # Keep the first two established hints (message jump / page scroll) ahead of the
+        # workbench keys so narrow terminals still have a hint that fits.
+        return (*rewritten[:2], *extra, *rewritten[2:])
 
     def _not_capturing_keybind(self) -> bool:
         """Return False while ``KeybindsPage`` is capturing the next keypress for rebinding."""
@@ -231,19 +265,53 @@ class KeysMixin(ShellState):
         return self._not_capturing_keybind
 
     def _keys_for_action(self, action: str) -> tuple[str, ...]:
-        primary = self._keybinds.get(action, "")
-        if not primary:
+        if action in self._unbound_keybinds:
             return ()
-        extras: list[str] = [primary]
+        primary = self._keybinds.get(action, "")
+        keys = [primary] if primary else []
         # Keep ergonomic secondary aliases only while the action stays on its default binding.
         if primary == KEYBIND_DEFAULTS.get(action):
-            if action == "toggle_sidebar":
-                extras.append("alt_s")
-            elif action == "prev_workbench_session":
-                extras.append("alt_,")
-            elif action == "next_workbench_session":
-                extras.append("alt_.")
-        return tuple(dict.fromkeys(extras))
+            keys.extend(_DEFAULT_KEY_ALIASES.get(action, ()))
+        return tuple(dict.fromkeys(keys))
+
+    def _default_keys_for_action(self, action: str) -> tuple[str, ...]:
+        """Return the built-in keys of ``action``, including its default aliases."""
+        default = KEYBIND_DEFAULTS.get(action, "")
+        keys = [default] if default else []
+        keys.extend(_DEFAULT_KEY_ALIASES.get(action, ()))
+        return tuple(dict.fromkeys(keys))
+
+    def _chord_keybind_label(self, action: str, *, default: bool = False) -> str | None:
+        """Return the ``<chord> <key>`` shortcut for an action that has a workbench chord form."""
+        spec = KEYBIND_SPECS_BY_ACTION.get(action)
+        if spec is None or not spec.chord:
+            return None
+        prefix_key = (
+            KEYBIND_DEFAULTS.get("workbench_chord", "ctrl_x")
+            if default
+            else self._keybinds.get("workbench_chord", "ctrl_x")
+        )
+        prefix = format_keybind(prefix_key)
+        if prefix == "(unbound)":
+            return None
+        return f"{prefix} {spec.chord}"
+
+    def _keybind_label(self, action: str) -> str:
+        """Return the effective keys of ``action`` formatted for the reader's keyboard."""
+        label = format_keybind_keys(self._keys_for_action(action))
+        if label != "(unbound)":
+            return label
+        # A default-empty action still has its chord shortcut, so show that instead of (unbound).
+        if not self._default_keys_for_action(action):
+            return self._chord_keybind_label(action) or label
+        return label
+
+    def _default_keybind_label(self, action: str) -> str:
+        """Return the built-in keys of ``action`` formatted for the reader's keyboard."""
+        keys = self._default_keys_for_action(action)
+        if keys:
+            return format_keybind_keys(keys)
+        return self._chord_keybind_label(action, default=True) or format_keybind_keys(keys)
 
     def _bind_custom_action(self, action: str) -> None:
         for old_key in self._bound_custom_keys.pop(action, ()):
@@ -268,19 +336,44 @@ class KeysMixin(ShellState):
                 chord=format_keybind(self._keybinds.get("workbench_chord", "ctrl_x")),
             )
 
-    def _persist_keybind(self, action: str, canonical: str) -> str | None:
-        """Persist one keybinding into ``config.toml`` when a writable config file exists."""
+    def _persist_keybind(self, action: str, canonical: str, *, explicit_unbound: bool = False) -> str | None:
+        """Persist one keybinding into ``config.toml`` when a writable config file exists.
+
+        An explicit unbind is written as ``"none"`` so it can suppress a default-empty action's
+        aliases on the next launch; a default-empty action reset to its default removes its entry.
+        """
         from pathlib import Path
 
         path = getattr(self.client, "config_file", None)
         if not isinstance(path, Path) or not path.is_file():
             return "no writable config file"
         try:
-            updated = set_keybind(path.read_text(encoding="utf-8"), action, canonical, where=path)
+            text = path.read_text(encoding="utf-8")
+            if explicit_unbound:
+                updated = set_keybind(text, action, "none", where=path)
+            elif canonical:
+                updated = set_keybind(text, action, canonical, where=path)
+            else:
+                updated = remove_keybind(text, action, where=path)
             path.write_text(updated, encoding="utf-8")
         except (OSError, ConfigEditError) as error:
             return str(error)
         return None
+
+    def _unbind_conflicts(self, action: str, keys: tuple[str, ...], *, persist: bool) -> str | None:
+        """Unbind every other customizable action holding one of ``keys``; return the first save error."""
+        unsaved: str | None = None
+        if not keys:
+            return None
+        for other in list(self._keybinds):
+            if other == action or not any(key in self._keys_for_action(other) for key in keys):
+                continue
+            self._keybinds[other] = ""
+            self._unbound_keybinds.add(other)
+            self._bind_custom_action(other)
+            if persist and unsaved is None:
+                unsaved = self._persist_keybind(other, "", explicit_unbound=True)
+        return unsaved
 
     def rebind_key(self, action: str, raw_key: str, *, persist: bool = True) -> tuple[str, str | None]:
         """Rebind ``action`` to ``raw_key`` live, unbinding any conflicting customizable action."""
@@ -289,23 +382,44 @@ class KeysMixin(ShellState):
         canonical = normalize_keybind(raw_key)
         unsaved: str | None = None
         if canonical:
-            for other, bound in list(self._keybinds.items()):
-                if other != action and bound == canonical:
-                    self._keybinds[other] = ""
-                    self._bind_custom_action(other)
-                    if persist and unsaved is None:
-                        unsaved = self._persist_keybind(other, "")
+            unsaved = self._unbind_conflicts(action, (canonical,), persist=persist)
         self._keybinds[action] = canonical
+        if canonical:
+            self._unbound_keybinds.discard(action)
+        else:
+            self._unbound_keybinds.add(action)
         self._bind_custom_action(action)
         self._sync_sidebar_keybind_hints()
         self.app.invalidate()
         if persist and unsaved is None:
-            unsaved = self._persist_keybind(action, canonical)
+            unsaved = self._persist_keybind(action, canonical, explicit_unbound=not canonical)
         return canonical, unsaved
+
+    def reset_key(self, action: str, *, persist: bool = True) -> str | None:
+        """Restore one action to its built-in default (and aliases), persisting the change.
+
+        Another action currently holding the default key or one of its aliases is unbound, exactly
+        as :meth:`rebind_key` does, so the restored default is never shadowed.
+        """
+        if action not in KEYBIND_DEFAULTS:
+            raise ValueError(f"Unknown keybind action {action!r}")
+        default_key = KEYBIND_DEFAULTS[action]
+        self._keybinds[action] = default_key
+        self._unbound_keybinds.discard(action)
+        unsaved = self._unbind_conflicts(action, self._keys_for_action(action), persist=persist)
+        self._bind_custom_action(action)
+        self._sync_sidebar_keybind_hints()
+        self.app.invalidate()
+        if not persist:
+            return None
+        if unsaved is None:
+            unsaved = self._persist_keybind(action, default_key)
+        return unsaved
 
     def reset_keybinds(self, *, persist: bool = True) -> str | None:
         """Reset all customizable keybindings to their built-in defaults."""
         unsaved: str | None = None
+        self._unbound_keybinds.clear()
         for action, default_key in KEYBIND_DEFAULTS.items():
             self._keybinds[action] = default_key
             self._bind_custom_action(action)
@@ -827,13 +941,14 @@ class KeysMixin(ShellState):
         # and sits above a panel without taking input, so reading `top` here sent
         # Ctrl-C over an open approval to the generic stop path instead of denying.
         page = next((layer for layer in reversed(self.app.screens) if layer.interactive), None)
-        if page is not None and page.name == PAGE_SCREEN:
+        if page is not None and page.name in (PAGE_SCREEN, ASK_SCREEN):
             if page.widget.interrupt():
                 host.invalidate()
                 return True
-            self.close_page()
-            host.invalidate()
-            return True
+            if page.name == PAGE_SCREEN:
+                self.close_page()
+                host.invalidate()
+                return True
         if self._workbench_cancel_active():
             host.invalidate()
             return True

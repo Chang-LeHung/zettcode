@@ -71,6 +71,48 @@ def test_workspace_ordering_surfaces_attention_and_working_above_pinned(tmp_path
     ]
 
 
+def test_newly_added_workspace_is_prioritized_without_being_pinned(tmp_path: Path):
+    """A newly added unpinned workspace sorts ahead of older unpinned ones even with older live activity."""
+    repo_old = tmp_path / "old"
+    repo_new = tmp_path / "new"
+    wb = WorkbenchState(repo_old, now=10.0)
+    wb.add_session(TuiSessionState("old", repo_old, status="idle", last_activity_at=20.0))
+    wb.ensure_workspace(repo_new, added_at=500.0)
+
+    assert wb.workspaces[repo_new.resolve()].pinned is False
+    assert wb.ordered_workspaces()[0] == repo_new.resolve()
+
+
+def test_session_activity_does_not_make_an_older_workspace_newer(tmp_path: Path):
+    """Creating a session or touching history must not bump a workspace's added_at order."""
+    repo_a = tmp_path / "a"
+    repo_b = tmp_path / "b"
+    wb = WorkbenchState(repo_a, now=1.0)
+    wb.ensure_workspace(repo_b, added_at=2.0)
+    wb.add_session(TuiSessionState("later-session", repo_a, status="idle", last_activity_at=999.0))
+
+    assert wb.workspaces[repo_a.resolve()].added_at == 1.0
+    assert wb.ordered_workspaces()[0] == repo_b.resolve()
+
+
+def test_restart_restores_the_primary_workspace_added_order(tmp_path: Path):
+    primary = tmp_path / "primary"
+    added_later = tmp_path / "later"
+    primary.mkdir()
+    added_later.mkdir()
+    prefs = tmp_path / "workspaces.json"
+    wb = WorkbenchState(primary, now=10.0)
+    wb.workspaces[primary.resolve()].added_at = 1.0
+    wb.ensure_workspace(added_later, added_at=5.0)
+    save_workbench_prefs(wb, prefs)
+
+    restored = WorkbenchState(primary, now=999.0)
+    load_workbench_prefs(restored, prefs)
+
+    assert restored.workspaces[primary.resolve()].added_at == 1.0
+    assert restored.ordered_workspaces()[0] == added_later.resolve()
+
+
 def test_sort_freeze_and_sticky_reading_prevent_jitter(tmp_path: Path):
     repo = tmp_path / "repo"
     wb = WorkbenchState(repo)

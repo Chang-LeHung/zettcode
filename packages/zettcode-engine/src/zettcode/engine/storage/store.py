@@ -63,7 +63,7 @@ from zettcode.wire import BranchCache, SessionCache
 from ..dialogue.side import ORIGIN, READER, SIDE, WATCHED, is_ephemeral_side_run, is_side, is_watched_side
 from .index_io import BINARY_READ_FLAGS, file_stamp, same_open_file
 from .layout import claim_workspace, open_workspace
-from .ledger import Ledger, LedgerReader, SessionStats
+from .ledger import GlobalLedger, GlobalLedgerReader, Ledger, LedgerReader, SessionStats
 from .locks import prune_empty
 from .metadata import (
     MAX_MODEL,
@@ -234,6 +234,8 @@ class SessionPersistenceMixin:
         self._claimed = False
         #: Reads the totals the sessions panel shows; made on the first ask, since most runs never list.
         self._ledger: LedgerReader | None = None
+        #: Reads usage across every owned workspace under the store root; made lazily on demand.
+        self._global_ledger: GlobalLedgerReader | None = None
         super().__init__()
 
     @classmethod
@@ -1371,6 +1373,12 @@ class SessionStore(SessionPersistenceMixin, AgentExtension, SessionStoreService,
         if self._ledger is None:
             self._ledger = LedgerReader(self.root, self.workspace)
         return await asyncio.to_thread(self._ledger.read)
+
+    async def global_ledger(self) -> GlobalLedger:
+        """Return the global ledger across every owned workspace, read off the event loop."""
+        if self._global_ledger is None:
+            self._global_ledger = GlobalLedgerReader(self.root)
+        return await asyncio.to_thread(self._global_ledger.read)
 
     async def on_state(self, context: AgentRunContext) -> None:
         """Restore the conversation and map every context position to a message id."""

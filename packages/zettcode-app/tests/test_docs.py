@@ -520,9 +520,14 @@ def test_the_screens_agree_with_what_the_guide_says_about_them():
         for name, paint, _ in module.SCREENS
     }
     quoted = {
-        "usage-models": ("3.14M tokens", "43 requests · 3 sessions", "61.07%", "2.40M tokens · 34 requests"),
-        "usage-sessions": ("Fix the parser crash", "76.51%", "1.45M", "Pagination for /use"),
-        "usage-calendar": ("Sat 17 Oct 2026", "16 active days · longest streak 4", "168K tokens"),
+        "usage-models": ("3.14M tokens", "43 req · 3 sessions", "61.07%", "2.40M", "55.6/s decode", "Cache"),
+        "usage-sessions": ("Fix the parser crash", "76.51%", "1.45M", "Pagination for /use", "43 req · 3 sessions"),
+        "usage-calendar": (
+            "Sat 17 Oct 2026",
+            "16 active days · longest streak 4",
+            "168K tokens",
+            "43 req · 3 sessions",
+        ),
         "context": (
             "103,241 / 200,000",
             "51.6%",

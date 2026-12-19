@@ -897,6 +897,13 @@ class Totals:
     cache_read_tokens: int = 0
     reasoning_tokens: int = 0
     cache_reported: bool = True
+    cache_write_tokens: int = 0
+    duration_ns: int = 0
+    reasoning_duration_ns: int = 0
+    timed_output_tokens: int = 0
+    timed_duration_ns: int = 0
+    ttft_ns_sum: int = 0
+    ttft_count: int = 0
 
     @property
     def total_tokens(self) -> int:
@@ -909,6 +916,42 @@ class Totals:
         if not self.cache_reported or not self.input_tokens:
             return None
         return self.cache_read_tokens / self.input_tokens
+
+    @property
+    def cache_write_share(self) -> float | None:
+        """Return the share of the input written into the provider's cache, or ``None`` when not measured."""
+        if not self.cache_reported or not self.input_tokens:
+            return None
+        return self.cache_write_tokens / self.input_tokens
+
+    @property
+    def uncached_input_tokens(self) -> int:
+        """Return input tokens that were neither read from nor written to prompt cache."""
+        return max(0, self.input_tokens - self.cache_read_tokens - self.cache_write_tokens)
+
+    @property
+    def avg_ttft_s(self) -> float | None:
+        """Return mean time-to-first-token in seconds across replies that reported it."""
+        if not self.ttft_count:
+            return None
+        return (self.ttft_ns_sum / self.ttft_count) / 1_000_000_000
+
+    @property
+    def tokens_per_second(self) -> float | None:
+        """Return output decode speed in tokens/sec across timed replies."""
+        if self.timed_duration_ns <= 0 or self.timed_output_tokens <= 0:
+            return None
+        return self.timed_output_tokens / (self.timed_duration_ns / 1_000_000_000)
+
+    @property
+    def duration_s(self) -> float:
+        """Return cumulative model duration in seconds."""
+        return self.duration_ns / 1_000_000_000
+
+    @property
+    def reasoning_duration_s(self) -> float:
+        """Return cumulative reasoning duration in seconds."""
+        return self.reasoning_duration_ns / 1_000_000_000
 
 
 @dataclass(frozen=True, slots=True)
@@ -932,6 +975,9 @@ class SessionTotals:
     tokens: Totals
     models: tuple[str, ...]
     entries: int = 0
+    workspace: str | None = None
+    #: What this session spent on each local day, used to rebuild it inside a time window.
+    days: tuple[DayTotals, ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -944,10 +990,13 @@ class ModelTotals:
 
 @dataclass(frozen=True, slots=True)
 class DayTotals:
-    """What one day spent across the workspace."""
+    """What one day spent across the workspace (or globally), with optional per-model/workspace/hour breakdowns."""
 
     day: date
     tokens: Totals
+    models: tuple[ModelTotals, ...] = ()
+    workspaces: tuple[tuple[str, Totals], ...] = ()
+    hours: tuple[tuple[int, int], ...] = ()
 
 
 @dataclass(frozen=True, slots=True)
@@ -961,6 +1010,39 @@ class WorkspaceUsage:
         total: Everything together.
     """
 
+    sessions: tuple[SessionTotals, ...]
+    models: tuple[ModelTotals, ...]
+    days: tuple[DayTotals, ...]
+    total: Totals
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceTotals:
+    """What one workspace spent across its sessions, in the global usage view."""
+
+    workspace: str
+    sessions: int
+    started: datetime | None
+    updated: datetime | None
+    tokens: Totals
+    models: tuple[str, ...]
+    model_totals: tuple[ModelTotals, ...] = ()
+    days: tuple[DayTotals, ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class GlobalUsage:
+    """What every owned workspace in the store has spent, as the ``/usage`` page shows it.
+
+    Attributes:
+        workspaces: One entry per active workspace, busiest first.
+        sessions: Sessions from active workspaces, most recently active first.
+        models: One entry per model across all workspaces, busiest first.
+        days: One entry per day that spent anything across all workspaces, oldest first.
+        total: Everything combined.
+    """
+
+    workspaces: tuple[WorkspaceTotals, ...]
     sessions: tuple[SessionTotals, ...]
     models: tuple[ModelTotals, ...]
     days: tuple[DayTotals, ...]
