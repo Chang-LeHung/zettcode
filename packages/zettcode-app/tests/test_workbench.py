@@ -13,62 +13,163 @@ from zettcode.app.agent.workbench import (
     load_workbench_prefs,
     native_session_key,
     save_workbench_prefs,
+    workspace_activity_score,
 )
 from zettcode.engine.storage.store import SessionStore
 from zettcode.sdk.external_session import ForegroundSession
 
 
-def test_session_priority_tiers_put_live_attention_above_pinned(tmp_path: Path):
+def test_sessions_sort_by_last_activity_with_pinned_first_and_status_never_reorders(tmp_path: Path):
     wb = WorkbenchState(tmp_path / "repo")
     ws = wb.ensure_workspace(tmp_path / "repo")
 
-    idle_new = TuiSessionState("s-idle-new", ws.path, title="idle new", status="idle", last_activity_at=50.0)
-    idle_old = TuiSessionState("s-idle-old", ws.path, title="idle old", status="idle", last_activity_at=10.0)
-    pinned = TuiSessionState("s-pinned", ws.path, title="pinned", status="idle", pinned=True, last_activity_at=5.0)
-    unread = TuiSessionState("s-unread", ws.path, title="unread", status="idle", unread=True, last_activity_at=20.0)
-    work_old = TuiSessionState("s-work-old", ws.path, title="work old", status="working", turn_started_at=100.0)
-    work_new = TuiSessionState("s-work-new", ws.path, title="work new", status="working", turn_started_at=200.0)
-    wait_first = TuiSessionState("s-wait-1", ws.path, title="wait 1", status="waiting_approval", attention_since=30.0)
-    wait_second = TuiSessionState("s-wait-2", ws.path, title="wait 2", status="waiting_question", attention_since=40.0)
+    def make(key: str, activity: float, **fields) -> TuiSessionState:
+        return TuiSessionState(key, ws.path, title=key, last_activity_at=activity, **fields)
 
-    for item in (idle_old, idle_new, pinned, unread, work_old, work_new, wait_second, wait_first):
+    for item in (
+        make("s-idle-old", 10.0, status="idle"),
+        make("s-idle-new", 50.0, status="idle"),
+        make("s-pinned", 5.0, status="idle", pinned=True),
+        make("s-unread", 20.0, status="idle", unread=True),
+        make("s-work", 40.0, status="working", turn_started_at=1.0),
+        make("s-wait", 30.0, status="waiting_approval", attention_since=1.0),
+    ):
         wb.add_session(item)
 
-    order = [s.key for s in wb.ordered_sessions(ws.path)]
-    assert order == [
-        "s-wait-1",
-        "s-wait-2",
-        "s-work-new",
-        "s-work-old",
-        "s-unread",
+    # Pinned stays on top; everything else is purely by last activity, regardless of live status.
+    assert [s.key for s in wb.ordered_sessions(ws.path)] == [
         "s-pinned",
         "s-idle-new",
+        "s-work",
+        "s-wait",
+        "s-unread",
         "s-idle-old",
     ]
 
+    # A background status change does not move a row.
+    wb.sessions["s-idle-old"].status = "waiting_question"
+    assert wb.ordered_sessions(ws.path)[-1].key == "s-idle-old"
 
-def test_workspace_ordering_surfaces_attention_and_working_above_pinned(tmp_path: Path):
+
+def test_workspace_score_uses_capped_recency_tiers_and_ignores_untouched_drafts(tmp_path: Path):
+    now = 10_000_000.0
+    day = 86_400.0
+    repo = tmp_path / "repo"
+
+    def sess(key: str, age_days: float) -> TuiSessionState:
+        return TuiSessionState(key, repo, session_id=key, status="unloaded", last_activity_at=now - age_days * day)
+
+    assert workspace_activity_score([sess("a", 0.5), sess("b", 0.9)], now=now) == 6  # uncapped 3 + 3
+    assert workspace_activity_score([sess("a", 1.5)], now=now) == 2
+    assert workspace_activity_score([sess(f"a{i}", 1.5) for i in range(5)], now=now) == 4  # capped
+    assert workspace_activity_score([sess("a", 5.0)], now=now) == 1
+    assert workspace_activity_score([sess(f"a{i}", 5.0) for i in range(6)], now=now) == 2  # capped
+    assert workspace_activity_score([sess("a", 8.0), sess("b", 90.0)], now=now) == 0
+    # A fresh, never-used [+] draft (even with its WELCOME banner) adds nothing.
+    draft = TuiSessionState("draft:1", repo, last_activity_at=now - 10.0)
+    draft.transcript.welcome("Welcome to ZettCode")
+    assert workspace_activity_score([draft], now=now) == 0
+    # Once the draft gets a real user turn (or starts running), it scores immediately.
+    draft.transcript.user_message("hello")
+    assert workspace_activity_score([draft], now=now) == 3
+    # An untouched empty startup primary session also adds nothing until it has real activity.
+    empty_primary = TuiSessionState("native:p1", repo, session_id="p1", last_activity_at=now, is_primary_local=True)
+    empty_primary.transcript.welcome("Welcome")
+    assert workspace_activity_score([empty_primary], now=now) == 0
+    empty_primary.transcript.user_message("first prompt")
+    assert workspace_activity_score([empty_primary], now=now) == 3
+    # Non-finite activity is ignored even with evidence of a conversation.
+    bad = TuiSessionState("bad", repo, turn_started_at=now, last_activity_at=float("nan"))
+    assert workspace_activity_score([bad], now=now) == 0
+
+
+def test_workspace_score_recency_boundaries_are_inclusive(tmp_path: Path):
+    now = 10_000_000.0
+    day = 86_400.0
+    session = TuiSessionState("native:history", tmp_path, session_id="history", status="unloaded")
+    for cutoff, at_cutoff, past_cutoff in ((day, 3, 2), (2 * day, 2, 1), (7 * day, 1, 0)):
+        session.last_activity_at = now - cutoff
+        assert workspace_activity_score([session], now=now) == at_cutoff
+        session.last_activity_at -= 1
+        assert workspace_activity_score([session], now=now) == past_cutoff
+
+
+def test_workspace_score_excludes_empty_renamed_bound_and_command_only_sessions(tmp_path: Path):
+    now = 10_000_000.0
+    renamed = TuiSessionState("native:p1", tmp_path, title="Renamed", last_activity_at=now, is_primary_local=True)
+    bound = TuiSessionState("native:s1", tmp_path, session_id="s1", last_activity_at=now, unread=True)
+    assert workspace_activity_score([renamed, bound], now=now) == 0
+
+    for session in (renamed, bound):
+        session.status = "working"
+        session.transcript.notice("Command started")
+        session.transcript.markdown("Command output")
+        session.transcript.wait_for_model("Command running", tips=False)
+    assert workspace_activity_score([renamed, bound], now=now) == 0
+    renamed.transcript.settle_wait("Command done")
+    renamed.transcript.start_compaction()
+    assert workspace_activity_score([renamed], now=now) == 0
+    renamed.turn_started_at = now  # Now a real turn starts, even before its first transcript entry.
+    assert workspace_activity_score([renamed, bound], now=now) == 3
+
+    bound.turn_started_at = now
+    assert workspace_activity_score([bound], now=now) == 3
+
+
+def test_workspace_score_keeps_idle_hydrated_conversations(tmp_path: Path):
+    from zettcode.sdk.external_history import TURN_END, HistoryEvent
+    from zettcode.sdk.types import Usage
+
+    now = 10_000_000.0
+    native = TuiSessionState("native:s1", tmp_path, session_id="s1", status="unloaded", last_activity_at=now)
+    assert workspace_activity_score([native], now=now) == 3
+    native.status = "idle"
+    native.transcript.append_answer("Restored answer")
+    assert workspace_activity_score([native], now=now) == 3
+    native.transcript.clear()
+    native.usage = Usage(requests=1)
+    assert workspace_activity_score([native], now=now) == 3
+
+    external = TuiSessionState("ext:codex:s2", tmp_path, runtime_kind="external", session_id="s2", last_activity_at=now)
+    assert workspace_activity_score([external], now=now) == 0
+    external.external_events = (HistoryEvent(1, TURN_END, {"interrupted": True}),)
+    external.transcript.notice("Interrupted")
+    assert workspace_activity_score([external], now=now) == 3
+
+
+def test_workspaces_sort_by_pin_then_score_then_added_at_not_live_status(tmp_path: Path):
+    now = 1_000_000.0
+    day = 86_400.0
     repo_pin = tmp_path / "pinned"
-    repo_work = tmp_path / "working"
-    repo_wait = tmp_path / "waiting"
-    repo_idle = tmp_path / "idle"
+    repo_hot = tmp_path / "hot"
+    repo_warm = tmp_path / "warm"
+    repo_cold_new = tmp_path / "cold-new"
+    repo_cold_old = tmp_path / "cold-old"
 
-    wb = WorkbenchState(repo_idle, now=100.0)
+    wb = WorkbenchState(repo_cold_old, now=1.0, clock=lambda: now)
     wb.ensure_workspace(repo_pin, pinned=True, added_at=1.0)
-    wb.ensure_workspace(repo_work, added_at=2.0)
-    wb.ensure_workspace(repo_wait, added_at=3.0)
+    wb.ensure_workspace(repo_hot, added_at=2.0)
+    wb.ensure_workspace(repo_warm, added_at=3.0)
+    wb.ensure_workspace(repo_cold_new, added_at=500.0)
 
-    wb.add_session(TuiSessionState("a", repo_pin, status="idle", last_activity_at=10.0))
-    wb.add_session(TuiSessionState("b", repo_work, status="working", turn_started_at=20.0))
-    wb.add_session(TuiSessionState("c", repo_wait, status="waiting_approval", attention_since=15.0))
-    wb.add_session(TuiSessionState("d", repo_idle, status="idle", last_activity_at=999.0))
+    for key, repo, age in (
+        ("p", repo_pin, 30 * day),
+        ("h", repo_hot, 3600),
+        ("w", repo_warm, 5 * day),
+        ("c", repo_cold_old, 40 * day),
+    ):
+        wb.add_session(TuiSessionState(key, repo, session_id=key, status="unloaded", last_activity_at=now - age))
+    # A live status without conversation evidence does not hoist a cold workspace above warmer ones.
+    wb.add_session(TuiSessionState("b", repo_cold_new, status="waiting_approval", last_activity_at=now))
 
     assert wb.ordered_workspaces() == [
-        repo_wait.resolve(),
-        repo_work.resolve(),
         repo_pin.resolve(),
-        repo_idle.resolve(),
+        repo_hot.resolve(),
+        repo_warm.resolve(),
+        repo_cold_new.resolve(),  # equal score (0): newer added_at first
+        repo_cold_old.resolve(),
     ]
+    assert wb.workspace_score(repo_hot) == 3 and wb.workspace_score(repo_warm) == 1
 
 
 def test_newly_added_workspace_is_prioritized_without_being_pinned(tmp_path: Path):
@@ -113,7 +214,7 @@ def test_restart_restores_the_primary_workspace_added_order(tmp_path: Path):
     assert restored.ordered_workspaces()[0] == added_later.resolve()
 
 
-def test_sort_freeze_and_sticky_reading_prevent_jitter(tmp_path: Path):
+def test_sort_freeze_prevents_jitter_and_sticky_reading_no_longer_reorders(tmp_path: Path):
     repo = tmp_path / "repo"
     wb = WorkbenchState(repo)
     unread = TuiSessionState("s1", repo, status="idle", unread=True, last_activity_at=10.0)
@@ -121,25 +222,36 @@ def test_sort_freeze_and_sticky_reading_prevent_jitter(tmp_path: Path):
     wb.add_session(unread)
     wb.add_session(other)
 
-    assert [s.key for s in wb.ordered_sessions(repo)] == ["s1", "s2"]
-
-    # Freeze ordering while user navigates sidebar; changing status does not jump rows.
-    wb.set_sort_frozen(True)
-    other.status = "working"
-    other.turn_started_at = 200.0
-    assert [s.key for s in wb.ordered_sessions(repo)] == ["s1", "s2"]
-
-    wb.set_sort_frozen(False)
+    # Strictly by last activity: unread/status are badges, not ordering inputs.
     assert [s.key for s in wb.ordered_sessions(repo)] == ["s2", "s1"]
 
-    # Sticky reading: clicking unread clears the badge visually without dropping it until switch away.
-    other.status = "idle"
+    # Freeze ordering while the user navigates the sidebar; new activity does not jump rows.
+    wb.set_sort_frozen(True)
+    unread.last_activity_at = 100.0
+    assert [s.key for s in wb.ordered_sessions(repo)] == ["s2", "s1"]
+
+    wb.set_sort_frozen(False)
+    assert [s.key for s in wb.ordered_sessions(repo)] == ["s1", "s2"]
+
+    # Reading an unread session clears its badge without moving it.
     wb.activate_session("s1")
     assert unread.unread is False
     assert [s.key for s in wb.ordered_sessions(repo)] == ["s1", "s2"]
-
     wb.activate_session("s2")
-    assert [s.key for s in wb.ordered_sessions(repo)] == ["s2", "s1"]
+    assert [s.key for s in wb.ordered_sessions(repo)] == ["s1", "s2"]
+
+
+def test_next_attention_prefers_oldest_blocked_then_newest_unread(tmp_path: Path):
+    repo = tmp_path / "repo"
+    wb = WorkbenchState(repo)
+    wb.add_session(TuiSessionState("cur", repo))
+    wb.activate_session("cur")
+    wb.add_session(TuiSessionState("u-old", repo, unread=True, last_activity_at=10.0))
+    wb.add_session(TuiSessionState("u-new", repo, unread=True, last_activity_at=20.0))
+    assert wb.next_attention_or_unread().key == "u-new"
+    wb.add_session(TuiSessionState("w2", repo, status="waiting_approval", attention_since=40.0))
+    wb.add_session(TuiSessionState("w1", repo, status="waiting_question", attention_since=30.0))
+    assert wb.next_attention_or_unread().key == "w1"
 
 
 def test_tier4_display_cap_and_show_all_history_toggle(tmp_path: Path):
@@ -147,7 +259,7 @@ def test_tier4_display_cap_and_show_all_history_toggle(tmp_path: Path):
     wb = WorkbenchState(repo)
     for idx in range(TIER4_DISPLAY_CAP + 8):
         wb.add_session(TuiSessionState(f"s{idx}", repo, status="unloaded", last_activity_at=float(idx)))
-    wb.add_session(TuiSessionState("live", repo, status="working", turn_started_at=1.0))
+    wb.add_session(TuiSessionState("live", repo, status="working", turn_started_at=1.0, last_activity_at=10_000.0))
 
     visible, hidden = wb.visible_sessions(repo)
     assert hidden == 8

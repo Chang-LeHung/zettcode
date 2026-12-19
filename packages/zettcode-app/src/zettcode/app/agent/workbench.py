@@ -4,13 +4,17 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import os
 import tempfile
+import time
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
 from zettcode.paths import DEFAULT_STORE
+from zettcode.plugin_api.entries import EntryKind
 from zettcode.plugin_api.state import TurnContext
 from zettcode.sdk.types import Usage
 from zettcode.wording import UNTITLED_SESSION
@@ -169,8 +173,17 @@ class TuiSessionState:
         return self.is_attention or self.is_working or self.run_task is not None and not self.run_task.done()
 
 
+#: Time window and weights for workspace recency-weighted activity scoring.
+_DAY_SECONDS = 86_400.0
+WORKSPACE_SCORE_1D = 3
+WORKSPACE_SCORE_2D = 2
+WORKSPACE_SCORE_7D = 1
+WORKSPACE_CAP_2D = 4
+WORKSPACE_CAP_7D = 2
+
+
 def session_priority_tier(session: TuiSessionState) -> int:
-    """Return the 0..4 priority tier (live state strictly beats pinned)."""
+    """Return the 0..4 status tier used to keep urgent/pinned sessions visible above history caps."""
     if session.is_attention:
         return 0
     if session.is_working:
@@ -182,37 +195,96 @@ def session_priority_tier(session: TuiSessionState) -> int:
     return 4
 
 
+#: Rows produced by a conversation, not generic command Markdown, wait rows, or notices.
+_CONVERSATION_KINDS = frozenset({EntryKind.USER, EntryKind.ANSWER, EntryKind.TOOL, EntryKind.CHANGES, EntryKind.RELAY})
+
+
+def has_conversation_entries(transcript: Transcript) -> bool:
+    """Return whether ``transcript`` contains evidence of a conversation."""
+    from zettcode.plugin_api.entries import ThinkingEntry
+    from zettcode.presenters.text import COMPACTING_LABEL
+
+    return any(
+        entry.kind in _CONVERSATION_KINDS or (isinstance(entry, ThinkingEntry) and entry.title != COMPACTING_LABEL)
+        for entry in transcript.entries
+    )
+
+
+def _is_scored_session(session: TuiSessionState) -> bool:
+    """Return whether ``session`` represents real conversation activity for workspace scoring."""
+    if not math.isfinite(session.last_activity_at) or session.last_activity_at <= 0.0:
+        return False
+    if (
+        (session.status == "unloaded" and session.session_id is not None)
+        or session.turn_started_at is not None
+        or session.usage.requests > 0
+        or has_conversation_entries(session.transcript)
+    ):
+        return True
+    if session.runtime_kind == "external" and session.external_events:
+        from zettcode.sdk.external_history import HistoryEvent
+
+        # A saved turn can replay as only notices (e.g. an interrupted turn or a legacy tool).
+        return any(isinstance(event, HistoryEvent) and event.turn > 0 for event in session.external_events)
+    return False
+
+
+def workspace_activity_score(sessions: Iterable[TuiSessionState], *, now: float | None = None) -> int:
+    """Return the recency-weighted activity score for a workspace's sessions.
+
+    Each session with real activity contributes:
+    - <= 1 day (24h): +3 (uncapped)
+    - 1..2 days (24h..48h): +2 (capped at 4)
+    - 2..7 days (48h..7d): +1 (capped at 2)
+    - > 7 days: 0
+    """
+    current = time.time() if now is None else now
+    if not math.isfinite(current):
+        current = time.time()
+    score_1d = 0
+    score_2d = 0
+    score_7d = 0
+    for session in sessions:
+        if not _is_scored_session(session):
+            continue
+        age = max(0.0, current - session.last_activity_at)
+        if age <= _DAY_SECONDS:
+            score_1d += WORKSPACE_SCORE_1D
+        elif age <= 2.0 * _DAY_SECONDS:
+            score_2d += WORKSPACE_SCORE_2D
+        elif age <= 7.0 * _DAY_SECONDS:
+            score_7d += WORKSPACE_SCORE_7D
+    return score_1d + min(score_2d, WORKSPACE_CAP_2D) + min(score_7d, WORKSPACE_CAP_7D)
+
+
 def session_sort_key(session: TuiSessionState) -> tuple[int, float, str]:
-    """Return the deterministic sort key for ``session`` inside its workspace."""
-    tier = session_priority_tier(session)
-    if tier == 0:
-        # FIFO by attention_since so older blocked approvals/questions never starve.
-        return (
-            0,
-            session.attention_since if session.attention_since is not None else session.last_activity_at,
-            session.key,
-        )
-    if tier == 1:
-        # Sort by turn_started_at descending (never by streaming token timestamps).
-        started = session.turn_started_at if session.turn_started_at is not None else session.last_activity_at
-        return (1, -started, session.key)
-    return (tier, -session.last_activity_at, session.key)
+    """Return the deterministic sort key for ``session`` inside its workspace.
+
+    Pinned sessions stay at the top; within each group sessions are sorted strictly by
+    ``last_activity_at`` descending so background status changes never reorder rows.
+    """
+    activity = session.last_activity_at if math.isfinite(session.last_activity_at) else 0.0
+    return (0 if session.pinned else 1, -activity, session.key)
 
 
 def workspace_sort_key(
-    workspace: WorkspaceEntry, sessions: list[TuiSessionState]
-) -> tuple[int, int, int, int, float, float, str]:
-    """Return the deterministic sort key for a workspace (live-first, then pinned, then newest added/active)."""
-    has_attention = any(s.is_attention for s in sessions)
-    has_working = any(s.is_working for s in sessions)
-    has_unread = any(s.unread or s.sticky_tier2 for s in sessions)
-    latest = max([workspace.added_at, *(s.last_activity_at for s in sessions)])
+    workspace: WorkspaceEntry,
+    sessions: list[TuiSessionState],
+    *,
+    now: float | None = None,
+) -> tuple[int, int, float, float, str]:
+    """Return the deterministic sort key for a workspace.
+
+    Order: pinned first, then higher recency-weighted activity score, then newer ``added_at``,
+    then newest session activity, then canonical path.
+    """
+    score = workspace_activity_score(sessions, now=now)
+    added = workspace.added_at if math.isfinite(workspace.added_at) else 0.0
+    latest = max((s.last_activity_at for s in sessions if _is_scored_session(s)), default=0.0)
     return (
-        0 if has_attention else 1,
-        0 if has_working else 1,
-        0 if has_unread else 1,
         0 if workspace.pinned else 1,
-        -workspace.added_at,
+        -score,
+        -added,
         -latest,
         str(workspace.path),
     )
@@ -221,7 +293,13 @@ def workspace_sort_key(
 class WorkbenchState:
     """In-memory multi-workspace, multi-session state with anti-jitter ordering."""
 
-    def __init__(self, primary_workspace: Path, *, now: float = 0.0) -> None:
+    def __init__(
+        self,
+        primary_workspace: Path,
+        *,
+        now: float = 0.0,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
         self.workspaces: dict[Path, WorkspaceEntry] = {}
         self.sessions: dict[str, TuiSessionState] = {}
         self.hidden_keys: set[str] = set()
@@ -231,6 +309,7 @@ class WorkbenchState:
         self.sidebar_width: int = DEFAULT_SIDEBAR_WIDTH
         self.sort_frozen: bool = False
         self.discovered: bool = False
+        self._clock: Callable[[], float] = time.time if clock is None else clock
         self._frozen_workspaces: list[Path] | None = None
         self._frozen_sessions: dict[Path, list[str]] = {}
         self.ensure_workspace(primary_workspace, added_at=now)
@@ -359,21 +438,28 @@ class WorkbenchState:
         norm = normalize_workspace(workspace)
         return [s for s in self.sessions.values() if s.workspace == norm and s.key not in self.hidden_keys]
 
-    def ordered_workspaces(self) -> list[Path]:
-        """Return workspace paths sorted by live priority, or frozen snapshot order."""
+    def workspace_score(self, workspace: Path, *, now: float | None = None) -> int:
+        """Return the current recency-weighted activity score for ``workspace``."""
+        norm = normalize_workspace(workspace)
+        moment = self._clock() if now is None else now
+        return workspace_activity_score(self.sessions_in(norm), now=moment)
+
+    def ordered_workspaces(self, *, now: float | None = None) -> list[Path]:
+        """Return workspace paths sorted by pinned + recency score + added_at, or frozen snapshot order."""
+        moment = self._clock() if now is None else now
         if self.sort_frozen and self._frozen_workspaces is not None:
             kept = [path for path in self._frozen_workspaces if path in self.workspaces]
             seen = set(kept)
             extras = [path for path in self.workspaces if path not in seen]
-            extras.sort(key=lambda path: workspace_sort_key(self.workspaces[path], self.sessions_in(path)))
+            extras.sort(key=lambda path: workspace_sort_key(self.workspaces[path], self.sessions_in(path), now=moment))
             return kept + extras
         return sorted(
             self.workspaces.keys(),
-            key=lambda path: workspace_sort_key(self.workspaces[path], self.sessions_in(path)),
+            key=lambda path: workspace_sort_key(self.workspaces[path], self.sessions_in(path), now=moment),
         )
 
     def ordered_sessions(self, workspace: Path) -> list[TuiSessionState]:
-        """Return sessions in ``workspace`` sorted by 5-tier priority, or frozen snapshot order."""
+        """Return sessions in ``workspace`` sorted pinned-first then by ``last_activity_at`` descending, or frozen."""
         norm = normalize_workspace(workspace)
         items = self.sessions_in(norm)
         if self.sort_frozen and norm in self._frozen_sessions:
@@ -450,7 +536,7 @@ class WorkbenchState:
         return attention, working, unread
 
     def next_attention_or_unread(self) -> TuiSessionState | None:
-        """Return the highest-priority session waiting on user action, or newest unread."""
+        """Return the highest-priority session waiting on user action (FIFO), or newest unread."""
         candidates = [
             s
             for s in self.sessions.values()
@@ -458,7 +544,19 @@ class WorkbenchState:
         ]
         if not candidates:
             return None
-        return min(candidates, key=session_sort_key)
+
+        def _order(s: TuiSessionState) -> tuple[int, float, str]:
+            activity = s.last_activity_at if math.isfinite(s.last_activity_at) else 0.0
+            if s.is_attention:
+                since = (
+                    s.attention_since
+                    if s.attention_since is not None and math.isfinite(s.attention_since)
+                    else activity
+                )
+                return (0, since, s.key)
+            return (1, -activity, s.key)
+
+        return min(candidates, key=_order)
 
     def workspace_labels(self) -> dict[Path, str]:
         """Compute disambiguated display labels when multiple workspaces share a basename."""
@@ -857,6 +955,7 @@ class NativeSessionSnapshot:
     title: str | None = None
     model: str | None = None
     effort: str | None = None
+    updated_at: float = 0.0
 
 
 def load_native_session_snapshot(
@@ -868,7 +967,7 @@ def load_native_session_snapshot(
     max_entries: int | None = None,
 ) -> NativeSessionSnapshot:
     """Read and replay one persisted native session together with its branch usage and metadata."""
-    from zettcode.engine.storage.metadata import SESSION_METADATA_FILE, read_session_metadata
+    from zettcode.engine.storage.metadata import SESSION_METADATA_FILE, effective_updated_at, read_session_metadata
     from zettcode.engine.storage.store import SessionStore
     from zettcode.sdk.translation import usage_from
 
@@ -884,12 +983,15 @@ def load_native_session_snapshot(
     replayed = replay(stored, **kwargs)
     meta_path = session_store.session_dir(session_id) / SESSION_METADATA_FILE
     metadata = read_session_metadata(meta_path, session_id) if meta_path.is_file() else None
+    data_path = session_store.session_path(session_id)
+    updated_at = effective_updated_at(metadata, data_path).timestamp() if metadata else _folder_mtime(data_path)
     return NativeSessionSnapshot(
         transcript=replayed.transcript,
         usage=usage_from(replayed.usage),
         title=metadata.title if metadata is not None else None,
         model=metadata.model if metadata is not None else None,
         effort=metadata.effort if metadata is not None else None,
+        updated_at=updated_at,
     )
 
 

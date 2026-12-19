@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import math
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from time import monotonic
+from time import monotonic, time
 from typing import Literal
 
 from zettcode.app.agent.workbench import HISTORY_PAGE_STEP, TuiSessionState, WorkbenchState
 from zettcode.tui import (
     ELLIPSIS,
+    SEPARATOR,
     SPINNER,
     AnyEvent,
     Canvas,
@@ -24,18 +26,21 @@ from zettcode.tui import (
     Span,
     Style,
     TextEvent,
+    Theme,
     Widget,
     event_key,
 )
-from zettcode.tui.render import display_width, truncate
+from zettcode.tui.render import blend, display_width, truncate
 from zettcode.wording import UNTITLED_SESSION
 
-#: Compact harness badges so mixed sessions stay legible in a 26–30 column sidebar.
+#: Compact harness badges so mixed sessions stay legible in a narrow sidebar.
 _HARNESS_TAGS: dict[str, str] = {
     "codex": "cx",
     "claude-code": "cl",
     "agy": "ag",
 }
+_SCROLLBAR_COLS = 2
+_TIME_MIN_WIDTH = 30
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,14 +57,74 @@ class SidebarRow:
         return (self.kind, self.workspace, self.session_key)
 
 
-def _harness_tag(session: TuiSessionState) -> str:
-    parts: list[str] = []
-    if session.runtime_kind == "external" and session.harness_id:
-        short = _HARNESS_TAGS.get(session.harness_id, session.harness_id[:4])
-        parts.append(f"[{short}]")
-    if session.locked:
-        parts.append("[ro]")
-    return " ".join(parts)
+def _compact_age(timestamp: float, *, now: float) -> tuple[str, float | None]:
+    """Return a compact 2-4 cell relative age string and age in seconds."""
+    if not math.isfinite(timestamp) or timestamp <= 0.0:
+        return "", None
+    age = max(0.0, now - timestamp)
+    seconds = int(age)
+    if seconds < 60:
+        return "now", age
+    if seconds < 3600:
+        return f"{seconds // 60}m", age
+    if seconds < 86_400:
+        return f"{seconds // 3600}h", age
+    days = seconds // 86_400
+    if days < 14:
+        return f"{days}d", age
+    if days < 60:
+        return f"{days // 7}w", age
+    if days < 365:
+        return f"{days // 30}mo", age
+    return f"{days // 365}y", age
+
+
+def _age_colour(theme: Theme, age_seconds: float | None, *, selected: bool = False) -> str:
+    if selected:
+        return blend(theme.subtle, theme.text, 0.65)
+    if age_seconds is None:
+        return theme.muted
+    if age_seconds < 3600:
+        return theme.accent
+    if age_seconds < 86_400:
+        return theme.subtle
+    return theme.muted
+
+
+def _harness_badge(session: TuiSessionState, theme: Theme, *, selected: bool = False) -> tuple[str, str] | None:
+    if session.runtime_kind != "external" or not session.harness_id:
+        return None
+    short = _HARNESS_TAGS.get(session.harness_id, session.harness_id[:4])
+    if session.harness_id == "claude-code":
+        return short, theme.accent
+    if session.harness_id == "codex":
+        return short, theme.addition
+    if session.harness_id == "agy":
+        return short, theme.warning
+    return short, blend(theme.subtle, theme.text, 0.65) if selected else theme.subtle
+
+
+def _rollup_spans(
+    attn: int,
+    work: int,
+    unread: int,
+    theme: Theme,
+    *,
+    bg: str | None,
+) -> tuple[Span, ...]:
+    """Build coloured live-status count spans (attention, working, unread)."""
+    spans: list[Span] = []
+    if attn:
+        spans.append(Span(f"{attn}!", Style(foreground=theme.warning, background=bg, bold=True)))
+    if work:
+        if spans:
+            spans.append(Span(" ", Style(background=bg)))
+        spans.append(Span(f"{work}⚡", Style(foreground=theme.accent, background=bg, bold=True)))
+    if unread:
+        if spans:
+            spans.append(Span(" ", Style(background=bg)))
+        spans.append(Span(f"{unread}●", Style(foreground=theme.addition, background=bg, bold=True)))
+    return tuple(spans)
 
 
 class WorkspaceSidebar(Widget):
@@ -82,6 +147,7 @@ class WorkspaceSidebar(Widget):
         on_collapse_all: Callable[[], None] | None = None,
         on_resize: Callable[[int], None] | None = None,
         on_rename_session: Callable[[str, str], None] | None = None,
+        clock: Callable[[], float] | None = None,
     ) -> None:
         super().__init__()
         self.workbench = workbench
@@ -98,17 +164,19 @@ class WorkspaceSidebar(Widget):
         self._on_collapse_all = on_collapse_all
         self._on_resize = on_resize
         self._on_rename_session = on_rename_session
+        self._clock: Callable[[], float] = clock if clock is not None else getattr(workbench, "_clock", time)
         self._selected: tuple[str, Path | None, str | None] | None = None
         self._scroll_top = 0
+        self._follow_selection = True
         self._focused = False
         self._hovered = False
-        self._hover_row: int | None = None
-        self._hover_new = False
-        self._hover_fold_all = False
+        self._pointer: tuple[int, int] | None = None
+        self._scrollbar_grab: int | None = None
         self._spinner_index = 0
         self._last_spinner_at = 0.0
         self._new_hitboxes: dict[int, tuple[int, int, Path]] = {}
         self._fold_all_hitbox: tuple[int, int, int] | None = None
+        self._scrollbar_visible = False
         self._renaming_key: str | None = None
         self._rename_text: str = ""
         self._rename_cursor: int = 0
@@ -151,11 +219,9 @@ class WorkspaceSidebar(Widget):
 
     def clear_hover(self, host: Host) -> None:
         """Clear hover state and unfreeze sorting when the pointer leaves the sidebar."""
-        if self._hovered or self._hover_row is not None or self._hover_new or self._hover_fold_all:
+        if self._hovered:
             self._hovered = False
-            self._hover_row = None
-            self._hover_new = False
-            self._hover_fold_all = False
+            self._pointer = None
             self._sync_freeze()
             host.invalidate()
 
@@ -163,9 +229,8 @@ class WorkspaceSidebar(Widget):
         """Release hover/focus freeze when the sidebar is hidden or collapsed by resize."""
         self._hovered = False
         self._focused = False
-        self._hover_row = None
-        self._hover_new = False
-        self._hover_fold_all = False
+        self._pointer = None
+        self._scrollbar_grab = None
         self._renaming_key = None
         self._rename_text = ""
         self._rename_cursor = 0
@@ -217,6 +282,7 @@ class WorkspaceSidebar(Widget):
 
     def on_focus(self) -> None:
         self._focused = True
+        self._follow_selection = True
         self._sync_freeze()
         rows = self.build_rows()
         if rows:
@@ -238,8 +304,12 @@ class WorkspaceSidebar(Widget):
         return constraints.constrain(Size(width, height))
 
     @staticmethod
+    def _header_rows(height: int) -> int:
+        return 1 if height >= 7 else 0
+
+    @staticmethod
     def _footer_rows(height: int) -> int:
-        if height >= 8:
+        if height >= 9:
             return 3
         if height >= 6:
             return 2
@@ -247,49 +317,195 @@ class WorkspaceSidebar(Widget):
             return 1
         return 0
 
+    def _list_bounds(self) -> tuple[int, int]:
+        height = self.rect.height
+        header_rows = self._header_rows(height)
+        footer_rows = self._footer_rows(height)
+        return self.rect.y + header_rows, max(0, height - header_rows - footer_rows)
+
     def render(self, canvas: Canvas) -> None:
+        self._new_hitboxes.clear()
+        self._fold_all_hitbox = None
+        self._scrollbar_visible = False
         if self.rect.empty:
             return
         theme = self.theme
         rows = self.build_rows()
-        self._new_hitboxes.clear()
-        self._fold_all_hitbox = None
         height = self.rect.height
+        header_rows = self._header_rows(height)
         footer_rows = self._footer_rows(height)
-        list_height = max(1, height - footer_rows)
-        selected_idx = self._selected_index(rows)
-        if self._focused:
-            self._ensure_visible(selected_idx, list_height)
-        max_scroll = max(0, len(rows) - list_height)
-        self._scroll_top = max(0, min(self._scroll_top, max_scroll))
-        labels = self.workbench.workspace_labels()
+        list_y = self.rect.y + header_rows
+        list_height = max(0, height - header_rows - footer_rows)
 
-        for offset in range(list_height):
-            row_idx = self._scroll_top + offset
-            if row_idx >= len(rows):
-                break
-            row = rows[row_idx]
-            y = self.rect.y + offset
-            is_selected = self._focused and row_idx == selected_idx
-            is_active = row.kind == "session" and row.session_key == self.workbench.active_session_key
-            is_hovered = self._hovered and self._hover_row == row_idx
-            bg = theme.selection if is_selected else (theme.surface if (is_active or is_hovered) else None)
-            if bg is not None:
-                canvas.fill(self.rect.x, y, self.rect.width, 1, Style(background=bg))
-            self._paint_row(
-                canvas,
-                y,
-                row,
-                labels,
-                bg=bg,
-                active=is_active,
-                selected=is_selected,
-                hovered_new=is_hovered and self._hover_new,
-                hovered_fold=is_hovered and self._hover_fold_all,
-            )
+        if header_rows:
+            self._paint_header(canvas, self.rect.y)
+
+        if list_height > 0:
+            selected_idx = self._selected_index(rows)
+            if self._focused and self._follow_selection:
+                self._ensure_visible(selected_idx, list_height)
+            max_scroll = max(0, len(rows) - list_height)
+            self._scroll_top = max(0, min(self._scroll_top, max_scroll))
+            show_scrollbar = len(rows) > list_height and self.rect.width >= 18
+            self._scrollbar_visible = show_scrollbar
+            row_width = max(1, self.rect.width - (_SCROLLBAR_COLS if show_scrollbar else 0))
+            labels = self.workbench.workspace_labels()
+            now = self._clock()
+            scores = {ws: self.workbench.workspace_score(ws, now=now) for ws in self.workbench.workspaces}
+
+            for offset in range(list_height):
+                row_idx = self._scroll_top + offset
+                if row_idx >= len(rows):
+                    break
+                row = rows[row_idx]
+                y = list_y + offset
+                is_selected = self._focused and row_idx == selected_idx
+                is_active = row.kind == "session" and row.session_key == self.workbench.active_session_key
+                is_hovered = self._pointer_in(y, self.rect.x, self.rect.x + row_width)
+                if is_selected:
+                    bg: str | None = theme.selection
+                elif row.kind == "workspace":
+                    bg = theme.surface_alt if is_hovered else theme.surface
+                elif is_active or is_hovered:
+                    bg = theme.surface
+                else:
+                    bg = None
+                if bg is not None:
+                    canvas.fill(self.rect.x, y, row_width, 1, Style(background=bg))
+                self._paint_row(
+                    canvas,
+                    y,
+                    row_width,
+                    row,
+                    labels,
+                    scores,
+                    now=now,
+                    bg=bg,
+                    active=is_active,
+                    selected=is_selected,
+                )
+
+            if show_scrollbar:
+                self._paint_scrollbar(canvas, list_y, list_height, len(rows))
 
         if footer_rows:
             self._paint_footer(canvas, footer_rows)
+
+    def _pointer_in(self, y: int, x_start: int, x_end: int) -> bool:
+        return self._pointer is not None and self._pointer[1] == y and x_start <= self._pointer[0] < x_end
+
+    def _paint_header(self, canvas: Canvas, y: int) -> None:
+        theme = self.theme
+        x = self.rect.x
+        width = self.rect.width
+        fill = theme.surface_alt
+        canvas.fill(x, y, width, 1, Style(background=fill))
+
+        right_end = x + width
+        has_expanded = any(not entry.collapsed for entry in self.workbench.workspaces.values())
+        if self._on_collapse_all is not None and width >= 18:
+            fold_glyph = "⊟" if has_expanded else "⊞"
+            fold_label = f" {fold_glyph} "
+            fold_w = display_width(fold_label)
+            fold_x = right_end - fold_w
+            hovered = self._pointer_in(y, fold_x, right_end)
+            canvas.draw_spans(
+                fold_x,
+                y,
+                (
+                    Span(
+                        fold_label,
+                        Style(
+                            foreground=theme.accent_bright if hovered else theme.subtle,
+                            background=fill,
+                            bold=hovered,
+                        ),
+                    ),
+                ),
+                max_width=fold_w,
+            )
+            self._fold_all_hitbox = (y, fold_x, fold_x + fold_w)
+            right_end = fold_x
+
+        attn, work, unread = self.workbench.global_summary()
+        summary = _rollup_spans(attn, work, unread, theme, bg=fill)
+        summary_w = sum(display_width(span.text) for span in summary)
+        avail = right_end - x
+        full_title = "Workspaces"
+        short_title = "WS"
+        if summary_w > 0:
+            if avail >= display_width(f" ◫ {full_title}") + summary_w + 1:
+                title_text = full_title
+            elif avail >= display_width(f" ◫ {short_title}") + summary_w + 1:
+                title_text = short_title
+            else:
+                title_text = full_title if width >= 22 else short_title
+                summary = ()
+                summary_w = 0
+        else:
+            title_text = full_title if width >= 22 else short_title
+        if summary_w > 0:
+            sum_x = right_end - summary_w
+            canvas.draw_spans(sum_x, y, summary, max_width=summary_w)
+            right_end = sum_x - 1
+
+        left_budget = max(1, right_end - x)
+        title_spans = (
+            Span(" ◫ ", Style(foreground=theme.accent, background=fill, bold=True)),
+            Span(
+                truncate(title_text, max(0, left_budget - 3), ellipsis=ELLIPSIS),
+                Style(foreground=theme.text, background=fill, bold=True),
+            ),
+        )
+        canvas.draw_spans(x, y, title_spans, max_width=left_budget)
+
+    def _scrollbar_thumb(self, height: int, total: int) -> tuple[int, int]:
+        size = max(1, min(height - 1, round(height * height / total)))
+        travel = height - size
+        return round(travel * self._scroll_top / (total - height)), size
+
+    def _scroll_to_thumb(self, top: int, height: int, total: int) -> None:
+        if height <= 0 or total <= height:
+            return
+        thumb_top, size = self._scrollbar_thumb(height, total)
+        travel = height - size
+        if travel > 0 and top != thumb_top:
+            self._follow_selection = False
+            self._scroll_top = round(min(travel, max(0, top)) * (total - height) / travel)
+
+    def _paint_scrollbar(self, canvas: Canvas, list_y: int, list_height: int, total: int) -> None:
+        theme = self.theme
+        bar_x = self.rect.right - 1
+        track = Style(foreground=theme.muted)
+        thumb = Style(foreground=theme.accent)
+        thumb_y, thumb_h = self._scrollbar_thumb(list_height, total)
+        for row in range(list_height):
+            in_thumb = thumb_y <= row < thumb_y + thumb_h
+            canvas.draw_text(bar_x, list_y + row, "┃" if in_thumb else "│", thumb if in_thumb else track, max_width=1)
+
+    def _paint_hint_line(self, canvas: Canvas, x: int, y: int, width: int, pairs: Sequence[tuple[str, str]]) -> None:
+        theme = self.theme
+        key_style = Style(foreground=theme.accent_bright if self._focused else theme.subtle, bold=True)
+        label_style = Style(foreground=theme.subtle if self._focused else theme.muted)
+        sep_style = Style(foreground=theme.muted)
+        spans: list[Span] = [Span(" ", label_style)]
+        used = 1
+        sep_text = f" {SEPARATOR} "
+        sep_w = display_width(sep_text)
+        for idx, (key, label) in enumerate(pairs):
+            piece_w = display_width(key) + (1 + display_width(label) if label else 0)
+            need = piece_w + (sep_w if idx else 0)
+            if used + need > width:
+                break
+            if idx:
+                spans.append(Span(sep_text, sep_style))
+                used += sep_w
+            spans.append(Span(key, key_style))
+            used += display_width(key)
+            if label:
+                spans.append(Span(f" {label}", label_style))
+                used += 1 + display_width(label)
+        canvas.draw_spans(x, y, tuple(spans), max_width=width)
 
     def _paint_footer(self, canvas: Canvas, footer_rows: int) -> None:
         theme = self.theme
@@ -304,117 +520,78 @@ class WorkspaceSidebar(Widget):
                 max_width=width,
             )
             start_y += 1
-            if self.is_renaming:
-                hint_lines: tuple[str, ...] = (
-                    "Rename session title",
-                    "Enter save · Esc cancel",
+        if self.is_renaming:
+            if footer_rows >= 2:
+                canvas.draw_spans(
+                    x,
+                    start_y,
+                    (
+                        Span(
+                            truncate(" Rename session title", width, ellipsis=ELLIPSIS), Style(foreground=theme.subtle)
+                        ),
+                    ),
+                    max_width=width,
                 )
-            elif self._focused:
-                hint_lines = (
-                    "↑↓ ←→ c fold p pin i rename",
-                    f"Enter · n new · {self._hint_focus}",
+                self._paint_hint_line(canvas, x, start_y + 1, width, (("Enter", "save"), ("Esc", "cancel")))
+            else:
+                self._paint_hint_line(canvas, x, start_y, width, (("Enter", "save"), ("Esc", "cancel")))
+            return
+        if self._focused:
+            if footer_rows >= 2:
+                self._paint_hint_line(
+                    canvas,
+                    x,
+                    start_y,
+                    width,
+                    (("↑↓", ""), ("c", "fold"), ("p", "pin"), ("i", "rename")),
+                )
+                self._paint_hint_line(
+                    canvas,
+                    x,
+                    start_y + 1,
+                    width,
+                    (("Enter", ""), ("n", "new"), (self._hint_focus, "")),
                 )
             else:
-                hint_lines = (
-                    f"{self._hint_focus} focus · Drag bar",
-                    f"{self._hint_toggle} hide · {self._hint_chord} menu",
-                )
-        elif footer_rows == 2:
-            if self.is_renaming:
-                hint_lines = (
-                    "Rename session title",
-                    "Enter save · Esc cancel",
-                )
-            elif self._focused:
-                hint_lines = (
-                    "↑↓ ←→ c fold p pin i rename",
-                    f"Enter · n new · {self._hint_focus}",
-                )
-            else:
-                hint_lines = (
-                    f"{self._hint_focus} focus · Drag bar",
-                    f"{self._hint_toggle} hide · {self._hint_chord} menu",
-                )
+                self._paint_hint_line(canvas, x, start_y, width, (("↑↓", ""), ("p", "pin"), (self._hint_focus, "")))
+            return
+        if footer_rows >= 2:
+            self._paint_hint_line(canvas, x, start_y, width, ((self._hint_focus, "focus"), ("Drag", "bar")))
+            self._paint_hint_line(
+                canvas, x, start_y + 1, width, ((self._hint_toggle, "hide"), (self._hint_chord, "menu"))
+            )
         else:
-            if self.is_renaming:
-                hint_lines = ("Enter save · Esc cancel",)
-            else:
-                hint_lines = (
-                    f"↑↓ · p pin · {self._hint_focus}" if self._focused else f"{self._hint_focus} focus · Drag bar",
-                )
-        hint_fg = theme.subtle if self._focused else theme.muted
-        for offset, raw in enumerate(hint_lines):
-            text = truncate(f" {raw}", width, ellipsis=ELLIPSIS)
-            canvas.draw_spans(x, start_y + offset, (Span(text, Style(foreground=hint_fg)),), max_width=width)
+            self._paint_hint_line(canvas, x, start_y, width, ((self._hint_focus, "focus"), ("Drag", "bar")))
 
     def _paint_row(
         self,
         canvas: Canvas,
         y: int,
+        width: int,
         row: SidebarRow,
         labels: dict[Path, str],
+        scores: dict[Path, int],
         *,
+        now: float,
         bg: str | None,
         active: bool,
         selected: bool,
-        hovered_new: bool = False,
-        hovered_fold: bool = False,
     ) -> None:
         theme = self.theme
         x = self.rect.x
-        width = self.rect.width
+        guide_fg = blend(theme.border, theme.muted, 0.55)
+        sel_sub = blend(theme.subtle, theme.text, 0.65)
+
         if row.kind == "workspace" and row.workspace is not None:
             entry = self.workbench.workspaces[row.workspace]
             arrow = "▸" if entry.collapsed else "▾"
-            pin = "★" if entry.pinned else "☆"
             attn, work, unread = self.workbench.workspace_summary(row.workspace)
-            rollup = ""
-            if entry.collapsed:
-                parts = []
-                if attn:
-                    parts.append(f"{attn}!")
-                if work:
-                    parts.append(f"{work}⚡")
-                if unread:
-                    parts.append(f"{unread}●")
-                if parts:
-                    rollup = " ".join(parts) + " "
-            plus = "[+]"
-            right_text = f"{rollup}{plus}"
-            right_w = display_width(right_text)
-            left_budget = max(1, width - right_w - 1)
-            prefix = f"{arrow} {pin} "
-            name = truncate(
-                labels.get(row.workspace, entry.label), max(1, left_budget - display_width(prefix)), ellipsis=ELLIPSIS
-            )
-            left_style = Style(foreground=theme.text, background=bg, bold=True)
-            canvas.draw_spans(
-                x,
-                y,
-                (
-                    Span(f"{arrow} ", Style(foreground=theme.muted, background=bg)),
-                    Span(
-                        f"{pin} ",
-                        Style(
-                            foreground=theme.accent_bright if entry.pinned else theme.muted,
-                            background=bg,
-                            bold=entry.pinned,
-                        ),
-                    ),
-                    Span(name, left_style),
-                ),
-                max_width=left_budget,
-            )
-            plus_x = x + max(0, width - display_width(plus))
-            if rollup:
-                rollup_x = max(x + left_budget, plus_x - display_width(rollup))
-                rollup_fg = theme.warning if attn else (theme.accent if work else theme.addition)
-                canvas.draw_spans(
-                    rollup_x,
-                    y,
-                    (Span(rollup, Style(foreground=rollup_fg, background=bg, bold=True)),),
-                    max_width=plus_x - rollup_x,
-                )
+            score = scores.get(row.workspace, 0)
+            plus = " + "
+            plus_w = display_width(plus)
+            right_end = x + width
+
+            plus_x = max(x, right_end - plus_w)
             canvas.draw_spans(
                 plus_x,
                 y,
@@ -422,13 +599,57 @@ class WorkspaceSidebar(Widget):
                     Span(
                         plus,
                         Style(
-                            foreground=theme.accent_bright if hovered_new else theme.accent, background=bg, bold=True
+                            foreground=(
+                                theme.accent_bright if self._pointer_in(y, plus_x, plus_x + plus_w) else theme.accent
+                            ),
+                            background=bg,
+                            bold=True,
                         ),
                     ),
                 ),
-                max_width=display_width(plus),
+                max_width=plus_w,
             )
-            self._new_hitboxes[y] = (plus_x, plus_x + display_width(plus), row.workspace)
+            self._new_hitboxes[y] = (plus_x, plus_x + plus_w, row.workspace)
+            right_end = plus_x
+
+            arrow_fg = sel_sub if selected else (theme.subtle if not entry.collapsed else theme.muted)
+            prefix_spans: list[Span] = [
+                Span(" ", Style(background=bg)),
+                Span(f"{arrow} ", Style(foreground=arrow_fg, background=bg)),
+            ]
+            if entry.pinned:
+                prefix_spans.append(Span("★ ", Style(foreground=theme.accent_bright, background=bg, bold=True)))
+            prefix_w = sum(display_width(span.text) for span in prefix_spans)
+
+            if entry.collapsed:
+                rollup = _rollup_spans(attn, work, unread, theme, bg=bg)
+                rollup_w = sum(display_width(span.text) for span in rollup)
+                if rollup_w > 0 and right_end - x >= prefix_w + 5 + rollup_w + 1:
+                    rx = right_end - rollup_w
+                    canvas.draw_spans(rx, y, rollup, max_width=rollup_w)
+                    right_end = rx - 1
+            else:
+                count = len(self.workbench.sessions_in(row.workspace))
+                if count > 0:
+                    count_text = str(count)
+                    count_w = display_width(count_text)
+                    if right_end - x >= prefix_w + 8 + count_w + 1:
+                        cx = right_end - count_w
+                        canvas.draw_spans(
+                            cx,
+                            y,
+                            (Span(count_text, Style(foreground=sel_sub if selected else theme.muted, background=bg)),),
+                            max_width=count_w,
+                        )
+                        right_end = cx - 1
+
+            left_budget = max(1, right_end - x)
+            name_budget = max(1, left_budget - prefix_w)
+            name = truncate(labels.get(row.workspace, entry.label), name_budget, ellipsis=ELLIPSIS)
+            warm = score > 0 or entry.pinned or attn > 0 or work > 0
+            name_fg = theme.text if (warm or selected) else blend(theme.subtle, theme.text, 0.25)
+            prefix_spans.append(Span(name, Style(foreground=name_fg, background=bg, bold=True)))
+            canvas.draw_spans(x, y, tuple(prefix_spans), max_width=left_budget)
             return
 
         if row.kind == "session" and row.session_key is not None:
@@ -438,98 +659,115 @@ class WorkspaceSidebar(Widget):
             if self._renaming_key == row.session_key:
                 self._paint_rename_row(canvas, x, y, width, bg)
                 return
-            glyph, glyph_fg = self._session_glyph(session)
-            pin = "★" if session.pinned else "☆"
-            pin_w = display_width(pin)
-            tag = _harness_tag(session)
-            tag_w = pin_w + (1 + display_width(tag) if tag else 0)
-            title_budget = max(1, width - 4 - tag_w)
+            glyph, glyph_fg = self._session_glyph(session, selected=selected)
+
+            # Build optional right-side metadata from right to left, leaving room for the title.
+            right_parts: list[tuple[str, Style]] = []
+            if session.pinned:
+                right_parts.append(("★", Style(foreground=theme.accent_bright, background=bg, bold=True)))
+            if session.locked:
+                right_parts.append(("[ro]", Style(foreground=theme.warning, background=bg)))
+            if (badge := _harness_badge(session, theme, selected=selected)) is not None:
+                tag_text, tag_fg = badge
+                right_parts.append((tag_text, Style(foreground=tag_fg, background=bg)))
+            if self.rect.width >= _TIME_MIN_WIDTH:
+                age_text, age_secs = _compact_age(session.last_activity_at, now=now)
+                if age_text:
+                    right_parts.append(
+                        (age_text, Style(foreground=_age_colour(theme, age_secs, selected=selected), background=bg))
+                    )
+
+            lead_w = 3 + display_width(glyph) + 1  # "▌  " or " │ " (3) + "{glyph} "
+            min_title = 7
+            right_end = x + width - 1  # Keep 1-cell breathing margin on the right edge.
+            drawn_right: list[tuple[int, str, Style]] = []
+            cursor_x = right_end
+            for text, style in right_parts:
+                piece_w = display_width(text)
+                if cursor_x - piece_w < x + lead_w + min_title + 1:
+                    continue
+                cursor_x -= piece_w
+                drawn_right.append((cursor_x, text, style))
+                cursor_x -= 1  # Gap before the next tag to the left.
+
+            right_limit = drawn_right[-1][0] - 1 if drawn_right else max(x + lead_w, x + width - 1)
+            title_budget = max(1, right_limit - (x + lead_w))
             title = truncate(session.title, title_budget, ellipsis=ELLIPSIS)
             fg = (
                 theme.text
                 if (active or selected or session.unread or session.is_attention or session.is_working)
-                else theme.muted
+                else theme.subtle
             )
-            spans = [
-                Span("  ", Style(background=bg)),
+            lead_span = (
+                Span("▌  ", Style(foreground=theme.accent_bright, background=bg, bold=True))
+                if active
+                else Span(" │ ", Style(foreground=guide_fg, background=bg))
+            )
+            left_spans = (
+                lead_span,
                 Span(
                     f"{glyph} ",
-                    Style(foreground=glyph_fg, background=bg, bold=session.is_attention or session.is_working),
-                ),
-                Span(title, Style(foreground=fg, background=bg, bold=active or session.unread)),
-            ]
-            canvas.draw_spans(x, y, tuple(spans), max_width=max(1, width - tag_w))
-            pin_x = x + max(0, width - pin_w)
-            canvas.draw_spans(
-                pin_x,
-                y,
-                (
-                    Span(
-                        pin,
-                        Style(
-                            foreground=theme.accent_bright if session.pinned else theme.muted,
-                            background=bg,
-                            bold=session.pinned,
-                        ),
+                    Style(
+                        foreground=glyph_fg,
+                        background=bg,
+                        bold=active or session.is_attention or session.is_working or session.unread,
                     ),
                 ),
-                max_width=pin_w,
+                Span(title, Style(foreground=fg, background=bg, bold=active or session.unread)),
             )
-            if tag:
-                tag_x = x + max(0, width - pin_w - 1 - display_width(tag))
-                canvas.draw_spans(
-                    tag_x,
-                    y,
-                    (Span(tag, Style(foreground=theme.subtle, background=bg)),),
-                    max_width=display_width(tag),
-                )
+            canvas.draw_spans(x, y, left_spans, max_width=max(1, right_limit - x))
+            for rx, text, style in drawn_right:
+                canvas.draw_spans(rx, y, (Span(text, style),), max_width=display_width(text))
             return
 
         if row.kind == "more":
             ws_entry = self.workbench.workspaces.get(row.workspace) if row.workspace is not None else None
             has_disk = ws_entry is not None and ws_entry.has_more_on_disk
             if row.hidden_count <= 0:
-                label = "  … Load more sessions"
+                label = "… Load more sessions"
             else:
                 step = min(HISTORY_PAGE_STEP, row.hidden_count)
                 suffix = "+" if has_disk else ""
                 label = (
-                    f"  … +{step} more ({row.hidden_count}{suffix} left)"
+                    f"… +{step} more ({row.hidden_count}{suffix} left)"
                     if row.hidden_count > HISTORY_PAGE_STEP or has_disk
-                    else f"  … +{row.hidden_count} more"
+                    else f"… +{row.hidden_count} more"
                 )
-            text = truncate(label, width, ellipsis=ELLIPSIS)
-            canvas.draw_spans(x, y, (Span(text, Style(foreground=theme.muted, background=bg)),), max_width=width)
+            text = truncate(label, max(1, width - 3), ellipsis=ELLIPSIS)
+            canvas.draw_spans(
+                x,
+                y,
+                (
+                    Span(" │ ", Style(foreground=guide_fg, background=bg)),
+                    Span(text, Style(foreground=theme.text if selected else theme.subtle, background=bg)),
+                ),
+                max_width=width,
+            )
             return
 
         if row.kind == "less":
-            text = truncate("  − Show less", width, ellipsis=ELLIPSIS)
-            canvas.draw_spans(x, y, (Span(text, Style(foreground=theme.subtle, background=bg)),), max_width=width)
+            text = truncate("− Show less", max(1, width - 3), ellipsis=ELLIPSIS)
+            canvas.draw_spans(
+                x,
+                y,
+                (
+                    Span(" │ ", Style(foreground=guide_fg, background=bg)),
+                    Span(text, Style(foreground=theme.text if selected else theme.subtle, background=bg)),
+                ),
+                max_width=width,
+            )
             return
 
         if row.kind == "add":
-            has_expanded = any(not entry.collapsed for entry in self.workbench.workspaces.values())
-            fold_btn = "[fold]" if has_expanded and width >= 22 else ""
-            fold_w = display_width(fold_btn)
-            add_budget = max(1, width - (fold_w + 1 if fold_btn else 0))
-            text = truncate("  + Add workspace", add_budget, ellipsis=ELLIPSIS)
-            canvas.draw_spans(x, y, (Span(text, Style(foreground=theme.accent, background=bg)),), max_width=add_budget)
-            if fold_btn:
-                fold_x = x + max(0, width - fold_w)
-                canvas.draw_spans(
-                    fold_x,
-                    y,
-                    (
-                        Span(
-                            fold_btn,
-                            Style(foreground=theme.text if hovered_fold else theme.muted, background=bg),
-                        ),
-                    ),
-                    max_width=fold_w,
-                )
-                self._fold_all_hitbox = (y, fold_x, fold_x + fold_w)
+            text = truncate(" + Add workspace", width, ellipsis=ELLIPSIS)
+            canvas.draw_spans(
+                x,
+                y,
+                (Span(text, Style(foreground=theme.text if selected else theme.accent, background=bg)),),
+                max_width=width,
+            )
 
-    def _session_glyph(self, session: TuiSessionState) -> tuple[str, str]:
+    def _session_glyph(self, session: TuiSessionState, *, selected: bool = False) -> tuple[str, str]:
         theme = self.theme
         if session.is_attention:
             return "!", theme.warning
@@ -540,7 +778,7 @@ class WorkspaceSidebar(Widget):
             return "●", theme.addition
         if session.key == self.workbench.active_session_key:
             return "▸", theme.accent
-        return "○", theme.muted
+        return "○", blend(theme.subtle, theme.text, 0.65) if selected else theme.muted
 
     def _paint_rename_row(self, canvas: Canvas, x: int, y: int, width: int, bg: str | None) -> None:
         theme = self.theme
@@ -708,48 +946,48 @@ class WorkspaceSidebar(Widget):
 
     def _handle_mouse(self, event: MouseEvent, host: Host) -> bool:
         inside = self.rect.contains(event.x, event.y)
-        list_height = max(1, self.rect.height - self._footer_rows(self.rect.height))
-        if event.action is MouseAction.MOVE:
-            rel_y = event.y - self.rect.y
-            rows = self.build_rows() if inside else []
-            next_row = (
-                self._scroll_top + rel_y
-                if (inside and 0 <= rel_y < list_height and self._scroll_top + rel_y < len(rows))
-                else None
-            )
-            box = self._new_hitboxes.get(event.y) if inside else None
-            next_new = box is not None and box[0] <= event.x < box[1]
-            fold_box = self._fold_all_hitbox if inside else None
-            next_fold = fold_box is not None and fold_box[0] == event.y and fold_box[1] <= event.x < fold_box[2]
-            if (
-                self._hovered != inside
-                or self._hover_row != next_row
-                or self._hover_new != next_new
-                or self._hover_fold_all != next_fold
-            ):
-                self._hovered = inside
-                self._hover_row = next_row
-                self._hover_new = next_new
-                self._hover_fold_all = next_fold
-                self._sync_freeze()
+        list_y, list_height = self._list_bounds()
+        on_scrollbar = (
+            inside
+            and self._scrollbar_visible
+            and event.x >= self.rect.right - _SCROLLBAR_COLS
+            and list_height > 0
+            and list_y <= event.y < list_y + list_height
+        )
+        if event.action in (MouseAction.MOVE, MouseAction.SCROLL_UP, MouseAction.SCROLL_DOWN):
+            pointer = (event.x, event.y) if inside else None
+            if self._pointer != pointer:
+                self._pointer = pointer
+                if self._hovered != inside:
+                    self._hovered = inside
+                    self._sync_freeze()
                 host.invalidate()
+        if self._scrollbar_grab is not None:
+            if event.action is MouseAction.UP or (event.action is MouseAction.MOVE and event.button == 3):
+                self._scrollbar_grab = None
+                return True
+            if event.action is MouseAction.MOVE:
+                self._scroll_to_thumb(event.y - list_y - self._scrollbar_grab, list_height, len(self.build_rows()))
+                host.invalidate()
+                return True
+        if event.action is MouseAction.MOVE:
             return False
         if not inside:
             return False
         if event.action is MouseAction.SCROLL_UP:
-            self._scroll_top = max(0, self._scroll_top - 1)
-            host.invalidate()
+            if list_height > 0:
+                self._follow_selection = False
+                self._scroll_top = max(0, self._scroll_top - 2)
+                host.invalidate()
             return True
         if event.action is MouseAction.SCROLL_DOWN:
-            rows = self.build_rows()
-            self._scroll_top = min(max(0, len(rows) - list_height), self._scroll_top + 1)
-            host.invalidate()
+            if list_height > 0:
+                rows = self.build_rows()
+                self._follow_selection = False
+                self._scroll_top = min(max(0, len(rows) - list_height), self._scroll_top + 2)
+                host.invalidate()
             return True
         if event.action is MouseAction.DOWN and event.button in (0, 1):
-            rel_y = event.y - self.rect.y
-            if rel_y >= list_height:
-                host.focus(self)
-                return True
             if self._fold_all_hitbox is not None:
                 fy, fx0, fx1 = self._fold_all_hitbox
                 if event.y == fy and fx0 <= event.x < fx1:
@@ -758,6 +996,20 @@ class WorkspaceSidebar(Widget):
                         self._on_collapse_all()
                     host.invalidate()
                     return True
+            rel_y = event.y - list_y
+            if rel_y < 0 or rel_y >= list_height:
+                host.focus(self)
+                return True
+            if on_scrollbar:
+                total = len(self.build_rows())
+                if total > list_height:
+                    thumb_top, size = self._scrollbar_thumb(list_height, total)
+                    if thumb_top <= rel_y < thumb_top + size:
+                        self._scrollbar_grab = rel_y - thumb_top
+                    else:
+                        self._scroll_to_thumb(rel_y - size // 2, list_height, total)
+                host.invalidate()
+                return True
             if (box := self._new_hitboxes.get(event.y)) is not None:
                 x0, x1, ws = box
                 if x0 <= event.x < x1:
@@ -768,6 +1020,7 @@ class WorkspaceSidebar(Widget):
             if 0 <= idx < len(rows):
                 row = rows[idx]
                 self._selected = row.identity
+                self._follow_selection = True
                 if row.kind != "session":
                     host.focus(self)
                 self._trigger_row(row)
@@ -783,21 +1036,31 @@ class WorkspaceSidebar(Widget):
             return False
         idx = self._selected_index(rows)
         row = rows[idx]
-        list_height = max(1, self.rect.height - self._footer_rows(self.rect.height))
+        _, list_height = self._list_bounds()
         key = event_key(event)
+        if key in ("enter", "i", "p", "x", "n", "c", "left", "h", "right", "l") and list_height > 0:
+            if not self._scroll_top <= idx < self._scroll_top + list_height:
+                # The first row action after scrolling reveals its target rather than acting blindly.
+                self._follow_selection = True
+                self._ensure_visible(idx, list_height)
+                host.invalidate()
+                return True
         if key in ("up", "k"):
             idx = max(0, idx - 1)
             self._selected = rows[idx].identity
+            self._follow_selection = True
             self._ensure_visible(idx, list_height)
             host.invalidate()
             return True
         if key in ("down", "j"):
             idx = min(len(rows) - 1, idx + 1)
             self._selected = rows[idx].identity
+            self._follow_selection = True
             self._ensure_visible(idx, list_height)
             host.invalidate()
             return True
         if key in ("left", "h"):
+            self._follow_selection = True
             if row.kind == "workspace" and row.workspace is not None:
                 if not self.workbench.workspaces[row.workspace].collapsed:
                     self._on_toggle_collapse(row.workspace)

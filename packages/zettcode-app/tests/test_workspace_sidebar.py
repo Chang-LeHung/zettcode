@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 from pathlib import Path
 from typing import Any
 
@@ -111,9 +112,13 @@ def _canvas_text(app) -> str:
 def test_sidebar_renders_mixed_harnesses_and_collapsed_rollup(tmp_path: Path):
     repo_a = tmp_path / "alpha"
     repo_b = tmp_path / "beta"
-    wb = WorkbenchState(repo_a)
+    wb = WorkbenchState(repo_a, clock=lambda: 1_000.0)
     wb.ensure_workspace(repo_b, collapsed=True)
-    wb.add_session(TuiSessionState("s1", repo_a, title="Fix parser", status="working", turn_started_at=10.0))
+    wb.add_session(
+        TuiSessionState(
+            "s1", repo_a, title="Fix parser", status="working", turn_started_at=10.0, last_activity_at=990.0
+        )
+    )
     wb.add_session(
         TuiSessionState(
             "s2",
@@ -122,10 +127,14 @@ def test_sidebar_renders_mixed_harnesses_and_collapsed_rollup(tmp_path: Path):
             harness_id="codex",
             title="Codex task",
             unread=True,
-            last_activity_at=5.0,
+            last_activity_at=500.0,
         )
     )
-    wb.add_session(TuiSessionState("s3", repo_b, title="Blocked", status="waiting_approval", attention_since=1.0))
+    wb.add_session(
+        TuiSessionState(
+            "s3", repo_b, title="Blocked", status="waiting_approval", attention_since=1.0, last_activity_at=400.0
+        )
+    )
     wb.activate_session("s1")
 
     actions: list[tuple[str, object]] = []
@@ -145,27 +154,35 @@ def test_sidebar_renders_mixed_harnesses_and_collapsed_rollup(tmp_path: Path):
     snap = harness.render()
     text = snap.text
 
-    # beta has waiting_approval, so it sorts above alpha even though collapsed.
-    assert "▸ ☆ beta" in text and "1!" in text and "[+]" in text
-    assert "▾ ☆ alpha" in text
+    # Both workspaces are equally (very) active; alpha (primary, added first at 0.0) vs beta, same score -> by
+    # added_at then latest activity. Live status only shows as a rollup, never as an ordering input.
+    assert "◫ Workspaces" in text and "1!" in text and "1⚡" in text
+    assert "▸ beta" in text
+    assert "▾ alpha" in text and "☆" not in text
     assert "Fix parser" in text
-    assert "[cx]" in text
+    assert "cx" in text and "[cx]" not in text
     assert "+ Add workspace" in text
     assert "c fold" in text and "p pin" in text and "Shift+Tab" in text
     sidebar.on_blur()
-    assert "Drag bar" in harness.render().text
+    assert "Drag" in harness.render().text
 
-    # Hovering over [+] highlights and freezes ordering without changing actions.
-    harness.dispatch(MouseEvent(x=26, y=0, action=MouseAction.MOVE, button=0))
-    assert sidebar._hovered is True and sidebar._hover_row == 0 and sidebar._hover_new is True
+    # Hovering over the workspace "+" highlights and freezes ordering without changing actions.
+    beta_y = next(i for i, line in enumerate(harness.render().lines) if "beta" in line)
+    plus_x = harness.render().lines[beta_y].rindex("+")
+    harness.dispatch(MouseEvent(x=plus_x, y=beta_y, action=MouseAction.MOVE, button=0))
+    assert sidebar._hovered is True
+    assert any(
+        "+" in span.text and span.style.foreground == sidebar.theme.accent_bright
+        for span in harness.render().styled[beta_y]
+    )
 
-    # Clicking [+] on row 0 triggers on_new_session for beta.
-    harness.dispatch(MouseEvent(x=26, y=0, action=MouseAction.DOWN, button=0))
+    # Clicking it triggers on_new_session for beta.
+    harness.dispatch(MouseEvent(x=plus_x, y=beta_y, action=MouseAction.DOWN, button=0))
     assert actions[-1] == ("new", repo_b.resolve())
 
     # Clicking the footer area is absorbed and does not trigger a list item above.
     prev_len = len(actions)
-    harness.dispatch(MouseEvent(x=4, y=10, action=MouseAction.DOWN, button=0))
+    harness.dispatch(MouseEvent(x=4, y=11, action=MouseAction.DOWN, button=0))
     assert len(actions) == prev_len
 
 
@@ -319,11 +336,15 @@ def test_sidebar_keyboard_navigation_and_sort_freeze(tmp_path: Path, monkeypatch
     # Add a second workspace with a waiting session while sidebar is focused: beta does NOT jump ahead while frozen.
     ws_order_before = wb.ordered_workspaces()
     wb.ensure_workspace(repo_b)
-    s_b = TuiSessionState("sb-1", repo_b, title="Beta task", status="waiting_approval", attention_since=1.0)
+    s_b = TuiSessionState(
+        "sb-1", repo_b, title="Beta task", status="waiting_approval", attention_since=1.0, last_activity_at=time.time()
+    )
+    s_b.transcript.user_message("Start the beta task")
     wb.add_session(s_b)
+    wb.add_session(TuiSessionState("sb-2", repo_b, title="Beta other", last_activity_at=time.time() - 100.0))
     assert wb.ordered_workspaces() == [*ws_order_before, repo_b]  # Anti-jitter holds while focused.
 
-    # Escape blurs sidebar back to composer, unfreezing and applying priority sort (beta on top).
+    # Escape blurs sidebar back to composer, unfreezing and applying the activity-score sort (beta on top).
     app.app.dispatch(KeyEvent(key="escape"))
     assert app.app.focused_widget() is app.composer
     assert wb.sort_frozen is False
@@ -2713,8 +2734,10 @@ async def test_primary_continue_completion_keeps_secondary_state_and_ask_panel(t
     await app._stop_workbench()
 
 
-async def test_pin_toggle_flashes_and_add_workspace_is_unpinned_but_first(tmp_path: Path, monkeypatch):
-    """Pin toggles announce their state; a newly added workspace is not pinned but sorts first."""
+async def test_pin_toggle_flashes_and_add_workspace_is_unpinned_and_sorts_by_score_then_added(
+    tmp_path: Path, monkeypatch
+):
+    """Pin toggles announce their state; a newly added empty workspace is unpinned and ties break by added_at."""
     from zettcode.tui import walk
 
     monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
@@ -2748,7 +2771,14 @@ async def test_pin_toggle_flashes_and_add_workspace_is_unpinned_but_first(tmp_pa
     assert page.on_submit(str(other)) is None
     entry = wb.workspaces[other.resolve()]
     assert entry.pinned is False
+    # Empty primary startup session scores 0, so the newly added empty workspace ties on score and leads by added_at.
+    assert wb.workspace_score(other) == 0 and wb.workspace_score(primary.workspace) == 0
     assert wb.ordered_workspaces()[0] == other.resolve()
+    # Slash commands can hold the busy flag without making the session recently active.
+    primary.last_activity_at = 1234.0
+    await app._run_command("/not-a-command")
+    app._sync_primary_workbench()
+    assert app._primary_session_state().last_activity_at == 1234.0
     await app._stop_workbench()
 
 
@@ -2804,6 +2834,110 @@ def test_pinned_active_session_shows_active_arrow_and_one_pin_icon(tmp_path: Pat
     row = next(line for line in text.splitlines() if "Pinned active" in line)
 
     assert "▸" in row and row.count("★") == 1
+
+
+def test_sidebar_scrollbar_hit_test_reduced_motion_glyph_header_rollup_and_selection_contrast(tmp_path: Path):
+    from zettcode.tui.core.theme import DARK
+    from zettcode.tui.render import contrast
+
+    now = 1_700_000_000.0
+    repo = tmp_path / "repo"
+    wb = WorkbenchState(repo, now=1.0, clock=lambda: now)
+    for i in range(12):
+        wb.add_session(
+            TuiSessionState(
+                f"s{i}",
+                repo,
+                title="Very long working session title" if i == 0 else f"Idle {i}",
+                status="working" if i == 0 else "idle",
+                runtime_kind="external" if i == 0 else "native",
+                harness_id="codex" if i == 0 else None,
+                last_activity_at=now - (i + 1) * 86_400.0,
+            )
+        )
+    wb.workspaces[repo.resolve()].show_all_history = True
+    activated: list[str] = []
+    sidebar = WorkspaceSidebar(
+        wb,
+        on_activate=activated.append,
+        on_new_session=lambda _ws: None,
+        on_toggle_collapse=lambda _ws: None,
+        on_toggle_show_all=lambda _ws: None,
+        on_toggle_pin_workspace=lambda _ws: None,
+        on_toggle_pin_session=lambda _k: None,
+        on_close_session=lambda _k: None,
+        on_add_workspace=lambda: None,
+        on_leave=lambda: None,
+        on_collapse_all=lambda: None,
+    )
+    h = Harness(sidebar, width=30, height=10, theme=DARK)
+    h.app.reduced_motion = True
+    h.focus(sidebar)
+    snap = h.render()
+
+    # Wide reduced-motion ⚡ glyph keeps the title cleanly truncated without colliding with the cx badge.
+    work_line = next(line for line in snap.lines[1:] if "⚡" in line)
+    assert "…" in work_line and "cx" in work_line
+
+    # Clicking the scrollbar strip scrolls the viewport instead of activating the adjacent row,
+    # and the scrolled viewport stays put across subsequent renders while focused.
+    assert sidebar._scrollbar_visible is True
+    assert sidebar._scroll_top == 0
+    h.dispatch(MouseEvent(x=29, y=6, action=MouseAction.DOWN, button=0))
+    assert activated == []
+    assert sidebar._scroll_top > 0
+    scrolled_top = sidebar._scroll_top
+    h.render()
+    assert sidebar._scroll_top == scrolled_top
+
+    # Mouse wheel while focused also scrolls without snapping back on render.
+    h.dispatch(MouseEvent(x=10, y=4, action=MouseAction.SCROLL_UP, button=0))
+    wheel_top = sidebar._scroll_top
+    assert wheel_top < scrolled_top
+    h.render()
+    assert sidebar._scroll_top == wheel_top
+
+    # A stationary pointer highlights the new row under it after scrolling, not the old row.
+    def row_background(y: int) -> str | None:
+        frame = h.render()
+        return next(span.style.background for span in frame.styled[y] if "Idle" in span.text)
+
+    h.dispatch(MouseEvent(x=10, y=4, action=MouseAction.MOVE, button=3))
+    before = h.render().lines[4]
+    h.dispatch(MouseEvent(x=10, y=4, action=MouseAction.SCROLL_DOWN, button=0))
+    assert h.render().lines[4] != before
+    assert row_background(4) == DARK.surface
+    h.dispatch(MouseEvent(x=29, y=4, action=MouseAction.MOVE, button=3))
+    assert row_background(4) != DARK.surface
+
+    # An action on a hidden selection reveals it first without changing that row.
+    h.dispatch(KeyEvent(key="enter"))
+    assert "repo" in h.render().lines[1]
+    assert not activated
+
+    # Pressing anywhere in the thumb does not jump; dragging it to the bottom reaches the end.
+    h.dispatch(MouseEvent(x=29, y=2, action=MouseAction.DOWN, button=0))
+    assert sidebar._scroll_top == 0
+    h.dispatch(MouseEvent(x=29, y=7, action=MouseAction.MOVE, button=0))
+    h.dispatch(MouseEvent(x=29, y=7, action=MouseAction.UP, button=0))
+    assert "+ Add workspace" in h.render().text
+
+    # Keyboard navigation re-engages selection follow and keeps >= 4.5 contrast on DARK selection.
+    h.dispatch(KeyEvent(key="down"))
+    h.dispatch(KeyEvent(key="down"))
+    sel_frame = h.render()
+    sel_y = next(i for i, line in enumerate(sel_frame.lines) if "Idle 1" in line)
+    glyph_span = next(span for span in sel_frame.styled[sel_y] if "○" in span.text)
+    age_span = next(span for span in sel_frame.styled[sel_y] if "2d" in span.text)
+    assert contrast(glyph_span.style.foreground, DARK.selection) >= 4.5
+    assert contrast(age_span.style.foreground, DARK.selection) >= 4.5
+
+    # Narrow header falls back from "Workspaces" to "WS" so global status rollup remains visible.
+    wb.sessions["s1"].status = "waiting_approval"
+    wb.sessions["s2"].unread = True
+    h.resize(22, 10)
+    narrow_header = h.render().lines[0]
+    assert "WS" in narrow_header and "1!" in narrow_header and "1⚡" in narrow_header and "1●" in narrow_header
 
 
 async def test_drop_ask_closes_a_primary_ask_screen_even_under_a_toast():

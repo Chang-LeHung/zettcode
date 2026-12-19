@@ -346,8 +346,10 @@ class WorkbenchMixin(ShellState):
                 if primary_visible
                 else (existing_ext.side_answer if existing_ext is not None else None),
                 status="working" if self._primary_running else "idle",
-                turn_started_at=now if self._primary_running else None,
-                last_activity_at=now,
+                turn_started_at=(existing_ext.turn_started_at if existing_ext is not None else now)
+                if self._turn_running
+                else None,
+                last_activity_at=existing_ext.last_activity_at if existing_ext is not None else now,
                 is_primary_local=True,
             )
         sid = self.client.session.id
@@ -395,8 +397,8 @@ class WorkbenchMixin(ShellState):
             if primary_visible
             else (existing.side_answer if existing is not None else None),
             status="working" if self._primary_running else "idle",
-            turn_started_at=now if self._primary_running else None,
-            last_activity_at=now,
+            turn_started_at=(existing.turn_started_at if existing is not None else now) if self._turn_running else None,
+            last_activity_at=existing.last_activity_at if existing is not None else now,
             is_primary_local=True,
         )
 
@@ -920,7 +922,6 @@ class WorkbenchMixin(ShellState):
         )
         session.status = "waiting_approval"
         session.attention_since = time()
-        session.last_activity_at = session.attention_since
         self.flash(f"Approval needed in {session.title} (Ctrl+X ! to jump)", level="info")
         self._invalidate_workbench()
 
@@ -944,7 +945,6 @@ class WorkbenchMixin(ShellState):
         )
         session.status = "waiting_question"
         session.attention_since = time()
-        session.last_activity_at = session.attention_since
         self.flash(f"Question waiting in {session.title} (Ctrl+X ! to jump)", level="info")
         self._invalidate_workbench()
 
@@ -1126,6 +1126,8 @@ class WorkbenchMixin(ShellState):
                     session.model = snap.model
                 if snap.effort and session.effort is None:
                     session.effort = snap.effort
+                if session.last_activity_at <= 0:
+                    session.last_activity_at = snap.updated_at
                 session.driver = self._build_native_driver(session)
                 await self._sync_secondary_lock(session)
             session.status = "idle"
@@ -3126,7 +3128,6 @@ class WorkbenchMixin(ShellState):
         if pending is not None:
             session.status = "waiting_approval"
             session.attention_since = time()
-            session.last_activity_at = session.attention_since
             if session.key == workbench.active_session_key:
                 self._present_pending_approval(pending)
             else:
@@ -3144,7 +3145,6 @@ class WorkbenchMixin(ShellState):
         if pending is not None:
             session.status = "waiting_question"
             session.attention_since = time()
-            session.last_activity_at = session.attention_since
             if session.key == workbench.active_session_key:
                 self._present_pending_question(pending)
             else:

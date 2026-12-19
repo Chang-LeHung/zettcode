@@ -35,9 +35,8 @@ Two structural constraints prevent the current `ZettCodeApp` from running concur
   Codex, Claude Code, Antigravity) to live side-by-side under the same workspace directory.
 - **Zero-flicker switching**: switching sessions preserves each session's `Transcript`, scroll offset, draft text,
   attachments, steering/follow-up queues, and live streaming progress.
-- **Attention-first, stable ordering**: surface sessions needing approval, actively running, or newly finished at the
-  top of their workspace—and surface active workspaces at the top of the sidebar—without jumping while the user
-  navigates.
+- **Stable activity ordering**: keep pinned items above their peers and use recency to sort the sidebar. Surface
+  approvals, running sessions, and unread replies through status indicators without moving rows just for a status change.
 - **Zero startup latency regression**: running `zettcode` must preserve today's `time-to-first-frame`, import
   budget, and background warm-up curve (`packages/zettcode/perf/startup.py` and `app/ui/boot.py`).
 - **Layering discipline**: preserve `test_structure.py` invariants (`zettcode.tui` imports nothing of `zettcode.app`;
@@ -198,35 +197,19 @@ Each open or tracked session owns:
 Both **workspaces** and **sessions within a workspace** should surface active and attention-requiring work while
 remaining spatially predictable.
 
-### 5.1 Session priority tiers inside each workspace
+### 5.1 Session ordering inside each workspace
 
-Sessions under a workspace are grouped into five ordered priority tiers (**live state always beats pinned**):
+Pinned sessions come first. Within each group, sort by `last_activity_at` descending and then by session key.
+Approvals, working status, and unread replies affect badges and which rows survive the history cap, not ordering.
+The direct attention shortcut still picks the oldest waiting approval or question first, then the newest unread session.
 
-| Tier | Condition | Tie-breaker inside tier | Rationale |
-|---|---|---|---|
-| **0 (Urgent)** | `status in ("waiting_approval", "waiting_question")` | `attention_since` ascending (FIFO) | Blocked background agents need user action; oldest waiting goes first so nothing starves. |
-| **1 (Working)** | `status in ("working", "starting")` | `turn_started_at` descending | Newest started run on top; **never** sort by streaming `text_delta` timestamps so two parallel runs do not swap places on every token. |
-| **2 (Unread)** | `unread == True` (finished while inactive) | `last_activity_at` descending | Newly completed background turns stay visible until inspected. |
-| **3 (Pinned)** | `pinned == True` (not in Tiers 0–2) | `last_activity_at` descending | User-pinned reference sessions stay anchored above normal idle/history items, while live alerts still surface above them. |
-| **4 (Idle / History)** | `idle`, `error`, or `unloaded` | `last_activity_at` descending | Most recently used sessions stay near the top. |
+### 5.2 Workspace ordering
 
-### 5.2 Workspace priority ordering
-
-Each workspace computes an aggregate summary from its child sessions:
-
-- `has_attention`: `any(s.status in ("waiting_approval", "waiting_question"))`
-- `has_working`: `any(s.status in ("working", "starting"))`
-- `has_unread`: `any(s.unread)`
-- `latest_activity_at`: `max((s.last_activity_at for s in children), default=workspace.added_at)`
-
-Workspaces follow the same **live-first over pinned** rule:
-
-1. `has_attention` (`True` first)
-2. `has_working` (`True` first)
-3. `has_unread` (`True` first)
-4. `workspace.pinned` (`True` first)
-5. `latest_activity_at` descending
-6. Normalized path string ascending (deterministic fallback)
+Pinned workspaces come first, followed by descending activity score within each group. Each session with real
+conversation activity contributes 3 points within 24 hours, 2 from 24 to 48 hours (at most 4 in that band), and 1
+from 48 hours to 7 days (at most 2 in that band). Older sessions and untouched drafts contribute nothing.
+Discovered history participates even when collapsed behind the display cap. Break ties by newer `added_at`, then by
+newer session activity, then by normalized path.
 
 ### 5.3 Startup discovery & anti-jitter rules
 
@@ -244,12 +227,12 @@ Workspaces follow the same **live-first over pinned** rule:
 3. **Sort freeze during sidebar interaction (`sort_frozen`)**: while `WorkspaceSidebar` holds keyboard focus or active
    mouse hover, defer list re-ordering and apply the pending re-sort on blur / mouse-leave (keeping the highlighted item
    key anchored). Rows never jump right before `Enter` or a click.
-4. **Sticky reading**: when the user switches to a Tier 2 (`unread`) session, clear its `unread` visual badge
-   immediately, but defer moving it from Tier 2 down to Tier 3/4 until the user switches away (or let its fresh
-   `last_activity_at` keep it near the top of Tier 4).
-5. **Per-workspace display cap (`N = 5`)**: show all active/Tier 0–3 sessions unconditionally, plus up to the **5** most
-   recent Tier 4 (`idle` / `unloaded`) sessions, with a compact `… +K more` toggle row so one repository with
-   hundreds of historical logs does not push other workspaces off-screen. Full history remains searchable via `Ctrl+K`.
+4. **Sticky reading**: clear the unread badge when a session is opened, but keep its row eligible to bypass the history
+   cap until the user switches away.
+5. **Per-workspace display cap (`N = 5`)**: show the current session and sessions that are waiting, working, unread,
+   or pinned, plus up to the **5** most recent remaining sessions. Use the `… +K more` row to expand the history
+   without letting one repository with hundreds of sessions crowd out the others by default. Full history remains
+   searchable via `Ctrl+K`.
 
 ## 6. TUI layout, widgets, and keybindings
 

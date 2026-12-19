@@ -2522,15 +2522,14 @@ class ZettCodeApp(
         if self._workbench is not None and self._primary_session_key is not None:
             if (primary := self._workbench.sessions.get(self._primary_session_key)) is not None:
                 if busy:
-                    now = time()
                     primary.status = "working"
-                    if primary.turn_started_at is None:
-                        primary.turn_started_at = now
-                    primary.last_activity_at = primary.turn_started_at
+                    if self._turn_running and primary.turn_started_at is None:
+                        primary.turn_started_at = primary.last_activity_at = time()
                 else:
                     primary.status = "idle"
+                    if primary.turn_started_at is not None:
+                        primary.last_activity_at = time()
                     primary.turn_started_at = None
-                    primary.last_activity_at = time()
                     if not self._visible_is_primary():
                         primary.unread = True
                 any_working = any(s.is_working for s in self._workbench.sessions.values())
