@@ -154,7 +154,7 @@ Instead of storing one active conversation directly on `ZettCodeApp`, `ZettCodeA
 - `workspaces: dict[Path, WorkspaceEntry]` (normalized absolute paths)
 - `sessions: dict[str, TuiSessionState]` (keyed by canonical session key, e.g. `native:<id>` or `ext:<harness>:<id>`)
 - `active_session_id: str | None`
-- `sidebar_visible: bool`, `sidebar_focus: bool`, `sort_frozen: bool`
+- `sidebar_visible: bool`, `sidebar_focus: bool`, `sort_frozen: bool` (whether an anchored `SortAnchor` is in force; false while startup discovery is pending)
 
 ### 4.1 Per-session state (`TuiSessionState`)
 
@@ -206,10 +206,11 @@ The direct attention shortcut still picks the oldest waiting approval or questio
 ### 5.2 Workspace ordering
 
 Pinned workspaces come first, followed by descending activity score within each group. Each session with real
-conversation activity contributes 3 points within 24 hours, 2 from 24 to 48 hours (at most 4 in that band), and 1
-from 48 hours to 7 days (at most 2 in that band). Older sessions and untouched drafts contribute nothing.
-Discovered history participates even when collapsed behind the display cap. Break ties by newer `added_at`, then by
-newer session activity, then by normalized path.
+conversation activity contributes 3 points within 24 hours (at most 6 in that band), 2 from 24 to 48 hours (at most
+4 in that band), and 1 from 48 hours to 7 days (at most 2 in that band); every band therefore counts at most two
+sessions. Older sessions and untouched drafts contribute nothing: a discovered session whose conversation file holds
+only its header line (opened and never prompted) does not score. Discovered history participates even when collapsed
+behind the display cap. Break ties by newer `added_at`, then by newer session activity, then by normalized path.
 
 ### 5.3 Startup discovery & anti-jitter rules
 
@@ -224,9 +225,18 @@ newer session activity, then by normalized path.
 2. **Discrete activity timestamps only**: update `last_activity_at` only on discrete turn lifecycle events
    (`session_created`, `prompt_submitted`, `turn_finished`, `approval_requested`, `session_resumed`,
    `broker_message_received`)—never on `text_delta`, `thinking`, or `tool_progress`.
-3. **Sort freeze during sidebar interaction (`sort_frozen`)**: while `WorkspaceSidebar` holds keyboard focus or active
-   mouse hover, defer list re-ordering and apply the pending re-sort on blur / mouse-leave (keeping the highlighted item
-   key anchored). Rows never jump right before `Enter` or a click.
+3. **Row anchoring during sidebar interaction**: while `WorkspaceSidebar` holds keyboard focus
+   (the selected row) or active mouse hover (the row under the pointer), that one row is anchored at its place in
+   the sidebar — its workspace index and, for a session row, its visible index inside that workspace — while every
+   other workspace and session keeps sorting live by the newest activity. Only a workspace header or a session row
+   is anchorable: a `more`/`less` row holds its workspace header, and the add row falls back to the focused
+   selection. An anchored Tier 4 session is exempt from the history display cap like the active session, so the
+   held row cannot be pushed out of the visible list. Background changes therefore keep re-ordering the rest of
+   the list without moving the row the reader is on; moving the selection or the pointer re-anchors the newly
+   chosen row where it is displayed, and blur / mouse-leave releases the anchor so the whole list sorts live.
+   While startup discovery is pending the anchor is not applied (`sort_frozen` is false; the discovered scores
+   decide the order first); `WorkbenchState.finish_discovery` re-anchors the held row at its new place once the
+   scan settles — merged or failed — and a discovery failure or cancellation settles it too.
 4. **Sticky reading**: clear the unread badge when a session is opened, but keep its row eligible to bypass the history
    cap until the user switches away.
 5. **Per-workspace display cap (`N = 5`)**: show the current session and sessions that are waiting, working, unread,
@@ -330,7 +340,7 @@ Session transcripts themselves remain in their existing stores (`SessionStore` f
      `NativeServerDriver`, and `ExternalHarnessDriver` (wrapping `ForegroundSession`).
    - Refactor `ZettCodeApp` / `ShellState` to hold `WorkbenchState`, per-session `Transcript` / draft / scroll / pending
      panels, and non-blocking background projection.
-   - Implement Tier 0–4 session sorting, workspace sorting, and `sort_frozen` anti-jitter behavior with deterministic
+   - Implement Tier 0–4 session sorting, workspace sorting, and row-anchoring anti-jitter behavior with deterministic
      unit tests.
 3. **Phase 3 — `WorkspaceSidebar` UI & persistence**:
    - Add `VRule` (if needed in `zettcode-tui`) and `WorkspaceSidebar` in `zettcode-app`, wired lazily into an `HBox`
@@ -338,7 +348,7 @@ Session transcripts themselves remain in their existing stores (`SessionStore` f
      `Ctrl+\` / `Ctrl+X` chord / `Ctrl+Shift+←/→` bindings, and `workspaces.json` persistence.
 4. **Phase 4 — Verification, startup budget & invariants**:
    - Headless `Harness` tests covering concurrent native + external turns, background approval non-interruption,
-     anti-jitter freeze while navigating, and golden layout snapshots.
+     row-anchoring anti-jitter while navigating, and golden layout snapshots.
    - Benchmark `uv run python -m perf.startup --pty` and `uv run python -m perf.imports` against `main` to confirm
      zero time-to-first-frame or import regression.
    - Update `docs/internal/invariants.md` only as each concrete rule and its pinning test land.

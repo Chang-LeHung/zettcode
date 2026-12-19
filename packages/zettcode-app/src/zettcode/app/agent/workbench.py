@@ -11,7 +11,7 @@ import time
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Literal
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 from zettcode.paths import DEFAULT_STORE
 from zettcode.plugin_api.entries import EntryKind
@@ -124,6 +124,9 @@ class TuiSessionState:
     attention_since: float | None = None
     turn_started_at: float | None = None
     last_activity_at: float = 0.0
+    #: Whether a discovered (unloaded) session holds a conversation record on disk. A session folder with
+    #: only its header line is an opened-but-untouched draft and never counts as workspace activity.
+    has_messages: bool = True
     pending_approval: PendingApproval | None = None
     pending_question: PendingQuestion | None = None
     driver: SessionDriver | None = None
@@ -178,6 +181,7 @@ _DAY_SECONDS = 86_400.0
 WORKSPACE_SCORE_1D = 3
 WORKSPACE_SCORE_2D = 2
 WORKSPACE_SCORE_7D = 1
+WORKSPACE_CAP_1D = 6
 WORKSPACE_CAP_2D = 4
 WORKSPACE_CAP_7D = 2
 
@@ -215,10 +219,10 @@ def _is_scored_session(session: TuiSessionState) -> bool:
     if not math.isfinite(session.last_activity_at) or session.last_activity_at <= 0.0:
         return False
     if (
-        (session.status == "unloaded" and session.session_id is not None)
-        or session.turn_started_at is not None
+        session.turn_started_at is not None
         or session.usage.requests > 0
         or has_conversation_entries(session.transcript)
+        or (session.status == "unloaded" and session.session_id is not None and session.has_messages)
     ):
         return True
     if session.runtime_kind == "external" and session.external_events:
@@ -233,7 +237,7 @@ def workspace_activity_score(sessions: Iterable[TuiSessionState], *, now: float 
     """Return the recency-weighted activity score for a workspace's sessions.
 
     Each session with real activity contributes:
-    - <= 1 day (24h): +3 (uncapped)
+    - <= 1 day (24h): +3 (capped at 6)
     - 1..2 days (24h..48h): +2 (capped at 4)
     - 2..7 days (48h..7d): +1 (capped at 2)
     - > 7 days: 0
@@ -254,7 +258,7 @@ def workspace_activity_score(sessions: Iterable[TuiSessionState], *, now: float 
             score_2d += WORKSPACE_SCORE_2D
         elif age <= 7.0 * _DAY_SECONDS:
             score_7d += WORKSPACE_SCORE_7D
-    return score_1d + min(score_2d, WORKSPACE_CAP_2D) + min(score_7d, WORKSPACE_CAP_7D)
+    return min(score_1d, WORKSPACE_CAP_1D) + min(score_2d, WORKSPACE_CAP_2D) + min(score_7d, WORKSPACE_CAP_7D)
 
 
 def session_sort_key(session: TuiSessionState) -> tuple[int, float, str]:
@@ -290,6 +294,33 @@ def workspace_sort_key(
     )
 
 
+@dataclass(frozen=True, slots=True)
+class SortAnchor:
+    """The sidebar row held at its place while the rows around it keep sorting live."""
+
+    #: Workspace whose row is anchored, also when the anchored row is one of its sessions.
+    workspace: Path
+    #: The anchored session row, or None when the workspace header row itself is anchored.
+    session_key: str | None = None
+    #: Position of ``workspace`` among the ordered workspaces.
+    workspace_index: int = 0
+    #: Position of ``session_key`` among its workspace's visible sessions.
+    session_index: int = 0
+
+
+_T = TypeVar("_T")
+
+
+def _anchored_position(items: list[_T], matches: Callable[[_T], bool], index: int) -> list[_T]:
+    """Move the item ``matches`` selects to ``index`` in ``items``; every other item keeps its relative order."""
+    anchored = next((item for item in items if matches(item)), None)
+    if anchored is None:
+        return items
+    rest = [item for item in items if not matches(item)]
+    rest.insert(min(max(index, 0), len(rest)), anchored)
+    return rest
+
+
 class WorkbenchState:
     """In-memory multi-workspace, multi-session state with anti-jitter ordering."""
 
@@ -307,11 +338,13 @@ class WorkbenchState:
         self.active_session_key: str | None = None
         self.sidebar_visible: bool = False
         self.sidebar_width: int = DEFAULT_SIDEBAR_WIDTH
-        self.sort_frozen: bool = False
+        #: True once the one-shot startup disk scan has settled — merged or failed; a settled scan is not retried.
         self.discovered: bool = False
+        #: True while the background disk scan is in flight; an anchor requested then is not applied to the
+        #: empty pre-scan scores — ``finish_discovery`` re-anchors the held row once the real scores are in.
+        self.discovery_pending: bool = False
         self._clock: Callable[[], float] = time.time if clock is None else clock
-        self._frozen_workspaces: list[Path] | None = None
-        self._frozen_sessions: dict[Path, list[str]] = {}
+        self._sort_anchor: SortAnchor | None = None
         self.ensure_workspace(primary_workspace, added_at=now)
 
     def ensure_workspace(
@@ -419,20 +452,68 @@ class WorkbenchState:
             target.sticky_tier2 = True
         return target
 
-    def set_sort_frozen(self, frozen: bool) -> None:
-        """Freeze or unfreeze sidebar ordering to prevent rows from jumping under the cursor."""
-        if frozen == self.sort_frozen:
+    @property
+    def sort_frozen(self) -> bool:
+        """Whether an anchored row is in force; false while startup discovery still decides the scores."""
+        return self._active_anchor() is not None
+
+    def set_sort_anchor(self, workspace: Path | str, session_key: str | None = None) -> None:
+        """Hold one sidebar row at its place while the rest of the sidebar keeps sorting live around it.
+
+        ``workspace`` names the anchored row's workspace; ``session_key`` names the row itself when it is a
+        session row, or is ``None`` for the workspace header row. Only those two row kinds anchor: a ``more``
+        or ``less`` row maps to its workspace header, and the add row has no anchor of its own. The place is
+        read from the order the sidebar shows now — with any previous anchor still in force — so moving the
+        highlight keeps the newly selected row exactly where the reader moved it to. A ``session_key`` that is
+        not currently visible anchors the workspace header row instead.
+        """
+        try:
+            norm = normalize_workspace(workspace)
+        except OSError:
+            self.clear_sort_anchor()
             return
-        if frozen:
-            self._frozen_workspaces = self.ordered_workspaces()
-            self._frozen_sessions = {
-                ws_path: [s.key for s in self.ordered_sessions(ws_path)] for ws_path in self._frozen_workspaces
-            }
-            self.sort_frozen = True
-        else:
-            self.sort_frozen = False
-            self._frozen_workspaces = None
-            self._frozen_sessions.clear()
+        if norm not in self.workspaces:
+            self.clear_sort_anchor()
+            return
+        session_index = 0
+        if session_key is not None:
+            visible, _ = self.visible_sessions(norm)
+            keys = [s.key for s in visible]
+            if session_key in keys:
+                session_index = keys.index(session_key)
+            else:
+                session_key = None
+        order = self.ordered_workspaces()
+        self._sort_anchor = SortAnchor(
+            workspace=norm,
+            session_key=session_key,
+            workspace_index=order.index(norm),
+            session_index=session_index,
+        )
+
+    def clear_sort_anchor(self) -> None:
+        """Release the held row so the whole sidebar sorts live again."""
+        self._sort_anchor = None
+
+    def _active_anchor(self) -> SortAnchor | None:
+        """Return the anchor in force; none while startup discovery still decides the scores."""
+        anchor = self._sort_anchor
+        if anchor is None or self.discovery_pending:
+            return None
+        if anchor.workspace not in self.workspaces:
+            # The anchored workspace was dropped; do not let the stale anchor revive if it is added back.
+            self._sort_anchor = None
+            return None
+        return anchor
+
+    def finish_discovery(self) -> None:
+        """Mark startup discovery settled — merged or failed — and put a held row where the order places it."""
+        anchor = self._sort_anchor
+        self.discovery_pending = False
+        self.discovered = True
+        self._sort_anchor = None
+        if anchor is not None:
+            self.set_sort_anchor(anchor.workspace, anchor.session_key)
 
     def sessions_in(self, workspace: Path) -> list[TuiSessionState]:
         norm = normalize_workspace(workspace)
@@ -445,53 +526,54 @@ class WorkbenchState:
         return workspace_activity_score(self.sessions_in(norm), now=moment)
 
     def ordered_workspaces(self, *, now: float | None = None) -> list[Path]:
-        """Return workspace paths sorted by pinned + recency score + added_at, or frozen snapshot order."""
+        """Return workspaces sorted by pinned + recency score + added_at, holding an anchored row in place."""
         moment = self._clock() if now is None else now
-        if self.sort_frozen and self._frozen_workspaces is not None:
-            kept = [path for path in self._frozen_workspaces if path in self.workspaces]
-            seen = set(kept)
-            extras = [path for path in self.workspaces if path not in seen]
-            extras.sort(key=lambda path: workspace_sort_key(self.workspaces[path], self.sessions_in(path), now=moment))
-            return kept + extras
-        return sorted(
+        live = sorted(
             self.workspaces.keys(),
             key=lambda path: workspace_sort_key(self.workspaces[path], self.sessions_in(path), now=moment),
         )
+        anchor = self._active_anchor()
+        if anchor is None:
+            return live
+        return _anchored_position(live, lambda path: path == anchor.workspace, anchor.workspace_index)
 
     def ordered_sessions(self, workspace: Path) -> list[TuiSessionState]:
-        """Return sessions in ``workspace`` sorted pinned-first then by ``last_activity_at`` descending, or frozen."""
+        """Return sessions in ``workspace`` sorted pinned-first then by ``last_activity_at`` descending."""
         norm = normalize_workspace(workspace)
-        items = self.sessions_in(norm)
-        if self.sort_frozen and norm in self._frozen_sessions:
-            by_key = {s.key: s for s in items}
-            ordered: list[TuiSessionState] = []
-            for key in self._frozen_sessions[norm]:
-                if (item := by_key.pop(key, None)) is not None:
-                    ordered.append(item)
-            if by_key:
-                ordered.extend(sorted(by_key.values(), key=session_sort_key))
-            return ordered
-        return sorted(items, key=session_sort_key)
+        return sorted(self.sessions_in(norm), key=session_sort_key)
 
     def visible_sessions(self, workspace: Path, *, cap: int = TIER4_DISPLAY_CAP) -> tuple[list[TuiSessionState], int]:
-        """Return ``(visible, hidden_tier4_count)`` enforcing the paginated Tier 4 display limit."""
+        """Return ``(visible, hidden_tier4_count)`` enforcing the paginated Tier 4 display limit.
+
+        A session row anchored in this workspace is held at its visible position while the other sessions
+        keep sorting live around it.
+        """
         norm = normalize_workspace(workspace)
         entry = self.workspaces.get(norm)
         ordered = self.ordered_sessions(norm)
+        anchor = self._active_anchor()
+        session_anchor = anchor.session_key if anchor is not None and anchor.workspace == norm else None
         if entry is not None and entry.show_all_history:
-            return ordered, 0
-        limit = max(cap, entry.history_limit) if entry is not None else cap
-        visible: list[TuiSessionState] = []
-        tier4_seen = 0
-        hidden = 0
-        for session in ordered:
-            if session_priority_tier(session) < 4 or session.key == self.active_session_key:
-                visible.append(session)
-            elif tier4_seen < limit:
-                visible.append(session)
-                tier4_seen += 1
-            else:
-                hidden += 1
+            visible, hidden = ordered, 0
+        else:
+            limit = max(cap, entry.history_limit) if entry is not None else cap
+            visible = []
+            tier4_seen = 0
+            hidden = 0
+            for session in ordered:
+                if (
+                    session_priority_tier(session) < 4
+                    or session.key == self.active_session_key
+                    or session.key == session_anchor
+                ):
+                    visible.append(session)
+                elif tier4_seen < limit:
+                    visible.append(session)
+                    tier4_seen += 1
+                else:
+                    hidden += 1
+        if anchor is not None and session_anchor is not None:
+            visible = _anchored_position(visible, lambda session: session.key == session_anchor, anchor.session_index)
         return visible, hidden
 
     def can_collapse_history(self, workspace: Path, *, cap: int = TIER4_DISPLAY_CAP) -> bool:
@@ -682,6 +764,8 @@ class DiscoveredSession:
     model: str | None
     effort: str | None
     updated_at: float
+    #: Whether the saved history holds a conversation record; an opened-but-untouched draft does not.
+    has_messages: bool = True
     has_more_on_disk: bool = False
 
 
@@ -694,6 +778,75 @@ def _folder_mtime(path: Path) -> float:
         return path.stat().st_mtime
     except OSError:
         return 0.0
+
+
+def _session_has_messages(data_path: Path) -> bool:
+    """Return whether a session's conversation file holds a record beyond its header line.
+
+    A session folder is created with the header line alone and only gets a second line once a message is
+    appended, so a file that ends after the header is a draft nobody ever sent. The file is streamed in chunks:
+    the first newline ends the header line (however long it is) and the bytes after it are scanned for a
+    non-whitespace record, so neither a long header nor a missing newline allocates the whole file.
+    """
+    try:
+        with data_path.open("rb") as handle:
+            header_done = False
+            while chunk := handle.read(8192):
+                if not header_done:
+                    newline = chunk.find(b"\n")
+                    if newline < 0:
+                        continue
+                    header_done = True
+                    chunk = chunk[newline + 1 :]
+                if chunk.strip():
+                    return True
+    except OSError:
+        return False
+    return False
+
+
+def native_session_has_messages(workspace: Path | str, session_id: str, *, store: Path = DEFAULT_STORE) -> bool:
+    """Return whether one stored native session holds a message beyond its header line.
+
+    Uses the layout's read-only lookup, so listing a session never creates or renames a workspace folder.
+    """
+    from zettcode.engine.storage.layout import find_workspace
+    from zettcode.engine.storage.records import SAFE_SESSION_ID, STORE_FILE
+
+    if not SAFE_SESSION_ID.match(session_id) or ".." in session_id:
+        return False
+    try:
+        folder = find_workspace(store, workspace)
+    except OSError:
+        return False
+    return _session_has_messages(folder / session_id / STORE_FILE)
+
+
+def external_session_has_messages(workspace: Path | str, session_id: str, *, registry_root: Path | None = None) -> bool:
+    """Return whether one interactive external journal holds a turn beyond its opening record."""
+    from zettcode.engine.storage.layout import find_workspace
+    from zettcode.engine.storage.records import SAFE_SESSION_ID
+    from zettcode.sdk.external_history import ExternalHistory
+
+    if not SAFE_SESSION_ID.match(session_id) or ".." in session_id:
+        return False
+    try:
+        if registry_root is None:
+            from zettcode.daemon.state import Registry
+
+            registry_root = Registry().root
+        folder = find_workspace(registry_root / "external-history", workspace)
+    except OSError:
+        return False
+    events_path = folder / session_id / "events.jsonl"
+    if not events_path.is_file():
+        return False
+    try:
+        return ExternalHistory(events_path).has_turns()
+    except (OSError, ValueError, TypeError, RecursionError):
+        # The journal exists but could not be read; only an affirmatively empty journal is an untouched draft,
+        # so a damaged one keeps counting as conversation history.
+        return True
 
 
 def _daemon_session_ids(registry_root: Path | None) -> tuple[Any, set[str]]:
@@ -752,6 +905,7 @@ def _scan_native_folder(
                 model=metadata.model if metadata is not None else None,
                 effort=metadata.effort if metadata is not None else None,
                 updated_at=updated_at,
+                has_messages=_session_has_messages(data_path),
             )
         )
     return items, more
@@ -780,12 +934,19 @@ def _scan_external_folder(
         events_path = directory / "events.jsonl"
         if not events_path.is_file():
             continue
-        summary = ExternalHistory(events_path).summary(sid)
+        history = ExternalHistory(events_path)
+        summary = history.summary(sid)
         if summary is None or not summary.foreground:
             continue
         if limit is not None and len(items) >= limit:
             more = True
             break
+        try:
+            has_messages = history.has_turns()
+        except (OSError, ValueError, TypeError, RecursionError):
+            # The journal's metadata was valid, so only an affirmatively turn-less journal is an untouched
+            # draft; a damaged or unreadable one keeps counting as conversation history.
+            has_messages = True
         items.append(
             DiscoveredSession(
                 key=external_session_key(summary.harness, sid),
@@ -797,6 +958,7 @@ def _scan_external_folder(
                 model=summary.model if isinstance(summary.model, str) else None,
                 effort=summary.effort if isinstance(summary.effort, str) else None,
                 updated_at=_folder_mtime(events_path),
+                has_messages=has_messages,
             )
         )
     return items, more

@@ -59,12 +59,20 @@ def test_workspace_score_uses_capped_recency_tiers_and_ignores_untouched_drafts(
     def sess(key: str, age_days: float) -> TuiSessionState:
         return TuiSessionState(key, repo, session_id=key, status="unloaded", last_activity_at=now - age_days * day)
 
-    assert workspace_activity_score([sess("a", 0.5), sess("b", 0.9)], now=now) == 6  # uncapped 3 + 3
+    assert workspace_activity_score([sess("a", 0.5), sess("b", 0.9)], now=now) == 6  # 3 + 3, at the 24h cap
+    assert workspace_activity_score([sess(f"a{i}", 0.5) for i in range(3)], now=now) == 6  # capped at 6
     assert workspace_activity_score([sess("a", 1.5)], now=now) == 2
     assert workspace_activity_score([sess(f"a{i}", 1.5) for i in range(5)], now=now) == 4  # capped
     assert workspace_activity_score([sess("a", 5.0)], now=now) == 1
     assert workspace_activity_score([sess(f"a{i}", 5.0) for i in range(6)], now=now) == 2  # capped
     assert workspace_activity_score([sess("a", 8.0), sess("b", 90.0)], now=now) == 0
+    # An unloaded discovered session whose file is still only a header (an opened draft) adds nothing.
+    empty_disk = TuiSessionState(
+        "native:draft", repo, session_id="draft", status="unloaded", has_messages=False, last_activity_at=now
+    )
+    assert workspace_activity_score([empty_disk], now=now) == 0
+    empty_disk.has_messages = True
+    assert workspace_activity_score([empty_disk], now=now) == 3
     # A fresh, never-used [+] draft (even with its WELCOME banner) adds nothing.
     draft = TuiSessionState("draft:1", repo, last_activity_at=now - 10.0)
     draft.transcript.welcome("Welcome to ZettCode")
@@ -86,7 +94,7 @@ def test_workspace_score_uses_capped_recency_tiers_and_ignores_untouched_drafts(
 def test_workspace_score_recency_boundaries_are_inclusive(tmp_path: Path):
     now = 10_000_000.0
     day = 86_400.0
-    session = TuiSessionState("native:history", tmp_path, session_id="history", status="unloaded")
+    session = TuiSessionState("native:history", tmp_path, session_id="history", status="unloaded", has_messages=True)
     for cutoff, at_cutoff, past_cutoff in ((day, 3, 2), (2 * day, 2, 1), (7 * day, 1, 0)):
         session.last_activity_at = now - cutoff
         assert workspace_activity_score([session], now=now) == at_cutoff
@@ -158,7 +166,9 @@ def test_workspaces_sort_by_pin_then_score_then_added_at_not_live_status(tmp_pat
         ("w", repo_warm, 5 * day),
         ("c", repo_cold_old, 40 * day),
     ):
-        wb.add_session(TuiSessionState(key, repo, session_id=key, status="unloaded", last_activity_at=now - age))
+        wb.add_session(
+            TuiSessionState(key, repo, session_id=key, status="unloaded", has_messages=True, last_activity_at=now - age)
+        )
     # A live status without conversation evidence does not hoist a cold workspace above warmer ones.
     wb.add_session(TuiSessionState("b", repo_cold_new, status="waiting_approval", last_activity_at=now))
 
@@ -214,31 +224,160 @@ def test_restart_restores_the_primary_workspace_added_order(tmp_path: Path):
     assert restored.ordered_workspaces()[0] == added_later.resolve()
 
 
-def test_sort_freeze_prevents_jitter_and_sticky_reading_no_longer_reorders(tmp_path: Path):
+def test_sort_anchor_holds_the_selected_row_while_the_rest_keeps_sorting_live(tmp_path: Path):
     repo = tmp_path / "repo"
     wb = WorkbenchState(repo)
     unread = TuiSessionState("s1", repo, status="idle", unread=True, last_activity_at=10.0)
-    other = TuiSessionState("s2", repo, status="idle", last_activity_at=50.0)
+    s2 = TuiSessionState("s2", repo, status="idle", last_activity_at=50.0)
+    s3 = TuiSessionState("s3", repo, status="idle", last_activity_at=30.0)
     wb.add_session(unread)
-    wb.add_session(other)
+    wb.add_session(s2)
+    wb.add_session(s3)
 
     # Strictly by last activity: unread/status are badges, not ordering inputs.
-    assert [s.key for s in wb.ordered_sessions(repo)] == ["s2", "s1"]
+    assert [s.key for s in wb.ordered_sessions(repo)] == ["s2", "s3", "s1"]
 
-    # Freeze ordering while the user navigates the sidebar; new activity does not jump rows.
-    wb.set_sort_frozen(True)
+    # Anchor the selected row (s3, second visible session): it stays at its place while the other rows
+    # keep sorting live around it.
+    wb.set_sort_anchor(repo, "s3")
+    assert wb.sort_frozen is True
     unread.last_activity_at = 100.0
-    assert [s.key for s in wb.ordered_sessions(repo)] == ["s2", "s1"]
+    assert [s.key for s in wb.visible_sessions(repo)[0]] == ["s1", "s3", "s2"]
+    s4 = TuiSessionState("s4", repo, status="idle", last_activity_at=200.0)
+    wb.add_session(s4)
+    assert [s.key for s in wb.visible_sessions(repo)[0]] == ["s4", "s3", "s1", "s2"]
 
-    wb.set_sort_frozen(False)
-    assert [s.key for s in wb.ordered_sessions(repo)] == ["s1", "s2"]
+    # Moving the highlight re-anchors the newly selected row where it is displayed (third); the others
+    # keep sorting live around it.
+    wb.set_sort_anchor(repo, "s1")
+    assert [s.key for s in wb.visible_sessions(repo)[0]] == ["s4", "s2", "s1", "s3"]
+    s2.last_activity_at = 300.0
+    assert [s.key for s in wb.visible_sessions(repo)[0]] == ["s2", "s4", "s1", "s3"]
+
+    # Releasing the anchor sorts the whole list live again.
+    wb.clear_sort_anchor()
+    assert wb.sort_frozen is False
+    assert [s.key for s in wb.visible_sessions(repo)[0]] == ["s2", "s4", "s1", "s3"]
+    s2.last_activity_at = 1.0
+    assert [s.key for s in wb.visible_sessions(repo)[0]] == ["s4", "s1", "s3", "s2"]
 
     # Reading an unread session clears its badge without moving it.
     wb.activate_session("s1")
     assert unread.unread is False
-    assert [s.key for s in wb.ordered_sessions(repo)] == ["s1", "s2"]
+    assert [s.key for s in wb.ordered_sessions(repo)] == ["s4", "s1", "s3", "s2"]
     wb.activate_session("s2")
-    assert [s.key for s in wb.ordered_sessions(repo)] == ["s1", "s2"]
+    assert [s.key for s in wb.ordered_sessions(repo)] == ["s4", "s1", "s3", "s2"]
+
+
+def test_sort_anchor_holds_a_workspace_row_while_other_workspaces_sort_live(tmp_path: Path):
+    now = 10_000_000.0
+    repo_a = tmp_path / "a"
+    repo_b = tmp_path / "b"
+    repo_c = tmp_path / "c"
+    wb = WorkbenchState(repo_a, now=1.0, clock=lambda: now)
+    wb.ensure_workspace(repo_b, added_at=2.0)
+    wb.ensure_workspace(repo_c, added_at=3.0)
+    # Every score is 0: newer added_at first.
+    assert wb.ordered_workspaces() == [repo_c.resolve(), repo_b.resolve(), repo_a.resolve()]
+
+    # The reader's workspace row (b, middle) stays put; the others re-sort live around it.
+    wb.set_sort_anchor(repo_b)
+    a1 = TuiSessionState("a1", repo_a, status="idle", last_activity_at=now)
+    a1.transcript.user_message("work")
+    wb.add_session(a1)
+    assert wb.ordered_workspaces() == [repo_a.resolve(), repo_b.resolve(), repo_c.resolve()]
+    c1 = TuiSessionState("c1", repo_c, status="idle", last_activity_at=now)
+    c1.transcript.user_message("work")
+    wb.add_session(c1)
+    assert wb.ordered_workspaces() == [repo_c.resolve(), repo_b.resolve(), repo_a.resolve()]
+    # Even becoming the busiest workspace does not move the anchored row.
+    for key in ("b1", "b2"):
+        busy = TuiSessionState(key, repo_b, status="idle", last_activity_at=now)
+        busy.transcript.user_message("work")
+        wb.add_session(busy)
+    assert wb.ordered_workspaces() == [repo_c.resolve(), repo_b.resolve(), repo_a.resolve()]
+
+    wb.clear_sort_anchor()
+    assert wb.ordered_workspaces() == [repo_b.resolve(), repo_c.resolve(), repo_a.resolve()]
+
+
+def test_anchor_waits_for_discovery_and_reanchors_after_merge(tmp_path: Path):
+    now = 10_000_000.0
+    repo_recent = tmp_path / "recent"
+    repo_later_added = tmp_path / "later-added"
+    wb = WorkbenchState(repo_recent, now=1.0, clock=lambda: now)
+    wb.ensure_workspace(repo_later_added, added_at=500.0)
+    wb.discovery_pending = True
+
+    # The sidebar is focused while the disk scan is still running: pre-discovery every workspace scores 0,
+    # so the live order is added_at only, and the anchor must not pin that order (nor report itself in force).
+    wb.set_sort_anchor(repo_recent)
+    assert wb.sort_frozen is False
+    assert wb.ordered_workspaces() == [repo_later_added.resolve(), repo_recent.resolve()]
+
+    # Discovery merges while the sidebar stays anchored: the held row is put back where the discovered
+    # order places it (top), then held there.
+    wb.add_session(TuiSessionState("native:s1", repo_recent, session_id="s1", status="unloaded", last_activity_at=now))
+    assert wb.ordered_workspaces() == [repo_recent.resolve(), repo_later_added.resolve()]
+    wb.finish_discovery()
+    assert wb.sort_frozen is True
+    assert wb.ordered_workspaces() == [repo_recent.resolve(), repo_later_added.resolve()]
+
+    # Held from discovery on: newer activity in the other workspace does not move the anchored row.
+    wb.add_session(
+        TuiSessionState("native:s2", repo_later_added, session_id="s2", status="unloaded", last_activity_at=now)
+    )
+    wb.add_session(
+        TuiSessionState("native:s3", repo_later_added, session_id="s3", status="unloaded", last_activity_at=now)
+    )
+    assert wb.ordered_workspaces() == [repo_recent.resolve(), repo_later_added.resolve()]
+
+    # Releasing the anchor sorts live again and the accumulated activity (6 vs 3) moves the other workspace ahead.
+    wb.clear_sort_anchor()
+    assert wb.ordered_workspaces() == [repo_later_added.resolve(), repo_recent.resolve()]
+
+
+def test_anchored_tier4_session_stays_visible_when_the_display_cap_overflows(tmp_path: Path):
+    repo = tmp_path / "repo"
+    wb = WorkbenchState(repo)
+    for idx in range(TIER4_DISPLAY_CAP):
+        wb.add_session(TuiSessionState(f"s{idx}", repo, status="idle", last_activity_at=float(idx)))
+    visible, hidden = wb.visible_sessions(repo)
+    assert [s.key for s in visible] == ["s4", "s3", "s2", "s1", "s0"]
+    assert hidden == 0
+
+    # Anchor the oldest row at the bottom of the cap; a newer session overflows the cap, but the held row
+    # must not vanish from the list.
+    wb.set_sort_anchor(repo, "s0")
+    wb.add_session(TuiSessionState("s-new", repo, status="idle", last_activity_at=99.0))
+    visible, hidden = wb.visible_sessions(repo)
+    assert [s.key for s in visible] == ["s-new", "s4", "s3", "s2", "s0", "s1"]
+    assert hidden == 0
+
+    # Once released, the same overflow hides the oldest row again.
+    wb.clear_sort_anchor()
+    visible, hidden = wb.visible_sessions(repo)
+    assert [s.key for s in visible] == ["s-new", "s4", "s3", "s2", "s1"]
+    assert hidden == 1
+
+
+def test_sort_anchor_clears_when_the_anchored_workspace_is_removed(tmp_path: Path):
+    now = 10_000_000.0
+    repo_a = tmp_path / "a"
+    repo_b = tmp_path / "b"
+    wb = WorkbenchState(repo_a, now=1.0, clock=lambda: now)
+    wb.ensure_workspace(repo_b, added_at=2.0)
+    wb.set_sort_anchor(repo_a)
+    assert wb.sort_frozen is True
+
+    del wb.workspaces[repo_a.resolve()]
+    assert wb.sort_frozen is False
+    assert wb.ordered_workspaces() == [repo_b.resolve()]
+
+    # Re-adding the workspace does not revive the stale anchor at its old index.
+    wb.ensure_workspace(repo_a, added_at=3.0)
+    assert wb.sort_frozen is False
+    assert wb.ordered_workspaces() == [repo_a.resolve(), repo_b.resolve()]
 
 
 def test_next_attention_prefers_oldest_blocked_then_newest_unread(tmp_path: Path):
@@ -314,7 +453,11 @@ def test_workspaces_json_round_trip(tmp_path: Path):
 
 
 async def test_discover_disk_sessions_mixes_native_and_external(tmp_path: Path, monkeypatch):
+    from datetime import datetime, timezone
+
     from zett_agent.messages import UserMessage
+
+    from zettcode.engine.storage.records import STORE_FILE, STORE_VERSION, SessionLine
 
     store = tmp_path / "sessions"
     reg_root = tmp_path / "daemon"
@@ -326,12 +469,84 @@ async def test_discover_disk_sessions_mixes_native_and_external(tmp_path: Path, 
     await native_store.append("native-1", "req-1", UserMessage(content="hi"))
     await native_store.set_title("native-1", "Fix layout")
 
+    # A session folder holding only its header line was opened and never prompted; a header longer than the
+    # old 8 KiB probe still finds the message behind it.
+    ws_folder = next(p for p in store.iterdir() if p.is_dir())
+    header_only = ws_folder / "header-only-1"
+    header_only.mkdir()
+    (header_only / STORE_FILE).write_text(
+        SessionLine(
+            version=STORE_VERSION, session_id="header-only-1", created_at=datetime.now(timezone.utc)
+        ).model_dump_json()
+        + "\n",
+        encoding="utf-8",
+    )
+    long_header = ws_folder / "long-header-1"
+    long_header.mkdir()
+    (long_header / STORE_FILE).write_text("x" * 9000 + "\n" + '{"kind":"user"}\n', encoding="utf-8")
+    long_draft = ws_folder / "long-draft-1"
+    long_draft.mkdir()
+    (long_draft / STORE_FILE).write_text("x" * 9000 + "\n", encoding="utf-8")
+    no_newline = ws_folder / "no-newline-1"
+    no_newline.mkdir()
+    (no_newline / STORE_FILE).write_text("x" * 20_000, encoding="utf-8")
+
     ext = ForegroundSession.create(repo, "codex", "gpt-5")
+    from zettcode.engine.storage.layout import find_workspace
+
+    ext_folder = find_workspace(reg_root / "external-history", repo)
+    with (ext_folder / ext.id / "events.jsonl").open("ab") as journal:
+        journal.write(b'{"turn": 1, "kind": "user", "payload": {"text": "hi"}}\n')
+    broken = ForegroundSession.create(repo, "codex", "gpt-5")
+    with (ext_folder / broken.id / "events.jsonl").open("ab") as journal:
+        journal.write(b"{not json}\n")
 
     found = discover_disk_sessions(store=store, registry_root=reg_root)
-    keys = {item.key for item in found}
-    assert native_session_key("native-1") in keys
-    assert external_session_key("codex", ext.id) in keys
+    by_key = {item.key: item for item in found}
+    assert native_session_key("native-1") in by_key
+    assert by_key[native_session_key("native-1")].has_messages is True
+    assert by_key[native_session_key("header-only-1")].has_messages is False
+    assert by_key[native_session_key("long-header-1")].has_messages is True
+    assert by_key[native_session_key("long-draft-1")].has_messages is False
+    assert by_key[native_session_key("no-newline-1")].has_messages is False
+    assert by_key[external_session_key("codex", ext.id)].has_messages is True
+    assert by_key[external_session_key("codex", broken.id)].has_messages is True
+
+
+async def test_session_has_messages_helpers_match_discovery_without_creating_folders(tmp_path: Path, monkeypatch):
+    from zett_agent.messages import UserMessage
+
+    from zettcode.app.agent.workbench import external_session_has_messages, native_session_has_messages
+    from zettcode.engine.storage.layout import find_workspace
+    from zettcode.engine.storage.records import STORE_FILE
+
+    store = tmp_path / "sessions"
+    reg_root = tmp_path / "daemon"
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(reg_root))
+    repo = tmp_path / "project"
+    repo.mkdir()
+
+    # A missing store is answered without creating one.
+    assert native_session_has_messages(repo, "missing-1", store=store) is False
+    assert not store.exists()
+
+    native_store = SessionStore(store, repo)
+    await native_store.append("native-1", "req-1", UserMessage(content="hi"))
+    ws_folder = next(p for p in store.iterdir() if p.is_dir())
+    header_only = ws_folder / "header-only-1"
+    header_only.mkdir()
+    (header_only / STORE_FILE).write_text("header\n", encoding="utf-8")
+    assert native_session_has_messages(repo, "native-1", store=store) is True
+    assert native_session_has_messages(repo, "header-only-1", store=store) is False
+
+    ext = ForegroundSession.create(repo, "codex", "gpt-5")
+    assert external_session_has_messages(repo, ext.id, registry_root=reg_root) is False
+    assert external_session_has_messages(repo, "00000000-0000-0000-0000-000000000000", registry_root=reg_root) is False
+    assert external_session_has_messages(repo, "missing-1", registry_root=tmp_path / "absent-daemon") is False
+    folder = find_workspace(reg_root / "external-history", repo)
+    with (folder / ext.id / "events.jsonl").open("ab") as journal:
+        journal.write(b'{"turn": 1, "kind": "user", "payload": {"text": "hi"}}\n')
+    assert external_session_has_messages(repo, ext.id, registry_root=reg_root) is True
 
 
 async def test_discover_excludes_daemons_and_deleted_worktrees(tmp_path: Path, monkeypatch):
