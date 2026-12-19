@@ -242,6 +242,62 @@ def test_list_view_skips_disabled_rows_and_selects_on_click():
     assert view.selected == 0
 
 
+def test_list_view_mouse_wheel_scrolls_viewport_without_wrapping():
+    items = [ListItem(f"r{i}", label=f"row {i}") for i in range(12)]
+    view = ListView(items, wrap=True)
+    harness = Harness(view, width=16, height=4)
+    harness.render()
+
+    assert harness.scroll(2, 1, up=False)
+    assert view.top == 3
+    assert view.selected == 3
+
+    for _ in range(10):
+        assert harness.scroll(2, 1, up=False)
+    assert view.top == 8
+    assert view.selected == 11  # Clamped at the bottom, never wraps back to 0.
+
+    assert harness.scroll(2, 1, up=True)
+    assert view.top == 5
+    assert view.selected == 8
+
+    for _ in range(10):
+        assert harness.scroll(2, 1, up=True)
+    assert view.top == 0
+    assert view.selected == 0  # Clamped at the top, never wraps to the end.
+
+    short = ListView(
+        [ListItem("a", label="a"), ListItem("b", label="b", disabled=True), ListItem("c", label="c")],
+        wrap=True,
+    )
+    short_harness = Harness(short, width=10, height=5)
+    short_harness.render()
+    assert short_harness.scroll(1, 1, up=False)
+    assert short.selected == 2
+    assert short_harness.scroll(1, 1, up=False)
+    assert short.selected == 2
+
+    # When trailing rows are all disabled, scroll_by must not move top into a disabled-only window.
+    tail_disabled = ListView(
+        [
+            ListItem("a", label="a"),
+            ListItem("b", label="b"),
+            *(ListItem(f"d{i}", label=f"d{i}", disabled=True) for i in range(6)),
+        ],
+        wrap=True,
+    )
+    tail_harness = Harness(tail_disabled, width=10, height=3)
+    tail_harness.render()
+    tail_disabled.select(1)
+    assert not tail_disabled.scroll_by(3)
+    assert tail_disabled.top == 0 and tail_disabled.selected == 1
+
+    # Zero-height list refuses scroll mutations.
+    zero = ListView([ListItem("a", label="a"), ListItem("b", label="b")])
+    assert not zero.scroll_by(3)
+    assert zero.selected == 0 and zero.top == 0
+
+
 def test_status_bar_aligns_both_segments_and_clips_on_narrow_widths():
     wide = Canvas(20, 1)
     bar = StatusBar("left", "right")

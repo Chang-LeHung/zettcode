@@ -449,32 +449,63 @@ def read_metadata(path: Path, *, max_bytes: int | None = None) -> list[SessionIn
     return sessions
 
 
+def _epoch_seconds(moment: datetime) -> float | None:
+    """Convert a stored datetime to UTC epoch seconds, tolerating naive or out-of-range values."""
+    aware = moment.replace(tzinfo=timezone.utc) if moment.tzinfo is None else moment
+    try:
+        return aware.timestamp()
+    except (OSError, OverflowError, ValueError):
+        return None
+
+
+def indexed_session_entries(
+    root: Path,
+) -> Iterator[tuple[str | None, str, str | None, SessionMetadata | None, float | None]]:
+    """Yield workspace, ID, title, metadata and last-activity epoch seconds without opening transcripts.
+
+    The old workspace log can supply a title and activity timestamp but never a parent. Do not use the regular
+    session listing here: it repairs missing metadata as a side effect.
+    """
+    for folder in workspace_folders(root):
+        workspace = read_workspace_owner(folder)
+        legacy: dict[str, tuple[str | None, float | None]] | None = None
+        for session in workspace_folders(folder):
+            session_id = session.name
+            if not SAFE_SESSION_ID.fullmatch(session_id) or ".." in session_id:
+                continue
+            conversation = session / STORE_FILE
+            try:
+                stamp = conversation.lstat()
+                if not stat.S_ISREG(stamp.st_mode):
+                    continue
+            except OSError:
+                continue
+            file_mtime = stamp.st_mtime_ns / 1e9
+            metadata = read_session_metadata(session / SESSION_METADATA_FILE, session_id)
+            if metadata is not None:
+                recorded = _epoch_seconds(metadata.updated_at)
+                updated_at = max(recorded, file_mtime) if recorded is not None else file_mtime
+                yield workspace, session_id, metadata.title, metadata, updated_at
+                continue
+            if legacy is None:
+                try:
+                    legacy = {
+                        row.session_id: (row.title, _epoch_seconds(row.updated_at))
+                        for row in read_metadata(folder / METADATA_FILE)
+                    }
+                except (OSError, OverflowError, ValueError):
+                    legacy = {}
+            if session_id in legacy:
+                title, legacy_updated = legacy[session_id]
+                updated_at = max(legacy_updated, file_mtime) if legacy_updated is not None else file_mtime
+                yield workspace, session_id, title, None, updated_at
+
+
 def indexed_sessions(root: Path) -> Iterator[tuple[str | None, str, str | None, SessionMetadata | None]]:
     """Yield workspace, ID, title and any current-format metadata without opening transcripts.
 
     The old workspace log can supply a title but never a parent. Do not use the regular session
     listing here: it repairs missing metadata as a side effect.
     """
-    for folder in workspace_folders(root):
-        workspace = read_workspace_owner(folder)
-        legacy: dict[str, str | None] | None = None
-        for session in workspace_folders(folder):
-            session_id = session.name
-            if not SAFE_SESSION_ID.fullmatch(session_id) or ".." in session_id:
-                continue
-            try:
-                if not (session / STORE_FILE).is_file():
-                    continue
-            except OSError:
-                continue
-            metadata = read_session_metadata(session / SESSION_METADATA_FILE, session_id)
-            if metadata is not None:
-                yield workspace, session_id, metadata.title, metadata
-                continue
-            if legacy is None:
-                try:
-                    legacy = {row.session_id: row.title for row in read_metadata(folder / METADATA_FILE)}
-                except (OSError, ValueError):
-                    legacy = {}
-            if session_id in legacy:
-                yield workspace, session_id, legacy[session_id], None
+    for workspace, session_id, title, metadata, _ in indexed_session_entries(root):
+        yield workspace, session_id, title, metadata

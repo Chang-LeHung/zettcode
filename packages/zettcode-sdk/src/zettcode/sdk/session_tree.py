@@ -2,16 +2,19 @@
 
 from __future__ import annotations
 
+import math
+import stat
 from collections.abc import Collection, Iterable, Iterator
 from dataclasses import dataclass, replace
 from pathlib import Path
+from typing import Literal
 from uuid import UUID
 
 from zettcode.broker.protocol import MAX_WORKSPACE, SESSION_ID, PeerInfo
 from zettcode.broker.text import clean_text
-from zettcode.daemon.state import Registry
+from zettcode.daemon.state import STATE_FILE, Registry
 from zettcode.engine.storage.layout import read_workspace_owner, workspace_folders
-from zettcode.engine.storage.metadata import indexed_sessions
+from zettcode.engine.storage.metadata import indexed_session_entries
 from zettcode.paths import DEFAULT_STORE
 from zettcode.wire import SessionCache
 
@@ -60,6 +63,8 @@ class TreeSession:
     # Roster workspaces are sanitized display strings rather than exact paths.
     workspace_is_display: bool = False
     telemetry: TreeTelemetry = TreeTelemetry()
+    #: Last observed activity as UTC epoch seconds, used for recency ordering and display.
+    updated_at: float | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -73,6 +78,73 @@ class TreeRow:
     issue: str | None
 
 
+TreeSort = Literal["recent", "oldest", "title"]
+
+
+def _latest(*values: float | None) -> float | None:
+    best: float | None = None
+    for value in values:
+        if value is None or not math.isfinite(value):
+            continue
+        if best is None or value > best:
+            best = value
+    return best
+
+
+def _file_mtime(path: Path) -> float | None:
+    try:
+        stamp = path.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISREG(stamp.st_mode):
+        return None
+    return stamp.st_mtime_ns / 1e9
+
+
+def _reorder_rows(rows: tuple[TreeRow, ...], order: TreeSort) -> tuple[TreeRow, ...]:
+    """Reorder sibling subtrees without changing parent-child lineage or mutating nodes."""
+    if order == "recent" or len(rows) <= 1:
+        return rows
+    by_id = {row.session.session_id: row for row in rows}
+    children: dict[str | None, list[str]] = {}
+    for row in rows:
+        children.setdefault(row.tree_parent_id, []).append(row.session.session_id)
+
+    if order == "oldest":
+        traversal: list[str] = []
+        stack = list(reversed(children.get(None, ())))
+        while stack:
+            sid = stack.pop()
+            traversal.append(sid)
+            stack.extend(reversed(children.get(sid, ())))
+
+        subtree_time: dict[str, float | None] = {}
+        for sid in reversed(traversal):
+            own = by_id[sid].session.updated_at
+            subtree_time[sid] = _latest(own, *(subtree_time[child] for child in children.get(sid, ())))
+
+        def key(sid: str) -> tuple[object, ...]:
+            moment = subtree_time[sid]
+            return (0 if moment is not None else 1, moment or 0.0, sid)
+    else:
+
+        def key(sid: str) -> tuple[object, ...]:
+            session = by_id[sid].session
+            label = ((session.title or "").strip() or (session.name or "").strip()).casefold()
+            return (0 if label else 1, label, sid)
+
+    for kids in children.values():
+        kids.sort(key=key)
+
+    ordered: list[TreeRow] = []
+    pending = list(reversed(children.get(None, ())))
+    while pending:
+        sid = pending.pop()
+        ordered.append(by_id[sid])
+        pending.extend(reversed(children.get(sid, ())))
+    return tuple(ordered)
+
+
 @dataclass(frozen=True, slots=True)
 class SessionTree:
     """A snapshot in preorder, safe to traverse and serialize at arbitrary depth."""
@@ -81,10 +153,20 @@ class SessionTree:
     all: tuple[TreeRow, ...]
     broker_error: str | None = None
 
-    def rows(self, *, include_history: bool = False, collapsed: Collection[str] = ()) -> Iterator[TreeRow]:
+    def ordered(self, *, include_history: bool = False, order: TreeSort = "recent") -> tuple[TreeRow, ...]:
+        """Return the view's rows ordered by ``order`` while preserving parent-child structure."""
+        return _reorder_rows(self.all if include_history else self.active, order)
+
+    def rows(
+        self,
+        *,
+        include_history: bool = False,
+        collapsed: Collection[str] = (),
+        order: TreeSort = "recent",
+    ) -> Iterator[TreeRow]:
         """Walk the chosen view, leaving out descendants of collapsed nodes."""
         hidden_below: int | None = None
-        for row in self.all if include_history else self.active:
+        for row in self.ordered(include_history=include_history, order=order):
             if hidden_below is not None and row.depth > hidden_below:
                 continue
             hidden_below = row.depth if row.session.session_id in collapsed else None
@@ -128,14 +210,16 @@ def project_tree(
         if previous is not None and _workspaces_conflict(previous, session):
             issues[sid] = "conflicting workspaces"
             if session.active and not previous.active:
-                found[sid] = session
+                normalized = _latest(session.updated_at)
+                found[sid] = session if session.updated_at == normalized else replace(session, updated_at=normalized)
             continue
         if session.parent_session_id is not None:
             claims.setdefault(sid, set()).add(session.parent_session_id)
         if session.daemon_parent_session_id is not None:
             attachments.setdefault(sid, set()).add(session.daemon_parent_session_id)
         if previous is None:
-            found[sid] = session
+            normalized = _latest(session.updated_at)
+            found[sid] = session if session.updated_at == normalized else replace(session, updated_at=normalized)
         else:
             workspace = previous if previous.workspace else session
             if workspace.workspace_is_display and session.workspace and not session.workspace_is_display:
@@ -155,6 +239,7 @@ def project_tree(
                 telemetry=previous.telemetry.fill(session.telemetry)
                 if previous.active == session.active
                 else (previous.telemetry if previous.active else session.telemetry),
+                updated_at=_latest(previous.updated_at, session.updated_at),
             )
 
     parents: dict[str, str] = {}
@@ -212,6 +297,23 @@ def project_tree(
         children: dict[str | None, list[str]] = {}
         for sid in sorted(visible):
             children.setdefault(parents.get(sid), []).append(sid)
+
+        traversal: list[str] = []
+        stack = list(reversed(children.get(None, ())))
+        while stack:
+            sid = stack.pop()
+            traversal.append(sid)
+            stack.extend(reversed(children.get(sid, ())))
+
+        subtree_time: dict[str, float | None] = {}
+        for sid in reversed(traversal):
+            subtree_time[sid] = _latest(
+                found[sid].updated_at, *(subtree_time[child] for child in children.get(sid, ()))
+            )
+
+        for kids in children.values():
+            kids.sort(key=lambda sid: (0 if subtree_time[sid] is not None else 1, -(subtree_time[sid] or 0.0), sid))
+
         pending = [(sid, 0) for sid in reversed(children.get(None, ()))]
         rows = []
         while pending:
@@ -250,6 +352,11 @@ def _daemons(registry: Registry) -> Iterator[TreeSession]:
         state = record.state
         if state is not None and state.session_id != record.folder.name:
             continue
+        updated_at = _latest(
+            state.work_started_at if state else None,
+            state.started_at if state else None,
+            _file_mtime(record.folder / STATE_FILE),
+        )
         yield TreeSession(
             session_id=record.session_id,
             title=state.title if state else None,
@@ -269,11 +376,12 @@ def _daemons(registry: Registry) -> Iterator[TreeSession]:
             )
             if state
             else TreeTelemetry(),
+            updated_at=updated_at,
         )
 
 
 def _history(store: Path, registry: Registry, local: TreeSession | None) -> Iterator[TreeSession]:
-    for workspace, sid, title, metadata in indexed_sessions(store):
+    for workspace, sid, title, metadata, updated_at in indexed_session_entries(store):
         attachment = metadata.daemon_parent_session_id if metadata is not None else None
         yield TreeSession(
             session_id=sid,
@@ -286,6 +394,7 @@ def _history(store: Path, registry: Registry, local: TreeSession | None) -> Iter
             telemetry=TreeTelemetry(model=metadata.model, effort=metadata.effort, session_cache=metadata.session_cache)
             if metadata is not None
             else TreeTelemetry(),
+            updated_at=updated_at,
         )
     for folder in workspace_folders(registry.root / "external-history"):
         workspace = read_workspace_owner(folder)
@@ -293,7 +402,8 @@ def _history(store: Path, registry: Registry, local: TreeSession | None) -> Iter
             sid = directory.name
             if not _uuid(sid):
                 continue
-            summary = ExternalHistory(directory / "events.jsonl").summary(sid)
+            events_path = directory / "events.jsonl"
+            summary = ExternalHistory(events_path).summary(sid)
             if summary is not None:
                 bound = summary.model if isinstance(summary.model, str) else None
                 observed = summary.effective_model if not summary.foreground else None
@@ -312,6 +422,10 @@ def _history(store: Path, registry: Registry, local: TreeSession | None) -> Iter
                     and bound is not None
                     and bound == local.telemetry.model
                 )
+                ext_updated_at = _latest(
+                    _file_mtime(events_path),
+                    _file_mtime(events_path.with_name(events_path.name + ".meta.json")),
+                )
                 yield TreeSession(
                     session_id=sid,
                     workspace=workspace,
@@ -323,6 +437,7 @@ def _history(store: Path, registry: Registry, local: TreeSession | None) -> Iter
                         model=model,
                         effort=summary.effort if isinstance(summary.effort, str) else None,
                     ),
+                    updated_at=ext_updated_at,
                 )
 
 
