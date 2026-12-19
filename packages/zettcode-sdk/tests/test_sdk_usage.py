@@ -71,6 +71,32 @@ async def test_the_global_ledger_sums_every_owned_workspace(tmp_path: Path):
     assert sum(len(entry.days) for entry in global_usage.workspaces) >= 2
 
 
+async def test_global_usage_reuses_the_workspace_reader_as_usage_ledger(tmp_path: Path, monkeypatch):
+    from zettcode.engine.storage import ledger as module
+
+    root = tmp_path / "store"
+    alpha = tmp_path / "alpha"
+    alpha.mkdir()
+    await spent(SessionStore(root, alpha), "a", "r1", "big", usage(1000, 100, cache=500))
+    client = Client(alpha, models=[MODEL], store=root)
+    try:
+        await client.usage_ledger()
+        charged: list[str] = []
+        real = module._charge
+
+        def counting(state, row, fold):
+            charged.append(row[0])
+            real(state, row, fold)
+
+        monkeypatch.setattr(module, "_charge", counting)
+        global_usage = await client.global_usage()
+    finally:
+        await client.aclose()
+
+    assert global_usage.total.requests == 1
+    assert charged == [], "the global read reuses the workspace reader instead of folding the workspace again"
+
+
 async def test_a_workspace_that_never_ran_anything_has_an_empty_ledger(tmp_path: Path):
     client = Client(tmp_path, models=[MODEL], store=tmp_path / "store")
     try:

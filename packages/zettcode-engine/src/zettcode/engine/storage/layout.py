@@ -79,9 +79,13 @@ def workspace_key(workspace: str | Path) -> str:
 
 
 def workspace_folders(root: Path) -> tuple[Path, ...]:
-    """List the readable directories under a store root without opening or migrating them."""
+    """List the readable, non-hidden directories under a store root without opening or migrating them.
+
+    A leading dot is never a session id or a workspace folder, so hidden cache directories such as
+    ``.usage`` are left out of session listings and recency scans.
+    """
     try:
-        return tuple(sorted(item for item in root.iterdir() if item.is_dir()))
+        return tuple(sorted(item for item in root.iterdir() if item.is_dir() and not item.name.startswith(".")))
     except OSError:
         return ()
 

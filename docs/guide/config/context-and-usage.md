@@ -121,4 +121,4 @@ Run `/usage` to summarize provider-reported usage across all saved sessions in t
 - **Sessions:** Saved conversations in this workspace, excluding subagent sessions and their usage. Forked history is not double-counted.
 - **Dates:** Grouped in your local time zone.
 
-On first run, `/usage` scans saved sessions and caches an index in `usage.json` alongside them under `~/.zettcode/sessions`. Delete `usage.json` to force a rebuild on the next `/usage`.
+On first run, `/usage` scans saved sessions and caches an index in `usage.json` (with one cache file per session under the hidden `.usage` folder) alongside them under `~/.zettcode/sessions`. Delete `usage.json` to force a rebuild on the next `/usage`.

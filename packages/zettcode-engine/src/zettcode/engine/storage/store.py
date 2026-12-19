@@ -1130,6 +1130,14 @@ class SessionPersistenceMixin:
         # Read off the event loop, even without writing anything back.
         return await asyncio.to_thread(self._listing, limit, offset, repair=repair)
 
+    def _workspace_ledger(self) -> LedgerReader:
+        """Return this workspace's reader, sharing it with the global reader when one already exists."""
+        if self._ledger is None:
+            self._ledger = LedgerReader(self.root, self.workspace)
+            if self._global_ledger is not None:
+                self._global_ledger.share(self._ledger)
+        return self._ledger
+
     async def session_stats(self, session_ids: Sequence[str]) -> dict[str, SessionStats]:
         """Return the entry count and the token totals of the given sessions.
 
@@ -1138,9 +1146,7 @@ class SessionPersistenceMixin:
         (see :mod:`.ledger`); a changed one is read from where it was last read. A session with no totals
         (a subagent's, or one that cannot be read) is missing from the answer.
         """
-        if self._ledger is None:
-            self._ledger = LedgerReader(self.root, self.workspace)
-        return await asyncio.to_thread(self._ledger.stats, tuple(session_ids))
+        return await asyncio.to_thread(self._workspace_ledger().stats, tuple(session_ids))
 
     def _listing(self, limit: int, offset: int, *, repair: bool) -> SessionListing[SessionInfo]:
         """Read every session's row and return one page of them, newest activity first."""
@@ -1370,14 +1376,13 @@ class SessionStore(SessionPersistenceMixin, AgentExtension, SessionStoreService,
 
     async def ledger(self) -> Ledger:
         """Return the workspace ledger, read off the event loop."""
-        if self._ledger is None:
-            self._ledger = LedgerReader(self.root, self.workspace)
-        return await asyncio.to_thread(self._ledger.read)
+        return await asyncio.to_thread(self._workspace_ledger().read)
 
     async def global_ledger(self) -> GlobalLedger:
         """Return the global ledger across every owned workspace, read off the event loop."""
         if self._global_ledger is None:
-            self._global_ledger = GlobalLedgerReader(self.root)
+            shared = (self._ledger,) if self._ledger is not None else ()
+            self._global_ledger = GlobalLedgerReader(self.root, readers=shared)
         return await asyncio.to_thread(self._global_ledger.read)
 
     async def on_state(self, context: AgentRunContext) -> None:

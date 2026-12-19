@@ -114,14 +114,16 @@ async def test_entries_follow_a_conversation_as_it_grows_without_reading_it_agai
 
 
 async def test_an_index_from_before_entries_were_counted_is_read_again_for_them(tmp_path: Path):
-    """An older ``usage.json`` has no ``entries``: each file it names is rescanned, and nothing else is lost."""
+    """An older single-file ``usage.json`` has no ``entries``: each file it names is rescanned, and nothing else is lost."""
     await two_sessions(tmp_path)
     ledger = reader(tmp_path)
     ledger.read()
     data = json.loads(ledger.index_path.read_text(encoding="utf-8"))
-    for item in data["sessions"].values():
+    for session_id, item in data["sessions"].items():
+        item.pop("replies", None)
+        item["rows"] = json.loads((ledger.rows_dir / f"{session_id}.json").read_text(encoding="utf-8"))["rows"]
         del item["entries"]
-    ledger.index_path.write_text(json.dumps(data), encoding="utf-8")
+    ledger.index_path.write_text(json.dumps({"version": 4, "sessions": data["sessions"]}), encoding="utf-8")
 
     fresh = reader(tmp_path, index=True).read()
 

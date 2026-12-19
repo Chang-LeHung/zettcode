@@ -5,7 +5,8 @@ One folder per workspace, one folder per session, and everything about a session
     ~/.zettcode/sessions/<workspace path, levels joined with ->/
     ├── workspace.txt               <- the path the folder belongs to (see :mod:`layout`)
     ├── metadata.jsonl              <- the old index; read for sessions that predate their own file
-    ├── usage.json                  <- what ``/usage`` has counted so far, so it reads only what is new (see :mod:`ledger`)
+    ├── usage.json                  <- what ``/usage`` has counted so far, one metadata entry per session (see :mod:`ledger`)
+    ├── .usage/                     <- each session's counted replies, and .fold: folded totals so a new process folds only new replies
     ├── sessions.json               <- each session's entry count and token totals, so ``/resume`` reads no conversation
     └── <session-id>/
         ├── data.jsonl              <- the append-only message tree
