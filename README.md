@@ -18,9 +18,9 @@ context. **Agent teams** combine your interactive session with [background agent
 [group chat](https://chang-lehung.github.io/zettcode/guide/multi-agent/messaging) to coordinate several.
 
 <p align="center">
-  <img src="docs/public/terminal.svg" width="1000" alt="A ZettCode session showing file reads, an edit, and a passing test" />
+  <img src="docs/public/terminal.svg" width="1100" alt="A ZettCode session with the workspace sidebar open and the ultra effort animation in the header, showing file reads, an edit, and a passing test" />
 </p>
-<p align="center"><sub>Example conversation rendered with ZettCode’s terminal widgets.</sub></p>
+<p align="center"><sub>Example conversation rendered with ZettCode’s terminal widgets, with the workspace sidebar open, the ultra effort animation looping in the header, and the penguin animating.</sub></p>
 
 ## Quick start
 
@@ -147,6 +147,20 @@ jit = false
 `/harness gen` enables it for the current run; `/harness reset` turns it off again without deleting any tools.
 At `full` permission, generated tools can run with your access, outside the sandbox. See the
 [JIT harness guide](https://chang-lehung.github.io/zettcode/guide/terminal/harness) for how to reuse another session's tools.
+
+## See where the tokens go
+
+Run `/usage` inside ZettCode to review provider-reported token totals for every saved session in the workspace.
+**Models** breaks the totals down by model with a share chart, cache hit rate, and decode speed; **Sessions** compares
+each conversation; **Calendar** shades a heatmap of active days. Press **Tab** to switch views, `t` to change the time
+range, and `Esc` to close.
+
+<p align="center">
+  <img src="docs/public/screens/usage.svg" width="1000" alt="ZettCode's /usage page on the Models tab: 4.71B tokens across 7 models, with a share chart and a per-model table" />
+</p>
+<p align="center"><sub>The <code>/usage</code> page on the Models tab, rendered from a 30-day snapshot of this repository’s own usage ledger (captured 2026-12-20).</sub></p>
+
+See the [context and usage guide](https://chang-lehung.github.io/zettcode/guide/config/context-and-usage#token-usage) for every figure and how it is counted.
 
 ## What to try
 

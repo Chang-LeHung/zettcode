@@ -11,7 +11,7 @@ export const homeCopy = {
     requirements: "Python 3.10+ · macOS, Linux & Windows · OpenAI-compatible & Anthropic APIs",
     previewTitle: "Real tools. A readable conversation.",
     previewDescription: "Follow the reasoning, review commands before they run, and switch harnesses without leaving your terminal.",
-    previewAlt: "ZettCode terminal: a pixel robot welcomes you, a task is followed by thinking, file reads, a code edit, a test run, and a Markdown answer.",
+    previewAlt: "ZettCode terminal with the workspace sidebar open and the ultra effort animation in the header: a pixel penguin welcomes you, a task is followed by thinking, file reads, a code edit, a test run, and a Markdown answer.",
     previewCaption: "Illustrative conversation, rendered with ZettCode’s actual terminal widgets. No API request required.",
     principles: [
       {
@@ -86,7 +86,7 @@ export const homeCopy = {
     requirements: "Python 3.10+ · macOS、Linux 与 Windows · 支持 OpenAI 兼容与 Anthropic 接口",
     previewTitle: "真实的工具，清楚的对话。",
     previewDescription: "跟上思路、运行前审阅命令、随时切换引擎，无需离开终端。",
-    previewAlt: "ZettCode 终端：像素机器人欢迎你，任务之后依次展示思考、读文件、改代码、运行测试，以及 Markdown 回答。",
+    previewAlt: "ZettCode 终端：打开工作区侧边栏，顶部播放 ultra 推理档位动画；像素企鹅欢迎你，任务之后依次展示思考、读文件、改代码、运行测试，以及 Markdown 回答。",
     previewCaption: "示例对话由 ZettCode 的实际终端组件渲染，无需调用模型接口。",
     principles: [
       {

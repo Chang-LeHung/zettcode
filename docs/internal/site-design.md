@@ -45,7 +45,19 @@ The homepage and both READMEs share `docs/public/terminal.svg`. It is an
 API request. The caption says so explicitly. Do not publish invented speed or
 usage measurements as benchmarks.
 
-Regenerate it after changing the welcome or the transcript presentation:
+The picture shows the workspace sidebar open on illustrative workspaces and
+sessions, the `ultra` effort show looping in the header, and the penguin
+flapping its flippers through its working frames. Only the header row and the
+pet's rectangle are animated; each frame is painted by the real widgets, grouped
+behind CSS step-end animations, and a static mid-show frame sits underneath so
+reduced motion and viewers without CSS animation still see the finished picture.
+The loops are decorative motion in an `<img>`, which cannot offer a pause
+control; `prefers-reduced-motion` disables them and leaves the static frame, and
+we accept that exception for the README illustration. The pet is drawn in its
+working mood for the flap even though the illustrated conversation has finished.
+
+Regenerate it after changing the welcome, the transcript presentation, the
+sidebar, or the effort animation:
 
 ```bash
 uv run python docs/scripts/render_terminal.py --logo-output docs/public/logo.svg
@@ -53,12 +65,30 @@ uv run python docs/scripts/render_terminal.py --logo-output docs/public/logo.svg
 
 The script builds an offline `ZettCodeApp`, uses temporary workspace/session
 directories, labels the header with an illustrative path, seeds a fixed
-conversation, paints the actual widgets, and
+conversation and in-memory workbench, paints the actual widgets, and
 serializes the canvas. It never starts a provider or reads a user's sessions.
+The hero state is opt-in: `preview(..., hero=False)` keeps the 100-column resting
+conversation that the guide's approval picture overlays, without the sidebar or
+effort show; it shares the illustrative model name and the sample conversation,
+so that picture follows those text changes.
 Pass `--output /path/to/terminal.svg` to write somewhere else. The working
 directory is restored even if rendering fails. `--logo-output` regenerates the
 navigation/README logo as well; tests compare both committed assets with their
 generated output, so a terminal change cannot silently leave stale docs art.
+
+## Usage pictures
+
+`docs/scripts/render_screens.py` writes the guide screens and the README's
+`docs/public/screens/usage.svg`. The guide's `/usage` screens use the synthetic
+sample ledger the guide explains; the README's `usage.svg` uses
+`docs/scripts/usage_snapshot.py`, a hardcoded snapshot of this repository's own
+`~/zettcode` workspace over its last 30 days, captured 2026-12-20. Keeping the
+snapshot in code keeps the generator offline and the picture identical on every
+machine. It carries only the aggregate day/model counters and the session count
+(placeholder session rows keep the count for the Models picture), so no
+conversation titles or timestamps are checked in. Refresh the tables from a fresh
+ledger when updating the picture, and run `uv run python docs/scripts/render_screens.py`
+to rewrite every screen.
 
 ## Review checklist
 

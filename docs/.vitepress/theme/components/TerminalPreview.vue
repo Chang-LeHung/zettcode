@@ -13,7 +13,7 @@ defineProps<{ alt: string; caption: string }>();
         <span class="terminal-title-end">UTF-8</span>
       </div>
       <div class="terminal-scroll">
-        <img :src="withBase('/terminal.svg')" :alt="alt" width="1000" height="800" loading="eager" />
+        <img :src="withBase('/terminal.svg')" :alt="alt" width="1200" height="820" loading="eager" />
       </div>
     </div>
     <figcaption>{{ caption }}</figcaption>

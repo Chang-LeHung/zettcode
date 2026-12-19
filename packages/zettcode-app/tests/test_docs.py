@@ -280,13 +280,21 @@ def test_the_terminal_preview_is_offline_deterministic_and_leaves_no_workspace(r
 
     assert Path.cwd() == before
     assert render_terminal.svg(first) == render_terminal.svg(second)
+    first_terminal = render_terminal.terminal_svg()
+    assert first_terminal == render_terminal.terminal_svg()
     text = "\n".join("".join(cell.character for cell in row) for row in first.cells)
     assert "~/projects/api" in text
     assert "ZettCode" in text
     assert "Finish tasks faster with a token-saving JIT harness" in text
     assert "/help  ·  Shift+Tab sidebar  ·  Ctrl+\\ toggle  ·  Ctrl+X k switch" in text
+    assert "Workspaces" in text
+    assert "Pagination for /users" in text
+    assert "DeepSeek-V4.1-Flash" in text
+    assert "Your model" not in text
+    assert "ultra" in text
     assert "example-token" not in text
     assert "zettcode-docs-" not in text
+    assert "zettcode-docs-" not in first_terminal
 
 
 def test_published_brand_assets_match_the_terminal_preview(render_terminal):
@@ -295,11 +303,70 @@ def test_published_brand_assets_match_the_terminal_preview(render_terminal):
         ROOT / "clients/vscode/media/logo.svg"
     ).read_text(encoding="utf-8").replace("<title>ZettCode</title>\n  ", "")
     canvas = render_terminal.preview()
-    assert (ROOT / "docs/public/terminal.svg").read_text(encoding="utf-8") == render_terminal.svg(canvas)
+    animated = render_terminal.terminal_svg()
+    assert (ROOT / "docs/public/terminal.svg").read_text(encoding="utf-8") == animated
+    for marker in ("@keyframes zc-show", "@keyframes zc-rest", "@keyframes zc-pet", "prefers-reduced-motion"):
+        assert marker in animated, f"the terminal preview lost its animation marker {marker!r}"
     lines = WelcomePresenter().lines(TextEntry(id=0, kind="welcome", text=WELCOME), canvas.width - 4, DARK, 0)
     # The conversation follows the tail, so the top of the welcome can scroll out of the preview.
     title = next(line.text for line in lines if "ZettCode" in line.text)
-    assert any("".join(cell.character for cell in row).startswith("  " + title) for row in canvas.cells)
+    assert any(("  " + title) in "".join(cell.character for cell in row) for row in canvas.cells)
+
+
+def test_the_terminal_svg_animates_only_the_header_and_the_flapping_pet(render_terminal):
+    root = ElementTree.fromstring(render_terminal.terminal_svg())
+    ns = "{http://www.w3.org/2000/svg}"
+    groups = list(root.iter(f"{ns}g"))
+    animated_classes = {"zc-show", "zc-rest", "zc-pet"}
+    sequence = [group.get("class") for group in groups if group.get("class") in animated_classes | {"zc-static"}]
+    assert sequence[0] == "zc-static", "the static fallback must sit under every animated group"
+    assert {"zc-show", "zc-rest", "zc-pet"} <= set(sequence)
+
+    view_box = tuple(float(value) for value in root.attrib["viewBox"].split())
+    bounds: dict[str, set[tuple[float, float, float, float]]] = {}
+    for group in groups:
+        if group.get("class") not in animated_classes:
+            continue
+        background = group[0]
+        assert background.tag == f"{ns}rect"
+        x, y, width, height = (float(background.get(name)) for name in ("x", "y", "width", "height"))
+        assert 0 < width <= view_box[2] and 0 < height <= view_box[3]
+        for node in list(group)[1:]:
+            if node.tag == f"{ns}rect":
+                nx, ny, nw, nh = (float(node.get(name)) for name in ("x", "y", "width", "height"))
+                assert x <= nx and nx + nw <= x + width and y <= ny and ny + nh <= y + height
+            elif node.tag == f"{ns}text":
+                nx, ny = float(node.get("x")), float(node.get("y"))
+                assert x <= nx <= x + width and y < ny <= y + height
+        bounds.setdefault(group.get("class"), set()).add((x, y, width, height))
+
+    header = bounds["zc-show"] | bounds["zc-rest"]
+    assert len(header) == 1
+    header_x, header_y, header_width, header_height = next(iter(header))
+    assert (header_x, header_y, header_width, header_height) == (0.0, 0.0, view_box[2], 20.0)
+    static_group = next(group for group in groups if group.get("class") == "zc-static")
+    static_rect = static_group[0]
+    assert static_rect.tag == f"{ns}rect"
+    assert tuple(float(static_rect.get(name)) for name in ("x", "y", "width", "height")) == (
+        0.0,
+        0.0,
+        view_box[2],
+        20.0,
+    )
+    assert len(bounds["zc-pet"]) == 1
+    pet_x, pet_y, pet_width, pet_height = next(iter(bounds["zc-pet"]))
+    assert 0 <= pet_x and pet_x + pet_width <= view_box[2]
+    assert header_height <= pet_y and pet_y + pet_height <= view_box[3]
+    assert 0 < pet_width < view_box[2] and header_height < pet_height < view_box[3]
+
+    pet_groups = [group for group in groups if group.get("class") == "zc-pet"]
+    assert len(pet_groups) >= 2
+    frames = {tuple(ElementTree.tostring(child) for child in group) for group in pet_groups}
+    assert len(frames) == len(pet_groups), "every pet frame must differ in its rendered cells"
+    style = next(node.text or "" for node in root.iter(f"{ns}style"))
+    assert ".zc-animated > g { opacity: 0; }" in style
+    reduced = style.split("@media (prefers-reduced-motion: reduce)", 1)[1]
+    assert ".zc-show, .zc-rest, .zc-pet { animation: none; }" in reduced
 
 
 def test_logo_svg_preserves_every_shared_pixel(render_terminal):
@@ -528,6 +595,14 @@ def test_the_screens_agree_with_what_the_guide_says_about_them():
             "168K tokens",
             "43 req · 3 sessions",
         ),
+        "usage": (
+            "4.71B tokens",
+            "25,373 req · 236 sessions",
+            "98.61%",
+            "deepseek-flash",
+            "7 models in this workspace",
+            "t range:30d",
+        ),
         "context": (
             "103,241 / 200,000",
             "51.6%",
@@ -553,6 +628,36 @@ def test_the_screens_agree_with_what_the_guide_says_about_them():
     for name, figures in quoted.items():
         for figure in figures:
             assert figure in pictures[name], f"{name} does not show {figure!r}"
+
+
+def test_the_usage_snapshot_is_offline_consistent_and_anonymous(monkeypatch):
+    module = _render_screens()
+    snapshot = sys.modules["usage_snapshot"]
+
+    def refuse(*args, **kwargs):
+        raise AssertionError("The usage snapshot must never read a user's ledger")
+
+    monkeypatch.setattr("zettcode.engine.storage.ledger.LedgerReader.read", refuse)
+    monkeypatch.setattr("zettcode.engine.storage.ledger.GlobalLedgerReader.read", refuse)
+    usage = module.snapshot_usage()
+    assert len(usage.sessions) == snapshot.SESSION_COUNT == 236
+    assert all(session.title is None for session in usage.sessions)
+
+    from zettcode.sdk.translation import slice_workspace_usage
+
+    sliced = slice_workspace_usage(usage, module.USAGE_WINDOW, module.USAGE_TODAY)
+    assert len(sliced.sessions) == 236
+    assert len(sliced.models) == 7
+    assert len(sliced.days) == 28
+    assert sliced.total.requests == 25_373
+    assert sliced.total.cache_reported and all(model.tokens.cache_reported for model in sliced.models)
+    assert sliced.total.total_tokens == sum(day.tokens.total_tokens for day in sliced.days)
+    assert sliced.total.requests == sum(model.tokens.requests for model in sliced.models)
+    for day in sliced.days:
+        assert day.tokens.requests == sum(model.tokens.requests for model in day.models)
+        assert day.tokens.total_tokens == sum(model.tokens.total_tokens for model in day.models)
+        assert day.tokens.cache_reported
+        assert sum(tokens for _, tokens in day.hours) == day.tokens.total_tokens
 
 
 def test_every_shipped_theme_is_the_one_the_generator_writes():
