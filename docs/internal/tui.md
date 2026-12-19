@@ -626,7 +626,9 @@ them with the defaults; `app/ui/bars.py::_side` is the one renderer, joining the
 segments the merged bundle put on a side and letting `StatusBar` settle the row.
 On the right of the status line, the shell updates the reserved `keys` part of
 structured rows with one context-appropriate shortcut. Hiding `keys` or replacing
-the built-in segment still works.
+the built-in segment still works; while focus is in the main pane, the sidebar is shown with its footer on screen,
+and no interactive page covers it, that lower-left footer carries the fixed and sliding shortcuts and the `keys`
+part is left out (any other segment on that side stays).
 A segment registers under a name: reusing a name already in the row replaces it
 in place, which is how overriding a builder takes a builtin slot over, a new
 name appends after the segments already in its side, and ``override=True``

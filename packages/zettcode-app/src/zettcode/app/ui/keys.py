@@ -7,6 +7,7 @@ table. :class:`ZettCodeApp` installs them once and never touches a key again.
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
 from zettcode.config_edit import ConfigEditError, remove_keybind, set_keybind
@@ -42,6 +43,19 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
     from collections.abc import Callable
 
     from zettcode.plugin_api.commands import Command
+
+
+@dataclass(frozen=True, slots=True)
+class ShortcutHint:
+    """One advertised shortcut, split into its key and action so the sidebar can style them separately."""
+
+    key: str
+    label: str = ""
+    pin_rank: int | None = None
+
+    def text(self) -> str:
+        """Return the hint as it reads on the status line."""
+        return f"{self.key} {self.label}".strip()
 
 
 class KeysMixin(ShellState):
@@ -173,6 +187,21 @@ class KeysMixin(ShellState):
 
     def _status_shortcuts(self) -> tuple[str, ...]:
         """Only advertise keys whose described action is available."""
+        return tuple(hint.text() for hint in self._shortcut_hints())
+
+    def _sidebar_shortcut_hints(self) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]]:
+        """Split the current shortcuts into the sidebar footer's fixed row and its sliding row."""
+        hints = self._shortcut_hints()
+        ranked = sorted(
+            (hint for hint in hints if hint.pin_rank is not None),
+            key=lambda hint: hint.pin_rank if hint.pin_rank is not None else 0,
+        )
+        pinned = tuple((hint.key, hint.label) for hint in ranked)
+        sliding = tuple((hint.key, hint.label) for hint in hints if hint.pin_rank is None)
+        return pinned, sliding
+
+    def _shortcut_hints(self) -> tuple[ShortcutHint, ...]:
+        """Return the current shortcuts in display order, marking the keys the sidebar keeps fixed."""
         interrupt = ""
         if self._escaping_a_run():
             interrupt = "Ctrl+C/Esc interrupt"
@@ -200,22 +229,23 @@ class KeysMixin(ShellState):
         tool_key = format_keybind(self._keybinds.get("toggle_tool_display", "ctrl_o"))
         redraw_key = format_keybind(self._keybinds.get("redraw", "ctrl_l"))
 
-        def _rewrite_item(item: str) -> str:
+        def _rewrite_item(item: str) -> ShortcutHint | None:
             if item == "Shift+Tab sidebar":
                 if sidebar_visible and focus_key != "(unbound)":
-                    return f"{focus_key} composer" if sidebar_focused else f"{focus_key} focus sidebar"
-                return f"{focus_key} sidebar" if focus_key != "(unbound)" else ""
+                    return ShortcutHint(focus_key, "composer" if sidebar_focused else "focus", pin_rank=0)
+                return ShortcutHint(focus_key, "sidebar") if focus_key != "(unbound)" else None
             if item == "Ctrl+\\ toggle":
-                return f"{toggle_key} toggle" if toggle_key != "(unbound)" else ""
+                return ShortcutHint(toggle_key, "toggle") if toggle_key != "(unbound)" else None
             if item.startswith("Ctrl+O "):
-                return f"{tool_key}{item[6:]}" if tool_key != "(unbound)" else ""
+                return ShortcutHint(tool_key, item.removeprefix("Ctrl+O ")) if tool_key != "(unbound)" else None
             if item == "Ctrl+L redraw":
-                return f"{redraw_key} redraw" if redraw_key != "(unbound)" else ""
-            return item
+                return ShortcutHint(redraw_key, "redraw") if redraw_key != "(unbound)" else None
+            key, _, label = item.partition(" ")
+            return ShortcutHint(key, label)
 
-        rewritten = tuple(text for item in base if (text := _rewrite_item(item)))
+        rewritten = tuple(hint for item in base if (hint := _rewrite_item(item)) is not None)
         attn, _work, unread = wb.global_summary() if wb is not None else (0, 0, 0)
-        extra: list[str] = []
+        extra: list[ShortcutHint] = []
         prev_label = self._keybind_label("prev_workbench_session")
         next_label = self._keybind_label("next_workbench_session")
         if prev_label != "(unbound)" and next_label != "(unbound)":
@@ -226,17 +256,17 @@ class KeysMixin(ShellState):
                 pair = f"{prev_label[:shared]}{prev_label[shared:]}/{next_label[shared:]}"
             else:
                 pair = f"{prev_label}/{next_label}"
-            extra.append(f"{pair} prev/next")
+            extra.append(ShortcutHint(pair, "prev/next", pin_rank=1))
         quick_label = self._keybind_label("quick_workbench")
         if quick_label != "(unbound)":
-            extra.append(f"{quick_label} switch")
+            extra.append(ShortcutHint(quick_label, "switch"))
         new_label = self._keybind_label("new_workbench_session")
         if new_label != "(unbound)":
-            extra.append(f"{new_label} new")
+            extra.append(ShortcutHint(new_label, "new"))
         if attn or unread:
             alert_label = self._keybind_label("jump_attention_session")
             if alert_label != "(unbound)":
-                extra.append(f"{alert_label} next alert")
+                extra.append(ShortcutHint(alert_label, "next alert"))
         if not extra:
             return rewritten
         if not rewritten:

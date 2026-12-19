@@ -502,6 +502,8 @@ class WorkbenchMixin(ShellState):
                 on_collapse_all=self._workbench_collapse_all,
                 on_resize=self._workbench_adjust_sidebar,
                 on_rename_session=self._workbench_rename_session,
+                shortcut_hints=getattr(self, "_sidebar_shortcut_hints", None),
+                shortcut_index=lambda: getattr(getattr(self, "root", None), "shortcut_index", 0),
             )
             self._sidebar_slot.set_child(self._sidebar)
             sync_hints = getattr(self, "_sync_sidebar_keybind_hints", None)
