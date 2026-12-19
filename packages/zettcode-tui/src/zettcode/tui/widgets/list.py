@@ -290,12 +290,45 @@ class ListView(Widget):
                             max_width=room,
                         )
 
+    def scroll_by(self, delta: int) -> bool:
+        """Scroll the viewport by ``delta`` rows without wrapping, keeping selection inside."""
+        if not self._items or delta == 0 or self.rect.height <= 0:
+            return False
+        count = len(self._items)
+        height = self.rect.height
+        max_top = max(0, count - height)
+        if max_top > 0:
+            new_top = min(max(0, self.top + delta), max_top)
+            if new_top != self.top:
+                window_end = min(count, new_top + height)
+                if new_top <= self.selected < window_end and not self._items[self.selected].disabled:
+                    self.top = new_top
+                    return True
+                candidates = range(new_top, window_end) if delta > 0 else range(window_end - 1, new_top - 1, -1)
+                target = next((idx for idx in candidates if not self._items[idx].disabled), None)
+                if target is not None:
+                    self.top = new_top
+                    self.select(target)
+                    return True
+        step = 1 if delta > 0 else -1
+        start = self.selected + step if self.selected >= 0 else (0 if step > 0 else count - 1)
+        target = start
+        while 0 <= target < count and self._items[target].disabled:
+            target += step
+        if 0 <= target < count:
+            self.select(target)
+            return True
+        return False
+
     def handle(self, event, host: Host) -> bool:
-        """Select the clicked row, or move with the arrow and page keys."""
+        """Select the clicked row, scroll with the wheel, or move with the arrow and page keys."""
         if isinstance(event, MouseEvent) and self.rect.contains(event.x, event.y):
-            if event.action is MouseAction.DOWN:
+            if event.action is MouseAction.DOWN and event.button == 0:
                 self.select(self.top + event.y - self.rect.y)
                 host.focus(self)
+                return True
+            if event.action in (MouseAction.SCROLL_UP, MouseAction.SCROLL_DOWN):
+                self.scroll_by(-3 if event.action is MouseAction.SCROLL_UP else 3)
                 return True
             return False
         if not isinstance(event, KeyEvent) or host.focused_widget() is not self:

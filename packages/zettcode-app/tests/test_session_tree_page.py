@@ -394,3 +394,219 @@ def test_chrome_detail_page_pads_cjk_labels_by_display_width():
     row_a = next(line for line in frame.lines if "alpha" in line)
     row_b = next(line for line in frame.lines if "beta" in line)
     assert display_width(row_a[: row_a.index("alpha")]) == display_width(row_b[: row_b.index("beta")])
+
+
+def test_tree_mouse_wheel_scrolls_and_draws_scrollbar():
+    now = 1_700_000_000.0
+    sessions = [_session(f"s{i:02d}", title=f"Session {i:02d}", updated_at=now - i * 600) for i in range(20)]
+    tree = project_tree(sessions)
+    page = SessionTreePage(tree, on_cancel=lambda: None, now=now)
+    terminal = Harness(page, width=90, height=14)
+    first = terminal.render()
+
+    assert "1/20" in first.lines[2]
+    assert "↓ Recent" in first.lines[2]
+    assert any("┃" in line for line in first.lines) and any("│" in line for line in first.lines)
+    assert page.list.top == 0 and page.list.selected == 0
+
+    assert terminal.scroll(10, 6, up=False)
+    scrolled = terminal.render()
+    assert page.list.top == 3
+    assert page.list.selected == 3
+    assert "4/20" in scrolled.lines[2]
+
+    # Scrolling anywhere inside the page (even over the header/inspector) still scrolls the tree.
+    for _ in range(15):
+        assert terminal.scroll(10, 2, up=False)
+    terminal.render()
+    assert page.list.selected == 19
+
+    for _ in range(15):
+        assert terminal.scroll(10, 6, up=True)
+    terminal.render()
+    assert page.list.top == 0 and page.list.selected == 0
+
+
+def test_tree_mouse_clicks_switch_tabs_toggle_fold_and_cycle_sort():
+    now = 1_700_000_000.0
+    sessions = [
+        _session("root-b", title="Beta root", updated_at=now - 3600),
+        _session("child-new", parent="root-b", title="Fresh worker", status="working", updated_at=now - 20),
+        _session("child-old", parent="root-b", title="Older worker", active=False, updated_at=now - 7200),
+        _session("root-a", title="Alpha root", updated_at=now - 600),
+    ]
+    tree = project_tree(sessions)
+    page = SessionTreePage(tree, on_cancel=lambda: None, now=now)
+    terminal = Harness(page, width=100, height=16)
+    frame = terminal.render()
+
+    # Recent sort bubbles Beta root (has 20s-ago child) ahead of Alpha root (10m ago).
+    assert [row.session.session_id for row in page._rows] == ["root-b", "child-new", "root-a"]
+
+    # Click the "All" tab directly in the header bar.
+    all_x = display_width(frame.lines[1][: frame.lines[1].index("All")])
+    assert terminal.click(all_x, 1)
+    frame = terminal.render()
+    assert page.include_history
+    assert [row.session.session_id for row in page._rows] == ["root-b", "child-new", "child-old", "root-a"]
+
+    # Click the fold indicator on Beta root to collapse its subtree and display the (+2) badge.
+    root_y = next(i for i, line in enumerate(frame.lines) if "Beta root" in line)
+    fold_x = display_width(frame.lines[root_y][: frame.lines[root_y].index("▾")])
+    assert terminal.click(fold_x, root_y)
+    folded = terminal.render()
+    assert "root-b" in page.collapsed
+    assert "(+2)" in folded.lines[root_y]
+    assert "Fresh worker" not in folded.text
+
+    # Clicking the selected collapsed parent expands it again.
+    assert terminal.click(fold_x + 4, root_y)
+    assert "root-b" not in page.collapsed
+
+    # Click the sort pill to switch Recent -> Oldest, then press 's' for Title.
+    sort_x = display_width(folded.lines[2][: folded.lines[2].index("Recent")])
+    assert terminal.click(sort_x, 2)
+    assert page.sort_order == "oldest"
+    assert [row.session.session_id for row in page._rows] == ["root-a", "root-b", "child-old", "child-new"]
+    assert page.list.current.value.session.session_id == "root-b"
+
+    assert terminal.write("s")
+    assert page.sort_order == "title"
+    assert [row.session.session_id for row in page._rows] == ["root-a", "root-b", "child-new", "child-old"]
+    assert "A–Z Title" in terminal.render().lines[2]
+
+
+def test_tree_updated_column_inspector_bar_and_activity_details():
+    now = 1_700_000_000.0
+    sessions = [
+        _session(
+            "root01",
+            title="Coordinator",
+            harness="zettcode",
+            workspace="/repos/zettcode",
+            status="working",
+            updated_at=now - 15,
+            telemetry=TreeTelemetry(
+                model="claude-opus-4-6",
+                effort="high",
+                context_tokens=84_000,
+                context_window=200_000,
+                session_cache=SessionCache(80, 100, 4, 5),
+            ),
+        ),
+        _session(
+            "child01",
+            parent="root01",
+            title="Archived step",
+            harness="codex",
+            active=False,
+            updated_at=now - 86_400 * 3,
+        ),
+    ]
+    tree = project_tree(sessions, current_id="root01")
+    page = SessionTreePage(tree, on_cancel=lambda: None, now=now)
+    terminal = Harness(page, width=124, height=16, theme=DARK)
+    terminal.press("tab")
+    frame = terminal.render()
+
+    header = next(line for line in frame.lines if "UPDATED" in line)
+    root_line = next(line for line in frame.lines if "Coordinator" in line)
+    child_line = next(line for line in frame.lines if "Archived step" in line)
+    assert "just now" in root_line
+    assert "3d ago" in child_line
+    assert _column(header, "STATE") == _column(root_line, "working")
+
+    # Tree connectors get subtle styling while the working glyph gets accent_bright.
+    child_idx = frame.lines.index(child_line)
+    assert any("└─" in span.text and span.style.foreground == DARK.subtle for span in frame.styled[child_idx])
+    root_idx = frame.lines.index(root_line)
+    assert any("●" in span.text and span.style.foreground == DARK.accent_bright for span in frame.styled[root_idx])
+
+    # Inspector bar sits right above the key footer and shows context + cache + workspace summary.
+    inspector = frame.lines[-2]
+    assert "ctx 42% (84.0K/200K)" in inspector
+    assert "cache 80%" in inspector
+    assert "/repos/zettcode" in inspector
+
+    # At narrower width, inspector omits overflow segments cleanly instead of clipping mid-word.
+    terminal.resize(96, 16)
+    narrow_inspector = terminal.render().lines[-2]
+    assert "ctx 42% (84.0K/200K)" in narrow_inspector
+    assert "/repos" not in narrow_inspector
+
+    # Detail modal includes Last activity and Descendants.
+    terminal.resize(124, 16)
+    assert terminal.write("i")
+    details = terminal.text()
+    terminal.press("end")
+    details += "\n" + terminal.text()
+    assert "Last activity" in details and "just now" in details
+    assert "Descendants" in details and "1" in details
+
+
+def test_tree_review_regressions_ctx_alignment_stale_hitboxes_search_and_non_finite():
+    now = 1_700_000_000.0
+    # Non-finite updated_at does not crash or render "just now", and "ago" does not pollute /go search.
+    sessions = [
+        _session(
+            "ctx-only",
+            title="Hi",
+            updated_at=float("-inf"),
+            telemetry=TreeTelemetry(context_tokens=50, context_window=100),
+        ),
+        _session("other", title="Python task", updated_at=now - 300),
+        _session("golang", title="Go service", updated_at=now - 600),
+    ]
+    tree = project_tree(sessions)
+    page = SessionTreePage(tree, on_cancel=lambda: None, now=now)
+    terminal = Harness(page, width=36, height=12)
+    frame = terminal.render()
+    assert "just now" not in frame.text
+
+    # Single CTX column keeps header and cell aligned once admitted at narrow widths.
+    ctx_tree = project_tree(
+        [
+            _session(
+                "only-ctx",
+                title="Hi",
+                telemetry=TreeTelemetry(context_tokens=50, context_window=100),
+            )
+        ]
+    )
+    ctx_page = SessionTreePage(ctx_tree, on_cancel=lambda: None, now=now)
+    ctx_frame = Harness(ctx_page, width=36, height=10).render()
+    assert "CTX" in ctx_frame.text
+    hdr = next(line for line in ctx_frame.lines if "CTX" in line)
+    row = next(line for line in ctx_frame.lines if "50%" in line)
+    assert _column(hdr, "CTX") == _column(row, "50%")
+
+    # Searching "go" matches "Go service", not "Python task" (whose relative time is "5m ago").
+    assert terminal.write("/")
+    assert terminal.write("go")
+    filtered = terminal.text()
+    assert "Go service" in filtered
+    assert "Python task" not in filtered
+    terminal.press("escape")
+
+    # Resizing down to height=3 / height=2 clears stale sort and tab hitboxes.
+    terminal.resize(90, 14)
+    wide = terminal.render()
+    sort_x = display_width(wide.lines[2][: wide.lines[2].index("Recent")])
+    all_x = display_width(wide.lines[1][: wide.lines[1].index("All")])
+    terminal.resize(90, 3)
+    terminal.render()
+    assert terminal.click(sort_x, 2)
+    assert page.sort_order == "recent"
+    terminal.resize(90, 2)
+    terminal.render()
+    assert terminal.click(all_x, 1)
+    assert not page.include_history
+
+    # Broker error mode still shows the sort indicator when room permits.
+    err_tree = project_tree(
+        [_session("a", title="Alpha", updated_at=now - 10), _session("b", title="Beta", updated_at=now - 20)],
+        broker_error="Broker offline",
+    )
+    err_page = SessionTreePage(err_tree, on_cancel=lambda: None, now=now)
+    err_frame = Harness(err_page, width=80, height=12).render()
+    assert "Local records only" in err_frame.lines[2] and "Recent" in err_frame.lines[2]

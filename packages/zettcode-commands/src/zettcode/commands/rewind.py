@@ -9,7 +9,20 @@ from datetime import datetime, timezone
 from zettcode.app.ui.widgets.sessions_page import NONE, format_ago
 from zettcode.plugin_api.commands import CommandHost
 from zettcode.sdk.session import NodeCursor, NodePage, Session, TreeNode
-from zettcode.tui import SEPARATOR, AnyEvent, Canvas, Host, KeyEvent, ListItem, ListPage, Rect, Style, Theme
+from zettcode.tui import (
+    SEPARATOR,
+    AnyEvent,
+    Canvas,
+    Host,
+    KeyEvent,
+    ListItem,
+    ListPage,
+    MouseAction,
+    MouseEvent,
+    Rect,
+    Style,
+    Theme,
+)
 from zettcode.tui.render import display_width, truncate
 from zettcode.tui.widgets.chrome import KeyHint, draw_key_footer, draw_rule
 from zettcode.tui.widgets.list import Part
@@ -175,6 +188,19 @@ class RewindPage(ListPage):
                     self._load_task = asyncio.create_task(self._earlier(self._cursor))
             else:
                 self.list.select(self.list.selected + step)
+            self.invalidate()
+            return True
+        if (
+            isinstance(event, MouseEvent)
+            and event.action in (MouseAction.SCROLL_UP, MouseAction.SCROLL_DOWN)
+            and self.rect.contains(event.x, event.y)
+        ):
+            self._fill_paused = True
+            if event.action is MouseAction.SCROLL_UP and self.list.selected <= 0:
+                if self._cursor is not None and self._loader is not None and self._load_task is None:
+                    self._load_task = asyncio.create_task(self._earlier(self._cursor))
+            else:
+                self.list.scroll_by(-3 if event.action is MouseAction.SCROLL_UP else 3)
             self.invalidate()
             return True
         return super().capture_event(event, host)

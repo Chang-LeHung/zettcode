@@ -2,18 +2,22 @@
 
 from __future__ import annotations
 
+import math
+import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from datetime import datetime
 
 from zettcode.broker.text import clean_text, clean_title, folder_name, tail_id
+from zettcode.presenters.usage_charts import compact
 from zettcode.sdk.harnesses import external_harness_title
-from zettcode.sdk.session_tree import SessionTree, TreeRow
-from zettcode.tui import SEPARATOR, KeyEvent, PasteEvent, Rect, Screen, Span, TextEvent, Theme
+from zettcode.sdk.session_tree import SessionTree, TreeRow, TreeSort
+from zettcode.tui import SEPARATOR, KeyEvent, MouseAction, MouseEvent, PasteEvent, Rect, Screen, Span, TextEvent, Theme
 from zettcode.tui.core.host import Host
 from zettcode.tui.core.keymap import key_id
-from zettcode.tui.render import Canvas, Style, display_width, truncate, wrap_words
+from zettcode.tui.render import Canvas, Style, blend, display_width, truncate, wrap_words
 from zettcode.tui.widgets import ListItem, ListPage, ListView
-from zettcode.tui.widgets.list import Part
+from zettcode.tui.widgets.list import Part, draw_parts
 from zettcode.wire import HARNESS_ZETTCODE
 
 from .chrome import (
@@ -21,7 +25,9 @@ from .chrome import (
     DetailPage,
     DetailSection,
     KeyHint,
+    TabHitbox,
     TabItem,
+    cache_colour,
     context_colour,
     draw_key_footer,
     draw_rule,
@@ -32,9 +38,16 @@ from .chrome import (
 )
 from .document_page import DocumentPage
 
-_EXTRA = ("STATE", "HARNESS", "MODEL", "CTX", "WORKSPACE", "ID")
-_RIGHT_EXTRA = frozenset({"CTX", "ID"})
+_EXTRA = ("STATE", "UPDATED", "HARNESS", "MODEL", "CTX", "WORKSPACE", "ID")
+_RIGHT_EXTRA = frozenset({"UPDATED", "CTX", "ID"})
 _GAP = ListView.COLUMN_GAP
+_SORT_CYCLE: tuple[TreeSort, ...] = ("recent", "oldest", "title")
+_SORT_LABELS: dict[TreeSort, str] = {
+    "recent": "\u2193 Recent",
+    "oldest": "\u2191 Oldest",
+    "title": "A\u2013Z Title",
+}
+_SCROLLBAR_COLS = 2
 
 
 def _literal(text: str) -> str:
@@ -47,13 +60,13 @@ def _align(name: str, text: str, width: int) -> str:
     return pad + text if name in _RIGHT_EXTRA else text + pad
 
 
-def _harness_label(harness: str | None, *, compact: bool = True) -> str:
+def _harness_label(harness: str | None, *, compact_name: bool = True) -> str:
     if not harness:
         return EMPTY_VALUE
     if harness == HARNESS_ZETTCODE:
         return "ZettCode"
     label = clean_title(external_harness_title(harness) or harness, 80) or EMPTY_VALUE
-    if compact and " (" in label and label.endswith(")"):
+    if compact_name and " (" in label and label.endswith(")"):
         label = label.split(" (", 1)[0].strip()
     return label
 
@@ -90,10 +103,66 @@ def _ctx_percent(row: TreeRow) -> tuple[str, float | None]:
     return f"{pct:.0f}%", pct
 
 
+def _format_relative(updated_at: float | None, *, now: float) -> tuple[str, float | None]:
+    if updated_at is None or not math.isfinite(updated_at):
+        return "", None
+    age = max(0.0, now - updated_at)
+    seconds = int(age)
+    if seconds < 60:
+        return "just now", age
+    if seconds < 3600:
+        return f"{seconds // 60}m ago", age
+    if seconds < 86_400:
+        return f"{seconds // 3600}h ago", age
+    days = seconds // 86_400
+    if days < 30:
+        return f"{days}d ago", age
+    months = days // 30
+    if months < 12:
+        return f"{months}mo ago", age
+    return f"{days // 365}y ago", age
+
+
+def _format_activity_detail(updated_at: float | None, *, now: float) -> str | None:
+    if updated_at is None or not math.isfinite(updated_at):
+        return None
+    rel, _ = _format_relative(updated_at, now=now)
+    try:
+        stamp = datetime.fromtimestamp(updated_at).astimezone().strftime("%Y-%m-%d %H:%M")
+    except (OSError, OverflowError, ValueError):
+        return rel or None
+    return f"{stamp} ({rel})" if rel else stamp
+
+
+def _age_colour(theme: Theme, age_seconds: float | None) -> str:
+    if age_seconds is None:
+        return theme.muted
+    if age_seconds < 3600:
+        return theme.accent
+    if age_seconds < 86_400:
+        return theme.text
+    if age_seconds < 86_400 * 7:
+        return theme.subtle
+    return theme.muted
+
+
+def _descendant_counts(rows: tuple[TreeRow, ...]) -> dict[str, int]:
+    """Iteratively count descendants for each row in ``rows``."""
+    counts = {row.session.session_id: 0 for row in rows}
+    for row in reversed(rows):
+        parent = row.tree_parent_id
+        if parent is not None and parent in counts:
+            counts[parent] += 1 + counts[row.session.session_id]
+    return counts
+
+
 @dataclass(frozen=True, slots=True)
 class _Fields:
     title: str
+    raw_label: str
     state: str
+    updated_text: str
+    age_seconds: float | None
     harness: str
     model: str
     effort: str
@@ -111,12 +180,14 @@ class _Fields:
         if index == 0:
             return self.state
         if index == 1:
-            return self.harness
+            return self.updated_text
         if index == 2:
-            return self.model_with_effort
+            return self.harness
         if index == 3:
-            return self.ctx_text
+            return self.model_with_effort
         if index == 4:
+            return self.ctx_text
+        if index == 5:
             return self.workspace
         return self.short_id
 
@@ -124,11 +195,12 @@ class _Fields:
         return display_width(self.extra_value(index))
 
 
-def _fields(row: TreeRow, local_only: bool) -> _Fields:
+def _fields(row: TreeRow, local_only: bool, *, now: float) -> _Fields:
     session = row.session
-    label = clean_title(session.title or session.name, 200)
-    title = " \u00b7 ".join(part for part in (row.issue, label) if part) or EMPTY_VALUE
+    raw_label = clean_title(session.title or session.name, 200)
+    title = " \u00b7 ".join(part for part in (row.issue, raw_label) if part) or EMPTY_VALUE
     state = _state(row, local_only)
+    updated_text, age_seconds = _format_relative(session.updated_at, now=now)
     harness = _harness_label(session.harness)
     model = clean_title(session.telemetry.model, 200)
     effort = clean_title(session.telemetry.effort, 40)
@@ -152,10 +224,56 @@ def _fields(row: TreeRow, local_only: bool) -> _Fields:
         )
         if part
     ).lower()
-    return _Fields(title, state, harness, model, effort, ctx_text, ctx_pct, workspace, short_id, blob)
+    return _Fields(
+        title,
+        raw_label,
+        state,
+        updated_text,
+        age_seconds,
+        harness,
+        model,
+        effort,
+        ctx_text,
+        ctx_pct,
+        workspace,
+        short_id,
+        blob,
+    )
 
 
-def _detail_sections(row: TreeRow, *, local_only: bool) -> tuple[DetailSection, ...]:
+def _clip_styled_segments(segments: list[tuple[str, str]], limit: int) -> list[tuple[str, str]]:
+    """Truncate styled ``(text, role)`` pieces to ``limit`` cells while keeping exact joined text."""
+    if limit <= 0:
+        return []
+    full = "".join(text for text, _ in segments)
+    if display_width(full) <= limit:
+        return segments
+    target = truncate(full, limit)
+    out: list[tuple[str, str]] = []
+    pos = 0
+    total = len(target)
+    has_ellipsis = target.endswith("\u2026")
+    keep_len = total - 1 if has_ellipsis else total
+    for text, role in segments:
+        if pos >= keep_len:
+            break
+        take = text[: keep_len - pos]
+        if take:
+            out.append((take, role))
+            pos += len(take)
+    if has_ellipsis:
+        role = out[-1][1] if out else (segments[0][1] if segments else "title")
+        out.append(("\u2026", role))
+    return out
+
+
+def _detail_sections(
+    row: TreeRow,
+    *,
+    local_only: bool,
+    now: float,
+    descendants: int = 0,
+) -> tuple[DetailSection, ...]:
     session = row.session
     telemetry = session.telemetry
     parent_link = None
@@ -169,6 +287,7 @@ def _detail_sections(row: TreeRow, *, local_only: bool) -> tuple[DetailSection, 
             ("Title", session.title),
             ("Name", session.name),
             ("State", _state(row, local_only)),
+            ("Last activity", _format_activity_detail(session.updated_at, now=now)),
             ("Kind", session.kind),
             ("Workspace (broker display)" if session.workspace_is_display else "Workspace", session.workspace),
         )
@@ -179,6 +298,7 @@ def _detail_sections(row: TreeRow, *, local_only: bool) -> tuple[DetailSection, 
         for label, value in (
             ("Parent ID", row.tree_parent_id),
             ("Parent link", parent_link),
+            ("Descendants", str(descendants) if descendants else None),
             ("Lineage note", row.issue),
         )
         if value
@@ -186,7 +306,7 @@ def _detail_sections(row: TreeRow, *, local_only: bool) -> tuple[DetailSection, 
     model_fields: list[tuple[str, str]] = [
         (label, value)
         for label, value in (
-            ("Harness", _harness_label(session.harness, compact=False) if session.harness else None),
+            ("Harness", _harness_label(session.harness, compact_name=False) if session.harness else None),
             ("Model", telemetry.model),
             ("Effort", telemetry.effort),
         )
@@ -230,19 +350,33 @@ class _TreeDocument(DocumentPage):
 
 
 class SessionTreePage(ListPage):
-    """Keep expansion, search, and cursor identity independent of which session is current."""
+    """Keep expansion, search, sorting, and cursor identity independent of which session is current."""
 
-    def __init__(self, tree: SessionTree, *, on_cancel: Callable[[], None]) -> None:
+    def __init__(
+        self,
+        tree: SessionTree,
+        *,
+        on_cancel: Callable[[], None],
+        now: float | None = None,
+    ) -> None:
         self.tree = tree
         self.include_history = False
+        self.sort_order: TreeSort = "recent"
         self.collapsed: set[str] = set()
         self.query = ""
         self.searching = False
+        self._now = time.time() if now is None else now
         self._views: dict[bool, tuple[str | None, str | None]] = {}
         self._rows: tuple[TreeRow, ...] = ()
         self._all_index = {row.session.session_id: i for i, row in enumerate(tree.all)}
+        self._descendants = {
+            True: _descendant_counts(tree.all),
+            False: _descendant_counts(tree.active),
+        }
         self._max_depth = max((row.depth for row in tree.all), default=0)
-        self._fields = {row.session.session_id: _fields(row, bool(tree.broker_error)) for row in tree.all}
+        self._fields = {
+            row.session.session_id: _fields(row, bool(tree.broker_error), now=self._now) for row in tree.all
+        }
         self._extra = {
             history: tuple(
                 max((self._fields[row.session.session_id].extra_width(i) for row in rows), default=0)
@@ -250,12 +384,17 @@ class SessionTreePage(ListPage):
             )
             for history, rows in ((True, tree.all), (False, tree.active))
         }
-        self._header = ""
+        self._header_cells: tuple[tuple[str, str], ...] = ()
         self._label_width = 0
+        self._fold_columns: tuple[int, ...] = ()
         self._notice: list[str] = []
         self._notice_clipped = False
         self._show_rule = True
+        self._show_inspector = False
+        self._show_scrollbar = False
         self._folded = 0
+        self._tab_hitboxes: list[TabHitbox] = []
+        self._sort_hitbox: tuple[int, int] | None = None
         super().__init__((), title="Session tree", on_cancel=on_cancel)
         self._rebuild()
 
@@ -265,7 +404,13 @@ class SessionTreePage(ListPage):
     def _filtered_rows(self) -> tuple[TreeRow, ...]:
         words = self.query.lower().split()
         # Expand collapsed branches while a filter is active so hidden descendants remain searchable.
-        raw = tuple(self.tree.rows(include_history=self.include_history, collapsed=() if words else self.collapsed))
+        raw = tuple(
+            self.tree.rows(
+                include_history=self.include_history,
+                collapsed=() if words else self.collapsed,
+                order=self.sort_order,
+            )
+        )
         if not words:
             return raw
         by_id = {row.session.session_id: row for row in raw}
@@ -283,9 +428,19 @@ class SessionTreePage(ListPage):
 
     def _rebuild(self, selected: str | None = None, *, fallback: str | None = None, top: str | None = None) -> None:
         total = len(self.tree.all if self.include_history else self.tree.active)
-        visible_unfiltered = tuple(self.tree.rows(include_history=self.include_history, collapsed=self.collapsed))
-        self._folded = total - len(visible_unfiltered)
-        self._rows = self._filtered_rows()
+        if self.query.strip():
+            visible_unfiltered = tuple(
+                self.tree.rows(include_history=self.include_history, collapsed=self.collapsed, order="recent")
+            )
+            self._folded = total - len(visible_unfiltered)
+            self._rows = self._filtered_rows()
+        else:
+            self._rows = tuple(
+                self.tree.rows(include_history=self.include_history, collapsed=self.collapsed, order=self.sort_order)
+            )
+            self._folded = total - len(self._rows)
+        if not self.rect.empty:
+            self._layout_list(self.rect)
         self._relabel()
         indices = {row.session.session_id: i for i, row in enumerate(self._rows)}
         for sid in (selected, fallback):
@@ -304,6 +459,7 @@ class SessionTreePage(ListPage):
         # Specs: (heading, min_width, max_width)
         specs = (
             ("STATE", 5, 10),
+            ("UPDATED", 7, 9),
             ("HARNESS", 7, 13),
             ("MODEL", 10, 22),
             ("CTX", 4, 5),
@@ -319,7 +475,7 @@ class SessionTreePage(ListPage):
             if not wanted:
                 extra.append(0)
                 continue
-            need = min(max(wanted, len(heading)), limit)
+            need = min(max(wanted, len(heading), minimum), limit)
             if heading == "MODEL" and wanted > limit:
                 # If model+effort exceeds the cap, fit the bare model names instead of leaving trailing blanks.
                 rows = self.tree.all if self.include_history else self.tree.active
@@ -332,9 +488,9 @@ class SessionTreePage(ListPage):
                     ),
                     default=0,
                 )
-                need = min(max(bare, fitting, len(heading)), limit)
+                need = min(max(bare, fitting, len(heading), minimum), limit)
             budget = min(need, spare - _GAP)
-            if budget >= min(minimum, need):
+            if budget >= minimum:
                 extra.append(budget)
                 spare -= budget + _GAP
             else:
@@ -347,15 +503,17 @@ class SessionTreePage(ListPage):
         width = max(0, self.list.rect.width - self.list.MARKER_WIDTH)
         prefix, session_col, extra = self._columns(width)
         self._label_width = session_col
-        session_head = _align("SESSION", "SESSION", session_col)
-        extra_heads = "".join(
-            " " * _GAP + _align(name, name, size) for name, size in zip(_EXTRA, extra, strict=True) if size
-        )
-        self._header = session_head + extra_heads
+        header_cells: list[tuple[str, str]] = [("SESSION", _align("SESSION", "SESSION", session_col))]
+        for name, size in zip(_EXTRA, extra, strict=True):
+            if size:
+                header_cells.append((name, _align(name, name, size)))
+        self._header_cells = tuple(header_cells)
 
         last_child = {row.tree_parent_id: row.session.session_id for row in self._rows if row.depth}
+        descendants = self._descendants[self.include_history]
         ancestors: list[bool] = []
         items: list[ListItem] = []
+        fold_columns: list[int] = []
         for row in self._rows:
             session = row.session
             sid = session.session_id
@@ -366,15 +524,98 @@ class SessionTreePage(ListPage):
                 more = last_child[row.tree_parent_id] != sid
                 branch = _connectors(ancestors, more, prefix)
                 ancestors.append(more)
-            fold = (
-                ("\u25b8" if sid in self.collapsed and not self.query else "\u25be") if row.has_children else "\u00b7"
-            )
+            is_collapsed = row.has_children and sid in self.collapsed and not self.query
+            fold = ("\u25b8" if is_collapsed else "\u25be") if row.has_children else "\u00b7"
+            fold_role = "fold_closed" if is_collapsed else ("fold_open" if row.has_children else "fold_leaf")
             glyph = state_glyph(fields.state)
-            lead = f"{branch} {fold} {glyph} " if branch else f"{fold} {glyph} "
+
+            lead_segments: list[tuple[str, str]] = []
+            fold_col = self.list.MARKER_WIDTH
+            if branch:
+                lead_segments.append((branch, "branch"))
+                lead_segments.append((" ", "plain"))
+                fold_col += display_width(branch) + 1
+            lead_segments.append((fold, fold_role))
+            lead_segments.append((" ", "plain"))
+            lead_segments.append((glyph, "glyph"))
+            lead_segments.append((" ", "plain"))
+            fold_columns.append(fold_col)
+
+            lead_text = "".join(text for text, _ in lead_segments)
             suffix = " *" if row.current else ""
-            title_budget = max(0, session_col - display_width(lead) - display_width(suffix))
-            title_text = truncate(fields.title, title_budget) if title_budget else ""
-            label = truncate(lead + title_text + suffix, session_col)
+            hidden_count = descendants.get(sid, 0) if is_collapsed else 0
+            badge = f" (+{hidden_count})" if hidden_count > 0 else ""
+
+            lead_w = display_width(lead_text)
+            suffix_w = display_width(suffix)
+            badge_w = display_width(badge)
+            if badge and session_col - lead_w - suffix_w - badge_w < 8:
+                badge = ""
+                badge_w = 0
+            title_budget = max(0, session_col - lead_w - suffix_w - badge_w)
+
+            title_segments: list[tuple[str, str]] = []
+            if title_budget > 0:
+                title_role = "title_current" if row.current else ("title_active" if session.active else "title_offline")
+                raw_title_segments: list[tuple[str, str]] = []
+                if row.issue and fields.raw_label:
+                    raw_title_segments.append((row.issue, "issue"))
+                    raw_title_segments.append((" \u00b7 ", "sep"))
+                    raw_title_segments.append((fields.raw_label, title_role))
+                elif row.issue:
+                    raw_title_segments.append((row.issue, "issue"))
+                elif fields.raw_label:
+                    raw_title_segments.append((fields.raw_label, title_role))
+                else:
+                    raw_title_segments.append((EMPTY_VALUE, "muted"))
+                title_segments = _clip_styled_segments(raw_title_segments, title_budget)
+
+            full_segments = [*lead_segments, *title_segments]
+            if suffix:
+                full_segments.append((suffix, "current"))
+            if badge:
+                full_segments.append((badge, "badge"))
+            clipped_segments = tuple(_clip_styled_segments(full_segments, session_col))
+            label = "".join(text for text, _ in clipped_segments)
+
+            def label_parts(
+                theme: Theme,
+                segments: tuple[tuple[str, str], ...] = clipped_segments,
+                state_name: str = fields.state,
+            ) -> tuple[Part, ...]:
+                offline_title = blend(theme.subtle, theme.text, 0.55)
+                out: list[Part] = []
+                for text, role in segments:
+                    if role == "branch":
+                        colour: str | None = theme.subtle
+                    elif role == "fold_closed":
+                        colour = theme.accent
+                    elif role == "fold_open":
+                        colour = theme.subtle
+                    elif role == "fold_leaf":
+                        colour = theme.subtle
+                    elif role == "glyph":
+                        colour = state_colour(theme, state_name)
+                    elif role == "issue":
+                        colour = theme.warning
+                    elif role == "sep":
+                        colour = theme.muted
+                    elif role == "title_current":
+                        colour = theme.accent_bright
+                    elif role == "title_active":
+                        colour = None
+                    elif role == "title_offline":
+                        colour = offline_title
+                    elif role == "current":
+                        colour = theme.accent_bright
+                    elif role == "badge":
+                        colour = theme.accent
+                    elif role == "muted":
+                        colour = theme.muted
+                    else:
+                        colour = None
+                    out.append((text, colour))
+                return tuple(out)
 
             cells: list[tuple[str, str]] = []
             for idx, (name, size) in enumerate(zip(_EXTRA, extra, strict=True)):
@@ -397,6 +638,9 @@ class SessionTreePage(ListPage):
                     gap = " " * _GAP if idx else ""
                     if name == "STATE":
                         rendered.append((gap + piece, state_colour(theme, fields.state)))
+                    elif name == "UPDATED":
+                        colour = theme.muted if piece.strip() == EMPTY_VALUE else _age_colour(theme, fields.age_seconds)
+                        rendered.append((gap + piece, colour))
                     elif name == "CTX":
                         rendered.append((gap + piece, context_colour(theme, fields.ctx_pct)))
                     elif name == "MODEL":
@@ -421,16 +665,16 @@ class SessionTreePage(ListPage):
                     (" " * _GAP).join(piece for _, piece in cells),
                     parts=parts,
                     current=row.current,
+                    label_parts=label_parts,
                 )
             )
+        self._fold_columns = tuple(fold_columns)
         index, top = self.list.selected, self.list.top
         self.list.set_items(items)
         self.list.select(index, notify=False)
         self.list.top = top
 
-    def layout(self, rect: Rect) -> None:
-        resized = self.rect.width != rect.width
-        super().layout(rect)
+    def _layout_list(self, rect: Rect) -> None:
         room = max(0, rect.width - 4)
         self._notice = wrap_words(_literal(self.tree.broker_error), room) if room and self.tree.broker_error else []
         self._show_rule = rect.height >= 7
@@ -440,10 +684,23 @@ class SessionTreePage(ListPage):
             self._notice = self._notice[:limit]
             if limit:
                 self._notice[-1] = truncate(self._notice[-1] + "\u2026", room)
-        # Rows: 0 blank, 1 tabs, 2 subheader/search, [notice...], header, [rule], list..., footer.
+        # Rows: 0 blank, 1 tabs, 2 subheader/search, [notice...], header, [rule], list..., [inspector...], footer.
         top = (5 if self._show_rule else 4) + len(self._notice)
-        self.list.layout(Rect(rect.x + 2, rect.y + top, room, max(0, rect.height - top - 1)))
-        if resized:
+        self._show_inspector = rect.height >= 14 and room >= 44 and not self.tree.broker_error and bool(self._rows)
+        bottom_reserved = 3 if self._show_inspector else 1
+        list_height = max(0, rect.height - top - bottom_reserved)
+        self._show_scrollbar = list_height > 0 and len(self._rows) > list_height and room > _SCROLLBAR_COLS + 16
+        list_width = max(0, room - (_SCROLLBAR_COLS if self._show_scrollbar else 0))
+        self.list.layout(Rect(rect.x + 2, rect.y + top, list_width, list_height))
+
+    def layout(self, rect: Rect) -> None:
+        previous_width = self.list.rect.width
+        previous_scrollbar = self._show_scrollbar
+        self._tab_hitboxes.clear()
+        self._sort_hitbox = None
+        super().layout(rect)
+        self._layout_list(rect)
+        if self.list.rect.width != previous_width or self._show_scrollbar != previous_scrollbar:
             self._relabel()
 
     def _status_spans(self, theme: Theme) -> tuple[Span, ...]:
@@ -478,31 +735,186 @@ class SessionTreePage(ListPage):
         esc = ("Esc", "clear" if self.query else "back")
         broker: list[KeyHint] = [("b", "broker")] if self._notice_clipped else []
         details: list[KeyHint] = [("i", "details")] if self._rows else []
+        sort_hint: list[KeyHint] = [("s", "sort")] if len(self._rows) > 1 else []
         common: list[KeyHint] = [("/", "search"), ("Tab", "tabs"), esc]
         if details:
             return [
                 [
                     *broker,
                     *details,
-                    ("\u2191\u2193", "move"),
+                    ("\u2191\u2193/wheel", "move"),
                     ("\u2190\u2192/Enter", "fold"),
                     ("Shift+\u2190/\u2192", "subtree"),
+                    *sort_hint,
                     *common,
                 ],
-                [*broker, *details, ("\u2190\u2192", "fold"), *common],
+                [*broker, *details, ("\u2190\u2192", "fold"), *sort_hint, *common],
                 [*broker, *details, ("Tab", "tabs"), esc],
                 [*broker, ("i", ""), ("Tab", ""), ("Esc", "")],
             ]
         return [[*broker, *common], [*broker, ("Tab", "tabs"), esc]]
 
+    def _draw_sort_right(self, canvas: Canvas, theme: Theme, x: int, y: int, room: int, *, min_left: int) -> int:
+        """Draw right-aligned position + sort pill when space allows; return columns reserved on the right."""
+        fill = theme.surface_alt
+        muted = Style(foreground=theme.muted, background=fill)
+        sep = Style(foreground=theme.muted, background=fill)
+        sort_label = _SORT_LABELS[self.sort_order]
+        pos_text = ""
+        if self._rows and self.list.rect.height and len(self._rows) > self.list.rect.height:
+            pos_text = f"{self.list.selected + 1}/{len(self._rows)}"
+        right_spans: list[Span] = []
+        if pos_text:
+            right_spans.append(Span(pos_text, muted))
+            right_spans.append(Span(f" {SEPARATOR} ", sep))
+        right_spans.append(Span(sort_label, Style(foreground=theme.subtle, background=fill)))
+        right_width = sum(display_width(span.text) for span in right_spans)
+        if room < right_width + min_left + 2:
+            return 0
+        right_x = x + room - right_width
+        canvas.draw_spans(right_x, y, tuple(right_spans), max_width=right_width)
+        sort_w = display_width(sort_label)
+        self._sort_hitbox = (x + room - sort_w, x + room)
+        return right_width + 2
+
+    def _draw_legend_and_sort(self, canvas: Canvas, theme: Theme, x: int, y: int, room: int) -> None:
+        self._sort_hitbox = None
+        fill = theme.surface_alt
+        muted = Style(foreground=theme.muted, background=fill)
+        sep = Style(foreground=theme.muted, background=fill)
+
+        legend_spans = (
+            Span("*", Style(foreground=theme.accent_bright, background=fill, bold=True)),
+            Span(" current", muted),
+            Span(f" {SEPARATOR} ", sep),
+            Span(state_glyph("working"), Style(foreground=state_colour(theme, "working"), background=fill)),
+            Span(" working", muted),
+            Span(f" {SEPARATOR} ", sep),
+            Span(state_glyph("idle"), Style(foreground=state_colour(theme, "idle"), background=fill)),
+            Span(" idle", muted),
+            Span(f" {SEPARATOR} ", sep),
+            Span(state_glyph("offline"), Style(foreground=state_colour(theme, "offline"), background=fill)),
+            Span(" offline", muted),
+            Span(f" {SEPARATOR} ", sep),
+            Span("?", Style(foreground=state_colour(theme, "unknown"), background=fill)),
+            Span(" unknown", muted),
+        )
+        reserved = self._draw_sort_right(canvas, theme, x, y, room, min_left=14)
+        canvas.draw_spans(x, y, legend_spans, max_width=max(0, room - reserved))
+
+    def _draw_header(self, canvas: Canvas, theme: Theme, x: int, y: int, width: int) -> None:
+        if not self._header_cells or width <= 0:
+            return
+        fill = theme.surface_alt
+        accent_head = blend(theme.subtle, theme.accent, 0.35)
+        parts: list[Part] = []
+        for idx, (name, text) in enumerate(self._header_cells):
+            gap = " " * _GAP if idx else ""
+            if name == "SESSION":
+                colour: str | None = theme.text
+            elif name in ("STATE", "UPDATED"):
+                colour = accent_head
+            else:
+                colour = theme.subtle
+            parts.append((gap + text, colour))
+        draw_parts(
+            canvas,
+            x,
+            y,
+            parts,
+            Style(foreground=theme.subtle, background=fill, bold=True),
+            max_width=width,
+        )
+
+    def _draw_scrollbar(self, canvas: Canvas, theme: Theme) -> None:
+        if not self._show_scrollbar:
+            return
+        height = self.list.rect.height
+        total = len(self._rows)
+        if height <= 0 or total <= height:
+            return
+        bar_x = self.list.rect.right + 1
+        bar_y = self.list.rect.y
+        fill = theme.surface_alt
+        track = Style(foreground=theme.muted, background=fill)
+        thumb = Style(foreground=theme.accent, background=fill)
+        thumb_h = max(1, round(height * height / total))
+        max_top = max(1, total - height)
+        thumb_y = min(height - thumb_h, round((height - thumb_h) * (self.list.top / max_top)))
+        for row in range(height):
+            in_thumb = thumb_y <= row < thumb_y + thumb_h
+            canvas.draw_text(bar_x, bar_y + row, "\u2503" if in_thumb else "\u2502", thumb if in_thumb else track)
+
+    def _draw_inspector(self, canvas: Canvas, theme: Theme, x: int, y: int, room: int) -> None:
+        selection = self.list.current
+        if selection is None or not isinstance(selection.value, TreeRow) or room <= 0:
+            return
+        row = selection.value
+        session = row.session
+        telemetry = session.telemetry
+        fields = self._fields[session.session_id]
+        fill = theme.surface_alt
+        muted = Style(foreground=theme.muted, background=fill)
+        subtle = Style(foreground=theme.subtle, background=fill)
+        sep_text = f" {SEPARATOR} "
+        sep_w = display_width(sep_text)
+        sep = Span(sep_text, Style(foreground=theme.muted, background=fill))
+
+        head_title = truncate(fields.title, max(12, min(room - 4, room // 3)))
+        spans: list[Span] = [
+            Span(
+                state_glyph(fields.state),
+                Style(foreground=state_colour(theme, fields.state), background=fill, bold=True),
+            ),
+            Span(" ", muted),
+            Span(head_title, Style(foreground=theme.text, background=fill, bold=True)),
+        ]
+        used = sum(display_width(span.text) for span in spans)
+
+        def add(text: str, style: Style, *, tail_clip: bool = False) -> None:
+            nonlocal used
+            if not text:
+                return
+            remaining = room - used - sep_w
+            if remaining <= 0:
+                return
+            width = display_width(text)
+            if width <= remaining:
+                spans.extend((sep, Span(text, style)))
+                used += sep_w + width
+            elif tail_clip and remaining >= 8:
+                clipped = tail_text(text, remaining)
+                spans.extend((sep, Span(clipped, style)))
+                used += sep_w + display_width(clipped)
+
+        if fields.harness != EMPTY_VALUE:
+            add(fields.harness, subtle)
+        if fields.model_with_effort:
+            add(fields.model_with_effort, Style(foreground=theme.text, background=fill))
+        if telemetry.context_tokens is not None and telemetry.context_window and telemetry.context_window > 0:
+            pct = 100.0 * telemetry.context_tokens / telemetry.context_window
+            ctx_label = f"ctx {pct:.0f}% ({compact(telemetry.context_tokens)}/{compact(telemetry.context_window)})"
+            add(ctx_label, Style(foreground=context_colour(theme, pct), background=fill))
+        if (cache := telemetry.session_cache) is not None and (rate := cache.rate) is not None:
+            add(f"cache {rate:.0%}", Style(foreground=cache_colour(theme, rate), background=fill))
+        if fields.updated_text:
+            add(fields.updated_text, Style(foreground=_age_colour(theme, fields.age_seconds), background=fill))
+        if session.workspace:
+            add(clean_title(session.workspace, 60), muted, tail_clip=True)
+        add(fields.short_id, muted)
+        canvas.draw_spans(x, y, tuple(spans), max_width=room)
+
     def render(self, canvas: Canvas) -> None:
+        self._tab_hitboxes.clear()
+        self._sort_hitbox = None
         if self.rect.empty:
             return
         theme = self.theme
         rect = self.rect
         surface = Style(background=theme.surface_alt)
         canvas.fill(rect.x, rect.y, rect.width, rect.height, surface)
-        x, room = rect.x + 2, self.list.rect.width
+        x = rect.x + 2
+        room = max(0, rect.width - 4)
         if rect.height > 2:
             tabs = (
                 TabItem("Active", len(self.tree.active)),
@@ -519,6 +931,7 @@ class SessionTreePage(ListPage):
                 tabs=tabs,
                 active=1 if self.include_history else 0,
                 right_spans=self._status_spans(theme),
+                hitboxes=self._tab_hitboxes,
             )
         if rect.height > 3:
             if self.searching or self.query:
@@ -535,14 +948,11 @@ class SessionTreePage(ListPage):
                     canvas.draw_text(x + used, rect.y + 2, count, quiet, max_width=room - used)
             elif self.tree.broker_error:
                 warning = Style(foreground=theme.warning, background=theme.surface_alt, bold=True)
-                canvas.draw_text(x, rect.y + 2, truncate("Local records only", room), warning, max_width=room)
+                label = "Local records only"
+                reserved = self._draw_sort_right(canvas, theme, x, rect.y + 2, room, min_left=display_width(label))
+                canvas.draw_text(x, rect.y + 2, truncate(label, max(0, room - reserved)), warning, max_width=room)
             else:
-                secondary = Style(foreground=theme.muted, background=theme.surface_alt)
-                legend = (
-                    f"* current {SEPARATOR} {state_glyph('working')} working {SEPARATOR} "
-                    f"{state_glyph('idle')} idle {SEPARATOR} {state_glyph('offline')} offline {SEPARATOR} ? unknown"
-                )
-                canvas.draw_text(x, rect.y + 2, truncate(legend, room), secondary, max_width=room)
+                self._draw_legend_and_sort(canvas, theme, x, rect.y + 2, room)
             if self.tree.broker_error and self._notice:
                 warning = Style(foreground=theme.warning, background=theme.surface_alt, bold=True)
                 for line, notice_line in enumerate(self._notice, 3):
@@ -551,16 +961,17 @@ class SessionTreePage(ListPage):
             header_y = self.list.rect.y - (2 if self._show_rule else 1)
             rule_y = self.list.rect.y - 1
             if self._rows:
-                canvas.draw_text(
+                self._draw_header(
+                    canvas,
+                    theme,
                     x + self.list.MARKER_WIDTH,
                     header_y,
-                    self._header,
-                    Style(foreground=theme.subtle, background=theme.surface_alt, bold=True),
-                    max_width=max(0, room - self.list.MARKER_WIDTH),
+                    max(0, self.list.rect.width - self.list.MARKER_WIDTH),
                 )
                 if self._show_rule:
                     draw_rule(canvas, theme, x, rule_y, room)
                 self.list.render_rows(canvas, self.list.items, column=self._label_width)
+                self._draw_scrollbar(canvas, theme)
             elif self.query:
                 if self._show_rule:
                     draw_rule(canvas, theme, x, rule_y, room)
@@ -577,6 +988,9 @@ class SessionTreePage(ListPage):
                     truncate("No indexed sessions" if self.include_history else "No active sessions", room),
                     Style(foreground=theme.muted, background=theme.surface_alt),
                 )
+        if self._show_inspector:
+            draw_rule(canvas, theme, x, rect.bottom - 3, room)
+            self._draw_inspector(canvas, theme, x, rect.bottom - 2, room)
         draw_key_footer(canvas, theme, x, rect.bottom - 1, room, self._footer_candidates())
 
     def _toggle_view(self, cursor: str | None) -> None:
@@ -584,6 +998,17 @@ class SessionTreePage(ListPage):
         self.include_history = not self.include_history
         view_cursor, view_top = self._views.get(self.include_history, (None, None))
         self._rebuild(view_cursor, fallback=cursor, top=view_top)
+
+    def _cycle_sort(self) -> None:
+        selection = self.list.current
+        cursor = (
+            selection.value.session.session_id
+            if selection is not None and isinstance(selection.value, TreeRow)
+            else None
+        )
+        next_index = (_SORT_CYCLE.index(self.sort_order) + 1) % len(_SORT_CYCLE)
+        self.sort_order = _SORT_CYCLE[next_index]
+        self._rebuild(cursor)
 
     def _fold_subtree(self, sid: str, *, collapse: bool) -> None:
         index = self._all_index[sid]
@@ -597,6 +1022,16 @@ class SessionTreePage(ListPage):
                 update(row.session.session_id)
         self._rebuild(sid, top=self._top_id())
 
+    def _toggle_fold(self, row: TreeRow) -> None:
+        sid = row.session.session_id
+        if not row.has_children or self.query:
+            return
+        if sid in self.collapsed:
+            self.collapsed.remove(sid)
+        else:
+            self.collapsed.add(sid)
+        self._rebuild(sid, top=self._top_id())
+
     def _set_query(self, query: str) -> None:
         selection = self.list.current
         cursor = (
@@ -607,7 +1042,55 @@ class SessionTreePage(ListPage):
         self.query = query
         self._rebuild(cursor)
 
+    def _handle_mouse(self, event: MouseEvent, host: Host) -> bool:
+        if not self.rect.contains(event.x, event.y):
+            return False
+        if event.action in (MouseAction.SCROLL_UP, MouseAction.SCROLL_DOWN):
+            if self.list.rect.height > 0:
+                delta = -3 if event.action is MouseAction.SCROLL_UP else 3
+                self.list.scroll_by(delta)
+                self.invalidate()
+            return True
+        if event.action is MouseAction.DOWN and event.button == 0:
+            if event.y == self.rect.y + 1:
+                for start_x, end_x, tab_index in self._tab_hitboxes:
+                    if start_x <= event.x < end_x:
+                        want_history = tab_index == 1
+                        if want_history != self.include_history:
+                            selection = self.list.current
+                            cursor = (
+                                selection.value.session.session_id
+                                if selection is not None and isinstance(selection.value, TreeRow)
+                                else None
+                            )
+                            self._toggle_view(cursor)
+                        return True
+            if event.y == self.rect.y + 2 and not self.searching and not self.query and self._sort_hitbox is not None:
+                start_x, end_x = self._sort_hitbox
+                if start_x <= event.x < end_x:
+                    self._cycle_sort()
+                    return True
+            if self.list.rect.contains(event.x, event.y) and self._rows:
+                idx = self.list.top + (event.y - self.list.rect.y)
+                if 0 <= idx < len(self._rows):
+                    row = self._rows[idx]
+                    rel_x = event.x - self.list.rect.x
+                    fold_col = self._fold_columns[idx] if idx < len(self._fold_columns) else -1
+                    hit_fold = fold_col >= 0 and fold_col - 1 <= rel_x <= fold_col + 1
+                    was_selected = idx == self.list.selected
+                    self.list.select(idx)
+                    host.focus(self.list)
+                    if row.has_children and not self.query and (hit_fold or was_selected):
+                        self._toggle_fold(row)
+                    else:
+                        self.invalidate()
+                    return True
+            return True
+        return False
+
     def capture_event(self, event: object, host: Host) -> bool:
+        if isinstance(event, MouseEvent):
+            return self._handle_mouse(event, host)
         if isinstance(event, PasteEvent) and self.searching:
             text = _literal(event.text)
             if text:
@@ -650,6 +1133,9 @@ class SessionTreePage(ListPage):
             self.searching = True
             self.invalidate()
             return True
+        if key == "s":
+            self._cycle_sort()
+            return True
         if key == "b" and self.tree.broker_error and self.app is not None:
             notice = _TreeDocument(_literal(self.tree.broker_error), title="Broker status")
             self.app.push_screen(Screen(notice, modal=True))
@@ -662,7 +1148,12 @@ class SessionTreePage(ListPage):
         if isinstance(row, TreeRow):
             sid = row.session.session_id
             if key == "i" and self.app is not None:
-                sections = _detail_sections(row, local_only=bool(self.tree.broker_error))
+                sections = _detail_sections(
+                    row,
+                    local_only=bool(self.tree.broker_error),
+                    now=self._now,
+                    descendants=self._descendants[self.include_history].get(sid, 0),
+                )
                 self.app.push_screen(Screen(DetailPage(sections, title="Session tree \u00b7 Row details"), modal=True))
                 return True
             if key in ("shift_left", "shift_right") and not self.query:

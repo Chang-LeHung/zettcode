@@ -368,6 +368,7 @@ class ShellCommands(CommandProvider):
     async def tree(self, context: CommandContext) -> CommandResult:
         """Open a read-only ancestry snapshot for the visible conversation."""
         import asyncio
+        import math
 
         from zettcode.sdk.session_tree import TreeSession, TreeTelemetry, read_session_tree
 
@@ -378,6 +379,13 @@ class ShellCommands(CommandProvider):
         shell = self.shell
         host = context.host
         config = shell.client.config
+
+        def _wb_updated_at(wb: object, sid: str) -> float | None:
+            if wb is None or getattr(wb, "session_id", None) != sid:
+                return None
+            stamp = getattr(wb, "last_activity_at", 0.0)
+            return stamp if isinstance(stamp, (int, float)) and stamp > 0 and math.isfinite(stamp) else None
+
         local = None
         if host is not None and getattr(host, "is_remote", False):
             remote_session = host.client.session
@@ -419,11 +427,13 @@ class ShellCommands(CommandProvider):
                     )
                     if not remote_session.locked
                     else TreeTelemetry(),
+                    updated_at=None if remote_session.locked else _wb_updated_at(active_wb, current_id),
                 )
         elif shell.native_session_visible:
             session = shell.client.session
             current_id = session.id
             model = shell.model
+            active_wb = shell._workbench.active_session() if shell._workbench is not None else None
             local = TreeSession(
                 session_id=current_id,
                 workspace=str(config.workspace),
@@ -438,15 +448,18 @@ class ShellCommands(CommandProvider):
                 )
                 if not session.locked
                 else TreeTelemetry(),
+                updated_at=None if session.locked else _wb_updated_at(active_wb, current_id),
             )
         elif (foreground := shell.foreground_session) is not None:
             current_id = foreground.id
+            active_wb = shell._workbench.active_session() if shell._workbench is not None else None
             local = TreeSession(
                 session_id=current_id,
                 workspace=str(foreground.workspace),
                 harness=foreground.harness,
                 active=True,
                 telemetry=TreeTelemetry(model=foreground.model),
+                updated_at=_wb_updated_at(active_wb, current_id),
             )
         else:
             current_id = None  # An external draft does not yet have its own session ID.

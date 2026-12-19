@@ -407,6 +407,7 @@ def _tree(include_history: bool, as_json: bool, current_id: str | None) -> int:
         entries = [asdict(row) for row in rows]
         for entry in entries:
             del entry["session"]["telemetry"]  # Display metadata is not part of the existing JSON format.
+            entry["session"].pop("updated_at", None)
         print(json.dumps({"broker_error": tree.broker_error, "rows": entries}, indent=2))
         return EXIT_OK
     if tree.broker_error:

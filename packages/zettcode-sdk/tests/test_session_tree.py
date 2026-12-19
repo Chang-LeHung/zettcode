@@ -307,3 +307,51 @@ def test_live_telemetry_does_not_borrow_stale_or_different_model_measurements():
         ]
     )
     assert [row.session.telemetry for row in tree.active] == [roster, roster]
+
+
+def test_tree_orders_siblings_by_latest_subtree_activity_and_supports_alternate_sorts():
+    sessions = [
+        # Root 1 is oldest itself, but has the newest descendant (t=500), so its subtree bubbles first.
+        TreeSession(session_id=_id(1), title="Beta root", active=True, updated_at=100.0),
+        TreeSession(session_id=_id(2), parent_session_id=_id(1), title="Older child", active=True, updated_at=200.0),
+        TreeSession(session_id=_id(3), parent_session_id=_id(1), title="Newest child", active=True, updated_at=500.0),
+        # Root 4 has newer own time than Root 1 (t=300), so it sits second behind Root 1's active subtree.
+        TreeSession(session_id=_id(4), title="Alpha root", active=True, updated_at=300.0),
+        # Root 5 has no timestamp and sorts after timestamped roots by ID.
+        TreeSession(session_id=_id(5), title="Zeta root", active=True),
+    ]
+    tree = project_tree(sessions)
+    assert tree == project_tree(reversed(sessions))
+    assert [row.session.session_id for row in tree.active] == [_id(1), _id(3), _id(2), _id(4), _id(5)]
+    assert [row.session.session_id for row in tree.ordered(order="oldest")] == [_id(4), _id(1), _id(2), _id(3), _id(5)]
+    assert [row.session.session_id for row in tree.ordered(order="title")] == [_id(4), _id(1), _id(3), _id(2), _id(5)]
+    assert [row.session.session_id for row in tree.rows(collapsed={_id(1)}, order="title")] == [_id(4), _id(1), _id(5)]
+
+
+def test_tree_normalizes_non_finite_timestamps_whitespace_titles_and_ignores_heartbeat_mtime(tmp_path, monkeypatch):
+    # Non-finite updated_at values are sanitized even on single observations; whitespace title falls back to name.
+    tree = project_tree(
+        [
+            TreeSession(session_id=_id(1), title="   ", name="alpha", active=True, updated_at=float("-inf")),
+            TreeSession(session_id=_id(2), title="beta", active=True, updated_at=float("nan")),
+            TreeSession(session_id=_id(3), title="gamma", active=True, updated_at=100.0),
+        ]
+    )
+    by_id = {row.session.session_id: row.session for row in tree.active}
+    assert by_id[_id(1)].updated_at is None
+    assert by_id[_id(2)].updated_at is None
+    assert by_id[_id(3)].updated_at == 100.0
+    assert [row.session.session_id for row in tree.ordered(order="title")] == [_id(1), _id(2), _id(3)]
+
+    # Heartbeat keepalive mtime must not make an idle daemon look freshly updated.
+    registry = Registry(tmp_path / "daemon")
+    record = registry.record(tmp_path / "work", _id(10), create=True)
+    record.save(State(_id(10), str(tmp_path / "work"), os.getpid(), "idle", "private", 1000.0))
+    state_file = record.folder / "state.json"
+    beat_file = record.folder / BEAT_FILE
+    beat_file.touch()
+    os.utime(state_file, (1000.0, 1000.0))
+    os.utime(beat_file, (9_999_999_999.0, 9_999_999_999.0))
+    monkeypatch.setenv("ZETTCODE_BROKER_DIR", str(tmp_path / "no-broker"))
+    snapshot = read_session_tree(store=tmp_path / "empty", registry=registry)
+    assert snapshot.active[0].session.updated_at == 1000.0
