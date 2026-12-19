@@ -533,7 +533,7 @@ class SendLimits:
     max_text: int = 32_000
     rate_limit: int = 20
     rate_window: float = 60.0
-    max_hops: int = 6
+    max_hops: int = 12
     max_images: int = 4
     max_image_bytes: int = 4 << 20
     max_images_bytes: int = 8 << 20

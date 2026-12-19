@@ -79,7 +79,46 @@ class Relayed(WaitingLike):
         mark: dict[str, object] = {"id": self.sender_id, "name": self.sender, "via": self.via, "hops": self.hops}
         if self.group:
             mark["group"] = self.group
+        if self.batch:
+            mark["batch"] = [
+                {
+                    "id": item.sender_id,
+                    "name": item.sender,
+                    "via": item.via,
+                    "hops": item.hops,
+                    **({"group": item.group} if item.group else {}),
+                }
+                for item in self.batch
+            ]
         return mark
+
+    def hops_for(self, *, to: str = "", group: str = "") -> int:
+        """Return the hop count an agent message sent to ``to`` or ``group`` should carry.
+
+        A single relayed message carries its own hop count. A merged batch of waiting messages matches by
+        recipient or group (using the same ``@handle`` / prefix normalization as the broker roster) so an
+        unrelated high-hop message in the batch cannot poison a reply to a fresh message; a send to a brand-new
+        target not in the batch carries the batch's lowest hop count.
+        """
+        if not self.batch:
+            return self.hops
+        target_group = group.strip().lstrip("#").casefold() if group else ""
+        target_to = " ".join(to.split()).lstrip("@").casefold() if to else ""
+        if target_group:
+            matched = [item.hops for item in self.batch if item.group and item.group.casefold() == target_group]
+        elif target_to:
+            matched = [
+                item.hops
+                for item in self.batch
+                if item.sender_id.casefold() == target_to
+                or item.sender.casefold() == target_to
+                or (len(target_to) >= 8 and item.sender_id.casefold().startswith(target_to))
+            ]
+        else:
+            matched = []
+        if matched:
+            return max(matched)
+        return min(item.hops for item in self.batch)
 
     @property
     def by_agent(self) -> bool:
@@ -231,6 +270,25 @@ def relay_of(attributes: object, text: str) -> Relayed | None:
     sender_id, name, via, hops = mark.get("id"), mark.get("name"), mark.get("via"), mark.get("hops")
     if not isinstance(sender_id, str) or not isinstance(name, str):
         return None
+    raw_batch = mark.get("batch")
+    batch: list[Relayed] = []
+    if isinstance(raw_batch, list):
+        for entry in raw_batch:
+            if not isinstance(entry, Mapping):
+                continue
+            b_id, b_name, b_via, b_hops = entry.get("id"), entry.get("name"), entry.get("via"), entry.get("hops")
+            if not isinstance(b_id, str) or not isinstance(b_name, str):
+                continue
+            batch.append(
+                Relayed(
+                    sender_id=b_id,
+                    sender=b_name,
+                    text="",
+                    via=b_via if b_via in (VIA_USER, VIA_AGENT, VIA_EXTERNAL) else VIA_AGENT,
+                    hops=b_hops if isinstance(b_hops, int) and not isinstance(b_hops, bool) and b_hops >= 0 else 1,
+                    group=entry["group"] if isinstance(entry.get("group"), str) else "",
+                )
+            )
     return Relayed(
         sender_id=sender_id,
         sender=name,
@@ -238,4 +296,5 @@ def relay_of(attributes: object, text: str) -> Relayed | None:
         via=via if via in (VIA_USER, VIA_AGENT, VIA_EXTERNAL) else VIA_AGENT,
         hops=hops if isinstance(hops, int) and not isinstance(hops, bool) and hops >= 0 else 1,
         group=mark["group"] if isinstance(mark.get("group"), str) else "",
+        batch=tuple(batch),
     )

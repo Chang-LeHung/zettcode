@@ -441,6 +441,7 @@ async def update_daemon(
     model: str | None = None,
     effort: str | None = None,
     permission: str | None = None,
+    system_prompt: str | None = None,
 ) -> DaemonInfo:
     """Change what is recorded about a daemon: its session's name, its own label, or what it runs on.
 
@@ -448,8 +449,8 @@ async def update_daemon(
     interrupting a turn, and this call waits briefly for confirmation from that process. For a stopped external
     daemon, only the local display title changes; live title edits are not supported. A model or an effort is a
     request the running daemon puts in force before its next turn; a daemon that is not running cannot be moved
-    to another model. A permission is a restart, not a request: the level is handed to the process when it starts,
-    so a running daemon is stopped and started again on the same session —
+    to another model. A permission or system prompt is a restart, not a request: both are handed to the process
+    when it starts, so a running native daemon is stopped and started again on the same session —
     the conversation survives, a turn in flight does not, and a daemon in the middle of one is refused.
 
     Args:
@@ -459,11 +460,12 @@ async def update_daemon(
         model: The model it should run from the next turn on, by display name or id, or ``None`` to leave it.
         effort: The reasoning level it should run from the next turn on, or ``None`` to leave it.
         permission: Its native shell level — ``deny``, ``ask``, ``safe`` or ``full`` — or ``None`` to leave it.
+        system_prompt: The role prompt to record, ``""`` to clear it, or ``None`` to leave it.
 
     Raises:
         SessionNotFoundError: No daemon has that session.
         ConfigurationError: The title update is unsupported, invalid or not confirmed, the session is open in
-            another process, the model or effort is not configured, or the permission cannot be changed.
+            another process, the model or effort is not configured, or the permission or role cannot be changed.
     """
     from zettcode.daemon.process import Daemons, UpdateFailed
     from zettcode.daemon.state import Registry
@@ -481,6 +483,7 @@ async def update_daemon(
             model=model,
             effort=effort,
             permission=permission,
+            system_prompt=system_prompt,
         )
     except UpdateFailed as error:
         raise ConfigurationError(str(error)) from error

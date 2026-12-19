@@ -299,7 +299,7 @@ class Messenger:
         Raises:
             SendError: Nobody was reached, and why.
         """
-        count = self._counted(via, hops)
+        count = self._counted(via, hops, to=to)
         return await self.client.send(
             to, text, hops=count, via=via, direct=direct, mode=mode, images=images, exact=exact
         )
@@ -318,18 +318,20 @@ class Messenger:
         Raises:
             SendError: Nobody was reached, and why (``denied`` when this session is not in the group).
         """
-        count = self._counted(via, hops)
+        count = self._counted(via, hops, group=group)
         return await self.client.send_group(group, text, hops=count, via=via, mode=mode)
 
-    def _counted(self, via: str, hops: int | None) -> int:
+    def _counted(self, via: str, hops: int | None, *, to: str = "", group: str = "") -> int:
         """Return the hops this send carries: the answer's count for an agent, and none for a reader."""
         if via != VIA_AGENT:
             return 0
-        return hops if hops is not None else self._carried(via)
+        return hops if hops is not None else self._carried(via, to=to, group=group)
 
-    def _carried(self, via: str) -> int:
+    def _carried(self, via: str, *, to: str = "", group: str = "") -> int:
         """Return the hops a message sent by this turn carries: the answered message's, or none."""
-        return self.answering.hops if self.answering is not None and via == VIA_AGENT else 0
+        if self.answering is None or via != VIA_AGENT:
+            return 0
+        return self.answering.hops_for(to=to, group=group)
 
     # -- what the client reports ------------------------------------------------------------------
     def _received(self, incoming: Incoming) -> Receipt:

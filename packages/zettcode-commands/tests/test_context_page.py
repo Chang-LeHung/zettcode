@@ -350,3 +350,26 @@ def test_a_total_nobody_reported_and_a_source_still_unknown_says_what_is_missing
     note = " ".join(texts(charts.note_lines(report_of(partial=True))))
 
     assert "not counted until a request has been sent" in note
+
+
+def test_window_lines_and_context_page_show_cache_hit_when_measured():
+    rows = texts(
+        charts.window_lines(report_of(reported=40_000), 160_000, 72, cache_hit_rate=0.75, cache_read_tokens=30_000)
+    )
+    cache_row = next(row for row in rows if "Cache hit" in row)
+    assert "30,000" in cache_row and "75.0%" in cache_row
+
+    without = texts(charts.window_lines(report_of(reported=40_000), 160_000, 72))
+    assert not any("Cache hit" in row for row in without)
+
+    page = ContextPage(report_of(reported=40_000), cache_hit_rate=0.825, cache_read_tokens=33_000)
+    rendered = " ".join(texts(page.lines(80)))
+    assert "Cache hit" in rendered and "33,000" in rendered and "82.5%" in rendered
+
+    # Cumulative cache_read_tokens larger than report.window stays aligned and within narrow widths.
+    narrow = texts(
+        charts.window_lines(report_of(reported=40_000), 160_000, 32, cache_hit_rate=0.75, cache_read_tokens=1_250_000)
+    )
+    metric_rows = [row for row in narrow if any(k in row for k in ("Used", "Free", "Cache hit"))]
+    assert all(display_width(row) <= 32 for row in metric_rows)
+    assert len({display_width(row) for row in metric_rows}) == 1

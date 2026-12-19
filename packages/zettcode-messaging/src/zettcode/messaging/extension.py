@@ -17,7 +17,7 @@ sending a message is not reading.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 
 from zett_agent.agent import AgentRunContext
 from zett_agent.extensions.base import AgentExtension
@@ -30,7 +30,7 @@ from zettcode.modes import MODE_STEER, MODES
 
 from .history import format_history
 from .messenger import Messenger
-from .relayed import Relayed, relay_of
+from .relayed import Relayed, merge, relay_of
 
 LIST_SESSIONS_TOOL_NAME = "list_sessions"
 SEND_MESSAGE_TOOL_NAME = "send_message"
@@ -66,6 +66,11 @@ class SessionMessagingExtension(AgentExtension):
     def __init__(self, messenger: Messenger) -> None:
         """Keep the messenger the tools talk through."""
         self.messenger = messenger
+        self._parent_carried: Callable[[str, str], int | None] | None = None
+
+    @staticmethod
+    def _is_subagent(context: AgentRunContext | None) -> bool:
+        return context is not None and bool(context.config.parent_session_id)
 
     async def on_tool(self, context: AgentRunContext) -> None:
         """Register both tools for this request, with the message it answers."""
@@ -140,16 +145,55 @@ class SessionMessagingExtension(AgentExtension):
         tool runs rather than now.
         """
         messenger = self.messenger
+        is_child = self._is_subagent(context)
 
-        def carried() -> int | None:
-            """Return the hops this send carries, reading the restored history of a resumed request if needed."""
-            relayed = answering
-            if relayed is None and context is not None and context.input_message is None:
-                newest = next(
-                    (item for item in reversed(context.state.messages) if isinstance(item, UserMessage)), None
-                )
-                relayed = self._answering(newest)
-            return relayed.hops if relayed is not None else None
+        def carried(*, to: str = "", group: str = "") -> int | None:
+            """Return the hops this send carries from the active turn's latest user message(s).
+
+            Inspecting the contiguous trailing burst of ``UserMessage`` entries in ``context.state.messages``
+            dynamically handles steering in both directions (including multi-message steering bursts): a human
+            steering a relayed turn resets hops to ``0``, while relayed messages steering a turn carry only
+            the hop count matching the recipient. Normal human turns explicitly return ``0`` (never ``None``)
+            so they cannot fall back to a stale ``messenger.answering``. When a subagent shares this extension
+            (``subagent_messaging=True``), it inherits its parent turn's hop count rather than resetting to ``0``.
+            """
+            if is_child:
+                if messenger.answering is not None:
+                    return messenger.answering.hops_for(to=to, group=group)
+                if self._parent_carried is not None:
+                    return self._parent_carried(to, group)
+                return 0
+            if context is not None:
+                # Find the newest UserMessage and any contiguous UserMessages immediately before it
+                # (a steering_mode="all" burst appended together before this model step).
+                burst: list[UserMessage] = []
+                for item in reversed(context.state.messages):
+                    if isinstance(item, UserMessage):
+                        burst.append(item)
+                    elif burst:
+                        break
+                if burst:
+                    relayed_burst: list[Relayed] = []
+                    for msg in burst:
+                        relayed = self._answering(msg)
+                        if relayed is None:
+                            # A human message in or at the end of the burst starts a fresh chain.
+                            break
+                        if relayed.batch:
+                            relayed_burst.extend(reversed(relayed.batch))
+                        else:
+                            relayed_burst.append(relayed)
+                    if not relayed_burst:
+                        return 0
+                    relayed_burst.reverse()
+                    effective = relayed_burst[0] if len(relayed_burst) == 1 else merge(relayed_burst)
+                    return effective.hops_for(to=to, group=group)
+                if context.input_message is not None:
+                    return answering.hops_for(to=to, group=group) if answering is not None else 0
+            return answering.hops_for(to=to, group=group) if answering is not None else None
+
+        if not is_child:
+            self._parent_carried = lambda to_arg, group_arg: carried(to=to_arg, group=group_arg)
 
         @tool(name=SEND_MESSAGE_TOOL_NAME)
         async def send_message(to: str = "", message: str = "", mode: str = MODE_STEER, group: str = "") -> str:
@@ -194,11 +238,13 @@ class SessionMessagingExtension(AgentExtension):
                 raise ValueError("give exactly one of 'to' (a session) or 'group' (a group chat)")
             try:
                 if group:
-                    sent = await messenger.send_group(group, message, via=VIA_AGENT, mode=mode, hops=carried())
+                    sent = await messenger.send_group(
+                        group, message, via=VIA_AGENT, mode=mode, hops=carried(group=group)
+                    )
                     names = ", ".join(peer.handle for peer, _ in sent.delivered)
                     note = f"; not delivered to {', '.join(h for h, _ in sent.failed)}" if sent.failed else ""
                     return f"Delivered to #{sent.group}: {names}{note}."
-                delivered = await messenger.send(to, message, via=VIA_AGENT, mode=mode, hops=carried())
+                delivered = await messenger.send(to, message, via=VIA_AGENT, mode=mode, hops=carried(to=to))
             except SendError as error:
                 raise ValueError(_sentence(error)) from error
             peer = delivered.to

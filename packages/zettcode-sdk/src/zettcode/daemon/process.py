@@ -632,21 +632,24 @@ class Daemons:
         model: str | None = None,
         effort: str | None = None,
         permission: str | None = None,
+        system_prompt: str | None = None,
     ) -> Record:
         """Change what is recorded about one daemon: its label, its session's title, or what it runs on.
 
         The label is the daemon's and can change at any time. A live ZettCode daemon applies its own title as
         metadata while it holds the session lock, and this caller waits for its acknowledgement. For a stopped
         daemon, this caller takes the session lock itself. External harnesses only support a stopped daemon's local
-        display title. A label given with a refused native title is still written.
+        display title (and, except AGY, its stopped role prompt). A label given with a refused native title is still
+        written.
 
         A model or an effort is a request for a daemon that is running: it is written into the record and the daemon
         puts it in force before its next turn (or within a beat), keeping the conversation. A daemon that is gone
         cannot be moved to another model — it has no process to move.
 
-        A permission is not a request but a restart: the shell level is handed to the process when it starts, so the
-        daemon is stopped and started again on the same session with the new level. The conversation survives it; a
-        turn in flight does not, which is why a daemon in the middle of one is refused rather than interrupted.
+        A permission or role prompt is not a request but a restart: both are handed to the process when it starts, so
+        a running native daemon is stopped and started again on the same session with the new settings. The
+        conversation survives it; a turn in flight does not, which is why a daemon in the middle of one is refused
+        rather than interrupted.
 
         This blocks while it writes the session's metadata, so it is called where no event loop runs — the CLI
         calls it directly and the SDK from a worker thread.
@@ -654,16 +657,24 @@ class Daemons:
         Raises:
             UpdateFailed: There is no state to change, the session is open in another process, the live title
                 change is unsupported or not acknowledged, the record or title cannot be written, the model or
-                the effort is not one this machine has configured, or the permission is not one of
-                :data:`~zettcode.daemon.PERMISSIONS` (or could not be put in force by restarting).
+                the effort is not one this machine has configured, or the permission or role cannot be changed.
         """
-        if title is None and name is None and model is None and effort is None and permission is None:
+        if (
+            title is None
+            and name is None
+            and model is None
+            and effort is None
+            and permission is None
+            and system_prompt is None
+        ):
             return record
         if permission is not None and permission not in PERMISSIONS:
             raise UpdateFailed(f"A daemon's permission is one of {', '.join(PERMISSIONS)}, not {permission!r}")
         state = record.state
         if state is None:
             raise UpdateFailed("this daemon never recorded what it was, so there is nothing to change")
+        cleaned_role = None if system_prompt is None else (system_prompt.strip() or None)
+        role_changed = system_prompt is not None and cleaned_role != state.system_prompt
         if state.harness != HARNESS_ZETTCODE:
             harness_title = external_harness_title(state.harness)
             if model is not None or effort is not None:
@@ -685,9 +696,13 @@ class Daemons:
                 ):
                     raise UpdateFailed(f"{harness_title} daemons only support --permission read-only")
                 raise UpdateFailed(f"{harness_title} daemons only support --permission deny")
+            if role_changed and state.harness == HARNESS_AGY:
+                raise UpdateFailed(f"{harness_title} daemons do not support changing --system on resume")
             if title is not None and not title.strip():
                 raise UpdateFailed("a title needs at least one character")
-            if title is None:
+            if title is None and not role_changed:
+                if name is None:
+                    return record
                 return self._write(
                     record,
                     lambda current: dataclasses.replace(
@@ -699,12 +714,17 @@ class Daemons:
                     current = self._update_target(current, state)
                     # The external harness has no native session lock to protect a stale heartbeat case.
                     if record.beating() and pid_runs(current.pid):
-                        raise UpdateFailed(f"{harness_title} daemons do not support live title updates; stop it first")
+                        if title is not None:
+                            raise UpdateFailed(
+                                f"{harness_title} daemons do not support live title updates; stop it first"
+                            )
+                        raise UpdateFailed(f"{harness_title} daemons do not support live role updates; stop it first")
                     record.save(
                         dataclasses.replace(
                             current,
-                            title=title.strip(),
+                            title=title.strip() if title is not None else current.title,
                             name=(name.strip() or None) if name is not None else current.name,
+                            system_prompt=cleaned_role if role_changed else current.system_prompt,
                         )
                     )
             except OSError as error:
@@ -718,6 +738,12 @@ class Daemons:
             raise UpdateFailed("a model needs a name")
         if effort is not None and not wanted_effort:
             raise UpdateFailed("an effort needs a name")
+        needs_restart = permission is not None or role_changed
+        restart_label = (
+            "shell level and role prompt"
+            if permission is not None and role_changed
+            else ("shell level" if permission is not None else "role prompt")
+        )
         if wanted_model is not None or wanted_effort is not None:
             # A level is checked against the model the daemon would end on: its own, a model a previous request
             # already asked for, or the one this command names.
@@ -745,24 +771,33 @@ class Daemons:
                     self.update(record, title=title, name=name)
                 except UpdateFailed as secondary:
                     raise UpdateFailed(f"{said}; and {secondary}") from error
-                raise UpdateFailed(f"{said}; the other changes were written") from error
+                skipped = f" ({restart_label} unchanged)" if needs_restart else ""
+                raise UpdateFailed(f"{said}; the other changes were written{skipped}") from error
         other = name is not None or wanted_model is not None or wanted_effort is not None
+        if not other and not needs_restart and cleaned is None:
+            return record
 
         stopped = False
-        revision = secrets.token_hex(16) if permission is not None else state.permission_revision
+        revision = secrets.token_hex(16) if needs_restart else state.permission_revision
 
         def applied(current: State | None, *, title: str | None, level: bool = True) -> State:
-            base = self._update_target(current, state) if permission is not None else (current or state)
+            base = self._update_target(current, state) if needs_restart else (current or state)
             if name is not None:
                 base = dataclasses.replace(base, name=label)
-            if permission is not None and level:
+            if needs_restart and level:
                 # Only where the command can finish what it started: a path that raises still has a daemon running
-                # with the old level, and a record that says otherwise is a lie `daemon list` repeats.
+                # with the old settings, and a record that says otherwise is a lie `daemon list` repeats.
                 if record.is_live(base) and not stopped:
                     raise UpdateFailed("the daemon became live during the settings update; try again")
                 if stopped and base.permission_revision != state.permission_revision:
-                    raise UpdateFailed("another permission update replaced this one; refusing to restart")
-                base = dataclasses.replace(base, permission=permission, permission_revision=revision)
+                    kind = "permission" if permission is not None else "role"
+                    raise UpdateFailed(f"another {kind} update replaced this one; refusing to restart")
+                base = dataclasses.replace(
+                    base,
+                    permission=permission if permission is not None else base.permission,
+                    system_prompt=cleaned_role if role_changed else base.system_prompt,
+                    permission_revision=revision,
+                )
             if wanted_model is not None:
                 base = dataclasses.replace(base, requested_model=wanted_model)
             if wanted_effort is not None:
@@ -785,19 +820,20 @@ class Daemons:
             if invalid_title is not None:
                 if other:
                     self._write(record, lambda current: applied(current, title=None, level=False))
-                    invalid_title += "; the other changes were written"
+                    skipped = f" ({restart_label} unchanged)" if needs_restart else ""
+                    invalid_title += f"; the other changes were written{skipped}"
                 raise UpdateFailed(invalid_title)
-        # A shell level is a restart, and the stop happens before anything is written: a daemon that started a turn
-        # between reading the state and this line is caught by `stop` itself, and the record never names a level the
-        # running process was not started with. Stopping first also frees the session, so a title given with a level
-        # can be applied in the same command.
-        if permission is not None and record.alive:
+        # A shell level or role prompt is a restart, and the stop happens before anything is written: a daemon that
+        # started a turn between reading the state and this line is caught by `stop` itself, and the record never names
+        # settings the running process was not started with. Stopping first also frees the session, so a title given
+        # with it can be applied in the same command.
+        if needs_restart and record.alive:
             try:
                 self.stop(record, keep=True, for_update=True)
             except StillWorking as error:
                 raise UpdateFailed(
-                    "the daemon is working on a turn; a new shell level starts it again, so wait for the turn to end "
-                    "or stop it first"
+                    f"the daemon is working on a turn; a new {restart_label} starts it again, so wait for the turn "
+                    "to end or stop it first"
                 ) from error
             stopped = True
 
@@ -819,23 +855,28 @@ class Daemons:
         def finish(updated: Record) -> Record:
             """Start the daemon this command stopped, or put everything back the way it was and say why not.
 
-            The record already names the new level at this point, so a start that fails is two things to undo: the
-            level in the record, and the stopped daemon. Both are, at the level it actually had.
+            The record already names the new settings at this point, so a start that fails is two things to undo: the
+            settings in the record, and the stopped daemon. Both are, at what it actually had.
             """
-            if not (stopped and permission):
+            if not (stopped and needs_restart):
                 return updated
+            target_permission = permission if permission is not None else (state.permission or "safe")
             try:
-                return self._start_again(updated, permission)
+                return self._start_again(updated, target_permission)
             except UpdateFailed as error:
+                message = str(error)
+                if restart_label != "shell level":
+                    message = message.replace("new shell level", f"new {restart_label}", 1)
 
                 def restore(current: State | None) -> State:
                     base = self._update_target(current, state)
                     if base.permission_revision != revision:
-                        raise UpdateFailed("another permission update replaced this one; its settings were kept")
-                    return dataclasses.replace(base, permission=state.permission)
+                        kind = "permission" if permission is not None else "role"
+                        raise UpdateFailed(f"another {kind} update replaced this one; its settings were kept")
+                    return dataclasses.replace(base, permission=state.permission, system_prompt=state.system_prompt)
 
                 self._write(updated, restore)
-                refuse(f"{error}", expected_revision=revision)
+                refuse(message, expected_revision=revision)
 
         if cleaned is None:
             try:
@@ -849,9 +890,10 @@ class Daemons:
                 state,
                 cleaned,
                 stopped=stopped,
-                allow_live=permission is None,
+                allow_live=not needs_restart,
                 applied=lambda current, title: applied(current, title=title, level=title is not None),
                 other=other,
+                restart_label=restart_label if needs_restart else "",
             )
         except UpdateFailed as error:
             refuse(str(error))
@@ -873,16 +915,19 @@ class Daemons:
         allow_live: bool,
         applied: Callable[[State, str | None], State],
         other: bool,
+        restart_label: str = "",
     ) -> Record:
         request: TitleUpdate | None = None
         renamed = False
+        skipped = f" ({restart_label} unchanged)" if restart_label else ""
         try:
             with record.editing() as current:
                 current = self._update_target(current, expected)
                 try:
                     if record.is_live(current):
                         if stopped or not allow_live:
-                            raise UpdateFailed("the daemon is running; the shell level and title were not changed")
+                            what = restart_label or "shell level"
+                            raise UpdateFailed(f"the daemon is running; the {what} and title were not changed")
                         if current.status not in ("idle", "working"):
                             raise UpdateFailed(f"the daemon is {current.status}; try again once it is ready")
                         if not current.live_title:
@@ -898,7 +943,7 @@ class Daemons:
                 except UpdateFailed as error:
                     if other:
                         record.save(applied(current, None))
-                        raise UpdateFailed(f"{error}; the other changes were written") from error
+                        raise UpdateFailed(f"{error}; the other changes were written{skipped}") from error
                     raise
                 updated = dataclasses.replace(
                     applied(current, None if request is not None else title), title_update=request
@@ -911,7 +956,7 @@ class Daemons:
                     except UpdateFailed as error:
                         if other:
                             record.save(applied(current, None))
-                            raise UpdateFailed(f"{error}; the other changes were written") from error
+                            raise UpdateFailed(f"{error}; the other changes were written{skipped}") from error
                         raise
                     renamed = True
                 record.save(updated)
@@ -997,10 +1042,10 @@ class Daemons:
         return f"{said}; it was started again at {level}"
 
     def _start_again(self, record: Record, permission: str) -> Record:
-        """Start a daemon that :meth:`update` stopped for its new shell level, on the session it was running.
+        """Start a daemon that :meth:`update` stopped for its new settings, on the session it was running.
 
-        The level is handed to the process when it starts, so nothing short of a restart changes it. The session
-        is the one thing that must survive, and it does: the conversation is on disk and ``resume`` continues it.
+        The level and role are handed to the process when it starts, so nothing short of a restart changes them. The
+        session is the one thing that must survive, and it does: the conversation is on disk and ``resume`` continues it.
 
         The values a plugin's options parsed, and the role the daemon was started with, are written into the record
         when it starts, so they are handed back here: the agent that comes back is the one that stopped, plugins and

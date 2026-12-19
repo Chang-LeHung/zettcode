@@ -146,6 +146,10 @@ class TuiSessionState:
     external_events: tuple[Any, ...] = ()
     external_anchors: dict[Any, Any] = field(default_factory=dict)
     external_history_task: asyncio.Task[None] | None = None
+    #: Cumulative usage/cache/context telemetry for secondary external harness sessions.
+    external_usage: Any = None
+    workspace_write: bool = False
+    collaboration_mode: Literal["default", "plan"] = "default"
     #: Effective compaction share per model for this session when its worker reported one.
     compact_percents: dict[str, float] = field(default_factory=dict)
     #: Latest request sequence per model, so an older response cannot overwrite a newer threshold.
@@ -844,6 +848,51 @@ def is_native_session_locked(workspace: Path, session_id: str, *, store: Path = 
     return is_held(session_dir / LOCK_FILE)
 
 
+@dataclass(frozen=True, slots=True)
+class NativeSessionSnapshot:
+    """Replayed transcript, branch usage (including cache hit counters), and saved metadata."""
+
+    transcript: Transcript
+    usage: Usage
+    title: str | None = None
+    model: str | None = None
+    effort: str | None = None
+
+
+def load_native_session_snapshot(
+    workspace: Path,
+    session_id: str,
+    *,
+    store: Path = DEFAULT_STORE,
+    presenters: Any = None,
+    max_entries: int | None = None,
+) -> NativeSessionSnapshot:
+    """Read and replay one persisted native session together with its branch usage and metadata."""
+    from zettcode.engine.storage.metadata import SESSION_METADATA_FILE, read_session_metadata
+    from zettcode.engine.storage.store import SessionStore
+    from zettcode.sdk.translation import usage_from
+
+    from .conversation.replay import replay
+
+    session_store = SessionStore(store, normalize_workspace(workspace))
+    stored = session_store.read(session_id)
+    kwargs: dict[str, Any] = {}
+    if presenters is not None:
+        kwargs["presenters"] = presenters
+    if max_entries is not None:
+        kwargs["max_entries"] = max_entries
+    replayed = replay(stored, **kwargs)
+    meta_path = session_store.session_dir(session_id) / SESSION_METADATA_FILE
+    metadata = read_session_metadata(meta_path, session_id) if meta_path.is_file() else None
+    return NativeSessionSnapshot(
+        transcript=replayed.transcript,
+        usage=usage_from(replayed.usage),
+        title=metadata.title if metadata is not None else None,
+        model=metadata.model if metadata is not None else None,
+        effort=metadata.effort if metadata is not None else None,
+    )
+
+
 def load_native_session_transcript(
     workspace: Path,
     session_id: str,
@@ -853,18 +902,13 @@ def load_native_session_transcript(
     max_entries: int | None = None,
 ) -> Transcript:
     """Read and replay one persisted native session into a fresh ``Transcript``."""
-    from zettcode.engine.storage.store import SessionStore
-
-    from .conversation.replay import replay
-
-    session_store = SessionStore(store, workspace)
-    stored = session_store.read(session_id)
-    kwargs: dict[str, Any] = {}
-    if presenters is not None:
-        kwargs["presenters"] = presenters
-    if max_entries is not None:
-        kwargs["max_entries"] = max_entries
-    return replay(stored, **kwargs).transcript
+    return load_native_session_snapshot(
+        workspace,
+        session_id,
+        store=store,
+        presenters=presenters,
+        max_entries=max_entries,
+    ).transcript
 
 
 def native_session_path(store: Path, workspace: Path, session_id: str) -> Path:

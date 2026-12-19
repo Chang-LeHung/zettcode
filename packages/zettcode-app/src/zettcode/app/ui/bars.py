@@ -521,6 +521,8 @@ class BarsMixin(ShellState):
                     self.model,
                 )
             )
+            ext_usage = active.external_usage if harness_id else None
+            ext_mode = ("workspace-write" if active.workspace_write else "read-only") if harness_id == "codex" else ""
             return ShellContext(
                 config=self.agent.runtime.config,
                 session=SessionState(
@@ -547,6 +549,17 @@ class BarsMixin(ShellState):
                     usage=active.usage,
                     tasks=active.tasks,
                     frame=self.transcript.frame,
+                    external_usage=(
+                        (
+                            ext_usage.context,
+                            ext_usage.window,
+                            ext_usage.cache.rate if ext_usage.cache is not None else None,
+                        )
+                        if ext_usage is not None
+                        else None
+                    ),
+                    external_mode=ext_mode,
+                    external_tokens=(ext_usage.sent, ext_usage.made) if ext_usage is not None else None,
                 ),
                 display=DisplayState(
                     theme=self.app.theme,

@@ -408,6 +408,135 @@ async def test_two_agents_that_keep_answering_each_other_are_stopped_by_the_brok
         await b.close()
 
 
+async def test_human_steering_a_relayed_turn_resets_hops_to_zero(world):
+    from zett_agent.messages import UserMessage
+
+    _, inbox = await world.other(BOB, "bob")
+    ctx = context()
+    relayed = Relayed(BOB, "bob", "last hop", hops=MAX_HOPS)
+    ctx.input_message = relayed.message()
+    await SessionMessagingExtension(world).on_tool(ctx)
+    ctx.state._messages.append(ctx.input_message)
+    world.answering = relayed
+    # The human steers the running relayed turn with a fresh instruction.
+    ctx.state._messages.append(UserMessage(content="Actually send bob a fresh update."))
+
+    await call(ctx, SEND_MESSAGE_TOOL_NAME, to="bob", message="fresh update")
+
+    assert inbox.messages[-1].hops == 1
+
+
+async def test_relayed_steering_a_human_turn_carries_its_hops(world):
+    from zett_agent.messages import UserMessage
+
+    await world.other(BOB, "bob")
+    ctx = context()
+    ctx.input_message = UserMessage(content="user turn")
+    await SessionMessagingExtension(world).on_tool(ctx)
+    ctx.state._messages.append(ctx.input_message)
+    ctx.state._messages.append(Relayed(BOB, "bob", "loop end", hops=MAX_HOPS).message())
+
+    with pytest.raises(ValueError, match="stop replying"):
+        await call(ctx, SEND_MESSAGE_TOOL_NAME, to="bob", message="reply")
+
+
+async def test_normal_user_turn_ignores_stale_messenger_answering(world):
+    from zett_agent.messages import UserMessage
+
+    _, inbox = await world.other(BOB, "bob")
+    ctx = context()
+    ctx.input_message = UserMessage(content="normal prompt")
+    await SessionMessagingExtension(world).on_tool(ctx)
+    world.answering = Relayed(BOB, "bob", "stale", hops=MAX_HOPS)
+
+    await call(ctx, SEND_MESSAGE_TOOL_NAME, to="bob", message="hello")
+
+    assert inbox.messages[-1].hops == 1
+
+
+async def test_merged_batch_carries_only_the_matching_recipients_hops(world):
+    from zettcode.messaging.relayed import merge
+
+    _, bob_inbox = await world.other(BOB, "bob")
+    alice_id = "00000000-0000-0000-0000-000000000003"
+    charlie_id = "00000000-0000-0000-0000-000000000004"
+    await world.other(alice_id, "alice")
+    _, charlie_inbox = await world.other(charlie_id, "charlie")
+
+    merged = merge(
+        [
+            Relayed(alice_id, "alice", "end of chain", hops=MAX_HOPS),
+            Relayed(BOB, "bob", "fresh question", hops=1),
+        ]
+    )
+    ctx = context()
+    ctx.input_message = merged.message()
+    await SessionMessagingExtension(world).on_tool(ctx)
+    ctx.state._messages.append(ctx.input_message)
+
+    await call(ctx, SEND_MESSAGE_TOOL_NAME, to="bob", message="answer to bob")
+    assert bob_inbox.messages[-1].hops == 2
+
+    await call(ctx, SEND_MESSAGE_TOOL_NAME, to="charlie", message="notify charlie")
+    assert charlie_inbox.messages[-1].hops == 2
+
+    with pytest.raises(ValueError, match="stop replying"):
+        await call(ctx, SEND_MESSAGE_TOOL_NAME, to="alice", message="loop reply to alice")
+
+    # Broker-style @handle and 8-char ID prefix also match the high-hop sender in the batch.
+    with pytest.raises(ValueError, match="stop replying"):
+        await call(ctx, SEND_MESSAGE_TOOL_NAME, to="@alice", message="loop via @handle")
+    with pytest.raises(ValueError, match="stop replying"):
+        await call(ctx, SEND_MESSAGE_TOOL_NAME, to=alice_id[:8], message="loop via prefix")
+
+
+async def test_subagent_sharing_extension_inherits_parent_hops(world):
+    from zett_agent.agent import AgentRunConfig, AgentRunContext, AgentState
+    from zett_agent.messages import UserMessage
+
+    await world.other(BOB, "bob")
+    ext = SessionMessagingExtension(world)
+    parent = context()
+    parent.input_message = Relayed(BOB, "bob", "from parent", hops=MAX_HOPS).message()
+    await ext.on_tool(parent)
+    parent.state._messages.append(parent.input_message)
+    world.answering = None  # simulate native daemon where messenger.answering is unset
+
+    child = AgentRunContext(
+        config=AgentRunConfig(session_id="subagent-child-session", parent_session_id=parent.session_id),
+        state=AgentState(),
+        tools={},
+    )
+    child.input_message = UserMessage(content="subagent task prompt")
+    await ext.on_tool(child)
+    child.state._messages.append(child.input_message)
+
+    with pytest.raises(ValueError, match="stop replying"):
+        await call(child, SEND_MESSAGE_TOOL_NAME, to="bob", message="child reply")
+
+
+async def test_contiguous_steering_burst_matches_target_hops(world):
+    from zett_agent.messages import UserMessage
+
+    _, bob_inbox = await world.other(BOB, "bob")
+    alice_id = "00000000-0000-0000-0000-000000000005"
+    await world.other(alice_id, "alice")
+
+    ctx = context()
+    ctx.input_message = UserMessage(content="initial turn")
+    await SessionMessagingExtension(world).on_tool(ctx)
+    ctx.state._messages.append(ctx.input_message)
+    # Two relayed steering messages arrive consecutively before the next model step.
+    ctx.state._messages.append(Relayed(alice_id, "alice", "loop end", hops=MAX_HOPS).message())
+    ctx.state._messages.append(Relayed(BOB, "bob", "fresh steer", hops=1).message())
+
+    await call(ctx, SEND_MESSAGE_TOOL_NAME, to="bob", message="reply to bob")
+    assert bob_inbox.messages[-1].hops == 2
+
+    with pytest.raises(ValueError, match="stop replying"):
+        await call(ctx, SEND_MESSAGE_TOOL_NAME, to="alice", message="reply to alice")
+
+
 # -- the messenger ---------------------------------------------------------------------------------------
 
 
