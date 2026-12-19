@@ -11,12 +11,15 @@ import pytest
 
 from zettcode.app.agent.conversation.transcript import Transcript
 from zettcode.app.agent.session_driver import (
+    ExternalSessionDriver,
     NativeServerDriver,
     PendingApproval,
     PendingQuestion,
     SessionSink,
 )
 from zettcode.app.agent.worker_pool import StdioServerError, StdioTransport, WorkspaceWorkerPool
+from zettcode.harness import TurnEnd
+from zettcode.plugin_api.entries import EntryKind, EntryStatus, TextEntry, WaitEntry
 from zettcode.plugin_api.state import TurnContext
 from zettcode.sdk.types import Usage
 
@@ -85,6 +88,17 @@ class _RecordingSink(SessionSink):
     def on_changed(self, session_key: str) -> None:
         del session_key
         self.changed += 1
+
+
+def _assert_one_stopped_row(transcript: Transcript) -> None:
+    """The settled wait row is the only stopped line in the transcript."""
+    stopped = [entry for entry in transcript.entries if isinstance(entry, WaitEntry) and entry.text == "stopped"]
+    assert len(stopped) == 1
+    assert stopped[0].status is EntryStatus.COMPLETED
+    assert not any(
+        isinstance(entry, TextEntry) and entry.kind is EntryKind.NOTICE and entry.text == "stopped"
+        for entry in transcript.entries
+    )
 
 
 async def test_workspace_worker_pool_lazily_spawns_once_per_workspace(tmp_path: Path):
@@ -731,6 +745,177 @@ async def test_native_driver_steer_forwards_images_mentions_and_emits_callbacks(
     await task
     assert steered_events == [("s-st", "check @README")]
     await pool.close_all()
+
+
+async def test_native_driver_cancel_settles_one_stopped_row(tmp_path: Path):
+    """A cancelled turn leaves one stopped row, not a notice plus a settled wait row."""
+    prompt_ready = asyncio.Event()
+    prompt_req: list[int] = []
+
+    class _CancelTransport(_FakeStdioTransport):
+        async def write_line(self, payload: bytes) -> None:
+            request = json.loads(payload.decode("utf-8"))
+            if request.get("method") == "cancel":
+                return
+            req_id = request["id"]
+            path = request["params"]["path"]
+            if path == "/sessions":
+                self._outbound.put_nowait(
+                    (
+                        json.dumps({"jsonrpc": "2.0", "id": req_id, "result": {"status": 201, "body": {"id": "s-cut"}}})
+                        + "\n"
+                    ).encode("utf-8")
+                )
+            elif path == "/prompts":
+                prompt_req.append(req_id)
+                prompt_ready.set()
+            elif path.startswith("/runs/cancel"):
+                self._outbound.put_nowait(
+                    (
+                        json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {"status": 200, "body": {"cancelled": True}},
+                            }
+                        )
+                        + "\n"
+                    ).encode("utf-8")
+                )
+                assert prompt_req
+                for frame in (
+                    {
+                        "jsonrpc": "2.0",
+                        "method": "event",
+                        "params": {"id": prompt_req[0], "event": "cancelled", "data": {}},
+                    },
+                    {"jsonrpc": "2.0", "id": prompt_req[0], "result": {"status": 200}},
+                ):
+                    self._outbound.put_nowait((json.dumps(frame) + "\n").encode("utf-8"))
+
+    pool = WorkspaceWorkerPool(transport_factory=lambda _ws, _cfg: _CancelTransport(None))
+    transcript = Transcript()
+    driver = NativeServerDriver("s-cut", tmp_path, transcript, pool, _RecordingSink())
+    task = asyncio.create_task(driver.send_prompt("stop me"))
+    await prompt_ready.wait()
+    assert await driver.cancel() is True
+    await task
+
+    _assert_one_stopped_row(transcript)
+    await pool.close_all()
+
+
+async def test_native_driver_task_cancel_settles_one_stopped_row(tmp_path: Path):
+    """Cancelling the driver task itself also settles only the wait row."""
+    prompt_ready = asyncio.Event()
+
+    class _HangingTransport(_FakeStdioTransport):
+        async def write_line(self, payload: bytes) -> None:
+            request = json.loads(payload.decode("utf-8"))
+            if request.get("method") == "cancel":
+                return
+            req_id = request["id"]
+            path = request["params"]["path"]
+            if path == "/sessions":
+                self._outbound.put_nowait(
+                    (
+                        json.dumps(
+                            {"jsonrpc": "2.0", "id": req_id, "result": {"status": 201, "body": {"id": "s-hang"}}}
+                        )
+                        + "\n"
+                    ).encode("utf-8")
+                )
+            elif path == "/prompts":
+                prompt_ready.set()
+            elif path.startswith("/runs/cancel"):
+                self._outbound.put_nowait(
+                    (
+                        json.dumps(
+                            {
+                                "jsonrpc": "2.0",
+                                "id": req_id,
+                                "result": {"status": 200, "body": {"cancelled": True}},
+                            }
+                        )
+                        + "\n"
+                    ).encode("utf-8")
+                )
+
+    pool = WorkspaceWorkerPool(transport_factory=lambda _ws, _cfg: _HangingTransport(None))
+    transcript = Transcript()
+    driver = NativeServerDriver("s-hang", tmp_path, transcript, pool, _RecordingSink())
+    task = asyncio.create_task(driver.send_prompt("stop me"))
+    await prompt_ready.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    _assert_one_stopped_row(transcript)
+    await pool.close_all()
+
+
+async def test_external_driver_interrupted_settles_one_stopped_row(tmp_path: Path):
+    """An interrupted external turn shows the settled wait row once, without a duplicate notice."""
+
+    class _InterruptedSession:
+        id = "ext-cut"
+
+        async def prompt(self, prompt: Any, **_: Any) -> TurnEnd:
+            del prompt
+            return TurnEnd(interrupted=True)
+
+        async def close(self) -> None:
+            return None
+
+    transcript = Transcript()
+    driver = ExternalSessionDriver(
+        "ext-cut",
+        tmp_path,
+        "codex",
+        "gpt-5-codex",
+        transcript,
+        _RecordingSink(),
+        session=_InterruptedSession(),  # type: ignore[arg-type]
+    )
+    await driver.send_prompt("stop me")
+
+    _assert_one_stopped_row(transcript)
+
+
+async def test_external_driver_task_cancel_settles_one_stopped_row(tmp_path: Path):
+    """Cancelling an external driver task settles its wait row without adding a second stopped notice."""
+    started = asyncio.Event()
+    gate = asyncio.Event()
+
+    class _HangingSession:
+        id = "ext-hang"
+
+        async def prompt(self, prompt: Any, **_: Any) -> TurnEnd:
+            del prompt
+            started.set()
+            await gate.wait()
+            return TurnEnd()
+
+        async def close(self) -> None:
+            return None
+
+    transcript = Transcript()
+    driver = ExternalSessionDriver(
+        "ext-hang",
+        tmp_path,
+        "codex",
+        "gpt-5-codex",
+        transcript,
+        _RecordingSink(),
+        session=_HangingSession(),  # type: ignore[arg-type]
+    )
+    task = asyncio.create_task(driver.send_prompt("stop me"))
+    await started.wait()
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+
+    _assert_one_stopped_row(transcript)
 
 
 def test_subprocess_stdio_transport_passes_permission_flag(tmp_path: Path):

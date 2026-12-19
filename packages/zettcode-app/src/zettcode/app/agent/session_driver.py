@@ -636,7 +636,6 @@ class NativeServerDriver(SessionDriver):
                 elif event_name == "cancelled":
                     self._cancelled = True
                     self.transcript.complete_thinking()
-                    self.transcript.notice("stopped")
                 elif event_name == "error":
                     if not self._persisted and payload.get("error") == "not_found":
                         self._session_id = None
@@ -670,7 +669,6 @@ class NativeServerDriver(SessionDriver):
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(self._worker.cancel(self._session_id), timeout=1.5)
             self.transcript.complete_thinking()
-            self.transcript.notice("stopped")
             raise
         except Exception as error:  # noqa: BLE001 - report worker error inside session transcript
             logger.exception("native_driver.prompt_failed", extra={"session": self._session_id})
@@ -984,21 +982,19 @@ class ExternalSessionDriver(SessionDriver):
             self.sink.on_external_usage(
                 self.session_key, self.external_usage, model=reported_model, effort=reported_effort
             )
-            if end.interrupted:
-                self.transcript.notice("stopped")
-            elif end.error:
-                self.transcript.error(end.error)
-            else:
-                completed = True
-                self.transcript.complete_thinking()
-                if end.text and not streamed:
-                    self.transcript.append_answer(end.text)
-                if self.transcript.turn_said_nothing():
-                    self.transcript.notice(f"{self.harness_id} returned no reply.")
-                self.transcript.summarize_changes(self.workspace)
+            if not end.interrupted:
+                if end.error:
+                    self.transcript.error(end.error)
+                else:
+                    completed = True
+                    self.transcript.complete_thinking()
+                    if end.text and not streamed:
+                        self.transcript.append_answer(end.text)
+                    if self.transcript.turn_said_nothing():
+                        self.transcript.notice(f"{self.harness_id} returned no reply.")
+                    self.transcript.summarize_changes(self.workspace)
         except asyncio.CancelledError:
             self._abort_pending_interactions()
-            self.transcript.notice("stopped")
             raise
         except Exception as error:  # noqa: BLE001
             logger.exception("external_driver.prompt_failed", extra={"session": session.id if session else None})
