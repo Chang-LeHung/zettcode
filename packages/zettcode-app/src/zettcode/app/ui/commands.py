@@ -390,6 +390,18 @@ class ShellCommands(CommandProvider):
                     if active_wb is not None and active_wb.runtime_kind == "external"
                     else HARNESS_ZETTCODE
                 )
+                ctx_tokens: int | None = None
+                ctx_window: int | None = None
+                if (
+                    active_wb is not None
+                    and active_wb.runtime_kind == "external"
+                    and active_wb.external_usage is not None
+                ):
+                    ctx_tokens = active_wb.external_usage.context
+                    ctx_window = active_wb.external_usage.window
+                elif active_wb is not None and active_wb.usage.requests and active_wb.usage.context_tokens:
+                    ctx_tokens = active_wb.usage.context_tokens
+                    ctx_window = remote_model.context_window if remote_model is not None else None
                 local = TreeSession(
                     session_id=current_id,
                     workspace=str(host.client.workspace),
@@ -402,7 +414,8 @@ class ShellCommands(CommandProvider):
                             else (active_wb.model if active_wb is not None else None)
                         ),
                         effort=(host.client.effort or None) if remote_model is not None else None,
-                        context_window=remote_model.context_window if remote_model is not None else None,
+                        context_tokens=ctx_tokens,
+                        context_window=ctx_window,
                     )
                     if not remote_session.locked
                     else TreeTelemetry(),

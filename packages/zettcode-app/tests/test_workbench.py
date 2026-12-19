@@ -333,3 +333,33 @@ async def test_discover_workspace_sessions_pages_on_demand_and_detects_os_lock(t
     finally:
         lock.release()
     assert is_native_session_locked(repo, "sess-00", store=store) is False
+
+
+async def test_load_native_session_snapshot_restores_usage_and_cache_hit(tmp_path: Path) -> None:
+    from zett_agent.messages import AssistantMessage, UserMessage
+    from zett_agent.model import ModelUsage
+
+    from zettcode.app.agent.workbench import load_native_session_snapshot
+    from zettcode.engine.storage.store import SessionStore
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    store = tmp_path / "store"
+    session_store = SessionStore(store, repo)
+    await session_store.append("sess-cache", "r1", UserMessage(content="hello"))
+    await session_store.append(
+        "sess-cache",
+        "r1",
+        AssistantMessage(content="world"),
+        usage=ModelUsage(input_tokens=10_000, output_tokens=500, cache_read_tokens=8_000),
+    )
+    await session_store.set_title("sess-cache", "Cached conversation")
+
+    snap = load_native_session_snapshot(repo, "sess-cache", store=store)
+
+    assert snap.title == "Cached conversation"
+    assert snap.usage.requests == 1
+    assert snap.usage.input_tokens == 10_000
+    assert snap.usage.cache_read_tokens == 8_000
+    assert snap.usage.context_tokens == 10_000
+    assert snap.usage.cache_hit_rate == 0.8

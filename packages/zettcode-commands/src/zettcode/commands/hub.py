@@ -210,6 +210,9 @@ class Daemon:
     context_source: str = ""
     cache_note: str = ""
     session_cache: SessionCache | None = None
+    requested_model: str = ""
+    requested_effort: str = ""
+    requested_error: str = ""
 
 
 class _ResumeOptions(TypedDict, total=False):
@@ -931,6 +934,7 @@ _DETAIL_GROUPS = (
             # Only a daemon record reports the permission it was started at; a session and a stored conversation have
             # no such line, because neither the broker nor the stored history says one.
             ("PERMISSION", "Permission"),
+            ("ROLE", "Role"),
         ),
     ),
     ("Activity", (("STATE", "State"), ("UPTIME", "Uptime"), ("LAST", "Last active"))),
@@ -939,6 +943,7 @@ _DETAIL_GROUPS = (
         (
             ("MODEL", "Model"),
             ("EFFORT", "Effort"),
+            ("PENDING", "Pending change"),
             ("HARNESS", "Harness"),
             ("CTX", "Context"),
             ("CTX_SOURCE", "Context source"),
@@ -954,6 +959,18 @@ _CACHE_DEFINITION = (
     "Cache-read tokens \u00f7 total input tokens. Native rows use the status line's selected branch; "
     "external rows use vendor measurements only. \u2014 means the ratio is unavailable."
 )
+
+
+def _pending_change(daemon: Daemon) -> str:
+    """Return a short summary of any queued model/effort request or request failure on ``daemon``."""
+    parts: list[str] = []
+    if daemon.requested_model and daemon.requested_model != daemon.model:
+        parts.append(f"model \u2192 {daemon.requested_model}")
+    if daemon.requested_effort and daemon.requested_effort != daemon.effort:
+        parts.append(f"effort \u2192 {daemon.requested_effort}")
+    if daemon.requested_error:
+        parts.append(f"error: {daemon.requested_error}")
+    return " \u00b7 ".join(parts)
 
 
 def _row_details_page(tab: str, fields: Mapping[str, str]) -> DetailPage:
@@ -976,6 +993,7 @@ class HubPage(ListPage):
         on_start: Callable[[str], None] | None = None,
         on_restart: Callable[[str], None] | None = None,
         on_delete: Callable[[str], None] | None = None,
+        on_edit: Callable[[Daemon], None] | None = None,
         on_refresh: Callable[[], None] | None = None,
         history_workspace: str = "",
         read_history: HistoryReader | None = None,
@@ -1000,6 +1018,7 @@ class HubPage(ListPage):
         self.on_start = on_start
         self.on_restart = on_restart
         self.on_delete = on_delete
+        self.on_edit = on_edit
         #: The daemon row a first ``d`` asked about — its workspace and session ID, because two workspaces may use the
         #: same ID: deleting takes its conversation too, so a second ``d`` on the same row, with no other key between,
         #: is what deletes. Any other key forgets it.
@@ -1071,8 +1090,9 @@ class HubPage(ListPage):
             f"{'esc clear the filter' if filtered else 'esc close'}"
         )
         history = f"h history {SEPARATOR} " if self._read_history is not None else ""
+        edit = f"e edit {SEPARATOR} " if self.on_edit is not None else ""
         if self.tab in DAEMON_TABS:
-            return f"{history}enter start {SEPARATOR} t restart {SEPARATOR} s stop {SEPARATOR} d delete {SEPARATOR} {common}"
+            return f"{history}{edit}enter start {SEPARATOR} t restart {SEPARATOR} s stop {SEPARATOR} d delete {SEPARATOR} {common}"
         if self.tab == HISTORY:
             return f"{history}enter resume it in a daemon {SEPARATOR} {common}"
         return common
@@ -1115,16 +1135,26 @@ class HubPage(ListPage):
     def _footer_candidates(self, *, compact_tabs: bool, view: _TableView | None) -> list[list[KeyHint]]:
         if self.tab == GRAPH:
             if self.selected is not None:
+                found = self._find_graph_target(self.selected)
+                edit_hint: list[KeyHint] = (
+                    [("e", "edit")]
+                    if self.on_edit is not None
+                    and found is not None
+                    and found[0] != HISTORY
+                    and isinstance(found[1], Daemon)
+                    else []
+                )
                 return [
                     [
                         ("i", "details"),
+                        *edit_hint,
                         ("Enter", "open"),
                         ("\u2190\u2191\u2193\u2192", "move"),
                         ("Tab", "tabs"),
                         ("r", "refresh"),
                         ("Esc", "deselect"),
                     ],
-                    [("i", "details"), ("Enter", "open"), ("Tab", "tabs"), ("Esc", "deselect")],
+                    [("i", "details"), *edit_hint, ("Enter", "open"), ("Tab", "tabs"), ("Esc", "deselect")],
                     [("i", ""), ("Enter", ""), ("Tab", ""), ("Esc", "")],
                 ]
             return [
@@ -1154,11 +1184,27 @@ class HubPage(ListPage):
         history: list[KeyHint] = [("h", "history")] if self._read_history is not None and has_row else []
         tabs_hint: KeyHint = ("Tab", "tabs") if compact_tabs else ("Tab/\u2190\u2192", "tabs")
         if self.tab in DAEMON_TABS:
-            actions: list[KeyHint] = [("Enter", "start"), ("t", "restart"), ("s", "stop"), ("d", "delete")]
+            edit_hint_tab: list[KeyHint] = [("e", "edit")] if self.on_edit is not None and has_row else []
+            actions: list[KeyHint] = [
+                *edit_hint_tab,
+                ("Enter", "start"),
+                ("t", "restart"),
+                ("s", "stop"),
+                ("d", "delete"),
+            ]
             return [
                 [*details, *history, *actions, *cols, ("/", "search"), ("r", "refresh"), tabs_hint, esc],
                 [*details, *actions, *cols, ("/", "search"), ("Tab", "tabs"), esc],
-                [*details, ("Enter", "start"), ("s", "stop"), ("d", "del"), *cols, ("Tab", "tabs"), esc],
+                [
+                    *details,
+                    *edit_hint_tab,
+                    ("Enter", "start"),
+                    ("s", "stop"),
+                    ("d", "del"),
+                    *cols,
+                    ("Tab", "tabs"),
+                    esc,
+                ],
                 [*details, *cols, ("Tab", "tabs"), esc],
                 [*details, *cols, ("Tab", ""), ("Esc", "")],
                 [*details, *cols, ("Esc", "")],
@@ -1636,7 +1682,7 @@ class HubPage(ListPage):
             if history.transcript_key(key, host):
                 return True
             # Let the real transcript receive navigation and pointer events, not the Hub table.
-            return key in ("enter", "tab", "backtab", "d", "s", "t", "h")
+            return key in ("enter", "tab", "backtab", "d", "e", "s", "t", "h")
         if key != "d":
             # A question about a delete is answered by the next key being the same `d` on the same row, and by nothing
             # else. Every way to somewhere a `d` is not a delete (`/` for a search, Tab for another page) is another key,
@@ -1690,6 +1736,14 @@ class HubPage(ListPage):
         if self.tab == GRAPH and key == "enter" and self.selected is not None:
             self._open_graph_node(self.selected)
             return True
+        if self.tab == GRAPH and key == "e" and self.selected is not None and self.on_edit is not None:
+            found = self._find_graph_target(self.selected)
+            if found is not None and found[0] != HISTORY and isinstance(found[1], Daemon):
+                if not self._shared(found[1], "edited"):
+                    self.on_edit(found[1])
+                return True
+            self.note("only a daemon can be edited here")
+            return True
         if key == "r" and self.on_refresh is not None:
             self.note("refreshing\u2026")
             self.on_refresh()
@@ -1714,6 +1768,9 @@ class HubPage(ListPage):
             # A stored session has no daemon record: there is nothing to restart or delete here, and enter starts one.
             self.note("a stored session has no daemon to restart or delete; enter starts one")
             return True
+        if self.tab == HISTORY and key == "e" and self.on_edit is not None:
+            self.note("a stored session has no daemon to edit; enter starts one")
+            return True
         if self.tab in START_TABS and key == "h" and self._read_history is not None:
             self._show_history()
             if (history := self._external_history) is not None:
@@ -1723,6 +1780,15 @@ class HubPage(ListPage):
                 history.layout(self.rect)
                 if host is not None:
                     host.focus(history.view)
+            return True
+        if self.tab in DAEMON_TABS and key == "e" and self.on_edit is not None:
+            chosen = self._daemon()
+            if chosen is None:
+                self.note("no daemon under the mark")
+            elif self._shared(chosen, "edited"):
+                pass
+            else:
+                self.on_edit(chosen)
             return True
         if self.tab in DAEMON_TABS and key == "t" and self.on_restart is not None:
             chosen = self._daemon()
@@ -1784,6 +1850,11 @@ class HubPage(ListPage):
             # AGY has a fixed vendor mode, not a selectable daemon permission level. Leave that row out.
             if daemon.harness != HARNESS_AGY:
                 fields["PERMISSION"] = daemon.permission or NOT_REPORTED
+            if daemon.system_prompt:
+                fields["ROLE"] = daemon.system_prompt
+            pending = _pending_change(daemon)
+            if pending:
+                fields["PENDING"] = pending
         self.app.push_screen(Screen(_row_details_page(TABS[self.tab], fields), name=PAGE_SCREEN, modal=True))
 
     def _find_graph_target(self, key: str) -> tuple[int, Daemon | Peer, str | tuple[str, str, str]] | None:
@@ -1851,6 +1922,11 @@ class HubPage(ListPage):
                     fields["AUTO_COMPACT"] = _auto_compact(record)[1]
                     if record.harness != HARNESS_AGY:
                         fields["PERMISSION"] = record.permission or NOT_REPORTED
+                    if record.system_prompt:
+                        fields["ROLE"] = record.system_prompt
+                    pending = _pending_change(record)
+                    if pending:
+                        fields["PENDING"] = pending
             else:
                 state = hub_graph.state_of(record.status, record.kind)
                 fields = {
@@ -2047,6 +2123,7 @@ class HubCommand(TuiPlugin):
         self._actions = set()
         self._starting = set()
         self._forced = set()
+        self._opening_edit = False
 
     def activate(self, ctx: PluginContext) -> None:
         """Register ``/hub``; it only reads, so it opens over a running request rather than turning the reader away."""
@@ -2078,6 +2155,7 @@ class HubCommand(TuiPlugin):
             ),
             on_restart=lambda session_id: self._start(self._restart(page, client, session_id), page),
             on_delete=lambda session_id: self._start(self._delete(page, client, session_id), page),
+            on_edit=lambda daemon: self._start(self._edit(page, client, daemon), page),
             history_workspace=str(client.workspace) if getattr(client, "workspace", None) else "",
             read_history=read_history,
         )
@@ -2225,6 +2303,106 @@ class HubCommand(TuiPlugin):
         await self._refresh(page, client)
         page.note(f"deleted: {said}")
 
+    async def _edit(self, page: HubPage, client: object, chosen: Daemon) -> None:
+        """Open the interactive modal editor for one daemon record and apply any saved changes."""
+        from zettcode.sdk import list_models
+        from zettcode.sdk.daemons import update_daemon
+
+        from .hub_edit import DaemonEditPage, DaemonEditTarget, DaemonPatch, ModelChoice
+
+        if page.app is None or page.closed or self._opening_edit:
+            return
+        if page.app.screens.top.widget is not page:
+            return
+        self._opening_edit = True
+        try:
+            # Read the latest copy of this daemon row if a background refresh updated it.
+            fresh = next(
+                (
+                    row
+                    for row in page.data.daemons
+                    if row.session_id == chosen.session_id and row.workspace == chosen.workspace
+                ),
+                chosen,
+            )
+            try:
+                configured = await asyncio.to_thread(list_models)
+            except Exception:  # noqa: BLE001 - model list failure must not prevent editing name/title/permission/role
+                configured = ()
+            choices = tuple(
+                ModelChoice(
+                    name=entry.name,
+                    model_id=entry.model,
+                    efforts=tuple(entry.efforts),
+                    default_effort=(
+                        "medium" if "medium" in entry.efforts else (entry.efforts[0] if entry.efforts else None)
+                    ),
+                    context_window=entry.context_window,
+                )
+                for entry in configured
+            )
+            harness_title = (
+                "ZettCode"
+                if fresh.harness == HARNESS_ZETTCODE
+                else external_harness_title(fresh.harness) or fresh.harness
+            )
+            target = DaemonEditTarget(
+                session_id=fresh.session_id,
+                label=fresh.label,
+                status=fresh.status,
+                harness=fresh.harness,
+                harness_title=harness_title,
+                workspace=fresh.workspace,
+                name=fresh.name,
+                title=fresh.title,
+                model=fresh.model,
+                effort=fresh.effort,
+                permission=fresh.permission,
+                system_prompt=fresh.system_prompt,
+                requested_model=fresh.requested_model,
+                requested_effort=fresh.requested_effort,
+                requested_error=fresh.requested_error,
+            )
+
+            editor_ref: list[DaemonEditPage] = []
+
+            async def save(patch: DaemonPatch) -> str | None:
+                try:
+                    updated = await update_daemon(
+                        fresh.session_id,
+                        title=patch.title,
+                        name=patch.name,
+                        model=patch.model,
+                        effort=patch.effort,
+                        permission=patch.permission,
+                        system_prompt=patch.system_prompt,
+                    )
+                except Exception as error:
+                    if editor_ref and editor_ref[0]._closed and not page.closed:
+                        page.note(f"update failed: {error}")
+                        await self._refresh(page, client)
+                    raise
+                if not page.closed:
+                    await self._refresh(page, client)
+                who = updated.name or updated.title or fresh.label or fresh.session_id[:8]
+                changed = ", ".join(patch.changed_fields())
+                suffix = " (restarted)" if patch.restarts_when_live and target.is_live else ""
+                summary = f"updated {who}: {changed}{suffix}"
+                if not page.closed:
+                    page.note(summary)
+                return summary
+
+            def close() -> None:
+                if page.app is not None and editor_ref and page.app.screens.top.widget is editor_ref[0]:
+                    page.app.pop_screen()
+
+            editor = DaemonEditPage(target, models=choices, on_save=save, on_close=close)
+            editor_ref.append(editor)
+            if not page.closed and page.app is not None and page.app.screens.top.widget is page:
+                page.app.push_screen(Screen(editor, name=PAGE_SCREEN, modal=True))
+        finally:
+            self._opening_edit = False
+
     async def _resume(self, page: HubPage, client: object, session_id: str, *, from_history: bool = False) -> None:
         """Start a daemon on an offline session, resuming it: one whose daemon was stopped, or one that is only stored.
 
@@ -2360,6 +2538,9 @@ class HubCommand(TuiPlugin):
                 branch_cache=getattr(info, "branch_cache", None),
                 session_cache=getattr(info, "session_cache", None),
                 compaction_max_tokens=getattr(info, "compaction_max_tokens", None),
+                requested_model=getattr(info, "requested_model", None) or "",
+                requested_effort=getattr(info, "requested_effort", None) or "",
+                requested_error=getattr(info, "requested_error", None) or "",
             )
             for info in await asyncio.to_thread(list_daemons)
         )

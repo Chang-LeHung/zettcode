@@ -112,6 +112,12 @@ class SessionSink(ABC):
     def on_usage(self, session_key: str, usage: Usage) -> None:
         """Update cumulative token/spend counters for the session."""
 
+    def on_external_usage(
+        self, session_key: str, usage: Any, *, model: str | None = None, effort: str | None = None
+    ) -> None:
+        """Update cumulative external harness telemetry for the session."""
+        del session_key, usage, model, effort
+
     @abstractmethod
     def on_title(self, session_key: str, title: str) -> None:
         """Update the session title when auto-named or renamed."""
@@ -511,8 +517,11 @@ class NativeServerDriver(SessionDriver):
             # (including MCP servers and tool caches) survives between turns instead of being
             # rebuilt as an ephemeral aside slot on every prompt. Pin atomically so another
             # open cannot reuse or tidy the slot before this driver records it.
-            await worker.open_session(self._session_id, pin=True)
+            opened = await worker.open_session(self._session_id, pin=True)
             self._opened = True
+            raw_usage = opened.get("usage") if isinstance(opened, dict) else None
+            if isinstance(raw_usage, dict):
+                self.sink.on_usage(self.session_key, _usage_from_dict(raw_usage))
             if self._cancelled or self._closing:
                 with contextlib.suppress(Exception):
                     await asyncio.wait_for(worker.close_session(self._session_id), timeout=1.0)
@@ -818,6 +827,7 @@ class ExternalSessionDriver(SessionDriver):
     session: ForegroundSession | None = None
     workspace_write: bool = False
     collaboration_mode: Literal["default", "plan"] = "default"
+    external_usage: Any = None
     _stop: ForegroundStop | None = field(default=None, init=False, repr=False)
     _closed: bool = field(default=False, init=False, repr=False)
     _running: bool = field(default=False, init=False, repr=False)
@@ -949,6 +959,7 @@ class ExternalSessionDriver(SessionDriver):
                 if not stop.is_set() and not self._closed:
                     self.sink.on_status(self.session_key, "working")
 
+        observed = False
         try:
             session = self._ensure_session()
             end = await session.prompt(
@@ -962,6 +973,16 @@ class ExternalSessionDriver(SessionDriver):
                 question_timeout=None,
                 stop=stop,
                 is_current=lambda: not self._closed,
+            )
+            from zettcode.daemon.external_usage import ExternalUsage
+
+            current_usage = self.external_usage if isinstance(self.external_usage, ExternalUsage) else ExternalUsage()
+            self.external_usage = current_usage.observe(end.telemetry)
+            observed = True
+            reported_model = end.telemetry.model if end.telemetry is not None else None
+            reported_effort = end.telemetry.effort if end.telemetry is not None else None
+            self.sink.on_external_usage(
+                self.session_key, self.external_usage, model=reported_model, effort=reported_effort
             )
             if end.interrupted:
                 self.transcript.notice("stopped")
@@ -983,6 +1004,12 @@ class ExternalSessionDriver(SessionDriver):
             logger.exception("external_driver.prompt_failed", extra={"session": session.id if session else None})
             self.transcript.error(str(error))
         finally:
+            if not observed and self.external_usage is not None:
+                from zettcode.daemon.external_usage import ExternalUsage
+
+                if isinstance(self.external_usage, ExternalUsage):
+                    self.external_usage = self.external_usage.observe(None)
+                    self.sink.on_external_usage(self.session_key, self.external_usage)
             self._running = False
             self._stop = None
             self._abort_pending_interactions()

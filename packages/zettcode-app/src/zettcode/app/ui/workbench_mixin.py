@@ -115,6 +115,11 @@ def _build_workbench_sink(host: WorkbenchMixin) -> SessionSink:
         def on_usage(self, session_key: str, usage: Usage) -> None:
             host._on_driver_usage(session_key, usage)
 
+        def on_external_usage(
+            self, session_key: str, usage: Any, *, model: str | None = None, effort: str | None = None
+        ) -> None:
+            host._on_driver_external_usage(session_key, usage, model=model, effort=effort)
+
         def on_title(self, session_key: str, title: str) -> None:
             host._on_driver_title(session_key, title)
 
@@ -989,6 +994,14 @@ class WorkbenchMixin(ShellState):
                 reply = await worker.request("GET", f"/sessions/current?{query}")
                 info = reply.body if isinstance(reply.body, dict) else {}
             session.locked = bool(info.get("locked", False))
+            raw_usage = info.get("usage")
+            returned_id = info.get("id") if "id" in info else info.get("session_id")
+            if isinstance(raw_usage, dict) and returned_id in (None, session.session_id):
+                from ..agent.session_driver import _usage_from_dict
+
+                session.usage = _usage_from_dict(raw_usage)
+                if self._workbench is not None and self._workbench.active_session_key == session.key:
+                    self._usage = session.usage
         else:
             from ..agent.workbench import is_native_session_locked
 
@@ -1017,17 +1030,25 @@ class WorkbenchMixin(ShellState):
             try:
                 await self._sync_secondary_lock(session)
                 if not session.locked and session.session_id:
-                    from ..agent.workbench import load_native_session_transcript
+                    from ..agent.workbench import load_native_session_snapshot
 
                     max_entries = getattr(getattr(self.agent.runtime, "config", None), "transcript_max_entries", None)
-                    session.transcript = await asyncio.to_thread(
-                        load_native_session_transcript,
+                    snap = await asyncio.to_thread(
+                        load_native_session_snapshot,
                         session.workspace,
                         session.session_id,
                         store=self._workbench_store(),
                         presenters=self._primary_transcript.presenters,
                         max_entries=max_entries if isinstance(max_entries, int) else None,
                     )
+                    session.transcript = snap.transcript
+                    session.usage = snap.usage
+                    if snap.title and session.title == UNTITLED_SESSION:
+                        session.title = snap.title
+                    if snap.model and session.model is None:
+                        session.model = snap.model
+                    if snap.effort and session.effort is None:
+                        session.effort = snap.effort
                     if session.driver is not None and hasattr(session.driver, "transcript"):
                         session.driver.transcript = session.transcript
                     session.transcript.notice("The other process has let go of this session; it is yours now.")
@@ -1076,21 +1097,35 @@ class WorkbenchMixin(ShellState):
                 session.external_events = tuple(page.events)
                 session.external_older = page.older
                 session.external_anchors = anchors
+                saved_usage, saved_model, saved_effort = await asyncio.to_thread(fg.saved_status)
+                session.external_usage = saved_usage
+                if saved_model:
+                    session.model = saved_model
+                if saved_effort:
+                    session.effort = saved_effort
+                session.workspace_write = fg.workspace_write
+                session.collaboration_mode = fg.collaboration_mode
                 session.driver = self._build_external_driver(session, fg)
             else:
-                from ..agent.workbench import load_native_session_transcript
+                from ..agent.workbench import load_native_session_snapshot
 
                 max_entries = getattr(getattr(self.agent.runtime, "config", None), "transcript_max_entries", None)
-                transcript = await asyncio.to_thread(
-                    load_native_session_transcript,
+                snap = await asyncio.to_thread(
+                    load_native_session_snapshot,
                     session.workspace,
                     session.session_id or "",
                     store=self._workbench_store(),
                     presenters=self._primary_transcript.presenters,
                     max_entries=max_entries if isinstance(max_entries, int) else None,
                 )
-                session.transcript = transcript
-                session.usage = Usage()
+                session.transcript = snap.transcript
+                session.usage = snap.usage
+                if snap.title and session.title == UNTITLED_SESSION:
+                    session.title = snap.title
+                if snap.model and session.model is None:
+                    session.model = snap.model
+                if snap.effort and session.effort is None:
+                    session.effort = snap.effort
                 session.driver = self._build_native_driver(session)
                 await self._sync_secondary_lock(session)
             session.status = "idle"
@@ -1322,6 +1357,9 @@ class WorkbenchMixin(ShellState):
             transcript=session.transcript,
             sink=self._ensure_sink(),
             session=fg,
+            workspace_write=session.workspace_write,
+            collaboration_mode=session.collaboration_mode,
+            external_usage=session.external_usage,
         )
 
     def _workbench_submit(self, value: str, *, command: bool | None = None) -> bool | None:
@@ -1738,21 +1776,25 @@ class WorkbenchMixin(ShellState):
         """Reload a secondary native session's transcript (e.g. after ``/rewind``)."""
         if not session.session_id:
             return
-        from ..agent.workbench import load_native_session_transcript
+        from ..agent.workbench import load_native_session_snapshot
 
         max_entries = getattr(getattr(self.agent.runtime, "config", None), "transcript_max_entries", None)
         reloaded: Transcript | None = None
+        reloaded_usage: Usage | None = None
         try:
-            reloaded = await asyncio.to_thread(
-                load_native_session_transcript,
+            snap = await asyncio.to_thread(
+                load_native_session_snapshot,
                 session.workspace,
                 session.session_id,
                 store=self._workbench_store(),
                 presenters=self._primary_transcript.presenters,
                 max_entries=max_entries if isinstance(max_entries, int) else None,
             )
+            reloaded = snap.transcript
+            reloaded_usage = snap.usage
         except Exception:  # noqa: BLE001 - fall back to worker history when store file is mocked/remote
             reloaded = None
+            reloaded_usage = None
         if reloaded is None or not reloaded.entries:
             try:
                 worker = await self._ensure_worker_pool().acquire(session.workspace)
@@ -1770,10 +1812,20 @@ class WorkbenchMixin(ShellState):
                         reloaded.begin_turn(text)
                     elif role == "assistant" and text:
                         reloaded.markdown(text)
+                current_fn = getattr(worker, "current_session", None)
+                if callable(current_fn):
+                    info = await current_fn(session.session_id)
+                    raw_usage = info.get("usage") if isinstance(info, dict) else None
+                    if isinstance(raw_usage, dict):
+                        from ..agent.session_driver import _usage_from_dict
+
+                        reloaded_usage = _usage_from_dict(raw_usage)
             except Exception as error:  # noqa: BLE001
                 session.transcript.error(f"Could not reload session: {describe_error(error)}")
                 return
         session.transcript = reloaded
+        if reloaded_usage is not None:
+            session.usage = reloaded_usage
         if session.driver is not None and hasattr(session.driver, "transcript"):
             session.driver.transcript = reloaded
         if self._workbench is not None and self._workbench.active_session_key == session.key:
@@ -2321,6 +2373,16 @@ class WorkbenchMixin(ShellState):
                 session.transcript.notice(
                     f"Compacted: compressed {body.get('compressed', 0)} messages, kept {body.get('kept', 0)}."
                 )
+                with contextlib.suppress(Exception):
+                    current_fn = getattr(worker, "current_session", None)
+                    info = await current_fn(sid) if callable(current_fn) else None
+                    raw_usage = info.get("usage") if isinstance(info, dict) else None
+                    if isinstance(raw_usage, dict):
+                        from ..agent.session_driver import _usage_from_dict
+
+                        session.usage = _usage_from_dict(raw_usage)
+                        if self._workbench is not None and self._workbench.active_session_key == session.key:
+                            self._usage = session.usage
             else:
                 session.transcript.complete_compaction()
                 session.transcript.notice(
@@ -3099,6 +3161,20 @@ class WorkbenchMixin(ShellState):
         session.usage = usage
         if session.key == workbench.active_session_key:
             self._usage = usage
+            self.app.invalidate()
+
+    def _on_driver_external_usage(
+        self, session_key: str, usage: Any, *, model: str | None = None, effort: str | None = None
+    ) -> None:
+        workbench = self._workbench
+        if workbench is None or (session := workbench.sessions.get(session_key)) is None:
+            return
+        session.external_usage = usage
+        if model:
+            session.model = model
+        if effort:
+            session.effort = effort
+        if session.key == workbench.active_session_key:
             self.app.invalidate()
 
     def _on_driver_title(self, session_key: str, title: str) -> None:

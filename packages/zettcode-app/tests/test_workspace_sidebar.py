@@ -3360,11 +3360,14 @@ async def test_primary_resume_loads_an_unloaded_sidebar_row_before_switching(tmp
     assert primary is not None
     loads: list[str] = []
 
-    def load_transcript(workspace: Path, session_id: str, **kwargs: object):
-        loads.append(session_id)
-        return app._new_secondary_transcript()
+    from zettcode.app.agent.workbench import NativeSessionSnapshot
+    from zettcode.sdk.types import Usage
 
-    monkeypatch.setattr("zettcode.app.agent.workbench.load_native_session_transcript", load_transcript)
+    def load_snapshot(workspace: Path, session_id: str, **kwargs: object):
+        loads.append(session_id)
+        return NativeSessionSnapshot(transcript=app._new_secondary_transcript(), usage=Usage())
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.load_native_session_snapshot", load_snapshot)
     monkeypatch.setattr(app, "_build_native_driver", lambda session: None)
     row = TuiSessionState(
         key="native:saved-unloaded",
@@ -3706,4 +3709,108 @@ async def test_primary_clear_does_not_clear_a_visible_secondary(tmp_path: Path, 
 
     assert any("secondary sentinel" in getattr(e, "text", "") for e in sec.transcript.entries)
     assert not any("primary sentinel" in getattr(e, "text", "") for e in app._primary_transcript.entries)
+    await app._stop_workbench()
+
+
+async def test_switching_to_old_native_session_displays_context_and_cache_hit(tmp_path: Path, monkeypatch):
+    """Activating an unloaded persisted native session restores branch usage and shows % cached on the status line."""
+    from zett_agent.messages import AssistantMessage, UserMessage
+    from zett_agent.model import ModelUsage
+
+    from zettcode.app.agent.workbench import native_session_key
+    from zettcode.engine.storage.store import SessionStore
+
+    store = tmp_path / "store"
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    session_store = SessionStore(store, workspace)
+    await session_store.append("old-native", "r1", UserMessage(content="remember this"))
+    await session_store.append(
+        "old-native",
+        "r1",
+        AssistantMessage(content="remembered"),
+        usage=ModelUsage(input_tokens=20_000, output_tokens=500, cache_read_tokens=16_000),
+    )
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    monkeypatch.setattr(app, "_workbench_store", lambda: store)
+    app.app.resize(140, 30)
+    app.app.mount()
+    wb = app._ensure_workbench()
+    row = TuiSessionState(
+        key=native_session_key("old-native"),
+        workspace=workspace.resolve(),
+        runtime_kind="native",
+        session_id="old-native",
+        title="Old session",
+        status="unloaded",
+    )
+    wb.add_session(row)
+
+    await app._workbench_activate(row.key)
+
+    assert row.usage.requests == 1
+    assert row.usage.cache_hit_rate == 0.8
+    assert app._usage.cache_hit_rate == 0.8
+    status_line = "".join(span.text for span in app._status_left().spans)
+    assert "80.0% cached" in status_line
+    assert "ctx" in status_line
+    await app._stop_workbench()
+
+
+async def test_switching_to_old_external_session_displays_context_and_cache_hit(tmp_path: Path, monkeypatch):
+    """Activating an unloaded external session restores ExternalUsage and renders ctx + % cached on the status line."""
+    from zettcode.app.agent.workbench import external_session_key
+    from zettcode.daemon.external_usage import ExternalUsage
+    from zettcode.harness import Prompt, TurnTelemetry
+    from zettcode.sdk import external_session
+
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(140, 30)
+    app.app.mount()
+    workspace = tmp_path.resolve()
+    session_id = "00112233-4455-6677-8899-aabbccdde001"
+    journal = external_session._journal(workspace, session_id)
+    journal.initialize(session_id, "scripted", "fixed", foreground=True)
+    saved_usage = ExternalUsage().observe(
+        TurnTelemetry(
+            model="fixed",
+            input_tokens=10_000,
+            output_tokens=400,
+            cached_input_tokens=7_500,
+            context_tokens=10_000,
+            context_window=200_000,
+        )
+    )
+    turn = journal.begin(Prompt("earlier"), sender="User", via="user", group=None)
+    journal.append(turn, "end", text="done", usage=saved_usage.to_wire())
+
+    wb = app._ensure_workbench()
+    row = TuiSessionState(
+        key=external_session_key("scripted", session_id),
+        workspace=workspace,
+        runtime_kind="external",
+        session_id=session_id,
+        harness_id="scripted",
+        model="fixed",
+        title="Old external",
+        status="unloaded",
+    )
+    wb.add_session(row)
+
+    await app._workbench_activate(row.key)
+
+    assert row.external_usage is not None
+    assert row.external_usage.cache is not None
+    assert row.external_usage.cache.rate == 0.75
+    ctx = app._shell_context()
+    assert ctx.activity.external_usage is not None
+    assert ctx.activity.external_usage[2] == 0.75
+    status_line = "".join(span.text for span in app._status_left().spans)
+    assert "75.0% cached" in status_line
     await app._stop_workbench()

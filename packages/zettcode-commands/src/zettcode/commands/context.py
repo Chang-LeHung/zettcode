@@ -91,6 +91,7 @@ class ContextPagePlugin(TuiPlugin):
                     host.transcript.notice(f"{said} for this run; not remembered: {unwritten}")
                 host.request_layout()
 
+            usage = getattr(host.client, "usage", None)
             return CommandResult(
                 widget=ContextPage(
                     report,
@@ -99,6 +100,8 @@ class ContextPagePlugin(TuiPlugin):
                     model=model_name,
                     trigger=trigger,
                     compact_percent=compact,
+                    cache_hit_rate=getattr(usage, "cache_hit_rate", None),
+                    cache_read_tokens=int(getattr(usage, "cache_read_tokens", 0) or 0),
                     on_apply=apply,
                     on_cancel=host.close_page,
                 )

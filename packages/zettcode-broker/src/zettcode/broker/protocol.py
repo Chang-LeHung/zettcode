@@ -164,7 +164,7 @@ MAX_MESSAGE_BODY = MAX_BODY + (MAX_IMAGES_BYTES + 2) // 3 * 4
 #: How many sessions a message may pass through. A reader who typed it is hop zero; each session whose agent
 #: forwards it adds one. Two agents that answer each other would otherwise spend tokens for ever, so the broker
 #: refuses the message that would be hop :data:`MAX_HOPS` + 1.
-MAX_HOPS = 6
+MAX_HOPS = 12
 
 #: Seconds the broker waits for the session a message was handed to to say it took it.
 ACK_TIMEOUT = 10.0

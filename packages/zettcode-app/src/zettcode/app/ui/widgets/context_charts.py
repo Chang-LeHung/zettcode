@@ -97,7 +97,14 @@ def _fitted(width: int, candidates: Sequence[Line]) -> Line:
     return candidates[-1]
 
 
-def window_lines(report: ContextReport, trigger: int | None, width: int) -> list[Line]:
+def window_lines(
+    report: ContextReport,
+    trigger: int | None,
+    width: int,
+    *,
+    cache_hit_rate: float | None = None,
+    cache_read_tokens: int = 0,
+) -> list[Line]:
     """Return the gauge, the mark where compaction starts, and the three numbers under it.
 
     Args:
@@ -149,6 +156,8 @@ def window_lines(report: ContextReport, trigger: int | None, width: int) -> list
         numbers.append(("\u25d0 ", "Until compaction", max(0, limit - used), "mark"))
     numbers.append(("\u25cb ", "Free in window", max(0, report.window - used), "gauge_calm"))
     digits = len(f"{report.window:,}")
+    if cache_hit_rate is not None:
+        digits = max(digits, len(f"{cache_read_tokens:,}"))
     names = max(4, min(17, width - 2 - digits - 2 - SHARE - 1))
     for glyph, label, tokens, colour in numbers:
         lines.append(
@@ -157,6 +166,16 @@ def window_lines(report: ContextReport, trigger: int | None, width: int) -> list
                 (fit(label, names) + " ", "subtle"),
                 (f"{tokens:>{digits},}", "value" if label == "Used" else "text"),
                 (f"  {percent(tokens, report.window):>{SHARE}}", colour if label == "Used" else "subtle"),
+            ]
+        )
+    if cache_hit_rate is not None:
+        hit_text = f"{cache_hit_rate * 100:.1f}%"
+        lines.append(
+            [
+                ("\u25c6 ", "accent"),
+                (fit("Cache hit", names) + " ", "subtle"),
+                (f"{cache_read_tokens:>{digits},}", "text"),
+                (f"  {hit_text:>{SHARE}}", "accent"),
             ]
         )
     return lines
@@ -282,8 +301,15 @@ def note_lines(report: ContextReport, width: int = BAR_MAX) -> list[Line]:
     return [[(row, "muted")] for row in textwrap.wrap(words, max(10, width))]
 
 
-def context_lines(report: ContextReport, trigger: int | None, width: int) -> list[Line]:
+def context_lines(
+    report: ContextReport,
+    trigger: int | None,
+    width: int,
+    *,
+    cache_hit_rate: float | None = None,
+    cache_read_tokens: int = 0,
+) -> list[Line]:
     """Return the whole page body: the window, where the tokens went, and what to make of them."""
-    lines = window_lines(report, trigger, width)
+    lines = window_lines(report, trigger, width, cache_hit_rate=cache_hit_rate, cache_read_tokens=cache_read_tokens)
     lines.extend(([], *makeup_lines(report, width), [], *note_lines(report, width)))
     return lines

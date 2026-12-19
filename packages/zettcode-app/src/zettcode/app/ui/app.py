@@ -1200,6 +1200,8 @@ class ZettCodeApp(
         self._turn_running = True
         self.app.invalidate()
         try:
+            if self.messenger is not None:
+                self.messenger.answering = None
             self._refresh_tasks()
             await self._wait_for_client()
             async with self.client.session.resume_stream(**self._answers()) as run:
@@ -1226,6 +1228,8 @@ class ZettCodeApp(
                 transcript.notice(EMPTY_REPLY)
             self._title_session_later(self.client.session.id)
         finally:
+            if self.messenger is not None:
+                self.messenger.answering = None
             self._close_run()
             if completed:
                 transcript.summarize_changes(self.client.workspace)
@@ -2304,11 +2308,15 @@ class ZettCodeApp(
             primary = self._primary_session_state()
             item = self._drop_session_steering(primary, text) if primary is not None else None
             relayed = self._adopted_relayed(text)
+            if self.messenger is not None:
+                self.messenger.answering = relayed
             return relayed if relayed is not None else (item.text if item is not None and item.command else None)
         index = self._steering_index(text)
         item = self._steering_meta[index][1] if index is not None and index < len(self._steering_meta) else None
         self._drop_steering(text)
         relayed = self._adopted_relayed(text)
+        if self.messenger is not None:
+            self.messenger.answering = relayed
         return relayed if relayed is not None else (item.text if item is not None and item.command else None)
 
     def _steering_interrupted(self, text: str) -> None:
@@ -2367,9 +2375,6 @@ class ZettCodeApp(
             self.projector.begin_turn(prompt, relayed=relayed)
         # Before the request goes out: a plugin that waits for the reader to stop asking cancels that wait here.
         self._tell_plugins(self.agent.plugin_turn_start_handlers)
-        if self.messenger is not None:
-            # What this turn answers decides how many hops an answer sent from it carries.
-            self.messenger.answering = relayed
         session = self.client.session.id
         logger.info(
             "turn.start",
@@ -2391,6 +2396,9 @@ class ZettCodeApp(
             self._title_session_later(session, question=prompt)
         self.app.invalidate()
         try:
+            if self.messenger is not None:
+                # What this turn answers decides how many hops an answer sent from it carries.
+                self.messenger.answering = relayed
             self._refresh_tasks()
             await self._wait_for_client()
             # A turn is a message the reader wrote (text, pictures, and ``@`` references the SDK resolves with the same

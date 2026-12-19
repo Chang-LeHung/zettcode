@@ -96,6 +96,8 @@ class ContextPage(Widget):
         model: str = "",
         trigger: int | None = None,
         compact_percent: float | None = None,
+        cache_hit_rate: float | None = None,
+        cache_read_tokens: int = 0,
         on_apply: Callable[[float], None] | None = None,
         on_cancel: Callable[[], None] | None = None,
     ) -> None:
@@ -125,6 +127,8 @@ class ContextPage(Widget):
         self.trigger = trigger
         self.start_percent = compact_percent
         self.percent = compact_percent
+        self.cache_hit_rate = cache_hit_rate
+        self.cache_read_tokens = cache_read_tokens
         #: Where the knob set off from, when it set off, and whether it is still on its way.
         self._origin = compact_percent
         self._set_off = 0.0
@@ -149,7 +153,13 @@ class ContextPage(Widget):
 
     def lines(self, width: int) -> list[charts.Line]:
         """Return the body at ``width`` columns."""
-        return charts.context_lines(self.report, self._trigger(), width)
+        return charts.context_lines(
+            self.report,
+            self._trigger(),
+            width,
+            cache_hit_rate=self.cache_hit_rate,
+            cache_read_tokens=self.cache_read_tokens,
+        )
 
     def _trigger(self) -> int | None:
         """Return the tokens a request is compacted at: where the knob is now, else the point given."""
