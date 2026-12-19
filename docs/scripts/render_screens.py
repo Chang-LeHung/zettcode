@@ -11,6 +11,10 @@ built from a table of replies, one row for a day of one session, and every total
 rows: the models add up to the sessions, the sessions to the days, and all three to the line at the top. Times are
 written without a time zone so the page shows the same clock on every machine.
 
+The README's usage picture (``usage.svg``) is the exception: it is painted from the hardcoded snapshot of this
+repository's own 30-day ledger in :mod:`usage_snapshot`, so the numbers on the README are real and the picture
+never depends on the machine that builds the guide.
+
 The pictures are checked into ``docs/public/screens`` and a test fails when they no longer match the widgets.
 """
 
@@ -28,6 +32,10 @@ from typing import cast
 from unittest.mock import patch
 
 from render_terminal import preview, preview_plugins, svg
+from usage_snapshot import CAPTURED as USAGE_TODAY
+from usage_snapshot import WINDOW as USAGE_WINDOW
+from usage_snapshot import WORKSPACE as USAGE_WORKSPACE
+from usage_snapshot import snapshot_usage
 
 from zettcode.app.agent.agent import TerminalAgent
 from zettcode.app.plugins.loader import load_terminal_plugins, terminal_plugins
@@ -338,6 +346,21 @@ def usage_canvas(tab: str) -> Canvas:
     )
 
 
+def readme_usage_canvas() -> Canvas:
+    """Paint the README's ``/usage`` picture: the Models tab on the last 30 days of this repository's own ledger.
+
+    The range badge, the tab counts, and every figure come from :mod:`usage_snapshot`; this is a real snapshot of
+    ``~/zettcode``, hardcoded so the docs generator stays offline.
+    """
+    return full_screen(
+        lambda: UsagePage(
+            snapshot_usage(), workspace=USAGE_WORKSPACE, window=USAGE_WINDOW, today=USAGE_TODAY, tab="Models"
+        ),
+        110,
+        29,
+    )
+
+
 def context_canvas(kind: str) -> Canvas:
     """Paint the ``/context`` page for one of the sample situations."""
     report, trigger = context_report(kind)
@@ -442,7 +465,7 @@ def approval_canvas() -> Canvas:
         )
         app.app.push_screen(Screen(bottom_panel(page, rows=APPROVAL_ROWS), name=PAGE_SCREEN, modal=True))
 
-    return preview(open_the_prompt)
+    return preview(open_the_prompt, hero=False)
 
 
 #: The clock ``/resume`` reads its ages from, fixed so the picture says the same thing on every build.
@@ -880,6 +903,11 @@ SCREENS: tuple[tuple[str, Callable[[], Canvas], str], ...] = (
         "usage-calendar",
         lambda: usage_canvas("Calendar"),
         "ZettCode's /usage page on the Calendar tab: a grid of weeks shaded by the tokens spent each day",
+    ),
+    (
+        "usage",
+        readme_usage_canvas,
+        "ZettCode's /usage page on the Models tab for the last 30 days of this repository's own usage ledger",
     ),
     (
         "context",

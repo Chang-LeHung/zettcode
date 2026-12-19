@@ -3,6 +3,9 @@
 Run from the repository root with ``uv run python docs/scripts/render_terminal.py``.
 The generated image is shared by the README and the documentation homepage.
 No model is started, and all session files stay in a temporary directory.
+
+The picture shows the workspace sidebar open with illustrative workspaces and sessions, and the
+header loops the ``ultra`` effort show (with a static mid-show frame for readers who turn motion off).
 """
 
 from __future__ import annotations
@@ -10,22 +13,144 @@ from __future__ import annotations
 import argparse
 import os
 import tempfile
-from collections.abc import Callable
+from collections.abc import Callable, Iterator, Sequence
+from contextlib import contextmanager
 from dataclasses import replace
 from html import escape
 from pathlib import Path
 from unittest.mock import patch
 
+from zett_agent.model import ReasoningEffort
+
 from zettcode.app.agent.agent import TerminalAgent
+from zettcode.app.agent.conversation.shimmer import shimmer_seconds, shimmer_width
+from zettcode.app.agent.workbench import TuiSessionState, WorkbenchState
 from zettcode.app.plugins.loader import load_terminal_plugins, terminal_plugins
 from zettcode.app.ui.app import ZettCodeApp
+from zettcode.app.ui.widgets.pet import FRAME_SECONDS
 from zettcode.config import ModelConfig, ZettCodeConfig
 from zettcode.engine.core import ZettCodeEngine
 from zettcode.engine.plugins.loader import screen_entry_points
+from zettcode.plugin_api.pets import WORKING
 from zettcode.plugin_api.state import ShellContext
 from zettcode.presenters.brand import LOGO_PALETTE, LOGO_PIXELS
 from zettcode.presenters.rows import ShellRows
-from zettcode.tui import DARK, HEADER, Canvas
+from zettcode.tui import DARK, HEADER, SEPARATOR, Canvas
+from zettcode.tui.render import display_width
+from zettcode.tui.render.style import Cell
+
+#: The preview is wide enough for the sidebar and a readable conversation beside it.
+PREVIEW_WIDTH, PREVIEW_HEIGHT = 120, 41
+
+#: Width of the open workspace sidebar, in cells.
+SIDEBAR_WIDTH = 32
+
+#: The fixed clock the illustrative sidebar counts its ages from, and the start of the effort show.
+PREVIEW_CLOCK = 1_800_000_000.0
+
+#: The fixed clock of the resting ``ultra`` breathing label, so the picture is the same on every render.
+BREATHE_CLOCK = 1.0
+
+#: The moment of the ``ultra`` show the static fallback header and the resting preview show.
+STATIC_PROGRESS = 0.32
+
+#: Frames the animated header takes from the start of the show to its resting state, and how long that
+#: resting state is held before the show replays.
+ANIMATION_FRAMES = 72
+ANIMATION_REST_SECONDS = 2.4
+
+#: The model the illustrative conversation runs on.
+PREVIEW_MODEL = "DeepSeek-V4.1-Flash"
+
+#: The colour the preview paints the terminal background and the base for an animated header row.
+PREVIEW_BACKGROUND = "#232a2e"
+
+
+def shimmer_span(app: ZettCodeApp) -> float:
+    """Return how long the ``ultra`` show runs in the preview's open header, in seconds."""
+    model = app.model
+    lead = (display_width(model.name) if model is not None else 0) + len(f" {SEPARATOR} ")
+    reach = max(app.app.width, shimmer_width(lead, len(app.client.efforts), "ultra"))
+    return shimmer_seconds("ultra", reach)
+
+
+def seed_sidebar(app: ZettCodeApp) -> None:
+    """Open the workspace sidebar on illustrative workspaces and sessions.
+
+    The workbench is built in memory instead of read from ``workspaces.json``, and its clock is fixed, so
+    the picture never shows a real path or age and comes out the same on every machine. The sidebar is
+    focused so the selected row and its key hints are visible.
+    """
+    now = PREVIEW_CLOCK
+    home = Path.home() / "projects"
+    api, web, docs = home / "api", home / "web", home / "docs"
+    workbench = WorkbenchState(api, now=now, clock=lambda: now)
+    workbench.sidebar_width = SIDEBAR_WIDTH
+    workbench.ensure_workspace(web, added_at=now - 1_000)
+    workbench.ensure_workspace(docs, added_at=now - 2_000)
+    for session in (
+        TuiSessionState(
+            key="native:active",
+            workspace=api,
+            session_id="active",
+            title="Pagination for /users",
+            effort="ultra",
+            status="idle",
+            last_activity_at=now - 120,
+            pinned=True,
+            is_primary_local=True,
+        ),
+        TuiSessionState(
+            key="native:loader",
+            workspace=api,
+            session_id="loader",
+            title="Refactor the config loader",
+            status="working",
+            last_activity_at=now - 10,
+        ),
+        TuiSessionState(
+            key="native:parser",
+            workspace=api,
+            session_id="parser",
+            title="Fix the parser crash",
+            status="idle",
+            last_activity_at=now - 3 * 3600,
+        ),
+        TuiSessionState(
+            key="ext:codex:draft",
+            workspace=web,
+            runtime_kind="external",
+            harness_id="codex",
+            session_id="draft",
+            title="Add the pricing page",
+            status="idle",
+            last_activity_at=now - 25 * 60,
+        ),
+        TuiSessionState(
+            key="native:web",
+            workspace=web,
+            session_id="web",
+            title="Fix the navbar layout",
+            status="idle",
+            last_activity_at=now - 2 * 86400,
+        ),
+        TuiSessionState(
+            key="native:docs",
+            workspace=docs,
+            session_id="docs",
+            title="Rewrite the getting-started guide",
+            status="idle",
+            last_activity_at=now - 5 * 86400,
+        ),
+    ):
+        workbench.add_session(session)
+    workbench.activate_session("native:active")
+    app._workbench = workbench
+    app._primary_session_key = None
+    app._session_title = "Pagination for /users"
+    sidebar = app._ensure_sidebar()
+    app._sidebar_visible = True
+    app.app.focus(sidebar)
 
 
 class PreviewRows(ShellRows):
@@ -58,12 +183,19 @@ def api_users_body() -> str:
     )
 
 
-def preview(dress: Callable[[ZettCodeApp], None] | None = None) -> Canvas:
-    """Paint one sample conversation without a terminal, network, or user store.
+@contextmanager
+def preview_app(
+    dress: Callable[[ZettCodeApp], None] | None = None, *, hero: bool = True
+) -> Iterator[tuple[ZettCodeApp, list[float]]]:
+    """Yield an offline shell after the scripted conversation, and the clock its effort show reads.
 
-    Args:
-        dress: Called with the shell once the conversation is scripted and before it is painted, for a picture
-            that shows the same conversation with something open over it — the approval prompt, say.
+    With ``hero=True`` the shell is the 120-column README/homepage illustration: the workspace sidebar is open
+    and the ``ultra`` effort show is playing. With ``hero=False`` it is the resting 100-column conversation
+    other pictures overlay (the approval prompt), with no sidebar and no effort animation.
+
+    The working directory is restored and the temporary session files are removed when the context exits,
+    even if painting fails. ``now[0]`` is the value the effort animation reads as ``monotonic()``; callers
+    set it to choose which instant of the ``ultra`` show is painted.
     """
     previous = Path.cwd()
     runtime: ZettCodeEngine | None = None
@@ -73,7 +205,8 @@ def preview(dress: Callable[[ZettCodeApp], None] | None = None) -> Canvas:
             config = ZettCodeConfig(
                 workspace=workspace,
                 store=workspace / "sessions",
-                models=(ModelConfig(model="example-model", display_model="Your model", token="example-token"),),
+                models=(ModelConfig(model="deepseek-flash", display_model=PREVIEW_MODEL, token="example-token"),),
+                reasoning_effort=ReasoningEffort.ULTRA if hero else ReasoningEffort.MEDIUM,
                 # The picture shows the companion: it is off in a real start, and the penguin is the one the README wears.
                 pet="penguin",
                 statusline_hidden=(),
@@ -84,7 +217,9 @@ def preview(dress: Callable[[ZettCodeApp], None] | None = None) -> Canvas:
             runtime.plugins = load_terminal_plugins(
                 config, builtins=preview_plugins(), entry_points=screen_entry_points()
             )
-            app = ZettCodeApp(TerminalAgent(runtime), theme=replace(DARK, background="#232a2e"))
+            now = [PREVIEW_CLOCK, BREATHE_CLOCK]
+            app = ZettCodeApp(TerminalAgent(runtime), theme=replace(DARK, background=PREVIEW_BACKGROUND))
+            app.app.clock = lambda: now[1]
             clock = [0.0]
             app.transcript.clock = lambda: clock[0]
             transcript = app.transcript
@@ -102,8 +237,7 @@ def preview(dress: Callable[[ZettCodeApp], None] | None = None) -> Canvas:
                         "file_path": "src/api/users.py",
                         "old_string": '@router.get("/users")',
                         "new_string": (
-                            '@router.get("/users")\n'
-                            "async def list_users(limit: int = Query(20, le=100), offset: int = 0):"
+                            '@router.get("/users")\nasync def list_users(limit=Query(20, le=100), offset=0):'
                         ),
                     },
                     "",
@@ -119,20 +253,43 @@ def preview(dress: Callable[[ZettCodeApp], None] | None = None) -> Canvas:
                 "All six tests pass, including the new pagination checks."
             )
             transcript.settle_wait("Processed for 12s · 09:41")
-            app._session_title = "Pagination for /users"
-            app.app.resize(100, 41)
+            if hero:
+                app.app.resize(PREVIEW_WIDTH, PREVIEW_HEIGHT)
+            else:
+                app.app.resize(100, 41)
+                app._session_title = "Pagination for /users"
             app.app.mount()
+            if hero:
+                seed_sidebar(app)
+                app._effort_animation = ("high", "ultra", PREVIEW_CLOCK)
             if dress is not None:
                 dress(app)
-                app.app.request_layout()
+            app.app.request_layout()
             # The checked-in preview shows the Mac shortcut, regardless of the host that renders it.
-            with patch("zettcode.presenters.labels.OPTION", "option"):
-                return app.app.render()
+            with (
+                patch("zettcode.app.ui.app.monotonic", lambda: now[0]),
+                patch("zettcode.presenters.labels.OPTION", "option"),
+            ):
+                yield app, now
         finally:
             os.chdir(previous)
             if runtime is not None:
                 # The session's lock file is open until it is released, and Windows will not delete an open file.
                 runtime.session_locks.release()
+
+
+def preview(dress: Callable[[ZettCodeApp], None] | None = None, *, hero: bool = True) -> Canvas:
+    """Paint one sample conversation without a terminal, network, or user store.
+
+    Args:
+        dress: Called with the shell once the conversation is scripted and before it is painted, for a picture
+            that shows the same conversation with something open over it — the approval prompt, say.
+        hero: Whether to paint the README/homepage illustration (sidebar open, ``ultra`` show mid-frame) rather
+            than the resting conversation a picture is overlaid on.
+    """
+    with preview_app(dress, hero=hero) as (app, now):
+        now[0] = PREVIEW_CLOCK + (STATIC_PROGRESS * shimmer_span(app) if hero else 0.0)
+        return app.app.render()
 
 
 #: What a screen reader announces for the home page's picture; the other pictures name themselves.
@@ -157,52 +314,210 @@ BLOCKS = {
 #: Shade characters drawn as a whole cell at this much of the foreground; the empty track of a bar is the lightest.
 SHADES = {"░": 0.25, "▒": 0.5, "▓": 0.75}
 
+#: The size of one terminal cell in SVG units.
+CELL_WIDTH, CELL_HEIGHT = 10, 20
+
+
+def _append_cell(parts: list[str], cell: Cell, column: int, row_index: int) -> None:
+    """Append the SVG elements one terminal cell paints, at its place in the grid."""
+    if cell.continuation:
+        return
+    offset_x, offset_y = column * CELL_WIDTH, row_index * CELL_HEIGHT
+    style = cell.style
+    if style.background and style.background != PREVIEW_BACKGROUND:
+        parts.append(
+            f'<rect x="{offset_x}" y="{offset_y}" width="{CELL_WIDTH}" height="{CELL_HEIGHT}" '
+            f'fill="{style.background}"/>'
+        )
+    if not cell.character.strip():
+        return
+    block = BLOCKS.get(cell.character)
+    if block is not None:
+        left, top, block_width, block_height = block
+        parts.append(
+            f'<rect x="{offset_x + left:g}" y="{offset_y + top}" width="{block_width:g}" '
+            f'height="{block_height}" fill="{style.foreground or DARK.text}"/>'
+        )
+        return
+    shade = SHADES.get(cell.character)
+    if shade is not None:
+        # A shade is the foreground over the background at a fixed strength, so it reads the same
+        # in every font instead of as whatever dither the font's glyph happens to draw.
+        parts.append(
+            f'<rect x="{offset_x}" y="{offset_y}" width="{CELL_WIDTH}" height="{CELL_HEIGHT}" '
+            f'fill="{style.foreground or DARK.text}" fill-opacity="{shade}"/>'
+        )
+        return
+    weight = ' font-weight="700"' if style.bold else ""
+    italic = ' font-style="italic"' if style.italic else ""
+    parts.append(
+        f'<text x="{offset_x}" y="{offset_y + 16}" fill="{style.foreground or DARK.text}"{weight}{italic}>'
+        f"{escape(cell.character)}</text>"
+    )
+
 
 def svg(canvas: Canvas, title: str = DEFAULT_TITLE) -> str:
     """Serialize cell colours and glyphs without ANSI or external font assets."""
-    cell_width, cell_height = 10, 20
-    width, height = canvas.width * cell_width, canvas.height * cell_height
+    width, height = canvas.width * CELL_WIDTH, canvas.height * CELL_HEIGHT
     parts = [
         f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" role="img" '
         'shape-rendering="crispEdges">',
         f"<title>{escape(title)}</title>",
-        f'<rect width="{width}" height="{height}" fill="#232a2e"/>',
+        f'<rect width="{width}" height="{height}" fill="{PREVIEW_BACKGROUND}"/>',
         '<g font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" font-size="16" xml:space="preserve">',
     ]
     for row_index, row in enumerate(canvas.cells):
         for column, cell in enumerate(row):
-            if cell.continuation:
-                continue
-            offset_x, offset_y = column * cell_width, row_index * cell_height
-            style = cell.style
-            if style.background and style.background != "#232a2e":
-                parts.append(f'<rect x="{offset_x}" y="{offset_y}" width="10" height="20" fill="{style.background}"/>')
-            if cell.character.strip():
-                block = BLOCKS.get(cell.character)
-                if block is not None:
-                    left, top, block_width, block_height = block
-                    parts.append(
-                        f'<rect x="{offset_x + left:g}" y="{offset_y + top}" width="{block_width:g}" '
-                        f'height="{block_height}" fill="{style.foreground or DARK.text}"/>'
-                    )
-                    continue
-                shade = SHADES.get(cell.character)
-                if shade is not None:
-                    # A shade is the foreground over the background at a fixed strength, so it reads the same
-                    # in every font instead of as whatever dither the font's glyph happens to draw.
-                    parts.append(
-                        f'<rect x="{offset_x}" y="{offset_y}" width="10" height="20" '
-                        f'fill="{style.foreground or DARK.text}" fill-opacity="{shade}"/>'
-                    )
-                    continue
-                weight = ' font-weight="700"' if style.bold else ""
-                italic = ' font-style="italic"' if style.italic else ""
-                parts.append(
-                    f'<text x="{offset_x}" y="{offset_y + 16}" fill="{style.foreground or DARK.text}"{weight}{italic}>'
-                    f"{escape(cell.character)}</text>"
-                )
+            _append_cell(parts, cell, column, row_index)
     parts.extend(("</g>", "</svg>"))
     return "\n".join(parts) + "\n"
+
+
+def _region_svg(canvas: Canvas, x: int, y: int, width: int, height: int) -> str:
+    """Return a rectangle of cells as SVG, over an opaque copy of its background so it covers what is beneath."""
+    parts = [
+        f'<rect x="{x * CELL_WIDTH}" y="{y * CELL_HEIGHT}" width="{width * CELL_WIDTH}" '
+        f'height="{height * CELL_HEIGHT}" fill="{PREVIEW_BACKGROUND}"/>'
+    ]
+    for row_index in range(y, y + height):
+        for column in range(x, x + width):
+            _append_cell(parts, canvas.cells[row_index][column], column, row_index)
+    return "\n".join(parts)
+
+
+def animated_svg(
+    static: Canvas,
+    frames: Sequence[Canvas],
+    rest: Canvas,
+    *,
+    seconds: float,
+    hold: float,
+    pet_frames: Sequence[Canvas] = (),
+    pet_region: tuple[int, int, int, int] | None = None,
+    pet_cycle: float = 0.0,
+    title: str = DEFAULT_TITLE,
+) -> str:
+    """Serialize the preview with its header cycling through the ``ultra`` show and its penguin flapping.
+
+    Only the animated regions are rebuilt per frame: every header frame paints the header row opaquely,
+    and every pet frame paints the pet's rectangle. A static frame sits underneath so a reader who turns
+    motion off (or whose viewer does not run CSS animation) still sees the finished picture. Each header
+    frame is shown for an equal slice of ``seconds`` through one shared step-end animation whose start is
+    the group's ``animation-delay``; after the show, ``rest`` holds for ``hold`` seconds. The pet loops
+    independently at ``pet_cycle``.
+    """
+    if not frames:
+        raise ValueError("an animated header needs at least one frame")
+    if pet_frames and (pet_region is None or pet_cycle <= 0):
+        raise ValueError("animated pet frames need their rectangle and a positive cycle")
+    for canvas in (*frames, rest, static, *pet_frames):
+        if (canvas.width, canvas.height) != (static.width, static.height):
+            raise ValueError("every frame must have the preview's size")
+    width, height = static.width * CELL_WIDTH, static.height * CELL_HEIGHT
+    duration = seconds + hold
+    step = seconds / len(frames)
+    show_pct = step / duration * 100.0
+    rest_pct = seconds / duration * 100.0
+    styles = [
+        "<style>",
+        ".zc-animated > g { opacity: 0; }",
+        f"@keyframes zc-show {{ 0% {{ opacity: 1; }} {show_pct:.4f}% {{ opacity: 0; }} 100% {{ opacity: 0; }} }}",
+        f"@keyframes zc-rest {{ 0% {{ opacity: 0; }} {rest_pct:.4f}% {{ opacity: 1; }} 100% {{ opacity: 1; }} }}",
+        f".zc-show {{ animation-name: zc-show; animation-duration: {duration:.4f}s; "
+        "animation-timing-function: step-end; animation-iteration-count: infinite; }",
+        f".zc-rest {{ animation-name: zc-rest; animation-duration: {duration:.4f}s; "
+        "animation-timing-function: step-end; animation-iteration-count: infinite; }",
+    ]
+    if pet_frames:
+        pet_step = pet_cycle / len(pet_frames)
+        pet_pct = pet_step / pet_cycle * 100.0
+        styles.extend(
+            [
+                f"@keyframes zc-pet {{ 0% {{ opacity: 1; }} {pet_pct:.4f}% {{ opacity: 0; }} 100% {{ opacity: 0; }} }}",
+                f".zc-pet {{ animation-name: zc-pet; animation-duration: {pet_cycle:.4f}s; "
+                "animation-timing-function: step-end; animation-iteration-count: infinite; }",
+            ]
+        )
+    reduced = ".zc-show, .zc-rest, .zc-pet" if pet_frames else ".zc-show, .zc-rest"
+    styles.append(f"@media (prefers-reduced-motion: reduce) {{ {reduced} {{ animation: none; }} }}")
+    styles.append("</style>")
+    parts = [
+        f'<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {width} {height}" role="img" '
+        'shape-rendering="crispEdges">',
+        f"<title>{escape(title)}</title>",
+        *styles,
+        f'<rect width="{width}" height="{height}" fill="{PREVIEW_BACKGROUND}"/>',
+        '<g font-family="SFMono-Regular,Consolas,Liberation Mono,monospace" font-size="16" xml:space="preserve">',
+    ]
+    for row_index in range(1, static.height):
+        for column, cell in enumerate(static.cells[row_index]):
+            _append_cell(parts, cell, column, row_index)
+    parts.extend(
+        (
+            '<g class="zc-static">',
+            _region_svg(static, 0, 0, static.width, 1),
+            "</g>",
+            '<g class="zc-animated">',
+        )
+    )
+    for index, frame in enumerate(frames):
+        delay = index * step
+        parts.append(
+            f'<g class="zc-show" style="animation-delay:{delay:.4f}s">\n'
+            f"{_region_svg(frame, 0, 0, static.width, 1)}\n</g>"
+        )
+    parts.append(f'<g class="zc-rest">\n{_region_svg(rest, 0, 0, static.width, 1)}\n</g>')
+    parts.append("</g>")
+    if pet_frames and pet_region is not None:
+        x, y, w, h = pet_region
+        parts.append('<g class="zc-animated">')
+        for index, frame in enumerate(pet_frames):
+            delay = index * pet_step
+            parts.append(
+                f'<g class="zc-pet" style="animation-delay:{delay:.4f}s">\n{_region_svg(frame, x, y, w, h)}\n</g>'
+            )
+        parts.append("</g>")
+    parts.extend(("</g>", "</svg>"))
+    return "\n".join(parts) + "\n"
+
+
+def terminal_svg(title: str = DEFAULT_TITLE) -> str:
+    """Return the README and homepage preview, with the ``ultra`` show and the flapping penguin animated."""
+    with preview_app() as (app, now):
+        seconds = shimmer_span(app)
+        frame_count = app.pet.pet.frames(WORKING)
+        pet_cycle = FRAME_SECONDS * frame_count
+        # The illustrative companion is drawn in its working mood so its awake and flapping poses animate; the
+        # shell's own status stays ready because the conversation shown has already finished.
+        app.pet._busy = lambda: True
+        now[1] = FRAME_SECONDS if frame_count > 1 else 0.0
+        frames: list[Canvas] = []
+        for index in range(ANIMATION_FRAMES):
+            now[0] = PREVIEW_CLOCK + seconds * index / ANIMATION_FRAMES
+            frames.append(app.app.render())
+        now[0] = PREVIEW_CLOCK + seconds + 1.0
+        rest = app.app.render()
+        static = frames[min(len(frames) - 1, round(STATIC_PROGRESS * len(frames)))]
+        pet_frames: list[Canvas] = []
+        pet_region: tuple[int, int, int, int] | None = None
+        rect = app.pet.rect
+        if not rect.empty:
+            pet_region = (rect.x, rect.y, rect.width, rect.height)
+            now[0] = PREVIEW_CLOCK + STATIC_PROGRESS * seconds
+            for index in range(frame_count):
+                now[1] = FRAME_SECONDS * index
+                pet_frames.append(app.app.render())
+        return animated_svg(
+            static,
+            frames,
+            rest,
+            seconds=seconds,
+            hold=ANIMATION_REST_SECONDS,
+            pet_frames=pet_frames,
+            pet_region=pet_region,
+            pet_cycle=pet_cycle,
+            title=title,
+        )
 
 
 def logo_svg() -> str:
@@ -242,8 +557,7 @@ def main() -> None:
     parser.add_argument("--output", type=Path, default=Path("docs/public/terminal.svg"))
     parser.add_argument("--logo-output", type=Path, help="also regenerate the optional pixel-art logo")
     args = parser.parse_args()
-    canvas = preview()
-    args.output.write_text(svg(canvas), encoding="utf-8")
+    args.output.write_text(terminal_svg(), encoding="utf-8")
     if args.logo_output is not None:
         args.logo_output.write_text(logo_svg(), encoding="utf-8")
 
