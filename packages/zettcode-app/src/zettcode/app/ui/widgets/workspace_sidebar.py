@@ -128,7 +128,7 @@ def _rollup_spans(
 
 
 class WorkspaceSidebar(Widget):
-    """Two-level workspace and session tree with anti-jitter focus freeze."""
+    """Two-level workspace and session tree that holds the focused or hovered row in place."""
 
     def __init__(
         self,
@@ -218,7 +218,7 @@ class WorkspaceSidebar(Widget):
         return True
 
     def clear_hover(self, host: Host) -> None:
-        """Clear hover state and unfreeze sorting when the pointer leaves the sidebar."""
+        """Clear hover state and release the hovered row's anchor when the pointer leaves the sidebar."""
         if self._hovered:
             self._hovered = False
             self._pointer = None
@@ -226,7 +226,7 @@ class WorkspaceSidebar(Widget):
             host.invalidate()
 
     def clear_interaction_state(self) -> None:
-        """Release hover/focus freeze when the sidebar is hidden or collapsed by resize."""
+        """Release hover/focus anchoring when the sidebar is hidden or collapsed by resize."""
         self._hovered = False
         self._focused = False
         self._pointer = None
@@ -277,17 +277,62 @@ class WorkspaceSidebar(Widget):
         elif index >= self._scroll_top + height:
             self._scroll_top = index - height + 1
 
-    def _sync_freeze(self) -> None:
-        self.workbench.set_sort_frozen(self._focused or self._hovered)
+    def _row_under_pointer(self) -> SidebarRow | None:
+        """Return the list row under the pointer, if it is over one."""
+        pointer = self._pointer
+        if pointer is None or self.rect.empty:
+            return None
+        x, y = pointer
+        if not self.rect.contains(x, y):
+            return None
+        if self._scrollbar_visible and x >= self.rect.right - _SCROLLBAR_COLS:
+            return None
+        list_y, list_height = self._list_bounds()
+        rel = y - list_y
+        if rel < 0 or rel >= list_height:
+            return None
+        rows = self.build_rows()
+        idx = self._scroll_top + rel
+        if 0 <= idx < len(rows):
+            return rows[idx]
+        return None
+
+    def _hover_row(self) -> SidebarRow | None:
+        """Return the hovered row when it names a workspace; the add row has no anchor of its own."""
+        row = self._row_under_pointer()
+        return row if row is not None and row.workspace is not None else None
+
+    def _sync_freeze(self, *, prefer_hover: bool = False) -> None:
+        """Anchor the row the reader is on; the rest of the sidebar keeps sorting live around it.
+
+        Only a workspace header or a session row is anchored: a ``more``/``less`` row holds its workspace
+        header, and the add row falls back to the focused selection (or releases the anchor when nothing is
+        selected).
+        """
+        target: SidebarRow | None = None
+        if prefer_hover and self._hovered:
+            target = self._hover_row()
+        if target is None and self._focused:
+            rows = self.build_rows()
+            if rows:
+                selected = rows[self._selected_index(rows)]
+                if selected.workspace is not None:
+                    target = selected
+        if target is None and self._hovered:
+            target = self._hover_row()
+        if target is None or target.workspace is None:
+            self.workbench.clear_sort_anchor()
+            return
+        self.workbench.set_sort_anchor(target.workspace, target.session_key if target.kind == "session" else None)
 
     def on_focus(self) -> None:
         self._focused = True
         self._follow_selection = True
-        self._sync_freeze()
         rows = self.build_rows()
         if rows:
             idx = self._selected_index(rows)
             self._selected = rows[idx].identity
+        self._sync_freeze()
         self.invalidate()
 
     def on_blur(self) -> None:
@@ -941,7 +986,10 @@ class WorkspaceSidebar(Widget):
         if isinstance(event, MouseEvent):
             return self._handle_mouse(event, host)
         if isinstance(event, (KeyEvent, TextEvent)):
-            return self._handle_key(event, host)
+            handled = self._handle_key(event, host)
+            if handled:
+                self._sync_freeze()
+            return handled
         return False
 
     def _handle_mouse(self, event: MouseEvent, host: Host) -> bool:
@@ -960,14 +1008,15 @@ class WorkspaceSidebar(Widget):
                 self._pointer = pointer
                 if self._hovered != inside:
                     self._hovered = inside
-                    self._sync_freeze()
-                host.invalidate()
+                    host.invalidate()
+                self._sync_freeze(prefer_hover=True)
         if self._scrollbar_grab is not None:
             if event.action is MouseAction.UP or (event.action is MouseAction.MOVE and event.button == 3):
                 self._scrollbar_grab = None
                 return True
             if event.action is MouseAction.MOVE:
                 self._scroll_to_thumb(event.y - list_y - self._scrollbar_grab, list_height, len(self.build_rows()))
+                self._sync_freeze(prefer_hover=True)
                 host.invalidate()
                 return True
         if event.action is MouseAction.MOVE:
@@ -978,6 +1027,7 @@ class WorkspaceSidebar(Widget):
             if list_height > 0:
                 self._follow_selection = False
                 self._scroll_top = max(0, self._scroll_top - 2)
+                self._sync_freeze(prefer_hover=True)
                 host.invalidate()
             return True
         if event.action is MouseAction.SCROLL_DOWN:
@@ -985,6 +1035,7 @@ class WorkspaceSidebar(Widget):
                 rows = self.build_rows()
                 self._follow_selection = False
                 self._scroll_top = min(max(0, len(rows) - list_height), self._scroll_top + 2)
+                self._sync_freeze(prefer_hover=True)
                 host.invalidate()
             return True
         if event.action is MouseAction.DOWN and event.button in (0, 1):
@@ -1008,6 +1059,7 @@ class WorkspaceSidebar(Widget):
                         self._scrollbar_grab = rel_y - thumb_top
                     else:
                         self._scroll_to_thumb(rel_y - size // 2, list_height, total)
+                        self._sync_freeze(prefer_hover=True)
                 host.invalidate()
                 return True
             if (box := self._new_hitboxes.get(event.y)) is not None:
@@ -1023,6 +1075,7 @@ class WorkspaceSidebar(Widget):
                 self._follow_selection = True
                 if row.kind != "session":
                     host.focus(self)
+                self._sync_freeze()
                 self._trigger_row(row)
                 host.invalidate()
                 return True

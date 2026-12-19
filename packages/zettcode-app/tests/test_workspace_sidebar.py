@@ -393,6 +393,407 @@ def test_sidebar_keyboard_navigation_and_sort_freeze(tmp_path: Path, monkeypatch
     assert actions[-1] == ("activate", "sb-1")
 
 
+def test_sidebar_anchor_holds_selected_and_hovered_rows_while_the_rest_sorts_live(tmp_path: Path):
+    now = 10_000_000.0
+
+    def _scored(key: str, ws: Path, *, activity: float) -> TuiSessionState:
+        session = TuiSessionState(key, ws, status="idle", last_activity_at=activity)
+        session.transcript.user_message("work")
+        return session
+
+    repo_a = (tmp_path / "alpha").resolve()
+    repo_b = (tmp_path / "beta").resolve()
+    repo_c = (tmp_path / "gamma").resolve()
+    wb = WorkbenchState(repo_a, now=1.0, clock=lambda: now)
+    wb.ensure_workspace(repo_b, added_at=2.0)
+    wb.ensure_workspace(repo_c, added_at=3.0)
+    wb.add_session(TuiSessionState("b-active", repo_b, status="idle", last_activity_at=now - 1000.0))
+    wb.add_session(TuiSessionState("b-older", repo_b, status="idle", last_activity_at=now - 2000.0))
+    wb.activate_session("b-active")
+    # With no real activity yet, added_at decides: the selected workspace (beta) sits in the middle.
+    assert wb.ordered_workspaces() == [repo_c, repo_b, repo_a]
+
+    widget = WorkspaceSidebar(
+        wb,
+        on_activate=lambda _k: None,
+        on_new_session=lambda _ws: None,
+        on_toggle_collapse=lambda ws: setattr(wb.workspaces[ws], "collapsed", not wb.workspaces[ws].collapsed),
+        on_toggle_show_all=lambda ws: wb.expand_workspace_history(ws),
+        on_collapse_history=lambda ws: wb.collapse_workspace_history(ws),
+        on_toggle_pin_workspace=lambda _ws: None,
+        on_toggle_pin_session=lambda _k: None,
+        on_close_session=lambda _k: None,
+        on_add_workspace=lambda: None,
+        on_leave=lambda: None,
+    )
+    h = Harness(widget, width=32, height=14)
+    h.focus(widget)
+    assert wb.sort_frozen is True
+
+    # The selected row's block keeps its place (second) while alpha and gamma re-sort live around it.
+    wb.add_session(_scored("a-new", repo_a, activity=now))
+    assert wb.ordered_workspaces() == [repo_a, repo_b, repo_c]
+
+    # A newer session in beta lands below the anchored selected session instead of pushing it down.
+    wb.add_session(_scored("b-new", repo_b, activity=now + 5.0))
+    assert [s.key for s in wb.visible_sessions(repo_b)[0]] == ["b-active", "b-new", "b-older"]
+
+    # Moving the highlight re-anchors the new selection (b-new, second session) where it is shown.
+    h.press("down")
+    assert widget._selected == ("session", repo_b, "b-new")
+    wb.add_session(_scored("b-brand", repo_b, activity=now + 10.0))
+    assert [s.key for s in wb.visible_sessions(repo_b)[0]] == ["b-brand", "b-new", "b-active", "b-older"]
+
+    # Blur releases the anchor: the whole sidebar sorts live again (beta is now the busiest).
+    h.focus(None)
+    assert wb.sort_frozen is False
+    assert wb.ordered_workspaces() == [repo_b, repo_a, repo_c]
+
+    # Hovering a row anchors that row instead: alpha's workspace header is row 5 of the list (below beta's
+    # four sessions), i.e. y = 6 with the one-row sidebar header.
+    h.mouse_move(3, 6)
+    assert widget._hovered is True
+    assert widget.build_rows()[5].identity == ("workspace", repo_a, None)
+    assert wb.sort_frozen is True
+
+    # Gamma's new activity overtakes alpha's live score, but the hovered alpha row stays at its place.
+    wb.add_session(_scored("c-new", repo_c, activity=now))
+    assert wb.ordered_workspaces() == [repo_b, repo_a, repo_c]
+    assert widget.build_rows()[5].identity == ("workspace", repo_a, None)
+
+    # Moving the pointer onto the header (over no row) releases the anchor and alpha falls behind gamma.
+    h.mouse_move(3, 0)
+    assert wb.sort_frozen is False
+    assert wb.ordered_workspaces() == [repo_b, repo_c, repo_a]
+
+
+def test_hovering_the_add_row_keeps_the_focused_selection_anchored(tmp_path: Path):
+    now = 10_000_000.0
+    repo_a = (tmp_path / "alpha").resolve()
+    repo_b = (tmp_path / "beta").resolve()
+    wb = WorkbenchState(repo_a, now=2.0, clock=lambda: now)
+    wb.ensure_workspace(repo_b, added_at=1.0)
+    wb.add_session(TuiSessionState("a-active", repo_a, status="idle", last_activity_at=now - 1000.0))
+    wb.activate_session("a-active")
+    assert wb.ordered_workspaces() == [repo_a, repo_b]
+
+    widget = WorkspaceSidebar(
+        wb,
+        on_activate=lambda _k: None,
+        on_new_session=lambda _ws: None,
+        on_toggle_collapse=lambda _ws: None,
+        on_toggle_show_all=lambda _ws: None,
+        on_collapse_history=lambda _ws: None,
+        on_toggle_pin_workspace=lambda _ws: None,
+        on_toggle_pin_session=lambda _k: None,
+        on_close_session=lambda _k: None,
+        on_add_workspace=lambda: None,
+        on_leave=lambda: None,
+    )
+    h = Harness(widget, width=32, height=14)
+    h.focus(widget)
+    assert widget._selected == ("session", repo_a, "a-active")
+    assert wb.sort_frozen is True
+
+    rows = widget.build_rows()
+    add_index = next(idx for idx, row in enumerate(rows) if row.kind == "add")
+    h.mouse_move(3, add_index + 1)
+    assert widget._hovered is True and widget._row_under_pointer() is not None
+    assert widget._row_under_pointer().kind == "add"
+    # The add row cannot be anchored itself, so the focused selection stays held instead of releasing.
+    assert wb.sort_frozen is True
+
+    hot = TuiSessionState("b-hot", repo_b, status="idle", last_activity_at=now)
+    hot.transcript.user_message("work")
+    wb.add_session(hot)
+    assert wb.ordered_workspaces() == [repo_a, repo_b]
+
+
+def test_sidebar_click_and_scroll_reanchor_the_row_under_the_pointer(tmp_path: Path):
+    now = 10_000_000.0
+    repo = (tmp_path / "repo").resolve()
+    wb = WorkbenchState(repo, now=1.0, clock=lambda: now)
+    for idx in range(8):
+        wb.add_session(TuiSessionState(f"s{idx}", repo, status="idle", last_activity_at=now - idx * 100.0))
+
+    widget = WorkspaceSidebar(
+        wb,
+        on_activate=lambda _k: None,
+        on_new_session=lambda _ws: None,
+        on_toggle_collapse=lambda _ws: None,
+        on_toggle_show_all=lambda _ws: None,
+        on_collapse_history=lambda _ws: None,
+        on_toggle_pin_workspace=lambda _ws: None,
+        on_toggle_pin_session=lambda _k: None,
+        on_close_session=lambda _k: None,
+        on_add_workspace=lambda: None,
+        on_leave=lambda: None,
+    )
+    h = Harness(widget, width=32, height=8)
+    h.focus(widget)
+    assert wb.sort_frozen is True
+
+    # Hovering the first session row and wheeling down moves the pointer onto s2; that row is re-anchored.
+    h.mouse_move(3, 2)
+    hovered = widget._row_under_pointer()
+    assert hovered is not None and hovered.session_key == "s0"
+    h.dispatch(MouseEvent(x=3, y=2, action=MouseAction.SCROLL_DOWN, button=0))
+    scrolled = widget._row_under_pointer()
+    assert scrolled is not None and scrolled.session_key == "s2"
+    wb.add_session(TuiSessionState("s-new", repo, status="idle", last_activity_at=now + 10.0))
+    assert [s.key for s in wb.visible_sessions(repo)[0]][:5] == ["s-new", "s0", "s2", "s1", "s3"]
+
+    # Clicking the row at y = 4 selects and anchors it (s3), even though the other rows reordered around s2.
+    h.dispatch(MouseEvent(x=3, y=4, action=MouseAction.DOWN, button=0))
+    h.dispatch(MouseEvent(x=3, y=4, action=MouseAction.UP, button=0))
+    assert widget._selected == ("session", repo, "s3")
+    wb.add_session(TuiSessionState("s-newest", repo, status="idle", last_activity_at=now + 20.0))
+    assert [s.key for s in wb.visible_sessions(repo)[0]][:6] == ["s-newest", "s-new", "s0", "s1", "s3", "s2"]
+
+
+async def test_sidebar_open_before_discovery_freezes_the_discovered_order(tmp_path: Path, monkeypatch):
+    import threading
+
+    from zettcode.app.agent.workbench import DiscoveredSession, native_session_key, save_workbench_prefs
+
+    later_added = (tmp_path / "later-added").resolve()
+    later_added.mkdir()
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    primary = app.client.workspace.expanduser().resolve()
+    seed = WorkbenchState(primary, now=1.0)
+    seed.ensure_workspace(later_added, added_at=500.0)
+    save_workbench_prefs(seed, app._workspaces_file)
+    app.app.resize(120, 30)
+
+    gate = threading.Event()
+    now = time.time()
+    discovered = [
+        DiscoveredSession(
+            key=native_session_key("disc-1"),
+            session_id="disc-1",
+            workspace=primary,
+            runtime_kind="native",
+            title="Recent work",
+            harness_id=None,
+            model=None,
+            effort=None,
+            updated_at=now,
+        )
+    ]
+
+    def slow_discovery(**_):
+        gate.wait(timeout=5.0)
+        return list(discovered)
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", slow_discovery)
+
+    # Open the sidebar while the disk scan is still in flight: focus requests the anchor, but it stays
+    # inactive (and is not reported frozen) until the discovered scores arrive.
+    app.app.dispatch(KeyEvent(key="s", alt=True))
+    wb = app._workbench
+    await asyncio.sleep(0.02)
+    assert wb is not None and app._sidebar is not None
+    assert wb.sort_frozen is False and wb.discovery_pending is True
+    assert wb.ordered_workspaces() == [later_added, primary]
+
+    # The merge snapshots the order with the discovered activity, while the sidebar still holds focus.
+    gate.set()
+    for _ in range(200):
+        if wb.discovered:
+            break
+        await asyncio.sleep(0.01)
+    assert wb.discovered is True and wb.sort_frozen is True
+    assert wb.ordered_workspaces() == [primary, later_added]
+
+    # Frozen from discovery on: newer activity in the other workspace does not jump under the cursor.
+    for key in ("s2", "s3"):
+        wb.add_session(TuiSessionState(key, later_added, session_id=key, status="unloaded", last_activity_at=now))
+    assert wb.ordered_workspaces() == [primary, later_added]
+
+    # Blurring unfreezes and applies the pending re-sort (6 vs 3).
+    app.app.dispatch(KeyEvent(key="escape"))
+    assert wb.sort_frozen is False
+    assert wb.ordered_workspaces() == [later_added, primary]
+    await app._stop_workbench()
+
+
+async def test_sidebar_freeze_settles_when_discovery_scan_fails(tmp_path: Path, monkeypatch):
+    def failing_discovery(**_):
+        raise OSError("store unavailable")
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", failing_discovery)
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    primary = app.client.workspace.expanduser().resolve()
+
+    app.app.dispatch(KeyEvent(key="s", alt=True))
+    wb = app._workbench
+    assert wb is not None and wb.discovery_pending is True and wb.sort_frozen is False
+    for _ in range(200):
+        if not wb.discovery_pending:
+            break
+        await asyncio.sleep(0.01)
+    assert wb.discovery_pending is False and wb.discovered is True and wb.sort_frozen is True
+
+    # The failed scan still settles the anchor: a later-added workspace does not jump under the cursor.
+    other = tmp_path / "other"
+    wb.ensure_workspace(other, added_at=time.time() + 100.0)
+    assert wb.ordered_workspaces()[0] == primary
+    await app._stop_workbench()
+
+
+async def test_sidebar_discovery_settles_pending_when_the_merge_raises(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    primary = app.client.workspace.expanduser().resolve()
+
+    def failing_merge(_items: Any) -> None:
+        raise RuntimeError("merge failed")
+
+    monkeypatch.setattr(app, "_merge_discovered_sessions", failing_merge)
+    app.app.dispatch(KeyEvent(key="s", alt=True))
+    wb = app._workbench
+    assert wb is not None
+    for _ in range(200):
+        if not wb.discovery_pending:
+            break
+        await asyncio.sleep(0.01)
+    assert wb.discovery_pending is False and wb.discovered is True and wb.sort_frozen is True
+
+    # The anchor requested while discovery ran is still in force: a later-added workspace does not jump.
+    other = tmp_path / "other"
+    wb.ensure_workspace(other, added_at=time.time() + 100.0)
+    assert wb.ordered_workspaces()[0] == primary
+    await app._stop_workbench()
+
+
+async def test_sidebar_discovery_cancel_settles_pending(tmp_path: Path, monkeypatch):
+    import threading
+
+    import pytest
+
+    gate = threading.Event()
+
+    def blocking_discovery(**_):
+        gate.wait(timeout=5.0)
+        return []
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", blocking_discovery)
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+
+    app.app.dispatch(KeyEvent(key="s", alt=True))
+    wb = app._workbench
+    task = app._workbench_discovery_task
+    assert wb is not None and task is not None
+    await asyncio.sleep(0.02)
+    assert wb.discovery_pending is True
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    gate.set()
+    assert wb.discovery_pending is False and wb.discovered is True
+    await app._stop_workbench()
+
+
+async def test_sidebar_discovery_cancel_before_it_starts_settles_pending(tmp_path: Path, monkeypatch):
+    import pytest
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+
+    app.app.dispatch(KeyEvent(key="s", alt=True))
+    wb = app._workbench
+    task = app._workbench_discovery_task
+    assert wb is not None and task is not None and wb.discovery_pending is True
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await asyncio.sleep(0)
+    assert wb.discovery_pending is False and wb.discovered is True
+    await app._stop_workbench()
+
+
+async def test_remote_sessions_list_reads_has_messages_from_the_configured_store(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+
+    from zett_agent.messages import UserMessage
+
+    from zettcode.app.agent.workbench import native_session_key
+    from zettcode.app.ui.secondary_host import _RemoteSessions
+    from zettcode.engine.storage.records import STORE_FILE
+    from zettcode.engine.storage.store import SessionStore
+
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    store = tmp_path / "custom-sessions"
+    repo = (tmp_path / "project").resolve()
+    repo.mkdir()
+    session_store = SessionStore(store, repo)
+    await session_store.append("native-1", "req-1", UserMessage(content="hi"))
+    ws_folder = next(p for p in store.iterdir() if p.is_dir())
+    header_only = ws_folder / "header-only-1"
+    header_only.mkdir()
+    (header_only / STORE_FILE).write_text("header\n", encoding="utf-8")
+
+    class _Worker:
+        async def request(self, method: str, path: str) -> Any:
+            del method, path
+            return SimpleNamespace(
+                body={
+                    "sessions": [
+                        {"id": "native-1", "updated_at": "2026-12-18T00:00:00+00:00"},
+                        {"id": "header-only-1", "updated_at": "2026-12-18T00:00:00+00:00"},
+                    ]
+                }
+            )
+
+    class _Pool:
+        def __init__(self, *, fail: bool = False) -> None:
+            self._fail = fail
+
+        async def acquire(self, _workspace: Path) -> _Worker:
+            if self._fail:
+                raise RuntimeError("worker unavailable")
+            return _Worker()
+
+    class _Shell:
+        _background_started = False
+        _worker_pool = object()
+
+        def __init__(self, workbench: WorkbenchState, pool: _Pool) -> None:
+            self._workbench = workbench
+            self._pool = pool
+
+        def _ensure_workbench(self) -> WorkbenchState:
+            return self._workbench
+
+        def _ensure_worker_pool(self) -> _Pool:
+            return self._pool
+
+        def _workbench_store(self) -> Path:
+            return store
+
+    wb = WorkbenchState(repo)
+    listed = await _RemoteSessions(_Shell(wb, _Pool()), repo).list(limit=20)
+    assert [info.id for info in listed] == ["native-1", "header-only-1"]
+    assert wb.sessions[native_session_key("native-1")].has_messages is True
+    assert wb.sessions[native_session_key("header-only-1")].has_messages is False
+
+    # The direct-discovery fallback also reads the configured store rather than the default one.
+    fallback_wb = WorkbenchState(repo)
+    fallback = await _RemoteSessions(_Shell(fallback_wb, _Pool(fail=True)), repo).list(limit=20)
+    assert {info.id for info in fallback} == {"native-1", "header-only-1"}
+    assert fallback_wb.sessions[native_session_key("native-1")].has_messages is True
+    assert fallback_wb.sessions[native_session_key("header-only-1")].has_messages is False
+
+
 class _RecordingSink(SessionSink):
     def __init__(self, wb: WorkbenchState) -> None:
         self.wb = wb

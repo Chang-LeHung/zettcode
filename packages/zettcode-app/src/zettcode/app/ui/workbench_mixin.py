@@ -568,10 +568,29 @@ class WorkbenchMixin(ShellState):
         async def _scan() -> None:
             from ..agent.workbench import discover_disk_sessions
 
-            items = await asyncio.to_thread(discover_disk_sessions)
-            self._merge_discovered_sessions(items)
+            try:
+                items = await asyncio.to_thread(discover_disk_sessions)
+                self._merge_discovered_sessions(items)
+            except asyncio.CancelledError:
+                # A cancelled scan must not leave pending state behind if this workbench is reused.
+                workbench.finish_discovery()
+                self._invalidate_workbench()
+                raise
+            except Exception:  # noqa: BLE001 - a failed scan or merge must not leave discovery pending forever
+                logger.exception("workbench.discovery_failed")
+                workbench.finish_discovery()
+                self._invalidate_workbench()
 
-        self._workbench_discovery_task = loop.create_task(_scan())
+        def _settle(_task: asyncio.Task[None]) -> None:
+            if workbench.discovery_pending:
+                # Cancelled or failed before the coroutine reached its handlers: still settle discovery.
+                workbench.finish_discovery()
+                self._invalidate_workbench()
+
+        workbench.discovery_pending = True
+        task = loop.create_task(_scan())
+        task.add_done_callback(_settle)
+        self._workbench_discovery_task = task
 
     def _merge_discovered_sessions(self, items: list[DiscoveredSession]) -> None:
         workbench = self._workbench
@@ -579,7 +598,6 @@ class WorkbenchMixin(ShellState):
             return
         from ..agent.workbench import TuiSessionState
 
-        workbench.discovered = True
         for item in items:
             if item.has_more_on_disk:
                 workbench.ensure_workspace(item.workspace).has_more_on_disk = True
@@ -597,8 +615,10 @@ class WorkbenchMixin(ShellState):
                     title=item.title,
                     status="unloaded",
                     last_activity_at=item.updated_at,
+                    has_messages=item.has_messages,
                 )
             )
+        workbench.finish_discovery()
         self._invalidate_workbench()
 
     def _invalidate_workbench(self) -> None:
@@ -720,6 +740,7 @@ class WorkbenchMixin(ShellState):
                         title=item.title,
                         status="unloaded",
                         last_activity_at=item.updated_at,
+                        has_messages=item.has_messages,
                     )
                 )
             self._invalidate_workbench()

@@ -440,9 +440,15 @@ class _RemoteSessions:
 
     async def list(self, *, limit: int = 20, repair: bool = True) -> list[SessionInfo]:
         del repair
-        from ..agent.workbench import TuiSessionState, discover_workspace_sessions, native_session_key
+        from ..agent.workbench import (
+            TuiSessionState,
+            discover_workspace_sessions,
+            native_session_has_messages,
+            native_session_key,
+        )
 
         workbench = self._shell._ensure_workbench()
+        store = self._shell._workbench_store()
         if self._shell._background_started or self._shell._worker_pool is not None:
             try:
                 worker = await self._shell._ensure_worker_pool().acquire(self._workspace)
@@ -467,6 +473,7 @@ class _RemoteSessions:
                                 title=title or UNTITLED_SESSION,
                                 status="unloaded",
                                 last_activity_at=updated.timestamp(),
+                                has_messages=native_session_has_messages(self._workspace, sid, store=store),
                             )
                         )
                     results.append(SessionInfo(id=sid, title=title, created_at=created, updated_at=updated))
@@ -474,7 +481,7 @@ class _RemoteSessions:
             except Exception:  # noqa: BLE001 - fall back to direct disk discovery
                 pass
 
-        discovered, _ = await asyncio.to_thread(discover_workspace_sessions, self._workspace, limit=limit)
+        discovered, _ = await asyncio.to_thread(discover_workspace_sessions, self._workspace, limit=limit, store=store)
         out: list[SessionInfo] = []
         for item in discovered:
             if item.runtime_kind != "native" or not item.session_id:
@@ -491,6 +498,7 @@ class _RemoteSessions:
                         title=item.title,
                         status="unloaded",
                         last_activity_at=item.updated_at,
+                        has_messages=item.has_messages,
                     )
                 )
             ts = datetime.fromtimestamp(item.updated_at, tz=timezone.utc)
@@ -905,9 +913,15 @@ class SecondaryCommandHost(CommandHost, CommandUi):
 
     async def resume_session(self, session_id: str, *, allow_foreground: bool = False) -> None:
         del allow_foreground
-        from ..agent.workbench import TuiSessionState, external_session_key, native_session_key
+        from ..agent.workbench import (
+            TuiSessionState,
+            external_session_key,
+            native_session_has_messages,
+            native_session_key,
+        )
 
         workbench = self._shell._ensure_workbench()
+        store = self._shell._workbench_store()
         # Reload the currently active secondary session in place (e.g. right after /rewind).
         if self._session.session_id == session_id:
             await self._shell._reload_secondary_native_session(self._session)
@@ -933,9 +947,11 @@ class SecondaryCommandHost(CommandHost, CommandUi):
             # Check disk discovery for this workspace so `/resume <id>` always finds stored sessions.
             from zettcode.sdk.external_session import list_foreground_sessions
 
-            from ..agent.workbench import discover_workspace_sessions
+            from ..agent.workbench import discover_workspace_sessions, external_session_has_messages
 
-            discovered, _ = await asyncio.to_thread(discover_workspace_sessions, self._session.workspace, limit=50)
+            discovered, _ = await asyncio.to_thread(
+                discover_workspace_sessions, self._session.workspace, limit=50, store=store
+            )
             for disc in discovered:
                 if disc.session_id and (
                     disc.session_id == session_id
@@ -956,6 +972,7 @@ class SecondaryCommandHost(CommandHost, CommandUi):
                                 title=disc.title,
                                 status="unloaded",
                                 last_activity_at=disc.updated_at,
+                                has_messages=disc.has_messages,
                             )
                         )
                     break
@@ -976,6 +993,7 @@ class SecondaryCommandHost(CommandHost, CommandUi):
                                     title=ext.title or UNTITLED_SESSION,
                                     status="unloaded",
                                     last_activity_at=ext.updated_at.timestamp(),
+                                    has_messages=external_session_has_messages(self._session.workspace, ext.id),
                                 )
                             )
                         break
@@ -989,6 +1007,7 @@ class SecondaryCommandHost(CommandHost, CommandUi):
                         runtime_kind="native",
                         session_id=session_id,
                         status="unloaded",
+                        has_messages=native_session_has_messages(self._session.workspace, session_id, store=store),
                     )
                 )
             else:
