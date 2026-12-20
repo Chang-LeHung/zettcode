@@ -673,6 +673,36 @@ async def test_naive_saved_timestamp_falls_back_to_conversation_mtime(tmp_path: 
     assert info.updated_at == when
 
 
+async def test_listing_mixes_naive_and_aware_rows_when_a_conversation_stat_fails(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    store = _store(tmp_path)
+    await store.append("healthy", "r1", UserMessage(content="healthy"))
+    await store.append("naive", "r1", UserMessage(content="naive"))
+    meta_path = _file(store, "naive")
+    metadata = read_session_metadata(meta_path, "naive")
+    assert metadata is not None
+    naive = datetime(2023, 11, 1, 12, 0, 0)
+    assert write_session_metadata(meta_path, metadata.model_copy(update={"updated_at": naive}))
+    naive_path = store.session_path("naive")
+    original_stat = Path.stat
+
+    def failing_stat(self: Path, *args: object, **kwargs: object) -> os.stat_result:
+        if self == naive_path:
+            raise FileNotFoundError(str(self))
+        return original_stat(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "stat", failing_stat)
+
+    listed = await store.list_sessions()
+    by_id = {item.session_id: item for item in listed}
+
+    assert set(by_id) == {"healthy", "naive"}
+    assert by_id["naive"].updated_at == naive.replace(tzinfo=timezone.utc)
+    assert all(item.updated_at.tzinfo is not None for item in listed)
+    assert listed[0].session_id == "healthy"
+
+
 async def test_an_old_session_that_was_never_named_stays_unnamed(tmp_path: Path):
     store = _store(tmp_path)
     await _old_session(store, "legacy", title=None)
