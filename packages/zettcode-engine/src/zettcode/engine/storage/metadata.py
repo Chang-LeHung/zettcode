@@ -206,15 +206,23 @@ def effective_updated_at(metadata: SessionMetadata, conversation: Path | None) -
 
     The file's time wins for every session written since this layout began, because every
     message moves it. The stored time wins when a copy of the folder has an older one — and is
-    what carries the right order across for a session an older version recorded.
+    what carries the right order across for a session an older version recorded. A timezone-less
+    or otherwise unusable stored timestamp falls back to the file's modification time so one
+    legacy/manual row cannot make listing or replay fail.
     """
     if conversation is None:
         return metadata.updated_at
     try:
         modified = datetime.fromtimestamp(conversation.stat().st_mtime_ns / 1e9, tz=timezone.utc)
-    except OSError:
+    except (OSError, OverflowError, ValueError):
         return metadata.updated_at
-    return max(metadata.updated_at, modified)
+    saved = metadata.updated_at
+    try:
+        if saved.tzinfo is None or saved.utcoffset() is None:
+            return modified
+        return max(saved, modified)
+    except (TypeError, ValueError, OverflowError):
+        return modified
 
 
 def read_session_metadata(path: Path, session_id: str, *, require_readable: bool = False) -> SessionMetadata | None:

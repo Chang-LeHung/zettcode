@@ -5479,13 +5479,13 @@ async def test_sidebar_opens_with_timezone_naive_saved_metadata(tmp_path: Path, 
     import pytest
     from zett_agent.messages import UserMessage
 
+    from zettcode.app.agent.workbench import load_native_session_snapshot, native_session_key
     from zettcode.engine.storage.metadata import SESSION_METADATA_FILE, read_session_metadata, write_session_metadata
     from zettcode.engine.storage.store import SessionStore
 
     store = tmp_path / "store"
     ws = (tmp_path / "ws").resolve()
     ws.mkdir()
-    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
     app = build_app()
     app._workspaces_file = tmp_path / "workspaces.json"
     app.agent.runtime.config.workspace = ws
@@ -5493,25 +5493,52 @@ async def test_sidebar_opens_with_timezone_naive_saved_metadata(tmp_path: Path, 
     monkeypatch.setattr(app, "_workbench_store", lambda: store)
     sid = app.client.session.id
     session_store = SessionStore(store, ws)
-    await session_store.append(sid, "r1", UserMessage(content="hi"))
-    data_path = session_store.session_path(sid)
-    meta_path = session_store.session_dir(sid) / SESSION_METADATA_FILE
-    metadata = read_session_metadata(meta_path, sid)
-    assert metadata is not None
-    assert write_session_metadata(
-        meta_path, metadata.model_copy(update={"updated_at": datetime(2023, 11, 1, 12, 0, 0)})
-    )
-    file_time = 1_699_000_000.0
-    os.utime(data_path, (file_time, file_time))
+
+    def make_naive(session_id: str, file_time: float) -> Path:
+        meta_path = session_store.session_dir(session_id) / SESSION_METADATA_FILE
+        metadata = read_session_metadata(meta_path, session_id)
+        assert metadata is not None
+        assert write_session_metadata(
+            meta_path, metadata.model_copy(update={"updated_at": datetime(2023, 11, 1, 12, 0, 0)})
+        )
+        data_path = session_store.session_path(session_id)
+        os.utime(data_path, (file_time, file_time))
+        return data_path
+
+    await session_store.append(sid, "r1", UserMessage(content="primary hello"))
+    primary_data = make_naive(sid, 1_699_000_000.0)
+    await session_store.append("healthy-1", "r1", UserMessage(content="healthy hello"))
+    await session_store.append("naive-2", "r1", UserMessage(content="naive secondary hello"))
+    naive_data = make_naive("naive-2", 1_698_500_000.0)
 
     app.app.resize(120, 30)
     app.app.dispatch(KeyEvent(key="ctrl_backslash"))
     assert app._sidebar_visible is True
     _canvas_text(app)
+    wb = app._workbench
+    assert wb is not None
+    for _ in range(200):
+        if wb.discovered:
+            break
+        await asyncio.sleep(0.01)
+    assert wb.discovered is True
+    assert native_session_key(sid) in wb.sessions
+    assert native_session_key("healthy-1") in wb.sessions
+    assert native_session_key("naive-2") in wb.sessions
+
     primary = app._primary_session_state()
     assert primary is not None
-    assert primary.conversation_bytes == data_path.stat().st_size
-    assert primary.last_activity_at == pytest.approx(file_time, abs=1.0)
+    assert primary.conversation_bytes == primary_data.stat().st_size
+    assert primary.last_activity_at == pytest.approx(1_699_000_000.0, abs=1.0)
+    naive_row = wb.sessions[native_session_key("naive-2")]
+    assert naive_row.conversation_bytes == naive_data.stat().st_size
+    assert naive_row.last_activity_at == pytest.approx(1_698_500_000.0, abs=1.0)
+
+    snapshot = await asyncio.to_thread(load_native_session_snapshot, ws, "naive-2", store=store)
+    assert snapshot.updated_at == pytest.approx(1_698_500_000.0, abs=1.0)
+    await app._workbench_activate(native_session_key("naive-2"))
+    assert naive_row.status == "idle"
+    assert any("naive secondary hello" in getattr(entry, "text", "") for entry in naive_row.transcript.entries)
     await app._stop_workbench()
 
 

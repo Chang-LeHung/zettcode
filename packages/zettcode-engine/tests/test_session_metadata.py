@@ -658,6 +658,21 @@ async def test_an_old_sessions_recorded_times_survive_the_carry_over(tmp_path: P
     assert info.updated_at == RECENTLY, "the later of what the log said and what the file says"
 
 
+async def test_naive_saved_timestamp_falls_back_to_conversation_mtime(tmp_path: Path):
+    store = _store(tmp_path)
+    await store.append("naive", "r1", UserMessage(content="hi"))
+    path = _file(store, "naive")
+    metadata = read_session_metadata(path, "naive")
+    assert metadata is not None
+    assert write_session_metadata(path, metadata.model_copy(update={"updated_at": datetime(2023, 11, 1, 12, 0, 0)}))
+    when = RECENTLY + timedelta(days=1)
+    _age(store, "naive", when)
+
+    info = next(item for item in await store.list_sessions() if item.session_id == "naive")
+
+    assert info.updated_at == when
+
+
 async def test_an_old_session_that_was_never_named_stays_unnamed(tmp_path: Path):
     store = _store(tmp_path)
     await _old_session(store, "legacy", title=None)
