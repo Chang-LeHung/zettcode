@@ -2529,6 +2529,7 @@ class ZettCodeApp(
                     primary.status = "idle"
                     if primary.turn_started_at is not None:
                         primary.last_activity_at = time()
+                        self._refresh_conversation_bytes(primary)
                     primary.turn_started_at = None
                     if not self._visible_is_primary():
                         primary.unread = True

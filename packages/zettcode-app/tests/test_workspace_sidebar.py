@@ -798,14 +798,29 @@ async def test_remote_sessions_list_reads_has_messages_from_the_configured_store
     listed = await _RemoteSessions(_Shell(wb, _Pool()), repo).list(limit=20)
     assert [info.id for info in listed] == ["native-1", "header-only-1"]
     assert wb.sessions[native_session_key("native-1")].has_messages is True
+    assert (
+        wb.sessions[native_session_key("native-1")].conversation_bytes
+        == session_store.session_path("native-1").stat().st_size
+    )
     assert wb.sessions[native_session_key("header-only-1")].has_messages is False
+    assert (
+        wb.sessions[native_session_key("header-only-1")].conversation_bytes == (header_only / STORE_FILE).stat().st_size
+    )
 
     # The direct-discovery fallback also reads the configured store rather than the default one.
     fallback_wb = WorkbenchState(repo)
     fallback = await _RemoteSessions(_Shell(fallback_wb, _Pool(fail=True)), repo).list(limit=20)
     assert {info.id for info in fallback} == {"native-1", "header-only-1"}
     assert fallback_wb.sessions[native_session_key("native-1")].has_messages is True
+    assert (
+        fallback_wb.sessions[native_session_key("native-1")].conversation_bytes
+        == session_store.session_path("native-1").stat().st_size
+    )
     assert fallback_wb.sessions[native_session_key("header-only-1")].has_messages is False
+    assert (
+        fallback_wb.sessions[native_session_key("header-only-1")].conversation_bytes
+        == (header_only / STORE_FILE).stat().st_size
+    )
 
 
 class _RecordingSink(SessionSink):
@@ -4320,11 +4335,13 @@ async def test_switching_to_old_native_session_displays_context_and_cache_hit(tm
         status="unloaded",
     )
     wb.add_session(row)
+    expected_bytes = session_store.session_path("old-native").stat().st_size
 
     await app._workbench_activate(row.key)
 
     assert row.usage.requests == 1
     assert row.usage.cache_hit_rate == 0.8
+    assert row.conversation_bytes == expected_bytes
     assert app._usage.cache_hit_rate == 0.8
     status_line = "".join(span.text for span in app._status_left().spans)
     assert "80.0% cached" in status_line
@@ -4361,6 +4378,7 @@ async def test_switching_to_old_external_session_displays_context_and_cache_hit(
     )
     turn = journal.begin(Prompt("earlier"), sender="User", via="user", group=None)
     journal.append(turn, "end", text="done", usage=saved_usage.to_wire())
+    expected_bytes = journal.path.stat().st_size
 
     wb = app._ensure_workbench()
     row = TuiSessionState(
@@ -4378,6 +4396,7 @@ async def test_switching_to_old_external_session_displays_context_and_cache_hit(
     await app._workbench_activate(row.key)
 
     assert row.external_usage is not None
+    assert row.conversation_bytes == expected_bytes
     assert row.external_usage.cache is not None
     assert row.external_usage.cache.rate == 0.75
     ctx = app._shell_context()
@@ -5054,3 +5073,259 @@ def test_sidebar_footer_overlapping_hover_and_urgent_pause_does_not_double_shift
     assert app.app.focused_widget() is sidebar
     assert sidebar._pointer_cursor_active is False
     app.app.close()
+
+
+async def test_discovery_merge_and_load_more_seed_conversation_bytes(tmp_path: Path, monkeypatch):
+    from zettcode.app.agent.workbench import DiscoveredSession, native_session_key
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    wb = app._ensure_workbench()
+    primary = app._primary_session_state()
+    assert primary is not None
+    primary.conversation_bytes = None
+    primary.title = "Live title"
+    primary.last_activity_at = 1234.0
+    sid = primary.session_id or "session-0001"
+
+    other = (tmp_path / "other").resolve()
+    other.mkdir()
+    primary_item = DiscoveredSession(
+        key=primary.key,
+        session_id=sid,
+        workspace=primary.workspace,
+        runtime_kind="native",
+        title="Disk title",
+        harness_id=None,
+        model=None,
+        effort=None,
+        updated_at=2222.0,
+        has_messages=True,
+        conversation_bytes=5 * 1024 * 1024,
+    )
+    other_item = DiscoveredSession(
+        key=native_session_key("new-1"),
+        session_id="new-1",
+        workspace=other,
+        runtime_kind="native",
+        title="Other",
+        harness_id=None,
+        model=None,
+        effort=None,
+        updated_at=time.time(),
+        has_messages=True,
+        conversation_bytes=200 * 1024,
+    )
+    app._merge_discovered_sessions([primary_item, other_item])
+
+    # Matching primary row gets the discovered size without overwriting live title/activity.
+    assert primary.conversation_bytes == 5 * 1024 * 1024
+    assert primary.title == "Live title" and primary.last_activity_at == 1234.0
+    assert wb.sessions[native_session_key("new-1")].conversation_bytes == 200 * 1024
+
+    # A known live sample is not overwritten by a later discovery merge.
+    primary.conversation_bytes = 999
+    app._merge_discovered_sessions(
+        [
+            DiscoveredSession(
+                key=primary.key,
+                session_id=sid,
+                workspace=primary.workspace,
+                runtime_kind="native",
+                title="Disk title",
+                harness_id=None,
+                model=None,
+                effort=None,
+                updated_at=3333.0,
+                has_messages=True,
+                conversation_bytes=777,
+            )
+        ]
+    )
+    assert primary.conversation_bytes == 999
+
+    def fake_discover(workspace: Path, **kwargs: object):
+        del kwargs
+        return [
+            DiscoveredSession(
+                key=native_session_key("paged-1"),
+                session_id="paged-1",
+                workspace=workspace,
+                runtime_kind="native",
+                title="Paged",
+                harness_id=None,
+                model=None,
+                effort=None,
+                updated_at=time.time(),
+                has_messages=True,
+                conversation_bytes=600 * 1024,
+            )
+        ], False
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_workspace_sessions", fake_discover)
+    app._load_more_workspace_sessions(other)
+    for _ in range(200):
+        if native_session_key("paged-1") in wb.sessions:
+            break
+        await asyncio.sleep(0.01)
+    assert wb.sessions[native_session_key("paged-1")].conversation_bytes == 600 * 1024
+
+    # Scoring and painting use the cached sample and never run a new stat.
+    def forbidden(*args: object, **kwargs: object) -> int | None:
+        raise AssertionError("size stat during scoring/painting")
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.native_session_bytes", forbidden)
+    monkeypatch.setattr("zettcode.app.agent.workbench.external_session_bytes", forbidden)
+    assert wb.ordered_workspaces()
+    _canvas_text(app)
+    await app._stop_workbench()
+
+
+async def test_secondary_turn_settlement_refreshes_bytes_and_guards_stale_and_failed_samples(
+    tmp_path: Path, monkeypatch
+):
+    import threading
+
+    from zett_agent.messages import UserMessage
+
+    from zettcode.app.agent.workbench import native_session_key
+    from zettcode.engine.storage.store import SessionStore
+
+    store = tmp_path / "store"
+    ws = (tmp_path / "ws").resolve()
+    ws.mkdir()
+    session_store = SessionStore(store, ws)
+    await session_store.append("s-refresh", "r1", UserMessage(content="x" * 700_000))
+    actual_size = session_store.session_path("s-refresh").stat().st_size
+    assert actual_size >= 512 * 1024
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    monkeypatch.setattr(app, "_workbench_store", lambda: store)
+    app.app.resize(120, 30)
+    wb = app._ensure_workbench()
+    row = TuiSessionState(
+        key=native_session_key("s-refresh"),
+        workspace=ws,
+        runtime_kind="native",
+        session_id="s-refresh",
+        title="Refresh",
+        status="working",
+        turn_started_at=time.time() - 1.0,
+        last_activity_at=time.time() - 1.0,
+        conversation_bytes=30 * 1024,
+    )
+    wb.add_session(row)
+
+    app._on_driver_finished(row.key, True, "done", None)
+    for _ in range(200):
+        if row.conversation_bytes == actual_size:
+            break
+        await asyncio.sleep(0.01)
+    assert row.conversation_bytes == actual_size
+
+    # A sample that returns after a newer turn started must not overwrite the row.
+    started = threading.Event()
+    release = threading.Event()
+
+    def slow_bytes(workspace: Path, session_id: str, **kwargs: object) -> int:
+        del workspace, session_id, kwargs
+        started.set()
+        release.wait(timeout=2.0)
+        return 8 * 1024 * 1024
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.native_session_bytes", slow_bytes)
+    row.conversation_bytes = 12345
+    row.last_activity_at = 111.0
+    app._refresh_conversation_bytes(row)
+    for _ in range(200):
+        if started.is_set():
+            break
+        await asyncio.sleep(0.01)
+    row.last_activity_at = 222.0
+    release.set()
+    await asyncio.sleep(0.05)
+    assert row.conversation_bytes == 12345
+
+    # A failed stat leaves the known size intact; a later successful sample updates it.
+    monkeypatch.setattr("zettcode.app.agent.workbench.native_session_bytes", lambda *args, **kwargs: None)
+    row.conversation_bytes = 23456
+    row.last_activity_at = 333.0
+    app._refresh_conversation_bytes(row)
+    await asyncio.sleep(0.05)
+    assert row.conversation_bytes == 23456
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.native_session_bytes", lambda *args, **kwargs: 6 * 1024 * 1024)
+    row.last_activity_at = 444.0
+    app._refresh_conversation_bytes(row)
+    for _ in range(200):
+        if row.conversation_bytes == 6 * 1024 * 1024:
+            break
+        await asyncio.sleep(0.01)
+    assert row.conversation_bytes == 6 * 1024 * 1024
+    await app._stop_workbench()
+
+
+async def test_primary_session_seeds_bytes_from_disk_preserves_on_same_key_rebuild_and_refreshes_on_turn_settlement(
+    tmp_path: Path, monkeypatch
+):
+    from zett_agent.messages import UserMessage
+
+    from zettcode.engine.storage.store import SessionStore
+
+    store = tmp_path / "store"
+    ws = (tmp_path / "ws").resolve()
+    ws.mkdir()
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.agent.runtime.config.workspace = ws
+    app.client.workspace = ws
+    monkeypatch.setattr(app, "_workbench_store", lambda: store)
+    sid = app.client.session.id
+    session_store = SessionStore(store, ws)
+    await session_store.append(sid, "r1", UserMessage(content="x" * 700_000))
+    seeded_size = session_store.session_path(sid).stat().st_size
+    assert seeded_size >= 512 * 1024
+
+    app.app.resize(120, 30)
+    app._ensure_workbench()
+    primary = app._primary_session_state()
+    assert primary is not None and primary.workspace == ws
+    assert primary.conversation_bytes == seeded_size
+
+    # A same-key rebuild keeps the known sample without statting again.
+    monkeypatch.setattr("zettcode.app.agent.workbench.native_session_bytes", lambda *args, **kwargs: 999)
+    app._sync_primary_workbench()
+    rebuilt = app._primary_session_state()
+    assert rebuilt is not None and rebuilt is not primary
+    assert rebuilt.conversation_bytes == seeded_size
+
+    # A foreground turn settlement refreshes the sample; an idle busy transition does not.
+    calls: list[str] = []
+
+    def fake_bytes(workspace: Path, session_id: str, **kwargs: object) -> int:
+        del workspace, kwargs
+        calls.append(session_id)
+        return 7 * 1024 * 1024
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.native_session_bytes", fake_bytes)
+    rebuilt.conversation_bytes = 30 * 1024
+    rebuilt.turn_started_at = time.time()
+    rebuilt.last_activity_at = rebuilt.turn_started_at
+    app._set_busy(False)
+    for _ in range(200):
+        if rebuilt.conversation_bytes == 7 * 1024 * 1024:
+            break
+        await asyncio.sleep(0.01)
+    assert rebuilt.conversation_bytes == 7 * 1024 * 1024 and calls == [sid]
+
+    rebuilt.conversation_bytes = 30 * 1024
+    rebuilt.turn_started_at = None
+    app._set_busy(False)
+    await asyncio.sleep(0.05)
+    assert rebuilt.conversation_bytes == 30 * 1024 and calls == [sid]
+    await app._stop_workbench()

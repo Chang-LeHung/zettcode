@@ -127,6 +127,9 @@ class TuiSessionState:
     #: Whether a discovered (unloaded) session holds a conversation record on disk. A session folder with
     #: only its header line is an opened-but-untouched draft and never counts as workspace activity.
     has_messages: bool = True
+    #: Size in bytes of the session's saved conversation file (``data.jsonl`` or ``events.jsonl``), or
+    #: ``None`` until a best-effort stat succeeds. Only a score weight; it never gates eligibility.
+    conversation_bytes: int | None = None
     pending_approval: PendingApproval | None = None
     pending_question: PendingQuestion | None = None
     driver: SessionDriver | None = None
@@ -176,14 +179,32 @@ class TuiSessionState:
         return self.is_attention or self.is_working or self.run_task is not None and not self.run_task.done()
 
 
-#: Time window and weights for workspace recency-weighted activity scoring.
+#: Time window and decay constants for workspace activity scoring.
 _DAY_SECONDS = 86_400.0
-WORKSPACE_SCORE_1D = 3
-WORKSPACE_SCORE_2D = 2
-WORKSPACE_SCORE_7D = 1
-WORKSPACE_CAP_1D = 6
-WORKSPACE_CAP_2D = 4
-WORKSPACE_CAP_7D = 2
+#: Each session's contribution halves every two days; age is clamped at zero for future timestamps.
+WORKSPACE_HALF_LIFE_DAYS = 2.0
+WORKSPACE_HALF_LIFE_SECONDS = WORKSPACE_HALF_LIFE_DAYS * _DAY_SECONDS
+#: Scores below 1/16 of one fresh smallest session collapse to zero so cold workspaces can order
+#: by last use / added_at instead of arbitrarily old history outranking a newly added empty row.
+WORKSPACE_SCORE_FLOOR = 1.0 / 16.0
+#: Conversation-file size thresholds in bytes (tier 0 below 64 KiB, tier 1 below 512 KiB,
+#: tier 2 below 4 MiB, tier 3 at or above 4 MiB). The weight is ``1 + tier / 2``: 1, 1.5, 2, 2.5.
+WORKSPACE_SIZE_TIERS = (64 * 1024, 512 * 1024, 4 * 1024 * 1024)
+
+
+def _activity_now(now: float | None) -> float:
+    """Return the finite moment scoring uses for ages and the recency tie-break."""
+    current = time.time() if now is None else now
+    if not math.isfinite(current):
+        current = time.time()
+    return current
+
+
+def _size_tier(conversation_bytes: int | None) -> int:
+    """Return the 0..3 size tier for a conversation file; unknown or unusable size is tier 0."""
+    if conversation_bytes is None or conversation_bytes <= 0:
+        return 0
+    return sum(conversation_bytes >= threshold for threshold in WORKSPACE_SIZE_TIERS)
 
 
 def session_priority_tier(session: TuiSessionState) -> int:
@@ -233,32 +254,29 @@ def _is_scored_session(session: TuiSessionState) -> bool:
     return False
 
 
-def workspace_activity_score(sessions: Iterable[TuiSessionState], *, now: float | None = None) -> int:
-    """Return the recency-weighted activity score for a workspace's sessions.
+def workspace_activity_score(sessions: Iterable[TuiSessionState], *, now: float | None = None) -> float:
+    """Return the exponentially decayed, size-weighted activity score for a workspace's sessions.
 
-    Each session with real activity contributes:
-    - <= 1 day (24h): +3 (capped at 6)
-    - 1..2 days (24h..48h): +2 (capped at 4)
-    - 2..7 days (48h..7d): +1 (capped at 2)
-    - > 7 days: 0
+    Every eligible session contributes ``size_weight * 2 ** (-age / half_life)``:
+    - half-life: 2 days (one day retains about 71%, seven days about 8.8%);
+    - size weight: 1, 1.5, 2 or 2.5 for tiers 0..3 (below 64 KiB, 512 KiB, 4 MiB, at least 4 MiB);
+      an unknown or unusable size uses tier 0;
+    - age is clamped at zero for future timestamps.
+
+    Contributions from all eligible sessions are summed with no per-session cap or hard age
+    cutoff. A raw total below ``WORKSPACE_SCORE_FLOOR`` collapses to zero so fully cold
+    workspaces order by last use / added_at rather than arbitrarily old history.
     """
-    current = time.time() if now is None else now
-    if not math.isfinite(current):
-        current = time.time()
-    score_1d = 0
-    score_2d = 0
-    score_7d = 0
+    current = _activity_now(now)
+    contributions: list[float] = []
     for session in sessions:
         if not _is_scored_session(session):
             continue
         age = max(0.0, current - session.last_activity_at)
-        if age <= _DAY_SECONDS:
-            score_1d += WORKSPACE_SCORE_1D
-        elif age <= 2.0 * _DAY_SECONDS:
-            score_2d += WORKSPACE_SCORE_2D
-        elif age <= 7.0 * _DAY_SECONDS:
-            score_7d += WORKSPACE_SCORE_7D
-    return min(score_1d, WORKSPACE_CAP_1D) + min(score_2d, WORKSPACE_CAP_2D) + min(score_7d, WORKSPACE_CAP_7D)
+        weight = 1.0 + _size_tier(session.conversation_bytes) / 2.0
+        contributions.append(weight * 2.0 ** (-age / WORKSPACE_HALF_LIFE_SECONDS))
+    raw = math.fsum(contributions)
+    return raw if raw >= WORKSPACE_SCORE_FLOOR else 0.0
 
 
 def session_sort_key(session: TuiSessionState) -> tuple[int, float, str]:
@@ -276,20 +294,29 @@ def workspace_sort_key(
     sessions: list[TuiSessionState],
     *,
     now: float | None = None,
-) -> tuple[int, int, float, float, str]:
+) -> tuple[int, float, float, float, str]:
     """Return the deterministic sort key for a workspace.
 
-    Order: pinned first, then higher recency-weighted activity score, then newer ``added_at``,
-    then newest session activity, then canonical path.
+    Order: pinned first, then higher decayed activity score, then an ordering timestamp, then
+    newer ``added_at``, then canonical path. A workspace with a positive score orders by its
+    newest eligible session activity (clamped to ``now``). A cold workspace (score 0) orders by
+    the newer of ``added_at`` and its newest eligible activity of any age, so fully cold
+    workspaces keep last-used order while a newly added empty workspace still leads older cold
+    history.
     """
-    score = workspace_activity_score(sessions, now=now)
+    current = _activity_now(now)
+    score = workspace_activity_score(sessions, now=current)
     added = workspace.added_at if math.isfinite(workspace.added_at) else 0.0
-    latest = max((s.last_activity_at for s in sessions if _is_scored_session(s)), default=0.0)
+    latest = max(
+        (min(session.last_activity_at, current) for session in sessions if _is_scored_session(session)),
+        default=0.0,
+    )
+    order_at = latest if score > 0 else max(added, latest)
     return (
         0 if workspace.pinned else 1,
         -score,
+        -order_at,
         -added,
-        -latest,
         str(workspace.path),
     )
 
@@ -519,14 +546,14 @@ class WorkbenchState:
         norm = normalize_workspace(workspace)
         return [s for s in self.sessions.values() if s.workspace == norm and s.key not in self.hidden_keys]
 
-    def workspace_score(self, workspace: Path, *, now: float | None = None) -> int:
-        """Return the current recency-weighted activity score for ``workspace``."""
+    def workspace_score(self, workspace: Path, *, now: float | None = None) -> float:
+        """Return the current decayed, size-weighted activity score for ``workspace``."""
         norm = normalize_workspace(workspace)
         moment = self._clock() if now is None else now
         return workspace_activity_score(self.sessions_in(norm), now=moment)
 
     def ordered_workspaces(self, *, now: float | None = None) -> list[Path]:
-        """Return workspaces sorted by pinned + recency score + added_at, holding an anchored row in place."""
+        """Return workspaces sorted by pinned + activity score + recency, holding an anchored row in place."""
         moment = self._clock() if now is None else now
         live = sorted(
             self.workspaces.keys(),
@@ -767,6 +794,8 @@ class DiscoveredSession:
     #: Whether the saved history holds a conversation record; an opened-but-untouched draft does not.
     has_messages: bool = True
     has_more_on_disk: bool = False
+    #: Size in bytes of the saved conversation file, or ``None`` when the best-effort stat failed.
+    conversation_bytes: int | None = None
 
 
 MAX_DISCOVERED_WORKSPACES = 25
@@ -778,6 +807,14 @@ def _folder_mtime(path: Path) -> float:
         return path.stat().st_mtime
     except OSError:
         return 0.0
+
+
+def _file_size(path: Path) -> int | None:
+    """Return a file's size in bytes, or None when a best-effort stat cannot read it."""
+    try:
+        return path.stat().st_size
+    except OSError:
+        return None
 
 
 def _session_has_messages(data_path: Path) -> bool:
@@ -822,6 +859,24 @@ def native_session_has_messages(workspace: Path | str, session_id: str, *, store
     return _session_has_messages(folder / session_id / STORE_FILE)
 
 
+def native_session_bytes(workspace: Path | str, session_id: str, *, store: Path = DEFAULT_STORE) -> int | None:
+    """Return the stored native conversation file's size in bytes, or None when it cannot be read.
+
+    Uses the same read-only layout lookup and session-id validation as :func:`native_session_has_messages`,
+    so a size probe cannot create or migrate a workspace folder.
+    """
+    from zettcode.engine.storage.layout import find_workspace
+    from zettcode.engine.storage.records import SAFE_SESSION_ID, STORE_FILE
+
+    if not SAFE_SESSION_ID.match(session_id) or ".." in session_id:
+        return None
+    try:
+        folder = find_workspace(store, workspace)
+    except OSError:
+        return None
+    return _file_size(folder / session_id / STORE_FILE)
+
+
 def external_session_has_messages(workspace: Path | str, session_id: str, *, registry_root: Path | None = None) -> bool:
     """Return whether one interactive external journal holds a turn beyond its opening record."""
     from zettcode.engine.storage.layout import find_workspace
@@ -847,6 +902,29 @@ def external_session_has_messages(workspace: Path | str, session_id: str, *, reg
         # The journal exists but could not be read; only an affirmatively empty journal is an untouched draft,
         # so a damaged one keeps counting as conversation history.
         return True
+
+
+def external_session_bytes(
+    workspace: Path | str,
+    session_id: str,
+    *,
+    registry_root: Path | None = None,
+) -> int | None:
+    """Return an interactive external session's journal size in bytes, or None when it cannot be read."""
+    from zettcode.engine.storage.layout import find_workspace
+    from zettcode.engine.storage.records import SAFE_SESSION_ID
+
+    if not SAFE_SESSION_ID.match(session_id) or ".." in session_id:
+        return None
+    try:
+        if registry_root is None:
+            from zettcode.daemon.state import Registry
+
+            registry_root = Registry().root
+        folder = find_workspace(registry_root / "external-history", workspace)
+    except OSError:
+        return None
+    return _file_size(folder / session_id / "events.jsonl")
 
 
 def _daemon_session_ids(registry_root: Path | None) -> tuple[Any, set[str]]:
@@ -906,6 +984,7 @@ def _scan_native_folder(
                 effort=metadata.effort if metadata is not None else None,
                 updated_at=updated_at,
                 has_messages=_session_has_messages(data_path),
+                conversation_bytes=_file_size(data_path),
             )
         )
     return items, more
@@ -959,6 +1038,7 @@ def _scan_external_folder(
                 effort=summary.effort if isinstance(summary.effort, str) else None,
                 updated_at=_folder_mtime(events_path),
                 has_messages=has_messages,
+                conversation_bytes=_file_size(events_path),
             )
         )
     return items, more
@@ -1118,6 +1198,8 @@ class NativeSessionSnapshot:
     model: str | None = None
     effort: str | None = None
     updated_at: float = 0.0
+    #: Size in bytes of the saved conversation file, or None when the best-effort stat failed.
+    conversation_bytes: int | None = None
 
 
 def load_native_session_snapshot(
@@ -1154,6 +1236,7 @@ def load_native_session_snapshot(
         model=metadata.model if metadata is not None else None,
         effort=metadata.effort if metadata is not None else None,
         updated_at=updated_at,
+        conversation_bytes=_file_size(data_path),
     )
 
 
