@@ -206,11 +206,33 @@ The direct attention shortcut still picks the oldest waiting approval or questio
 ### 5.2 Workspace ordering
 
 Pinned workspaces come first, followed by descending activity score within each group. Each session with real
-conversation activity contributes 3 points within 24 hours (at most 6 in that band), 2 from 24 to 48 hours (at most
-4 in that band), and 1 from 48 hours to 7 days (at most 2 in that band); every band therefore counts at most two
-sessions. Older sessions and untouched drafts contribute nothing: a discovered session whose conversation file holds
+conversation activity contributes a score that combines recency and the size of its own saved conversation file
+(`data.jsonl` or `events.jsonl`):
+
+- **Exponential decay**: `2 ** (-age / 2 days)`, so a session keeps about 71% after one day, 50% after two days,
+  and 8.8% after seven days; future timestamps clamp to age zero;
+- **File-size weight**: `1 + tier / 2`, where tiers are 0 below 64 KiB (`1x`), 1 below 512 KiB (`1.5x`), 2 below
+  4 MiB (`2x`), and 3 at or above 4 MiB (`2.5x`); unknown or unreadable size uses tier 0;
+- a session's contribution is `size_weight * decay`; a workspace's raw score is the sum over every eligible
+  session, with no per-session cap and no hard age cutoff. Sizes weight ranking only and never gate eligibility.
+
+Untouched drafts and non-conversation rows contribute nothing: a discovered session whose conversation file holds
 only its header line (opened and never prompted) does not score. Discovered history participates even when collapsed
-behind the display cap. Break ties by newer `added_at`, then by newer session activity, then by normalized path.
+behind the display cap, though startup discovery is bounded per source scan and paging in more history can add
+previously unknown contributions.
+
+A workspace whose raw total is below `1/16` of one fresh smallest session collapses to **score 0 (cold)**; the floor
+applies to the workspace sum, not to each session separately. A single small session falls below the floor after
+8 days, a maximum-size one after about 10.64 days, and several sessions later.
+
+Break score ties by the ordering timestamp, then newer `added_at`, then normalized path:
+
+- a positive-score workspace uses its newest eligible session activity (clamped to `now`) as the ordering timestamp;
+- a cold workspace (score 0) uses the newer of `added_at` and its newest eligible session activity of any age.
+
+Thus active workspaces are ordered by decayed activity, positive-score ties go to the workspace used more recently,
+and fully cold workspaces keep last-used order while a newly added empty workspace (`added_at`) can still lead older
+cold history.
 
 ### 5.3 Startup discovery & anti-jitter rules
 
@@ -224,7 +246,9 @@ behind the display cap. Break ties by newer `added_at`, then by newer session ac
      `indexed_sessions` / `ExternalHistory`).
 2. **Discrete activity timestamps only**: update `last_activity_at` only on discrete turn lifecycle events
    (`session_created`, `prompt_submitted`, `turn_finished`, `approval_requested`, `session_resumed`,
-   `broker_message_received`)—never on `text_delta`, `thinking`, or `tool_progress`.
+   `broker_message_received`)—never on `text_delta`, `thinking`, or `tool_progress`. Conversation-file size is
+   sampled best-effort during discovery and snapshot loading, refreshed after a turn settles, and never statted
+   during paint; a failed sample preserves the last known size.
 3. **Row anchoring during sidebar interaction**: while `WorkspaceSidebar` holds keyboard focus
    (the selected row) or active mouse hover (the row under the pointer), that one row is anchored at its place in
    the sidebar — its workspace index and, for a session row, its visible index inside that workspace — while every

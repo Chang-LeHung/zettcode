@@ -4,13 +4,19 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from zettcode.app.agent.workbench import (
     TIER4_DISPLAY_CAP,
+    WORKSPACE_HALF_LIFE_DAYS,
+    WORKSPACE_SCORE_FLOOR,
     TuiSessionState,
     WorkbenchState,
     discover_disk_sessions,
+    external_session_bytes,
     external_session_key,
     load_workbench_prefs,
+    native_session_bytes,
     native_session_key,
     save_workbench_prefs,
     workspace_activity_score,
@@ -51,7 +57,7 @@ def test_sessions_sort_by_last_activity_with_pinned_first_and_status_never_reord
     assert wb.ordered_sessions(ws.path)[-1].key == "s-idle-old"
 
 
-def test_workspace_score_uses_capped_recency_tiers_and_ignores_untouched_drafts(tmp_path: Path):
+def test_workspace_score_uses_exponential_decay_and_ignores_untouched_drafts(tmp_path: Path):
     now = 10_000_000.0
     day = 86_400.0
     repo = tmp_path / "repo"
@@ -59,47 +65,370 @@ def test_workspace_score_uses_capped_recency_tiers_and_ignores_untouched_drafts(
     def sess(key: str, age_days: float) -> TuiSessionState:
         return TuiSessionState(key, repo, session_id=key, status="unloaded", last_activity_at=now - age_days * day)
 
-    assert workspace_activity_score([sess("a", 0.5), sess("b", 0.9)], now=now) == 6  # 3 + 3, at the 24h cap
-    assert workspace_activity_score([sess(f"a{i}", 0.5) for i in range(3)], now=now) == 6  # capped at 6
-    assert workspace_activity_score([sess("a", 1.5)], now=now) == 2
-    assert workspace_activity_score([sess(f"a{i}", 1.5) for i in range(5)], now=now) == 4  # capped
-    assert workspace_activity_score([sess("a", 5.0)], now=now) == 1
-    assert workspace_activity_score([sess(f"a{i}", 5.0) for i in range(6)], now=now) == 2  # capped
-    assert workspace_activity_score([sess("a", 8.0), sess("b", 90.0)], now=now) == 0
+    # Unknown size is tier 0 (weight 1); a fresh smallest session is the 1.0 base unit.
+    assert workspace_activity_score([sess("fresh", 0.0)], now=now) == pytest.approx(1.0)
+    assert workspace_activity_score([sess("future", -0.5)], now=now) == pytest.approx(1.0)
+    # Two-day half-life: 1d retains 2^-0.5, 2d halves, 7d retains 2^-3.5.
+    for age_days in (0.5, 1.0, 2.0, 4.0, 7.0, 23 / 24, 25 / 24):
+        expected = 2.0 ** (-age_days / WORKSPACE_HALF_LIFE_DAYS)
+        assert workspace_activity_score([sess("s", age_days)], now=now) == pytest.approx(expected)
+    # The old band cutoffs are smooth: no jump at 24h, 48h or 7d.
+    for cutoff_days in (1.0, 2.0, 7.0):
+        below = workspace_activity_score([sess("a", cutoff_days - 1e-4)], now=now)
+        above = workspace_activity_score([sess("b", cutoff_days + 1e-4)], now=now)
+        assert above < below
+        assert below - above < 1e-3
+
     # An unloaded discovered session whose file is still only a header (an opened draft) adds nothing.
     empty_disk = TuiSessionState(
         "native:draft", repo, session_id="draft", status="unloaded", has_messages=False, last_activity_at=now
     )
     assert workspace_activity_score([empty_disk], now=now) == 0
     empty_disk.has_messages = True
-    assert workspace_activity_score([empty_disk], now=now) == 3
+    assert workspace_activity_score([empty_disk], now=now) == pytest.approx(1.0)
     # A fresh, never-used [+] draft (even with its WELCOME banner) adds nothing.
     draft = TuiSessionState("draft:1", repo, last_activity_at=now - 10.0)
     draft.transcript.welcome("Welcome to ZettCode")
     assert workspace_activity_score([draft], now=now) == 0
     # Once the draft gets a real user turn (or starts running), it scores immediately.
     draft.transcript.user_message("hello")
-    assert workspace_activity_score([draft], now=now) == 3
+    assert workspace_activity_score([draft], now=now) == pytest.approx(2.0 ** (-10 / (day * WORKSPACE_HALF_LIFE_DAYS)))
     # An untouched empty startup primary session also adds nothing until it has real activity.
     empty_primary = TuiSessionState("native:p1", repo, session_id="p1", last_activity_at=now, is_primary_local=True)
     empty_primary.transcript.welcome("Welcome")
     assert workspace_activity_score([empty_primary], now=now) == 0
     empty_primary.transcript.user_message("first prompt")
-    assert workspace_activity_score([empty_primary], now=now) == 3
+    assert workspace_activity_score([empty_primary], now=now) == pytest.approx(1.0)
     # Non-finite activity is ignored even with evidence of a conversation.
     bad = TuiSessionState("bad", repo, turn_started_at=now, last_activity_at=float("nan"))
     assert workspace_activity_score([bad], now=now) == 0
 
 
-def test_workspace_score_recency_boundaries_are_inclusive(tmp_path: Path):
+def test_workspace_score_size_tiers_sum_order_and_floor(tmp_path: Path):
+    import math
+
     now = 10_000_000.0
     day = 86_400.0
-    session = TuiSessionState("native:history", tmp_path, session_id="history", status="unloaded", has_messages=True)
-    for cutoff, at_cutoff, past_cutoff in ((day, 3, 2), (2 * day, 2, 1), (7 * day, 1, 0)):
-        session.last_activity_at = now - cutoff
-        assert workspace_activity_score([session], now=now) == at_cutoff
-        session.last_activity_at -= 1
-        assert workspace_activity_score([session], now=now) == past_cutoff
+    repo = tmp_path / "repo"
+    kib = 1024
+    mib = 1024 * 1024
+
+    def recent(key: str, size: int | None, *, age_days: float = 0.0) -> TuiSessionState:
+        return TuiSessionState(
+            key,
+            repo,
+            session_id=key,
+            status="unloaded",
+            last_activity_at=now - age_days * day,
+            conversation_bytes=size,
+        )
+
+    # Size tiers at age 0: multiplier 1 / 1.5 / 2 / 2.5.
+    assert workspace_activity_score([recent("unknown", None)], now=now) == pytest.approx(1.0)
+    assert workspace_activity_score([recent("zero", 0)], now=now) == pytest.approx(1.0)
+    assert workspace_activity_score([recent("small", 64 * kib - 1)], now=now) == pytest.approx(1.0)
+    assert workspace_activity_score([recent("medium", 64 * kib)], now=now) == pytest.approx(1.5)
+    assert workspace_activity_score([recent("medium-top", 512 * kib - 1)], now=now) == pytest.approx(1.5)
+    assert workspace_activity_score([recent("large", 512 * kib)], now=now) == pytest.approx(2.0)
+    assert workspace_activity_score([recent("large-top", 4 * mib - 1)], now=now) == pytest.approx(2.0)
+    assert workspace_activity_score([recent("huge", 4 * mib)], now=now) == pytest.approx(2.5)
+
+    # Equal-age size comparisons: one huge beats two small, not three.
+    small = [recent(f"small-{i}", 30 * kib) for i in range(3)]
+    huge = recent("huge", 9 * mib)
+    assert workspace_activity_score([huge], now=now) > workspace_activity_score(small[:2], now=now)
+    assert workspace_activity_score([huge], now=now) < workspace_activity_score(small, now=now)
+
+    # A max-size session stops beating a fresh tiny one after 2 * log2(2.5) days (~2.64).
+    crossover = 2.0 * math.log2(2.5)
+    before = recent("huge-before", 9 * mib, age_days=crossover - 0.01)
+    after = recent("huge-after", 9 * mib, age_days=crossover + 0.01)
+    assert workspace_activity_score([before], now=now) > 1.0
+    assert workspace_activity_score([after], now=now) < 1.0
+    old_huge = recent("old-huge", 9 * mib, age_days=5.0)
+    assert workspace_activity_score([old_huge], now=now) < workspace_activity_score(
+        [recent("fresh", 30 * kib)], now=now
+    )
+
+    # All eligible sessions sum with no top-N cap or order dependence; eight fresh small sessions score 8.
+    eight = [recent(f"s-{i}", 30 * kib) for i in range(8)]
+    assert workspace_activity_score(eight, now=now) == pytest.approx(8.0)
+    assert workspace_activity_score(list(reversed(eight)), now=now) == pytest.approx(8.0)
+    mixed = [
+        recent("a", 9 * mib, age_days=0.0),
+        recent("b", 1 * mib, age_days=1.0),
+        recent("c", 200 * kib, age_days=3.0),
+        recent("d", 30 * kib, age_days=7.0),
+    ]
+    expected_mixed = 2.5 + 2.0 * 2.0**-0.5 + 1.5 * 2.0**-1.5 + 1.0 * 2.0**-3.5
+    assert workspace_activity_score(mixed, now=now) == pytest.approx(expected_mixed)
+
+    # The floor is applied to the workspace sum: one small session is cold after 8 days, two at 8.5 days
+    # are each individually below the floor yet their sum still qualifies.
+    floor_age = 2.0 * math.log2(1.0 / WORKSPACE_SCORE_FLOOR)
+    assert workspace_activity_score([recent("floor", 30 * kib, age_days=floor_age)], now=now) == pytest.approx(
+        WORKSPACE_SCORE_FLOOR
+    )
+    assert workspace_activity_score([recent("below", 30 * kib, age_days=floor_age + 1e-4)], now=now) == 0.0
+    individually_cold = recent("one", 30 * kib, age_days=8.5)
+    two_below_floor = [recent("a", 30 * kib, age_days=8.5), recent("b", 30 * kib, age_days=8.5)]
+    assert workspace_activity_score([individually_cold], now=now) == 0.0
+    assert workspace_activity_score(two_below_floor, now=now) == pytest.approx(2.0 * 2.0**-4.25)
+
+    # A lone max-weight session reaches the floor at 2 * log2(2.5 / floor) days (~10.64).
+    huge_floor_age = 2.0 * math.log2(2.5 / WORKSPACE_SCORE_FLOOR)
+    assert workspace_activity_score([recent("hf", 9 * mib, age_days=huge_floor_age - 0.01)], now=now) > 0
+    assert workspace_activity_score([recent("hf", 9 * mib, age_days=huge_floor_age + 0.01)], now=now) == 0.0
+
+
+def test_heavy_recent_workspace_outranks_small_prompt_workspace(tmp_path: Path):
+    now = 10_000_000.0
+    day = 86_400.0
+    kib = 1024
+    mib = 1024 * 1024
+    home = (tmp_path / "huchang").resolve()
+    zettcode = (tmp_path / "zettcode").resolve()
+
+    wb = WorkbenchState(home, now=1.0, clock=lambda: now)
+    # The home workspace was added later, and has two small prompts today plus old history.
+    wb.workspaces[home].added_at = 500.0
+    wb.ensure_workspace(zettcode, added_at=1.0)
+    for idx, size in enumerate((29 * kib, 30 * kib)):
+        wb.add_session(
+            TuiSessionState(
+                f"home-{idx}",
+                home,
+                session_id=f"home-{idx}",
+                status="unloaded",
+                last_activity_at=now - 0.65 * day,
+                conversation_bytes=size,
+            )
+        )
+    wb.add_session(
+        TuiSessionState(
+            "home-old",
+            home,
+            session_id="home-old",
+            status="unloaded",
+            last_activity_at=now - 5.0 * day,
+            conversation_bytes=634 * kib,
+        )
+    )
+    zettcode_recent = (
+        (9 * mib, 0.0),
+        (10 * mib, 0.25),
+        (4 * mib, 0.68),
+        (349 * kib, 0.85),
+        (132 * kib, 0.7),
+        (32 * kib, 0.73),
+    )
+    for idx, (size, age_days) in enumerate(zettcode_recent):
+        wb.add_session(
+            TuiSessionState(
+                f"zett-{idx}",
+                zettcode,
+                session_id=f"zett-{idx}",
+                status="unloaded",
+                last_activity_at=now - age_days * day,
+                conversation_bytes=size,
+            )
+        )
+    expected_home = 2 * 2.0**-0.325 + 2.0 * 2.0**-2.5
+    expected_zettcode = sum(
+        weight * 2.0 ** (-age_days / 2.0)
+        for weight, age_days in (
+            (2.5, 0.0),
+            (2.5, 0.25),
+            (2.5, 0.68),
+            (1.5, 0.85),
+            (1.5, 0.7),
+            (1.0, 0.73),
+        )
+    )
+    assert wb.workspace_score(home) == pytest.approx(expected_home)
+    assert wb.workspace_score(zettcode) == pytest.approx(expected_zettcode)
+    assert wb.ordered_workspaces() == [zettcode, home]
+
+
+def test_workspace_tie_break_uses_recency_then_added_at_and_cold_fallback(tmp_path: Path):
+    now = 10_000_000.0
+    day = 86_400.0
+    kib = 1024
+    repo_recent = (tmp_path / "recent").resolve()
+    repo_many = (tmp_path / "many").resolve()
+    repo_now = (tmp_path / "now").resolve()
+    repo_future = (tmp_path / "future").resolve()
+    wb = WorkbenchState(repo_recent, now=1.0, clock=lambda: now)
+    wb.workspaces[repo_recent].added_at = 1.0
+    wb.ensure_workspace(repo_many, added_at=500.0)
+    wb.ensure_workspace(repo_now, added_at=900.0)
+    wb.ensure_workspace(repo_future, added_at=400.0)
+
+    def add(key: str, repo: Path, *, age_days: float, size: int = 30 * kib, future: bool = False) -> None:
+        when = now + 1000.0 if future else now - age_days * day
+        wb.add_session(
+            TuiSessionState(
+                key,
+                repo,
+                session_id=key,
+                status="unloaded",
+                last_activity_at=when,
+                conversation_bytes=size,
+            )
+        )
+
+    # Equal positive score: one fresh small session (1.0) ties four 4-day-old small sessions (4 * 0.25);
+    # the newer activity wins even though repo_many has the newer added_at, including as the clock advances.
+    add("recent", repo_recent, age_days=0.0)
+    for idx in range(4):
+        add(f"many-{idx}", repo_many, age_days=4.0)
+    for offset in (0.0, 1.0, 60.0):
+        moment = now + offset
+        assert wb.workspace_score(repo_recent, now=moment) == wb.workspace_score(repo_many, now=moment)
+        assert wb.workspace_score(repo_recent, now=moment) == pytest.approx(
+            2.0 ** (-offset / (day * WORKSPACE_HALF_LIFE_DAYS))
+        )
+        ordered = wb.ordered_workspaces(now=moment)
+        assert ordered.index(repo_recent) < ordered.index(repo_many)
+
+    # Future timestamps clamp to one now, so they cannot beat a newer added_at when scores tie.
+    add("now", repo_now, age_days=0.0)
+    add("future", repo_future, age_days=0.0, future=True)
+    assert wb.workspace_score(repo_now) == pytest.approx(wb.workspace_score(repo_future))
+    assert wb.ordered_workspaces().index(repo_now) < wb.ordered_workspaces().index(repo_future)
+
+    # A single small session older than 8 days is below the floor; its last use still orders it below
+    # a newly added empty workspace whose addition is more recent.
+    cold = (tmp_path / "cold").resolve()
+    new_added = (tmp_path / "new-added").resolve()
+    wb.ensure_workspace(cold, added_at=now - 40.0 * day)
+    wb.ensure_workspace(new_added, added_at=now - 3600.0)
+    add("cold", cold, age_days=12.0, size=100 * 1024 * 1024)
+    assert wb.workspace_score(cold) == 0.0
+    assert wb.ordered_workspaces().index(new_added) < wb.ordered_workspaces().index(cold)
+
+
+def test_mixed_size_exact_ties_do_not_flip_with_the_clock(tmp_path: Path):
+    now = 10_000_000.0
+    day = 86_400.0
+    kib = 1024
+    mib = 1024 * 1024
+    repo_a = (tmp_path / "a").resolve()
+    repo_b = (tmp_path / "b").resolve()
+    wb = WorkbenchState(repo_a, now=now - 10.0 * day, clock=lambda: now)
+    wb.workspaces[repo_a].added_at = now - 10.0 * day
+    wb.ensure_workspace(repo_b, added_at=now - 5.0 * day)
+
+    def add(key: str, repo: Path, *, age_days: float, size: int) -> None:
+        wb.add_session(
+            TuiSessionState(
+                key,
+                repo,
+                session_id=key,
+                status="unloaded",
+                last_activity_at=now - age_days * day,
+                conversation_bytes=size,
+            )
+        )
+
+    # A = 1 * 1 + 1.5 * 0.5 = 1.75; B = (1 + 2.5) * 0.5 = 1.75.
+    add("a-small", repo_a, age_days=0.0, size=30 * kib)
+    add("a-medium", repo_a, age_days=2.0, size=100 * kib)
+    add("b-small", repo_b, age_days=2.0, size=30 * kib)
+    add("b-max", repo_b, age_days=2.0, size=4 * mib)
+    for offset in (0.0, 60.0, 1234.0):
+        moment = now + offset
+        assert wb.workspace_score(repo_a, now=moment) == pytest.approx(wb.workspace_score(repo_b, now=moment))
+        order = wb.ordered_workspaces(now=moment)
+        assert order.index(repo_a) < order.index(repo_b)
+
+
+def test_cold_workspaces_keep_last_used_order_added_priority_and_clock_stability(tmp_path: Path):
+    now = 10_000_000.0
+    day = 86_400.0
+    kib = 1024
+    clock = [now]
+    cold_older_use = (tmp_path / "cold-older-use").resolve()
+    cold_newer_use = (tmp_path / "cold-newer-use").resolve()
+    empty_newer = (tmp_path / "empty-newer").resolve()
+    empty_older = (tmp_path / "empty-older").resolve()
+    wb = WorkbenchState(cold_older_use, now=now - 100.0 * day, clock=lambda: clock[0])
+
+    def session(key: str, repo: Path, *, age_days: float, size: int = 30 * kib) -> TuiSessionState:
+        return TuiSessionState(
+            key,
+            repo,
+            session_id=key,
+            status="unloaded",
+            last_activity_at=clock[0] - age_days * day,
+            conversation_bytes=size,
+        )
+
+    wb.workspaces[cold_older_use].added_at = now - 100.0 * day
+    wb.ensure_workspace(cold_newer_use, added_at=now - 50.0 * day)
+    wb.ensure_workspace(empty_newer, added_at=now - 2.0 * day)
+    wb.ensure_workspace(empty_older, added_at=now - 14.0 * day)
+    # Oversized history well past the floor still scores 0 and ranks solely by its last-use timestamp.
+    wb.add_session(session("older", cold_older_use, age_days=20.0, size=100 * 1024 * 1024))
+    wb.add_session(session("newer", cold_newer_use, age_days=12.0))
+    # Untouched drafts never contribute an order timestamp.
+    draft = TuiSessionState("draft", empty_older, last_activity_at=now - 10.0 * day)
+    draft.transcript.welcome("Welcome")
+    wb.add_session(draft)
+
+    expected = [empty_newer, cold_newer_use, empty_older, cold_older_use]
+    assert [ws for ws in wb.ordered_workspaces() if ws in expected] == expected
+    assert all(wb.workspace_score(ws) == 0.0 for ws in expected)
+
+    # Advancing the clock through inactivity keeps that cold order stable.
+    clock[0] = now + 30.0 * day
+    assert [ws for ws in wb.ordered_workspaces() if ws in expected] == expected
+
+    # While active scores stay above the floor, advancing the clock decays both by the same factor
+    # without reordering them.
+    active_a = (tmp_path / "active-a").resolve()
+    active_b = (tmp_path / "active-b").resolve()
+    wb.ensure_workspace(active_a, added_at=now)
+    wb.ensure_workspace(active_b, added_at=now)
+    wb.add_session(
+        TuiSessionState(
+            "a", active_a, session_id="a", status="unloaded", last_activity_at=clock[0], conversation_bytes=30 * kib
+        )
+    )
+    wb.add_session(
+        TuiSessionState(
+            "b",
+            active_b,
+            session_id="b",
+            status="unloaded",
+            last_activity_at=clock[0] - 1.0 * day,
+            conversation_bytes=30 * kib,
+        )
+    )
+    before = wb.ordered_workspaces()
+    before_scores = (wb.workspace_score(active_a), wb.workspace_score(active_b))
+    assert before.index(active_a) < before.index(active_b)
+    assert before_scores[0] > before_scores[1] > WORKSPACE_SCORE_FLOOR
+    clock[0] += 0.5 * day
+    after = wb.ordered_workspaces()
+    assert after.index(active_a) < after.index(active_b)
+    assert wb.workspace_score(active_a) == pytest.approx(before_scores[0] * 2.0**-0.25)
+    assert wb.workspace_score(active_b) == pytest.approx(before_scores[1] * 2.0**-0.25)
+
+    # Any positive score still beats cold workspaces inside the same pin group.
+    fresh = (tmp_path / "fresh").resolve()
+    wb.ensure_workspace(fresh, added_at=now - 100.0 * day)
+    wb.add_session(
+        TuiSessionState(
+            "fresh",
+            fresh,
+            session_id="fresh",
+            status="unloaded",
+            last_activity_at=clock[0] - 3600.0,
+            conversation_bytes=30 * kib,
+        )
+    )
+    assert wb.ordered_workspaces()[0] == fresh
 
 
 def test_workspace_score_excludes_empty_renamed_bound_and_command_only_sessions(tmp_path: Path):
@@ -118,10 +447,10 @@ def test_workspace_score_excludes_empty_renamed_bound_and_command_only_sessions(
     renamed.transcript.start_compaction()
     assert workspace_activity_score([renamed], now=now) == 0
     renamed.turn_started_at = now  # Now a real turn starts, even before its first transcript entry.
-    assert workspace_activity_score([renamed, bound], now=now) == 3
+    assert workspace_activity_score([renamed, bound], now=now) == pytest.approx(1.0)
 
     bound.turn_started_at = now
-    assert workspace_activity_score([bound], now=now) == 3
+    assert workspace_activity_score([bound], now=now) == pytest.approx(1.0)
 
 
 def test_workspace_score_keeps_idle_hydrated_conversations(tmp_path: Path):
@@ -130,19 +459,19 @@ def test_workspace_score_keeps_idle_hydrated_conversations(tmp_path: Path):
 
     now = 10_000_000.0
     native = TuiSessionState("native:s1", tmp_path, session_id="s1", status="unloaded", last_activity_at=now)
-    assert workspace_activity_score([native], now=now) == 3
+    assert workspace_activity_score([native], now=now) == pytest.approx(1.0)
     native.status = "idle"
     native.transcript.append_answer("Restored answer")
-    assert workspace_activity_score([native], now=now) == 3
+    assert workspace_activity_score([native], now=now) == pytest.approx(1.0)
     native.transcript.clear()
     native.usage = Usage(requests=1)
-    assert workspace_activity_score([native], now=now) == 3
+    assert workspace_activity_score([native], now=now) == pytest.approx(1.0)
 
     external = TuiSessionState("ext:codex:s2", tmp_path, runtime_kind="external", session_id="s2", last_activity_at=now)
     assert workspace_activity_score([external], now=now) == 0
     external.external_events = (HistoryEvent(1, TURN_END, {"interrupted": True}),)
     external.transcript.notice("Interrupted")
-    assert workspace_activity_score([external], now=now) == 3
+    assert workspace_activity_score([external], now=now) == pytest.approx(1.0)
 
 
 def test_workspaces_sort_by_pin_then_score_then_added_at_not_live_status(tmp_path: Path):
@@ -179,7 +508,8 @@ def test_workspaces_sort_by_pin_then_score_then_added_at_not_live_status(tmp_pat
         repo_cold_new.resolve(),  # equal score (0): newer added_at first
         repo_cold_old.resolve(),
     ]
-    assert wb.workspace_score(repo_hot) == 3 and wb.workspace_score(repo_warm) == 1
+    assert wb.workspace_score(repo_hot) == pytest.approx(2.0 ** (-3600 / (day * WORKSPACE_HALF_LIFE_DAYS)))
+    assert wb.workspace_score(repo_warm) == pytest.approx(2.0 ** (-5 / WORKSPACE_HALF_LIFE_DAYS))
 
 
 def test_newly_added_workspace_is_prioritized_without_being_pinned(tmp_path: Path):
@@ -332,7 +662,8 @@ def test_anchor_waits_for_discovery_and_reanchors_after_merge(tmp_path: Path):
     )
     assert wb.ordered_workspaces() == [repo_recent.resolve(), repo_later_added.resolve()]
 
-    # Releasing the anchor sorts live again and the accumulated activity (6 vs 3) moves the other workspace ahead.
+    # Releasing the anchor sorts live again and the accumulated activity (two sessions vs one) moves the other
+    # workspace ahead.
     wb.clear_sort_anchor()
     assert wb.ordered_workspaces() == [repo_later_added.resolve(), repo_recent.resolve()]
 
@@ -505,12 +836,26 @@ async def test_discover_disk_sessions_mixes_native_and_external(tmp_path: Path, 
     by_key = {item.key: item for item in found}
     assert native_session_key("native-1") in by_key
     assert by_key[native_session_key("native-1")].has_messages is True
+    assert (
+        by_key[native_session_key("native-1")].conversation_bytes
+        == (ws_folder / "native-1" / STORE_FILE).stat().st_size
+    )
     assert by_key[native_session_key("header-only-1")].has_messages is False
+    assert by_key[native_session_key("header-only-1")].conversation_bytes == (header_only / STORE_FILE).stat().st_size
     assert by_key[native_session_key("long-header-1")].has_messages is True
+    assert by_key[native_session_key("long-header-1")].conversation_bytes == (long_header / STORE_FILE).stat().st_size
     assert by_key[native_session_key("long-draft-1")].has_messages is False
     assert by_key[native_session_key("no-newline-1")].has_messages is False
     assert by_key[external_session_key("codex", ext.id)].has_messages is True
+    assert (
+        by_key[external_session_key("codex", ext.id)].conversation_bytes
+        == (ext_folder / ext.id / "events.jsonl").stat().st_size
+    )
     assert by_key[external_session_key("codex", broken.id)].has_messages is True
+    assert (
+        by_key[external_session_key("codex", broken.id)].conversation_bytes
+        == (ext_folder / broken.id / "events.jsonl").stat().st_size
+    )
 
 
 async def test_session_has_messages_helpers_match_discovery_without_creating_folders(tmp_path: Path, monkeypatch):
@@ -547,6 +892,41 @@ async def test_session_has_messages_helpers_match_discovery_without_creating_fol
     with (folder / ext.id / "events.jsonl").open("ab") as journal:
         journal.write(b'{"turn": 1, "kind": "user", "payload": {"text": "hi"}}\n')
     assert external_session_has_messages(repo, ext.id, registry_root=reg_root) is True
+
+
+async def test_session_bytes_helpers_match_files_without_creating_folders(tmp_path: Path, monkeypatch):
+    from zett_agent.messages import UserMessage
+
+    from zettcode.engine.storage.layout import find_workspace
+
+    store = tmp_path / "sessions"
+    reg_root = tmp_path / "daemon"
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(reg_root))
+    repo = tmp_path / "project"
+    repo.mkdir()
+
+    # A missing store is answered without creating one.
+    assert native_session_bytes(repo, "missing-1", store=store) is None
+    assert not store.exists()
+    assert native_session_bytes(repo, "../escape", store=store) is None
+    assert native_session_bytes(repo, "", store=store) is None
+
+    native_store = SessionStore(store, repo)
+    await native_store.append("native-1", "req-1", UserMessage(content="hi"))
+    data_path = native_store.session_path("native-1")
+    assert native_session_bytes(repo, "native-1", store=store) == data_path.stat().st_size
+    assert native_session_bytes(repo, "absent-1", store=store) is None
+
+    ext = ForegroundSession.create(repo, "codex", "gpt-5")
+    folder = find_workspace(reg_root / "external-history", repo)
+    events_path = folder / ext.id / "events.jsonl"
+    assert external_session_bytes(repo, ext.id, registry_root=reg_root) == events_path.stat().st_size
+    with events_path.open("ab") as journal:
+        journal.write(b'{"turn": 1, "kind": "user", "payload": {"text": "hi"}}\n')
+    assert external_session_bytes(repo, ext.id, registry_root=reg_root) == events_path.stat().st_size
+    assert external_session_bytes(repo, "00000000-0000-0000-0000-000000000000", registry_root=reg_root) is None
+    assert external_session_bytes(repo, "../escape", registry_root=reg_root) is None
+    assert external_session_bytes(repo, ext.id, registry_root=tmp_path / "absent-daemon") is None
 
 
 async def test_discover_excludes_daemons_and_deleted_worktrees(tmp_path: Path, monkeypatch):
@@ -726,3 +1106,4 @@ async def test_load_native_session_snapshot_restores_usage_and_cache_hit(tmp_pat
     assert snap.usage.cache_read_tokens == 8_000
     assert snap.usage.context_tokens == 10_000
     assert snap.usage.cache_hit_rate == 0.8
+    assert snap.conversation_bytes == session_store.session_path("sess-cache").stat().st_size

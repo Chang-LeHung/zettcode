@@ -295,10 +295,34 @@ class WorkbenchMixin(ShellState):
         title: str | None = None,
         usage: Usage | None = None,
     ) -> TuiSessionState:
-        from ..agent.workbench import TuiSessionState, external_session_key, native_session_key
+        from ..agent.workbench import (
+            TuiSessionState,
+            external_session_disk_state,
+            external_session_key,
+            native_session_disk_state,
+            native_session_key,
+        )
 
         ws = self.client.workspace.expanduser().resolve()
         primary_visible = self._visible_is_primary()
+
+        def seeded(existing: TuiSessionState | None, saved: tuple[int, float] | None) -> tuple[float, int | None, bool]:
+            if existing is not None:
+                last, size, estimated = (
+                    existing.last_activity_at,
+                    existing.conversation_bytes,
+                    existing.activity_estimated,
+                )
+                if saved is not None:
+                    if size is None:
+                        size = saved[0]
+                    if estimated:
+                        last, estimated = saved[1], False
+                return last, size, estimated
+            if saved is not None:
+                return saved[1], saved[0], False
+            return now, None, True
+
         if self._foreground_choice is not None:
             fg_id = self._foreground_session.id if self._foreground_session is not None else None
             key = (
@@ -307,6 +331,13 @@ class WorkbenchMixin(ShellState):
                 else "primary:external-draft"
             )
             existing_ext = workbench.sessions.get(key)
+            saved_ext = (
+                external_session_disk_state(ws, fg_id)
+                if fg_id is not None
+                and (existing_ext is None or existing_ext.conversation_bytes is None or existing_ext.activity_estimated)
+                else None
+            )
+            last_activity_at, conversation_bytes, activity_estimated = seeded(existing_ext, saved_ext)
             resolved_title = (
                 title
                 if title is not None
@@ -349,12 +380,20 @@ class WorkbenchMixin(ShellState):
                 turn_started_at=(existing_ext.turn_started_at if existing_ext is not None else now)
                 if self._turn_running
                 else None,
-                last_activity_at=existing_ext.last_activity_at if existing_ext is not None else now,
+                last_activity_at=last_activity_at,
+                conversation_bytes=conversation_bytes,
+                activity_estimated=activity_estimated,
                 is_primary_local=True,
             )
         sid = self.client.session.id
         key = native_session_key(sid)
         existing = workbench.sessions.get(key)
+        saved = (
+            native_session_disk_state(ws, sid, store=self._workbench_store())
+            if existing is None or existing.conversation_bytes is None or existing.activity_estimated
+            else None
+        )
+        last_activity_at, conversation_bytes, activity_estimated = seeded(existing, saved)
         resolved_title = (
             title
             if title is not None
@@ -398,7 +437,9 @@ class WorkbenchMixin(ShellState):
             else (existing.side_answer if existing is not None else None),
             status="working" if self._primary_running else "idle",
             turn_started_at=(existing.turn_started_at if existing is not None else now) if self._turn_running else None,
-            last_activity_at=existing.last_activity_at if existing is not None else now,
+            last_activity_at=last_activity_at,
+            conversation_bytes=conversation_bytes,
+            activity_estimated=activity_estimated,
             is_primary_local=True,
         )
 
@@ -429,6 +470,10 @@ class WorkbenchMixin(ShellState):
             updated.side_answer = old.side_answer
             updated.scroll_top = old.scroll_top
             updated.follow_tail = old.follow_tail
+            if self._turn_running and old.turn_started_at is not None:
+                updated.turn_started_at = old.turn_started_at
+                updated.last_activity_at = old.last_activity_at
+                updated.activity_estimated = False
             if updated.key == old.key:
                 updated.unread = old.unread
                 updated.sticky_tier2 = old.sticky_tier2
@@ -571,7 +616,7 @@ class WorkbenchMixin(ShellState):
             from ..agent.workbench import discover_disk_sessions
 
             try:
-                items = await asyncio.to_thread(discover_disk_sessions)
+                items = await asyncio.to_thread(discover_disk_sessions, store=self._workbench_store())
                 self._merge_discovered_sessions(items)
             except asyncio.CancelledError:
                 # A cancelled scan must not leave pending state behind if this workbench is reused.
@@ -594,6 +639,21 @@ class WorkbenchMixin(ShellState):
         task.add_done_callback(_settle)
         self._workbench_discovery_task = task
 
+    @staticmethod
+    def _seed_from_discovered(existing: TuiSessionState, item: DiscoveredSession) -> None:
+        """Enrich an existing row from discovery only when it names the same saved session."""
+        if (
+            existing.workspace != item.workspace
+            or existing.runtime_kind != item.runtime_kind
+            or existing.session_id != item.session_id
+        ):
+            return
+        if existing.conversation_bytes is None and item.conversation_bytes is not None:
+            existing.conversation_bytes = item.conversation_bytes
+        if existing.activity_estimated:
+            existing.last_activity_at = item.updated_at
+            existing.activity_estimated = False
+
     def _merge_discovered_sessions(self, items: list[DiscoveredSession]) -> None:
         workbench = self._workbench
         if workbench is None:
@@ -603,7 +663,11 @@ class WorkbenchMixin(ShellState):
         for item in items:
             if item.has_more_on_disk:
                 workbench.ensure_workspace(item.workspace).has_more_on_disk = True
-            if item.key in workbench.sessions or item.key in workbench.hidden_keys:
+            existing = workbench.sessions.get(item.key)
+            if existing is not None:
+                self._seed_from_discovered(existing, item)
+                continue
+            if item.key in workbench.hidden_keys:
                 continue
             workbench.add_session(
                 TuiSessionState(
@@ -618,6 +682,7 @@ class WorkbenchMixin(ShellState):
                     status="unloaded",
                     last_activity_at=item.updated_at,
                     has_messages=item.has_messages,
+                    conversation_bytes=item.conversation_bytes,
                 )
             )
         workbench.finish_discovery()
@@ -627,6 +692,57 @@ class WorkbenchMixin(ShellState):
         if self._sidebar is not None:
             self._sidebar.invalidate()
         self.app.invalidate()
+
+    def _refresh_conversation_bytes(self, session: TuiSessionState) -> None:
+        """Schedule one best-effort conversation-file size sample after a turn settles.
+
+        The stat runs off the event loop and is applied only when the same session and settlement
+        are still current, so a late sample can never overwrite a newer turn or another session.
+        A failed or missing stat leaves the last known size intact.
+        """
+        session_id = session.session_id
+        if session_id is None:
+            return
+        workspace = session.workspace
+        key = session.key
+        runtime_kind = session.runtime_kind
+        expected_activity = session.last_activity_at
+        store = self._workbench_store()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _sample() -> None:
+            from ..agent.workbench import external_session_bytes, native_session_bytes
+
+            try:
+                if runtime_kind == "external":
+                    size = await asyncio.to_thread(external_session_bytes, workspace, session_id)
+                else:
+                    size = await asyncio.to_thread(native_session_bytes, workspace, session_id, store=store)
+            except Exception:  # noqa: BLE001 - a size sample must never surface into the UI
+                logger.debug("workbench.size_sample_failed", extra={"session": session_id})
+                return
+            if size is None:
+                return
+            workbench = self._workbench
+            if workbench is None:
+                return
+            current = workbench.sessions.get(key)
+            if (
+                current is None
+                or current.session_id != session_id
+                or current.runtime_kind != runtime_kind
+                or current.last_activity_at != expected_activity
+            ):
+                return
+            if current.conversation_bytes == size:
+                return
+            current.conversation_bytes = size
+            self._invalidate_workbench()
+
+        loop.create_task(_sample())
 
     def _focus_composer(self) -> None:
         self.app.focus(self.composer)
@@ -728,7 +844,11 @@ class WorkbenchMixin(ShellState):
             if entry is not None:
                 entry.has_more_on_disk = more
             for item in items:
-                if item.key in workbench.sessions or item.key in workbench.hidden_keys:
+                existing = workbench.sessions.get(item.key)
+                if existing is not None:
+                    self._seed_from_discovered(existing, item)
+                    continue
+                if item.key in workbench.hidden_keys:
                     continue
                 workbench.add_session(
                     TuiSessionState(
@@ -743,6 +863,7 @@ class WorkbenchMixin(ShellState):
                         status="unloaded",
                         last_activity_at=item.updated_at,
                         has_messages=item.has_messages,
+                        conversation_bytes=item.conversation_bytes,
                     )
                 )
             self._invalidate_workbench()
@@ -1072,6 +1193,8 @@ class WorkbenchMixin(ShellState):
                         session.model = snap.model
                     if snap.effort and session.effort is None:
                         session.effort = snap.effort
+                    if snap.conversation_bytes is not None:
+                        session.conversation_bytes = snap.conversation_bytes
                     if session.driver is not None and hasattr(session.driver, "transcript"):
                         session.driver.transcript = session.transcript
                     session.transcript.notice("The other process has let go of this session; it is yours now.")
@@ -1096,9 +1219,14 @@ class WorkbenchMixin(ShellState):
 
                 from ..agent.conversation.external_replay import replay_external
                 from ..agent.conversation.transcript import Transcript
+                from ..agent.workbench import external_session_bytes
                 from .sessions import FOREGROUND_REPLAY_LIMIT
 
                 fg = await asyncio.to_thread(ForegroundSession.read, session.workspace, session.session_id)
+                if (
+                    size := await asyncio.to_thread(external_session_bytes, session.workspace, session.session_id)
+                ) is not None:
+                    session.conversation_bytes = size
                 page = await asyncio.to_thread(fg.history, limit=FOREGROUND_REPLAY_LIMIT)
                 rows = Transcript(
                     renderers=self._primary_transcript.renderers,
@@ -1149,6 +1277,8 @@ class WorkbenchMixin(ShellState):
                     session.model = snap.model
                 if snap.effort and session.effort is None:
                     session.effort = snap.effort
+                if snap.conversation_bytes is not None:
+                    session.conversation_bytes = snap.conversation_bytes
                 if session.last_activity_at <= 0:
                     session.last_activity_at = snap.updated_at
                 session.driver = self._build_native_driver(session)
@@ -1432,6 +1562,7 @@ class WorkbenchMixin(ShellState):
         session.status = "starting"
         session.turn_started_at = time()
         session.last_activity_at = session.turn_started_at
+        session.activity_estimated = False
         provisional = session.title in ("New session", UNTITLED_SESSION)
         should_name = session.runtime_kind == "native" and (provisional or session.auto_title_pending)
         if provisional:
@@ -1490,6 +1621,7 @@ class WorkbenchMixin(ShellState):
         session.status = "starting"
         session.turn_started_at = time()
         session.last_activity_at = session.turn_started_at
+        session.activity_estimated = False
         display = shown or text
         provisional = session.title in ("New session", UNTITLED_SESSION)
         should_name = session.runtime_kind == "native" and (provisional or session.auto_title_pending)
@@ -1806,6 +1938,7 @@ class WorkbenchMixin(ShellState):
         max_entries = getattr(getattr(self.agent.runtime, "config", None), "transcript_max_entries", None)
         reloaded: Transcript | None = None
         reloaded_usage: Usage | None = None
+        reloaded_bytes: int | None = None
         try:
             snap = await asyncio.to_thread(
                 load_native_session_snapshot,
@@ -1817,6 +1950,7 @@ class WorkbenchMixin(ShellState):
             )
             reloaded = snap.transcript
             reloaded_usage = snap.usage
+            reloaded_bytes = snap.conversation_bytes
         except Exception:  # noqa: BLE001 - fall back to worker history when store file is mocked/remote
             reloaded = None
             reloaded_usage = None
@@ -1851,6 +1985,8 @@ class WorkbenchMixin(ShellState):
         session.transcript = reloaded
         if reloaded_usage is not None:
             session.usage = reloaded_usage
+        if reloaded_bytes is not None:
+            session.conversation_bytes = reloaded_bytes
         if session.driver is not None and hasattr(session.driver, "transcript"):
             session.driver.transcript = reloaded
         if self._workbench is not None and self._workbench.active_session_key == session.key:
@@ -2299,7 +2435,7 @@ class WorkbenchMixin(ShellState):
             if not new_id:
                 self.flash("Fork failed: server did not return a session id.", level="error")
                 return None
-            from ..agent.workbench import TuiSessionState, native_session_key
+            from ..agent.workbench import TuiSessionState, native_session_bytes, native_session_key
 
             workbench = self._ensure_workbench()
             fork_key = native_session_key(new_id)
@@ -2314,6 +2450,7 @@ class WorkbenchMixin(ShellState):
                 title=title,
                 status="unloaded",
                 last_activity_at=time(),
+                conversation_bytes=native_session_bytes(session.workspace, new_id, store=self._workbench_store()),
             )
             workbench.add_session(forked)
             self._request_activate(fork_key)
@@ -2336,6 +2473,7 @@ class WorkbenchMixin(ShellState):
         session.status = "starting"
         session.turn_started_at = time()
         session.last_activity_at = session.turn_started_at
+        session.activity_estimated = False
         self._busy = True
         self._activity = Activity.RUNNING
         self.app.scheduler.animate("activity", active=True)
@@ -2659,6 +2797,7 @@ class WorkbenchMixin(ShellState):
         session.status = "starting"
         session.turn_started_at = time()
         session.last_activity_at = session.turn_started_at
+        session.activity_estimated = False
         driver = session.driver
 
         async def _run_msg() -> None:
@@ -3254,8 +3393,10 @@ class WorkbenchMixin(ShellState):
         session.turn_started_at = None
         session.attention_since = None
         session.last_activity_at = time()
+        session.activity_estimated = False
         session.outcome = outcome
         session.last_turn = turn
+        self._refresh_conversation_bytes(session)
         is_active = session.key == workbench.active_session_key
         if not is_active:
             session.unread = True

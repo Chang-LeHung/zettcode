@@ -443,6 +443,7 @@ class _RemoteSessions:
         from ..agent.workbench import (
             TuiSessionState,
             discover_workspace_sessions,
+            native_session_bytes,
             native_session_has_messages,
             native_session_key,
         )
@@ -474,6 +475,7 @@ class _RemoteSessions:
                                 status="unloaded",
                                 last_activity_at=updated.timestamp(),
                                 has_messages=native_session_has_messages(self._workspace, sid, store=store),
+                                conversation_bytes=native_session_bytes(self._workspace, sid, store=store),
                             )
                         )
                     results.append(SessionInfo(id=sid, title=title, created_at=created, updated_at=updated))
@@ -499,6 +501,7 @@ class _RemoteSessions:
                         status="unloaded",
                         last_activity_at=item.updated_at,
                         has_messages=item.has_messages,
+                        conversation_bytes=item.conversation_bytes,
                     )
                 )
             ts = datetime.fromtimestamp(item.updated_at, tz=timezone.utc)
@@ -947,7 +950,12 @@ class SecondaryCommandHost(CommandHost, CommandUi):
             # Check disk discovery for this workspace so `/resume <id>` always finds stored sessions.
             from zettcode.sdk.external_session import list_foreground_sessions
 
-            from ..agent.workbench import discover_workspace_sessions, external_session_has_messages
+            from ..agent.workbench import (
+                discover_workspace_sessions,
+                external_session_bytes,
+                external_session_has_messages,
+                native_session_bytes,
+            )
 
             discovered, _ = await asyncio.to_thread(
                 discover_workspace_sessions, self._session.workspace, limit=50, store=store
@@ -973,6 +981,7 @@ class SecondaryCommandHost(CommandHost, CommandUi):
                                 status="unloaded",
                                 last_activity_at=disc.updated_at,
                                 has_messages=disc.has_messages,
+                                conversation_bytes=disc.conversation_bytes,
                             )
                         )
                     break
@@ -994,6 +1003,7 @@ class SecondaryCommandHost(CommandHost, CommandUi):
                                     status="unloaded",
                                     last_activity_at=ext.updated_at.timestamp(),
                                     has_messages=external_session_has_messages(self._session.workspace, ext.id),
+                                    conversation_bytes=external_session_bytes(self._session.workspace, ext.id),
                                 )
                             )
                         break
@@ -1008,6 +1018,7 @@ class SecondaryCommandHost(CommandHost, CommandUi):
                         session_id=session_id,
                         status="unloaded",
                         has_messages=native_session_has_messages(self._session.workspace, session_id, store=store),
+                        conversation_bytes=native_session_bytes(self._session.workspace, session_id, store=store),
                     )
                 )
             else:

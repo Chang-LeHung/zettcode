@@ -201,20 +201,39 @@ def info_of(metadata: SessionMetadata, conversation: Path | None = None) -> Sess
     )
 
 
+def _aware_saved_time(value: datetime) -> datetime:
+    """Return a timezone-aware datetime, quoting a timezone-less saved value as UTC."""
+    try:
+        if value.tzinfo is not None and value.utcoffset() is not None:
+            return value
+    except (TypeError, ValueError, OverflowError):
+        pass
+    return value.replace(tzinfo=timezone.utc)
+
+
 def effective_updated_at(metadata: SessionMetadata, conversation: Path | None) -> datetime:
     """Return when the session last changed: the later of the stored time and the file's.
 
     The file's time wins for every session written since this layout began, because every
     message moves it. The stored time wins when a copy of the folder has an older one — and is
-    what carries the right order across for a session an older version recorded.
+    what carries the right order across for a session an older version recorded. A timezone-less
+    or otherwise unusable stored timestamp falls back to the file's modification time; when the
+    file cannot be statted, a timezone-less saved value is interpreted as UTC so mixed rows stay
+    mutually comparable.
     """
+    saved = metadata.updated_at
     if conversation is None:
-        return metadata.updated_at
+        return _aware_saved_time(saved)
     try:
         modified = datetime.fromtimestamp(conversation.stat().st_mtime_ns / 1e9, tz=timezone.utc)
-    except OSError:
-        return metadata.updated_at
-    return max(metadata.updated_at, modified)
+    except (OSError, OverflowError, ValueError):
+        return _aware_saved_time(saved)
+    try:
+        if saved.tzinfo is None or saved.utcoffset() is None:
+            return modified
+        return max(saved, modified)
+    except (TypeError, ValueError, OverflowError):
+        return modified
 
 
 def read_session_metadata(path: Path, session_id: str, *, require_readable: bool = False) -> SessionMetadata | None:

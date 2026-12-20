@@ -1872,7 +1872,7 @@ class WorkspaceSidebar(Widget):
         width: int,
         row: SidebarRow,
         labels: dict[Path, str],
-        scores: dict[Path, int],
+        scores: dict[Path, float],
         *,
         now: float,
         bg: str | None,
