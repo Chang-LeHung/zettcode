@@ -748,10 +748,10 @@ class Gateway:
             },
         }
 
-    def config(self) -> dict[str, Any]:
+    async def config(self) -> dict[str, Any]:
         """Return what the new-daemon form and the settings pages need to know."""
         try:
-            models = self.backend.models()
+            models = await asyncio.to_thread(self.backend.models)
         except ValueError as error:
             raise GatewayError(500, "config", str(error)) from error
         return {
@@ -893,7 +893,7 @@ class Gateway:
         # does not is a colleague to be asked, and a daemon has nobody to answer to otherwise.
         direct = bool(view["direct"])
         if pictures:
-            self._check_pictures(view, direct)
+            await self._check_pictures(view, direct)
         asked = False if direct else (view["kind"] == "daemon" if reply is None else reply)
         body = with_reply_request(text, self.backend.gateway_id) if asked else text
         limits = self.backend.limits
@@ -949,7 +949,7 @@ class Gateway:
                 self._save_inbox()
                 return
 
-    def _check_pictures(self, view: Mapping[str, Any], direct: bool) -> None:
+    async def _check_pictures(self, view: Mapping[str, Any], direct: bool) -> None:
         """Refuse pictures for a session that cannot use them, in words a person can act on, before anything is sent."""
         if self.backend.external:
             raise GatewayError(400, "no_pictures", "This gateway is an external session, which cannot send pictures")
@@ -960,7 +960,8 @@ class Gateway:
                 f"{view['name']} cannot be sent a picture: it does not run a chat's text as its own prompt",
             )
         name = view.get("model")
-        known = next((model for model in self.backend.models() if model.name == name), None)
+        models = await asyncio.to_thread(self.backend.models)
+        known = next((model for model in models if model.name == name), None)
         if known is not None and not known.multimodal:
             raise GatewayError(
                 400,
@@ -1126,7 +1127,7 @@ class Gateway:
             raise GatewayError(
                 403, "forbidden", "Starting a daemon with the full shell level was not allowed when the gateway started"
             )
-        model, effort = self._model_and_effort(form.get("model"), form.get("effort"))
+        model, effort = await self._model_and_effort(form.get("model"), form.get("effort"))
         resume = form.get("resume") or None
         if resume is not None and not (isinstance(resume, str) and SESSION_ID.match(resume)):
             raise GatewayError(400, "invalid", "A session to resume is named by its id")
@@ -1269,7 +1270,8 @@ class Gateway:
             # The role is the process's, so a restart on the session is the only place it can come back from.
             "system_prompt": daemon.system_prompt,
         }
-        known = {item.name: item for item in self.backend.models()}
+        models = await asyncio.to_thread(self.backend.models)
+        known = {item.name: item for item in models}
         note = ""
         if daemon.model and daemon.model in known:
             form["model"] = daemon.model
@@ -1363,8 +1365,8 @@ class Gateway:
             raise GatewayError(404, "not_found", str(error)) from error
         return {"text": text}
 
-    def _model_and_effort(self, model: object, effort: object) -> tuple[str | None, str | None]:
-        models = self.backend.models()
+    async def _model_and_effort(self, model: object, effort: object) -> tuple[str | None, str | None]:
+        models = await asyncio.to_thread(self.backend.models)
         chosen = str(model) if model else None
         if chosen is None:
             if effort:

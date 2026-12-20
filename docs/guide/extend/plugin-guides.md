@@ -576,6 +576,7 @@ Set `registration = HarnessRegistration(descriptor, factory)`:
 
 - `HarnessDescriptor.id` must match the entry-point name and declare a title, `Capabilities`, and optional `HarnessModel(id, label)` entries (no whitespace or colons in model IDs).
 - Selectable foreground models require both `resume` and `select_model` capabilities (`select_model` selects a model at open time, not mid-conversation).
+- Declare only capabilities the adapter actually honours: daemon features include `operator_approval`, `user_questions`, `daemon_read_only`, `daemon_workspace_write`, `daemon_plan`, `daemon_messaging`, and the effort flags; foreground features include `foreground_approval`, `foreground_interrupt`, `foreground_preview`, `foreground_workspace_write`, `foreground_plan`, and `foreground_broker`. `foreground_resume_tools` defaults to true; set it false when a resumed vendor thread cannot register host tools again.
 - Keep the catalog module free of vendor SDK imports; import the vendor SDK inside `factory`, which returns a `Harness` matching the descriptor's ID, title, and capabilities. Malformed or duplicate registrations are ignored.
 
 ## Child sessions and rendering aliases

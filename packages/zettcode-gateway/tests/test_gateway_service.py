@@ -729,7 +729,7 @@ async def test_a_daemons_log_is_read_and_an_unknown_daemon_has_none(tmp_path):
 async def test_the_form_is_told_the_models_the_roots_and_whether_full_is_allowed(tmp_path):
     gateway, _ = await make(tmp_path, allow_full=True)
 
-    config = gateway.config()
+    config = await gateway.config()
 
     assert [(model["name"], model["default"]) for model in config["models"]] == [("fast", True), ("deep", False)]
     assert config["models"][1]["efforts"] == ["low", "medium", "high"] and config["models"][1]["multimodal"]

@@ -26,7 +26,7 @@ from zettcode.engine.storage.store import SessionStore
 from zettcode.modes import MODE_FOLLOWUP
 from zettcode.sdk import daemons as sdk_daemons
 from zettcode.sdk.errors import SendError, SessionNotFoundError
-from zettcode.sdk.models import add_model, list_models, remove_model, update_model
+from zettcode.sdk.models import add_model, available_models, remove_model, update_model
 from zettcode.sdk.session import messages_of
 from zettcode.sdk.types import (
     DaemonInfo,
@@ -358,7 +358,7 @@ class ExternalBackend(Backend):
 
     # -- daemons and models -----------------------------------------------------------------------
     def models(self) -> list[ModelInfo]:
-        return list(list_models())
+        return list(available_models())
 
     def add_model(self, entry: dict[str, object]) -> list[ModelInfo]:
         return list(add_model(entry))

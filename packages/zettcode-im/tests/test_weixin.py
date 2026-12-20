@@ -379,7 +379,7 @@ def test_set_refuses_a_busy_daemon_and_writes_nothing(tmp_path: Path, monkeypatc
     ScanWorker.calls = []
     ScanWorker.running_now = True
     monkeypatch.setattr(cli, "Worker", ScanWorker)
-    monkeypatch.setattr("zettcode.sdk.models.list_models", lambda *a, **k: _models())
+    monkeypatch.setattr("zettcode.sdk.models.available_models", lambda *a, **k: _models())
 
     async def busy(session_id, *, keep=False):
         raise ConfigurationError("it is working on a turn")
@@ -409,7 +409,7 @@ def test_set_to_another_workspace_starts_a_new_session(tmp_path: Path, monkeypat
     ScanWorker.calls = []
     ScanWorker.running_now = False
     monkeypatch.setattr(cli, "Worker", ScanWorker)
-    monkeypatch.setattr("zettcode.sdk.models.list_models", lambda *a, **k: _models())
+    monkeypatch.setattr("zettcode.sdk.models.available_models", lambda *a, **k: _models())
 
     async def stop_daemon(session_id, *, keep=False):
         return "stopped; its record was kept"
@@ -434,7 +434,7 @@ def test_set_refuses_a_level_or_a_model_this_machine_does_not_have(tmp_path: Pat
     ScanWorker.calls = []
     ScanWorker.running_now = True
     monkeypatch.setattr(cli, "Worker", ScanWorker)
-    monkeypatch.setattr("zettcode.sdk.models.list_models", lambda *a, **k: _models())
+    monkeypatch.setattr("zettcode.sdk.models.available_models", lambda *a, **k: _models())
 
     assert cli.main(["set", "--state-dir", str(tmp_path), "--effort", "ultra"]) == 2
     assert "takes low, medium, high" in capsys.readouterr().out
@@ -447,7 +447,8 @@ def test_set_refuses_a_level_or_a_model_this_machine_does_not_have(tmp_path: Pat
 def test_the_default_level_of_a_model_this_machine_does_not_have_is_nothing(tmp_path: Path, monkeypatch) -> None:
     from zettcode.sdk.daemons import default_effort
 
-    monkeypatch.setattr("zettcode.sdk.models.list_models", lambda *a, **k: _models())
+    monkeypatch.setattr("zettcode.sdk.models.list_models", lambda *a, **k: [])
+    monkeypatch.setattr("zettcode.sdk.models.available_models", lambda *a, **k: _models())
 
     assert default_effort() == "medium", "the middle of low, medium, high"
     assert default_effort("Quick") == "low"
@@ -496,7 +497,7 @@ def test_moving_to_a_model_that_does_not_take_the_stored_level_unsets_it(tmp_pat
     ScanWorker.calls = []
     ScanWorker.running_now = False
     monkeypatch.setattr(cli, "Worker", ScanWorker)
-    monkeypatch.setattr("zettcode.sdk.models.list_models", lambda *a, **k: _models())
+    monkeypatch.setattr("zettcode.sdk.models.available_models", lambda *a, **k: _models())
 
     assert cli.main(["set", "--state-dir", str(tmp_path), "--model", "Quick"]) == 0
 
@@ -518,7 +519,7 @@ def test_set_does_not_save_when_the_daemon_could_not_be_stopped(tmp_path: Path, 
     ScanWorker.calls = []
     ScanWorker.running_now = True
     monkeypatch.setattr(cli, "Worker", ScanWorker)
-    monkeypatch.setattr("zettcode.sdk.models.list_models", lambda *a, **k: _models())
+    monkeypatch.setattr("zettcode.sdk.models.available_models", lambda *a, **k: _models())
 
     async def broken(session_id, *, keep=False):
         raise OSError("the process could not be signalled")
@@ -545,7 +546,7 @@ def test_set_does_not_save_when_the_bridge_did_not_stop(tmp_path: Path, monkeypa
             return "the bridge did not stop in 15 seconds; it was killed"
 
     monkeypatch.setattr(cli, "Worker", Stubborn)
-    monkeypatch.setattr("zettcode.sdk.models.list_models", lambda *a, **k: _models())
+    monkeypatch.setattr("zettcode.sdk.models.available_models", lambda *a, **k: _models())
     Stubborn.calls = []
     Stubborn.running_now = True
 
@@ -558,10 +559,11 @@ def test_the_default_level_is_nothing_when_the_configuration_lists_no_model_or_c
     from zettcode.sdk.daemons import default_effort
 
     monkeypatch.setattr("zettcode.sdk.models.list_models", lambda *a, **k: [])
+    monkeypatch.setattr("zettcode.sdk.models.available_models", lambda *a, **k: [])
     assert default_effort() == ""
 
     def broken(*_a, **_k):
         raise OSError("no such file")
 
-    monkeypatch.setattr("zettcode.sdk.models.list_models", broken)
+    monkeypatch.setattr("zettcode.sdk.models.available_models", broken)
     assert default_effort() == ""

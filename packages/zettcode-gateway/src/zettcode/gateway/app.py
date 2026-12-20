@@ -477,7 +477,7 @@ def create_app(settings: Settings, backend: Backend | None = None, *, static: Pa
         return gateway.status()
 
     async def config(_: Request) -> Any:
-        return gateway.config() | {"vendor_providers": vendor_bots.providers()}
+        return (await gateway.config()) | {"vendor_providers": vendor_bots.providers()}
 
     async def add_model(request: Request) -> Any:
         return await gateway.add_model(await body(request))

@@ -31,7 +31,7 @@ zettcode daemon spawn --name builder --title "tool builder" --permission safe
 | 选项 | 作用 |
 | --- | --- |
 | `-w DIR` | 工作目录（默认当前目录）。 |
-| `--model NAME` | `zettcode daemon model` 列出的模型（默认首个已配置模型）。 |
+| `--model NAME` | `zettcode daemon model` 列出的模型（默认首个已配置模型）。使用 `--harness <id>` 时为 `zettcode daemon model --harness <id>` 列出的 ID（省略则使用该 harness 的默认模型）。 |
 | `--effort LEVEL` | 推理档位（默认模型支持范围的中点）。 |
 | `--compact PERCENT` | 自动压缩阈值，按上下文窗口百分比设置（`> 0` 且 `<= 100`，如 `60` 或 `60%`）。仅覆盖本次运行，不改配置文件；`--resume` 时需重新传入以保持。 |
 | `-n`、`--name LABEL` | 在 `daemon list` 中显示的标签。 |
@@ -90,10 +90,10 @@ daemon 一次处理一条消息。忙碌时最多 64 条消息合并为下一轮
 | `zettcode daemon kill <id>` | 停止 daemon 并删除记录；保留已存会话。 |
 | `zettcode daemon delete <id>` | 永久删除 daemon 记录与会话历史。 |
 | `zettcode daemon update <id>` | 更新 `--model`、`--effort`、`--name`、`--title` 或 `--permission`。 |
-| `zettcode daemon model` | 列出 `spawn --model` 支持的模型（`--json` 便于脚本解析）。 |
+| `zettcode daemon model` | 列出 `spawn --model` 支持的模型（外部 harness 用 `--harness <id>`；`--json` 便于脚本解析）。 |
 
 - 回合运行期间，`stop` 和 `kill` 会拒绝执行；加 `--force` 强制停止。
-- `--model` 和 `--effort` 从下一轮生效。
+- `--model` 和 `--effort` 对 ZettCode daemon 从下一轮生效；外部 harness 会保持当前会话的模型（以及该 harness 支持的推理强度），需停止后用 `spawn --resume` 重新指定。
 - `--permission` 会重启运行中的 daemon，回合进行中时拒绝更改。
 - `--title` 可在不重启、不打断当前回合的情况下重命名运行中的原生 daemon，并同步更新 `/hub` 与 broker `@handle`。外部 harness 或旧版 daemon 需先停止再改标题。
 - 因重启系统、Ctrl-C 等异常退出的 daemon 会保留为 `dead`，直到执行 `kill` 或 `delete`。

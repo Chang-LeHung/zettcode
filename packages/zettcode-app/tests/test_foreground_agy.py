@@ -113,6 +113,7 @@ def _vendor(tmp_path, monkeypatch, app, script, *, harness="agy", broker_support
             foreground_approval=ApprovalCapability.ONCE,
             user_questions=True,
             foreground_broker=broker_supported,
+            foreground_resume_tools=harness != "codex",
             foreground_workspace_write=harness == "codex",
             foreground_plan=harness == "codex",
             interrupt_timeout=2 if harness == "codex" else None,

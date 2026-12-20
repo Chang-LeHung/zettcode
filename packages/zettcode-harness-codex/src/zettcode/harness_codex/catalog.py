@@ -32,6 +32,7 @@ CODEX = HarnessDescriptor(
         foreground_workspace_write=True,
         foreground_plan=True,
         foreground_broker=True,
+        foreground_resume_tools=False,
     ),
     commands=(HarnessCommand("/compact", "compact the Codex thread context"),),
 )

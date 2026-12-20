@@ -31,7 +31,7 @@ zettcode daemon spawn --name builder --title "tool builder" --permission safe
 | Option | Effect |
 | --- | --- |
 | `-w DIR` | Working directory (default: current directory). |
-| `--model NAME` | Model from `zettcode daemon model` (default: first configured model). |
+| `--model NAME` | Model from `zettcode daemon model` (default: first configured model). With `--harness <id>`, an ID from `zettcode daemon model --harness <id>` (omitting it uses that harness's default). |
 | `--effort LEVEL` | Reasoning effort (default: middle of the model's supported range). |
 | `--compact PERCENT` | Auto-compact threshold as a percentage of context window (`> 0` and `<= 100`, e.g., `60` or `60%`). Overrides `compact_percent` for this run only; pass again on `--resume` to keep it. |
 | `-n`, `--name LABEL` | Label shown in `daemon list`. |
@@ -90,10 +90,10 @@ A daemon processes one message at a time. While busy, up to 64 queued messages b
 | `zettcode daemon kill <id>` | Stop the daemon and remove its record; keep the stored session. |
 | `zettcode daemon delete <id>` | Remove both the daemon record and the stored session permanently. |
 | `zettcode daemon update <id>` | Update `--model`, `--effort`, `--name`, `--title`, or `--permission`. |
-| `zettcode daemon model` | List models accepted by `spawn --model` (`--json` for scripts). |
+| `zettcode daemon model` | List models accepted by `spawn --model` (`--harness <id>` for an external harness; `--json` for scripts). |
 
 - `stop` and `kill` refuse while a turn is active; pass `--force` to override.
-- `--model` and `--effort` updates apply on the next turn.
+- `--model` and `--effort` updates apply on the next turn for ZettCode daemons; external harnesses keep the conversation's model (and effort, where the harness supports it), so stop them and resume with `spawn --resume` to change either.
 - `--permission` restarts a running daemon and is refused during an active turn.
 - `--title` renames a running native daemon without restarting it or interrupting the active turn, updating `/hub` and the broker `@handle`. External harnesses and older daemons must be stopped first.
 - A daemon that exits unexpectedly (reboot, Ctrl-C) stays recorded as `dead` until you `kill` or `delete` it.

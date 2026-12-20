@@ -18,7 +18,7 @@ SDK 的每一个公开名字，按模块分组。签名取自已发布的包；�
 | [`zettcode.sdk.history`](#zettcode-sdk-history) | `HistorySource`、`NativeHistory`、`HistoryRead` |
 | [`zettcode.sdk.external_history`](#zettcode-sdk-external-history) | `HistoryPage`、`HistoryEvent` |
 | [`zettcode.sdk.handlers`](#zettcode-sdk-handlers) | 审批规则与处理函数类型 |
-| [`zettcode.sdk.models`](#zettcode-sdk-models) | `list_models`、`add_model`、`update_model`、`remove_model` |
+| [`zettcode.sdk.models`](#zettcode-sdk-models) | `list_models`、`available_models`、`add_model`、`update_model`、`remove_model` |
 | [`zettcode.sdk.errors`](#zettcode-sdk-errors) | 所有错误 |
 
 ## zettcode.sdk
@@ -53,6 +53,7 @@ from zettcode.sdk import (
     approve_commands,
     deny_all,
     add_model,
+    available_models,
     list_models,
     update_model,
     remove_model,
@@ -235,10 +236,13 @@ class Client:
 
 ```python
 def list_models(path=None) -> tuple[ModelInfo, ...]: ...
+def available_models(workspace=None, *, path=None, failures=None) -> tuple[ModelInfo, ...]: ...
 def add_model(entry, *, path=None) -> tuple[ModelInfo, ...]: ...
 def update_model(name, changes, *, path=None) -> tuple[ModelInfo, ...]: ...
 def remove_model(name, *, path=None) -> tuple[ModelInfo, ...]: ...
 ```
+
+`list_models` 只读取配置文件。`available_models` 还会为 `workspace` 加载已安装插件提供的模型（不构建 client、不打开会话）；若传入 `failures`，每个插件加载失败都会追加到其中。
 
 `entry` 和 `changes` 用文件里的键(`model`、`token`、`display_model`、`base_url`、`anthropic`、`responses_api`、
 `chat`、`multimodal`、`temperature`、`context_window`、`compact_percent`、`reasoning_efforts`)。`path` 默认是 `$ZETTCODE_CONFIG` 或

@@ -335,6 +335,10 @@ class Capabilities:
     # A foreground turn can host scoped broker tools and receive ordinary relayed text.
     # This advertises support, not permission to run a broker-initiated turn.
     foreground_broker: bool = False
+    # A resumed foreground conversation can register broker tools again. False keeps the first turn's tool set.
+    foreground_resume_tools: bool = True
+    # The adapter emits provisional AssistantPreview deltas during a foreground turn.
+    foreground_preview: bool = False
 
 
 HARNESS_ID_MAX = 40

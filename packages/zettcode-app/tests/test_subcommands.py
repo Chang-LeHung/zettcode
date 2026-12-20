@@ -416,6 +416,65 @@ async def test_model_catalog_updates_once_without_changing_bound_sessions(
     assert calls == [app.client.workspace]
 
 
+async def test_a_direct_qualified_model_waits_for_the_dynamic_catalog(monkeypatch, no_live_model_discovery):
+    from dataclasses import replace
+
+    monkeypatch.setattr(app_module.ZettCodeApp, "_start_model_discovery", no_live_model_discovery)
+    app = build_app(fresh_session=True)
+    started, release = asyncio.Event(), asyncio.Event()
+    actual = harnesses.external_backends()["codex"]
+
+    async def discover(workspace):
+        started.set()
+        await release.wait()
+        return (HarnessModel("fake-model", "Codex Test Model"),)
+
+    descriptor = actual.descriptor
+    backends = {"codex": replace(actual, descriptor=descriptor, model_discovery=discover)}
+    for module in ("app.ui.app", "app.ui.foreground", "sdk.external_session"):
+        monkeypatch.setattr(f"zettcode.{module}.external_backends", lambda: backends)
+    assert app.submit("/model codex:fake-model")
+    await asyncio.wait_for(started.wait(), 2)
+    assert app.task is not None and not app.task.done(), "the command waits for the pending probe"
+    release.set()
+    await asyncio.wait_for(app.task, 2)
+    assert app._foreground_choice == ForegroundChoice("codex", "Codex", "fake-model", "Codex Test Model")
+
+
+async def test_cancelling_a_direct_model_wait_leaves_the_probe_running(monkeypatch, no_live_model_discovery):
+    from dataclasses import replace
+
+    monkeypatch.setattr(app_module.ZettCodeApp, "_start_model_discovery", no_live_model_discovery)
+    app = build_app(fresh_session=True)
+    started, release = asyncio.Event(), asyncio.Event()
+    actual = harnesses.external_backends()["codex"]
+
+    async def discover(workspace):
+        started.set()
+        await release.wait()
+        return (HarnessModel("fake-model", "Codex Test Model"),)
+
+    descriptor = actual.descriptor
+    backends = {"codex": replace(actual, descriptor=descriptor, model_discovery=discover)}
+    for module in ("app.ui.app", "app.ui.foreground", "sdk.external_session"):
+        monkeypatch.setattr(f"zettcode.{module}.external_backends", lambda: backends)
+    assert app.submit("/model codex:fake-model")
+    await asyncio.wait_for(started.wait(), 2)
+    probe = app._foreground_catalog_task
+    assert probe is not None and not probe.done()
+    assert app.task is not None
+    app.task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await app.task
+    assert not probe.cancelled(), "cancelling the command must not cancel the shell's catalog probe"
+    release.set()
+    await asyncio.wait_for(probe, 2)
+
+    terminal = _harness(app)
+    terminal.write("/model ")
+    assert any(item.value == "codex:fake-model" for item in app.completions.items)
+
+
 async def test_failed_model_discovery_only_retries_on_explicit_picker_open(monkeypatch, no_live_model_discovery):
     monkeypatch.setattr(app_module.ZettCodeApp, "_start_model_discovery", no_live_model_discovery)
     app = build_app(fresh_session=True)

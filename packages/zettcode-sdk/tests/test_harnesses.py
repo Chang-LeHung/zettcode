@@ -117,6 +117,34 @@ async def test_optional_workspace_model_discovery(tmp_path, monkeypatch, result)
     assert cancelled.is_set() == (result == "timeout")
 
 
+def test_a_descriptor_title_with_control_characters_is_ignored(monkeypatch, caplog):
+    bad = HarnessDescriptor("bad-title", "Bad\x1b[0m", Capabilities(resume=True, select_model=True))
+    module = ModuleType("test_harness_bad_title")
+    module.registration = HarnessRegistration(bad, lambda: pytest.fail("loaded an adapter during discovery"))
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    assert harnesses.discover_harnesses([point("bad-title", "test_harness_bad_title:registration")]) == {}
+    assert "bad-title" in caplog.text
+
+
+def test_explicit_auto_follows_operator_approval_rather_than_the_harness_id():
+    from zettcode.daemon.process import _check_external_options
+
+    capabilities = Capabilities(operator_approval=True, interrupt_timeout=1.0)
+    _check_external_options("third-party", "Third Party", capabilities, "auto", "default", None, None, {}, {})
+
+
+def test_a_saved_external_daemon_accepts_auto_for_any_harness(tmp_path):
+    from dataclasses import replace
+
+    state = State("s", str(tmp_path), 1, "idle", "t", 1.0, harness="third-party", permission="auto")
+    state.save(tmp_path)
+    loaded = State.load(tmp_path)
+    assert loaded is not None and loaded.permission == "auto"
+    state = replace(state, permission="nonsense")
+    state.save(tmp_path)
+    assert State.load(tmp_path) is None
+
+
 def test_duplicate_reserved_and_unusable_entries_do_not_hide_other_catalogs(monkeypatch, caplog):
     catalog = ModuleType("test_harness_metadata")
     catalog.valid = HarnessRegistration(DESCRIPTOR, lambda: pytest.fail("loaded an adapter during discovery"))

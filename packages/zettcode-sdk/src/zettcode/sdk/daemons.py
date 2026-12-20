@@ -51,7 +51,9 @@ __all__ = [
 PERMISSIONS = ("deny", "ask", "safe", "full")
 
 
-def default_effort(model: str | None = None, *, path: str | Path | None = None) -> str:
+def default_effort(
+    model: str | None = None, *, path: str | Path | None = None, workspace: str | Path | None = None
+) -> str:
     """Return the reasoning level a daemon runs at when nobody names one: the middle of what its model accepts.
 
     Providers do not all take every level, and a model's own default is not always in the middle of them, so the
@@ -60,14 +62,16 @@ def default_effort(model: str | None = None, *, path: str | Path | None = None) 
     ``medium``, and of ``off … ultra`` (eight) it is ``high``.
 
     Args:
-        model: The model by the name :func:`~zettcode.sdk.models.list_models` gives, or ``None`` for the first
-            configured.
+        model: The model by the name :func:`~zettcode.sdk.models.list_models` or
+            :func:`~zettcode.sdk.models.available_models` gives, or ``None`` for the first one.
         path: The configuration file, or the default one.
+        workspace: The directory the daemon will work in, or ``None`` for the current directory; a plugin's
+            offered models are read for this workspace.
 
     Returns:
-        The level's name, or an empty string when the configuration lists no model to ask.
+        The level's name, or an empty string when no model is available to ask.
     """
-    from .models import list_models
+    from .models import available_models, list_models
 
     try:
         listed = list_models(path)
@@ -75,16 +79,32 @@ def default_effort(model: str | None = None, *, path: str | Path | None = None) 
         # No configuration to read is a daemon that runs on the model's own default, not a spawn that fails: the
         # same file is read again by the child, which says what it thinks of it.
         return ""
-    if not listed:
-        return ""
-    chosen = listed[0]
-    if model:
-        matched = [info for info in listed if info.name == model or info.model == model]
-        if len(matched) != 1:
-            # A name this machine does not have, or one two entries answer to: no level is the honest answer, and
-            # the start that follows says which models there are.
+    chosen = None
+    if listed:
+        if model:
+            matched = [info for info in listed if info.name == model or info.model == model]
+            if len(matched) > 1:
+                # A name this machine does not have, or one two entries answer to: no level is the honest answer, and
+                # the start that follows says which models there are.
+                return ""
+            chosen = matched[0] if matched else None
+        else:
+            chosen = listed[0]
+    if chosen is None:
+        # The file lists none (or not the named one): a plugin may offer it.
+        try:
+            available = available_models(
+                Path(workspace).expanduser() if workspace is not None else Path.cwd(), path=path
+            )
+        except (OSError, ValueError):
             return ""
-        chosen = matched[0]
+        if model:
+            matched = [info for info in available if info.name == model or info.model == model]
+            chosen = matched[0] if len(matched) == 1 else None
+        else:
+            chosen = available[0] if available else None
+    if chosen is None:
+        return ""
     levels = [str(level) for level in chosen.efforts]
     return levels[len(levels) // 2] if levels else ""
 
@@ -318,8 +338,8 @@ async def spawn_daemon(
 
     Args:
         workspace: The directory it works in; it has to exist.
-        model: The model to run on, by the name :func:`~zettcode.sdk.models.list_models` gives, or ``None`` for the
-            first configured.
+        model: The model to run on, by the name :func:`~zettcode.sdk.models.available_models` gives, or ``None`` for
+            the first one.
         effort: The reasoning level, or ``None`` for the model's own.
         resume: A stored session of that workspace to continue instead of starting an empty one.
         harness: The harness to run, defaulting to the saved harness on resume or ZettCode for a new daemon.

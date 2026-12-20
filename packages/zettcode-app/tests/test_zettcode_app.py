@@ -3952,7 +3952,9 @@ async def test_foreground_picker_binds_only_on_first_text_and_new_resets(monkeyp
     release = asyncio.Event()
 
     class External:
-        async def prompt(self, prompt, *, on_event, on_preview, on_commands=None):
+        async def prompt(
+            self, prompt, *, on_event, on_preview, on_approval=None, on_question=None, on_commands=None, **kwargs
+        ):
             assert on_preview is not None
             prompts.append(prompt.text)
             on_event(AssistantText("external answer"))

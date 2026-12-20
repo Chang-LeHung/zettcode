@@ -1660,6 +1660,21 @@ def test_claude_record_update_and_delete_do_not_touch_zettcode_storage(home):
     assert folder.exists() and Registry().find("01a1") is None
 
 
+def test_updating_permission_for_an_external_adapter_without_auto_fails_cleanly(home, monkeypatch):
+    from zettcode.harness import Capabilities
+    from zettcode.sdk import harnesses
+
+    original = harnesses.external_backends()["agy"]
+    descriptor = replace(original.descriptor, capabilities=Capabilities(resume=True, select_model=True))
+    monkeypatch.setattr(process, "external_backends", lambda: {"agy": replace(original, descriptor=descriptor)})
+    record = Registry().record(home, "01a1", create=True)
+    record.save(replace(state_for(home, pid=0), harness="agy", permission="auto"))
+    record.beat()
+
+    with pytest.raises(process.UpdateFailed, match="do not support changing permission"):
+        process.Daemons().update(record, permission="deny")
+
+
 @pytest.mark.parametrize("harness", ["claude-code", "another-external-harness"])
 def test_live_title_refuses_external_harnesses_without_changing_the_record(home, harness):
     record = Registry().record(home, "01a1", create=True)
@@ -2847,6 +2862,44 @@ def test_model_lists_what_a_spawn_can_be_given(home, capsys):
     assert "spawn --model" in shown, "the reader is told what to do with the names"
 
 
+def test_model_lists_a_plugin_provided_model(home, monkeypatch, capsys):
+    from zettcode.sdk import models as models_module
+    from zettcode.sdk.types import ModelInfo
+
+    offered = ModelInfo(
+        "Demo Model", "demo-model", 64_000, False, ("low", "medium", "high"), provider="demo", token_env="DEMO_KEY"
+    )
+    monkeypatch.setattr(models_module, "available_models", lambda workspace, **options: (offered,))
+    assert daemon_program(["model", "-w", str(home)]) == 0
+
+    shown = capsys.readouterr().out
+    assert "Demo Model" in shown and "demo-model" in shown and "64,000" in shown
+    assert "Demo Model (default)" in shown
+    assert "plugin demo" in shown and "needs $DEMO_KEY" in shown
+
+    assert daemon_program(["model", "-w", str(home), "--json"]) == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert listed[0]["provider"] == "demo" and listed[0]["token_env"] == "DEMO_KEY"
+
+
+def test_a_plugin_provided_model_can_be_requested_for_a_running_daemon(home, monkeypatch):
+    from zettcode.sdk import models as models_module
+    from zettcode.sdk.types import ModelInfo
+
+    offered = ModelInfo("Demo Model", "demo-model", 64_000, False, ("low", "medium", "high"), provider="demo")
+    monkeypatch.setattr(models_module, "available_models", lambda *args, **options: (offered,))
+    record = Registry().record(home, "01a1", create=True)
+    record.save(state_for(home))
+    record.beat()
+    running = Registry().find("01a1")
+    assert running is not None
+
+    updated = process.Daemons().update(running, model="Demo Model", effort="medium")
+
+    assert updated.state is not None
+    assert (updated.state.requested_model, updated.state.requested_effort) == ("Demo Model", "medium")
+
+
 def test_model_json_is_what_a_program_reads(home, capsys):
     assert daemon_program(["model", "-w", str(home), "--json"]) == 0
 
@@ -2861,6 +2914,131 @@ def test_model_without_a_configuration_says_why(tmp_path, monkeypatch, capsys):
     assert daemon_program(["model", "-w", str(tmp_path)]) == 1
 
     assert "zettcode daemon:" in capsys.readouterr().err
+
+
+def _demo_backend(discover, *, models=()):
+    from zettcode.harness import Capabilities, HarnessDescriptor
+    from zettcode.sdk.harnesses import ExternalBackend
+
+    descriptor = HarnessDescriptor("demo", "Demo Harness", Capabilities(resume=True, select_model=True), tuple(models))
+    return ExternalBackend(
+        descriptor,
+        lambda: pytest.fail("listing models must not load the adapter"),
+        model_discovery=discover,
+    )
+
+
+def test_model_lists_the_external_harness_catalog_for_the_workspace(home, monkeypatch, capsys):
+    from zettcode.harness import HarnessModel
+    from zettcode.sdk import harnesses
+
+    seen = []
+
+    async def discover(workspace):
+        seen.append(workspace)
+        return HarnessModel("vendor-one", "Vendor One"), HarnessModel("vendor-two", "Vendor Two")
+
+    monkeypatch.setattr(harnesses, "external_backends", lambda: {"demo": _demo_backend(discover)})
+    assert daemon_program(["model", "--harness", "demo", "-w", str(home)]) == 0
+
+    shown = capsys.readouterr().out
+    assert "vendor-one" in shown and "Vendor One" in shown
+    assert "vendor-two" in shown and "Vendor Two" in shown
+    assert "(default)" not in shown, "an external harness uses its own default when --model is omitted"
+    assert "spawn --harness demo --model <id>" in shown
+    assert seen == [home.resolve()]
+
+
+def test_model_json_for_an_external_harness_names_the_harness_and_catalog(home, monkeypatch, capsys):
+    from zettcode.harness import HarnessModel
+    from zettcode.sdk import harnesses
+
+    async def discover(workspace):
+        return (HarnessModel("vendor-one", "Vendor One"),)
+
+    monkeypatch.setattr(harnesses, "external_backends", lambda: {"demo": _demo_backend(discover)})
+    assert daemon_program(["model", "--harness", "demo", "-w", str(home), "--json"]) == 0
+
+    listed = json.loads(capsys.readouterr().out)
+    assert listed == {
+        "harness": "demo",
+        "title": "Demo Harness",
+        "fallback": False,
+        "models": [{"id": "vendor-one", "label": "Vendor One"}],
+    }
+
+
+def test_model_external_harness_does_not_need_a_native_configuration(tmp_path, monkeypatch, capsys):
+    from zettcode.harness import HarnessModel
+    from zettcode.sdk import harnesses
+
+    monkeypatch.setenv("ZETTCODE_CONFIG", str(tmp_path / "absent.toml"))
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+
+    async def discover(path):
+        return (HarnessModel("vendor-one", "Vendor One"),)
+
+    monkeypatch.setattr(harnesses, "external_backends", lambda: {"demo": _demo_backend(discover)})
+    assert daemon_program(["model", "--harness", "demo", "-w", str(workspace)]) == 0
+    assert "vendor-one" in capsys.readouterr().out
+
+
+def test_model_external_harness_reports_an_empty_or_failed_catalog(tmp_path, monkeypatch, capsys):
+    from zettcode.sdk import harnesses
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+
+    async def discover(_workspace):
+        raise OSError("vendor CLI is not installed")
+
+    monkeypatch.setattr(harnesses, "external_backends", lambda: {"demo": _demo_backend(discover)})
+    assert daemon_program(["model", "--harness", "demo", "-w", str(workspace)]) == 1
+    error = capsys.readouterr().err
+    assert "Demo Harness lists no models" in error and "could not be read" in error
+
+
+def test_model_external_harness_falls_back_to_its_static_catalog(tmp_path, monkeypatch, capsys):
+    from zettcode.harness import HarnessModel
+    from zettcode.sdk import harnesses
+
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+
+    async def discover(_workspace):
+        return ()
+
+    backend = _demo_backend(discover, models=(HarnessModel("static-one", "Static One"),))
+    monkeypatch.setattr(harnesses, "external_backends", lambda: {"demo": backend})
+    assert daemon_program(["model", "--harness", "demo", "-w", str(workspace), "--json"]) == 0
+    captured = capsys.readouterr()
+    listed = json.loads(captured.out)
+    assert listed["fallback"] is True
+    assert listed["models"] == [{"id": "static-one", "label": "Static One"}]
+    assert "live model discovery for Demo Harness failed" in captured.err
+
+
+def test_model_external_harness_refuses_a_workspace_that_is_not_a_directory(tmp_path, monkeypatch, capsys):
+    from zettcode.sdk import harnesses
+
+    async def discover(_workspace):
+        raise AssertionError("the probe must not run without a workspace")
+
+    monkeypatch.setattr(harnesses, "external_backends", lambda: {"demo": _demo_backend(discover)})
+    assert daemon_program(["model", "--harness", "demo", "-w", str(tmp_path / "missing")]) == 1
+    assert "is not a directory" in capsys.readouterr().err
+
+
+def test_model_external_harness_names_the_installed_harnesses_when_unknown(monkeypatch, capsys):
+    from zettcode.sdk import harnesses
+
+    async def discover(_workspace):
+        raise AssertionError("an unknown harness has no probe")
+
+    monkeypatch.setattr(harnesses, "external_backends", lambda: {"demo": _demo_backend(discover)})
+    assert daemon_program(["model", "--harness", "missing"]) == 1
+    assert "no harness called 'missing'; installed: zettcode, demo" in capsys.readouterr().err
 
 
 def test_a_record_points_at_its_own_log(home):
@@ -3127,6 +3305,27 @@ def test_the_default_level_of_a_model_is_the_middle_of_the_ones_it_takes(home):
     from zettcode.sdk.daemons import default_effort
 
     assert default_effort() == "high", "the model here lists all eight levels"
+
+
+def test_the_default_level_of_a_plugin_model_comes_from_its_offered_levels(tmp_path, monkeypatch):
+    from zettcode.sdk import models as models_module
+    from zettcode.sdk.daemons import default_effort
+    from zettcode.sdk.types import ModelInfo
+
+    path = tmp_path / "config.toml"
+    path.write_text("", encoding="utf-8")
+    offered = ModelInfo("Demo Model", "demo-model", 64_000, False, ("low", "medium", "high"), provider="demo")
+    seen = []
+
+    def offered_models(workspace, **options):
+        seen.append(workspace)
+        return (offered,)
+
+    monkeypatch.setattr(models_module, "available_models", offered_models)
+
+    assert default_effort("Demo Model", path=path, workspace=tmp_path) == "medium"
+    assert default_effort("demo-model", path=path, workspace=tmp_path) == "medium"
+    assert seen == [tmp_path, tmp_path]
 
 
 def test_a_shell_level_is_refused_while_the_daemon_is_working_and_nothing_is_written(home):

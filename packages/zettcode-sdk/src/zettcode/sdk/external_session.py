@@ -475,7 +475,10 @@ class ForegroundSession:
 
     def can_bind_broker_tools(self, *, allow_unbound: bool = False) -> bool:
         """Whether this binding can host broker tools, independently of the caller's trust decision."""
-        if self.harness != "codex":
+        backend = external_backends().get(self.harness)
+        if backend is None:
+            return False
+        if backend.descriptor.capabilities.foreground_resume_tools:
             return True
         journal = _journal(self.workspace, self.id)
         try:
@@ -675,13 +678,13 @@ class ForegroundSession:
             if has_turns and not handle:
                 raise ConfigurationError("External session has history but no vendor resume handle")
             resuming = has_turns or (capabilities.bound_effort and handle is not None)
-            track_messaging = self.harness == "codex"
+            track_messaging = not capabilities.foreground_resume_tools
             if track_messaging and resuming and not journal.has_foreground_messaging():
-                # The vendor's saved thread cannot acquire tools on resume.
+                # The vendor's saved conversation cannot acquire tools on resume.
                 tools = ()
             can_reply = any(tool.name == REPLY_TOOL for tool in tools)
             if track_messaging and relayed is not None and not can_reply:
-                raise ConfigurationError("This Codex session has no active broker reply tools")
+                raise ConfigurationError(f"This {backend.title} session has no active broker reply tools")
             effort = journal.effort()
             require_effort(adapter, effort)
             active = False

@@ -1425,15 +1425,15 @@ class Runner:
         return await self.client.session.resumable()
 
     # -- the models the config file lists ------------------------------------
-    def models_now(self) -> tuple[ModelInfo, ...]:
+    async def models_now(self) -> tuple[ModelInfo, ...]:
         """Return the configured models, from the client when there is one and from the file when there is not."""
         if self._client is not None:
             if self._slot is not None:
                 self._refresh_stale_catalog(self._slot)
             return tuple(self._client.models)
-        from zettcode.sdk import list_models
+        from zettcode.sdk.models import available_models
 
-        return list_models(self.settings.config_path)
+        return await asyncio.to_thread(available_models, self.settings.workspace, path=self.settings.config_path)
 
     @property
     def harnesses(self) -> HarnessLibrary:
@@ -1491,9 +1491,10 @@ class Runner:
         """
         if self._factory is not None:
             return self._factory()
-        from zettcode.sdk import Client, list_models
+        from zettcode.sdk import Client
+        from zettcode.sdk.models import available_models
 
-        models = list_models(self.settings.config_path)
+        models = await asyncio.to_thread(available_models, self.settings.workspace, path=self.settings.config_path)
         if not models:
             return None
         # A name is resolved by the client, which resolves it as every layer does (the display name first, the
