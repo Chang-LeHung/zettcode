@@ -23,6 +23,8 @@ from starlette.exceptions import HTTPException as StarletteHTTPException
 from starlette.types import Receive, Scope, Send
 
 from zettcode.sdk.errors import (
+    BotNotFoundError,
+    BotTaskNotFoundError,
     ConfigurationError,
     NothingToDoError,
     RunError,
@@ -31,6 +33,7 @@ from zettcode.sdk.errors import (
     SessionBusyError,
     SessionLockedError,
     SessionNotFoundError,
+    WorktreeError,
     ZettCodeError,
 )
 from zettcode.sdk.models import add_model as add_model_entry
@@ -44,6 +47,16 @@ from .schemas import (
     AnswerOut,
     ApprovalAnswer,
     ApprovalPolicy,
+    BotCreate,
+    BotOut,
+    BotRolesOut,
+    BotsOut,
+    BotTaskCancelIn,
+    BotTaskCreate,
+    BotTaskOut,
+    BotTasksOut,
+    BotTaskStatusName,
+    BotUpdate,
     CancelledOut,
     ClosedOut,
     CommandIn,
@@ -108,6 +121,10 @@ from .schemas import (
     WorkspaceUsageOut,
 )
 from .serialize import (
+    bot_counts_out,
+    bot_out,
+    bot_role_out,
+    bot_task_out,
     check_out,
     compaction_out,
     context_out,
@@ -132,6 +149,9 @@ ClientFactory = Callable[[], Any]
 #: The exceptions that become a client error, and the code and status each one gets.
 FAILURES: tuple[tuple[type[BaseException], int, str], ...] = (
     (SessionNotFoundError, 404, "not_found"),
+    (BotNotFoundError, 404, "not_found"),
+    (BotTaskNotFoundError, 404, "not_found"),
+    (WorktreeError, 409, "worktree_error"),
     (SessionLockedError, 409, "locked"),
     (SessionBusyError, 409, "busy"),
     (NothingToDoError, 409, "nothing_to_do"),
@@ -296,17 +316,23 @@ def runner_of(request: Request) -> Runner:
 RunnerDep = Annotated[Runner, Depends(runner_of)]
 
 
-def create_app(settings: Settings, *, client_factory: ClientFactory | None = None) -> FastAPI:
+def create_app(
+    settings: Settings,
+    *,
+    client_factory: ClientFactory | None = None,
+    bot_coordinator: Any | None = None,
+) -> FastAPI:
     """Build the application for one workspace.
 
     Args:
         settings: The workspace, the socket it will be served on, the token and how a run starts.
         client_factory: Builds the client; the real SDK client on the workspace unless a test supplies one.
+        bot_coordinator: Optional :class:`~zettcode.sdk.bot_runner.BotCoordinator` override for Bot endpoints.
     """
 
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
-        runner = Runner(settings, client_factory)
+        runner = Runner(settings, client_factory, bot_coordinator=bot_coordinator)
         await runner.start()
         app.state.runner = runner
         try:
@@ -1072,6 +1098,114 @@ def create_app(settings: Settings, *, client_factory: ClientFactory | None = Non
     async def answer_message(message_id: str, runner: RunnerDep, session_id: str | None = None) -> StreamingResponse:
         """Answer one message another session sent, streaming the turn exactly as ``/prompts`` does."""
         return await message_stream_of(runner, message_id, session_id=session_id)
+
+    @protected.get("/bot-roles", response_model=BotRolesOut, tags=["bots"])
+    async def list_bot_roles(runner: RunnerDep) -> BotRolesOut:
+        """List Bot role templates registered by installed plugins."""
+        roles = getattr(runner.client, "bot_roles", ()) if runner.ready else ()
+        return BotRolesOut(roles=[bot_role_out(role) for role in roles])
+
+    @protected.get("/bots", response_model=BotsOut, tags=["bots"])
+    async def list_bots(runner: RunnerDep) -> BotsOut:
+        """List all registered Bots along with their live task counts."""
+        coordinator = runner.bots
+        return BotsOut(bots=[bot_out(bot, coordinator.counts(bot.bot_id)) for bot in coordinator.list_bots()])
+
+    @protected.post("/bots", response_model=BotOut, tags=["bots"], status_code=201)
+    async def create_bot(body: BotCreate, runner: RunnerDep) -> BotOut:
+        """Register a new Bot targeting a workspace directory."""
+        coordinator = runner.bots
+        workspace = Path(body.workspace) if body.workspace is not None else runner.settings.workspace
+        created = coordinator.create_bot(
+            body.name,
+            workspace,
+            bot_id=body.bot_id,
+            role=body.role,
+            session_id=body.session_id,
+            worker_permission=body.worker_permission,
+            max_concurrency=body.max_concurrency,
+            model=body.model,
+            effort=body.effort,
+            custom_prompt=body.custom_prompt,
+            base_branch=body.base_branch,
+            pinned=body.pinned,
+        )
+        return bot_out(created, coordinator.counts(created.bot_id))
+
+    @protected.get("/bots/{bot_id}", response_model=BotOut, tags=["bots"])
+    async def get_bot(bot_id: str, runner: RunnerDep) -> BotOut:
+        """Fetch one registered Bot and its task counts."""
+        coordinator = runner.bots
+        record = coordinator.get_bot(bot_id)
+        return bot_out(record, coordinator.counts(record.bot_id))
+
+    @protected.patch("/bots/{bot_id}", response_model=BotOut, tags=["bots"])
+    async def update_bot(bot_id: str, body: BotUpdate, runner: RunnerDep) -> BotOut:
+        """Update fields on an existing Bot."""
+        coordinator = runner.bots
+        fields = body.model_dump(exclude_unset=True)
+        updated = coordinator.update_bot(bot_id, **fields)
+        return bot_out(updated, coordinator.counts(updated.bot_id))
+
+    @protected.delete("/bots/{bot_id}", response_model=BotOut, tags=["bots"])
+    async def delete_bot(bot_id: str, runner: RunnerDep, cleanup_worktrees: bool = False) -> BotOut:
+        """Stop running tasks for a Bot, remove its ledger, and delete it from the registry."""
+        coordinator = runner.bots
+        counts = coordinator.counts(bot_id)
+        deleted = await coordinator.delete_bot(bot_id, cleanup_worktrees=cleanup_worktrees)
+        return bot_out(deleted, counts)
+
+    @protected.get("/bots/{bot_id}/tasks", response_model=BotTasksOut, tags=["bots"])
+    async def list_bot_tasks(
+        bot_id: str,
+        runner: RunnerDep,
+        status: BotTaskStatusName | None = None,
+    ) -> BotTasksOut:
+        """List tasks tracked in one Bot's ledger, optionally filtered by status."""
+        coordinator = runner.bots
+        tasks = coordinator.list_tasks(bot_id, status=status)
+        return BotTasksOut(
+            bot_id=bot_id,
+            counts=bot_counts_out(coordinator.counts(bot_id)),
+            tasks=[bot_task_out(task) for task in tasks],
+        )
+
+    @protected.post("/bots/{bot_id}/tasks", response_model=BotTaskOut, tags=["bots"], status_code=201)
+    async def submit_bot_task(bot_id: str, body: BotTaskCreate, runner: RunnerDep) -> BotTaskOut:
+        """Enqueue a new worktree task for a Bot and optionally start eligible queued tasks."""
+        coordinator = runner.bots
+        task = await coordinator.submit_task(
+            bot_id,
+            body.title,
+            body.prompt,
+            task_id=body.task_id,
+            depends_on=body.depends_on,
+            branch=body.branch,
+            base_ref=body.base_ref,
+            permission=body.permission,
+            model=body.model,
+            effort=body.effort,
+            auto_start=body.auto_start,
+        )
+        return bot_task_out(task)
+
+    @protected.get("/bots/{bot_id}/tasks/{task_id}", response_model=BotTaskOut, tags=["bots"])
+    async def get_bot_task(bot_id: str, task_id: str, runner: RunnerDep) -> BotTaskOut:
+        """Fetch one task from a Bot's ledger, including its output excerpt and status."""
+        return bot_task_out(runner.bots.get_task(bot_id, task_id))
+
+    @protected.post("/bots/{bot_id}/tasks/{task_id}/cancel", response_model=BotTaskOut, tags=["bots"])
+    async def cancel_bot_task(
+        bot_id: str,
+        task_id: str,
+        runner: RunnerDep,
+        body: BotTaskCancelIn | None = None,
+    ) -> BotTaskOut:
+        """Cancel a pending or running Bot task, stopping its worktree daemon if running."""
+        reason = body.reason if body is not None else "Cancelled by user"
+        cleanup = body.cleanup_worktree if body is not None else False
+        task = await runner.bots.cancel_task(bot_id, task_id, reason=reason, cleanup_worktree=cleanup)
+        return bot_task_out(task)
 
     @protected.post("/doctor", response_model=DoctorOut, tags=["models"])
     async def doctor(runner: RunnerDep, body: DoctorRequest | None = None) -> DoctorOut:

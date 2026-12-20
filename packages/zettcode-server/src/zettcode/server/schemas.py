@@ -1014,3 +1014,160 @@ class HarnessForkIn(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     name: str
+
+
+class BotRoleOut(BaseModel):
+    """One registered Bot role template available for creating Bots."""
+
+    name: str
+    title: str
+    description: str
+    default_worker_permission: PermissionName = "full"
+    default_max_concurrency: int = 3
+
+
+class BotRolesOut(BaseModel):
+    """All Bot role templates contributed by installed plugins."""
+
+    roles: list[BotRoleOut] = Field(default_factory=list)
+
+
+class BotTaskCountsOut(BaseModel):
+    """Task status counts for one Bot."""
+
+    running: int = 0
+    pending: int = 0
+    completed: int = 0
+    failed: int = 0
+    cancelled: int = 0
+    total: int = 0
+
+
+class BotOut(BaseModel):
+    """One registered first-class Bot and its live task counts."""
+
+    bot_id: str
+    name: str
+    workspace: str
+    role: str = "orchestrator"
+    session_id: str | None = None
+    worker_permission: PermissionName = "full"
+    max_concurrency: int = 3
+    model: str | None = None
+    effort: str | None = None
+    custom_prompt: str = ""
+    base_branch: str | None = None
+    pinned: bool = False
+    created_at: float = 0.0
+    updated_at: float = 0.0
+    counts: BotTaskCountsOut = Field(default_factory=BotTaskCountsOut)
+
+
+class BotsOut(BaseModel):
+    """All registered Bots."""
+
+    bots: list[BotOut] = Field(default_factory=list)
+
+
+class BotCreate(BaseModel):
+    """Create a registered Bot."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str = Field(min_length=1)
+    workspace: str | None = None
+    bot_id: str | None = None
+    role: str = "orchestrator"
+    session_id: str | None = None
+    worker_permission: PermissionInput = "full"
+    max_concurrency: int = Field(default=3, ge=1, le=32)
+    model: str | None = None
+    effort: str | None = None
+    custom_prompt: str = ""
+    base_branch: str | None = None
+    pinned: bool = False
+
+    @field_validator("bot_id", mode="before")
+    @classmethod
+    def _validate_bot_id(cls, value: str | None) -> str | None:
+        return normalize_bot_id(value)
+
+
+class BotUpdate(BaseModel):
+    """Update fields on an existing Bot."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    name: str | None = None
+    workspace: str | None = None
+    role: str | None = None
+    session_id: str | None = None
+    worker_permission: PermissionInput | None = None
+    max_concurrency: int | None = Field(default=None, ge=1, le=32)
+    model: str | None = None
+    effort: str | None = None
+    custom_prompt: str | None = None
+    base_branch: str | None = None
+    pinned: bool | None = None
+
+
+BotTaskStatusName = Literal["pending", "running", "completed", "failed", "cancelled"]
+
+
+class BotTaskOut(BaseModel):
+    """One worktree-dispatched task tracked in a Bot's ledger."""
+
+    task_id: str
+    bot_id: str
+    title: str
+    prompt: str
+    status: BotTaskStatusName = "pending"
+    depends_on: list[str] = Field(default_factory=list)
+    branch: str | None = None
+    base_ref: str | None = None
+    worktree_path: str | None = None
+    daemon_session_id: str | None = None
+    permission: PermissionName | None = None
+    model: str | None = None
+    effort: str | None = None
+    summary: str = ""
+    output_excerpt: str = ""
+    error: str = ""
+    created_at: float = 0.0
+    started_at: float | None = None
+    finished_at: float | None = None
+    updated_at: float = 0.0
+
+
+class BotTasksOut(BaseModel):
+    """All (or filtered) tasks for one Bot alongside status counts."""
+
+    bot_id: str
+    counts: BotTaskCountsOut
+    tasks: list[BotTaskOut] = Field(default_factory=list)
+
+
+class BotTaskCreate(BaseModel):
+    """Enqueue and optionally auto-start a worktree task for a Bot."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    title: str = Field(min_length=1)
+    prompt: str = Field(min_length=1)
+    task_id: str | None = None
+    depends_on: list[str] = Field(default_factory=list)
+    branch: str | None = None
+    base_ref: str | None = None
+    permission: PermissionInput | None = None
+    model: str | None = None
+    effort: str | None = None
+    auto_start: bool = True
+
+
+class BotTaskCancelIn(BaseModel):
+    """Optional cancellation reason and worktree cleanup flag."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    reason: str = "Cancelled by user"
+    cleanup_worktree: bool = False
