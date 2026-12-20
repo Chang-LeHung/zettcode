@@ -197,7 +197,14 @@ class KeysMixin(ShellState):
             key=lambda hint: hint.pin_rank if hint.pin_rank is not None else 0,
         )
         pinned = tuple((hint.key, hint.label) for hint in ranked)
-        sliding = list((hint.key, hint.label) for hint in hints if hint.pin_rank is None)
+        # Keep the lower-left footer's flow identical whether the session is idle or working:
+        # interrupt is shown by the transcript's wait row and the status-line shortcut slot,
+        # so it does not join the sidebar's rotating hints.
+        sliding = [
+            (hint.key, hint.label)
+            for hint in hints
+            if hint.pin_rank is None and hint.label not in ("interrupt", "stop")
+        ]
         # Enrich the lower-left footer with helpful shell shortcuts and discoverable commands
         # without changing the single-column status bar rotation.
         thinking_key = format_keybind(self._keybinds.get("toggle_thinking", "ctrl_t"))

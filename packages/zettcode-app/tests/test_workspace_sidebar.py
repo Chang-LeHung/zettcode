@@ -4834,6 +4834,42 @@ def test_sidebar_sliding_phase_survives_a_hint_list_change(tmp_path: Path, monke
     app.app.close()
 
 
+async def test_sidebar_footer_flow_is_the_same_while_working(tmp_path: Path, monkeypatch):
+    """Working keeps the sidebar footer's flow rotating on the same hints; interrupt stays in status hints."""
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    app.app.mount()
+    app.app.dispatch(KeyEvent(key="backtab"))
+    app.app.dispatch(KeyEvent(key="backtab"))
+    sidebar = app._sidebar
+    assert sidebar is not None
+
+    idle_pinned, idle_flow = app._sidebar_shortcut_hints()
+    assert "interrupt" not in {label for _, label in idle_flow}
+    gate = asyncio.Event()
+    task = asyncio.create_task(gate.wait())
+    app._busy = True
+    app._task = task
+    try:
+        working_pinned, working_flow = app._sidebar_shortcut_hints()
+        assert working_pinned == idle_pinned
+        assert "interrupt" not in {label for _, label in working_flow}
+        assert set(working_flow) <= set(idle_flow), "only keys available while idle (Ctrl+D exit) leave the flow"
+        assert any("interrupt" in text for text in app._status_shortcuts())
+        _, flow_row = _sidebar_footer(app)
+        assert "Ctrl+C" not in flow_row and "1/" in flow_row and flow_row.rstrip().endswith("›")
+        assert sidebar._hint_urgent_active is False
+        assert sidebar._hint_timer is not None, "the footer keeps cycling while a request runs"
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+        app._busy = False
+        app._task = None
+        app.app.close()
+
+
 async def test_sidebar_footer_flows_the_interrupt_hint_and_preempts_urgent_alerts(tmp_path: Path, monkeypatch):
     """An interrupt hint is one flowing tip (error tone); urgent alerts preempt and pause the flow phase."""
     monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])

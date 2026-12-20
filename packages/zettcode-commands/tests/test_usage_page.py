@@ -917,7 +917,7 @@ def _pie_legend(body) -> list[tuple[str, str]]:
     return legend
 
 
-def test_models_tab_speed_sort_keeps_the_tokens_pie_in_token_order():
+def test_models_tab_speed_sort_aligns_pie_and_share_with_speed():
     models = {
         "slow-big": Totals(
             requests=10,
@@ -925,7 +925,7 @@ def test_models_tab_speed_sort_keeps_the_tokens_pie_in_token_order():
             output_tokens=10_000,
             duration_ns=20_000_000_000,
             timed_output_tokens=10_000,
-            timed_duration_ns=10_000_000_000,
+            timed_duration_ns=10_000_000_000,  # 1,000 tok/s
         ),
         "fast-tiny": Totals(
             requests=1,
@@ -933,16 +933,18 @@ def test_models_tab_speed_sort_keeps_the_tokens_pie_in_token_order():
             output_tokens=5,
             duration_ns=1_000_000_000,
             timed_output_tokens=5,
-            timed_duration_ns=1_000_000,
+            timed_duration_ns=1_000_000,  # 5,000 tok/s
         ),
     }
     _, body = charts.models_tab(ledger_of(models=models), 120, sort_by="speed")
 
     headings = [piece for line in body for piece, role in line if role == "heading"]
     assert headings[:2] == ["fast-tiny", "slow-big"], "the table is sorted by speed"
-    assert _pie_legend(body) == [("pie0", "slow-big"), ("pie1", "fast-tiny")], "the tokens share stays descending"
+    assert _pie_legend(body) == [("pie0", "fast-tiny"), ("pie1", "slow-big")], "the pie follows speed order"
     rendered = "\n".join(text_of(line) for line in body)
-    assert "Share by model (tokens)" in rendered
+    assert "Share by model (speed)" in rendered
+    assert "83.3%" in rendered and "16.7%" in rendered
+    assert "5.00K/s" in rendered and "1.00K/s" in rendered
 
 
 def test_workspaces_tab_recent_sort_keeps_the_tokens_pie_in_token_order():
