@@ -32,6 +32,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only, so the imports stay la
 
     from zettcode.mention import MentionProvider
     from zettcode.providers import Provider
+    from zettcode.session_mode import BotRole
 
     from .cli import CliOption
     from .extension import PluginExtension
@@ -229,6 +230,7 @@ class Plugins:
     failed: tuple[tuple[str, str], ...] = ()
     required: tuple[str, ...] = ()
     triggers: tuple[TriggerRegistration, ...] = ()
+    bot_roles: tuple[BotRole, ...] = ()
     taken: tuple[tuple[str, str], ...] = ()
     default_off: tuple[str, ...] = ()
 

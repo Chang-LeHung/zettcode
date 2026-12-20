@@ -98,6 +98,7 @@ class ContextMixin(AgentBase):
         return await self.runtime.started.compact(
             config=AgentRunConfig(session_id=self.session_id),
             model=self.runtime.provider,
+            metadata=self.runtime.run_metadata(self.session_id),
         )
 
     async def _compacted_at_the_head(self) -> bool:

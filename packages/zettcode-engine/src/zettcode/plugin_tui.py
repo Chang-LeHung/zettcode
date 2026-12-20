@@ -108,6 +108,15 @@ class TuiGroup(ABC):
     def register_turn_segment(self, name: str, summary: str, builder: Any) -> Any:
         """Add one item to the line a request ends on."""
 
+    @property
+    def right_panels(self) -> Any:
+        """Return the right-sidebar panel providers registered so far, in registration order."""
+        return ()
+
+    def register_right_panel(self, provider: Any) -> Any:
+        """Register a right-sidebar panel provider (see ``zettcode.plugin_api.RightPanelProvider``)."""
+        raise NotImplementedError("This terminal group does not support right-sidebar panels")
+
     @abstractmethod
     def register_focus_handler(self, handler: Any) -> Any:
         """Be told when the terminal window gains or loses focus: ``handler(focused: bool)``.

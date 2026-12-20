@@ -20,9 +20,11 @@ from zettcode.engine.plugins.context import PluginContext
 from zettcode.plugin_api.commands import Command, CommandList, CommandProvider
 from zettcode.plugin_api.pets import PET_NAME, Pet, PetSource
 from zettcode.plugin_api.presenters import Presenter
+from zettcode.plugin_api.right_panel import PANEL_NAME, RightPanelProvider
 from zettcode.plugin_api.state import TurnBuilder, TurnSegment, UiBuilder, UiRegion, UiRow, UiSegment, UiSide
 from zettcode.plugin_tui import TuiGroup
 from zettcode.presenters.statusline import TURN_PREFIX
+from zettcode.session_mode import normalize_session_mode
 from zettcode.tui import RESERVED_THEMES, THEME_NAME, Theme, ThemeSource, file_theme
 
 #: Rows and sides in paint order; the shell's frame, fixed by the application.
@@ -152,6 +154,7 @@ class TuiGroups(TuiGroup):
         self._focus_handlers: list[Callable[[bool], None]] = []
         self._turn_start_handlers: list[Callable[[], None]] = []
         self._turn_end_handlers: list[Callable[[bool], None]] = []
+        self._right_panels: list[RightPanelProvider] = []
 
     @property
     def focus_handlers(self) -> tuple[Callable[[bool], None], ...]:
@@ -521,3 +524,31 @@ class TuiGroups(TuiGroup):
             raise ValueError("A presenter must be a zettcode.plugin_api.presenters.Presenter")
         self._presenters.append(presenter)
         return presenter
+
+    @property
+    def right_panels(self) -> tuple[RightPanelProvider, ...]:
+        """Return the right-sidebar panel providers registered so far, in registration order."""
+        return tuple(self._right_panels)
+
+    def register_right_panel(self, provider: RightPanelProvider) -> RightPanelProvider:
+        """Register a right-sidebar panel provider by unique lowercase slug name."""
+        if not isinstance(provider, RightPanelProvider):
+            raise ValueError("A right panel provider must be a zettcode.plugin_api.RightPanelProvider")
+        name = provider.name
+        if not isinstance(name, str) or not PANEL_NAME.fullmatch(name):
+            raise ValueError(f"Right panel name must be a lowercase slug starting with a letter: {name!r}")
+        if not isinstance(provider.title, str):
+            raise ValueError(f"Right panel title must be a string, not {type(provider.title).__name__}")
+        if not isinstance(provider.auto_open, bool):
+            raise ValueError(f"Right panel auto_open must be a bool, not {type(provider.auto_open).__name__}")
+        if isinstance(provider.priority, bool) or not isinstance(provider.priority, int):
+            raise ValueError(f"Right panel priority must be an integer, not {type(provider.priority).__name__}")
+        if not isinstance(provider.modes, tuple):
+            raise ValueError(f"Right panel modes must be a tuple of mode names, not {type(provider.modes).__name__}")
+        for mode in provider.modes:
+            if not isinstance(mode, str) or mode != normalize_session_mode(mode):
+                raise ValueError(f"Right panel mode must be a normalized lowercase mode name: {mode!r}")
+        if any(existing.name == name for existing in self._right_panels):
+            raise ValueError(f"Right panel already registered: {name}")
+        self._right_panels.append(provider)
+        return provider

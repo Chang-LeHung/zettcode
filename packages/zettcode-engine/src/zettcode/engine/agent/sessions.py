@@ -18,6 +18,7 @@ from zett_agent.model import ReasoningEffort
 from zettcode.engine.dialogue.title import summarize_title
 from zettcode.engine.extensions.usage import UsageSnapshot, session_usage
 from zettcode.engine.storage import Session, SessionInfo, SessionStats
+from zettcode.session_mode import MODE_GENERAL
 from zettcode.wording import UNTITLED_SESSION
 
 from .context import ContextMixin
@@ -48,6 +49,8 @@ class StoredSession:
     context_tokens: int | None = None
     context_window: int | None = None
     cache_hit_rate: float | None = None
+    mode: str = MODE_GENERAL
+    bot_id: str | None = None
 
 
 class SessionsMixin(ContextMixin):
@@ -81,9 +84,25 @@ class SessionsMixin(ContextMixin):
         """
         return self.session_title or UNTITLED_SESSION
 
-    def new_session(self) -> str:
-        """Start a new conversation."""
-        return self.runtime.new_session()
+    @property
+    def session_mode(self) -> str:
+        """Return the active session's operating mode (``"general"`` by default)."""
+        return self.runtime.session_mode
+
+    @property
+    def bot_id(self) -> str | None:
+        """Return the active session's owning Bot identity, or ``None`` when unset."""
+        return self.runtime.bot_id
+
+    def new_session(self, *, mode: str = MODE_GENERAL, bot_id: str | None = None) -> str:
+        """Start a new conversation with the requested operating mode."""
+        if mode == MODE_GENERAL and bot_id is None:
+            return self.runtime.new_session()
+        return self.runtime.new_session(mode=mode, bot_id=bot_id)
+
+    def use_mode(self, mode: str, *, bot_id: str | None = None, remember: bool = True) -> str:
+        """Change the active session's operating mode and optional Bot identity."""
+        return self.runtime.use_mode(mode, bot_id=bot_id, remember=remember)
 
     def use_session(self, session_id: str) -> None:
         """Switch future turns to a session."""
@@ -128,6 +147,8 @@ class SessionsMixin(ContextMixin):
             context_tokens=tokens,
             context_window=window,
             cache_hit_rate=persistence.session_cache_hit_rate(session_id),
+            mode=persistence.session_mode(session_id),
+            bot_id=persistence.session_bot_id(session_id),
         )
 
     def install_session(self, stored: StoredSession) -> None:

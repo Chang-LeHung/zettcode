@@ -231,4 +231,120 @@ def test_a_runtime_with_no_store_shares_nothing_so_everything_is_held():
     guard = NoLocks()
 
     assert guard.claim("anything") and guard.holds("anything")
+    with guard.temporary("other"):
+        assert guard.holds("other")
     guard.release()
+
+
+# -- temporary locks -----------------------------------------------------------------------------------------------
+
+
+def test_temporary_lock_holds_another_session_without_dropping_primary_and_tidies_unused_folder(locks: SessionLocks):
+    other = another_process(locks)
+    assert locks.claim(A) is True
+    folder_b = locks._directory_of(B)
+    assert not folder_b.exists()
+
+    with locks.temporary(B):
+        assert locks.held == A
+        assert locks.holds(A) and locks.holds(B)
+        assert other.claim(B) is False
+        with pytest.raises(SessionLocked):
+            with other.temporary(B):
+                pass
+
+    assert locks.held == A and locks.holds(A) and not locks.holds(B)
+    assert not folder_b.exists()
+    assert other.claim(B) is True
+    other.release()
+
+
+def test_temporary_lock_is_reentrant_and_keeps_written_session(locks: SessionLocks):
+    other = another_process(locks)
+    assert locks.claim(A) is True
+    folder_b = locks._directory_of(B)
+
+    with locks.temporary(B):
+        with locks.temporary(B):
+            assert locks.holds(B)
+            (folder_b / STORE_FILE).write_text("{}\n", encoding="utf-8")
+        assert locks.holds(B)
+        assert other.claim(B) is False
+
+    assert not locks.holds(B)
+    assert (folder_b / STORE_FILE).exists()
+    assert other.claim(B) is True
+    other.release()
+
+
+def test_claim_during_temporary_lock_promotes_to_primary_and_survives_exit(locks: SessionLocks):
+    other = another_process(locks)
+    assert locks.claim(A) is True
+
+    with locks.temporary(B):
+        with locks.temporary(B):
+            assert locks.claim(B) is True
+            assert locks.held == B and locks.holds(B) and not locks.holds(A)
+            assert other.claim(A) is True
+            other.release()
+        assert locks.held == B and locks.holds(B)
+
+    assert locks.held == B and locks.holds(B)
+    assert other.claim(B) is False
+
+
+def test_claim_then_release_during_temporary_lock_releases_session(locks: SessionLocks):
+    other = another_process(locks)
+    assert locks.claim(A) is True
+
+    with locks.temporary(B):
+        assert locks.claim(B) is True
+        locks.release()
+        assert locks.held is None and not locks.holds(B)
+        assert other.claim(B) is True
+        other.release()
+
+    assert locks.held is None and not locks.holds(B)
+
+
+def test_temporary_lock_cleanup_does_not_probe_with_is_held_or_mask_body_error(
+    locks: SessionLocks, monkeypatch: pytest.MonkeyPatch
+):
+    from zettcode.engine.storage import locks as locks_mod
+
+    def fail_is_held(_path: Path) -> bool:
+        raise AssertionError("temporary() must not probe with is_held() during cleanup")
+
+    monkeypatch.setattr(locks_mod, "is_held", fail_is_held)
+
+    with pytest.raises(RuntimeError, match="boom"):
+        with locks.temporary(B):
+            raise RuntimeError("boom")
+
+    assert not locks.holds(B)
+    assert not locks._directory_of(B).exists()
+
+
+def test_temporary_lock_supports_non_lifo_overlapping_exits(locks: SessionLocks):
+    other = another_process(locks)
+    assert locks.claim(A) is True
+    folder_b = locks._directory_of(B)
+
+    first = locks.temporary(B)
+    second = locks.temporary(B)
+    first.__enter__()
+    second.__enter__()
+    assert locks.holds(B)
+
+    # First holder exits while the second is still active: lock must stay held and folder untouched.
+    first.__exit__(None, None, None)
+    assert locks.holds(B)
+    assert other.claim(B) is False
+    assert folder_b.exists()
+
+    # Second (last) holder exits: lock is released and unused folder is tidied up.
+    second.__exit__(None, None, None)
+    assert not locks.holds(B)
+    assert not folder_b.exists()
+    assert other.claim(B) is True
+    other.release()

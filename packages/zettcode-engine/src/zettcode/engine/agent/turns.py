@@ -163,6 +163,7 @@ class TurnsMixin(AgentBase):
                         ),
                         model=self.runtime.provider,
                         reasoning_effort=self.runtime.effort,
+                        metadata=self.runtime.run_metadata(session_id),
                     ),
                 )
             ) as events:
@@ -195,6 +196,7 @@ class TurnsMixin(AgentBase):
                         config=AgentRunConfig(session_id=side_id, cache_mode=cache_mode_of(cache, side=True)),
                         model=provider,
                         reasoning_effort=effort,
+                        metadata=runtime.run_metadata(session_id),
                     ),
                 )
             ) as events:
@@ -227,7 +229,9 @@ class TurnsMixin(AgentBase):
         self.require_session()
         await self.runtime.start()
         stream = self.runtime.started.stream_resume(
-            config=AgentRunConfig(session_id=self.session_id, steering_mode="all"), model=self.runtime.provider
+            config=AgentRunConfig(session_id=self.session_id, steering_mode="all"),
+            model=self.runtime.provider,
+            metadata=self.runtime.run_metadata(self.session_id),
         )
         try:
             async for _event in stream:
@@ -261,6 +265,7 @@ class TurnsMixin(AgentBase):
                         config=AgentRunConfig(session_id=session_id, steering_mode="all"),
                         model=self.runtime.provider,
                         reasoning_effort=self.runtime.effort,
+                        metadata=self.runtime.run_metadata(session_id),
                     ),
                 )
             ) as events:

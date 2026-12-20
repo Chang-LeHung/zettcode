@@ -10,7 +10,9 @@ from __future__ import annotations
 from datetime import date, datetime
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from zettcode.session_mode import MODE_GENERAL, normalize_bot_id, normalize_session_mode
 
 #: The shell permission levels, as the SDK names them.
 PermissionName = Literal["deny", "ask", "safe", "full"]
@@ -317,6 +319,8 @@ class SessionOut(BaseModel):
     updated_at: datetime | None = None
     current: bool = False
     running: bool = False
+    mode: str = MODE_GENERAL
+    bot_id: str | None = None
 
 
 class SessionsOut(BaseModel):
@@ -332,6 +336,8 @@ class CurrentSessionOut(BaseModel):
     title: str | None = None
     locked: bool = False
     usage: UsageOut
+    mode: str = MODE_GENERAL
+    bot_id: str | None = None
 
 
 class SessionCreate(BaseModel):
@@ -339,6 +345,18 @@ class SessionCreate(BaseModel):
 
     title: str | None = Field(default=None, max_length=500)
     pin: bool = False
+    mode: str = MODE_GENERAL
+    bot_id: str | None = None
+
+    @field_validator("mode")
+    @classmethod
+    def _validate_mode(cls, value: str) -> str:
+        return normalize_session_mode(value)
+
+    @field_validator("bot_id")
+    @classmethod
+    def _validate_bot_id(cls, value: str | None) -> str | None:
+        return normalize_bot_id(value)
 
 
 class SessionOpen(BaseModel):

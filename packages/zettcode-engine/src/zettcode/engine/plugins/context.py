@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING, TypeVar
 
 from zettcode.plugin_tui import TuiGroup
 from zettcode.providers import ProvidedModel, Provider
+from zettcode.session_mode import BotRole
 
 from ..provided import model_from
 from .commands import CommandGroups
@@ -93,6 +94,7 @@ class PluginContext:
         self._extensions: list[Contribution] = []
         self._services: dict[str, object] = {}
         self._triggers: list[TriggerRegistration] = []
+        self._bot_roles: list[BotRole] = []
 
     @property
     def config(self) -> ZettCodeConfig:
@@ -404,3 +406,17 @@ class PluginContext:
             raise ValueError(f"Trigger already registered: {name}")
         self._triggers.append(TriggerRegistration(trigger, handler))
         return trigger
+
+    @property
+    def bot_roles(self) -> tuple[BotRole, ...]:
+        """Return the Bot role templates registered so far, in registration order."""
+        return tuple(self._bot_roles)
+
+    def register_bot_role(self, role: BotRole) -> BotRole:
+        """Register a reusable Bot role template (prompt & worker defaults) by unique slug name."""
+        if not isinstance(role, BotRole):
+            raise ValueError("A Bot role must be a zettcode.session_mode.BotRole")
+        if role.name in {existing.name for existing in self._bot_roles}:
+            raise ValueError(f"Bot role already registered: {role.name}")
+        self._bot_roles.append(role)
+        return role

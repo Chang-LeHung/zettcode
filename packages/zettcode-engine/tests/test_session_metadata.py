@@ -305,7 +305,7 @@ async def test_the_metadata_stays_small_whatever_the_conversation_does(tmp_path:
     for index in range(500):
         await store.append("s1", f"r{index}", UserMessage(content=f"message {index}"))
 
-    assert _file(store, "s1").stat().st_size == small and small < 600
+    assert _file(store, "s1").stat().st_size == small and small < 768
     assert not store.legacy_metadata_path.exists()
 
 

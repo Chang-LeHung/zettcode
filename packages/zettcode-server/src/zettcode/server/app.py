@@ -518,10 +518,20 @@ def create_app(settings: Settings, *, client_factory: ClientFactory | None = Non
 
         A run in the conversation being left goes on there, and shows as running in the list.
         """
-        session = await runner.new_session(pin=body.pin if body is not None else False)
+        session = await runner.new_session(
+            pin=body.pin if body is not None else False,
+            mode=body.mode if body is not None else "general",
+            bot_id=body.bot_id if body is not None else None,
+        )
         if body is not None and body.title:
             await session.rename(body.title)
-        return SessionOut(id=session.id, title=session.title, current=True)
+        return SessionOut(
+            id=session.id,
+            title=session.title,
+            current=True,
+            mode=session.mode,
+            bot_id=session.bot_id,
+        )
 
     @protected.get("/sessions/current", response_model=CurrentSessionOut, tags=["sessions"])
     async def current_session(runner: RunnerDep, session_id: str | None = None) -> CurrentSessionOut:
@@ -570,7 +580,13 @@ def create_app(settings: Settings, *, client_factory: ClientFactory | None = Non
         async with runner.session_slot(target_id) as slot:
             session = slot.client.session
             title = await session.rename(body.title)
-            return SessionOut(id=session.id, title=title, current=slot is runner._slot)
+            return SessionOut(
+                id=session.id,
+                title=title,
+                current=slot is runner._slot,
+                mode=session.mode,
+                bot_id=session.bot_id,
+            )
 
     @protected.post("/sessions/current/fork", response_model=CurrentSessionOut, tags=["sessions"])
     async def fork_session(runner: RunnerDep, session_id: str | None = None) -> CurrentSessionOut:
@@ -857,7 +873,13 @@ def create_app(settings: Settings, *, client_factory: ClientFactory | None = Non
         async with runner.session_slot(session_id) as slot:
             session = slot.client.session
             title = await session.name_it(question=question)
-            return SessionOut(id=session.id, title=title, current=slot is runner._slot)
+            return SessionOut(
+                id=session.id,
+                title=title,
+                current=slot is runner._slot,
+                mode=session.mode,
+                bot_id=session.bot_id,
+            )
 
     @protected.get("/sessions/current/export", tags=["sessions"], response_class=Response)
     async def export_session(runner: RunnerDep, session_id: str | None = None) -> Response:

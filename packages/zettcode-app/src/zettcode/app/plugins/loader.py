@@ -36,6 +36,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.plugin_api.commands import Command, CommandContext
     from zettcode.plugin_api.pets import PetSource
     from zettcode.plugin_api.presenters import Presenter
+    from zettcode.plugin_api.right_panel import RightPanelProvider
     from zettcode.tui import ThemeSource
 
 
@@ -183,9 +184,11 @@ class TerminalLoader(Loader):
         self.focus_handlers: list[Callable[[bool], None]] = []
         self.turn_start_handlers: list[Callable[[], None]] = []
         self.turn_end_handlers: list[Callable[[bool], None]] = []
+        self.right_panels: list[RightPanelProvider] = []
         self._claimed: set[str] = set()
         self._theme_names: set[str] = set(RESERVED_THEMES)
         self._pet_names: set[str] = set()
+        self._right_panel_names: set[str] = set()
 
     def new_context(self, name: str = "") -> PluginContext:
         # Seed the registry with what is already loaded, so a segment that
@@ -230,6 +233,11 @@ class TerminalLoader(Loader):
         pet_clash = next((source.name for source in terminal.pets if source.name in self._pet_names), None)
         if pet_clash is not None:
             return f"pet {pet_clash} is already registered"
+        panel_clash = next(
+            (provider.name for provider in terminal.right_panels if provider.name in self._right_panel_names), None
+        )
+        if panel_clash is not None:
+            return f"right panel {panel_clash} is already registered"
         return None
 
     def merge(self, context: PluginContext) -> None:
@@ -248,6 +256,8 @@ class TerminalLoader(Loader):
         self.focus_handlers.extend(terminal.focus_handlers)
         self.turn_start_handlers.extend(terminal.turn_start_handlers)
         self.turn_end_handlers.extend(terminal.turn_end_handlers)
+        self._right_panel_names.update(provider.name for provider in terminal.right_panels)
+        self.right_panels.extend(terminal.right_panels)
         self._claimed.update(command.name for command in terminal.registered_commands)
         self.commands.extend(terminal.registered_commands)
         help_service = self.services.get(HELP)
@@ -269,6 +279,7 @@ class TerminalLoader(Loader):
             failed=plain.failed,
             required=plain.required,
             triggers=plain.triggers,
+            bot_roles=plain.bot_roles,
             taken=plain.taken,
             default_off=plain.default_off,
             commands=tuple(self.commands),
@@ -280,4 +291,5 @@ class TerminalLoader(Loader):
             focus_handlers=tuple(self.focus_handlers),
             turn_start_handlers=tuple(self.turn_start_handlers),
             turn_end_handlers=tuple(self.turn_end_handlers),
+            right_panels=tuple(sorted(self.right_panels, key=lambda provider: provider.priority)),
         )

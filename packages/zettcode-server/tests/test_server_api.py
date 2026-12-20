@@ -383,3 +383,83 @@ async def test_session_nodes_and_rewind_endpoints():
         rewind_resp = await http.post("/sessions/current/rewind", json={"message_id": None})
         assert rewind_resp.status_code == 200 and rewind_resp.json() == {"changed": True}
         assert rewound == [None]
+
+
+async def test_sessions_endpoints_accept_and_report_mode_and_bot_id():
+    async with serve(FakeClient()) as http:
+        initial = (await http.get("/sessions/current")).json()
+        assert initial["mode"] == "general"
+        assert initial["bot_id"] is None
+
+        invalid = await http.post("/sessions", json={"mode": "Invalid Mode!"})
+        assert invalid.status_code == 422
+
+        created = await http.post("/sessions", json={"title": "Architect", "mode": "bot", "bot_id": "bot-1"})
+        assert created.status_code == 201
+        body = created.json()
+        assert body["mode"] == "bot"
+        assert body["bot_id"] == "bot-1"
+        assert body["title"] == "Architect"
+
+        current = (await http.get("/sessions/current")).json()
+        assert current["mode"] == "bot"
+        assert current["bot_id"] == "bot-1"
+
+        listed = (await http.get("/sessions")).json()["sessions"]
+        by_id = {item["id"]: item for item in listed}
+        assert by_id[body["id"]]["mode"] == "bot"
+        assert by_id[body["id"]]["bot_id"] == "bot-1"
+
+        reopened = await http.post(f"/sessions/{body['id']}/open")
+        assert reopened.status_code == 200
+        assert reopened.json()["mode"] == "bot"
+        assert reopened.json()["bot_id"] == "bot-1"
+
+        renamed = await http.post("/sessions/current/rename", json={"title": "Renamed Bot"})
+        assert renamed.status_code == 200
+        assert renamed.json()["mode"] == "bot"
+        assert renamed.json()["bot_id"] == "bot-1"
+
+        named = await http.post("/sessions/current/name")
+        assert named.status_code == 200
+        assert named.json()["mode"] == "bot"
+        assert named.json()["bot_id"] == "bot-1"
+
+        forked = await http.post("/sessions/current/fork")
+        assert forked.status_code == 200
+        assert forked.json()["mode"] == "bot"
+        assert forked.json()["bot_id"] == "bot-1"
+
+
+async def test_new_session_spawn_branch_sets_mode_and_closes_client_on_failure():
+    clients = [FakeClient(), FakeClient(), FakeClient()]
+    idx = 0
+
+    def factory() -> FakeClient:
+        nonlocal idx
+        chosen = clients[idx]
+        idx += 1
+        return chosen
+
+    # Second POST /sessions triggers _spawn() because the first slot is marked draft=True.
+    # Make the third spawned client's set_mode raise to ensure aclose() is called on error.
+    def _fail_set_mode(*_args: object, **_kwargs: object) -> str:
+        raise OSError("cannot persist mode")
+
+    clients[2].session.set_mode = _fail_set_mode  # type: ignore[method-assign]
+
+    app = create_app(Settings(workspace=Path("/tmp/zettcode-server-test")), client_factory=factory)
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
+            first = await http.post("/sessions", json={"mode": "bot", "bot_id": "bot-a"})
+            assert first.status_code == 201 and first.json()["bot_id"] == "bot-a"
+
+            second = await http.post("/sessions", json={"mode": "bot", "bot_id": "bot-b"})
+            assert second.status_code == 201
+            assert second.json()["mode"] == "bot"
+            assert second.json()["bot_id"] == "bot-b"
+
+            third = await http.post("/sessions", json={"mode": "bot", "bot_id": "bot-c"})
+            assert third.status_code >= 500
+            assert clients[2].closed is True

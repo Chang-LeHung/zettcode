@@ -27,6 +27,9 @@ _EXPORTS = {
     "Activity": ".state",
     "ActivityState": ".state",
     "AgentBuild": "zettcode.engine.plugins",
+    "BOT_ID_KEY": "zettcode.session_mode",
+    "BOT_ROLE_KEY": "zettcode.session_mode",
+    "BotRole": "zettcode.session_mode",
     "BusyPolicy": ".commands",
     "CONTENT_INDENT": ".presenters",
     "ContextReport": "zettcode.engine.extensions.context",
@@ -75,6 +78,8 @@ _EXPORTS = {
     "INBOX": "zettcode.engine.inbox",
     "Inbox": "zettcode.engine.inbox",
     "MarkdownEntry": ".entries",
+    "MODE_BOT": "zettcode.session_mode",
+    "MODE_GENERAL": "zettcode.session_mode",
     "Mention": "zettcode.mention",
     "MentionProvider": "zettcode.mention",
     "MessageEntry": ".entries",
@@ -176,6 +181,15 @@ _EXPORTS = {
     "TriggerScope": "zettcode.engine.plugins",
     "TurnCommandResult": "zettcode.engine.plugins.commands",
     "TurnBuilder": ".state",
+    "RightPanelContext": ".right_panel",
+    "RightPanelProvider": ".right_panel",
+    "SESSION_MODE_KEY": "zettcode.session_mode",
+    "is_bot_mode": "zettcode.session_mode",
+    "normalize_bot_id": "zettcode.session_mode",
+    "normalize_session_mode": "zettcode.session_mode",
+    "session_bot_id": "zettcode.session_mode",
+    "session_bot_role": "zettcode.session_mode",
+    "session_mode": "zettcode.session_mode",
     "TurnContext": ".state",
     "TurnSegment": ".state",
     "UiBuilder": ".state",
@@ -286,6 +300,20 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers, not the runtime
     from zettcode.plugin_tui import TuiGroup
     from zettcode.providers import Api, ProvidedModel, Provider
     from zettcode.registry import Registry
+    from zettcode.session_mode import (
+        BOT_ID_KEY,
+        BOT_ROLE_KEY,
+        MODE_BOT,
+        MODE_GENERAL,
+        SESSION_MODE_KEY,
+        BotRole,
+        is_bot_mode,
+        normalize_bot_id,
+        normalize_session_mode,
+        session_bot_id,
+        session_bot_role,
+        session_mode,
+    )
     from zettcode.tui import Canvas, Host, MouseAction, MouseEvent, PasteEvent, Span, Style, TextEvent, TextLine, Widget
     from zettcode.tui.render import blend, display_width, truncate
 
@@ -340,6 +368,7 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers, not the runtime
         ToolRenderingAlias,
         current_tool_display,
     )
+    from .right_panel import RightPanelContext, RightPanelProvider
     from .rows import Row
     from .state import (
         Activity,
@@ -511,7 +540,21 @@ __all__ = [
     "ReadEntry",
     "Registry",
     "RelayEntry",
+    "RightPanelContext",
+    "RightPanelProvider",
     "Row",
+    "SESSION_MODE_KEY",
+    "BOT_ID_KEY",
+    "BOT_ROLE_KEY",
+    "BotRole",
+    "MODE_BOT",
+    "MODE_GENERAL",
+    "is_bot_mode",
+    "normalize_bot_id",
+    "normalize_session_mode",
+    "session_bot_id",
+    "session_bot_role",
+    "session_mode",
     "SWITCH_WIDTH",
     "SessionState",
     "ShellContext",

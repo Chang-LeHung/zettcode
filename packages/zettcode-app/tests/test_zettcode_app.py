@@ -174,13 +174,16 @@ class FakeClient:
         self.configs: list[object] = []
         self.efforts: list[object] = []
         self.messages: list[object] = []
+        self.metadatas: list[object] = []
         self.compactions: list[tuple[object, object]] = []
 
-    async def stream(self, message, *, config=None, model=None, reasoning_effort=None):
+    async def stream(self, message, *, config=None, model=None, reasoning_effort=None, metadata=None, tags=None):
+        del tags
         self.models.append(model)
         self.configs.append(config)
         self.efforts.append(reasoning_effort)
         self.messages.append(message)
+        self.metadatas.append(metadata)
         # The real client does not echo turns: the shell begins the turn it draws, before the run goes out. A
         # compaction run's message is not a turn at all, and the shell draws its row from the events below.
         for event in self.events:
@@ -278,6 +281,18 @@ class FakePersistence:
     def session_effort(self, session_id: str) -> str | None:
         """The level a session last ran at: the store's answer, or ``None`` when there is no store to ask."""
         return None if self.store is None else self.store.session_effort(session_id)
+
+    def session_mode(self, session_id: str) -> str:
+        """The operating mode of one session: the store's answer, or ``"general"`` when there is no store."""
+        return "general" if self.store is None else self.store.session_mode(session_id)
+
+    def session_bot_id(self, session_id: str) -> str | None:
+        """The Bot identity of one session: the store's answer, or ``None`` when there is no store."""
+        return None if self.store is None else self.store.session_bot_id(session_id)
+
+    def set_mode(self, session_id: str, mode: str | None, *, bot_id: str | None = None) -> None:
+        if self.store is not None:
+            self.store.set_mode(session_id, mode, bot_id=bot_id)
 
     def rewind(self, session_id: str, head_id: str | None) -> bool:
         if self.store is None:
@@ -403,6 +418,8 @@ class FakeRuntime:
     auto_approved: bool = field(default=False, init=False)
     permission: Permission = field(default=Permission.ASK, init=False)
     harness: HarnessSwitch = field(default_factory=HarnessSwitch, init=False)
+    session_mode: str = field(default="general", init=False)
+    bot_id: str | None = field(default=None, init=False)
     start_calls: int = field(default=0, init=False)
 
     def __post_init__(self) -> None:
@@ -497,16 +514,49 @@ class FakeRuntime:
         self.model = entry.model
         return entry
 
-    def new_session(self) -> str:
+    def new_session(self, *, mode: str = "general", bot_id: str | None = None) -> str:
         self.session_id = "session-0002"
         self._claim()
         self.adopt_effort()
+        self.session_mode = mode
+        self.bot_id = bot_id
         return self.session_id
 
     def use_session(self, session_id: str) -> None:
         self.session_id = session_id
         self._claim()
         self.adopt_effort()
+        self.session_mode = self.persistence.session_mode(session_id)
+        self.bot_id = self.persistence.session_bot_id(session_id)
+
+    def mode_of(self, session_id: str) -> str:
+        return self.session_mode if session_id == self.session_id else self.persistence.session_mode(session_id)
+
+    def bot_id_of(self, session_id: str) -> str | None:
+        return self.bot_id if session_id == self.session_id else self.persistence.session_bot_id(session_id)
+
+    def use_mode(self, mode: str, *, bot_id: str | None = None, remember: bool = True) -> str:
+        if remember:
+            self.persistence.set_mode(self.session_id, mode, bot_id=bot_id)
+        self.session_mode = mode
+        self.bot_id = bot_id
+        return mode
+
+    def set_session_mode(self, session_id: str, mode: str, *, bot_id: str | None = None, remember: bool = True) -> str:
+        if session_id == self.session_id:
+            return self.use_mode(mode, bot_id=bot_id, remember=remember)
+        if not remember:
+            raise ValueError("Cannot set an unremembered mode on a non-current session")
+        self.persistence.set_mode(session_id, mode, bot_id=bot_id)
+        return mode
+
+    def run_metadata(self, session_id: str | None = None) -> dict[str, str]:
+        target = self.session_id if session_id is None else session_id
+        data: dict[str, str] = {"mode": self.mode_of(target)}
+        bot = self.bot_id_of(target)
+        if bot is not None:
+            data["bot_id"] = bot
+        return data
 
     def effort_choice(self, session_id: str) -> str | None:
         """Mirror the real runtime: the level a session last ran at, or ``None`` to follow the default."""

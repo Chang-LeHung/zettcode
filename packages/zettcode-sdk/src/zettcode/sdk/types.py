@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Literal, TypeAlias
 
 from zettcode.engine.inbox import WaitingLike
 from zettcode.modes import MODE_STEER
+from zettcode.session_mode import MODE_GENERAL
 from zettcode.wire import HARNESS_ZETTCODE, BranchCache, RosterPeer, SessionCache, branch_cache_rate
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
@@ -263,6 +264,8 @@ class SessionInfo:
     context_window: int | None = None
     cache_hit_rate: float | None = None
     session_cache: SessionCache | None = None
+    mode: str = MODE_GENERAL
+    bot_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -305,6 +308,8 @@ class StoredSession:
     records: object = field(repr=False, compare=False)
     _engine: Any = field(default=None, repr=False, compare=False)
     effort: str | None = None
+    mode: str = MODE_GENERAL
+    bot_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)

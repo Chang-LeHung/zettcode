@@ -35,6 +35,7 @@ from zettcode.sdk.errors import ConfigurationError, RunError, SessionBusyError
 from zettcode.sdk.events import AnyEvent, ApprovalRequested, QuestionAsked, Steered
 from zettcode.sdk.handlers import ApprovalHandler, approve_all, approve_commands, deny_all
 from zettcode.sdk.types import Receipt
+from zettcode.session_mode import MODE_GENERAL, normalize_bot_id, normalize_session_mode
 
 from .schemas import ApprovalPolicy, CommandOut, PendingOut, PromptRequest, ResumeRequest, SteerIn
 from .serialize import event_payload, result_out
@@ -398,10 +399,18 @@ class Runner:
         had a remembered grant keeps having one (the value is what the disk says), so the startup policy is not
         applied over it.
         """
+        runtime = getattr(getattr(client, "_agent", None), "runtime", None)
+        # Always refresh mode/bot_id caches from disk on lock acquisition, even when no per-session
+        # permission/effort overrides exist, because another owner may have updated the session mode.
+        for cache in ("_modes", "_bot_ids"):
+            getattr(runtime, cache, {}).pop(session_id, None)
+        adopt_mode = getattr(runtime, "_adopt_mode", None)
+        if callable(adopt_mode) and getattr(runtime, "session_id", session_id) == session_id:
+            with suppress(Exception):
+                adopt_mode()
         overrides = self._session_settings.get(session_id)
         if not overrides:
             return
-        runtime = getattr(getattr(client, "_agent", None), "runtime", None)
         # The runtime keeps what it read for a session until told otherwise, and taking another session's lock does
         # not tell it; the file may have changed since, so read it again.
         for cache in ("_permissions", "_efforts"):
@@ -552,10 +561,21 @@ class Runner:
         slot = self._slot_for(session_id)
         return None if slot is None or slot.pending is None else slot.pending.describe()
 
-    async def _switch_slot_session(self, slot: Slot, session_id: str | None) -> Session:
+    async def _switch_slot_session(
+        self,
+        slot: Slot,
+        session_id: str | None,
+        *,
+        mode: str = "general",
+        bot_id: str | None = None,
+    ) -> Session:
         """Switch an idle slot to ``session_id`` (or a fresh session when ``None``), clearing mail only on success."""
         if session_id is None:
-            session = slot.client.sessions.new()
+            session = (
+                slot.client.sessions.new()
+                if mode == "general" and bot_id is None
+                else slot.client.sessions.new(mode=mode, bot_id=bot_id)
+            )
             slot.draft = True
             self._apply_session_settings(slot, session.id)
             slot.messages.clear()
@@ -1220,22 +1240,29 @@ class Runner:
                 fresh.pinned = True
             return session
 
-    async def new_session(self, *, pin: bool = False) -> Session:
+    async def new_session(self, *, pin: bool = False, mode: str = MODE_GENERAL, bot_id: str | None = None) -> Session:
         """Start an empty conversation and make it the current one, preserving runs, unread mail, and open drafts."""
+        normalized_mode = normalize_session_mode(mode)
+        normalized_bot = normalize_bot_id(bot_id)
         async with self._switch_lock:
             if self._closing:
                 raise SessionBusyError("Server is shutting down")
             slot = self.slot
             if not slot.busy and slot.in_use == 0 and not slot.messages and not slot.draft and not slot.pinned:
-                session = await self._switch_slot_session(slot, None)
+                session = await self._switch_slot_session(slot, None, mode=normalized_mode, bot_id=normalized_bot)
                 if pin:
                     slot.pinned = True
                 return session
             fresh = await self._spawn(slot.client)
-            if self._closing:
+            try:
+                if self._closing:
+                    raise SessionBusyError("Server is shutting down")
+                if normalized_mode != MODE_GENERAL or normalized_bot is not None:
+                    fresh.client.session.set_mode(normalized_mode, bot_id=normalized_bot)
+                fresh.draft = True
+            except BaseException:
                 await fresh.client.aclose()
-                raise SessionBusyError("Server is shutting down")
-            fresh.draft = True
+                raise
             await self._make_current(fresh)
             if pin:
                 fresh.pinned = True

@@ -1535,11 +1535,14 @@ async def test_secondary_session_supports_global_and_session_commands(tmp_path: 
             or any(type(c).__name__ == "RewindPage" for c in getattr(panel, "children", ()))
         )
 
+    def _cmd_idle() -> bool:
+        return sec.command_task is None or sec.command_task.done()
+
     assert app.submit("/rewind") is True
     await _wait_for(_rewind_open)
     assert _rewind_open()
     app.app.dispatch(KeyEvent(key="enter"))
-    await _wait_for(lambda: app.composer.text == "Second prompt to rewind")
+    await _wait_for(lambda: app.composer.text == "Second prompt to rewind" and _cmd_idle())
     assert app.composer.text == "Second prompt to rewind"
     app.composer.set_text("")
 
@@ -1551,11 +1554,12 @@ async def test_secondary_session_supports_global_and_session_commands(tmp_path: 
     assert app.side_answer_panel.answer is not None
     assert "Quick answer" in app.side_answer_panel.body.markdown.text
     app.app.dispatch(KeyEvent(key="escape"))
+    await _wait_for(_cmd_idle)
 
     # /export writes standalone HTML to the requested path.
     out_html = tmp_path / "chat.html"
     assert app.submit(f"/export {out_html}") is True
-    await _wait_for(lambda: out_html.exists() and out_html.read_text(encoding="utf-8") != "")
+    await _wait_for(lambda: out_html.exists() and out_html.read_text(encoding="utf-8") != "" and _cmd_idle())
     assert out_html.read_text(encoding="utf-8") == "<html><body>exported</body></html>"
 
     # /effort opens real EffortPage rail popup and plays header effort animation on selection.

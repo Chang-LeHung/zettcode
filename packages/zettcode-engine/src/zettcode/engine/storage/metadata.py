@@ -53,6 +53,7 @@ from pydantic import BaseModel, Field, TypeAdapter, ValidationError, field_valid
 
 from zettcode._compat import StrEnum
 from zettcode.filelock import SingletonLock
+from zettcode.session_mode import MODE_GENERAL, normalize_bot_id, normalize_session_mode
 from zettcode.wire import SessionCache, cache_hit_fraction
 
 from .index_io import read_small_file
@@ -122,11 +123,35 @@ class SessionMetadata(BaseModel):
     parent_session_id: str | None = None
     #: A daemon's explicit broker attachment, independent of a fork or delegation parent.
     daemon_parent_session_id: str | None = None
+    #: Operating mode for this session (``"general"`` by default, ``"bot"`` for a Bot session).
+    mode: str = MODE_GENERAL
+    #: Optional owning Bot identity when ``mode == "bot"``.
+    bot_id: str | None = None
 
     @field_validator("parent_session_id", "daemon_parent_session_id", mode="before")
     @classmethod
     def _optional_parent(cls, value: object) -> str | None:
         return value if isinstance(value, str) else None
+
+    @field_validator("mode", mode="before")
+    @classmethod
+    def _optional_mode(cls, value: object) -> str:
+        if not isinstance(value, str):
+            return MODE_GENERAL
+        try:
+            return normalize_session_mode(value)
+        except ValueError:
+            return MODE_GENERAL
+
+    @field_validator("bot_id", mode="before")
+    @classmethod
+    def _optional_bot_id(cls, value: object) -> str | None:
+        if not isinstance(value, str):
+            return None
+        try:
+            return normalize_bot_id(value)
+        except ValueError:
+            return None
 
     @field_validator("context_tokens", "context_window", mode="before")
     @classmethod
@@ -167,6 +192,8 @@ class SessionInfo:
     context_window: int | None = None
     cache_hit_rate: float | None = None
     session_cache: SessionCache | None = None
+    mode: str = MODE_GENERAL
+    bot_id: str | None = None
 
 
 _Row = TypeVar("_Row")
@@ -198,6 +225,8 @@ def info_of(metadata: SessionMetadata, conversation: Path | None = None) -> Sess
         metadata.context_window,
         metadata.cache_hit_rate,
         metadata.session_cache,
+        metadata.mode,
+        metadata.bot_id,
     )
 
 
