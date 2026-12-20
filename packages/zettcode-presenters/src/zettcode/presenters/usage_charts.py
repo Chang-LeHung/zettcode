@@ -55,6 +55,9 @@ MONTHS = ("Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", 
 #: Columns a token count takes in the sessions list: ``1.46B`` with room for a thousands unit.
 NUMBER = 7
 
+#: Scale factor to represent speed as an integer pie/share value without losing the decimal shown by ``format_speed``.
+_SPEED_SCALE = 1000
+
 #: Day names in the order the calendar's rows run: Sunday first, as GitHub draws it.
 WEEKDAYS = ("Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat")
 
@@ -203,6 +206,16 @@ def format_speed(tps: float | None) -> str:
     return f"{tps:.1f}/s"
 
 
+def _format_duration_metric(value: int) -> str:
+    """Format a duration share metric in milliseconds for the pie legend."""
+    return format_duration(value / 1000.0)
+
+
+def _format_speed_metric(value: int) -> str:
+    """Format a scaled speed metric for the pie legend."""
+    return format_speed(value / _SPEED_SCALE)
+
+
 def summary(
     ledger: UsageLedger,
     *,
@@ -257,6 +270,8 @@ def _model_metric(tally: Totals, sort_by: str) -> int:
         return tally.requests
     if sort_by == "time":
         return tally.duration_ns // 1_000_000  # milliseconds for integer share
+    if sort_by == "speed":
+        return round((tally.tokens_per_second or 0.0) * _SPEED_SCALE)
     return tally.total_tokens
 
 
@@ -269,6 +284,8 @@ def _model_metric_unit(sort_by: str) -> str:
         return "req"
     if sort_by == "time":
         return "time"
+    if sort_by == "speed":
+        return "speed"
     return "tokens"
 
 
@@ -432,10 +449,12 @@ def models_tab(
     ranked = sorted(
         ((entry.model, entry.tokens) for entry in ledger.models), key=lambda item: _model_sort_key(item, sort_by)
     )
-    pie_mode = "tokens" if sort_by == "speed" else sort_by
-    if pie_mode == "time" and sum(_model_metric(tally, "time") for _, tally in ranked) <= 0:
+    pie_mode = sort_by
+    if pie_mode in ("time", "speed") and sum(_model_metric(tally, pie_mode) for _, tally in ranked) <= 0:
         pie_mode = "tokens"
-    # A non-additive sort (speed) shows a tokens pie, which must be ordered by its own metric.
+    # A relative share needs every part in the active metric's order. For speed, which is not additive,
+    # each model's rate is compared with the sum of the model rates, so the pie and Share column follow
+    # the same Speed sort as the table instead of silently falling back to tokens.
     pie_ranked = ranked if pie_mode == sort_by else sorted(ranked, key=lambda item: _model_sort_key(item, pie_mode))
     pie_slices, slice_roles = _model_pie_slices(pie_ranked, pie_mode)
     metric_total = sum(_model_metric(tally, pie_mode) for _, tally in ranked)
@@ -446,7 +465,18 @@ def models_tab(
         if workspaces is not None
         else f"{len(ranked)} {model_word} in this workspace"
     )
-    center_label = format_duration(metric_total / 1000.0) if pie_mode == "time" else compact(metric_total)
+    if pie_mode == "time":
+        center_label = format_duration(metric_total / 1000.0)
+        format_value: Callable[[int], str] = _format_duration_metric
+        value_width = 6
+    elif pie_mode == "speed":
+        center_label = format_speed(metric_total / _SPEED_SCALE)
+        format_value = _format_speed_metric
+        value_width = 7
+    else:
+        center_label = compact(metric_total)
+        format_value = compact
+        value_width = 6
     body = _pie_section(
         pie_slices,
         metric_total,
@@ -455,7 +485,8 @@ def models_tab(
         footer_note=scope_note,
         center_text=center_label,
         truncate_tail=False,
-        format_value=(lambda v: format_duration(v / 1000.0)) if pie_mode == "time" else compact,
+        format_value=format_value,
+        value_width=value_width,
     )
     body.extend(_telemetry_strip(ledger.total, width))
 
@@ -1522,6 +1553,7 @@ def _pie_section(
     highlight_key: str | None = None,
     truncate_tail: bool = True,
     format_value: Callable[[int], str] = compact,
+    value_width: int = 6,
 ) -> list[Line]:
     """Render a side-by-side Braille donut + legend on wide screens, or a stacked share bar on narrow ones."""
     if not slices or total <= 0:
@@ -1540,6 +1572,7 @@ def _pie_section(
             highlight_key=highlight_key,
             truncate_tail=truncate_tail,
             format_value=format_value,
+            value_width=value_width,
         )
         total_rows = max(len(donut), len(legend_lines))
         for idx in range(total_rows):
@@ -1566,6 +1599,7 @@ def _pie_section(
                 highlight_key=highlight_key,
                 truncate_tail=truncate_tail,
                 format_value=format_value,
+                value_width=value_width,
             )
         )
     body.append([])
@@ -1582,19 +1616,20 @@ def _pie_legend_lines(
     highlight_key: str | None = None,
     truncate_tail: bool = True,
     format_value: Callable[[int], str] = compact,
+    value_width: int = 6,
 ) -> list[Line]:
     lines: list[Line] = [[(title, "subtle")]]
     has_highlight = highlight_key is not None and any(key == highlight_key for _, _, _, key in slices)
     suffix_room = 2 if has_highlight else 0
-    # Reserve columns for "● " (2) + "  " + pct (6) + "  " + val (6) + optional " *" (2),
+    # Reserve columns for "● " (2) + "  " + pct (6) + "  " + val + optional " *" (2),
     # and give long workspace/model names generous room whenever the terminal allows.
-    max_name = max(8, room - (2 + 2 + 6 + 2 + 6 + suffix_room))
+    max_name = max(8, room - (2 + 2 + 6 + 2 + value_width + suffix_room))
     natural = max((display_width(label) for label, _, _, _ in slices), default=8)
     name_budget = min(max_name, max(12, min(52, natural)))
     for label, value, role, key in slices:
         is_highlighted = highlight_key is not None and key == highlight_key
         pct = f"{value / total * 100:5.1f}%"
-        val = f"{format_value(value):>6}"
+        val = f"{format_value(value):>{value_width}}"
         if display_width(label) > name_budget:
             shown = tail_text(label, name_budget) if truncate_tail else truncate(label, name_budget, ellipsis=ELLIPSIS)
         else:
