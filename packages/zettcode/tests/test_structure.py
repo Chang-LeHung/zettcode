@@ -1365,6 +1365,7 @@ def test_every_type_the_evaluators_may_resolve_is_defined_without_a_checker_only
 KNOWS_THE_CONTRACT = {
     "zettcode",
     "zettcode-app",
+    "zettcode-bots",
     "zettcode-commands",
     "zettcode-jit-harness",
     "zettcode-models",
@@ -1502,6 +1503,7 @@ def test_the_suites_list_of_the_agents_plugins_is_what_the_sdk_publishes():
     assert dict(external) == outside
     assert [name for name, _ in external] == sorted(outside), "listed in the order the loader sorts them"
     assert set(owners) == {
+        "zettcode-bots",
         "zettcode-commands",
         "zettcode-sdk",
         "zettcode-skills",
@@ -1535,7 +1537,7 @@ def test_the_screen_group_holds_exactly_the_plugins_that_draw():
         for settings in listed
         if "zettcode.tui" in settings["project"].get("entry-points", {})
     }
-    assert on_screen == {"zettcode-app", "zettcode-commands", "zettcode-pets", "zettcode-presenters"}
+    assert on_screen == {"zettcode-app", "zettcode-bots", "zettcode-commands", "zettcode-pets", "zettcode-presenters"}
 
     marked = {
         settings["project"]["name"] for settings in listed if settings.get("tool", {}).get("zettcode", {}).get("plugin")

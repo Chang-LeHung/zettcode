@@ -25,6 +25,7 @@ shell is exactly what it was.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from typing import TYPE_CHECKING
 
 from zettcode.broker.client import Receipt
@@ -246,7 +247,12 @@ class MessagingMixin(ShellState):
             return relay.receive(relayed)
         if self.client.session.locked:
             return Receipt(False, "this session is open in another ZettCode process, so it is read-only here")
-        return self._relay.receive(relayed)
+        receipt = self._relay.receive(relayed)
+        if receipt.accepted and relayed.sender_id:
+            for observer in tuple(getattr(self, "_relay_observers", ())):
+                with contextlib.suppress(Exception):
+                    observer(relayed.sender_id, relayed.text)
+        return receipt
 
     def _relayed_waits(self, relayed: Relayed) -> None:
         """Draw one message that now waits for the request in flight to end."""

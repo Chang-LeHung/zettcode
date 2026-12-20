@@ -206,6 +206,9 @@ class WorkbenchMixin(ShellState):
     _right_panel_failed_key: tuple[str, str, str, str | None] | None
     _workbench_stopped: bool
     _on_new_bot_callback: Callable[[], None] | None
+    _on_activate_bot_callback: Callable[[str], None] | None
+    _relay_observers: list[Callable[[str, str], None]]
+    _workbench_cleanups: list[Callable[[], None]]
     _primary_session_key: str | None
     _primary_running: bool
     _primary_transcript: Transcript
@@ -246,6 +249,9 @@ class WorkbenchMixin(ShellState):
         self._right_panel_failed_key = None
         self._workbench_stopped = False
         self._on_new_bot_callback = None
+        self._on_activate_bot_callback = None
+        self._relay_observers = []
+        self._workbench_cleanups = []
         self._primary_session_key = None
         self._primary_running = False
         self._primary_transcript = self._transcript
@@ -1121,6 +1127,103 @@ class WorkbenchMixin(ShellState):
         if self._sidebar is not None:
             self._sidebar.set_on_new_bot(callback)
 
+    def set_on_activate_bot(self, callback: Callable[[str], None] | None) -> None:
+        """Register or clear the handler invoked when clicking a Bot row that has no active session yet."""
+        self._on_activate_bot_callback = callback
+
+    def add_relay_observer(self, callback: Callable[[str, str], None]) -> Callable[[], None]:
+        """Register a non-blocking observer notified with ``(sender_id, text)`` when a broker message arrives."""
+        self._relay_observers.append(callback)
+
+        def _remove() -> None:
+            with contextlib.suppress(ValueError):
+                self._relay_observers.remove(callback)
+
+        return _remove
+
+    def add_workbench_cleanup(self, callback: Callable[[], None]) -> None:
+        """Register a teardown callback run when the shell stops the workbench."""
+        self._workbench_cleanups.append(callback)
+
+    def sync_bot_entries(self, bots: Sequence[tuple[str, str, Path, str, str | None, int, int, bool]]) -> None:
+        """Synchronize registered Bot definitions and live task counts into the left sidebar's ``BOTS`` section.
+
+        Each tuple is ``(bot_id, name, workspace, role, session_id, running_tasks, pending_tasks, pinned)``.
+        """
+        from ..agent.workbench import BotEntry, SessionStatus, native_session_key
+
+        if self._workbench is None and not bots:
+            return
+        workbench = self._ensure_workbench()
+        incoming_ids: set[str] = set()
+        for bot_id, name, workspace, role, session_id, running_tasks, pending_tasks, pinned in bots:
+            incoming_ids.add(bot_id)
+            session_key: str | None = None
+            if session_id:
+                cand_key = native_session_key(session_id)
+                if cand_key in workbench.sessions:
+                    session_key = cand_key
+            if session_key is None:
+                existing = workbench.bots.get(bot_id)
+                if existing is not None and existing.session_key in workbench.sessions:
+                    session_key = existing.session_key
+            status: SessionStatus = "working" if running_tasks > 0 else "idle"
+            workbench.upsert_bot(
+                BotEntry(
+                    bot_id=bot_id,
+                    name=name,
+                    workspace=workspace,
+                    role=role,
+                    session_key=session_key,
+                    status=status,
+                    running_tasks=running_tasks,
+                    pending_tasks=pending_tasks,
+                    pinned=pinned,
+                )
+            )
+        for stale_id in list(workbench.bots):
+            if stale_id not in incoming_ids:
+                workbench.remove_bot(stale_id)
+        self._invalidate_workbench()
+
+    async def open_bot_session(
+        self,
+        bot_id: str,
+        *,
+        name: str | None = None,
+        session_id: str | None = None,
+    ) -> str:
+        """Open or create the persistent ``mode="bot"`` conversation for ``bot_id`` and switch to it."""
+        from zettcode.session_mode import MODE_BOT
+
+        workbench = self._ensure_workbench()
+        linked = workbench.session_for_bot(bot_id)
+        if linked is not None:
+            await self._workbench_activate(linked.key)
+            return linked.session_id or linked.key
+
+        if session_id:
+            try:
+                await self.resume_session(session_id)
+                self.client.session.set_mode(MODE_BOT, bot_id=bot_id)
+                self._sync_primary_workbench()
+                self._sync_right_panel(reset_override=True)
+                return self.client.session.id
+            except Exception:  # noqa: BLE001 - fall back to creating a fresh bot session
+                pass
+
+        self.agent.new_session(mode=MODE_BOT, bot_id=bot_id)
+        if name:
+            with contextlib.suppress(Exception):
+                await self.client.session.rename(name)
+        new_id = self.client.session.id
+        self._sync_primary_workbench()
+        if bot_id in workbench.bots and self._primary_session_key is not None:
+            workbench.bots[bot_id].session_key = self._primary_session_key
+        self._sync_right_panel(reset_override=True)
+        self._invalidate_workbench()
+        return new_id
+
     def _right_panel_focused(self) -> bool:
         """Return whether keyboard focus currently sits inside the right sidebar."""
         container = self._right_panel_container
@@ -1167,6 +1270,9 @@ class WorkbenchMixin(ShellState):
         linked = workbench.session_for_bot(bot_id)
         if linked is not None:
             self._request_activate(linked.key)
+            return
+        if self._on_activate_bot_callback is not None:
+            self._on_activate_bot_callback(bot_id)
             return
         if (bot := workbench.bots.get(bot_id)) is not None:
             self.flash(f"Bot {bot.name} has no active conversation yet", level="info")
@@ -4061,6 +4167,10 @@ class WorkbenchMixin(ShellState):
 
     async def _stop_workbench(self) -> None:
         self._workbench_stopped = True
+        cleanups, self._workbench_cleanups = self._workbench_cleanups, []
+        for cleanup in cleanups:
+            with contextlib.suppress(Exception):
+                cleanup()
         self._teardown_right_panel(clear_override=True)
         task, self._workbench_discovery_task = self._workbench_discovery_task, None
         if task is not None and not task.done():

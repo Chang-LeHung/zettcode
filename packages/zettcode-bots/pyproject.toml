@@ -1,0 +1,56 @@
+[project]
+name = "zettcode-bots"
+description = "Orca-style Bot roles, mode-gated worktree task dispatch tools, right-sidebar tasks panel, and /bot management"
+requires-python = ">=3.10"
+dynamic = ["version"]
+license = "MIT"
+authors = [{name = "Chang-LeHung"}]
+keywords = ["zettcode", "bots", "orchestrator", "worktree", "agent"]
+classifiers = [
+  "Development Status :: 5 - Production/Stable",
+  "Programming Language :: Python :: 3.10",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
+  "Typing :: Typed",
+]
+dependencies = [
+  "zettcode-plugin-api>=0.6.0,<0.7",
+  "zettcode-engine>=0.6.0,<0.7",
+  "zettcode-tui>=0.6.0,<0.7",
+  "zettcode-sdk>=0.6.0,<0.7",
+  "zett-agent>=0.3.7,<0.4",
+]
+
+# Agent-side part: registers built-in BotRole presets, mode-gated orchestration prompt & worktree task tools,
+# and plain `/bot` command for headless/HTTP front ends.
+[project.entry-points."zettcode.plugin"]
+bots = "zettcode.bots.plugin:BotsAgentPlugin"
+
+# Terminal-side part: registers the interactive right-sidebar BotTasksPanel, TUI `/bot` command & creator/editor
+# modal, and wires the left sidebar's `BOTS` section.
+[project.entry-points."zettcode.tui"]
+bots-ui = "zettcode.bots.tui_plugin:BotsTuiPlugin"
+
+[project.urls]
+Repository = "https://github.com/Chang-LeHung/zettcode"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.version]
+# One version for the whole repository: the engine ships the file.
+path = "../zettcode-engine/src/zettcode/version.py"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/zettcode"]
+
+[tool.hatch.build.targets.sdist]
+include = ["/src", "/pyproject.toml"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+asyncio_mode = "auto"

@@ -39,6 +39,7 @@ dependencies = [
   "zettcode-presenters>=0.6.0,<0.7",
   "zettcode-pets>=0.6.0,<0.7",
   "zettcode-commands>=0.6.0,<0.7",
+  "zettcode-bots>=0.6.0,<0.7",
   "zettcode-skills>=0.6.0,<0.7",
   "zettcode-messaging>=0.6.0,<0.7",
   "zettcode-mcp>=0.6.0,<0.7",
