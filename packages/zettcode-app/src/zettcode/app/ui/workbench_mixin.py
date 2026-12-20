@@ -5,21 +5,23 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from time import time
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any, Literal, cast
 from urllib.parse import quote, urlencode
 
 from zettcode.error_text import describe_error
 from zettcode.harness import ApprovalDecision, HarnessCommand, QuestionAnswer
 from zettcode.keybinds import format_keybind
 from zettcode.modes import approval_mode_for_permission
+from zettcode.plugin_api.right_panel import RightPanelContext, RightPanelProvider
 from zettcode.plugin_api.state import Activity, TurnContext
 from zettcode.presenters.text import terminal_safe
 from zettcode.prompt import PromptPart, carries_image, mention_parts
 from zettcode.sdk.events import ApprovalRequested, QuestionAsked
 from zettcode.sdk.types import Usage
+from zettcode.session_mode import MODE_GENERAL
 from zettcode.tui import (
     SEPARATOR,
     Anchor,
@@ -50,6 +52,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
     from ..agent.workbench import DiscoveredSession, TuiSessionState, WorkbenchState
     from ..agent.worker_pool import WorkspaceWorkerPool
     from .followups import FollowUp
+    from .widgets.right_sidebar import RightSidebarContainer
     from .widgets.workspace_sidebar import WorkspaceSidebar
 
 logger = logging.getLogger("zettcode.terminal.workbench")
@@ -58,7 +61,7 @@ MIN_SIDEBAR_TERMINAL_WIDTH = 96
 
 
 class SidebarSlotWidget(Widget):
-    """Lightweight placeholder until ``WorkspaceSidebar`` is lazily constructed."""
+    """Lightweight placeholder until a sidebar or divider widget is lazily constructed."""
 
     def __init__(self) -> None:
         super().__init__()
@@ -69,6 +72,14 @@ class SidebarSlotWidget(Widget):
         return () if self.child is None else (self.child,)
 
     def set_child(self, widget: Widget | None) -> None:
+        previous = self.child
+        if previous is widget:
+            return
+        if previous is not None:
+            if self._mounted:
+                previous.unmount()
+            previous.parent = None
+            previous.app = None
         self.child = widget
         if widget is not None:
             widget.parent = self
@@ -176,6 +187,25 @@ class WorkbenchMixin(ShellState):
     _sidebar_slot: SidebarSlotWidget
     _sidebar_vrule: SidebarSlotWidget
     _sidebar_visible: bool
+    _right_panel_slot: SidebarSlotWidget
+    _right_vrule: SidebarSlotWidget
+    _right_panel_visible: bool
+    _right_panel_user_override: bool | None
+    _right_panel_width: int
+    _right_panel_width_dirty: bool
+    _right_panel_prefs_loaded: bool
+    _dual_split_widths: tuple[int, int, int] | None
+    _left_sidebar_was_shown: bool
+    _right_panel_was_shown: bool
+    _right_panel_provider: RightPanelProvider | None
+    _right_panel_widget: Widget | None
+    _right_panel_container: RightSidebarContainer | None
+    _right_panel_modals: list[Screen]
+    _right_panel_session_identity: tuple[str, str, str | None] | None
+    _right_panel_syncing: bool
+    _right_panel_failed_key: tuple[str, str, str, str | None] | None
+    _workbench_stopped: bool
+    _on_new_bot_callback: Callable[[], None] | None
     _primary_session_key: str | None
     _primary_running: bool
     _primary_transcript: Transcript
@@ -197,6 +227,25 @@ class WorkbenchMixin(ShellState):
         self._sidebar_slot = SidebarSlotWidget()
         self._sidebar_vrule = SidebarSlotWidget()
         self._sidebar_visible = False
+        self._right_panel_slot = SidebarSlotWidget()
+        self._right_vrule = SidebarSlotWidget()
+        self._right_panel_visible = False
+        self._right_panel_user_override = None
+        self._right_panel_width = 34
+        self._right_panel_width_dirty = False
+        self._right_panel_prefs_loaded = False
+        self._dual_split_widths = None
+        self._left_sidebar_was_shown = False
+        self._right_panel_was_shown = False
+        self._right_panel_provider = None
+        self._right_panel_widget = None
+        self._right_panel_container = None
+        self._right_panel_modals = []
+        self._right_panel_session_identity = None
+        self._right_panel_syncing = False
+        self._right_panel_failed_key = None
+        self._workbench_stopped = False
+        self._on_new_bot_callback = None
         self._primary_session_key = None
         self._primary_running = False
         self._primary_transcript = self._transcript
@@ -223,6 +272,18 @@ class WorkbenchMixin(ShellState):
             kwargs["max_entries"] = max_entries
         return Transcript(**kwargs)
 
+    def _sync_pointer_hover_tracking(self) -> None:
+        """Keep terminal hover tracking on while either sidebar is shown, and release it once both hide."""
+        want_hover = self._sidebar_shown_now() or self._right_panel_shown_now()
+        if want_hover:
+            if not self._sidebar_pointer_enabled:
+                self._sidebar_pointer_enabled = True
+                self.app.set_hover_tracking(True)
+        else:
+            self.app.set_pointer_shape(None)
+            self._sidebar_pointer_enabled = False
+            self.app.set_hover_tracking(False)
+
     def _clear_sidebar_pointer_ui(self) -> None:
         if self._sidebar is not None:
             focused = self.app.focused_widget()
@@ -235,29 +296,91 @@ class WorkbenchMixin(ShellState):
             if reset is not None:
                 reset()
         self.app.set_pointer_shape(None)
-        if self._sidebar_pointer_enabled:
-            self._sidebar_pointer_enabled = False
-            self.app.set_hover_tracking(False)
-        else:
-            self.app.set_hover_tracking(False)
+        self._sync_pointer_hover_tracking()
+
+    def _clear_right_panel_pointer_ui(self) -> None:
+        if self._right_panel_container is not None:
+            focused = self.app.focused_widget()
+            self._right_panel_container.clear_interaction_state()
+            if self._right_panel_container.contains_widget(focused):
+                self.app.focus(self.composer)
+        divider = self._right_vrule.child
+        if divider is not None:
+            reset = getattr(divider, "reset_interaction", None)
+            if reset is not None:
+                reset()
+        self.app.set_pointer_shape(None)
+        self._sync_pointer_hover_tracking()
+
+    def _resolved_sidebar_widths(self) -> tuple[int, int]:
+        if not self._sidebar_visible and not self._right_panel_visible:
+            return 0, 0
+        from ..agent.workbench import DEFAULT_SIDEBAR_WIDTH, MIN_MAIN_PANE_WIDTH, resolve_sidebar_widths
+
+        right_want = self._right_panel_visible and self._right_panel_container is not None
+        left_width = self._workbench.sidebar_width if self._workbench is not None else DEFAULT_SIDEBAR_WIDTH
+        right_width = self._workbench.right_panel_width if self._workbench is not None else self._right_panel_width
+        if self._dual_split_widths is not None:
+            exit_avail, split_left, split_right = self._dual_split_widths
+            avail = self.app.width - 2 - MIN_MAIN_PANE_WIDTH
+            if (
+                self._sidebar_visible
+                and right_want
+                and self.app.width >= MIN_SIDEBAR_TERMINAL_WIDTH
+                and avail < exit_avail
+            ):
+                return resolve_sidebar_widths(
+                    self.app.width,
+                    left_want=True,
+                    left_width=split_left,
+                    right_want=True,
+                    right_width=split_right,
+                    min_terminal_width=MIN_SIDEBAR_TERMINAL_WIDTH,
+                )
+            self._dual_split_widths = None
+
+        return resolve_sidebar_widths(
+            self.app.width,
+            left_want=self._sidebar_visible,
+            left_width=left_width,
+            right_want=right_want,
+            right_width=right_width,
+            min_terminal_width=MIN_SIDEBAR_TERMINAL_WIDTH,
+        )
 
     def _sidebar_shown_now(self) -> bool:
-        return self._sidebar_visible and self.app.width >= MIN_SIDEBAR_TERMINAL_WIDTH
+        return self._resolved_sidebar_widths()[0] > 0
+
+    def _right_panel_shown_now(self) -> bool:
+        return self._resolved_sidebar_widths()[1] > 0
 
     def _sidebar_slot_width(self, _height: int) -> int:
-        if not self._sidebar_shown_now():
-            self._clear_sidebar_pointer_ui()
+        left, _ = self._resolved_sidebar_widths()
+        if left <= 0:
+            if self._left_sidebar_was_shown:
+                self._left_sidebar_was_shown = False
+                self._clear_sidebar_pointer_ui()
             return 0
-        if not self._sidebar_pointer_enabled:
-            self._sidebar_pointer_enabled = True
-            self.app.set_hover_tracking(True)
-        raw_width = self._workbench.sidebar_width if self._workbench is not None else 28
-        from ..agent.workbench import clamp_sidebar_width
-
-        return clamp_sidebar_width(raw_width, self.app.width)
+        self._left_sidebar_was_shown = True
+        self._sync_pointer_hover_tracking()
+        return left
 
     def _vrule_slot_width(self, _height: int) -> int:
-        return 1 if self._sidebar_shown_now() else 0
+        return 1 if self._resolved_sidebar_widths()[0] > 0 else 0
+
+    def _right_vrule_slot_width(self, _height: int) -> int:
+        return 1 if self._resolved_sidebar_widths()[1] > 0 else 0
+
+    def _right_panel_slot_width(self, _height: int) -> int:
+        _, right = self._resolved_sidebar_widths()
+        if right <= 0:
+            if self._right_panel_was_shown:
+                self._right_panel_was_shown = False
+                self._clear_right_panel_pointer_ui()
+            return 0
+        self._right_panel_was_shown = True
+        self._sync_pointer_hover_tracking()
+        return right
 
     def _visible_is_primary(self) -> bool:
         if self._workbench is None or self._primary_session_key is None:
@@ -278,6 +401,11 @@ class WorkbenchMixin(ShellState):
         workbench = WorkbenchState(self.client.workspace, now=now)
         prefs_path = self._workspaces_file or DEFAULT_WORKSPACES_FILE
         load_workbench_prefs(workbench, prefs_path)
+        if self._right_panel_width_dirty:
+            workbench.right_panel_width = self._right_panel_width
+        else:
+            self._right_panel_width = workbench.right_panel_width
+        self._right_panel_prefs_loaded = True
 
         primary = self._build_primary_session_state(workbench, now=now)
         self._primary_session_key = primary.key
@@ -416,6 +544,8 @@ class WorkbenchMixin(ShellState):
             session_id=sid,
             model=self.model.name if self.model is not None else None,
             effort=self.client.effort,
+            mode=getattr(self.client.session, "mode", MODE_GENERAL),
+            bot_id=getattr(self.client.session, "bot_id", None),
             title=resolved_title,
             transcript=self._primary_transcript,
             follow_ups=self._follow_ups if primary_visible else (existing.follow_ups if existing else []),
@@ -452,6 +582,7 @@ class WorkbenchMixin(ShellState):
         """Keep the in-process primary session entry synchronized after /new, /resume, /fork, or /model."""
         workbench = self._workbench
         if workbench is None or self._primary_session_key is None:
+            self._sync_right_panel()
             return
         old = workbench.sessions.get(self._primary_session_key)
         updated = self._build_primary_session_state(workbench, now=time(), title=title, usage=usage)
@@ -497,6 +628,7 @@ class WorkbenchMixin(ShellState):
         workbench.sessions[updated.key] = updated
         workbench.hidden_keys.discard(updated.key)
         self._primary_session_key = updated.key
+        self._sync_right_panel()
         self._invalidate_workbench()
 
     def _clear_primary_pending(self) -> None:
@@ -547,6 +679,10 @@ class WorkbenchMixin(ShellState):
                 on_collapse_all=self._workbench_collapse_all,
                 on_resize=self._workbench_adjust_sidebar,
                 on_rename_session=self._workbench_rename_session,
+                on_activate_bot=self._workbench_activate_bot,
+                on_new_bot=self._on_new_bot_callback,
+                on_toggle_section=self._workbench_toggle_section,
+                on_toggle_pin_bot=self._workbench_toggle_pin_bot,
                 shortcut_hints=getattr(self, "_sidebar_shortcut_hints", None),
                 shortcut_index=lambda: getattr(getattr(self, "root", None), "shortcut_index", 0),
             )
@@ -575,21 +711,465 @@ class WorkbenchMixin(ShellState):
                 clear = getattr(divider, "clear_hover", None)
                 if clear is not None:
                     clear(host)
+            if self._right_panel_container is not None and not self._right_panel_container.rect.contains(
+                event.x, event.y
+            ):
+                self._right_panel_container.clear_hover(host)
+            right_divider = self._right_vrule.child
+            if right_divider is not None and not right_divider.rect.contains(event.x, event.y):
+                clear = getattr(right_divider, "clear_hover", None)
+                if clear is not None:
+                    clear(host)
 
     def _workbench_resize_sidebar(self, target_width: int) -> None:
         workbench = self._ensure_workbench()
-        from ..agent.workbench import clamp_sidebar_width
+        from ..agent.workbench import (
+            MIN_MAIN_PANE_WIDTH,
+            MIN_RIGHT_PANEL_WIDTH,
+            MIN_SIDEBAR_WIDTH,
+            clamp_sidebar_width,
+        )
 
-        clamped = clamp_sidebar_width(target_width, getattr(self.app, "width", 120))
-        if workbench.sidebar_width != clamped:
+        term_w = getattr(self.app, "width", 120)
+        shown_left, shown_right = self._resolved_sidebar_widths()
+        if shown_right > 0:
+            avail = term_w - 2 - MIN_MAIN_PANE_WIDTH
+            max_left = max(MIN_SIDEBAR_WIDTH, avail - MIN_RIGHT_PANEL_WIDTH)
+            new_left = max(MIN_SIDEBAR_WIDTH, min(clamp_sidebar_width(target_width, term_w), max_left))
+            right_pref = workbench.right_panel_width
+            if self._dual_split_widths is not None:
+                if shown_right == right_pref and new_left + right_pref <= avail:
+                    self._dual_split_widths = None
+                    clamped = new_left
+                else:
+                    new_right = min(shown_right, max(MIN_RIGHT_PANEL_WIDTH, avail - new_left))
+                    exit_avail = max(self._dual_split_widths[0], avail + 1)
+                    if self._dual_split_widths != (exit_avail, new_left, new_right):
+                        self._dual_split_widths = (exit_avail, new_left, new_right)
+                        self.app.request_layout()
+                        self._invalidate_workbench()
+                    return
+            elif new_left + right_pref > avail:
+                new_right = max(MIN_RIGHT_PANEL_WIDTH, avail - new_left)
+                exit_avail = max(workbench.sidebar_width + right_pref, new_left + right_pref)
+                self._dual_split_widths = (exit_avail, new_left, new_right)
+                self.app.request_layout()
+                self._invalidate_workbench()
+                return
+            else:
+                clamped = new_left
+        else:
+            self._dual_split_widths = None
+            clamped = clamp_sidebar_width(target_width, term_w)
+        if workbench.sidebar_width != clamped or shown_left != clamped:
             workbench.sidebar_width = clamped
             self.app.request_layout()
             self._invalidate_workbench()
 
     def _workbench_adjust_sidebar(self, delta: int) -> None:
         workbench = self._ensure_workbench()
-        self._workbench_resize_sidebar(workbench.sidebar_width + delta)
+        shown_left = self._resolved_sidebar_widths()[0]
+        base = shown_left if shown_left > 0 else workbench.sidebar_width
+        self._workbench_resize_sidebar(base + delta)
+        if self._dual_split_widths is None:
+            self._save_workbench()
+
+    def _ensure_right_panel_prefs(self) -> None:
+        if self._right_panel_prefs_loaded:
+            return
+        self._right_panel_prefs_loaded = True
+        if self._workbench is not None:
+            self._right_panel_width = self._workbench.right_panel_width
+            return
+        if self._right_panel_width_dirty:
+            return
+        from ..agent.workbench import DEFAULT_WORKSPACES_FILE, load_right_panel_width
+
+        saved = load_right_panel_width(self._workspaces_file or DEFAULT_WORKSPACES_FILE)
+        if saved is not None:
+            self._right_panel_width = saved
+
+    def _save_right_panel_prefs(self) -> None:
+        if self._dual_split_widths is not None:
+            return
+        workbench = self._ensure_workbench()
+        workbench.right_panel_width = self._right_panel_width
         self._save_workbench()
+
+    def _workbench_resize_right_panel(self, divider_x: int) -> None:
+        from ..agent.workbench import (
+            DEFAULT_SIDEBAR_WIDTH,
+            MIN_MAIN_PANE_WIDTH,
+            MIN_RIGHT_PANEL_WIDTH,
+            MIN_SIDEBAR_WIDTH,
+            clamp_right_panel_width,
+        )
+
+        term_w = getattr(self.app, "width", 120)
+        target_width = term_w - divider_x - 1
+        shown_left, shown_right = self._resolved_sidebar_widths()
+        if shown_left > 0:
+            avail = term_w - 2 - MIN_MAIN_PANE_WIDTH
+            max_right = max(MIN_RIGHT_PANEL_WIDTH, avail - MIN_SIDEBAR_WIDTH)
+            new_right = max(MIN_RIGHT_PANEL_WIDTH, min(clamp_right_panel_width(target_width, term_w), max_right))
+            left_pref = self._workbench.sidebar_width if self._workbench is not None else DEFAULT_SIDEBAR_WIDTH
+            right_pref = self._workbench.right_panel_width if self._workbench is not None else self._right_panel_width
+            if self._dual_split_widths is not None:
+                if shown_left == left_pref and left_pref + new_right <= avail:
+                    self._dual_split_widths = None
+                    clamped = new_right
+                else:
+                    new_left = min(shown_left, max(MIN_SIDEBAR_WIDTH, avail - new_right))
+                    exit_avail = max(self._dual_split_widths[0], avail + 1)
+                    if self._dual_split_widths != (exit_avail, new_left, new_right):
+                        self._dual_split_widths = (exit_avail, new_left, new_right)
+                        self.app.request_layout()
+                        self.app.invalidate()
+                    return
+            elif left_pref + new_right > avail:
+                new_left = max(MIN_SIDEBAR_WIDTH, avail - new_right)
+                exit_avail = max(left_pref + right_pref, left_pref + new_right)
+                self._dual_split_widths = (exit_avail, new_left, new_right)
+                self.app.request_layout()
+                self.app.invalidate()
+                return
+            else:
+                clamped = new_right
+        else:
+            self._dual_split_widths = None
+            clamped = clamp_right_panel_width(target_width, term_w)
+        if self._right_panel_width != clamped or shown_right != clamped:
+            self._right_panel_width = clamped
+            self._right_panel_width_dirty = True
+            if self._workbench is not None:
+                self._workbench.right_panel_width = clamped
+            self.app.request_layout()
+            self.app.invalidate()
+
+    def _workbench_adjust_right_panel(self, delta: int) -> None:
+        shown_right = self._resolved_sidebar_widths()[1]
+        base = (
+            shown_right
+            if shown_right > 0
+            else (self._workbench.right_panel_width if self._workbench is not None else self._right_panel_width)
+        )
+        term_w = getattr(self.app, "width", 120)
+        target_x = term_w - (base + delta) - 1
+        self._workbench_resize_right_panel(target_x)
+        self._save_right_panel_prefs()
+
+    def _registered_right_panels(self) -> tuple[RightPanelProvider, ...]:
+        raw = getattr(self.agent, "plugin_right_panels", ())
+        return tuple(raw) if raw else ()
+
+    def _close_right_panel_modal(self, screen: Screen | None = None) -> None:
+        self._right_panel_modals = [s for s in self._right_panel_modals if s in self.app.screens]
+        target = screen if screen is not None else (self._right_panel_modals[-1] if self._right_panel_modals else None)
+        if target is None:
+            return
+        top_interactive = next((layer for layer in reversed(self.app.screens) if layer.interactive), None)
+        if top_interactive is not target:
+            return
+        while (
+            len(self.app.screens) > 1
+            and self.app.screens.top is not target
+            and self.app.screens.top.name == TOAST_SCREEN
+        ):
+            self.app.pop_screen()
+        if self.app.screens.top is not target:
+            return
+        self._right_panel_modals = [s for s in self._right_panel_modals if s is not target]
+        self.app.pop_screen()
+        self.app.request_layout()
+
+    def _right_panel_open_modal(self, widget: Widget) -> None:
+        from .widgets.right_sidebar import RightPanelModalHost
+
+        screen_holder: list[Screen] = []
+        wrapped = RightPanelModalHost(
+            widget,
+            on_close=lambda: self._close_right_panel_modal(screen_holder[0] if screen_holder else None),
+        )
+        screen = Screen(wrapped, name=PAGE_SCREEN, modal=True)
+        screen_holder.append(screen)
+        self._right_panel_modals.append(screen)
+        self.app.push_screen(screen)
+        self.app.invalidate()
+
+    def _right_panel_notify(self, message: str) -> None:
+        self.flash(message, level="info")
+
+    def _right_panel_request_refresh(self) -> None:
+        if self._workbench_stopped:
+            return
+        if self._right_panel_syncing:
+            if self._right_panel_container is not None and self._right_panel_provider is not None:
+                self._right_panel_container.set_title(
+                    self._right_panel_provider.title or self._right_panel_provider.name
+                )
+            self.app.request_layout()
+            self.app.invalidate()
+            return
+        context = self._active_right_panel_context()
+        identity = (context.session_id, context.mode, context.bot_id)
+        if identity != self._right_panel_session_identity or self._right_panel_widget is None:
+            self._sync_right_panel()
+            return
+        if self._right_panel_container is not None and self._right_panel_provider is not None:
+            self._right_panel_container.set_title(self._right_panel_provider.title or self._right_panel_provider.name)
+        self.app.request_layout()
+        self.app.invalidate()
+
+    def _active_right_panel_context(self) -> RightPanelContext:
+        if self._visible_is_primary() or self._workbench is None or self._workbench.active_session() is None:
+            workspace = self.client.workspace.expanduser().resolve()
+            if self._foreground_choice is not None:
+                fg_id = getattr(self._foreground_session, "id", None)
+                session_id = fg_id if isinstance(fg_id, str) and fg_id else "primary:external-draft"
+                mode = MODE_GENERAL
+                bot_id = None
+            else:
+                session = getattr(self.client, "session", None)
+                session_id = getattr(session, "id", "") or ""
+                mode = getattr(session, "mode", MODE_GENERAL) or MODE_GENERAL
+                bot_id = getattr(session, "bot_id", None)
+        else:
+            active = self._workbench.active_session()
+            assert active is not None
+            session_id = active.session_id or active.key
+            mode = active.mode or MODE_GENERAL
+            bot_id = active.bot_id
+            workspace = active.workspace
+        return RightPanelContext(
+            session_id=session_id,
+            mode=mode,
+            bot_id=bot_id,
+            workspace=workspace,
+            open_modal=self._right_panel_open_modal,
+            notify=self._right_panel_notify,
+            request_refresh=self._right_panel_request_refresh,
+            close_modal=self._close_right_panel_modal,
+        )
+
+    def _match_right_panel(self, context: RightPanelContext) -> RightPanelProvider | None:
+        for provider in self._registered_right_panels():
+            try:
+                if provider.matches(context):
+                    return provider
+            except Exception as error:  # noqa: BLE001 - isolate buggy plugin matchers
+                logger.warning(
+                    "right_panel.match_failed",
+                    extra={"panel": getattr(provider, "name", ""), "reason": str(error)},
+                )
+        return None
+
+    def _teardown_right_panel(self, *, clear_override: bool = False) -> None:
+        provider, widget, container = (
+            self._right_panel_provider,
+            self._right_panel_widget,
+            self._right_panel_container,
+        )
+        was_focused = container is not None and container.contains_widget(self.app.focused_widget())
+        self._right_panel_provider = None
+        self._right_panel_widget = None
+        self._right_panel_container = None
+        self._right_panel_visible = False
+        self._right_panel_was_shown = False
+        self._dual_split_widths = None
+        if clear_override:
+            self._right_panel_user_override = None
+            self._right_panel_failed_key = None
+        self._right_panel_slot.set_child(None)
+        self._right_vrule.set_child(None)
+        self.app.set_pointer_shape(None)
+        if provider is not None and widget is not None:
+            prev_syncing = self._right_panel_syncing
+            self._right_panel_syncing = True
+            try:
+                provider.on_unmount(widget)
+            except Exception as error:  # noqa: BLE001 - isolate buggy plugin cleanup
+                logger.warning(
+                    "right_panel.unmount_failed",
+                    extra={"panel": getattr(provider, "name", ""), "reason": str(error)},
+                )
+            finally:
+                self._right_panel_syncing = prev_syncing
+        if was_focused:
+            self.app.focus(self.composer)
+        self._sync_pointer_hover_tracking()
+        self.app.request_layout()
+        self.app.invalidate()
+
+    def _sync_right_panel(self, *, reset_override: bool = False) -> None:
+        """Select, mount, refresh, or hide the plugin-supplied right sidebar for the active session."""
+        if self._workbench_stopped or self._right_panel_syncing:
+            return
+        self._right_panel_syncing = True
+        try:
+            context = self._active_right_panel_context()
+            identity = (context.session_id, context.mode, context.bot_id)
+            if reset_override or identity != self._right_panel_session_identity:
+                self._right_panel_session_identity = identity
+                self._right_panel_user_override = None
+                self._right_panel_failed_key = None
+
+            matched = self._match_right_panel(context)
+            if matched is None:
+                if self._right_panel_visible or self._right_panel_widget is not None:
+                    self._teardown_right_panel()
+                return
+
+            want_open = (
+                self._right_panel_user_override
+                if self._right_panel_user_override is not None
+                else bool(matched.auto_open)
+            )
+            if not want_open:
+                if self._right_panel_visible or self._right_panel_widget is not None:
+                    self._teardown_right_panel()
+                return
+
+            fail_key = (matched.name, context.session_id, context.mode, context.bot_id)
+            if self._right_panel_failed_key == fail_key:
+                return
+
+            if matched is self._right_panel_provider and self._right_panel_widget is not None:
+                self._right_panel_visible = True
+                try:
+                    matched.update(self._right_panel_widget, context)
+                except Exception as error:  # noqa: BLE001 - isolate buggy plugin updates
+                    logger.warning(
+                        "right_panel.update_failed",
+                        extra={"panel": getattr(matched, "name", ""), "reason": str(error)},
+                    )
+                if self._right_panel_container is not None:
+                    self._right_panel_container.set_title(matched.title or matched.name)
+                self._sync_pointer_hover_tracking()
+                self.app.request_layout()
+                self.app.invalidate()
+                return
+
+            if self._right_panel_widget is not None:
+                self._teardown_right_panel()
+
+            try:
+                body = matched.build(context)
+            except Exception as error:  # noqa: BLE001 - isolate buggy plugin build
+                self._right_panel_failed_key = fail_key
+                self._right_panel_user_override = False
+                logger.warning(
+                    "right_panel.build_failed",
+                    extra={"panel": getattr(matched, "name", ""), "reason": str(error)},
+                )
+                self.flash(f"Could not open panel {matched.name}: {describe_error(error)}", level="error")
+                return
+
+            from .widgets.right_sidebar import RightSidebarContainer
+            from .widgets.workspace_sidebar import SidebarDivider
+
+            self._ensure_right_panel_prefs()
+            container = RightSidebarContainer(
+                title=matched.title or matched.name,
+                body=body,
+                on_close=self._close_right_panel,
+                on_leave=self._focus_composer,
+                on_resize=self._workbench_adjust_right_panel,
+            )
+            self._right_panel_provider = matched
+            self._right_panel_widget = body
+            self._right_panel_container = container
+            self._right_panel_visible = True
+            self._right_panel_slot.set_child(container)
+            self._right_vrule.set_child(
+                SidebarDivider(on_drag=self._workbench_resize_right_panel, on_drag_end=self._save_right_panel_prefs)
+            )
+            self._sync_pointer_hover_tracking()
+            self.app.request_layout()
+            self.app.invalidate()
+        finally:
+            self._right_panel_syncing = False
+
+    def _close_right_panel(self) -> None:
+        """Close the right sidebar for the current session until toggled or switching sessions."""
+        self._right_panel_user_override = False
+        self._teardown_right_panel()
+
+    def _toggle_right_panel(self) -> None:
+        """Toggle the plugin-supplied right sidebar panel (``Ctrl+X r`` or ``/sidebar right``)."""
+        if self._right_panel_visible:
+            self._close_right_panel()
+            return
+        context = self._active_right_panel_context()
+        matched = self._match_right_panel(context)
+        if matched is None:
+            self.flash("No right panel available for this session", level="info")
+            return
+        if self.app.width < MIN_SIDEBAR_TERMINAL_WIDTH:
+            self.flash(f"Terminal too narrow for right panel (< {MIN_SIDEBAR_TERMINAL_WIDTH} cols)", level="info")
+            return
+        self._right_panel_session_identity = (context.session_id, context.mode, context.bot_id)
+        self._right_panel_failed_key = None
+        self._right_panel_user_override = True
+        self._sync_right_panel()
+        if self._right_panel_shown_now() and self._right_panel_container is not None:
+            self.app.focus(self._right_panel_container.focus_target())
+            self.app.invalidate()
+
+    def set_on_new_bot(self, callback: Callable[[], None] | None) -> None:
+        """Register or clear the handler invoked by the left sidebar's ``BOTS`` ``+`` / ``+ New bot`` action."""
+        self._on_new_bot_callback = callback
+        if self._sidebar is not None:
+            self._sidebar.set_on_new_bot(callback)
+
+    def _right_panel_focused(self) -> bool:
+        """Return whether keyboard focus currently sits inside the right sidebar."""
+        container = self._right_panel_container
+        if container is None or not self._right_panel_visible:
+            return False
+        return container.contains_widget(self.app.focused_widget())
+
+    def _focus_right_panel(self) -> None:
+        """Focus the right sidebar panel (opening it if available) or return focus to composer."""
+        if self._right_panel_focused():
+            self._focus_composer()
+            return
+        if not self._right_panel_visible:
+            self._toggle_right_panel()
+            return
+        if not self._right_panel_shown_now() or self._right_panel_container is None:
+            self.flash(f"Terminal too narrow for right panel (< {MIN_SIDEBAR_TERMINAL_WIDTH} cols)", level="info")
+            return
+        self.app.focus(self._right_panel_container.focus_target())
+        self.app.invalidate()
+
+    def _workbench_toggle_section(self, section: Literal["bots", "workspaces"]) -> None:
+        workbench = self._ensure_workbench()
+        if section == "bots":
+            workbench.bots_section_collapsed = not workbench.bots_section_collapsed
+        else:
+            workbench.workspaces_section_collapsed = not workbench.workspaces_section_collapsed
+        self._save_workbench()
+        self._invalidate_workbench()
+
+    def _workbench_toggle_pin_bot(self, bot_id: str) -> None:
+        workbench = self._ensure_workbench()
+        if (bot := workbench.bots.get(bot_id)) is not None:
+            bot.pinned = not bot.pinned
+            if bot.pinned:
+                workbench.pinned_bot_ids.add(bot_id)
+            else:
+                workbench.pinned_bot_ids.discard(bot_id)
+            self._save_workbench()
+            self._invalidate_workbench()
+
+    def _workbench_activate_bot(self, bot_id: str) -> None:
+        workbench = self._ensure_workbench()
+        linked = workbench.session_for_bot(bot_id)
+        if linked is not None:
+            self._request_activate(linked.key)
+            return
+        if (bot := workbench.bots.get(bot_id)) is not None:
+            self.flash(f"Bot {bot.name} has no active conversation yet", level="info")
 
     def _save_workbench(self) -> None:
         if self._workbench is None:
@@ -650,6 +1230,10 @@ class WorkbenchMixin(ShellState):
             return
         if existing.conversation_bytes is None and item.conversation_bytes is not None:
             existing.conversation_bytes = item.conversation_bytes
+        if existing.mode == MODE_GENERAL and item.mode != MODE_GENERAL:
+            existing.mode = item.mode
+        if existing.bot_id is None and item.bot_id is not None:
+            existing.bot_id = item.bot_id
         if existing.activity_estimated:
             existing.last_activity_at = item.updated_at
             existing.activity_estimated = False
@@ -678,6 +1262,8 @@ class WorkbenchMixin(ShellState):
                     harness_id=item.harness_id,
                     model=item.model,
                     effort=item.effort,
+                    mode=item.mode,
+                    bot_id=item.bot_id,
                     title=item.title,
                     status="unloaded",
                     last_activity_at=item.updated_at,
@@ -767,7 +1353,10 @@ class WorkbenchMixin(ShellState):
         self.app.invalidate()
 
     def _toggle_sidebar_focus(self) -> None:
-        """Toggle focus cleanly between the sidebar and the composer (``Shift+Tab``)."""
+        """Toggle focus cleanly between the sidebars and the composer (``Shift+Tab``)."""
+        if self._right_panel_focused():
+            self._focus_composer()
+            return
         if self._sidebar_visible and self._sidebar is not None and self.app.focused_widget() is self._sidebar:
             self._focus_composer()
             return
@@ -859,6 +1448,8 @@ class WorkbenchMixin(ShellState):
                         harness_id=item.harness_id,
                         model=item.model,
                         effort=item.effort,
+                        mode=item.mode,
+                        bot_id=item.bot_id,
                         title=item.title,
                         status="unloaded",
                         last_activity_at=item.updated_at,
@@ -1024,6 +1615,7 @@ class WorkbenchMixin(ShellState):
         self.app.scheduler.animate("activity", active=self._busy)
         self.composer._hits = None
         self._refresh_completions()
+        self._sync_right_panel()
         self.app.request_layout()
         self._invalidate_workbench()
 
@@ -1138,6 +1730,10 @@ class WorkbenchMixin(ShellState):
                 reply = await worker.request("GET", f"/sessions/current?{query}")
                 info = reply.body if isinstance(reply.body, dict) else {}
             session.locked = bool(info.get("locked", False))
+            if isinstance(info.get("mode"), str) and info["mode"]:
+                session.mode = info["mode"]
+            if "bot_id" in info and (info["bot_id"] is None or isinstance(info["bot_id"], str)):
+                session.bot_id = info["bot_id"]
             raw_usage = info.get("usage")
             returned_id = info.get("id") if "id" in info else info.get("session_id")
             if isinstance(raw_usage, dict) and returned_id in (None, session.session_id):
@@ -1277,6 +1873,8 @@ class WorkbenchMixin(ShellState):
                     session.model = snap.model
                 if snap.effort and session.effort is None:
                     session.effort = snap.effort
+                session.mode = snap.mode
+                session.bot_id = snap.bot_id
                 if snap.conversation_bytes is not None:
                     session.conversation_bytes = snap.conversation_bytes
                 if session.last_activity_at <= 0:
@@ -1284,6 +1882,8 @@ class WorkbenchMixin(ShellState):
                 session.driver = self._build_native_driver(session)
                 await self._sync_secondary_lock(session)
             session.status = "idle"
+            if self._workbench is not None and self._workbench.active_session_key == session.key:
+                self._sync_right_panel()
         except Exception as error:  # noqa: BLE001 - surface load error cleanly inside session
             session.transcript = self._new_secondary_transcript()
             session.transcript.error(f"Could not load session: {describe_error(error)}")
@@ -2447,6 +3047,8 @@ class WorkbenchMixin(ShellState):
                 session_id=new_id,
                 model=session.model,
                 effort=session.effort,
+                mode=session.mode,
+                bot_id=session.bot_id,
                 title=title,
                 status="unloaded",
                 last_activity_at=time(),
@@ -2930,11 +3532,18 @@ class WorkbenchMixin(ShellState):
     def _ordered_visible_sessions(self) -> list[TuiSessionState]:
         workbench = self._ensure_workbench()
         ordered: list[TuiSessionState] = []
-        for ws in workbench.ordered_workspaces():
-            if workbench.workspaces[ws].collapsed:
-                continue
-            visible, _ = workbench.visible_sessions(ws)
-            ordered.extend(visible)
+        if not workbench.bots_section_collapsed:
+            bot_sessions = workbench.bot_sessions()
+            for bot in workbench.ordered_bots():
+                linked = bot_sessions.get(bot.bot_id)
+                if linked is not None:
+                    ordered.append(linked)
+        if not workbench.workspaces_section_collapsed:
+            for ws in workbench.ordered_workspaces():
+                if workbench.workspaces[ws].collapsed:
+                    continue
+                visible, _ = workbench.visible_sessions(ws)
+                ordered.extend(visible)
         return ordered
 
     def _workbench_quick_switch(self, index: int) -> None:
@@ -2969,7 +3578,13 @@ class WorkbenchMixin(ShellState):
 
         workbench = self._ensure_workbench()
         labels = workbench.workspace_labels()
+        bot_sessions = workbench.bot_sessions()
         items: list[ListItem] = []
+        for bot in workbench.ordered_bots():
+            linked = bot_sessions.get(bot.bot_id)
+            if linked is not None:
+                ws_label = labels.get(bot.workspace, bot.workspace.name or str(bot.workspace))
+                items.append(ListItem(linked.key, f"Bot · {bot.name} ({ws_label})", linked.status))
         for ws in workbench.ordered_workspaces():
             ws_label = labels.get(ws, str(ws))
             for session in workbench.ordered_sessions(ws):
@@ -3445,6 +4060,8 @@ class WorkbenchMixin(ShellState):
             self.app.invalidate()
 
     async def _stop_workbench(self) -> None:
+        self._workbench_stopped = True
+        self._teardown_right_panel(clear_override=True)
         task, self._workbench_discovery_task = self._workbench_discovery_task, None
         if task is not None and not task.done():
             task.cancel()

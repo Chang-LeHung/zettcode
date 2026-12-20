@@ -46,6 +46,7 @@ from zettcode.sdk.types import (
     WorkspaceTotals,
     WorkspaceUsage,
 )
+from zettcode.session_mode import MODE_GENERAL
 from zettcode.wording import UNTITLED_SESSION
 
 from ..agent.worker_pool import StdioServerClient, StdioServerError
@@ -463,6 +464,8 @@ class _RemoteSessions:
                     updated = _parse_datetime(item.get("updated_at"))
                     created = _parse_datetime(item.get("created_at") or item.get("updated_at"))
                     title = str(item["title"]) if item.get("title") else None
+                    mode = str(item["mode"]) if isinstance(item.get("mode"), str) and item["mode"] else MODE_GENERAL
+                    bot_id = str(item["bot_id"]) if isinstance(item.get("bot_id"), str) and item["bot_id"] else None
                     key = native_session_key(sid)
                     if key not in workbench.sessions:
                         workbench.add_session(
@@ -471,6 +474,8 @@ class _RemoteSessions:
                                 workspace=self._workspace,
                                 runtime_kind="native",
                                 session_id=sid,
+                                mode=mode,
+                                bot_id=bot_id,
                                 title=title or UNTITLED_SESSION,
                                 status="unloaded",
                                 last_activity_at=updated.timestamp(),
@@ -478,7 +483,16 @@ class _RemoteSessions:
                                 conversation_bytes=native_session_bytes(self._workspace, sid, store=store),
                             )
                         )
-                    results.append(SessionInfo(id=sid, title=title, created_at=created, updated_at=updated))
+                    results.append(
+                        SessionInfo(
+                            id=sid,
+                            title=title,
+                            created_at=created,
+                            updated_at=updated,
+                            mode=mode,
+                            bot_id=bot_id,
+                        )
+                    )
                 return results
             except Exception:  # noqa: BLE001 - fall back to direct disk discovery
                 pass
@@ -497,6 +511,8 @@ class _RemoteSessions:
                         session_id=item.session_id,
                         model=item.model,
                         effort=item.effort,
+                        mode=item.mode,
+                        bot_id=item.bot_id,
                         title=item.title,
                         status="unloaded",
                         last_activity_at=item.updated_at,
@@ -512,6 +528,8 @@ class _RemoteSessions:
                     created_at=ts,
                     updated_at=ts,
                     model=item.model,
+                    mode=item.mode,
+                    bot_id=item.bot_id,
                 )
             )
         return out
@@ -977,6 +995,8 @@ class SecondaryCommandHost(CommandHost, CommandUi):
                                 harness_id=disc.harness_id,
                                 model=disc.model,
                                 effort=disc.effort,
+                                mode=disc.mode,
+                                bot_id=disc.bot_id,
                                 title=disc.title,
                                 status="unloaded",
                                 last_activity_at=disc.updated_at,

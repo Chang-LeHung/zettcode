@@ -92,6 +92,8 @@ class KeysMixin(ShellState):
         self.app.commands.add("follow_up_done", self._follow_up_done)
         self.app.commands.add("toggle_sidebar", self._toggle_sidebar_cmd)
         self.app.commands.add("toggle_sidebar_focus", self._toggle_sidebar_focus_cmd)
+        self.app.commands.add("toggle_right_panel", self._toggle_right_panel_cmd)
+        self.app.commands.add("focus_right_panel", self._focus_right_panel_cmd)
         self.app.commands.add("workbench_chord", self._workbench_chord_cmd)
         self.app.commands.add("new_workbench_session", self._new_workbench_session_cmd)
         self.app.commands.add("quick_workbench", self._quick_workbench_cmd)
@@ -170,7 +172,7 @@ class KeysMixin(ShellState):
             "escape",
             "scroll_end",
             priority="capture",
-            when=lambda: not self._sidebar_focused() and self._transcript_scrolled_up(),
+            when=lambda: not self._side_pane_focused() and self._transcript_scrolled_up(),
         )
         # Capture priority is what lets the menu win the keys it needs: the
         # composer would otherwise read Up and Down as history navigation and
@@ -242,8 +244,7 @@ class KeysMixin(ShellState):
         sidebar_visible = (
             bool(sidebar_shown_fn()) if callable(sidebar_shown_fn) else getattr(self, "_sidebar_visible", False)
         )
-        sidebar = getattr(self, "_sidebar", None)
-        sidebar_focused = sidebar is not None and self.app.focused_widget() is sidebar
+        sidebar_focused = self._side_pane_focused()
         focus_key = format_keybind(self._keybinds.get("toggle_sidebar_focus", "backtab"))
         toggle_key = format_keybind(self._keybinds.get("toggle_sidebar", "ctrl_backslash"))
         tool_key = format_keybind(self._keybinds.get("toggle_tool_display", "ctrl_o"))
@@ -308,6 +309,8 @@ class KeysMixin(ShellState):
             return self._can_toggle_sidebar_focus
         if action in (
             "toggle_sidebar",
+            "toggle_right_panel",
+            "focus_right_panel",
             "workbench_chord",
             "quick_workbench",
             "new_workbench_session",
@@ -486,7 +489,8 @@ class KeysMixin(ShellState):
     def _can_quit_with_ctrl_d(self) -> bool:
         """Whether Ctrl+D exits instead of editing the draft."""
         return (
-            self.app.screens.top.name != PAGE_SCREEN
+            not self._side_pane_focused()
+            and self.app.screens.top.name != PAGE_SCREEN
             and not self._busy
             and not self.composer.text
             and not self._updating
@@ -497,10 +501,14 @@ class KeysMixin(ShellState):
         sidebar = getattr(self, "_sidebar", None)
         return sidebar is not None and self.app.focused_widget() is sidebar
 
+    def _side_pane_focused(self) -> bool:
+        """Return whether keyboard focus sits inside either the left or right sidebar."""
+        return self._sidebar_focused() or self._right_panel_focused()
+
     def _messages_can_be_walked(self) -> bool:
         """Return whether Alt/Ctrl with Up or Down mean "another message of mine": no page is open, no follow-up list."""
         return (
-            not self._sidebar_focused()
+            not self._side_pane_focused()
             and self.app.screens.top.name not in (PAGE_SCREEN, ASK_SCREEN)
             and not self._follow_ups
         )
@@ -518,7 +526,7 @@ class KeysMixin(ShellState):
     def _follow_ups_listed(self) -> bool:
         """Return whether there are follow-ups to move through, and nothing is on top of them."""
         return (
-            not self._sidebar_focused()
+            not self._side_pane_focused()
             and bool(self._follow_ups)
             and self.app.screens.top.name not in (PAGE_SCREEN, ASK_SCREEN)
         )
@@ -526,7 +534,7 @@ class KeysMixin(ShellState):
     def _follow_up_chosen(self) -> bool:
         """Return whether a follow-up is highlighted, and nothing is on top of the list."""
         return (
-            not self._sidebar_focused()
+            not self._side_pane_focused()
             and self._follow_up_selecting
             and self.app.screens.top.name not in (PAGE_SCREEN, ASK_SCREEN)
         )
@@ -579,14 +587,14 @@ class KeysMixin(ShellState):
     def _menu_open(self) -> bool:
         """Return whether the slash-command menu is showing."""
         return (
-            not self._sidebar_focused()
+            not self._side_pane_focused()
             and self.app.screens.top.name not in (PAGE_SCREEN, ASK_SCREEN)
             and self.completions.visible
         )
 
     def _can_dismiss_side_answer(self) -> bool:
         return (
-            not self._sidebar_focused()
+            not self._side_pane_focused()
             and self.app.screens.top.name not in (PAGE_SCREEN, ASK_SCREEN)
             and not self._menu_open()
             and not self._transcript_scrolled_up()
@@ -627,7 +635,7 @@ class KeysMixin(ShellState):
         primary_busy = self._busy and self._task is not None and not self._task.done()
         if not (primary_busy or self._secondary_active_busy()):
             return False
-        if self._sidebar_focused() or self.app.screens.top.name in (PAGE_SCREEN, ASK_SCREEN):
+        if self._side_pane_focused() or self.app.screens.top.name in (PAGE_SCREEN, ASK_SCREEN):
             return False
         if self._menu_open() or self.view.has_selection() or self._follow_up_selecting:
             return False
@@ -704,12 +712,24 @@ class KeysMixin(ShellState):
         self._toggle_sidebar_focus()
         return True
 
+    def _toggle_right_panel_cmd(self, event: AnyEvent, host: Host) -> bool:
+        del event, host
+        self._workbench_chord = False
+        self._toggle_right_panel()
+        return True
+
+    def _focus_right_panel_cmd(self, event: AnyEvent, host: Host) -> bool:
+        del event, host
+        self._workbench_chord = False
+        self._focus_right_panel()
+        return True
+
     def _workbench_chord_cmd(self, event: AnyEvent, host: Host) -> bool:
         del event
         self._workbench_chord = True
         prefix = format_keybind(self._keybinds.get("workbench_chord", "ctrl_x"))
         self.flash(
-            f"{prefix}: s/\\ sidebar · f focus · k switch · n new · ! alert · [/] step · c fold all · 1-9",
+            f"{prefix}: s/\\ sidebar · f focus · r right · i focus right · k switch · n new · ! alert · [/] step · c fold · 1-9",
             level="info",
         )
         host.invalidate()
@@ -724,10 +744,17 @@ class KeysMixin(ShellState):
         if not self._on_base_workbench():
             return False
         key = event_key(event)
+        is_shift_r = key == "shift_r" or (
+            isinstance(event, TextEvent) and event.text == "R" and not (event.control or event.alt or event.meta)
+        )
         if key in ("s", "b", "ctrl_x", "\\", "ctrl_backslash"):
             self._toggle_sidebar()
         elif key in ("f", "tab", "backtab"):
             self._focus_sidebar()
+        elif is_shift_r or key == "i":
+            self._focus_right_panel()
+        elif key == "r":
+            self._toggle_right_panel()
         elif key in ("k", "w"):
             self._workbench_quick_palette()
         elif key == "n":
@@ -860,7 +887,7 @@ class KeysMixin(ShellState):
 
     def _stopping_work(self) -> bool:
         """Return whether Enter should stop a working command instead of sending an empty draft."""
-        return not self._sidebar_focused() and self._command_working and not self.composer.text.strip()
+        return not self._side_pane_focused() and self._command_working and not self.composer.text.strip()
 
     def _run_on_enter(self) -> bool:
         """Return whether Enter should take the highlighted word and send the draft.
@@ -868,7 +895,7 @@ class KeysMixin(ShellState):
         That is a word that says everything the command needs (a model, a palette, a level): picking
         it is the whole job, so a second Enter to run it would only be the reader asking again.
         """
-        if self._sidebar_focused() or self.app.screens.top.name in (PAGE_SCREEN, ASK_SCREEN):
+        if self._side_pane_focused() or self.app.screens.top.name in (PAGE_SCREEN, ASK_SCREEN):
             return False
         item = self.completions.current
         return item is not None and item.final
@@ -892,7 +919,7 @@ class KeysMixin(ShellState):
         and a space nothing has been typed of the second word yet, so the menu
         is only a list of what could follow and Enter runs the command.
         """
-        if self._sidebar_focused() or self.app.screens.top.name in (PAGE_SCREEN, ASK_SCREEN):
+        if self._side_pane_focused() or self.app.screens.top.name in (PAGE_SCREEN, ASK_SCREEN):
             return False
         item = self.completions.current
         token = self.composer.text[self.composer.token_start() : self.composer.position]

@@ -4,13 +4,14 @@ from __future__ import annotations
 
 import asyncio
 import math
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from time import monotonic, time
 from typing import Literal
 
-from zettcode.app.agent.workbench import HISTORY_PAGE_STEP, TuiSessionState, WorkbenchState
+from zettcode.app.agent.workbench import HISTORY_PAGE_STEP, BotEntry, TuiSessionState, WorkbenchState
+from zettcode.session_mode import MODE_BOT
 from zettcode.tui import (
     ELLIPSIS,
     SEPARATOR,
@@ -144,7 +145,7 @@ class _FlowHint:
 class SidebarRow:
     """One rendered row in the workspace sidebar."""
 
-    kind: Literal["workspace", "session", "more", "less", "add"]
+    kind: Literal["section", "bot", "add_bot", "workspace", "session", "more", "less", "add"]
     workspace: Path | None = None
     session_key: str | None = None
     hidden_count: int = 0
@@ -244,6 +245,10 @@ class WorkspaceSidebar(Widget):
         on_collapse_all: Callable[[], None] | None = None,
         on_resize: Callable[[int], None] | None = None,
         on_rename_session: Callable[[str, str], None] | None = None,
+        on_activate_bot: Callable[[str], None] | None = None,
+        on_new_bot: Callable[[], None] | None = None,
+        on_toggle_section: Callable[[Literal["bots", "workspaces"]], None] | None = None,
+        on_toggle_pin_bot: Callable[[str], None] | None = None,
         shortcut_hints: Callable[[], tuple[tuple[_HintPair, ...], tuple[_HintPair, ...]]] | None = None,
         shortcut_index: Callable[[], int] | None = None,
         clock: Callable[[], float] | None = None,
@@ -263,6 +268,10 @@ class WorkspaceSidebar(Widget):
         self._on_collapse_all = on_collapse_all
         self._on_resize = on_resize
         self._on_rename_session = on_rename_session
+        self._on_activate_bot = on_activate_bot
+        self._on_new_bot = on_new_bot
+        self._on_toggle_section = on_toggle_section
+        self._on_toggle_pin_bot = on_toggle_pin_bot
         self._clock: Callable[[], float] = clock if clock is not None else getattr(workbench, "_clock", time)
         self._selected: tuple[str, Path | None, str | None] | None = None
         self._scroll_top = 0
@@ -274,6 +283,7 @@ class WorkspaceSidebar(Widget):
         self._spinner_index = 0
         self._last_spinner_at = 0.0
         self._new_hitboxes: dict[int, tuple[int, int, Path]] = {}
+        self._section_action_hitboxes: dict[int, tuple[int, int, Literal["bots", "workspaces"]]] = {}
         self._fold_all_hitbox: tuple[int, int, int] | None = None
         self._scrollbar_visible = False
         self._renaming_key: str | None = None
@@ -305,6 +315,11 @@ class WorkspaceSidebar(Widget):
     def is_renaming(self) -> bool:
         """Whether a session title is currently being edited inline."""
         return self._renaming_key is not None
+
+    def set_on_new_bot(self, callback: Callable[[], None] | None) -> None:
+        """Install or clear the callback invoked by the ``BOTS`` section's ``+`` / ``+ New bot`` affordance."""
+        self._on_new_bot = callback
+        self._request_repaint()
 
     def set_keybind_hints(self, *, focus: str, toggle: str, chord: str) -> None:
         """Update footer shortcut hints when the user customizes keybinds."""
@@ -372,23 +387,49 @@ class WorkspaceSidebar(Widget):
         self._sync_freeze()
 
     def build_rows(self) -> list[SidebarRow]:
-        """Materialize the visible two-level workspace/session tree rows."""
+        """Materialize the VS Code-style collapsible ``BOTS`` and ``WORKSPACES`` tree rows."""
         rows: list[SidebarRow] = []
-        for ws_path in self.workbench.ordered_workspaces():
-            entry = self.workbench.workspaces[ws_path]
-            rows.append(SidebarRow("workspace", workspace=ws_path))
-            if not entry.collapsed:
-                visible, hidden = self.workbench.visible_sessions(ws_path)
-                for session in visible:
-                    rows.append(SidebarRow("session", workspace=ws_path, session_key=session.key))
-                if hidden > 0 or entry.has_more_on_disk:
-                    rows.append(SidebarRow("more", workspace=ws_path, hidden_count=hidden))
-                if self.workbench.can_collapse_history(ws_path):
-                    rows.append(SidebarRow("less", workspace=ws_path))
-        rows.append(SidebarRow("add"))
+        rows.append(SidebarRow("section", session_key="bots"))
+        if not self.workbench.bots_section_collapsed:
+            for bot in self.workbench.ordered_bots():
+                rows.append(SidebarRow("bot", workspace=bot.workspace, session_key=bot.bot_id))
+            if not self.workbench.bots and self._on_new_bot is not None:
+                rows.append(SidebarRow("add_bot"))
+
+        rows.append(SidebarRow("section", session_key="workspaces"))
+        if not self.workbench.workspaces_section_collapsed:
+            for ws_path in self.workbench.ordered_workspaces():
+                entry = self.workbench.workspaces[ws_path]
+                rows.append(SidebarRow("workspace", workspace=ws_path))
+                if not entry.collapsed:
+                    visible, hidden = self.workbench.visible_sessions(ws_path)
+                    for session in visible:
+                        rows.append(SidebarRow("session", workspace=ws_path, session_key=session.key))
+                    if hidden > 0 or entry.has_more_on_disk:
+                        rows.append(SidebarRow("more", workspace=ws_path, hidden_count=hidden))
+                    if self.workbench.can_collapse_history(ws_path):
+                        rows.append(SidebarRow("less", workspace=ws_path))
+            rows.append(SidebarRow("add"))
         return rows
 
-    def _selected_index(self, rows: list[SidebarRow]) -> int:
+    def _is_bot_row_active(
+        self,
+        bot_id: str,
+        *,
+        bot_sessions: Mapping[str, TuiSessionState] | None = None,
+    ) -> bool:
+        active_key = self.workbench.active_session_key
+        if active_key is None:
+            return False
+        linked = bot_sessions.get(bot_id) if bot_sessions is not None else self.workbench.session_for_bot(bot_id)
+        return linked is not None and linked.key == active_key
+
+    def _selected_index(
+        self,
+        rows: list[SidebarRow],
+        *,
+        bot_sessions: Mapping[str, TuiSessionState] | None = None,
+    ) -> int:
         if not rows:
             return 0
         if self._selected is not None:
@@ -401,6 +442,17 @@ class WorkspaceSidebar(Widget):
                 if row.kind == "session" and row.session_key == active_key:
                     self._selected = row.identity
                     return idx
+                if (
+                    row.kind == "bot"
+                    and row.session_key is not None
+                    and self._is_bot_row_active(row.session_key, bot_sessions=bot_sessions)
+                ):
+                    self._selected = row.identity
+                    return idx
+        for idx, row in enumerate(rows):
+            if row.kind in ("bot", "workspace"):
+                self._selected = row.identity
+                return idx
         self._selected = rows[0].identity
         return 0
 
@@ -432,17 +484,20 @@ class WorkspaceSidebar(Widget):
             return rows[idx]
         return None
 
+    @staticmethod
+    def _is_anchorable_row(row: SidebarRow | None) -> bool:
+        return row is not None and row.kind in ("workspace", "session", "more", "less") and row.workspace is not None
+
     def _hover_row(self) -> SidebarRow | None:
-        """Return the hovered row when it names a workspace; the add row has no anchor of its own."""
+        """Return the hovered row when it anchors a workspace; section/bot/add rows have no workspace anchor."""
         row = self._row_under_pointer()
-        return row if row is not None and row.workspace is not None else None
+        return row if self._is_anchorable_row(row) else None
 
     def _sync_freeze(self, *, prefer_hover: bool = False) -> None:
         """Anchor the row the reader is on; the rest of the sidebar keeps sorting live around it.
 
         Only a workspace header or a session row is anchored: a ``more``/``less`` row holds its workspace
-        header, and the add row falls back to the focused selection (or releases the anchor when nothing is
-        selected).
+        header, and section/bot/add rows fall back to the focused selection (or release the anchor).
         """
         target: SidebarRow | None = None
         if prefer_hover and self._hovered:
@@ -451,7 +506,7 @@ class WorkspaceSidebar(Widget):
             rows = self.build_rows()
             if rows:
                 selected = rows[self._selected_index(rows)]
-                if selected.workspace is not None:
+                if self._is_anchorable_row(selected):
                     target = selected
         if target is None and self._hovered:
             target = self._hover_row()
@@ -521,6 +576,7 @@ class WorkspaceSidebar(Widget):
 
     def render(self, canvas: Canvas) -> None:
         self._new_hitboxes.clear()
+        self._section_action_hitboxes.clear()
         self._fold_all_hitbox = None
         self._scrollbar_visible = False
         if self.rect.empty:
@@ -528,6 +584,7 @@ class WorkspaceSidebar(Widget):
             return
         theme = self.theme
         rows = self.build_rows()
+        bot_sessions = self.workbench.bot_sessions()
         height = self.rect.height
         header_rows = self._header_rows(height)
         footer_rows = self._footer_rows(height)
@@ -539,7 +596,7 @@ class WorkspaceSidebar(Widget):
 
         selected_row: SidebarRow | None = None
         if rows:
-            selected_idx = self._selected_index(rows)
+            selected_idx = self._selected_index(rows, bot_sessions=bot_sessions)
             selected_row = rows[selected_idx]
         else:
             selected_idx = 0
@@ -563,10 +620,16 @@ class WorkspaceSidebar(Widget):
                 row = rows[row_idx]
                 y = list_y + offset
                 is_selected = self._focused and row_idx == selected_idx
-                is_active = row.kind == "session" and row.session_key == self.workbench.active_session_key
+                is_active = (row.kind == "session" and row.session_key == self.workbench.active_session_key) or (
+                    row.kind == "bot"
+                    and row.session_key is not None
+                    and self._is_bot_row_active(row.session_key, bot_sessions=bot_sessions)
+                )
                 is_hovered = self._pointer_in(y, self.rect.x, self.rect.x + row_width)
                 if is_selected:
                     bg: str | None = theme.selection
+                elif row.kind == "section":
+                    bg = theme.surface_alt if is_hovered else blend(theme.surface, theme.surface_alt, 0.45)
                 elif row.kind == "workspace":
                     bg = theme.surface_alt if is_hovered else theme.surface
                 elif is_active or is_hovered:
@@ -586,6 +649,7 @@ class WorkspaceSidebar(Widget):
                     bg=bg,
                     active=is_active,
                     selected=is_selected,
+                    bot_sessions=bot_sessions,
                 )
 
             if show_scrollbar:
@@ -1643,10 +1707,21 @@ class WorkspaceSidebar(Widget):
     ) -> tuple[tuple[_HintPair, ...], tuple[_HintPair, ...]]:
         """Build context-aware shortcuts for the focused sidebar based on the selected row."""
         focus_hint: tuple[_HintPair, ...] = ((self._hint_focus, ""),) if self._hint_focus else ()
-        if selected_row is not None and selected_row.kind == "workspace":
-            top: tuple[_HintPair, ...] = (("c", "fold"), ("p", "pin"), ("a", "all"), ("↑↓", ""))
-            bottom: tuple[_HintPair, ...] = (("Enter", "fold"), ("n", "new"), *focus_hint)
-        elif selected_row is not None and selected_row.kind in ("more", "less", "add"):
+        if selected_row is not None and selected_row.kind == "section":
+            is_bots = selected_row.session_key == "bots"
+            top: tuple[_HintPair, ...] = (
+                (("Enter", "fold"), ("↑↓", "move")) if is_bots else (("Enter", "fold"), ("↑↓", "move"), ("a", "all"))
+            )
+            new_hint: tuple[_HintPair, ...] = (("n", "new"),) if (not is_bots or self._on_new_bot is not None) else ()
+            bottom: tuple[_HintPair, ...] = (*new_hint, ("Esc", "back"), *focus_hint)
+        elif selected_row is not None and selected_row.kind == "bot":
+            top = (("Enter", "open"), ("p", "pin"), ("↑↓", "move"))
+            new_bot_hint: tuple[_HintPair, ...] = (("n", "new bot"),) if self._on_new_bot is not None else ()
+            bottom = (*new_bot_hint, ("Esc", "back"), *focus_hint)
+        elif selected_row is not None and selected_row.kind == "workspace":
+            top = (("c", "fold"), ("p", "pin"), ("a", "all"), ("↑↓", ""))
+            bottom = (("Enter", "fold"), ("n", "new"), *focus_hint)
+        elif selected_row is not None and selected_row.kind in ("more", "less", "add", "add_bot"):
             top = (("↑↓", "move"), ("Enter", "open"), ("Esc", "back"))
             bottom = (("c", "fold"), ("p", "pin"), *focus_hint)
         else:
@@ -1891,11 +1966,126 @@ class WorkspaceSidebar(Widget):
         bg: str | None,
         active: bool,
         selected: bool,
+        bot_sessions: Mapping[str, TuiSessionState] | None = None,
     ) -> None:
         theme = self.theme
         x = self.rect.x
         guide_fg = blend(theme.border, theme.muted, 0.55)
         sel_sub = blend(theme.subtle, theme.text, 0.65)
+
+        if row.kind == "section" and row.session_key in ("bots", "workspaces"):
+            section_id: Literal["bots", "workspaces"] = "bots" if row.session_key == "bots" else "workspaces"
+            collapsed = (
+                self.workbench.bots_section_collapsed
+                if section_id == "bots"
+                else self.workbench.workspaces_section_collapsed
+            )
+            arrow = "▸" if collapsed else "▾"
+            title = "BOTS" if section_id == "bots" else "WORKSPACES"
+            right_end = x + width
+
+            has_plus = section_id == "workspaces" or self._on_new_bot is not None
+            if has_plus and width >= 14:
+                plus = " + "
+                plus_w = display_width(plus)
+                plus_x = max(x, right_end - plus_w)
+                canvas.draw_spans(
+                    plus_x,
+                    y,
+                    (
+                        Span(
+                            plus,
+                            Style(
+                                foreground=(
+                                    theme.accent_bright
+                                    if self._pointer_in(y, plus_x, plus_x + plus_w)
+                                    else theme.subtle
+                                ),
+                                background=bg,
+                                bold=True,
+                            ),
+                        ),
+                    ),
+                    max_width=plus_w,
+                )
+                self._section_action_hitboxes[y] = (plus_x, plus_x + plus_w, section_id)
+                right_end = plus_x
+
+            attn, work, unread = (
+                self.workbench.bots_summary(bot_sessions=bot_sessions)
+                if section_id == "bots"
+                else self.workbench.workspaces_summary(
+                    owned_bot_keys={s.key for s in bot_sessions.values()} if bot_sessions is not None else None
+                )
+            )
+            prefix_w = display_width(f" {arrow} ")
+            if collapsed:
+                rollup = _rollup_spans(attn, work, unread, theme, bg=bg)
+                rollup_w = sum(display_width(span.text) for span in rollup)
+                if rollup_w > 0 and right_end - x >= prefix_w + len(title) + rollup_w + 1:
+                    rx = right_end - rollup_w
+                    canvas.draw_spans(rx, y, rollup, max_width=rollup_w)
+                    right_end = rx - 1
+            else:
+                count = len(self.workbench.bots) if section_id == "bots" else len(self.workbench.workspaces)
+                if count > 0:
+                    count_text = str(count)
+                    count_w = display_width(count_text)
+                    if right_end - x >= prefix_w + len(title) + count_w + 1:
+                        cx = right_end - count_w
+                        canvas.draw_spans(
+                            cx,
+                            y,
+                            (Span(count_text, Style(foreground=sel_sub if selected else theme.muted, background=bg)),),
+                            max_width=count_w,
+                        )
+                        right_end = cx - 1
+
+            left_budget = max(1, right_end - x)
+            label_fg = theme.text if selected else theme.subtle
+            arrow_fg = theme.accent_bright if selected else theme.muted
+            canvas.draw_spans(
+                x,
+                y,
+                (
+                    Span(" ", Style(background=bg)),
+                    Span(f"{arrow} ", Style(foreground=arrow_fg, background=bg, bold=True)),
+                    Span(
+                        truncate(title, max(1, left_budget - prefix_w), ellipsis=ELLIPSIS),
+                        Style(foreground=label_fg, background=bg, bold=True),
+                    ),
+                ),
+                max_width=left_budget,
+            )
+            return
+
+        if row.kind == "bot" and row.session_key is not None:
+            bot = self.workbench.bots.get(row.session_key)
+            if bot is None:
+                return
+            self._paint_bot_row(
+                canvas,
+                x,
+                y,
+                width,
+                bot,
+                labels,
+                bg=bg,
+                active=active,
+                selected=selected,
+                bot_sessions=bot_sessions,
+            )
+            return
+
+        if row.kind == "add_bot":
+            text = truncate("  + New bot", width, ellipsis=ELLIPSIS)
+            canvas.draw_spans(
+                x,
+                y,
+                (Span(text, Style(foreground=theme.text if selected else theme.accent, background=bg)),),
+                max_width=width,
+            )
+            return
 
         if row.kind == "workspace" and row.workspace is not None:
             entry = self.workbench.workspaces[row.workspace]
@@ -1982,6 +2172,8 @@ class WorkspaceSidebar(Widget):
                 right_parts.append(("★", Style(foreground=theme.accent_bright, background=bg, bold=True)))
             if session.locked:
                 right_parts.append(("[ro]", Style(foreground=theme.warning, background=bg)))
+            if session.mode == MODE_BOT:
+                right_parts.append(("bot", Style(foreground=theme.accent, background=bg, bold=True)))
             if (badge := _harness_badge(session, theme, selected=selected)) is not None:
                 tag_text, tag_fg = badge
                 right_parts.append((tag_text, Style(foreground=tag_fg, background=bg)))
@@ -2081,6 +2273,93 @@ class WorkspaceSidebar(Widget):
                 (Span(text, Style(foreground=theme.text if selected else theme.accent, background=bg)),),
                 max_width=width,
             )
+
+    def _bot_glyph(
+        self,
+        bot: BotEntry,
+        *,
+        active: bool = False,
+        selected: bool = False,
+        flags: tuple[bool, bool, bool] | None = None,
+    ) -> tuple[str, str]:
+        theme = self.theme
+        attention, working, unread = flags if flags is not None else self.workbench.bot_live_flags(bot.bot_id)
+        if attention:
+            return "!", theme.warning
+        if working:
+            reduced = self.app is not None and self.app.reduced_motion
+            return ("⚡" if reduced else SPINNER[self._spinner_index % len(SPINNER)]), theme.accent
+        if unread:
+            return "●", theme.addition
+        if active:
+            return "◈", theme.accent_bright
+        return "◈", theme.accent if selected else blend(theme.accent, theme.subtle, 0.35)
+
+    def _paint_bot_row(
+        self,
+        canvas: Canvas,
+        x: int,
+        y: int,
+        width: int,
+        bot: BotEntry,
+        labels: dict[Path, str],
+        *,
+        bg: str | None,
+        active: bool,
+        selected: bool,
+        bot_sessions: Mapping[str, TuiSessionState] | None = None,
+    ) -> None:
+        theme = self.theme
+        flags = self.workbench.bot_live_flags(bot.bot_id, bot_sessions=bot_sessions)
+        attention, working, unread = flags
+        glyph, glyph_fg = self._bot_glyph(bot, active=active, selected=selected, flags=flags)
+        right_parts: list[tuple[str, Style]] = []
+        if bot.pinned:
+            right_parts.append(("★", Style(foreground=theme.accent_bright, background=bg, bold=True)))
+        if bot.running_tasks > 0:
+            right_parts.append((f"{bot.running_tasks}⚡", Style(foreground=theme.accent, background=bg, bold=True)))
+        if bot.pending_tasks > 0:
+            right_parts.append((f"{bot.pending_tasks}…", Style(foreground=theme.subtle, background=bg)))
+        ws_label = labels.get(bot.workspace, bot.workspace.name or str(bot.workspace))
+        if ws_label and self.rect.width >= _TIME_MIN_WIDTH:
+            right_parts.append((ws_label, Style(foreground=theme.muted, background=bg)))
+
+        lead = "▌ " if active else "  "
+        lead_w = display_width(lead) + display_width(glyph) + 1
+        min_name = 6
+        cursor_x = x + width - 1
+        drawn_right: list[tuple[int, str, Style]] = []
+        for text, style in right_parts:
+            piece_w = display_width(text)
+            if cursor_x - piece_w < x + lead_w + min_name + 1:
+                continue
+            cursor_x -= piece_w
+            drawn_right.append((cursor_x, text, style))
+            cursor_x -= 1
+
+        right_limit = drawn_right[-1][0] - 1 if drawn_right else max(x + lead_w, x + width - 1)
+        name_budget = max(1, right_limit - (x + lead_w))
+        fg = (
+            theme.text
+            if (active or selected or unread or attention or working)
+            else blend(theme.subtle, theme.text, 0.35)
+        )
+        lead_span = (
+            Span(lead, Style(foreground=theme.accent_bright, background=bg, bold=True))
+            if active
+            else Span(lead, Style(background=bg))
+        )
+        left_spans = (
+            lead_span,
+            Span(f"{glyph} ", Style(foreground=glyph_fg, background=bg, bold=active or attention or working or unread)),
+            Span(
+                truncate(bot.name, name_budget, ellipsis=ELLIPSIS),
+                Style(foreground=fg, background=bg, bold=active or unread),
+            ),
+        )
+        canvas.draw_spans(x, y, left_spans, max_width=max(1, right_limit - x))
+        for rx, text, style in drawn_right:
+            canvas.draw_spans(rx, y, (Span(text, style),), max_width=display_width(text))
 
     def _session_glyph(self, session: TuiSessionState, *, selected: bool = False) -> tuple[str, str]:
         theme = self.theme
@@ -2353,6 +2632,15 @@ class WorkspaceSidebar(Widget):
                         self._sync_freeze(prefer_hover=True)
                 host.invalidate()
                 return True
+            if (sec_box := self._section_action_hitboxes.get(event.y)) is not None:
+                sx0, sx1, sec_id = sec_box
+                if sx0 <= event.x < sx1:
+                    if sec_id == "bots":
+                        if self._on_new_bot is not None:
+                            self._on_new_bot()
+                    else:
+                        self._on_add_workspace()
+                    return True
             if (box := self._new_hitboxes.get(event.y)) is not None:
                 x0, x1, ws = box
                 if x0 <= event.x < x1:
@@ -2364,7 +2652,7 @@ class WorkspaceSidebar(Widget):
                 row = rows[idx]
                 self._selected = row.identity
                 self._follow_selection = True
-                if row.kind != "session":
+                if row.kind not in ("session", "bot"):
                     host.focus(self)
                 self._sync_freeze()
                 self._trigger_row(row)
@@ -2405,9 +2693,30 @@ class WorkspaceSidebar(Widget):
             return True
         if key in ("left", "h"):
             self._follow_selection = True
-            if row.kind == "workspace" and row.workspace is not None:
+            if row.kind == "section" and row.session_key in ("bots", "workspaces"):
+                sec_id: Literal["bots", "workspaces"] = "bots" if row.session_key == "bots" else "workspaces"
+                is_collapsed = (
+                    self.workbench.bots_section_collapsed
+                    if sec_id == "bots"
+                    else self.workbench.workspaces_section_collapsed
+                )
+                if not is_collapsed:
+                    self._toggle_section(sec_id)
+            elif row.kind in ("bot", "add_bot"):
+                for p_idx, item in enumerate(rows):
+                    if item.kind == "section" and item.session_key == "bots":
+                        self._selected = item.identity
+                        self._ensure_visible(p_idx, list_height)
+                        break
+            elif row.kind == "workspace" and row.workspace is not None:
                 if not self.workbench.workspaces[row.workspace].collapsed:
                     self._on_toggle_collapse(row.workspace)
+                else:
+                    for p_idx, item in enumerate(rows):
+                        if item.kind == "section" and item.session_key == "workspaces":
+                            self._selected = item.identity
+                            self._ensure_visible(p_idx, list_height)
+                            break
             elif row.workspace is not None:
                 for p_idx, item in enumerate(rows):
                     if item.kind == "workspace" and item.workspace == row.workspace:
@@ -2417,26 +2726,47 @@ class WorkspaceSidebar(Widget):
             host.invalidate()
             return True
         if key in ("right", "l"):
-            if row.kind == "workspace" and row.workspace is not None:
+            if row.kind == "section" and row.session_key in ("bots", "workspaces"):
+                sec_id = "bots" if row.session_key == "bots" else "workspaces"
+                is_collapsed = (
+                    self.workbench.bots_section_collapsed
+                    if sec_id == "bots"
+                    else self.workbench.workspaces_section_collapsed
+                )
+                if is_collapsed:
+                    self._toggle_section(sec_id)
+            elif row.kind == "workspace" and row.workspace is not None:
                 if self.workbench.workspaces[row.workspace].collapsed:
                     self._on_toggle_collapse(row.workspace)
             elif row.kind == "more" and row.workspace is not None:
                 self._on_toggle_show_all(row.workspace)
             host.invalidate()
             return True
-        if key == "c" and row.workspace is not None:
-            if not self.workbench.workspaces[row.workspace].collapsed:
-                for item in rows:
-                    if item.kind == "workspace" and item.workspace == row.workspace:
-                        self._selected = item.identity
-                        break
-                self._on_toggle_collapse(row.workspace)
-            else:
-                self._on_toggle_collapse(row.workspace)
-            host.invalidate()
-            return True
-        if key in ("a", "shift_c") and self._on_collapse_all is not None:
+        if key == "c":
+            if row.kind == "section" and row.session_key in ("bots", "workspaces"):
+                self._toggle_section("bots" if row.session_key == "bots" else "workspaces")
+                host.invalidate()
+                return True
+            if row.kind in ("bot", "add_bot"):
+                self._selected = ("section", None, "bots")
+                self._toggle_section("bots")
+                host.invalidate()
+                return True
             if row.workspace is not None:
+                if not self.workbench.workspaces[row.workspace].collapsed:
+                    for item in rows:
+                        if item.kind == "workspace" and item.workspace == row.workspace:
+                            self._selected = item.identity
+                            break
+                    self._on_toggle_collapse(row.workspace)
+                else:
+                    self._on_toggle_collapse(row.workspace)
+                host.invalidate()
+                return True
+        if key in ("a", "shift_c") and self._on_collapse_all is not None:
+            if row.kind in ("bot", "add_bot") or (row.kind == "section" and row.session_key == "bots"):
+                return False
+            if row.kind in ("workspace", "session", "more", "less") and row.workspace is not None:
                 self._selected = ("workspace", row.workspace, None)
             self._on_collapse_all()
             host.invalidate()
@@ -2447,15 +2777,40 @@ class WorkspaceSidebar(Widget):
         if key == "i" and row.kind == "session" and row.session_key is not None:
             self._start_rename(row.session_key, host)
             return True
-        if key == "n" and row.workspace is not None:
-            self._on_new_session(row.workspace)
-            return True
+        if key == "n":
+            if (row.kind == "section" and row.session_key == "bots") or row.kind == "add_bot":
+                if self._on_new_bot is not None:
+                    self._on_new_bot()
+                    return True
+                return False
+            if row.kind == "bot":
+                if self._on_new_bot is not None:
+                    self._on_new_bot()
+                    return True
+                if row.workspace is not None:
+                    self._on_new_session(row.workspace)
+                    return True
+                return False
+            if row.kind == "section" and row.session_key == "workspaces":
+                self._on_add_workspace()
+                return True
+            if row.workspace is not None:
+                self._on_new_session(row.workspace)
+                return True
         if key == "p":
+            if row.kind == "bot" and row.session_key is not None:
+                if self._on_toggle_pin_bot is not None:
+                    self._on_toggle_pin_bot(row.session_key)
+                elif (bot := self.workbench.bots.get(row.session_key)) is not None:
+                    bot.pinned = not bot.pinned
+                host.invalidate()
+                return True
             if row.kind == "session" and row.session_key is not None:
                 self._on_toggle_pin_session(row.session_key)
-            elif row.workspace is not None:
+                return True
+            if row.kind in ("workspace", "more", "less") and row.workspace is not None:
                 self._on_toggle_pin_workspace(row.workspace)
-            return True
+                return True
         if key == "x" and row.kind == "session" and row.session_key is not None:
             self._on_close_session(row.session_key)
             return True
@@ -2470,8 +2825,27 @@ class WorkspaceSidebar(Widget):
             return True
         return False
 
+    def _toggle_section(self, section: Literal["bots", "workspaces"]) -> None:
+        if self._on_toggle_section is not None:
+            self._on_toggle_section(section)
+            return
+        if section == "bots":
+            self.workbench.bots_section_collapsed = not self.workbench.bots_section_collapsed
+        else:
+            self.workbench.workspaces_section_collapsed = not self.workbench.workspaces_section_collapsed
+
     def _trigger_row(self, row: SidebarRow) -> None:
-        if row.kind == "workspace" and row.workspace is not None:
+        if row.kind == "section" and row.session_key in ("bots", "workspaces"):
+            self._toggle_section("bots" if row.session_key == "bots" else "workspaces")
+        elif row.kind == "bot" and row.session_key is not None:
+            if self._on_activate_bot is not None:
+                self._on_activate_bot(row.session_key)
+            elif (linked := self.workbench.session_for_bot(row.session_key)) is not None:
+                self._on_activate(linked.key)
+        elif row.kind == "add_bot":
+            if self._on_new_bot is not None:
+                self._on_new_bot()
+        elif row.kind == "workspace" and row.workspace is not None:
             self._on_toggle_collapse(row.workspace)
         elif row.kind == "session" and row.session_key is not None:
             self._on_activate(row.session_key)
@@ -2499,6 +2873,7 @@ class SidebarDivider(Widget):
         self._on_drag_end = on_drag_end
         self._hovered = False
         self._dragging = False
+        self._moved = False
 
     @property
     def selects_text(self) -> bool:
@@ -2511,6 +2886,7 @@ class SidebarDivider(Widget):
         """Reset hover and drag state when the divider is hidden or collapsed by resize."""
         self._hovered = False
         self._dragging = False
+        self._moved = False
 
     def clear_hover(self, host: Host) -> None:
         """Reset hover state and pointer shape when the pointer leaves the divider."""
@@ -2542,12 +2918,16 @@ class SidebarDivider(Widget):
         if event.action is MouseAction.MOVE:
             if self._dragging:
                 if event.button == 3:
+                    was_moved = self._moved
                     self._dragging = False
+                    self._moved = False
                     self._hovered = inside
                     host.set_pointer_shape("ew-resize" if inside else None)
-                    self._on_drag_end()
+                    if was_moved:
+                        self._on_drag_end()
                     host.invalidate()
                     return False
+                self._moved = True
                 host.set_pointer_shape("ew-resize")
                 self._on_drag(event.x)
                 host.invalidate()
@@ -2559,17 +2939,20 @@ class SidebarDivider(Widget):
             return False
         if event.action is MouseAction.DOWN and inside and event.button in (0, 1):
             self._dragging = True
+            self._moved = False
             self._hovered = True
             host.set_pointer_shape("ew-resize")
-            self._on_drag(event.x)
             host.invalidate()
             return True
         if event.action is MouseAction.UP and self._dragging:
+            was_moved = self._moved
             self._dragging = False
+            self._moved = False
             self._hovered = inside
             host.set_pointer_shape("ew-resize" if inside else None)
-            self._on_drag(event.x)
-            self._on_drag_end()
+            if was_moved:
+                self._on_drag(event.x)
+                self._on_drag_end()
             host.invalidate()
             return True
         return False
