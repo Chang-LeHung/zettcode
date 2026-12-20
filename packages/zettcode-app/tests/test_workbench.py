@@ -278,13 +278,18 @@ def test_workspace_tie_break_uses_recency_then_added_at_and_cold_fallback(tmp_pa
         )
 
     # Equal positive score: one fresh small session (1.0) ties four 4-day-old small sessions (4 * 0.25);
-    # the newer activity wins even though repo_many has the newer added_at.
+    # the newer activity wins even though repo_many has the newer added_at, including as the clock advances.
     add("recent", repo_recent, age_days=0.0)
     for idx in range(4):
         add(f"many-{idx}", repo_many, age_days=4.0)
-    assert wb.workspace_score(repo_recent) == pytest.approx(wb.workspace_score(repo_many))
-    assert wb.workspace_score(repo_recent) == pytest.approx(1.0)
-    assert wb.ordered_workspaces().index(repo_recent) < wb.ordered_workspaces().index(repo_many)
+    for offset in (0.0, 1.0, 60.0):
+        moment = now + offset
+        assert wb.workspace_score(repo_recent, now=moment) == wb.workspace_score(repo_many, now=moment)
+        assert wb.workspace_score(repo_recent, now=moment) == pytest.approx(
+            2.0 ** (-offset / (day * WORKSPACE_HALF_LIFE_DAYS))
+        )
+        ordered = wb.ordered_workspaces(now=moment)
+        assert ordered.index(repo_recent) < ordered.index(repo_many)
 
     # Future timestamps clamp to one now, so they cannot beat a newer added_at when scores tie.
     add("now", repo_now, age_days=0.0)

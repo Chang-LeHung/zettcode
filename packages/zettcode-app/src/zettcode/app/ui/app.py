@@ -2023,6 +2023,7 @@ class ZettCodeApp(
                 )
                 self._foreground_session = session
                 self._sync_messaging()
+                self._sync_primary_workbench()
 
             def is_current() -> bool:
                 return self._task is task and self._foreground_session is session and self._foreground_choice is choice
@@ -2147,6 +2148,7 @@ class ZettCodeApp(
                 self._foreground_retry_text = value
                 self.composer._hits = None
                 self._refresh_completions()
+                self._sync_primary_workbench()
                 self._primary_transcript.notice(
                     "Your prompt is saved. Run /codex read-only, then press Enter to resubmit."
                 )
@@ -2525,10 +2527,12 @@ class ZettCodeApp(
                     primary.status = "working"
                     if self._turn_running and primary.turn_started_at is None:
                         primary.turn_started_at = primary.last_activity_at = time()
+                        primary.activity_estimated = False
                 else:
                     primary.status = "idle"
                     if primary.turn_started_at is not None:
                         primary.last_activity_at = time()
+                        primary.activity_estimated = False
                         self._refresh_conversation_bytes(primary)
                     primary.turn_started_at = None
                     if not self._visible_is_primary():

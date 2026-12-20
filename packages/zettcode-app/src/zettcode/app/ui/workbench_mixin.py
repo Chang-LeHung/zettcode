@@ -297,14 +297,32 @@ class WorkbenchMixin(ShellState):
     ) -> TuiSessionState:
         from ..agent.workbench import (
             TuiSessionState,
-            external_session_bytes,
+            external_session_disk_state,
             external_session_key,
-            native_session_bytes,
+            native_session_disk_state,
             native_session_key,
         )
 
         ws = self.client.workspace.expanduser().resolve()
         primary_visible = self._visible_is_primary()
+
+        def seeded(existing: TuiSessionState | None, saved: tuple[int, float] | None) -> tuple[float, int | None, bool]:
+            if existing is not None:
+                last, size, estimated = (
+                    existing.last_activity_at,
+                    existing.conversation_bytes,
+                    existing.activity_estimated,
+                )
+                if saved is not None:
+                    if size is None:
+                        size = saved[0]
+                    if estimated:
+                        last, estimated = saved[1], False
+                return last, size, estimated
+            if saved is not None:
+                return saved[1], saved[0], False
+            return now, None, True
+
         if self._foreground_choice is not None:
             fg_id = self._foreground_session.id if self._foreground_session is not None else None
             key = (
@@ -313,6 +331,13 @@ class WorkbenchMixin(ShellState):
                 else "primary:external-draft"
             )
             existing_ext = workbench.sessions.get(key)
+            saved_ext = (
+                external_session_disk_state(ws, fg_id)
+                if fg_id is not None
+                and (existing_ext is None or existing_ext.conversation_bytes is None or existing_ext.activity_estimated)
+                else None
+            )
+            last_activity_at, conversation_bytes, activity_estimated = seeded(existing_ext, saved_ext)
             resolved_title = (
                 title
                 if title is not None
@@ -355,17 +380,20 @@ class WorkbenchMixin(ShellState):
                 turn_started_at=(existing_ext.turn_started_at if existing_ext is not None else now)
                 if self._turn_running
                 else None,
-                last_activity_at=existing_ext.last_activity_at if existing_ext is not None else now,
-                conversation_bytes=(
-                    existing_ext.conversation_bytes
-                    if existing_ext is not None and existing_ext.conversation_bytes is not None
-                    else (external_session_bytes(ws, fg_id) if fg_id is not None else None)
-                ),
+                last_activity_at=last_activity_at,
+                conversation_bytes=conversation_bytes,
+                activity_estimated=activity_estimated,
                 is_primary_local=True,
             )
         sid = self.client.session.id
         key = native_session_key(sid)
         existing = workbench.sessions.get(key)
+        saved = (
+            native_session_disk_state(ws, sid, store=self._workbench_store())
+            if existing is None or existing.conversation_bytes is None or existing.activity_estimated
+            else None
+        )
+        last_activity_at, conversation_bytes, activity_estimated = seeded(existing, saved)
         resolved_title = (
             title
             if title is not None
@@ -409,12 +437,9 @@ class WorkbenchMixin(ShellState):
             else (existing.side_answer if existing is not None else None),
             status="working" if self._primary_running else "idle",
             turn_started_at=(existing.turn_started_at if existing is not None else now) if self._turn_running else None,
-            last_activity_at=existing.last_activity_at if existing is not None else now,
-            conversation_bytes=(
-                existing.conversation_bytes
-                if existing is not None and existing.conversation_bytes is not None
-                else native_session_bytes(ws, sid, store=self._workbench_store())
-            ),
+            last_activity_at=last_activity_at,
+            conversation_bytes=conversation_bytes,
+            activity_estimated=activity_estimated,
             is_primary_local=True,
         )
 
@@ -445,6 +470,10 @@ class WorkbenchMixin(ShellState):
             updated.side_answer = old.side_answer
             updated.scroll_top = old.scroll_top
             updated.follow_tail = old.follow_tail
+            if self._turn_running and old.turn_started_at is not None:
+                updated.turn_started_at = old.turn_started_at
+                updated.last_activity_at = old.last_activity_at
+                updated.activity_estimated = False
             if updated.key == old.key:
                 updated.unread = old.unread
                 updated.sticky_tier2 = old.sticky_tier2
@@ -587,7 +616,7 @@ class WorkbenchMixin(ShellState):
             from ..agent.workbench import discover_disk_sessions
 
             try:
-                items = await asyncio.to_thread(discover_disk_sessions)
+                items = await asyncio.to_thread(discover_disk_sessions, store=self._workbench_store())
                 self._merge_discovered_sessions(items)
             except asyncio.CancelledError:
                 # A cancelled scan must not leave pending state behind if this workbench is reused.
@@ -610,6 +639,21 @@ class WorkbenchMixin(ShellState):
         task.add_done_callback(_settle)
         self._workbench_discovery_task = task
 
+    @staticmethod
+    def _seed_from_discovered(existing: TuiSessionState, item: DiscoveredSession) -> None:
+        """Enrich an existing row from discovery only when it names the same saved session."""
+        if (
+            existing.workspace != item.workspace
+            or existing.runtime_kind != item.runtime_kind
+            or existing.session_id != item.session_id
+        ):
+            return
+        if existing.conversation_bytes is None and item.conversation_bytes is not None:
+            existing.conversation_bytes = item.conversation_bytes
+        if existing.activity_estimated:
+            existing.last_activity_at = item.updated_at
+            existing.activity_estimated = False
+
     def _merge_discovered_sessions(self, items: list[DiscoveredSession]) -> None:
         workbench = self._workbench
         if workbench is None:
@@ -621,8 +665,7 @@ class WorkbenchMixin(ShellState):
                 workbench.ensure_workspace(item.workspace).has_more_on_disk = True
             existing = workbench.sessions.get(item.key)
             if existing is not None:
-                if existing.conversation_bytes is None and item.conversation_bytes is not None:
-                    existing.conversation_bytes = item.conversation_bytes
+                self._seed_from_discovered(existing, item)
                 continue
             if item.key in workbench.hidden_keys:
                 continue
@@ -803,8 +846,7 @@ class WorkbenchMixin(ShellState):
             for item in items:
                 existing = workbench.sessions.get(item.key)
                 if existing is not None:
-                    if existing.conversation_bytes is None and item.conversation_bytes is not None:
-                        existing.conversation_bytes = item.conversation_bytes
+                    self._seed_from_discovered(existing, item)
                     continue
                 if item.key in workbench.hidden_keys:
                     continue
@@ -1520,6 +1562,7 @@ class WorkbenchMixin(ShellState):
         session.status = "starting"
         session.turn_started_at = time()
         session.last_activity_at = session.turn_started_at
+        session.activity_estimated = False
         provisional = session.title in ("New session", UNTITLED_SESSION)
         should_name = session.runtime_kind == "native" and (provisional or session.auto_title_pending)
         if provisional:
@@ -1578,6 +1621,7 @@ class WorkbenchMixin(ShellState):
         session.status = "starting"
         session.turn_started_at = time()
         session.last_activity_at = session.turn_started_at
+        session.activity_estimated = False
         display = shown or text
         provisional = session.title in ("New session", UNTITLED_SESSION)
         should_name = session.runtime_kind == "native" and (provisional or session.auto_title_pending)
@@ -2429,6 +2473,7 @@ class WorkbenchMixin(ShellState):
         session.status = "starting"
         session.turn_started_at = time()
         session.last_activity_at = session.turn_started_at
+        session.activity_estimated = False
         self._busy = True
         self._activity = Activity.RUNNING
         self.app.scheduler.animate("activity", active=True)
@@ -2752,6 +2797,7 @@ class WorkbenchMixin(ShellState):
         session.status = "starting"
         session.turn_started_at = time()
         session.last_activity_at = session.turn_started_at
+        session.activity_estimated = False
         driver = session.driver
 
         async def _run_msg() -> None:
@@ -3347,6 +3393,7 @@ class WorkbenchMixin(ShellState):
         session.turn_started_at = None
         session.attention_since = None
         session.last_activity_at = time()
+        session.activity_estimated = False
         session.outcome = outcome
         session.last_turn = turn
         self._refresh_conversation_bytes(session)

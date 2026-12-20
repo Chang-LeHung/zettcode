@@ -130,6 +130,9 @@ class TuiSessionState:
     #: Size in bytes of the session's saved conversation file (``data.jsonl`` or ``events.jsonl``), or
     #: ``None`` until a best-effort stat succeeds. Only a score weight; it never gates eligibility.
     conversation_bytes: int | None = None
+    #: True when ``last_activity_at`` is a startup placeholder rather than a saved or observed activity
+    #: time; a discovery merge may replace it with the session's stored timestamp.
+    activity_estimated: bool = False
     pending_approval: PendingApproval | None = None
     pending_question: PendingQuestion | None = None
     driver: SessionDriver | None = None
@@ -207,6 +210,20 @@ def _size_tier(conversation_bytes: int | None) -> int:
     return sum(conversation_bytes >= threshold for threshold in WORKSPACE_SIZE_TIERS)
 
 
+def _decay_factor(age: float) -> float:
+    """Return ``2 ** (-age / half_life)`` with whole half-lives split off.
+
+    Splitting whole half-lives and scaling with :func:`math.ldexp` keeps mathematically tied
+    transitions (e.g. one fresh session vs four at four days old) exactly equal as the clock
+    advances, instead of letting exponent rounding reorder them.
+    """
+    whole = math.floor(age / WORKSPACE_HALF_LIFE_SECONDS)
+    if whole > 1024:
+        return 0.0
+    fraction = age - whole * WORKSPACE_HALF_LIFE_SECONDS
+    return math.ldexp(2.0 ** (-fraction / WORKSPACE_HALF_LIFE_SECONDS), -whole)
+
+
 def session_priority_tier(session: TuiSessionState) -> int:
     """Return the 0..4 status tier used to keep urgent/pinned sessions visible above history caps."""
     if session.is_attention:
@@ -274,7 +291,7 @@ def workspace_activity_score(sessions: Iterable[TuiSessionState], *, now: float 
             continue
         age = max(0.0, current - session.last_activity_at)
         weight = 1.0 + _size_tier(session.conversation_bytes) / 2.0
-        contributions.append(weight * 2.0 ** (-age / WORKSPACE_HALF_LIFE_SECONDS))
+        contributions.append(weight * _decay_factor(age))
     raw = math.fsum(contributions)
     return raw if raw >= WORKSPACE_SCORE_FLOOR else 0.0
 
@@ -877,6 +894,34 @@ def native_session_bytes(workspace: Path | str, session_id: str, *, store: Path 
     return _file_size(folder / session_id / STORE_FILE)
 
 
+def native_session_disk_state(
+    workspace: Path | str,
+    session_id: str,
+    *,
+    store: Path = DEFAULT_STORE,
+) -> tuple[int, float] | None:
+    """Return ``(conversation_bytes, updated_at)`` for a stored native session, or None when unreadable."""
+    from zettcode.engine.storage.layout import find_workspace
+    from zettcode.engine.storage.metadata import SESSION_METADATA_FILE, effective_updated_at, read_session_metadata
+    from zettcode.engine.storage.records import SAFE_SESSION_ID, STORE_FILE
+
+    if not SAFE_SESSION_ID.match(session_id) or ".." in session_id:
+        return None
+    try:
+        folder = find_workspace(store, workspace)
+    except OSError:
+        return None
+    data_path = folder / session_id / STORE_FILE
+    size = _file_size(data_path)
+    if size is None:
+        return None
+    metadata = read_session_metadata(folder / session_id / SESSION_METADATA_FILE, session_id)
+    updated_at = (
+        effective_updated_at(metadata, data_path).timestamp() if metadata is not None else _folder_mtime(data_path)
+    )
+    return size, updated_at
+
+
 def external_session_has_messages(workspace: Path | str, session_id: str, *, registry_root: Path | None = None) -> bool:
     """Return whether one interactive external journal holds a turn beyond its opening record."""
     from zettcode.engine.storage.layout import find_workspace
@@ -925,6 +970,33 @@ def external_session_bytes(
     except OSError:
         return None
     return _file_size(folder / session_id / "events.jsonl")
+
+
+def external_session_disk_state(
+    workspace: Path | str,
+    session_id: str,
+    *,
+    registry_root: Path | None = None,
+) -> tuple[int, float] | None:
+    """Return ``(journal_bytes, updated_at)`` for an interactive external session, or None when unreadable."""
+    from zettcode.engine.storage.layout import find_workspace
+    from zettcode.engine.storage.records import SAFE_SESSION_ID
+
+    if not SAFE_SESSION_ID.match(session_id) or ".." in session_id:
+        return None
+    try:
+        if registry_root is None:
+            from zettcode.daemon.state import Registry
+
+            registry_root = Registry().root
+        folder = find_workspace(registry_root / "external-history", workspace)
+    except OSError:
+        return None
+    events_path = folder / session_id / "events.jsonl"
+    size = _file_size(events_path)
+    if size is None:
+        return None
+    return size, _folder_mtime(events_path)
 
 
 def _daemon_session_ids(registry_root: Path | None) -> tuple[Any, set[str]]:
