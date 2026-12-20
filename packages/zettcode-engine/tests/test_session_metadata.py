@@ -684,6 +684,8 @@ async def test_listing_mixes_naive_and_aware_rows_when_a_conversation_stat_fails
     assert metadata is not None
     naive = datetime(2023, 11, 1, 12, 0, 0)
     assert write_session_metadata(meta_path, metadata.model_copy(update={"updated_at": naive}))
+    ids = list(store.session_ids())
+    monkeypatch.setattr(store, "session_ids", lambda: iter(ids))
     naive_path = store.session_path("naive")
     original_stat = Path.stat
 
