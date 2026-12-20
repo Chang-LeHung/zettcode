@@ -550,6 +550,19 @@ What a tally in the usage ledger holds: `requests`, `input_tokens`, `output_toke
 | `QuestionHandler` | `Callable[[QuestionAsked], str \| None \| Awaitable[str \| None]]` |
 | `SHELL_META` | The characters that stop a command from matching a prefix rule. |
 
+## zettcode.sdk.bots, bot_tasks, worktrees, and bot_runner
+
+| Class | Meaning |
+| --- | --- |
+| `BotRecord` | Durable definition of a registered Bot (`bot_id`, `name`, `workspace`, `role`, `session_id`, `worker_permission`, `max_concurrency`, `model`, `effort`, `custom_prompt`, `base_branch`, `pinned`). |
+| `BotRegistry` | Thread-safe JSON registry of Bots (`~/.zettcode/bots.json` by default). |
+| `BotTask` | One worktree-dispatched task in a Bot's ledger (`pending`, `running`, `completed`, `failed`, `cancelled`) with dependencies, branch/worktree metadata, summary, and output excerpt. |
+| `BotTaskCounts` | Task status rollup (`running`, `pending`, `completed`, `failed`, `cancelled`, `total`). |
+| `BotTaskStore` | Persistent per-Bot JSON task ledger with DAG dependency validation and concurrency scheduling. |
+| `WorktreeInfo` | Metadata for one managed git worktree (`path`, `branch`, `base_ref`, `repo_root`, `head_commit`). |
+| `WorktreeManager` | Async git worktree helper (`create`, `remove`, `list_worktrees`, `status_summary`). |
+| `BotCoordinator` | Orchestrates Bot CRUD, task queueing, worktree daemon dispatch, cancellation, and broker completion wakeups. |
+
 ## zettcode.sdk.errors
 
 See [Errors & timeouts](./errors) for the hierarchy and when each is raised.
@@ -562,6 +575,9 @@ See [Errors & timeouts](./errors) for the hierarchy and when each is raised.
 | `SessionBusyError` | `ZettCodeError` | — |
 | `SessionLockedError` | `ZettCodeError` | — |
 | `SessionNotFoundError` | `ZettCodeError`, `LookupError` | — |
+| `BotNotFoundError` | `ZettCodeError`, `LookupError` | — |
+| `BotTaskNotFoundError` | `ZettCodeError`, `LookupError` | — |
+| `WorktreeError` | `ZettCodeError` | — |
 | `NothingToDoError` | `ZettCodeError` | — |
 | `WorkspaceConflictError` | `ZettCodeError` | — |
 | `DaemonStartError` | `ZettCodeError` | `log` |

@@ -48,8 +48,18 @@ import importlib
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:  # pragma: no cover - for type checkers and editors; at runtime the names load on first use
+    from .bot_runner import BotCoordinator
+    from .bot_tasks import BotTask, BotTaskCounts, BotTaskStore
+    from .bots import BotRecord, BotRegistry
     from .client import Client, prompt, prompt_sync
-    from .errors import ConfigurationError, RunError, ZettCodeError
+    from .errors import (
+        BotNotFoundError,
+        BotTaskNotFoundError,
+        ConfigurationError,
+        RunError,
+        WorktreeError,
+        ZettCodeError,
+    )
     from .events import (
         ApprovalRequested,
         Finished,
@@ -85,6 +95,7 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers and editors; at runtim
         Usage,
         WorkspaceUsage,
     )
+    from .worktrees import WorktreeInfo, WorktreeManager
 
 #: Where each public name lives. The package resolves a name by importing only that module.
 _EXPORTS: dict[str, str] = {
@@ -134,8 +145,19 @@ _EXPORTS: dict[str, str] = {
     "approve_commands": ".handlers",
     "deny_all": ".handlers",
     "ZettCodeError": ".errors",
+    "BotNotFoundError": ".errors",
+    "BotTaskNotFoundError": ".errors",
+    "WorktreeError": ".errors",
     "ConfigurationError": ".errors",
     "RunError": ".errors",
+    "BotRecord": ".bots",
+    "BotRegistry": ".bots",
+    "BotTask": ".bot_tasks",
+    "BotTaskCounts": ".bot_tasks",
+    "BotTaskStore": ".bot_tasks",
+    "BotCoordinator": ".bot_runner",
+    "WorktreeInfo": ".worktrees",
+    "WorktreeManager": ".worktrees",
     "add_model": ".models",
     "available_models": ".models",
     "list_models": ".models",
@@ -146,6 +168,14 @@ _EXPORTS: dict[str, str] = {
 #: Kept literal so linters and editors can read it; a test checks it names exactly the keys of ``_EXPORTS``.
 __all__ = [
     "ApprovalRequested",
+    "BotCoordinator",
+    "BotNotFoundError",
+    "BotRecord",
+    "BotRegistry",
+    "BotTask",
+    "BotTaskCounts",
+    "BotTaskNotFoundError",
+    "BotTaskStore",
     "CacheMode",
     "Client",
     "ConfigurationError",
@@ -187,6 +217,9 @@ __all__ = [
     "NodePage",
     "Usage",
     "WorkspaceUsage",
+    "WorktreeError",
+    "WorktreeInfo",
+    "WorktreeManager",
     "ZettCodeError",
     "add_model",
     "approve_all",

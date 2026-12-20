@@ -374,6 +374,7 @@ class FakeClient:
         self.session = FakeSession()
         self.sessions = FakeSessions(self)
         self.harnesses = FakeHarnesses()
+        self.bot_roles: tuple[Any, ...] = ()
         self.runs = list(runs)
         self.asked: list[str] = []
         self.relayed: list[Any] = []

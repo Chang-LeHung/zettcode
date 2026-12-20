@@ -16,6 +16,9 @@ Exception
     ├── SessionBusyError
     ├── SessionLockedError
     ├── SessionNotFoundError      （同时是 LookupError）
+    ├── BotNotFoundError          （同时是 LookupError）
+    ├── BotTaskNotFoundError      （同时是 LookupError）
+    ├── WorktreeError
     ├── NothingToDoError
     ├── WorkspaceConflictError
     ├── DaemonStartError
@@ -43,6 +46,9 @@ from zettcode.sdk.errors import SessionBusyError, SessionNotFoundError
 | `SessionBusyError` | run 进行期间尝试 run、切换、分叉或重命名。 | 等 run 结束、关闭它，或使用另一个进程。 |
 | `SessionLockedError` | 别的进程打开着该会话，而你试图运行、重命名、压缩或恢复。 | 只读访问可用；等待或分叉。 |
 | `SessionNotFoundError` | 会话 id 不存在或读不出来；对还没有消息的会话调用 `history()` 或 `fork()`。 | 用 `sessions.list()` 核对 id。 |
+| `BotNotFoundError` | `~/.zettcode/bots.json` 中找不到对应的 Bot id。 | 用 `BotRegistry.list()` 核对 id。 |
+| `BotTaskNotFoundError` | Bot 任务账本中找不到对应的 task id。 | 用 `BotTaskStore.list_tasks()` 核对 id。 |
+| `WorktreeError` | 创建、查询或移除受管的 git worktree 失败（例如工作区不是 git 仓库）。 | 检查工作区的 git 状态和分支名称。 |
 | `NothingToDoError` | 对没有被中断的对话调用 `resume()`，或对已压缩的对话调用 `compact()`。消息会说明原因。 | 不是失败；跳过即可。 |
 | `WorkspaceConflictError` | 本进程里已打开了另一个目录的 client。 | 关掉第一个，或使用单独的进程。 |
 | `DaemonStartError` | `daemons.spawn_daemon()` 启动的进程一直没能联系上。`log` 指向它最初输出所在的文件。 | 看日志；多半是没有配置模型。 |

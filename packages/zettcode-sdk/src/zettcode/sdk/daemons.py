@@ -330,6 +330,7 @@ async def spawn_daemon(
     permission: str | None = None,
     system_prompt: str | None = None,
     plugin_state: dict[str, dict[str, object]] | None = None,
+    parent_session_id: str | None = None,
     harness: str | None = None,
     collaboration_mode: Literal["default", "plan"] | None = None,
     _inherited_permission: str | None = None,
@@ -381,6 +382,9 @@ async def spawn_daemon(
     role = None if system_prompt is None else system_prompt.strip()
 
     def start() -> Record:
+        extra: dict[str, Any] = {}
+        if parent_session_id is not None:
+            extra["parent_session_id"] = parent_session_id
         return Daemons().start(
             folder,
             model=model,
@@ -394,6 +398,7 @@ async def spawn_daemon(
             system_prompt=role,
             plugin_state=plugin_state,
             inherited_permission=_inherited_permission,
+            **extra,
         )
 
     try:

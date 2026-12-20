@@ -42,6 +42,7 @@ from .serialize import event_payload, result_out
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.config import ZettCodeConfig
+    from zettcode.sdk.bot_runner import BotCoordinator
     from zettcode.sdk.client import Client, RunStream
     from zettcode.sdk.harness_library import HarnessLibrary
     from zettcode.sdk.session import Session
@@ -338,7 +339,13 @@ class Runner:
             ``None`` from it means "no model configured", which is how the tests cover the setup path.
     """
 
-    def __init__(self, settings: Settings, factory: ClientFactory | None = None) -> None:
+    def __init__(
+        self,
+        settings: Settings,
+        factory: ClientFactory | None = None,
+        *,
+        bot_coordinator: BotCoordinator | None = None,
+    ) -> None:
         self.settings = settings
         self._factory = factory
         #: The conversation a prompt continues, and what is going on in it; ``None`` before a model is configured.
@@ -355,6 +362,8 @@ class Runner:
         self._closing = False
         #: The one harness library of this process, made when first asked for.
         self._harnesses: HarnessLibrary | None = None
+        #: The Bot coordinator serving `/bots` and `/bots/{bot_id}/tasks`.
+        self._bots: BotCoordinator | None = bot_coordinator
         #: Subscribers waiting for incoming broker messages across open slots.
         self._inbox_subscribers: set[asyncio.Queue[tuple[str, Waiting]]] = set()
         #: Per-session setting overrides recorded by PATCH /settings so they survive idle slot tidying.
@@ -1434,6 +1443,15 @@ class Runner:
         from zettcode.sdk.models import available_models
 
         return await asyncio.to_thread(available_models, self.settings.workspace, path=self.settings.config_path)
+
+    @property
+    def bots(self) -> BotCoordinator:
+        """Return the server's Bot coordinator for managing Bots, worktrees, and task queues."""
+        if self._bots is None:
+            from zettcode.sdk.bot_runner import BotCoordinator
+
+            self._bots = BotCoordinator()
+        return self._bots
 
     @property
     def harnesses(self) -> HarnessLibrary:

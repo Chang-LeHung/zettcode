@@ -527,6 +527,19 @@ SDK 分页保留对话角色和旁路消息；终端 `/rewind` 对每批结果�
 | `QuestionHandler` | `Callable[[QuestionAsked], str \| None \| Awaitable[str \| None]]` |
 | `SHELL_META` | 会让命令无法匹配前缀规则的字符。 |
 
+## zettcode.sdk.bots、bot_tasks、worktrees 与 bot_runner
+
+| 类 | 含义 |
+| --- | --- |
+| `BotRecord` | 已注册 Bot 的持久化定义（`bot_id`、`name`、`workspace`、`role`、`session_id`、`worker_permission`、`max_concurrency`、`model`、`effort`、`custom_prompt`、`base_branch`、`pinned`）。 |
+| `BotRegistry` | 线程安全的 JSON Bot 注册表（默认 `~/.zettcode/bots.json`）。 |
+| `BotTask` | Bot 任务账本中的单个 worktree 任务（`pending`、`running`、`completed`、`failed`、`cancelled`），记录依赖、分支/worktree、摘要与输出片段。 |
+| `BotTaskCounts` | 任务状态计数汇总（`running`、`pending`、`completed`、`failed`、`cancelled`、`total`）。 |
+| `BotTaskStore` | 按 Bot 持久化的 JSON 任务账本，负责 DAG 依赖校验与并发调度。 |
+| `WorktreeInfo` | 单个受管 git worktree 的元数据（`path`、`branch`、`base_ref`、`repo_root`、`head_commit`）。 |
+| `WorktreeManager` | 异步 git worktree 管理器（`create`、`remove`、`list_worktrees`、`status_summary`）。 |
+| `BotCoordinator` | 协调 Bot CRUD、任务排队、worktree daemon 派发、取消与 broker 完成唤醒。 |
+
 ## zettcode.sdk.errors
 
 继承层次以及各自何时抛出，见[错误与超时](./errors)。
@@ -539,6 +552,9 @@ SDK 分页保留对话角色和旁路消息；终端 `/rewind` 对每批结果�
 | `SessionBusyError` | `ZettCodeError` | — |
 | `SessionLockedError` | `ZettCodeError` | — |
 | `SessionNotFoundError` | `ZettCodeError`、`LookupError` | — |
+| `BotNotFoundError` | `ZettCodeError`、`LookupError` | — |
+| `BotTaskNotFoundError` | `ZettCodeError`、`LookupError` | — |
+| `WorktreeError` | `ZettCodeError` | — |
 | `NothingToDoError` | `ZettCodeError` | — |
 | `WorkspaceConflictError` | `ZettCodeError` | — |
 | `DaemonStartError` | `ZettCodeError` | `log` |

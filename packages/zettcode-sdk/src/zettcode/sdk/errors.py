@@ -12,6 +12,8 @@ breaks the caller's own cancellation.
 from __future__ import annotations
 
 __all__ = [
+    "BotNotFoundError",
+    "BotTaskNotFoundError",
     "ClientClosedError",
     "ConfigurationError",
     "DaemonStartError",
@@ -23,6 +25,7 @@ __all__ = [
     "SessionLockedError",
     "SessionNotFoundError",
     "WorkspaceConflictError",
+    "WorktreeError",
     "ZettCodeError",
 ]
 
@@ -61,6 +64,18 @@ class SessionLockedError(ZettCodeError):
 
 class SessionNotFoundError(ZettCodeError, LookupError):
     """The store holds no session with that id, or its file cannot be read."""
+
+
+class BotNotFoundError(ZettCodeError, LookupError):
+    """The Bot registry holds no Bot with that id."""
+
+
+class BotTaskNotFoundError(ZettCodeError, LookupError):
+    """The Bot task ledger holds no task with that id."""
+
+
+class WorktreeError(ZettCodeError):
+    """Creating, inspecting, or removing a managed git worktree failed."""
 
 
 class NothingToDoError(ZettCodeError):

@@ -16,6 +16,9 @@ Exception
     ├── SessionBusyError
     ├── SessionLockedError
     ├── SessionNotFoundError      (also LookupError)
+    ├── BotNotFoundError          (also LookupError)
+    ├── BotTaskNotFoundError      (also LookupError)
+    ├── WorktreeError
     ├── NothingToDoError
     ├── WorkspaceConflictError
     ├── DaemonStartError
@@ -43,6 +46,9 @@ Where there was an underlying error, it is kept as `__cause__`.
 | `SessionBusyError` | A run, a switch, a fork or a rename is attempted while a run is in progress. | Wait for the run, close it, or use another process. |
 | `SessionLockedError` | Another process has the session open and you tried to run, rename, compact or resume. | Read-only access works; wait or fork. |
 | `SessionNotFoundError` | A session id that does not exist or cannot be read; `history()` or `fork()` on a session with no messages yet. | Check the id with `sessions.list()`. |
+| `BotNotFoundError` | A Bot id that is not registered in `~/.zettcode/bots.json`. | Check the id with `BotRegistry.list()`. |
+| `BotTaskNotFoundError` | A task id that does not exist in a Bot's task ledger. | Check the id with `BotTaskStore.list_tasks()`. |
+| `WorktreeError` | Creating, inspecting, or removing a managed git worktree failed (for example, workspace is not a git repository). | Inspect the workspace git state and branch names. |
 | `NothingToDoError` | `resume()` on a conversation that was not interrupted, or `compact()` on one already compacted. The message says why. | Not a failure; skip. |
 | `WorkspaceConflictError` | A client on a different directory is open in this process. | Close the first, or use a separate process. |
 | `DaemonStartError` | `daemons.spawn_daemon()` started a process that never became reachable. `log` names the file with its first words. | Read the log; usually no model is configured. |
