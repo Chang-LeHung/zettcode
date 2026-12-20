@@ -463,17 +463,17 @@ def test_sidebar_anchor_holds_selected_and_hovered_rows_while_the_rest_sorts_liv
     assert wb.sort_frozen is False
     assert wb.ordered_workspaces() == [repo_b, repo_a, repo_c]
 
-    # Hovering a row anchors that row instead: alpha's workspace header is row 5 of the list (below beta's
-    # four sessions), i.e. y = 6 with the one-row sidebar header.
-    h.mouse_move(3, 6)
+    # Hovering a row anchors that row instead: locate alpha's workspace header dynamically below beta's sessions.
+    alpha_idx = next(idx for idx, row in enumerate(widget.build_rows()) if row.identity == ("workspace", repo_a, None))
+    h.mouse_move(3, alpha_idx + 1)
     assert widget._hovered is True
-    assert widget.build_rows()[5].identity == ("workspace", repo_a, None)
+    assert widget.build_rows()[alpha_idx].identity == ("workspace", repo_a, None)
     assert wb.sort_frozen is True
 
     # Gamma's new activity overtakes alpha's live score, but the hovered alpha row stays at its place.
     wb.add_session(_scored("c-new", repo_c, activity=now))
     assert wb.ordered_workspaces() == [repo_b, repo_a, repo_c]
-    assert widget.build_rows()[5].identity == ("workspace", repo_a, None)
+    assert widget.build_rows()[alpha_idx].identity == ("workspace", repo_a, None)
 
     # Moving the pointer onto the header (over no row) releases the anchor and alpha falls behind gamma.
     h.mouse_move(3, 0)
@@ -543,23 +543,27 @@ def test_sidebar_click_and_scroll_reanchor_the_row_under_the_pointer(tmp_path: P
         on_add_workspace=lambda: None,
         on_leave=lambda: None,
     )
-    h = Harness(widget, width=32, height=8)
+    h = Harness(widget, width=32, height=11)
     h.focus(widget)
+    h.render()
     assert wb.sort_frozen is True
 
     # Hovering the first session row and wheeling down moves the pointer onto s2; that row is re-anchored.
-    h.mouse_move(3, 2)
+    list_y, _ = widget._list_bounds()
+    s0_idx = next(idx for idx, row in enumerate(widget.build_rows()) if row.session_key == "s0")
+    s0_y = list_y + s0_idx
+    h.mouse_move(3, s0_y)
     hovered = widget._row_under_pointer()
     assert hovered is not None and hovered.session_key == "s0"
-    h.dispatch(MouseEvent(x=3, y=2, action=MouseAction.SCROLL_DOWN, button=0))
+    h.dispatch(MouseEvent(x=3, y=s0_y, action=MouseAction.SCROLL_DOWN, button=0))
     scrolled = widget._row_under_pointer()
     assert scrolled is not None and scrolled.session_key == "s2"
     wb.add_session(TuiSessionState("s-new", repo, status="idle", last_activity_at=now + 10.0))
     assert [s.key for s in wb.visible_sessions(repo)[0]][:5] == ["s-new", "s0", "s2", "s1", "s3"]
 
-    # Clicking the row at y = 4 selects and anchors it (s3), even though the other rows reordered around s2.
-    h.dispatch(MouseEvent(x=3, y=4, action=MouseAction.DOWN, button=0))
-    h.dispatch(MouseEvent(x=3, y=4, action=MouseAction.UP, button=0))
+    # Clicking the row two lines below s2 selects and anchors it (s3), even though the other rows reordered around s2.
+    h.dispatch(MouseEvent(x=3, y=s0_y + 2, action=MouseAction.DOWN, button=0))
+    h.dispatch(MouseEvent(x=3, y=s0_y + 2, action=MouseAction.UP, button=0))
     assert widget._selected == ("session", repo, "s3")
     wb.add_session(TuiSessionState("s-newest", repo, status="idle", last_activity_at=now + 20.0))
     assert [s.key for s in wb.visible_sessions(repo)[0]][:6] == ["s-newest", "s-new", "s0", "s1", "s3", "s2"]
@@ -1147,8 +1151,11 @@ async def test_opening_sidebar_and_new_session_prewarm_worker_before_first_promp
     if not app._sidebar_visible:
         app.app.dispatch(KeyEvent(key="ctrl_backslash"))
     assert app._sidebar_visible is True
-    app.app.dispatch(MouseEvent(x=1, y=3, action=MouseAction.MOVE, button=3))
-    assert app._sidebar is not None and app._sidebar._hovered is True and app._workbench.sort_frozen is True
+    assert app._sidebar is not None
+    list_y, _ = app._sidebar._list_bounds()
+    ws_idx = next(idx for idx, row in enumerate(app._sidebar.build_rows()) if row.kind == "workspace")
+    app.app.dispatch(MouseEvent(x=1, y=list_y + ws_idx, action=MouseAction.MOVE, button=3))
+    assert app._sidebar._hovered is True and app._workbench.sort_frozen is True
     # Moving pointer out onto transcript clears sidebar hover & sort freeze immediately.
     app.app.dispatch(MouseEvent(x=60, y=5, action=MouseAction.MOVE, button=3))
     assert app._sidebar._hovered is False and app._workbench.sort_frozen is False
@@ -3373,8 +3380,12 @@ def test_sidebar_scrollbar_hit_test_reduced_motion_glyph_header_rollup_and_selec
     assert not activated
 
     # Pressing anywhere in the thumb does not jump; dragging it to the bottom reaches the end.
+    repo_idx = next(
+        idx for idx, row in enumerate(sidebar.build_rows()) if row.identity == ("workspace", repo.resolve(), None)
+    )
+    assert sidebar._scroll_top == repo_idx
     h.dispatch(MouseEvent(x=29, y=2, action=MouseAction.DOWN, button=0))
-    assert sidebar._scroll_top == 0
+    assert sidebar._scroll_top == repo_idx
     h.dispatch(MouseEvent(x=29, y=7, action=MouseAction.MOVE, button=0))
     h.dispatch(MouseEvent(x=29, y=7, action=MouseAction.UP, button=0))
     assert "+ Add workspace" in h.render().text

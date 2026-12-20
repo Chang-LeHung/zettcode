@@ -24,6 +24,10 @@ PANEL_NAME = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 __all__ = ["PANEL_NAME", "RightPanelContext", "RightPanelProvider"]
 
 
+def _noop_close() -> None:
+    return None
+
+
 @dataclass(frozen=True, slots=True)
 class RightPanelContext:
     """Live session metadata and shell callbacks passed to a :class:`RightPanelProvider`.
@@ -36,6 +40,7 @@ class RightPanelContext:
         open_modal: Ask the shell to push a modal/overlay widget (e.g., task detail view).
         notify: Display a one-line flash/toast notification in the shell.
         request_refresh: Ask the shell to repaint and re-evaluate layout after background state changes.
+        close_modal: Ask the shell to dismiss the currently open modal/overlay widget.
     """
 
     session_id: str
@@ -45,6 +50,7 @@ class RightPanelContext:
     open_modal: Callable[[Widget], None]
     notify: Callable[[str], None]
     request_refresh: Callable[[], None]
+    close_modal: Callable[[], None] = _noop_close
 
 
 class RightPanelProvider(ABC):

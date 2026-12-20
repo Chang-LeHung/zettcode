@@ -527,6 +527,22 @@ class ShellState:
     def _focus_sidebar(self) -> None:
         """Open the sidebar if closed and move focus into it."""
 
+    def _toggle_right_panel(self) -> None:
+        """Toggle visibility of the plugin-supplied right sidebar panel."""
+
+    def _focus_right_panel(self) -> None:
+        """Focus the right sidebar panel or return focus to the composer."""
+
+    def _right_panel_focused(self) -> bool:
+        """Return whether keyboard focus currently sits inside the right sidebar."""
+        return False
+
+    def _sync_right_panel(self, *, reset_override: bool = False) -> None:
+        """Select, mount, refresh, or hide the plugin-supplied right sidebar for the active session."""
+
+    def _sync_pointer_hover_tracking(self) -> None:
+        """Keep terminal hover tracking enabled while either sidebar is visible."""
+
     def _workbench_collapse_all(self) -> None:
         """Collapse every workspace section in the sidebar."""
 

@@ -420,6 +420,8 @@ class ZettCodeApp(
                 Slot(self._sidebar_slot, size=self._sidebar_slot_width),
                 Slot(self._sidebar_vrule, size=self._vrule_slot_width),
                 Slot(main_pane, flex=1),
+                Slot(self._right_vrule, size=self._right_vrule_slot_width),
+                Slot(self._right_panel_slot, size=self._right_panel_slot_width),
             ]
         )
         body = VBox(
@@ -521,6 +523,8 @@ class ZettCodeApp(
         self._session_title: str | None = None
         self._usage = Usage()
         self._install_keymap()
+        if self._registered_right_panels():
+            self._sync_right_panel()
 
     @property
     def busy(self) -> bool:
@@ -903,6 +907,7 @@ class ZettCodeApp(
         if not placeholder.auto_theme:
             tui.theme = placeholder.theme
         tui.set_root(self.root)
+        self._sync_pointer_hover_tracking()
         if typed:
             self.composer.set_text(typed)
 

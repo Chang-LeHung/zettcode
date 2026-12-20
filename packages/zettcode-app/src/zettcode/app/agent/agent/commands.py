@@ -16,6 +16,7 @@ from zettcode.plugin_api.host import HOST_LINK, HostLink
 from zettcode.plugin_api.pets import PetCatalog
 from zettcode.plugin_api.plugin import TuiPlugins
 from zettcode.plugin_api.presenters import Presenters
+from zettcode.plugin_api.right_panel import RightPanelProvider
 from zettcode.plugin_api.state import TurnSegment, UiRow
 from zettcode.presenters.statusline import NAMES, unknown
 from zettcode.tui import ThemeCatalog
@@ -70,6 +71,11 @@ class CommandsMixin(AppearanceMixin, ExportsMixin):
         names; plugin-versus-plugin duplicates are rejected when the plugins load.
         """
         return self.terminal_plugins.commands
+
+    @property
+    def plugin_right_panels(self) -> tuple[RightPanelProvider, ...]:
+        """Return the right-sidebar providers plugins registered, sorted by ascending priority."""
+        return self.terminal_plugins.right_panels
 
     @property
     def themes(self) -> ThemeCatalog:

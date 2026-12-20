@@ -142,10 +142,14 @@ class ShellCommands(CommandProvider):
             ),
             Command(
                 "/sidebar",
-                "toggle the workspace and session sidebar",
+                "toggle the workspace sidebar or right panel: /sidebar [left | right]",
                 "app",
                 self.sidebar,
                 when_busy="now",
+                subcommands=lambda: (
+                    Subcommand("left", "toggle the left workspace and bots sidebar"),
+                    Subcommand("right", "toggle the right panel"),
+                ),
             ),
             Command(
                 "/keybinds",
@@ -472,9 +476,14 @@ class ShellCommands(CommandProvider):
         return CommandResult(widget=SessionTreePage(snapshot, on_cancel=shell.close_page))
 
     async def sidebar(self, context: CommandContext) -> CommandResult:
-        """Toggle the multi-workspace left sidebar."""
-        del context
-        self.shell._toggle_sidebar()
+        """Toggle the left workspace/bots sidebar or the plugin-supplied right sidebar."""
+        arg = context.argument.strip().lower()
+        if arg in ("", "left"):
+            self.shell._toggle_sidebar()
+        elif arg == "right":
+            self.shell._toggle_right_panel()
+        else:
+            self.shell.flash("Usage: /sidebar [left | right]", level="info")
         return CommandResult()
 
     def keybind_words(self) -> tuple[Subcommand, ...]:

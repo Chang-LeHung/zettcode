@@ -9,7 +9,7 @@ import os
 import stat
 import tempfile
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
@@ -18,6 +18,7 @@ from zettcode.paths import DEFAULT_STORE
 from zettcode.plugin_api.entries import EntryKind
 from zettcode.plugin_api.state import TurnContext
 from zettcode.sdk.types import Usage
+from zettcode.session_mode import MODE_GENERAL
 from zettcode.wording import UNTITLED_SESSION
 
 from .conversation.transcript import Transcript
@@ -50,11 +51,71 @@ DEFAULT_SIDEBAR_WIDTH = 28
 MIN_SIDEBAR_WIDTH = 18
 MAX_SIDEBAR_WIDTH = 60
 
+DEFAULT_RIGHT_PANEL_WIDTH = 34
+MIN_RIGHT_PANEL_WIDTH = 22
+MAX_RIGHT_PANEL_WIDTH = 64
+MIN_MAIN_PANE_WIDTH = 44
+
 
 def clamp_sidebar_width(width: int, terminal_width: int = 120) -> int:
-    """Clamp requested sidebar width within readable bounds for both panes."""
-    upper = max(MIN_SIDEBAR_WIDTH, min(MAX_SIDEBAR_WIDTH, terminal_width - 36))
+    """Clamp requested sidebar width within readable bounds (reserving 1 column for its divider)."""
+    upper = max(MIN_SIDEBAR_WIDTH, min(MAX_SIDEBAR_WIDTH, terminal_width - 1 - MIN_MAIN_PANE_WIDTH))
     return max(MIN_SIDEBAR_WIDTH, min(upper, width))
+
+
+def clamp_right_panel_width(width: int, terminal_width: int = 120) -> int:
+    """Clamp requested right-sidebar width within readable bounds (reserving 1 column for its divider)."""
+    upper = max(MIN_RIGHT_PANEL_WIDTH, min(MAX_RIGHT_PANEL_WIDTH, terminal_width - 1 - MIN_MAIN_PANE_WIDTH))
+    return max(MIN_RIGHT_PANEL_WIDTH, min(upper, width))
+
+
+def resolve_sidebar_widths(
+    terminal_width: int,
+    *,
+    left_want: bool,
+    left_width: int,
+    right_want: bool,
+    right_width: int,
+    min_terminal_width: int = 96,
+) -> tuple[int, int]:
+    """Resolve simultaneous ``(left, right)`` sidebar widths while preserving a readable main pane.
+
+    When both sidebars are open on a tight terminal, each shrinks proportionally toward its minimum
+    so the central conversation keeps at least :data:`MIN_MAIN_PANE_WIDTH` columns. If both minimums
+    still cannot fit, the right sidebar collapses gracefully first; below ``min_terminal_width`` both
+    sidebars collapse to ``0``.
+    """
+    if terminal_width < min_terminal_width or (not left_want and not right_want):
+        return 0, 0
+    if left_want and not right_want:
+        return clamp_sidebar_width(left_width, terminal_width), 0
+    if right_want and not left_want:
+        return 0, clamp_right_panel_width(right_width, terminal_width)
+
+    avail = terminal_width - 2 - MIN_MAIN_PANE_WIDTH
+    if avail < MIN_SIDEBAR_WIDTH + MIN_RIGHT_PANEL_WIDTH:
+        return clamp_sidebar_width(left_width, terminal_width), 0
+
+    left = clamp_sidebar_width(left_width, terminal_width)
+    right = clamp_right_panel_width(right_width, terminal_width)
+    excess = left + right - avail
+    if excess > 0:
+        left_slack = max(0, left - MIN_SIDEBAR_WIDTH)
+        right_slack = max(0, right - MIN_RIGHT_PANEL_WIDTH)
+        total_slack = left_slack + right_slack
+        if total_slack > 0:
+            left_trim = min(left_slack, round(excess * left_slack / total_slack))
+            right_trim = min(right_slack, excess - left_trim)
+            rem = excess - left_trim - right_trim
+            if rem > 0 and left_slack > left_trim:
+                extra = min(rem, left_slack - left_trim)
+                left_trim += extra
+                rem -= extra
+            if rem > 0 and right_slack > right_trim:
+                right_trim += min(rem, right_slack - right_trim)
+            left -= left_trim
+            right -= right_trim
+    return left, right
 
 
 def normalize_workspace(workspace: Path | str) -> Path:
@@ -70,6 +131,21 @@ def native_session_key(session_id: str) -> str:
 def external_session_key(harness_id: str, session_id: str) -> str:
     """Return the canonical workbench key for an external harness session."""
     return f"ext:{harness_id}:{session_id}"
+
+
+@dataclass
+class BotEntry:
+    """One first-class Bot listed in the left sidebar's ``BOTS`` section."""
+
+    bot_id: str
+    name: str
+    workspace: Path
+    role: str = "orchestrator"
+    session_key: str | None = None
+    status: SessionStatus = "idle"
+    running_tasks: int = 0
+    pending_tasks: int = 0
+    pinned: bool = False
 
 
 @dataclass
@@ -102,6 +178,8 @@ class TuiSessionState:
     harness_id: str | None = None
     model: str | None = None
     effort: str | None = None
+    mode: str = MODE_GENERAL
+    bot_id: str | None = None
     title: str = UNTITLED_SESSION
     transcript: Transcript = field(default_factory=Transcript)
     scroll_top: int = 0
@@ -386,12 +464,17 @@ class WorkbenchState:
         clock: Callable[[], float] | None = None,
     ) -> None:
         self.workspaces: dict[Path, WorkspaceEntry] = {}
+        self.bots: dict[str, BotEntry] = {}
         self.sessions: dict[str, TuiSessionState] = {}
         self.hidden_keys: set[str] = set()
         self.pinned_session_keys: set[str] = set()
+        self.pinned_bot_ids: set[str] = set()
         self.active_session_key: str | None = None
         self.sidebar_visible: bool = False
         self.sidebar_width: int = DEFAULT_SIDEBAR_WIDTH
+        self.right_panel_width: int = DEFAULT_RIGHT_PANEL_WIDTH
+        self.bots_section_collapsed: bool = False
+        self.workspaces_section_collapsed: bool = False
         #: True once the one-shot startup disk scan has settled — merged or failed; a settled scan is not retried.
         self.discovered: bool = False
         #: True while the background disk scan is in flight; an anchor requested then is not applied to the
@@ -400,6 +483,108 @@ class WorkbenchState:
         self._clock: Callable[[], float] = time.time if clock is None else clock
         self._sort_anchor: SortAnchor | None = None
         self.ensure_workspace(primary_workspace, added_at=now)
+
+    def upsert_bot(self, entry: BotEntry) -> BotEntry:
+        """Register or update a first-class Bot entry shown under the ``BOTS`` section."""
+        entry.workspace = normalize_workspace(entry.workspace)
+        if entry.bot_id in self.pinned_bot_ids:
+            entry.pinned = True
+        elif entry.pinned:
+            self.pinned_bot_ids.add(entry.bot_id)
+        self.bots[entry.bot_id] = entry
+        return entry
+
+    def remove_bot(self, bot_id: str) -> BotEntry | None:
+        """Remove a Bot entry from the ``BOTS`` section and clear its pin record if registered."""
+        self.pinned_bot_ids.discard(bot_id)
+        return self.bots.pop(bot_id, None)
+
+    def ordered_bots(self) -> list[BotEntry]:
+        """Return registered Bots sorted pinned-first, then case-insensitively by name."""
+        return sorted(
+            self.bots.values(),
+            key=lambda item: (0 if item.pinned else 1, item.name.casefold(), item.bot_id),
+        )
+
+    def bot_sessions(self) -> dict[str, TuiSessionState]:
+        """Map each registered ``bot_id`` to its single owned visible session in O(B + S)."""
+        if not self.bots:
+            return {}
+        resolved: dict[str, TuiSessionState] = {}
+        unresolved: set[str] = set()
+        for bot_id, entry in self.bots.items():
+            if entry.session_key is not None:
+                linked = self.sessions.get(entry.session_key)
+                if linked is not None and linked.key not in self.hidden_keys:
+                    resolved[bot_id] = linked
+                    continue
+            unresolved.add(bot_id)
+        if unresolved:
+            for session in self.sessions.values():
+                if session.key not in self.hidden_keys and session.bot_id in unresolved:
+                    resolved[session.bot_id] = session
+                    unresolved.discard(session.bot_id)
+                    if not unresolved:
+                        break
+        return resolved
+
+    def session_for_bot(self, bot_id: str) -> TuiSessionState | None:
+        """Return the single primary conversation owned by ``bot_id``, if present in the workbench."""
+        entry = self.bots.get(bot_id)
+        if entry is not None and entry.session_key is not None:
+            linked = self.sessions.get(entry.session_key)
+            if linked is not None and linked.key not in self.hidden_keys:
+                return linked
+        for session in self.sessions.values():
+            if session.key not in self.hidden_keys and session.bot_id == bot_id:
+                return session
+        return None
+
+    @staticmethod
+    def _bot_entry_live_flags(entry: BotEntry, linked: TuiSessionState | None) -> tuple[bool, bool, bool]:
+        attention = (linked is not None and linked.is_attention) or entry.status in (
+            "waiting_approval",
+            "waiting_question",
+        )
+        working = (
+            (linked is not None and linked.is_working)
+            or entry.status in ("working", "starting")
+            or entry.running_tasks > 0
+        )
+        unread = linked is not None and linked.unread
+        return attention, working, unread
+
+    def bot_live_flags(
+        self,
+        bot_id: str,
+        *,
+        bot_sessions: Mapping[str, TuiSessionState] | None = None,
+    ) -> tuple[bool, bool, bool]:
+        """Return ``(attention, working, unread)`` for one registered Bot, combining entry and linked session."""
+        entry = self.bots.get(bot_id)
+        if entry is None:
+            return False, False, False
+        linked = bot_sessions.get(bot_id) if bot_sessions is not None else self.session_for_bot(bot_id)
+        return self._bot_entry_live_flags(entry, linked)
+
+    def bots_summary(
+        self,
+        *,
+        bot_sessions: Mapping[str, TuiSessionState] | None = None,
+    ) -> tuple[int, int, int]:
+        """Return ``(attention_count, working_count, unread_count)`` across registered Bots."""
+        if not self.bots:
+            return 0, 0, 0
+        resolved = self.bot_sessions() if bot_sessions is None else bot_sessions
+        attention = 0
+        working = 0
+        unread = 0
+        for bot_id, entry in self.bots.items():
+            bot_attn, bot_work, bot_unread = self._bot_entry_live_flags(entry, resolved.get(bot_id))
+            attention += int(bot_attn)
+            working += int(bot_work)
+            unread += int(bot_unread)
+        return attention, working, unread
 
     def ensure_workspace(
         self,
@@ -485,6 +670,9 @@ class WorkbenchState:
             self.sessions[new_key] = session
             if self.active_session_key == old_key:
                 self.active_session_key = new_key
+            for bot in self.bots.values():
+                if bot.session_key == old_key:
+                    bot.session_key = new_key
         return session
 
     def active_session(self) -> TuiSessionState | None:
@@ -569,9 +757,18 @@ class WorkbenchState:
         if anchor is not None:
             self.set_sort_anchor(anchor.workspace, anchor.session_key)
 
+    def _owned_bot_session_keys(self) -> set[str]:
+        """Return the session keys currently shown as primary rows inside the ``BOTS`` section."""
+        return {session.key for session in self.bot_sessions().values()}
+
     def sessions_in(self, workspace: Path) -> list[TuiSessionState]:
         norm = normalize_workspace(workspace)
-        return [s for s in self.sessions.values() if s.workspace == norm and s.key not in self.hidden_keys]
+        owned_bot_keys = self._owned_bot_session_keys()
+        return [
+            s
+            for s in self.sessions.values()
+            if s.workspace == norm and s.key not in self.hidden_keys and s.key not in owned_bot_keys
+        ]
 
     def workspace_score(self, workspace: Path, *, now: float | None = None) -> float:
         """Return the current decayed, size-weighted activity score for ``workspace``."""
@@ -678,13 +875,26 @@ class WorkbenchState:
         unread = sum(1 for s in items if s.unread)
         return attention, working, unread
 
-    def global_summary(self) -> tuple[int, int, int]:
-        """Return ``(attention_count, working_count, unread_count)`` across all sessions."""
-        items = [s for s in self.sessions.values() if s.key not in self.hidden_keys]
+    def workspaces_summary(
+        self,
+        *,
+        owned_bot_keys: set[str] | None = None,
+    ) -> tuple[int, int, int]:
+        """Return ``(attention_count, working_count, unread_count)`` across workspace sessions."""
+        excluded = self._owned_bot_session_keys() if owned_bot_keys is None else owned_bot_keys
+        items = [s for s in self.sessions.values() if s.key not in self.hidden_keys and s.key not in excluded]
         attention = sum(1 for s in items if s.is_attention)
         working = sum(1 for s in items if s.is_working)
         unread = sum(1 for s in items if s.unread)
         return attention, working, unread
+
+    def global_summary(self) -> tuple[int, int, int]:
+        """Return ``(attention_count, working_count, unread_count)`` across all workspaces and Bots."""
+        bot_sessions = self.bot_sessions()
+        owned_bot_keys = {session.key for session in bot_sessions.values()}
+        ws_attn, ws_work, ws_unread = self.workspaces_summary(owned_bot_keys=owned_bot_keys)
+        bot_attn, bot_work, bot_unread = self.bots_summary(bot_sessions=bot_sessions)
+        return ws_attn + bot_attn, ws_work + bot_work, ws_unread + bot_unread
 
     def next_attention_or_unread(self) -> TuiSessionState | None:
         """Return the highest-priority session waiting on user action (FIFO), or newest unread."""
@@ -727,6 +937,26 @@ class WorkbenchState:
         return labels
 
 
+def load_right_panel_width(path: Path = DEFAULT_WORKSPACES_FILE) -> int | None:
+    """Read only ``right_panel_width`` from ``workspaces.json`` when present and valid."""
+    if not path.is_file():
+        return None
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    right_width = raw.get("right_panel_width")
+    if (
+        isinstance(right_width, int)
+        and not isinstance(right_width, bool)
+        and MIN_RIGHT_PANEL_WIDTH <= right_width <= MAX_RIGHT_PANEL_WIDTH
+    ):
+        return right_width
+    return None
+
+
 def load_workbench_prefs(workbench: WorkbenchState, path: Path = DEFAULT_WORKSPACES_FILE) -> None:
     """Populate saved workspaces and sidebar width from ``workspaces.json`` if present."""
     if not path.is_file():
@@ -738,8 +968,19 @@ def load_workbench_prefs(workbench: WorkbenchState, path: Path = DEFAULT_WORKSPA
     if not isinstance(raw, dict):
         return
     width = raw.get("sidebar_width")
-    if isinstance(width, int) and 18 <= width <= 60:
+    if isinstance(width, int) and not isinstance(width, bool) and MIN_SIDEBAR_WIDTH <= width <= MAX_SIDEBAR_WIDTH:
         workbench.sidebar_width = width
+    right_width = raw.get("right_panel_width")
+    if (
+        isinstance(right_width, int)
+        and not isinstance(right_width, bool)
+        and MIN_RIGHT_PANEL_WIDTH <= right_width <= MAX_RIGHT_PANEL_WIDTH
+    ):
+        workbench.right_panel_width = right_width
+    if isinstance(raw.get("bots_section_collapsed"), bool):
+        workbench.bots_section_collapsed = raw["bots_section_collapsed"]
+    if isinstance(raw.get("workspaces_section_collapsed"), bool):
+        workbench.workspaces_section_collapsed = raw["workspaces_section_collapsed"]
     hidden = raw.get("hidden_keys")
     if isinstance(hidden, list):
         workbench.hidden_keys.update(item for item in hidden if isinstance(item, str))
@@ -750,6 +991,13 @@ def load_workbench_prefs(workbench: WorkbenchState, path: Path = DEFAULT_WORKSPA
                 workbench.pinned_session_keys.add(key)
                 if key in workbench.sessions:
                     workbench.sessions[key].pinned = True
+    pinned_bots = raw.get("pinned_bots")
+    if isinstance(pinned_bots, list):
+        for bot_id in pinned_bots:
+            if isinstance(bot_id, str):
+                workbench.pinned_bot_ids.add(bot_id)
+                if bot_id in workbench.bots:
+                    workbench.bots[bot_id].pinned = True
     entries = raw.get("workspaces")
     if not isinstance(entries, list):
         return
@@ -789,11 +1037,18 @@ def save_workbench_prefs(workbench: WorkbenchState, path: Path = DEFAULT_WORKSPA
     pinned = (workbench.pinned_session_keys | {k for k, item in workbench.sessions.items() if item.pinned}) - {
         k for k, item in workbench.sessions.items() if not item.pinned
     }
+    pinned_bots = (workbench.pinned_bot_ids | {bid for bid, item in workbench.bots.items() if item.pinned}) - {
+        bid for bid, item in workbench.bots.items() if not item.pinned
+    }
     payload: dict[str, Any] = {
         "version": 1,
         "sidebar_width": workbench.sidebar_width,
+        "right_panel_width": workbench.right_panel_width,
+        "bots_section_collapsed": workbench.bots_section_collapsed,
+        "workspaces_section_collapsed": workbench.workspaces_section_collapsed,
         "hidden_keys": sorted(workbench.hidden_keys)[-500:],
         "pinned_sessions": sorted(pinned)[-200:],
+        "pinned_bots": sorted(pinned_bots)[-200:],
         "workspaces": [
             {
                 "path": str(entry.path),
@@ -838,6 +1093,8 @@ class DiscoveredSession:
     has_more_on_disk: bool = False
     #: Size in bytes of the saved conversation file, or ``None`` when the best-effort stat failed.
     conversation_bytes: int | None = None
+    mode: str = MODE_GENERAL
+    bot_id: str | None = None
 
 
 MAX_DISCOVERED_WORKSPACES = 25
@@ -1091,6 +1348,8 @@ def _scan_native_folder(
                 updated_at=updated_at,
                 has_messages=_session_has_messages(data_path),
                 conversation_bytes=_file_size(data_path),
+                mode=metadata.mode if metadata is not None else MODE_GENERAL,
+                bot_id=metadata.bot_id if metadata is not None else None,
             )
         )
     return items, more
@@ -1306,6 +1565,8 @@ class NativeSessionSnapshot:
     updated_at: float = 0.0
     #: Size in bytes of the saved conversation file, or None when the best-effort stat failed.
     conversation_bytes: int | None = None
+    mode: str = MODE_GENERAL
+    bot_id: str | None = None
 
 
 def load_native_session_snapshot(
@@ -1343,6 +1604,8 @@ def load_native_session_snapshot(
         effort=metadata.effort if metadata is not None else None,
         updated_at=updated_at,
         conversation_bytes=_file_size(data_path),
+        mode=metadata.mode if metadata is not None else MODE_GENERAL,
+        bot_id=metadata.bot_id if metadata is not None else None,
     )
 
 
