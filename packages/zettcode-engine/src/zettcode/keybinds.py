@@ -24,6 +24,10 @@ _ALIASES: dict[str, str] = {
     "bs": "backspace",
     "pgup": "page_up",
     "pgdn": "page_down",
+    "←": "left",
+    "→": "right",
+    "↑": "up",
+    "↓": "down",
     "ctrl_\\": "ctrl_backslash",
     "ctrl_bslash": "ctrl_backslash",
     "none": "",
@@ -35,12 +39,27 @@ _MODIFIER_ALIASES: dict[str, str] = {
     "control": "ctrl",
     "ctl": "ctrl",
     "c": "ctrl",
+    "⌃": "ctrl",
+    "^": "ctrl",
     "option": "alt",
     "opt": "alt",
     "m": "alt",
+    "⌥": "alt",
+    "⇧": "shift",
     "cmd": "meta",
     "command": "meta",
     "super": "meta",
+    "win": "meta",
+    "⌘": "meta",
+}
+
+#: Leading single-character modifier symbols that can appear glued together (e.g. ``⌥⌘S``, ``^⇧←``).
+_COMPACT_MODIFIER_PREFIX: dict[str, str] = {
+    "⌃": "ctrl",
+    "^": "ctrl",
+    "⌥": "alt",
+    "⇧": "shift",
+    "⌘": "meta",
 }
 
 _MODIFIER_ORDER = ("ctrl", "alt", "shift", "meta")
@@ -244,8 +263,8 @@ def is_explicit_unbind(raw: str) -> bool:
 def normalize_keybind(raw: str) -> str:
     """Normalize a user-written keybinding string into the TUI's canonical key id.
 
-    Accepts spellings such as ``"Ctrl+B"``, ``"ctrl-\\"``, ``"Shift+Tab"``, ``"Alt+K"``,
-    ``"F2"``, or ``"none"`` / ``""`` to unbind an action.
+    Accepts spellings such as ``"Ctrl+B"``, ``"Option+Cmd+S"``, ``"Ctrl+Option+Shift+←"``,
+    ``"⌥⌘K"``, ``"ctrl-\\"``, ``"Shift+Tab"``, ``"F2"``, or ``"none"`` / ``""`` to unbind.
 
     Raises:
         ValueError: When ``raw`` cannot be parsed as a valid key binding.
@@ -256,12 +275,23 @@ def normalize_keybind(raw: str) -> str:
     if cleaned in _ALIASES:
         return _ALIASES[cleaned]
 
-    # Preserve literal separator characters when written as the final key (e.g. ``ctrl+-``, ``alt++``, ``ctrl+_``).
-    if cleaned.endswith(("+-", "--", "_-")):
+    # Expand glued leading modifier symbols (e.g. ``⌥⌘s`` -> ``alt+meta+s``, ``⌥⌘-`` -> ``alt+meta+-``).
+    leading_mods: list[str] = []
+    while len(cleaned) > 1 and cleaned[0] in _COMPACT_MODIFIER_PREFIX:
+        leading_mods.append(_COMPACT_MODIFIER_PREFIX[cleaned[0]])
+        rest = cleaned[1:]
+        while len(rest) > 1 and rest[0] in "+-_ ":
+            rest = rest[1:]
+        cleaned = rest
+    if leading_mods:
+        cleaned = "+".join([*leading_mods, cleaned])
+
+    # Preserve literal separator characters when written as the final key (e.g. ``ctrl+-``, ``ctrl -``, ``alt++``).
+    if cleaned.endswith(("+-", "--", "_-", " -")):
         prefix_part, key_part = cleaned[:-1], "-"
-    elif cleaned.endswith(("++", "-+", "_+")):
+    elif cleaned.endswith(("++", "-+", "_+", " +")):
         prefix_part, key_part = cleaned[:-1], "+"
-    elif cleaned.endswith(("+_", "-_", "__")):
+    elif cleaned.endswith(("+_", "-_", "__", " _")):
         prefix_part, key_part = cleaned[:-1], "_"
     else:
         prefix_part, key_part = cleaned, ""
@@ -285,8 +315,13 @@ def normalize_keybind(raw: str) -> str:
             raise ValueError(f"Unknown key modifier {mod!r} in {raw!r}")
         mods.add(canonical)
 
+    # Fold ``backtab`` with extra modifiers (e.g. ``ctrl_backtab``) into ``ctrl_shift_tab``.
+    if base == "backtab" and mods:
+        mods.add("shift")
+        base = "tab"
+
     # The TUI keymap names Ctrl+punctuation by the legacy control key it sends
-    # (``ctrl_rbracket``), but Alt+punctuation by the character itself (``alt_]``),
+    # (``ctrl_rbracket``), but Alt/Meta+punctuation by the character itself (``alt_]``),
     # matching what InputDecoder and key_id produce.
     ctrl_named = "ctrl" in mods
     if base in ("\\", "backslash"):
@@ -323,6 +358,13 @@ def validate_keybind(canonical: str) -> None:
         raise ValueError(
             f"Global shortcut {canonical!r} must include a modifier (Ctrl/Alt/Cmd), be an F-key, or Shift+Tab"
         )
+    # Shift alone on a single printable character (e.g. Shift+A) is normal typing, not a global shortcut.
+    if canonical.startswith("shift_"):
+        tail = canonical[6:]
+        if len(tail) == 1:
+            raise ValueError(
+                f"{format_keybind(canonical)} is reserved for typing; combine Shift with Ctrl, Option/Alt, or Cmd"
+            )
 
 
 def format_keybind(canonical: str, *, macos: bool | None = None) -> str:

@@ -190,13 +190,13 @@ class Terminal:
             # DECSET 2004: wrap pastes in ESC[200~ .. ESC[201~ so a multiline
             # paste arrives as one event instead of a burst of Enter keys.
             parts.append("\x1b[?2004h")
-        # Push the kitty keyboard protocol's "disambiguate escape codes" flag, so the
-        # keys the legacy encoding cannot tell apart arrive apart: Shift-Enter as
-        # `CSI 13;2u` rather than the carriage return Enter sends. It is pushed rather
-        # than set, and popped on the way out, so a terminal that had flags of its own
-        # keeps them. A terminal that does not know the sequence ignores it, and the
-        # keys keep arriving as they always did.
-        parts.append("\x1b[>1u")
+        # Push the kitty keyboard protocol's "disambiguate escape codes" (1) and "report
+        # alternate keys" (4) flags (1 | 4 = 5), so keys the legacy encoding cannot tell
+        # apart arrive cleanly (Shift-Enter as ``CSI 13;2u``) and multi-modifier combos on
+        # macOS or non-English layouts (e.g. Option+Cmd+S) also include the physical base key.
+        # It is pushed rather than set, and popped on the way out, so a terminal that had
+        # flags of its own keeps them. Terminals that do not support it ignore the sequence.
+        parts.append("\x1b[>5u")
         if self.capabilities.mouse:
             parts += [
                 "\x1b[?1000h",  # DECSET 1000: report button presses and releases

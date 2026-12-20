@@ -56,12 +56,40 @@ def test_normalize_and_format_keybinds() -> None:
     assert format_keybind_keys(("alt_[", "meta_["), macos=True) == "Option+[ / Cmd+["
     assert format_keybind_keys((), macos=True) == "(unbound)"
 
+    # Complex multi-modifier shortcuts (Option+Cmd, Ctrl+Option+Shift+Cmd, compact symbols, punctuation)
+    assert normalize_keybind("Option+Cmd+S") == "alt_meta_s"
+    assert normalize_keybind("Cmd+Option+S") == "alt_meta_s"
+    assert normalize_keybind("⌥⌘S") == "alt_meta_s"
+    assert normalize_keybind("Ctrl+Option+Shift+Cmd+K") == "ctrl_alt_shift_meta_k"
+    assert normalize_keybind("^⇧←") == "ctrl_shift_left"
+    assert normalize_keybind("Option+Cmd+-") == "alt_meta_-"
+    assert normalize_keybind("⌥⌘-") == "alt_meta_-"
+    assert normalize_keybind("⌥⌘+") == "alt_meta_+"
+    assert normalize_keybind("⌥⌘_") == "alt_meta__"
+    assert normalize_keybind("^-") == "ctrl_-"
+    assert normalize_keybind("^+") == "ctrl_+"
+    assert normalize_keybind("^_") == "ctrl_underscore"
+    assert normalize_keybind("Ctrl -") == "ctrl_-"
+    assert normalize_keybind("Ctrl + -") == "ctrl_-"
+    assert normalize_keybind("Ctrl +") == "ctrl_+"
+    assert normalize_keybind("Ctrl _") == "ctrl_underscore"
+    assert normalize_keybind("Ctrl+Option++") == "ctrl_alt_+"
+    assert normalize_keybind("Ctrl+Option+]") == "ctrl_alt_rbracket"
+    assert normalize_keybind("Ctrl+Shift+Tab") == "ctrl_shift_tab"
+    assert normalize_keybind("ctrl_backtab") == "ctrl_shift_tab"
+    assert normalize_keybind("Shift+Left") == "shift_left"
+    assert normalize_keybind("Shift+F1") == "shift_f1"
+    assert format_keybind("alt_meta_s", macos=True) == "Option+Cmd+S"
+    assert format_keybind("alt_meta_s", macos=False) == "Alt+Meta+S"
+    assert format_keybind("ctrl_alt_shift_meta_left", macos=True) == "Ctrl+Option+Shift+Cmd+←"
+    assert format_keybind("alt_meta_-", macos=True) == "Option+Cmd+-"
+
     with pytest.raises(ValueError):
         normalize_keybind("bogusmod+k")
     with pytest.raises(ValueError):
         normalize_keybind("notakey")
-    # Reject bare printable characters and Readline / composer keys.
-    for forbidden in ("j", "ctrl+b", "ctrl+k", "ctrl+a", "ctrl+c", "enter", "escape", "tab"):
+    # Reject bare printable characters, plain Shift+<char> typing, and Readline / composer keys.
+    for forbidden in ("j", "Shift+A", "shift_1", "ctrl+b", "ctrl+k", "ctrl+a", "ctrl+c", "enter", "escape", "tab"):
         with pytest.raises(ValueError):
             normalize_keybind(forbidden)
 

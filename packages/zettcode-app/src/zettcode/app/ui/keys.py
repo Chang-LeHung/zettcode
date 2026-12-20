@@ -190,15 +190,25 @@ class KeysMixin(ShellState):
         return tuple(hint.text() for hint in self._shortcut_hints())
 
     def _sidebar_shortcut_hints(self) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]]:
-        """Split the current shortcuts into the sidebar footer's fixed row and its sliding row."""
+        """Split the current shortcuts into the sidebar footer's fixed row and its enriched flow row."""
         hints = self._shortcut_hints()
         ranked = sorted(
             (hint for hint in hints if hint.pin_rank is not None),
             key=lambda hint: hint.pin_rank if hint.pin_rank is not None else 0,
         )
         pinned = tuple((hint.key, hint.label) for hint in ranked)
-        sliding = tuple((hint.key, hint.label) for hint in hints if hint.pin_rank is None)
-        return pinned, sliding
+        sliding = list((hint.key, hint.label) for hint in hints if hint.pin_rank is None)
+        # Enrich the lower-left footer with helpful shell shortcuts and discoverable commands
+        # without changing the single-column status bar rotation.
+        thinking_key = format_keybind(self._keybinds.get("toggle_thinking", "ctrl_t"))
+        if thinking_key != "(unbound)":
+            sliding.append((thinking_key, "thinking"))
+        image_key = format_keybind(self._keybinds.get("attach_image", "ctrl_v"))
+        if image_key != "(unbound)":
+            sliding.append((image_key, "paste img"))
+        sliding.append(("/keybinds", "rebind"))
+        sliding.append(("/help", "commands"))
+        return pinned, tuple(dict.fromkeys(sliding))
 
     def _shortcut_hints(self) -> tuple[ShortcutHint, ...]:
         """Return the current shortcuts in display order, marking the keys the sidebar keeps fixed."""
@@ -221,7 +231,10 @@ class KeysMixin(ShellState):
             tools=self.transcript.has_foldable_tools,
         )
         wb = getattr(self, "_workbench", None)
-        sidebar_visible = getattr(self, "_sidebar_visible", False)
+        sidebar_shown_fn = getattr(self, "_sidebar_shown_now", None)
+        sidebar_visible = (
+            bool(sidebar_shown_fn()) if callable(sidebar_shown_fn) else getattr(self, "_sidebar_visible", False)
+        )
         sidebar = getattr(self, "_sidebar", None)
         sidebar_focused = sidebar is not None and self.app.focused_widget() is sidebar
         focus_key = format_keybind(self._keybinds.get("toggle_sidebar_focus", "backtab"))
@@ -235,7 +248,11 @@ class KeysMixin(ShellState):
                     return ShortcutHint(focus_key, "composer" if sidebar_focused else "focus", pin_rank=0)
                 return ShortcutHint(focus_key, "sidebar") if focus_key != "(unbound)" else None
             if item == "Ctrl+\\ toggle":
-                return ShortcutHint(toggle_key, "toggle") if toggle_key != "(unbound)" else None
+                return (
+                    ShortcutHint(toggle_key, "hide" if sidebar_visible else "toggle")
+                    if toggle_key != "(unbound)"
+                    else None
+                )
             if item.startswith("Ctrl+O "):
                 return ShortcutHint(tool_key, item.removeprefix("Ctrl+O ")) if tool_key != "(unbound)" else None
             if item == "Ctrl+L redraw":
