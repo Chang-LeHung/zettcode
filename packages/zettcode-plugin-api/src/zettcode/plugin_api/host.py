@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
@@ -30,7 +31,17 @@ class HostLink:
 
     def __init__(self) -> None:
         self.host: CommandHost | None = None
+        self._on_attach: list[Callable[[CommandHost], None]] = []
+
+    def on_attach(self, callback: Callable[[CommandHost], None]) -> None:
+        """Invoke ``callback(host)`` immediately if attached, or once the shell attaches."""
+        if self.host is not None:
+            callback(self.host)
+        else:
+            self._on_attach.append(callback)
 
     def attach(self, host: CommandHost) -> None:
-        """Point the link at the shell."""
+        """Point the link at the shell and notify any waiting attach callbacks."""
         self.host = host
+        for callback in tuple(self._on_attach):
+            callback(host)

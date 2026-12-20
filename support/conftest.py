@@ -25,6 +25,7 @@ atexit.register(shutil.rmtree, _HOME, ignore_errors=True)
 #: The plugins the program is made of that only a screen loads, as their distributions publish them in the
 #: `zettcode.tui` group, sorted by name the way the loader sorts them. Each distribution's `pyproject.toml` says the same; `test_structure.py` compares.
 PROGRAM_PARTS = (
+    ("bots-ui", "zettcode.bots.tui_plugin:BotsTuiPlugin"),
     ("commands", "zettcode.commands.plugin:CommandsPlugin"),
     ("context", "zettcode.commands.context:ContextPagePlugin"),
     ("help", "zettcode.commands.help:HelpCommand"),
@@ -65,6 +66,7 @@ AGENT_PARTS = tuple(
 EXTERNAL_AGENT_PARTS = (
     ("ask-user", "zettcode.ask_user.plugin:AskUser"),
     ("bgagent", "zettcode.commands.bgagent:BackgroundAgent"),
+    ("bots", "zettcode.bots.plugin:BotsAgentPlugin"),
     ("daemon-guide", "zettcode.memory.plugin:DaemonGuide"),
     ("files", "zettcode.files.plugin:FileResources"),
     ("harness", "zettcode.jit_harness.plugin:Harness"),
@@ -176,6 +178,8 @@ _OWNER = {
     "usage": "zettcode-commands",
     "context": "zettcode-commands",
     "bgagent": "zettcode-commands",
+    "bots": "zettcode-bots",
+    "bots-ui": "zettcode-bots",
     "swarm": "zettcode-commands",
     "skills": "zettcode-skills",
     "skill-tool": "zettcode-skills",

@@ -71,6 +71,7 @@ zettcode-plugin-api = { workspace = true }
 zettcode-presenters = { workspace = true }
 zettcode-pets = { workspace = true }
 zettcode-commands = { workspace = true }
+zettcode-bots = { workspace = true }
 zettcode-skills = { workspace = true }
 zettcode-mcp = { workspace = true }
 zettcode-messaging = { workspace = true }
@@ -114,6 +115,7 @@ mypy_path = [
   "packages/zettcode-presenters/src",
   "packages/zettcode-pets/src",
   "packages/zettcode-commands/src",
+  "packages/zettcode-bots/src",
   "packages/zettcode-skills/src",
   "packages/zettcode-mcp/src",
   "packages/zettcode-messaging/src",
@@ -153,6 +155,7 @@ files = [
   "packages/zettcode-presenters/src",
   "packages/zettcode-pets/src",
   "packages/zettcode-commands/src",
+  "packages/zettcode-bots/src",
   "packages/zettcode-skills/src",
   "packages/zettcode-mcp/src",
   "packages/zettcode-messaging/src",

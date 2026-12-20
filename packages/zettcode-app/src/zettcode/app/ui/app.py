@@ -318,9 +318,6 @@ class ZettCodeApp(
                 CommandList(agent.commands),
             ]
         ).items()
-        # The plugins' commands reach the shell through the context they are run with, and the words their menus
-        # offer through this link; the shell is built enough by now that either may follow it.
-        agent.attach_host(self)
         #: The line to the other sessions, when the configuration has one; a session name it offers for ``@``
         #: comes first, so it wins over a file or plugin resource of the same name.
         self.messenger: SessionLink | None = agent.messenger
@@ -336,6 +333,9 @@ class ZettCodeApp(
             max_entries=agent.runtime.config.transcript_max_entries,
         )
         self._init_workbench()
+        # The plugins' commands reach the shell through the context they are run with, and the words their menus
+        # offer through this link; the shell and workbench are built enough by now that either may follow it.
+        agent.attach_host(self)
         if agent.runtime.config.tips:
             self._transcript.tip_deck = TipDeck(agent.plugin_tips)
         self._transcript.welcome(WELCOME)
