@@ -58,6 +58,7 @@ from zett_agent.model import ModelUsage
 
 from zettcode.engine.extensions.usage import session_usage
 from zettcode.engine.service_contracts import SessionStoreService, UsageLedgerService
+from zettcode.session_mode import MODE_GENERAL, normalize_bot_id, normalize_session_mode
 from zettcode.wire import BranchCache, SessionCache
 
 from ..dialogue.side import ORIGIN, READER, SIDE, WATCHED, is_ephemeral_side_run, is_side, is_watched_side
@@ -794,6 +795,8 @@ class SessionPersistenceMixin:
                 self_compact=self.session_self_compact(session_id),
                 permission=self.session_permission(session_id),
                 effort=self.session_effort(session_id),
+                mode=self.session_mode(session_id),
+                bot_id=self.session_bot_id(session_id),
             )
         parent: str | None = None
         if checkpoint is not None:
@@ -1114,6 +1117,61 @@ class SessionPersistenceMixin:
         if not write_session_metadata(self._metadata_file(session_id), updated):
             raise OSError(f"Could not save the permission level for session {session_id!r}")
 
+    def session_mode(self, session_id: str) -> str:
+        """Return the operating mode of one session, defaulting to ``"general"``."""
+        metadata = self._metadata(session_id)
+        return metadata.mode if metadata is not None else MODE_GENERAL
+
+    def session_bot_id(self, session_id: str) -> str | None:
+        """Return the owning Bot identity of one session, or ``None`` when unset."""
+        metadata = self._metadata(session_id)
+        return metadata.bot_id if metadata is not None else None
+
+    def set_mode(self, session_id: str, mode: str | None, *, bot_id: str | None = None) -> None:
+        """Record the operating mode and optional Bot identity for one session.
+
+        When the session does not exist on disk yet, a non-default choice (``mode != "general"`` or a
+        non-empty ``bot_id``) initializes its header and metadata file so the mode survives reopening
+        before the first turn runs. Setting a fresh nonexistent session back to default is a no-op.
+        """
+        normalized_mode = normalize_session_mode(mode)
+        normalized_bot = normalize_bot_id(bot_id)
+        metadata = self._metadata(session_id)
+        if metadata is None:
+            if normalized_mode == MODE_GENERAL and normalized_bot is None:
+                return
+            created_at = self._write_header(self.read(session_id), session_id, None, None)
+            if created_at is not None:
+                initial = SessionMetadata(
+                    session_id=session_id,
+                    created_at=created_at,
+                    updated_at=created_at,
+                    mode=normalized_mode,
+                    bot_id=normalized_bot,
+                    session_cache=SessionCache(from_start=True),
+                )
+                if not write_session_metadata(
+                    self._metadata_file(session_id),
+                    initial,
+                    update=lambda current: current.model_copy(
+                        update={"mode": normalized_mode, "bot_id": normalized_bot}
+                    ),
+                ):
+                    raise OSError(f"Could not save the session mode for session {session_id!r}")
+                return
+            metadata = self._metadata(session_id)
+            if metadata is None:
+                raise OSError(f"Could not save the session mode for session {session_id!r}")
+        if metadata.mode == normalized_mode and metadata.bot_id == normalized_bot:
+            return
+        updated = metadata.model_copy(update={"mode": normalized_mode, "bot_id": normalized_bot})
+        if not write_session_metadata(
+            self._metadata_file(session_id),
+            updated,
+            update=lambda current: current.model_copy(update={"mode": normalized_mode, "bot_id": normalized_bot}),
+        ):
+            raise OSError(f"Could not save the session mode for session {session_id!r}")
+
     async def list_sessions(
         self, *, limit: int = 100, offset: int = 0, repair: bool = True
     ) -> SessionListing[SessionInfo]:
@@ -1186,6 +1244,8 @@ class SessionPersistenceMixin:
         permission: str | None = None,
         effort: str | None = None,
         parent_session_id: str | None = None,
+        mode: str = MODE_GENERAL,
+        bot_id: str | None = None,
     ) -> SessionMetadata:
         """Write the metadata of a session that has just been created, and return it."""
         metadata = SessionMetadata(
@@ -1198,6 +1258,8 @@ class SessionPersistenceMixin:
             permission=permission,
             effort=effort,
             parent_session_id=parent_session_id,
+            mode=mode,
+            bot_id=bot_id,
             session_cache=SessionCache(from_start=True),
         )
         write_session_metadata(self._metadata_file(session_id), metadata)

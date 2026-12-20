@@ -51,6 +51,7 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.config import ZettCodeConfig
     from zettcode.mention import MentionProvider
     from zettcode.providers import Provider
+    from zettcode.session_mode import BotRole
 
     from .triggers import TriggerRegistration
 
@@ -500,6 +501,7 @@ class Loader:
         self.services[CHILD_STATE] = self.child_state
         self.plain_commands: list[object] = []
         self.triggers: list[TriggerRegistration] = []
+        self.bot_roles: list[BotRole] = []
         #: One ``(origin, why)`` per plugin that could not be loaded; the messages a front end shows are built from
         #: these, so a list can put a header on its own row.
         self.failed: list[tuple[str, str]] = []
@@ -516,6 +518,7 @@ class Loader:
         self._extension_names: set[str] = {HOST_NAME}
         self._mention_kinds: set[str] = set()
         self._trigger_names: set[str] = set()
+        self._bot_role_names: set[str] = set()
         self._provider_names: set[str] = set()
         #: The names a model is shown by, which `/model` and a session's recorded choice both depend on: the
         #: file's entries and every provided model accepted so far.
@@ -578,6 +581,9 @@ class Loader:
         trigger_clash = next((reg.name for reg in context.triggers if reg.name in self._trigger_names), None)
         if trigger_clash is not None:
             return f"trigger {trigger_clash} is already registered"
+        role_clash = next((role.name for role in context.bot_roles if role.name in self._bot_role_names), None)
+        if role_clash is not None:
+            return f"bot role {role_clash} is already registered"
         return None
 
     def merge(self, context: PluginContext) -> None:
@@ -593,6 +599,8 @@ class Loader:
         self.plain_commands.extend(context.commands.commands)
         self._trigger_names.update(reg.name for reg in context.triggers)
         self.triggers.extend(context.triggers)
+        self._bot_role_names.update(role.name for role in context.bot_roles)
+        self.bot_roles.extend(context.bot_roles)
 
     def bundle(self) -> Plugins:
         """Return everything the accepted plugins contributed."""
@@ -613,6 +621,7 @@ class Loader:
             failed=tuple(self.failed),
             required=tuple(self.required),
             triggers=tuple(self.triggers),
+            bot_roles=tuple(self.bot_roles),
             taken=tuple(self.taken),
             default_off=tuple(dict.fromkeys(self.off_by_default)),
         )

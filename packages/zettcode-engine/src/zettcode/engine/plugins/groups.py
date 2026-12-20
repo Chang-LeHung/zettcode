@@ -20,6 +20,7 @@ from zettcode.engine.service_contracts import (
     UsageLedgerService,
 )
 from zettcode.providers import ProvidedModel, Provider
+from zettcode.session_mode import BotRole
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from collections.abc import Iterable
@@ -90,6 +91,15 @@ class AgentGroups:
     def register_trigger(self, trigger: Trigger, handler: TriggerHandler) -> Trigger:
         """Register a watcher that starts work when its event happens, once per process or once per machine."""
         return self._context.register_trigger(trigger, handler)
+
+    @property
+    def bot_roles(self) -> tuple[BotRole, ...]:
+        """Return the Bot role templates registered so far, in registration order."""
+        return self._context.bot_roles
+
+    def register_bot_role(self, role: BotRole) -> BotRole:
+        """Register a reusable Bot role template (prompt and worker defaults)."""
+        return self._context.register_bot_role(role)
 
     def provide(self, name: str, service: object) -> object:
         """Make an object findable by name, for other parts of the application."""

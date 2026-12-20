@@ -28,6 +28,7 @@ from types import TracebackType
 from typing import TYPE_CHECKING, Any, Literal, TypeVar, cast
 
 from zettcode.modes import MODE_FOLLOWUP, MODE_STEER
+from zettcode.session_mode import MODE_GENERAL, BotRole
 from zettcode.wire import HARNESS_ZETTCODE, BranchCache, SessionCache
 
 from .errors import (
@@ -1889,6 +1890,12 @@ class Client:
 
         return catalog(self.config, self._agent.runtime.plugins)
 
+    @property
+    def bot_roles(self) -> tuple[BotRole, ...]:
+        """Return the Bot role templates registered by loaded plugins, in load order."""
+        self._check_open()
+        return self._agent.runtime.plugins.bot_roles
+
     def mentions(self, query: str = "", *, limit: int = 50) -> tuple[MentionInfo, ...]:
         """Return the ``@`` resources whose name matches ``query``, for a completion menu.
 
@@ -2276,22 +2283,29 @@ class Sessions:
                     item.context_window,
                     item.cache_hit_rate,
                     item.session_cache,
+                    item.mode,
+                    item.bot_id,
                 )
                 for item in stored
             ),
             legacy_limited=isinstance(stored, SessionListing) and stored.legacy_limited,
         )
 
-    def new(self) -> Session:
+    def new(self, *, mode: str = MODE_GENERAL, bot_id: str | None = None) -> Session:
         """Start an empty conversation and make it current.
+
+        Args:
+            mode: Operating mode for the new session (``"general"`` by default, ``"bot"`` for Bot sessions).
+            bot_id: Optional owning Bot identity when ``mode == "bot"``.
 
         Raises:
             SessionBusyError: A run is in progress.
+            ValueError: ``mode`` or ``bot_id`` is invalid.
         """
         client = self._client
         client._check_open()
         client._check_free()
-        session_id = client._agent.new_session()
+        session_id = client._agent.new_session(mode=mode, bot_id=bot_id)
         client._fresh.add(session_id)
         client._describe_switch()
         return client._handle(session_id)
@@ -2377,6 +2391,8 @@ class Sessions:
             records=stored.session,
             _engine=stored,
             effort=stored.effort,
+            mode=stored.mode,
+            bot_id=stored.bot_id,
         )
 
     async def latest(self) -> Session | None:

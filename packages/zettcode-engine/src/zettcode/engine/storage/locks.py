@@ -15,8 +15,11 @@ One process holds at most one session lock: the active one. Starting a new sessi
 
 from __future__ import annotations
 
+import os
 from abc import ABC, abstractmethod
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, contextmanager
+from dataclasses import dataclass
 from pathlib import Path
 
 from zettcode.filelock import SingletonLock, is_held
@@ -56,6 +59,10 @@ class SessionGuard(ABC):
     def release(self) -> None:
         """Let go of the lock this process holds, if it holds one."""
 
+    @abstractmethod
+    def temporary(self, session_id: str) -> AbstractContextManager[None]:
+        """Briefly hold an exclusive lock on another session without releasing the active one."""
+
 
 class NoLocks(SessionGuard):
     """The guard of a runtime with no store on disk: every claim succeeds, because nothing is shared."""
@@ -71,6 +78,22 @@ class NoLocks(SessionGuard):
     def release(self) -> None:
         """Hold nothing, so there is nothing to let go of."""
 
+    @contextmanager
+    def temporary(self, session_id: str) -> Iterator[None]:
+        """Grant the temporary lock; nothing is shared."""
+        del session_id
+        yield
+
+
+@dataclass
+class _TemporaryLock:
+    """State for an active :meth:`SessionLocks.temporary` hold, promotable to primary by :meth:`SessionLocks.claim`."""
+
+    lock: SingletonLock | None
+    folder: Path
+    existed: bool
+    count: int = 1
+
 
 class SessionLocks(SessionGuard):
     """The lock of the one session a process has open.
@@ -84,6 +107,7 @@ class SessionLocks(SessionGuard):
         self._directory_of = directory_of
         self._lock: SingletonLock | None = None
         self._session_id: str | None = None
+        self._temporary: dict[str, _TemporaryLock] = {}
 
     @property
     def held(self) -> str | None:
@@ -91,8 +115,11 @@ class SessionLocks(SessionGuard):
         return self._session_id if self._lock is not None and self._lock.held else None
 
     def holds(self, session_id: str) -> bool:
-        """Return whether this process holds the lock for ``session_id`` now."""
-        return self.held == session_id
+        """Return whether this process holds the lock for ``session_id`` now (primary or temporary)."""
+        if self.held == session_id:
+            return True
+        entry = self._temporary.get(session_id)
+        return entry is not None and entry.lock is not None and entry.lock.held
 
     def claim(self, session_id: str) -> bool:
         """Take the lock for a session and let go of the one held before, whichever way it goes.
@@ -103,7 +130,14 @@ class SessionLocks(SessionGuard):
         Raises:
             ValueError: ``session_id`` is not one the store could have written.
         """
-        if self.holds(session_id):
+        if self.held == session_id:
+            return True
+        entry = self._temporary.get(session_id)
+        if entry is not None and entry.lock is not None and entry.lock.held:
+            self.release()
+            self._temporary.pop(session_id, None)
+            self._lock, self._session_id = entry.lock, session_id
+            entry.lock = None
             return True
         lock = SingletonLock(self._directory_of(session_id) / LOCK_FILE)
         taken = lock.acquire()
@@ -126,6 +160,49 @@ class SessionLocks(SessionGuard):
         if not (path.parent / STORE_FILE).exists():
             _remove_if_empty(path.parent)
 
+    def _release_temporary(self, session_id: str, entry: _TemporaryLock) -> None:
+        entry.count -= 1
+        if entry.count > 0:
+            return
+        if self._temporary.get(session_id) is entry:
+            del self._temporary[session_id]
+        held_lock = entry.lock
+        entry.lock = None
+        if held_lock is None:
+            return
+        if os.name == "nt":
+            held_lock.release()
+            if not entry.existed and not (entry.folder / STORE_FILE).exists():
+                _remove_if_empty(entry.folder)
+        else:
+            try:
+                if not entry.existed and not (entry.folder / STORE_FILE).exists():
+                    _remove_if_empty(entry.folder)
+            finally:
+                held_lock.release()
+
+    @contextmanager
+    def temporary(self, session_id: str) -> Iterator[None]:
+        """Acquire a re-entrant short-lived exclusive lock on ``session_id``."""
+        if self.held == session_id:
+            yield
+            return
+        entry = self._temporary.get(session_id)
+        if entry is not None and entry.lock is not None and entry.lock.held:
+            entry.count += 1
+        else:
+            folder = self._directory_of(session_id)
+            existed = folder.exists()
+            lock = SingletonLock(folder / LOCK_FILE)
+            if not lock.acquire():
+                raise SessionLocked()
+            entry = _TemporaryLock(lock=lock, folder=folder, existed=existed)
+            self._temporary[session_id] = entry
+        try:
+            yield
+        finally:
+            self._release_temporary(session_id, entry)
+
 
 def _remove_if_empty(folder: Path) -> bool:
     """Remove a session folder that holds nothing but its lock file, and then its workspace folder if that is bare.
@@ -138,6 +215,9 @@ def _remove_if_empty(folder: Path) -> bool:
         Whether the session folder is gone.
     """
     try:
+        names = {entry.name for entry in folder.iterdir()}
+        if not names <= {LOCK_FILE}:
+            return False
         (folder / LOCK_FILE).unlink(missing_ok=True)
         folder.rmdir()
     except OSError:

@@ -106,9 +106,18 @@ class FakeRun:
 class FakeSession:
     """One conversation, with the parts of the SDK's session the endpoints touch."""
 
-    def __init__(self, name: str = "session-1", title: str | None = "A conversation") -> None:
+    def __init__(
+        self,
+        name: str = "session-1",
+        title: str | None = "A conversation",
+        *,
+        mode: str = "general",
+        bot_id: str | None = None,
+    ) -> None:
         self.id = name
         self._title = title
+        self.mode = mode
+        self.bot_id = bot_id
         self.locked = False
         self.messages: list[Message] = [Message(role="user", text="hello")]
         self.compaction: Compaction | None = None
@@ -134,6 +143,12 @@ class FakeSession:
     async def rename(self, title: str) -> str:
         self._title = title
         return title
+
+    def set_mode(self, mode: str, *, bot_id: str | None = None, remember: bool = True) -> str:
+        del remember
+        self.mode = mode
+        self.bot_id = bot_id
+        return mode
 
     async def name_it(self, *, question: str | None = None) -> str | None:
         del question
@@ -206,7 +221,7 @@ class FakeSession:
         return FakeRun([TextDelta("session-1", "resumed")], result=RunResult(text="resumed", session_id="session-1"))
 
     async def fork(self) -> FakeSession:
-        return FakeSession("session-fork", self._title)
+        return FakeSession("session-fork", self._title, mode=self.mode, bot_id=self.bot_id)
 
     async def compact(self) -> Compaction | None:
         return self.compaction
@@ -233,15 +248,18 @@ class FakeSessions:
     async def list(self, *, limit: int = 20) -> list[SessionInfo]:
         return self.stored[:limit]
 
-    def new(self) -> FakeSession:
-        self.client.session = FakeSession("session-new", None)
-        self.stored.insert(0, SessionInfo("session-new", None, WHEN, WHEN))
+    def new(self, *, mode: str = "general", bot_id: str | None = None) -> FakeSession:
+        self.client.session = FakeSession("session-new", None, mode=mode, bot_id=bot_id)
+        self.stored.insert(0, SessionInfo("session-new", None, WHEN, WHEN, mode=mode, bot_id=bot_id))
         return self.client.session
 
     async def open(self, session_id: str) -> FakeSession:
-        if not any(item.id == session_id for item in self.stored):
+        found = next((item for item in self.stored if item.id == session_id), None)
+        if found is None:
             raise SessionNotFoundError(f"No session {session_id!r} in this workspace")
-        self.client.session = FakeSession(session_id, "A conversation")
+        self.client.session = FakeSession(
+            session_id, found.title or "A conversation", mode=found.mode, bot_id=found.bot_id
+        )
         return self.client.session
 
 

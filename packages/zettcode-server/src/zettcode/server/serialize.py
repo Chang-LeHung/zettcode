@@ -275,6 +275,8 @@ def session_out(info: SessionInfo, current: str | None = None, running: bool = F
         updated_at=info.updated_at,
         current=info.id == current,
         running=running,
+        mode=info.mode,
+        bot_id=info.bot_id,
     )
 
 
@@ -285,6 +287,8 @@ def current_session_out(session: Session) -> CurrentSessionOut:
         title=session.title,
         locked=session.locked,
         usage=usage_out(session.usage),
+        mode=session.mode,
+        bot_id=session.bot_id,
     )
 
 

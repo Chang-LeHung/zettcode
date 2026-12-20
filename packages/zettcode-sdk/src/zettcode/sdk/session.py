@@ -657,6 +657,35 @@ class Session:
         """Return whether this is the conversation the next run would use without switching."""
         return self._client._agent.session_id == self.id
 
+    @property
+    def mode(self) -> str:
+        """Return the operating mode of this conversation (``"general"`` by default)."""
+        if self.current and not self.locked:
+            return self._client._agent.session_mode
+        return self._client._agent.runtime.mode_of(self.id)
+
+    @property
+    def bot_id(self) -> str | None:
+        """Return the owning Bot identity of this conversation, or ``None`` when unset."""
+        if self.current and not self.locked:
+            return self._client._agent.bot_id
+        return self._client._agent.runtime.bot_id_of(self.id)
+
+    def set_mode(self, mode: str, *, bot_id: str | None = None, remember: bool = True) -> str:
+        """Set the operating mode and optional Bot identity for this conversation.
+
+        Raises:
+            SessionLockedError: Another process holds the session lock.
+            ValueError: ``mode`` or ``bot_id`` is invalid.
+        """
+        from zettcode.engine.storage import SessionLocked
+
+        self._client._check_open()
+        try:
+            return self._client._agent.runtime.set_session_mode(self.id, mode, bot_id=bot_id, remember=remember)
+        except SessionLocked as error:
+            raise SessionLockedError(str(error)) from error
+
     # -- running --
     def prompt(
         self,

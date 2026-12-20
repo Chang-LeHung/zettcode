@@ -70,6 +70,13 @@ from zettcode.engine.service_contracts import (
     ContextPageWriter,
     ContextReportService,
 )
+from zettcode.session_mode import (
+    BOT_ID_KEY,
+    MODE_GENERAL,
+    SESSION_MODE_KEY,
+    normalize_bot_id,
+    normalize_session_mode,
+)
 from zettcode.version import __version__
 
 from .delivery import DELIVERY
@@ -416,6 +423,13 @@ class ZettCodeEngine:
     _permissions: dict[str, str | None] = field(default_factory=dict, repr=False)
     #: Each session's own reasoning level as last read or written; see :meth:`effort_choice`.
     _efforts: dict[str, str | None] = field(default_factory=dict, repr=False)
+    #: Active session operating mode (``"general"`` by default, ``"bot"`` for Bot sessions).
+    session_mode: str = MODE_GENERAL
+    #: Optional owning Bot identity for the active session.
+    bot_id: str | None = None
+    #: Each session's persisted mode / bot_id as last read or written.
+    _modes: dict[str, str] = field(default_factory=dict, repr=False)
+    _bot_ids: dict[str, str | None] = field(default_factory=dict, repr=False)
     #: Whether a level was chosen for this process rather than for a session (``--full``, a client's
     #: ``permission=``): while it is set, opening a session does not put that session's level back.
     _permission_override: bool = field(default=False, repr=False)
@@ -1177,12 +1191,22 @@ class ZettCodeEngine:
         self._refresh_models_service()
         return self.use_model(chosen)
 
-    def new_session(self) -> str:
-        """Switch future requests to a fresh session identity, and lock it."""
+    def new_session(self, *, mode: str = MODE_GENERAL, bot_id: str | None = None) -> str:
+        """Switch future requests to a fresh session identity, lock it, and apply its mode."""
+        normalized_mode = normalize_session_mode(mode)
+        normalized_bot = normalize_bot_id(bot_id)
         self.session_id = new_uuid7()
         self.session_locks.claim(self.session_id)
         self._adopt_permission()
         self.adopt_effort()
+        # Reset in-memory mode state before attempting persistence so an OSError cannot leak
+        # the previous session's mode/bot_id onto the brand-new session.
+        self._modes[self.session_id] = MODE_GENERAL
+        self._bot_ids[self.session_id] = None
+        self.session_mode = MODE_GENERAL
+        self.bot_id = None
+        if normalized_mode != MODE_GENERAL or normalized_bot is not None:
+            self.use_mode(normalized_mode, bot_id=normalized_bot)
         return self.session_id
 
     def use_session(self, session_id: str) -> None:
@@ -1193,10 +1217,93 @@ class ZettCodeEngine:
         """
         if not session_id.strip():
             raise ValueError("Session ID cannot be empty")
-        self.session_id = session_id.strip()
+        target = session_id.strip()
+        switching = target != self.session_id or self.session_locked
+        self.session_id = target
         self.session_locks.claim(self.session_id)
+        if switching:
+            self._modes.pop(self.session_id, None)
+            self._bot_ids.pop(self.session_id, None)
         self._adopt_permission()
         self.adopt_effort()
+        self._adopt_mode()
+
+    def use_mode(self, mode: str, *, bot_id: str | None = None, remember: bool = True) -> str:
+        """Set the operating mode (and optional Bot identity) for the active session."""
+        normalized_mode = normalize_session_mode(mode)
+        normalized_bot = normalize_bot_id(bot_id)
+        if self.session_locked:
+            raise SessionLocked()
+        if remember:
+            self.persistence.set_mode(self.session_id, normalized_mode, bot_id=normalized_bot)
+            self._modes[self.session_id] = normalized_mode
+            self._bot_ids[self.session_id] = normalized_bot
+        self.session_mode = normalized_mode
+        self.bot_id = normalized_bot
+        return normalized_mode
+
+    def set_session_mode(
+        self,
+        session_id: str,
+        mode: str,
+        *,
+        bot_id: str | None = None,
+        remember: bool = True,
+    ) -> str:
+        """Set the operating mode for ``session_id``, enforcing single-writer locking even off-current."""
+        if session_id == self.session_id:
+            return self.use_mode(mode, bot_id=bot_id, remember=remember)
+        normalized_mode = normalize_session_mode(mode)
+        normalized_bot = normalize_bot_id(bot_id)
+        if not remember:
+            raise ValueError("Cannot set an unremembered mode on a non-current session")
+        session_dir = self.persistence.session_dir(session_id)
+        if normalized_mode == MODE_GENERAL and normalized_bot is None and not session_dir.exists():
+            self._modes.pop(session_id, None)
+            self._bot_ids.pop(session_id, None)
+            return normalized_mode
+        with self.session_locks.temporary(session_id):
+            self.persistence.set_mode(session_id, normalized_mode, bot_id=normalized_bot)
+        self._modes.pop(session_id, None)
+        self._bot_ids.pop(session_id, None)
+        return normalized_mode
+
+    def mode_of(self, session_id: str) -> str:
+        """Return the persisted operating mode of ``session_id``, defaulting to ``"general"``."""
+        if session_id == self.session_id and not self.session_locked:
+            if session_id not in self._modes:
+                self._modes[session_id] = self.persistence.session_mode(session_id)
+            return self._modes[session_id]
+        return self.persistence.session_mode(session_id)
+
+    def bot_id_of(self, session_id: str) -> str | None:
+        """Return the persisted Bot identity of ``session_id``, or ``None`` when unset."""
+        if session_id == self.session_id and not self.session_locked:
+            if session_id not in self._bot_ids:
+                self._bot_ids[session_id] = self.persistence.session_bot_id(session_id)
+            return self._bot_ids[session_id]
+        return self.persistence.session_bot_id(session_id)
+
+    def _adopt_mode(self) -> None:
+        """Restore the active session's mode and Bot identity from metadata."""
+        self.session_mode = self.mode_of(self.session_id)
+        self.bot_id = self.bot_id_of(self.session_id)
+
+    def run_metadata(self, session_id: str | None = None) -> dict[str, str]:
+        """Return the ``AgentRunContext.metadata`` payload for one request.
+
+        Always includes ``"mode"`` (default ``"general"``), plus ``"bot_id"`` when the session belongs
+        to a Bot, so every plugin hook can dynamically inspect the operating mode.
+        """
+        target = self.session_id if session_id is None else session_id
+        if target == self.session_id and not self.session_locked:
+            mode, bot = self.session_mode, self.bot_id
+        else:
+            mode, bot = self.mode_of(target), self.bot_id_of(target)
+        data: dict[str, str] = {SESSION_MODE_KEY: mode}
+        if bot is not None:
+            data[BOT_ID_KEY] = bot
+        return data
 
     @property
     def session_locked(self) -> bool:
@@ -1212,8 +1319,11 @@ class ZettCodeEngine:
             # reread the stored levels now that their writes are ours to see and report.
             self._permissions.pop(self.session_id, None)
             self._efforts.pop(self.session_id, None)
+            self._modes.pop(self.session_id, None)
+            self._bot_ids.pop(self.session_id, None)
             self._adopt_permission()
             self.adopt_effort()
+            self._adopt_mode()
         return claimed
 
     async def aclose(self) -> None:
