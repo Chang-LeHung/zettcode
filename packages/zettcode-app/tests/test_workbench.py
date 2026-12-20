@@ -308,6 +308,41 @@ def test_workspace_tie_break_uses_recency_then_added_at_and_cold_fallback(tmp_pa
     assert wb.ordered_workspaces().index(new_added) < wb.ordered_workspaces().index(cold)
 
 
+def test_mixed_size_exact_ties_do_not_flip_with_the_clock(tmp_path: Path):
+    now = 10_000_000.0
+    day = 86_400.0
+    kib = 1024
+    mib = 1024 * 1024
+    repo_a = (tmp_path / "a").resolve()
+    repo_b = (tmp_path / "b").resolve()
+    wb = WorkbenchState(repo_a, now=now - 10.0 * day, clock=lambda: now)
+    wb.workspaces[repo_a].added_at = now - 10.0 * day
+    wb.ensure_workspace(repo_b, added_at=now - 5.0 * day)
+
+    def add(key: str, repo: Path, *, age_days: float, size: int) -> None:
+        wb.add_session(
+            TuiSessionState(
+                key,
+                repo,
+                session_id=key,
+                status="unloaded",
+                last_activity_at=now - age_days * day,
+                conversation_bytes=size,
+            )
+        )
+
+    # A = 1 * 1 + 1.5 * 0.5 = 1.75; B = (1 + 2.5) * 0.5 = 1.75.
+    add("a-small", repo_a, age_days=0.0, size=30 * kib)
+    add("a-medium", repo_a, age_days=2.0, size=100 * kib)
+    add("b-small", repo_b, age_days=2.0, size=30 * kib)
+    add("b-max", repo_b, age_days=2.0, size=4 * mib)
+    for offset in (0.0, 60.0, 1234.0):
+        moment = now + offset
+        assert wb.workspace_score(repo_a, now=moment) == pytest.approx(wb.workspace_score(repo_b, now=moment))
+        order = wb.ordered_workspaces(now=moment)
+        assert order.index(repo_a) < order.index(repo_b)
+
+
 def test_cold_workspaces_keep_last_used_order_added_priority_and_clock_stability(tmp_path: Path):
     now = 10_000_000.0
     day = 86_400.0

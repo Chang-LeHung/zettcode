@@ -6,6 +6,7 @@ import contextlib
 import json
 import math
 import os
+import stat
 import tempfile
 import time
 from collections.abc import Callable, Iterable
@@ -311,24 +312,33 @@ def workspace_sort_key(
     sessions: list[TuiSessionState],
     *,
     now: float | None = None,
+    reference: float | None = None,
 ) -> tuple[int, float, float, float, str]:
     """Return the deterministic sort key for a workspace.
 
     Order: pinned first, then higher decayed activity score, then an ordering timestamp, then
-    newer ``added_at``, then canonical path. A workspace with a positive score orders by its
-    newest eligible session activity (clamped to ``now``). A cold workspace (score 0) orders by
-    the newer of ``added_at`` and its newest eligible activity of any age, so fully cold
-    workspaces keep last-used order while a newly added empty workspace still leads older cold
-    history.
+    newer ``added_at``, then canonical path. Positive-score workspaces compare at ``reference``
+    when supplied (a shared anchor frozen for the activity set, so advancing the clock cannot
+    reorder mathematical ties); the actual score at ``now`` still decides whether a workspace is
+    cold. A workspace with a positive score orders by its newest eligible session activity
+    (clamped to ``now``). A cold workspace (score 0) orders by the newer of ``added_at`` and its
+    newest eligible activity of any age, so fully cold workspaces keep last-used order while a
+    newly added empty workspace still leads older cold history.
     """
     current = _activity_now(now)
-    score = workspace_activity_score(sessions, now=current)
+    actual_score = workspace_activity_score(sessions, now=current)
+    if actual_score <= 0:
+        score = 0.0
+    elif reference is None:
+        score = actual_score
+    else:
+        score = workspace_activity_score(sessions, now=min(_activity_now(reference), current))
     added = workspace.added_at if math.isfinite(workspace.added_at) else 0.0
     latest = max(
         (min(session.last_activity_at, current) for session in sessions if _is_scored_session(session)),
         default=0.0,
     )
-    order_at = latest if score > 0 else max(added, latest)
+    order_at = latest if actual_score > 0 else max(added, latest)
     return (
         0 if workspace.pinned else 1,
         -score,
@@ -572,9 +582,24 @@ class WorkbenchState:
     def ordered_workspaces(self, *, now: float | None = None) -> list[Path]:
         """Return workspaces sorted by pinned + activity score + recency, holding an anchored row in place."""
         moment = self._clock() if now is None else now
+        current = _activity_now(moment)
+        reference = max(
+            (
+                min(session.last_activity_at, current)
+                for path in self.workspaces
+                for session in self.sessions_in(path)
+                if _is_scored_session(session)
+            ),
+            default=current,
+        )
         live = sorted(
             self.workspaces.keys(),
-            key=lambda path: workspace_sort_key(self.workspaces[path], self.sessions_in(path), now=moment),
+            key=lambda path: workspace_sort_key(
+                self.workspaces[path],
+                self.sessions_in(path),
+                now=current,
+                reference=reference,
+            ),
         )
         anchor = self._active_anchor()
         if anchor is None:
@@ -900,26 +925,36 @@ def native_session_disk_state(
     *,
     store: Path = DEFAULT_STORE,
 ) -> tuple[int, float] | None:
-    """Return ``(conversation_bytes, updated_at)`` for a stored native session, or None when unreadable."""
+    """Return best-effort ``(conversation_bytes, updated_at)`` for a native session, or None when unreadable.
+
+    One stat reads both size and file mtime, metadata comes from the bounded indexed reader, and a
+    missing, oversized or unusable saved timestamp falls back to the file mtime rather than failing
+    the caller.
+    """
     from zettcode.engine.storage.layout import find_workspace
-    from zettcode.engine.storage.metadata import SESSION_METADATA_FILE, effective_updated_at, read_session_metadata
+    from zettcode.engine.storage.metadata import read_indexed_metadata
     from zettcode.engine.storage.records import SAFE_SESSION_ID, STORE_FILE
 
     if not SAFE_SESSION_ID.match(session_id) or ".." in session_id:
         return None
     try:
         folder = find_workspace(store, workspace)
+        data_stat = (folder / session_id / STORE_FILE).stat()
     except OSError:
         return None
-    data_path = folder / session_id / STORE_FILE
-    size = _file_size(data_path)
-    if size is None:
+    if not stat.S_ISREG(data_stat.st_mode):
         return None
-    metadata = read_session_metadata(folder / session_id / SESSION_METADATA_FILE, session_id)
-    updated_at = (
-        effective_updated_at(metadata, data_path).timestamp() if metadata is not None else _folder_mtime(data_path)
-    )
-    return size, updated_at
+    updated_at = data_stat.st_mtime
+    indexed = read_indexed_metadata(folder / session_id, session_id)
+    if indexed is not None:
+        saved = indexed[0].updated_at
+        try:
+            usable = saved.utcoffset() is not None
+            if usable:
+                updated_at = max(saved.timestamp(), data_stat.st_mtime)
+        except (TypeError, ValueError, OSError, OverflowError):
+            updated_at = data_stat.st_mtime
+    return data_stat.st_size, updated_at
 
 
 def external_session_has_messages(workspace: Path | str, session_id: str, *, registry_root: Path | None = None) -> bool:
@@ -990,13 +1025,12 @@ def external_session_disk_state(
 
             registry_root = Registry().root
         folder = find_workspace(registry_root / "external-history", workspace)
+        events_stat = (folder / session_id / "events.jsonl").stat()
     except OSError:
         return None
-    events_path = folder / session_id / "events.jsonl"
-    size = _file_size(events_path)
-    if size is None:
+    if not stat.S_ISREG(events_stat.st_mode):
         return None
-    return size, _folder_mtime(events_path)
+    return events_stat.st_size, events_stat.st_mtime
 
 
 def _daemon_session_ids(registry_root: Path | None) -> tuple[Any, set[str]]:

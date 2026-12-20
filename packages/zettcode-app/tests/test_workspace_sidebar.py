@@ -5361,12 +5361,26 @@ async def test_primary_session_seeds_bytes_from_disk_preserves_on_same_key_rebui
     assert primary is not None and primary.workspace == ws
     assert primary.conversation_bytes == seeded_size
 
-    # A same-key rebuild keeps the known sample without statting again.
-    monkeypatch.setattr("zettcode.app.agent.workbench.native_session_bytes", lambda *args, **kwargs: 999)
+    # A same-key rebuild keeps the known sample without probing disk state again.
+    probes: list[str] = []
+
+    def forbidden_probe(*args: object, **kwargs: object) -> tuple[int, float] | None:
+        del args, kwargs
+        probes.append("disk_state")
+        raise AssertionError("same-key rebuild must not probe the conversation file")
+
+    def forbidden_bytes(*args: object, **kwargs: object) -> int | None:
+        del args, kwargs
+        probes.append("bytes")
+        raise AssertionError("same-key rebuild must not probe conversation bytes")
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.native_session_disk_state", forbidden_probe)
+    monkeypatch.setattr("zettcode.app.agent.workbench.native_session_bytes", forbidden_bytes)
     app._sync_primary_workbench()
     rebuilt = app._primary_session_state()
     assert rebuilt is not None and rebuilt is not primary
     assert rebuilt.conversation_bytes == seeded_size
+    assert probes == []
 
     # A foreground turn settlement refreshes the sample; an idle busy transition does not.
     calls: list[str] = []
@@ -5428,6 +5442,7 @@ async def test_restored_primary_uses_saved_activity_and_large_old_log_does_not_o
     old_dt = datetime.fromtimestamp(old_time, tz=timezone.utc)
     assert write_session_metadata(meta_path, metadata.model_copy(update={"created_at": old_dt, "updated_at": old_dt}))
     os.utime(data_path, (old_time, old_time))
+    app.transcript.user_message("earlier conversation")
     monkeypatch.setattr("zettcode.app.ui.workbench_mixin.time", lambda: fixed_now)
 
     app.app.resize(120, 30)
@@ -5437,6 +5452,7 @@ async def test_restored_primary_uses_saved_activity_and_large_old_log_does_not_o
     assert primary.conversation_bytes == data_path.stat().st_size
     assert primary.last_activity_at == pytest.approx(old_time, abs=1.0)
     assert primary.activity_estimated is False and primary.turn_started_at is None
+    assert wb.workspace_score(primary.workspace, now=primary.last_activity_at) == pytest.approx(2.5)
 
     recent = (tmp_path / "recent").resolve()
     wb.ensure_workspace(recent, added_at=fixed_now)
@@ -5453,6 +5469,49 @@ async def test_restored_primary_uses_saved_activity_and_large_old_log_does_not_o
     assert wb.workspace_score(primary.workspace, now=fixed_now) == 0.0
     order = wb.ordered_workspaces(now=fixed_now)
     assert order.index(recent) < order.index(primary.workspace)
+    await app._stop_workbench()
+
+
+async def test_sidebar_opens_with_timezone_naive_saved_metadata(tmp_path: Path, monkeypatch):
+    import os
+    from datetime import datetime
+
+    import pytest
+    from zett_agent.messages import UserMessage
+
+    from zettcode.engine.storage.metadata import SESSION_METADATA_FILE, read_session_metadata, write_session_metadata
+    from zettcode.engine.storage.store import SessionStore
+
+    store = tmp_path / "store"
+    ws = (tmp_path / "ws").resolve()
+    ws.mkdir()
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.agent.runtime.config.workspace = ws
+    app.client.workspace = ws
+    monkeypatch.setattr(app, "_workbench_store", lambda: store)
+    sid = app.client.session.id
+    session_store = SessionStore(store, ws)
+    await session_store.append(sid, "r1", UserMessage(content="hi"))
+    data_path = session_store.session_path(sid)
+    meta_path = session_store.session_dir(sid) / SESSION_METADATA_FILE
+    metadata = read_session_metadata(meta_path, sid)
+    assert metadata is not None
+    assert write_session_metadata(
+        meta_path, metadata.model_copy(update={"updated_at": datetime(2023, 11, 1, 12, 0, 0)})
+    )
+    file_time = 1_699_000_000.0
+    os.utime(data_path, (file_time, file_time))
+
+    app.app.resize(120, 30)
+    app.app.dispatch(KeyEvent(key="ctrl_backslash"))
+    assert app._sidebar_visible is True
+    _canvas_text(app)
+    primary = app._primary_session_state()
+    assert primary is not None
+    assert primary.conversation_bytes == data_path.stat().st_size
+    assert primary.last_activity_at == pytest.approx(file_time, abs=1.0)
     await app._stop_workbench()
 
 
