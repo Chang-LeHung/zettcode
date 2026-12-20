@@ -80,7 +80,7 @@ class MessagingMixin(ShellState):
         backend = external_backends().get(session.harness)
         if backend is None or not backend.descriptor.capabilities.foreground_broker:
             return None
-        if session.harness == "codex" and not session.can_bind_broker_tools(allow_unbound=allow_unbound):
+        if not session.can_bind_broker_tools(allow_unbound=allow_unbound):
             return None
         return session
 

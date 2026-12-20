@@ -137,3 +137,53 @@ async def test_claude_paints_deltas_before_commit_and_replays_only_committed_blo
     app._leave_foreground()
     app.restore_foreground(session)
     assert rows() == expected
+
+
+async def test_ctrl_c_interrupts_a_claude_foreground_turn_and_keeps_the_conversation(tmp_path, monkeypatch):
+    received, interrupted = asyncio.Event(), asyncio.Event()
+
+    class Wire:
+        def __init__(self, *, options):
+            self.session_id = options.session_id
+
+        async def connect(self):
+            pass
+
+        async def disconnect(self):
+            pass
+
+        async def query(self, prompt):
+            async for _frame in prompt:
+                pass
+
+        async def receive_messages(self):
+            received.set()
+            await interrupted.wait()
+            yield ResultMessage(
+                "error_during_execution", 1, 1, True, 1, self.session_id, terminal_reason="aborted_streaming"
+            )
+
+        async def interrupt(self):
+            interrupted.set()
+
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    monkeypatch.setattr(harness_claude, "ClaudeSDKClient", Wire)
+    descriptor = harness_claude.CLAUDE_CODE
+    backend = ExternalBackend(descriptor, harness_claude.ClaudeHarness)
+    monkeypatch.setattr(external_session, "external_backends", lambda: {descriptor.id: backend})
+    app = build_app()
+    app.agent.runtime.config.workspace = tmp_path
+    draw = _harness(app)
+    app._foreground_choice = ForegroundChoice(descriptor.id, descriptor.title, "sonnet", "Sonnet")
+
+    assert app.submit("first prompt")
+    await asyncio.wait_for(received.wait(), 2)
+    draw.press("ctrl_c")
+    await asyncio.wait_for(app.task, 2)
+
+    assert interrupted.is_set(), "Ctrl-C asks Claude Code to interrupt instead of cancelling the stream"
+    session = app.foreground_session
+    assert session is not None
+    assert [event.kind for event in session.history().events] == ["user", "end"]
+    assert session.history().events[-1].payload["interrupted"] is True
+    assert app._foreground_choice is not None and app._foreground_choice.harness == descriptor.id

@@ -104,6 +104,7 @@ def _descriptor_matches(descriptor: HarnessDescriptor, name: str) -> bool:
     if (
         not isinstance(descriptor.title, str)
         or not descriptor.title.strip()
+        or _has_control(descriptor.title)
         or not isinstance(capabilities, Capabilities)
         or type(capabilities.resume) is not bool
         or type(capabilities.select_model) is not bool
@@ -126,6 +127,8 @@ def _descriptor_matches(descriptor: HarnessDescriptor, name: str) -> bool:
                 capabilities.foreground_workspace_write,
                 capabilities.foreground_plan,
                 capabilities.foreground_broker,
+                capabilities.foreground_resume_tools,
+                capabilities.foreground_preview,
             )
         )
         or (capabilities.interrupt_timeout is not None and not _positive_timeout(capabilities.interrupt_timeout))

@@ -5,6 +5,7 @@ session is, with ``send_message``, using its session id. What is here is the lif
 
     zettcode daemon list
     zettcode daemon tree [--all] [--json] [--current SESSION]
+    zettcode daemon model [--harness HARNESS] [-w DIR] [--json]
     zettcode daemon spawn
     zettcode daemon update <session-id>
     zettcode daemon prompt <session-id> TEXT...
@@ -84,9 +85,17 @@ def _build_parser(
         "model",
         help="show the models a daemon can run on, and which one it would pick",
         description=(
-            "Show every model the configuration lists, as `spawn --model` takes them: the first is what a daemon "
-            "runs on when no model is given."
+            "Show the models ZettCode offers — the configuration's entries, then the models installed plugins "
+            "provide — as `spawn --model` takes them: the first is what a ZettCode daemon runs on when no model "
+            "is given. With --harness, show the models an installed external harness advertises instead; omitting "
+            "--model then uses that harness's own default."
         ),
+    )
+    models.add_argument(
+        "--harness",
+        default="zettcode",
+        metavar="HARNESS",
+        help="the harness whose models to list (default: zettcode; installed external harnesses listed on error)",
     )
     models.add_argument(
         "-w",
@@ -94,7 +103,10 @@ def _build_parser(
         metavar="DIR",
         type=Path,
         default=Path.cwd(),
-        help="directory whose configuration is read (default: the current directory)",
+        help=(
+            "workspace an external harness's model probe uses (default: the current directory); ZettCode's own "
+            "models come from the user configuration and installed plugins"
+        ),
     )
     models.add_argument("--json", action="store_true", help="print the models as JSON, for a program to read")
 
@@ -249,13 +261,19 @@ def _build_parser(
         "--model",
         metavar="NAME",
         default=None,
-        help="the model it runs from the next turn on (a running daemon; the conversation is kept)",
+        help=(
+            "the model it runs from the next turn on (a running ZettCode daemon; the conversation is kept; "
+            "external harnesses change model by stop and spawn --resume)"
+        ),
     )
     update.add_argument(
         "--effort",
         metavar="LEVEL",
         default=None,
-        help="the reasoning level it runs from the next turn on (a running daemon)",
+        help=(
+            "the reasoning level it runs from the next turn on (a running ZettCode daemon; external harnesses "
+            "change it, where supported, by stop and spawn --resume)"
+        ),
     )
     update.add_argument(
         "--permission",
@@ -339,7 +357,7 @@ def daemon_program(argv: Sequence[str] | None = None) -> int:
     if args.command == "tree":
         return _tree(args.all, args.json, args.current)
     if args.command == "model":
-        return _models(args.workspace, args.json)
+        return _models(args.workspace, args.harness, args.json)
     if args.command == "spawn":
         plugin_values: dict[str, dict[str, object]] = {}
         saved_state = None
@@ -538,7 +556,9 @@ def _spawn(args: argparse.Namespace, harness: str, plugin_arguments: dict[str, d
             model=args.model,
             # Nobody named a level: the middle of what this model takes, so the daemon reasons as much as the
             # provider is willing to by default instead of the model's own (often the cheapest) setting.
-            effort=(args.effort or default_effort(args.model) or None) if harness == "zettcode" else args.effort,
+            effort=(args.effort or default_effort(args.model, workspace=args.workspace) or None)
+            if harness == "zettcode"
+            else args.effort,
             resume=args.resume,
             harness=args.harness,
             name=args.name,
@@ -583,22 +603,29 @@ def _spawn(args: argparse.Namespace, harness: str, plugin_arguments: dict[str, d
     return EXIT_OK
 
 
-def _models(workspace: Path, as_json: bool) -> int:
-    """Print the models `spawn --model` can name, marking the one a daemon would run on by default.
+def _models(workspace: Path, harness: str, as_json: bool) -> int:
+    """Print the models `spawn --model` can name for `harness`, marking the default where there is one.
 
-    Read with the SDK's file reader, so no client is built and no session is touched: the names are the ones
-    `spawn --model` matches, which is what the reader needs to choose.
+    ZettCode's own models are read without building a client or touching a session: the names are the ones
+    `spawn --model` matches, including models installed plugins provide. An external harness's catalog is
+    discovered for ``workspace`` without opening a conversation.
     """
-    from zettcode.sdk.models import list_models
+    if harness != "zettcode":
+        return _external_models(workspace, harness, as_json)
+    from zettcode.paths import config_path
+    from zettcode.sdk.models import available_models
 
+    failures: list[str] = []
     try:
-        found = list_models()
+        found = available_models(workspace, failures=failures)
     except ValueError as error:
         sys.stderr.write(f"zettcode daemon: {error}\n")
         return EXIT_FAILED
+    for failure in failures:
+        sys.stderr.write(f"zettcode daemon: plugin: {failure}\n")
     if not found:
         sys.stderr.write(
-            f"zettcode daemon: no models configured for {workspace}; add one with /config, or in the file\n"
+            f"zettcode daemon: no models configured in {config_path()}; add one with /config, or in that file\n"
         )
         return EXIT_FAILED
     if as_json:
@@ -613,6 +640,8 @@ def _models(workspace: Path, as_json: bool) -> int:
                         "multimodal": model.multimodal,
                         "api": model.api,
                         "efforts": list(model.efforts),
+                        "provider": model.provider,
+                        "token_env": model.token_env,
                     }
                     for index, model in enumerate(found)
                 ],
@@ -620,12 +649,16 @@ def _models(workspace: Path, as_json: bool) -> int:
             )
         )
         return EXIT_OK
-    rows: list[tuple[str, ...]] = [("NAME", "MODEL", "API", "IMAGES", "CONTEXT", "EFFORTS")]
+    rows: list[tuple[str, ...]] = [("NAME", "MODEL", "SOURCE", "API", "IMAGES", "CONTEXT", "EFFORTS")]
     for index, model in enumerate(found):
+        source = "file" if model.provider is None else f"plugin {model.provider}"
+        if model.token_env is not None:
+            source += f" · needs ${model.token_env}"
         rows.append(
             (
                 model.name + (" (default)" if index == 0 else ""),
                 model.model,
+                source,
                 model.api,
                 "yes" if model.multimodal else "no",
                 f"{model.context_window:,}",
@@ -635,6 +668,60 @@ def _models(workspace: Path, as_json: bool) -> int:
     for line in table(rows):
         print(line)
     print("\nPick one with: zettcode daemon spawn --model <name>")
+    return EXIT_OK
+
+
+def _external_models(workspace: Path, harness: str, as_json: bool) -> int:
+    """Print the models an installed external harness advertises for ``workspace``."""
+    import asyncio
+
+    from zettcode.sdk.harnesses import external_backends
+
+    backends = external_backends()
+    backend = backends.get(harness)
+    if backend is None:
+        available = ", ".join(("zettcode", *backends)) or "zettcode"
+        sys.stderr.write(f"zettcode daemon: no harness called {harness!r}; installed: {available}\n")
+        return EXIT_FAILED
+    resolved = workspace.expanduser().resolve()
+    if not resolved.is_dir():
+        sys.stderr.write(f"zettcode daemon: {resolved} is not a directory, so {backend.title} has nowhere to look\n")
+        return EXIT_FAILED
+    try:
+        found, fallback = asyncio.run(backend.discover_models(resolved))
+    except Exception as error:  # noqa: BLE001 - a broken adapter must not take the command down
+        sys.stderr.write(f"zettcode daemon: could not read {backend.title}'s model catalog: {error}\n")
+        return EXIT_FAILED
+    if not found:
+        reason = "the live catalog could not be read" if fallback else "it advertises no models"
+        sys.stderr.write(
+            f"zettcode daemon: {backend.title} lists no models for {resolved}: {reason}; pass --model a model ID it "
+            "accepts, or check that its CLI is installed and signed in\n"
+        )
+        return EXIT_FAILED
+    if fallback:
+        sys.stderr.write(
+            f"zettcode daemon: live model discovery for {backend.title} failed; showing its static catalog\n"
+        )
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "harness": backend.descriptor.id,
+                    "title": backend.title,
+                    "fallback": fallback,
+                    "models": [{"id": model.id, "label": model.label} for model in found],
+                },
+                indent=2,
+            )
+        )
+        return EXIT_OK
+    rows: list[tuple[str, ...]] = [("ID", "LABEL")]
+    rows.extend((model.id, model.label) for model in found)
+    for line in table(rows):
+        print(line)
+    print(f"\nPick one with: zettcode daemon spawn --harness {backend.descriptor.id} --model <id>")
+    print(f"Or omit --model to use {backend.title}'s default")
     return EXIT_OK
 
 

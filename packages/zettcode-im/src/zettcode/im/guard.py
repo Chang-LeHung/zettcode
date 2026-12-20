@@ -123,10 +123,13 @@ class DaemonGuard:
         """Start a daemon, resuming ``session`` when there is one, and return its session id."""
         from zettcode.sdk.daemons import default_effort, spawn_daemon
 
+        effort = self.effort
+        if not effort:
+            effort = await asyncio.to_thread(default_effort, self.model, workspace=self.workspace) or None
         info = await spawn_daemon(
             Path(self.workspace),
             model=self.model,
-            effort=self.effort or default_effort(self.model) or None,
+            effort=effort,
             resume=session,
             name=self.name,
             permission=self.permission,

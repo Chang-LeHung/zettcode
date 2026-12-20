@@ -55,7 +55,6 @@ from zettcode.tui.widgets import Rule
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.sdk.client import Client
 from zettcode.app.errors import COMMAND_ERRORS
-from zettcode.daemon import HARNESS_AGY as AGY
 from zettcode.daemon.external_usage import ExternalUsage
 from zettcode.error_text import describe_error
 from zettcode.harness import HarnessCommand, HarnessInputCatalog, HarnessUnavailable
@@ -92,7 +91,6 @@ from zettcode.sdk.events import (
 from zettcode.sdk.harnesses import external_backends, sanitize_commands
 from zettcode.sdk.relay import incoming_of
 from zettcode.sdk.types import CacheMode, Usage
-from zettcode.wire import HARNESS_CLAUDE_CODE
 from zettcode.wording import UNTITLED_SESSION
 
 if TYPE_CHECKING:
@@ -1252,8 +1250,11 @@ class ZettCodeApp(
         if not self._harness_draft:
             return
         task = self._foreground_catalog_task
-        if task is not None and not (task.done() and retry and self._foreground_catalog_fallback):
-            return
+        if task is not None:
+            if not task.done():
+                return
+            if not task.cancelled() and not (retry and self._foreground_catalog_fallback):
+                return
         if not any(backend.model_discovery for backend in external_backends().values()):
             return
         try:
@@ -1327,7 +1328,7 @@ class ZettCodeApp(
         prefix, separator, _ = argument.partition(":")
         return bool(separator and prefix in external_backends())
 
-    def _harness_model(self, argument: str) -> CommandResult | None:
+    async def _harness_model(self, argument: str) -> CommandResult | None:
         """Handle external model selection; leave native-only behavior to the registered command."""
         current = self._foreground_choice
         bound = current is not None and not self._harness_draft
@@ -1335,6 +1336,26 @@ class ZettCodeApp(
             self._start_model_discovery(retry=True)
         elif self._external_model_argument(argument):
             self._start_model_discovery()
+        if (
+            argument
+            and self._harness_draft
+            and self._external_model_argument(argument)
+            and not any(choice.argument == argument for choice in self._external_model_choices())
+        ):
+            # A dynamic catalog (Codex, AGY) may still be probing: a qualified ID given directly
+            # must wait for that probe instead of being rejected as unknown.
+            task = self._foreground_catalog_task
+            if task is None and any(backend.model_discovery for backend in external_backends().values()):
+                self._start_model_discovery()
+                task = self._foreground_catalog_task
+            if task is not None:
+                try:
+                    # The probe belongs to the shell, not to this one command: Ctrl-C cancels the
+                    # command and must leave the catalog probe running for the next open.
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    if not task.cancelled():
+                        raise
         choices = self._external_model_choices()
         if argument:
             if current is not None and not self._harness_draft:
@@ -1673,7 +1694,7 @@ class ZettCodeApp(
         target_transcript = self.transcript
         origin_key = self._workbench.active_session_key if self._workbench is not None else None
         try:
-            result = self._harness_model(argument) if command.name == "/model" else None
+            result = await self._harness_model(argument) if command.name == "/model" else None
             if result is None:
                 result = await command.handler(CommandContext(argument=argument, ui=self, host=self, draft=draft))
             if result.run is not None:
@@ -1913,8 +1934,7 @@ class ZettCodeApp(
             (ForegroundStop() if live_review else asyncio.Event())
             if backend is not None
             and (
-                choice.harness == AGY
-                or backend.descriptor.capabilities.foreground_interrupt
+                backend.descriptor.capabilities.foreground_interrupt
                 or backend.descriptor.capabilities.daemon_read_only
                 or (
                     backend.descriptor.capabilities.foreground_broker
@@ -2046,7 +2066,10 @@ class ZettCodeApp(
                     choice.title, request, is_current=is_current, codex=choice.harness == "codex"
                 )
 
-            present_preview = on_preview if choice.harness == HARNESS_CLAUDE_CODE else None
+            backend = external_backends().get(choice.harness)
+            present_preview = (
+                on_preview if backend is not None and backend.descriptor.capabilities.foreground_preview else None
+            )
             stop = self._foreground_stop
             if isinstance(stop, ForegroundStop) and self.app.presenting:
                 detach = self.app.on_presentation_end(stop.revoke)
@@ -2604,7 +2627,7 @@ class ZettCodeApp(
                     if name == "/effort" and self._foreground_choice is not None:
                         result = await self._harness_effort(argument)
                     else:
-                        result = self._harness_model(argument) if name == "/model" else None
+                        result = await self._harness_model(argument) if name == "/model" else None
                         if result is None:
                             host: Any = _PrimaryTranscriptHost(self, target_transcript)
                             result = await command.handler(

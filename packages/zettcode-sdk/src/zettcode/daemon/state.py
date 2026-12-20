@@ -29,9 +29,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Literal
 
 from zettcode.filelock import SingletonLock
-from zettcode.wire import HARNESS_CLAUDE_CODE, HARNESS_ZETTCODE, BranchCache, SessionCache, cache_hit_fraction
+from zettcode.wire import HARNESS_ZETTCODE, BranchCache, SessionCache, cache_hit_fraction
 
-from . import COLLABORATION_MODES, HARNESS_AGY, PERMISSIONS
+from . import COLLABORATION_MODES, PERMISSIONS
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from collections.abc import Callable, Iterator
@@ -278,11 +278,9 @@ class State:
             levels = (
                 PERMISSIONS
                 if state.harness == HARNESS_ZETTCODE
-                else ("deny", "safe", "full", "read-only", "workspace-write")
+                else ("deny", "safe", "full", "auto", "read-only", "workspace-write")
             )
-            if state.permission not in (None, *levels) and not (
-                state.harness in (HARNESS_CLAUDE_CODE, HARNESS_AGY) and state.permission == "auto"
-            ):
+            if state.permission not in (None, *levels):
                 return None
             if type(state.keep) is not bool or type(state.remove) is not bool:
                 return None

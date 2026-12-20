@@ -248,6 +248,7 @@ def test_the_harness_is_left_to_the_configuration_unless_a_flag_names_it():
 async def test_a_server_with_no_harness_flag_does_not_override_the_configuration(tmp_path: Path, monkeypatch):
     """The SDK takes a missing keyword as "what the configuration says"; a keyword it is given as a value."""
     import zettcode.sdk
+    import zettcode.sdk.models
 
     seen: list[dict[str, object]] = []
 
@@ -256,7 +257,11 @@ async def test_a_server_with_no_harness_flag_does_not_override_the_configuration
             seen.append(kwargs)
 
     monkeypatch.setattr(zettcode.sdk, "Client", Recorder)
-    monkeypatch.setattr(zettcode.sdk, "list_models", lambda path: [types.SimpleNamespace(name="gpt", model="gpt")])
+    monkeypatch.setattr(
+        zettcode.sdk.models,
+        "available_models",
+        lambda workspace, *, path=None, failures=None: [types.SimpleNamespace(name="gpt", model="gpt")],
+    )
     from zettcode.server.runner import Runner
 
     runner = Runner(settings_from(["-w", str(tmp_path)]))

@@ -17,7 +17,7 @@ from zettcode.modes import MODE_FOLLOWUP
 from zettcode.sdk import daemons as sdk_daemons
 from zettcode.sdk.client import Client
 from zettcode.sdk.errors import ConfigurationError, SendError, SessionLockedError, SessionNotFoundError, ZettCodeError
-from zettcode.sdk.models import add_model, list_models, remove_model, update_model
+from zettcode.sdk.models import add_model, available_models, remove_model, update_model
 from zettcode.sdk.types import (
     DaemonInfo,
     Delivered,
@@ -370,7 +370,8 @@ class SdkBackend(Backend):
 
     # -- daemons ----------------------------------------------------------------------------------
     def models(self) -> list[ModelInfo]:
-        return list(list_models())
+        workspace = getattr(self, "workspace", None)
+        return list(available_models(workspace if workspace is not None else Path.cwd()))
 
     def add_model(self, entry: dict[str, object]) -> list[ModelInfo]:
         return list(add_model(entry))

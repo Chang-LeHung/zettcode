@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import IO, TYPE_CHECKING, Literal, NoReturn
 
 from zettcode.sdk.harnesses import external_backends, external_harness_title, harness_ids
-from zettcode.wire import HARNESS_CLAUDE_CODE, HARNESS_ZETTCODE
+from zettcode.wire import HARNESS_ZETTCODE
 
 from . import CHILD_STATE_ENV, COLLABORATION_MODES, HARNESS_AGY, PERMISSIONS, PLUGIN_ARGS_ENV, SPAWN_PERMISSIONS
 from .state import START_SECONDS, Record, Registry, State, TitleUpdate, pid_runs
@@ -678,24 +678,37 @@ class Daemons:
         if state.harness != HARNESS_ZETTCODE:
             harness_title = external_harness_title(state.harness)
             if model is not None or effort is not None:
-                raise UpdateFailed(f"{harness_title} daemons do not support --model or --effort updates")
+                raise UpdateFailed(
+                    f"{harness_title} daemons do not support --model or --effort updates; stop it and spawn "
+                    "--resume with the new setting"
+                )
             if permission is not None and permission != state.permission:
-                if state.harness == HARNESS_AGY:
-                    raise UpdateFailed(f"{harness_title} daemons only support --permission auto")
-                if state.harness == HARNESS_CLAUDE_CODE:
-                    raise UpdateFailed(
-                        "Stop and resume the Claude Code daemon with --permission deny or auto to change mode"
-                    )
                 backend = external_backends().get(state.harness)
-                if (backend is not None and backend.descriptor.capabilities.daemon_workspace_write) or (
-                    state.permission == "workspace-write"
-                ):
-                    raise UpdateFailed(f"{harness_title} daemons cannot change permission through update")
-                if (backend is not None and backend.descriptor.capabilities.daemon_read_only) or (
-                    state.permission == "read-only"
-                ):
-                    raise UpdateFailed(f"{harness_title} daemons only support --permission read-only")
-                raise UpdateFailed(f"{harness_title} daemons only support --permission deny")
+                if backend is not None:
+                    modes = _external_modes(state.harness, backend.descriptor.capabilities)
+                elif state.harness == HARNESS_AGY:
+                    modes = ("auto",)
+                elif state.permission == "workspace-write":
+                    modes = ("workspace-write",)
+                elif state.permission == "read-only":
+                    modes = ("read-only",)
+                else:
+                    modes = ("deny",)
+                if not modes:
+                    raise UpdateFailed(f"{harness_title} daemons do not support changing permission through update")
+                if modes == ("auto",):
+                    raise UpdateFailed(f"{harness_title} daemons only support --permission auto")
+                if "workspace-write" in modes:
+                    raise UpdateFailed(
+                        f"{harness_title} daemons cannot change permission through update; stop and resume with "
+                        f"--permission {' or '.join(modes)}"
+                    )
+                if len(modes) > 1:
+                    raise UpdateFailed(
+                        f"Stop and resume the {harness_title} daemon with --permission {' or '.join(modes)} "
+                        "to change mode"
+                    )
+                raise UpdateFailed(f"{harness_title} daemons only support --permission {modes[0]}")
             if role_changed and state.harness == HARNESS_AGY:
                 raise UpdateFailed(f"{harness_title} daemons do not support changing --system on resume")
             if title is not None and not title.strip():
@@ -1086,10 +1099,10 @@ class Daemons:
         model, so it is checked against the one the request would end on — the daemon's own when only a level is
         asked for, and that one must be findable, or there is nothing to check the level against.
         """
-        from zettcode.sdk import list_models
+        from zettcode.sdk.models import available_models
 
         try:
-            models = list_models()
+            models = available_models(Path(state.workspace))
         except ValueError as error:
             raise UpdateFailed(str(error)) from error
         chosen = None
@@ -1244,6 +1257,20 @@ def _resume_harness(harness: str | None, resume: str | None, saved: State | None
     return harness if harness is not None else "zettcode"
 
 
+def _external_modes(harness: str, capabilities: Capabilities) -> tuple[str, ...]:
+    """Return the daemon permissions this external adapter accepts, in a stable order."""
+    read_only = capabilities.daemon_read_only
+    supports_auto = capabilities.operator_approval and capabilities.interrupt_timeout is not None
+    if harness == HARNESS_AGY:
+        return ("auto",) if supports_auto and not read_only else ()
+    modes: list[str] = ["read-only"] if read_only else ["deny"]
+    if not read_only and supports_auto:
+        modes.append("auto")
+    if capabilities.daemon_workspace_write:
+        modes.append("workspace-write")
+    return tuple(modes)
+
+
 def _default_permission(
     harness: str, *, resuming: bool, saved: State | None, capabilities: Capabilities | None = None
 ) -> str:
@@ -1264,7 +1291,11 @@ def _default_permission(
         return "read-only"
     if resuming:
         return "deny"
-    return "auto" if harness == HARNESS_CLAUDE_CODE else "deny"
+    # AGY requires an explicit --permission auto opt-in; every other adapter that supports operator
+    # approval runs at auto by default.
+    if capabilities is not None and harness != HARNESS_AGY and "auto" in _external_modes(harness, capabilities):
+        return "auto"
+    return "deny"
 
 
 def _check_external_options(
@@ -1296,18 +1327,13 @@ def _check_external_modes(
     collaboration_mode: Literal["default", "plan"],
 ) -> None:
     read_only = capabilities.daemon_read_only
-    supports_auto = capabilities.operator_approval and capabilities.interrupt_timeout is not None
     if harness == HARNESS_AGY:
-        if not supports_auto or read_only:
+        if not _external_modes(harness, capabilities):
             raise SpawnFailed(f"{title} adapter does not support daemon Auto with operator approval")
         if permission != "auto":
             raise SpawnFailed(f"{title} daemons require explicit --permission auto; deny is not supported")
     else:
-        modes: tuple[str, ...] = ("read-only",) if read_only else ("deny",)
-        if not read_only and harness == HARNESS_CLAUDE_CODE and supports_auto:
-            modes += ("auto",)
-        if capabilities.daemon_workspace_write:
-            modes += ("workspace-write",)
+        modes = _external_modes(harness, capabilities)
         if permission not in modes:
             raise SpawnFailed(f"{title} daemons only support --permission {' or '.join(modes)}")
     if collaboration_mode not in COLLABORATION_MODES:

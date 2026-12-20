@@ -24,6 +24,8 @@ CLAUDE_CODE = HarnessDescriptor(
         foreground_approval=ApprovalCapability.ONCE,
         operator_approval=True,
         user_questions=True,
+        foreground_interrupt=True,
+        foreground_preview=True,
         foreground_broker=True,
     ),
     models=(

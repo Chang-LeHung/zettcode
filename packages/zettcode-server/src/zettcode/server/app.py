@@ -348,7 +348,7 @@ def create_app(settings: Settings, *, client_factory: ClientFactory | None = Non
     async def health(runner: RunnerDep) -> HealthOut:
         """Say that the server is up, whether it has a model to work with, and which session it serves."""
         client = runner.maybe_client
-        models = client.models if client is not None else runner.models_now()
+        models = client.models if client is not None else await runner.models_now()
         return HealthOut(
             version=__version__,
             workspace=str(settings.workspace),
@@ -365,7 +365,7 @@ def create_app(settings: Settings, *, client_factory: ClientFactory | None = Non
         This works before a model is configured: the list then comes from the configuration file, and ``current`` is
         null until one is added.
         """
-        return ModelsOut(models=[model_out(model) for model in runner.models_now()], current=runner.current_model)
+        return ModelsOut(models=[model_out(model) for model in await runner.models_now()], current=runner.current_model)
 
     @protected.post("/models", response_model=ModelsOut, status_code=201, tags=["models"])
     async def add_model(body: ModelCreate, runner: RunnerDep) -> ModelsOut:
@@ -393,7 +393,9 @@ def create_app(settings: Settings, *, client_factory: ClientFactory | None = Non
             else:
                 added = await _config_write(add_model_entry, entry, path=settings.config_path)
                 await runner.start(model=added[-1].name)
-            return ModelsOut(models=[model_out(model) for model in runner.models_now()], current=runner.current_model)
+            return ModelsOut(
+                models=[model_out(model) for model in await runner.models_now()], current=runner.current_model
+            )
 
     @protected.patch("/models/{name}", response_model=ModelsOut, tags=["models"])
     async def change_model(name: str, body: ModelUpdate, runner: RunnerDep) -> ModelsOut:
@@ -415,7 +417,9 @@ def create_app(settings: Settings, *, client_factory: ClientFactory | None = Non
                         runner.refresh_model_catalogs(exclude=edited)
             else:
                 await _config_write(update_model_entry, name, changes, path=settings.config_path)
-            return ModelsOut(models=[model_out(model) for model in runner.models_now()], current=runner.current_model)
+            return ModelsOut(
+                models=[model_out(model) for model in await runner.models_now()], current=runner.current_model
+            )
 
     @protected.delete("/models/{name}", response_model=ModelsOut, tags=["models"])
     async def delete_model(name: str, runner: RunnerDep) -> ModelsOut:
@@ -434,7 +438,9 @@ def create_app(settings: Settings, *, client_factory: ClientFactory | None = Non
                         runner.refresh_model_catalogs(exclude=edited)
             else:
                 await _config_write(remove_model_entry, name, path=settings.config_path)
-            return ModelsOut(models=[model_out(model) for model in runner.models_now()], current=runner.current_model)
+            return ModelsOut(
+                models=[model_out(model) for model in await runner.models_now()], current=runner.current_model
+            )
 
     @protected.get("/settings", response_model=SettingsOut, tags=["models"])
     async def settings_out(runner: RunnerDep, session_id: str | None = None) -> SettingsOut:

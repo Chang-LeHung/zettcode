@@ -159,6 +159,9 @@ async def test_agy_picker_binds_without_selecting_and_keeps_title_on_rejection(m
         def saved_effort(self):
             return changes[-1] if changes else None
 
+        def can_bind_broker_tools(self, *, allow_unbound=False):
+            return True
+
         async def use_effort(self, level):
             if level not in {choice.id for choice in offered.options}:
                 raise ValueError("AGY did not offer the requested thought_level option")

@@ -18,7 +18,7 @@ The package exports the everyday names from `zettcode.sdk`. Everything else is i
 | [`zettcode.sdk.history`](#zettcode-sdk-history) | `HistorySource`, `NativeHistory`, `HistoryRead` |
 | [`zettcode.sdk.external_history`](#zettcode-sdk-external-history) | `HistoryPage`, `HistoryEvent` |
 | [`zettcode.sdk.handlers`](#zettcode-sdk-handlers) | approval rules and handler types |
-| [`zettcode.sdk.models`](#zettcode-sdk-models) | `list_models`, `add_model`, `update_model`, `remove_model` |
+| [`zettcode.sdk.models`](#zettcode-sdk-models) | `list_models`, `available_models`, `add_model`, `update_model`, `remove_model` |
 | [`zettcode.sdk.errors`](#zettcode-sdk-errors) | every error |
 
 ## zettcode.sdk
@@ -54,6 +54,7 @@ from zettcode.sdk import (
     approve_commands,
     deny_all,
     add_model,
+    available_models,
     list_models,
     update_model,
     remove_model,
@@ -255,10 +256,13 @@ The configuration file's models, for setting up a machine before there is a clie
 
 ```python
 def list_models(path=None) -> tuple[ModelInfo, ...]: ...
+def available_models(workspace=None, *, path=None, failures=None) -> tuple[ModelInfo, ...]: ...
 def add_model(entry, *, path=None) -> tuple[ModelInfo, ...]: ...
 def update_model(name, changes, *, path=None) -> tuple[ModelInfo, ...]: ...
 def remove_model(name, *, path=None) -> tuple[ModelInfo, ...]: ...
 ```
+
+`list_models` reads only the configuration file. `available_models` also loads the installed plugins' model providers for `workspace` (without building a client or opening a session); each plugin load failure is appended to `failures` when given.
 
 `entry` and `changes` are the file's keys (`model`, `token`, `display_model`, `base_url`, `anthropic`, `responses_api`, `chat`, `multimodal`, `temperature`, `context_window`, `compact_percent`, `reasoning_efforts`). `path` defaults to `$ZETTCODE_CONFIG` or `~/.zettcode/config.toml`. Every call returns the whole list, with no model marked active, and refuses a file it cannot read back; the last model cannot be removed. In `changes`, a key whose value is `None` is removed from the entry: `{"temperature": None}` goes back to the provider's own, and `{"anthropic": None, "chat": True}` moves a model to chat completions without leaving `anthropic = false` behind.
 

@@ -576,6 +576,7 @@ example = "example_adapter.catalog:registration"
 
 - `HarnessDescriptor.id` 必须与 entry-point 名称一致，声明标题、`Capabilities` 以及可选的 `HarnessModel(id, label)` 列表（模型 ID 不能含空白或冒号）。
 - 前台可选模型需要同时声明 `resume` 与 `select_model` 能力（`select_model` 指打开会话时指定模型，而非会话中切换）。
+- 只声明适配器确实兑现的能力：daemon 相关包括 `operator_approval`、`user_questions`、`daemon_read_only`、`daemon_workspace_write`、`daemon_plan`、`daemon_messaging` 与推理强度能力；前台相关包括 `foreground_approval`、`foreground_interrupt`、`foreground_preview`、`foreground_workspace_write`、`foreground_plan` 与 `foreground_broker`。`foreground_resume_tools` 默认为真；若恢复后的厂商会话不能重新注册宿主工具，应设为假。
 - catalog 模块不得导入厂商 SDK；将导入放在 `factory` 中，并返回 ID、标题和能力与 descriptor 一致的 `Harness`。无效或重复的注册会被 SDK 忽略。
 
 ## 子会话与渲染别名

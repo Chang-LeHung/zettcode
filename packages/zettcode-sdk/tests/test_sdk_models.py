@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+import sys
 from pathlib import Path
 
 import pytest
@@ -9,6 +11,48 @@ import pytest
 from zettcode import config
 from zettcode.sdk import add_model, list_models, remove_model, update_model
 from zettcode.sdk.models import add_model as add
+from zettcode.sdk.models import available_models
+
+
+def _install_demo_provider(monkeypatch):
+    from importlib.metadata import EntryPoint
+    from types import ModuleType
+
+    from zettcode.engine.plugins import loader
+    from zettcode.plugin_api import Plugin, PluginContext, ProvidedModel, Provider
+
+    class DemoPlugin(Plugin[PluginContext]):
+        name = "demo-provider"
+        # Reads a core plugin's output, as a provider that depends on runtime capabilities does.
+        deps = ("capabilities",)
+
+        def activate(self, ctx):
+            ctx.agent.register_provider(
+                Provider(
+                    "demo",
+                    "Demo",
+                    api="chat",
+                    base_url="https://demo.invalid/v1",
+                    token_env="DEMO_KEY",
+                    models=(
+                        ProvidedModel(
+                            "demo-model",
+                            display_model="Demo Model",
+                            context_window=64_000,
+                            reasoning_efforts=("low", "medium", "high"),
+                        ),
+                    ),
+                )
+            )
+
+    module = ModuleType("test_demo_provider_plugin")
+    module.plugin = DemoPlugin
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(
+        loader,
+        "installed_entry_points",
+        lambda *, terminal=False: (EntryPoint("demo-provider", "test_demo_provider_plugin:plugin", "zettcode.plugin"),),
+    )
 
 
 def config_file(tmp_path: Path) -> Path:
@@ -261,3 +305,325 @@ def test_a_budget_that_is_not_a_number_of_tokens_is_refused(bad, tmp_path: Path)
 
     with pytest.raises(ValueError, match="max_tokens"):
         config.read_models(path)
+
+
+# -- models plugins offer, without building a client ------------------------------------------------
+
+
+def test_available_models_appends_plugin_providers_after_the_files_entries(tmp_path: Path, monkeypatch):
+    _install_demo_provider(monkeypatch)
+    path = config_file(tmp_path)
+    path.write_text('[[models]]\nmodel = "file-model"\ntoken = "t"\ndisplay_model = "File Model"\n', encoding="utf-8")
+
+    found = available_models(tmp_path, path=path)
+
+    assert [(model.name, model.model, model.provider) for model in found] == [
+        ("File Model", "file-model", None),
+        ("Demo Model", "demo-model", "demo"),
+    ]
+    assert found[1].efforts == ("low", "medium", "high")
+
+
+def test_available_models_is_empty_when_neither_the_file_nor_a_plugin_offers_one(tmp_path: Path):
+    assert available_models(tmp_path, path=config_file(tmp_path)) == ()
+
+
+def test_available_models_honours_a_disabled_plugin(tmp_path: Path, monkeypatch):
+    _install_demo_provider(monkeypatch)
+    path = config_file(tmp_path)
+    path.write_text('[plugins]\ndisable = ["demo-provider"]\n', encoding="utf-8")
+
+    assert available_models(tmp_path, path=path) == ()
+
+
+def test_available_models_lists_nothing_when_plugins_are_disabled_globally(tmp_path: Path, monkeypatch):
+    _install_demo_provider(monkeypatch)
+    path = config_file(tmp_path)
+    path.write_text("[plugins]\nenabled = false\n", encoding="utf-8")
+
+    assert available_models(tmp_path, path=path) == ()
+
+
+def test_available_models_reports_a_plugin_activation_failure(tmp_path: Path, monkeypatch):
+    from importlib.metadata import EntryPoint
+    from types import ModuleType
+
+    from zettcode.engine.plugins import loader
+    from zettcode.plugin_api import Plugin, PluginContext
+
+    class BrokenPlugin(Plugin[PluginContext]):
+        name = "broken-provider"
+
+        def activate(self, ctx):
+            raise RuntimeError("provider activation failed")
+
+    module = ModuleType("test_broken_provider_plugin")
+    module.plugin = BrokenPlugin
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(
+        loader,
+        "installed_entry_points",
+        lambda *, terminal=False: (
+            EntryPoint("broken-provider", "test_broken_provider_plugin:plugin", "zettcode.plugin"),
+        ),
+    )
+    failures: list[str] = []
+
+    assert available_models(tmp_path, path=config_file(tmp_path), failures=failures) == ()
+    assert any("broken-provider" in failure and "provider activation failed" in failure for failure in failures)
+
+
+def test_available_models_caches_activation_and_closes_the_provider_bundle(tmp_path: Path, monkeypatch):
+    from importlib.metadata import EntryPoint
+    from types import ModuleType
+
+    from zettcode.engine.plugins import loader
+    from zettcode.plugin_api import Plugin, PluginContext, ProvidedModel, Provider
+
+    activations: list[str] = []
+    closed: list[str] = []
+
+    class CountingPlugin(Plugin[PluginContext]):
+        name = "counting-provider"
+
+        def activate(self, ctx):
+            activations.append(self.name)
+            ctx.agent.register_provider(
+                Provider(
+                    "counting",
+                    "Counting",
+                    api="chat",
+                    base_url="https://counting.invalid/v1",
+                    models=(ProvidedModel("counting-model", display_model="Counting Model"),),
+                )
+            )
+
+        async def aclose(self):
+            closed.append(self.name)
+
+    module = ModuleType("test_counting_provider_plugin")
+    module.plugin = CountingPlugin
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(
+        loader,
+        "installed_entry_points",
+        lambda *, terminal=False: (
+            EntryPoint("counting-provider", "test_counting_provider_plugin:plugin", "zettcode.plugin"),
+        ),
+    )
+    path = config_file(tmp_path)
+
+    first = available_models(tmp_path, path=path)
+    second = available_models(tmp_path, path=path)
+
+    assert [(model.name, model.model) for model in first] == [("Counting Model", "counting-model")]
+    assert [(model.name, model.model) for model in second] == [("Counting Model", "counting-model")]
+    assert activations == ["counting-provider"], "the second read reuses the cached provider bundle"
+    assert closed == ["counting-provider"], "the bundle is closed after its providers are collected"
+
+
+def test_available_models_reports_a_provider_conversion_failure(tmp_path: Path, monkeypatch):
+    _install_demo_provider(monkeypatch)
+    from zettcode.engine import provided as provided_module
+
+    def fail(_providers):
+        raise ValueError("conversion failed")
+
+    monkeypatch.setattr(provided_module, "entries", fail)
+    failures: list[str] = []
+
+    assert available_models(tmp_path, path=config_file(tmp_path), failures=failures) == ()
+    assert any("provider demo: conversion failed" in failure for failure in failures)
+
+
+def test_available_models_refreshes_when_the_legacy_switch_file_changes(tmp_path: Path, monkeypatch):
+    _install_demo_provider(monkeypatch)
+    from zettcode.paths import DEFAULT_PLUGINS_FILE
+
+    plugins_file = DEFAULT_PLUGINS_FILE
+    plugins_file.parent.mkdir(parents=True, exist_ok=True)
+    before = plugins_file.read_bytes() if plugins_file.exists() else None
+    path = config_file(tmp_path)
+    try:
+        plugins_file.write_text('{"disabled": ["demo-provider"]}', encoding="utf-8")
+        assert available_models(tmp_path, path=path) == ()
+        plugins_file.write_text('{"disabled": []}', encoding="utf-8")
+        found = available_models(tmp_path, path=path)
+        assert [(model.name, model.model) for model in found] == [("Demo Model", "demo-model")]
+    finally:
+        if before is None:
+            plugins_file.unlink(missing_ok=True)
+        else:
+            plugins_file.write_bytes(before)
+
+
+def test_available_models_refreshes_when_a_single_file_plugin_changes(tmp_path: Path, monkeypatch):
+    folder = tmp_path / "file-plugins"
+    folder.mkdir()
+    monkeypatch.setenv("ZETTCODE_PLUGINS_DIR", str(folder))
+    path = config_file(tmp_path)
+    plugin_text = """from zettcode.plugin_api import Plugin, PluginContext, ProvidedModel, Provider
+class FileProvider(Plugin[PluginContext]):
+    name = "file-provider"
+    def activate(self, ctx):
+        ctx.agent.register_provider(Provider(
+            "filehost", "File Host", api="chat", base_url="https://file.invalid/v1",
+            models=(ProvidedModel("file-model", display_model="File Model"),),
+        ))
+"""
+    target = folder / "file_provider.py"
+    assert available_models(tmp_path, path=path) == ()
+
+    target.write_text(plugin_text, encoding="utf-8")
+    first = available_models(tmp_path, path=path)
+    assert [(model.name, model.model, model.provider) for model in first] == [("File Model", "file-model", "filehost")]
+
+    target.write_text(plugin_text.replace("File Model", "File Model Two"), encoding="utf-8")
+    second = available_models(tmp_path, path=path)
+    assert [(model.name, model.model) for model in second] == [("File Model Two", "file-model")]
+
+
+async def test_available_models_closes_the_plugin_bundle_on_a_running_loop(tmp_path: Path, monkeypatch):
+    from importlib.metadata import EntryPoint
+    from types import ModuleType
+
+    from zettcode.engine.plugins import loader
+    from zettcode.plugin_api import Plugin, PluginContext, ProvidedModel, Provider
+
+    closed = asyncio.Event()
+
+    class AsyncClosePlugin(Plugin[PluginContext]):
+        name = "async-close-provider"
+
+        def activate(self, ctx):
+            ctx.agent.register_provider(
+                Provider(
+                    "async-close",
+                    "Async Close",
+                    api="chat",
+                    base_url="https://async-close.invalid/v1",
+                    models=(ProvidedModel("async-close-model", display_model="Async Close Model"),),
+                )
+            )
+
+        async def aclose(self):
+            await asyncio.sleep(0)
+            closed.set()
+
+    module = ModuleType("test_async_close_provider_plugin")
+    module.plugin = AsyncClosePlugin
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(
+        loader,
+        "installed_entry_points",
+        lambda *, terminal=False: (
+            EntryPoint("async-close-provider", "test_async_close_provider_plugin:plugin", "zettcode.plugin"),
+        ),
+    )
+
+    found = available_models(tmp_path, path=config_file(tmp_path))
+
+    assert [(model.name, model.model) for model in found] == [("Async Close Model", "async-close-model")]
+    await asyncio.wait_for(closed.wait(), 2)
+
+
+def test_available_models_keeps_config_tokens_out_of_cache_keys(tmp_path: Path, monkeypatch):
+    _install_demo_provider(monkeypatch)
+    from zettcode.sdk import models as models_module
+
+    path = config_file(tmp_path)
+    path.write_text('[[models]]\nmodel = "file-model"\ntoken = "sk-config-secret"\n', encoding="utf-8")
+
+    found = available_models(tmp_path, path=path)
+
+    assert [model.model for model in found] == ["file-model", "demo-model"]
+    assert "sk-config-secret" not in repr(list(models_module._PLUGIN_CACHE.keys()))
+
+
+def test_available_models_keeps_environment_and_plugin_setting_secrets_out_of_cache_keys(tmp_path: Path, monkeypatch):
+    _install_demo_provider(monkeypatch)
+    from zettcode.sdk import models as models_module
+
+    monkeypatch.setenv("DEMO_KEY", "sk-env-secret")
+    path = config_file(tmp_path)
+    path.write_text('[plugins.demo-provider]\nsecret = "sk-plugin-secret"\n', encoding="utf-8")
+
+    found = available_models(tmp_path, path=path)
+
+    assert [model.model for model in found] == ["demo-model"]
+    keys = repr(list(models_module._PLUGIN_CACHE.keys()))
+    values = repr(list(models_module._PLUGIN_CACHE.values()))
+    assert "sk-env-secret" not in keys and "sk-plugin-secret" not in keys
+    assert "sk-env-secret" not in values and "sk-plugin-secret" not in values
+
+
+def test_available_models_scans_entry_points_once_per_process(tmp_path: Path, monkeypatch):
+    from zettcode.engine.plugins import loader
+    from zettcode.sdk import models as models_module
+
+    original = loader.installed_entry_points
+    calls: list[int] = []
+
+    def counted(*, terminal=False):
+        calls.append(1)
+        return original(terminal=terminal)
+
+    monkeypatch.setattr(loader, "installed_entry_points", counted)
+    path = config_file(tmp_path)
+
+    assert available_models(tmp_path, path=path) == ()
+    after_first = len(calls)
+    assert available_models(tmp_path, path=path) == ()
+    assert len(calls) == after_first, "a cache hit does not rescan entry points"
+
+    models_module._PLUGIN_CACHE.clear()
+    assert available_models(tmp_path, path=path) == ()
+    assert len(calls) == after_first + 1, "only the loader reads entry points on a miss"
+
+
+def test_available_models_caches_again_after_a_token_only_env_change(tmp_path: Path, monkeypatch):
+    from importlib.metadata import EntryPoint
+    from types import ModuleType
+
+    from zettcode.engine.plugins import loader
+    from zettcode.plugin_api import Plugin, PluginContext, ProvidedModel, Provider
+
+    activations: list[str] = []
+
+    class TokenPlugin(Plugin[PluginContext]):
+        name = "token-provider"
+
+        def activate(self, ctx):
+            activations.append(self.name)
+            ctx.agent.register_provider(
+                Provider(
+                    "tokenhost",
+                    "Token Host",
+                    api="chat",
+                    base_url="https://token.invalid/v1",
+                    token_env="DEMO_TOKEN",
+                    models=(ProvidedModel("token-model", display_model="Token Model"),),
+                )
+            )
+
+    module = ModuleType("test_token_provider_plugin")
+    module.plugin = TokenPlugin
+    monkeypatch.setitem(sys.modules, module.__name__, module)
+    monkeypatch.setattr(
+        loader,
+        "installed_entry_points",
+        lambda *, terminal=False: (
+            EntryPoint("token-provider", "test_token_provider_plugin:plugin", "zettcode.plugin"),
+        ),
+    )
+    path = config_file(tmp_path)
+
+    monkeypatch.setenv("DEMO_TOKEN", "sk-one")
+    assert available_models(tmp_path, path=path)[0].model == "token-model"
+    assert available_models(tmp_path, path=path)[0].model == "token-model"
+    assert activations == ["token-provider"]
+
+    monkeypatch.setenv("DEMO_TOKEN", "sk-two")
+    assert available_models(tmp_path, path=path)[0].model == "token-model"
+    assert available_models(tmp_path, path=path)[0].model == "token-model"
+    assert activations == ["token-provider", "token-provider"]

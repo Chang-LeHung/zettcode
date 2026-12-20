@@ -61,7 +61,7 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers and editors; at runtim
         ToolStarted,
     )
     from .handlers import approve_all, approve_commands, deny_all
-    from .models import add_model, list_models, remove_model, update_model
+    from .models import add_model, available_models, list_models, remove_model, update_model
     from .session import NodeCursor, NodePage, RunStream, Session, TreeNode
     from .types import (
         CacheMode,
@@ -137,6 +137,7 @@ _EXPORTS: dict[str, str] = {
     "ConfigurationError": ".errors",
     "RunError": ".errors",
     "add_model": ".models",
+    "available_models": ".models",
     "list_models": ".models",
     "remove_model": ".models",
     "update_model": ".models",
@@ -190,6 +191,7 @@ __all__ = [
     "add_model",
     "approve_all",
     "approve_commands",
+    "available_models",
     "deny_all",
     "list_models",
     "prompt",

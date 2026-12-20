@@ -106,6 +106,20 @@ async def test_an_old_base64_folder_is_moved_to_the_readable_name_with_its_sessi
     assert sorted(path.name for path in root.iterdir()) == [workspace_key(work)]
 
 
+async def test_a_store_opened_for_reading_does_not_move_a_legacy_folder(tmp_path: Path, work: Path):
+    root = tmp_path / "store"
+    old = await seeded_legacy(root, work)
+
+    store = SessionStore(root, work, move=False)
+
+    assert store.workspace_dir == old
+    assert old.is_dir() and not (root / workspace_key(work)).exists()
+    assert [session.session_id for session in await store.list_sessions()] == [SESSION]
+
+    SessionStore(root, work)
+    assert not old.exists() and (root / workspace_key(work)).is_dir()
+
+
 async def test_when_the_rename_fails_the_old_folder_keeps_being_used(
     tmp_path: Path, work: Path, monkeypatch: pytest.MonkeyPatch
 ):

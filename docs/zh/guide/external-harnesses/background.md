@@ -33,21 +33,21 @@ zettcode daemon spawn --harness agy --permission auto --name reviewer
 ### Claude Code（`--harness claude-code`）
 
 - **权限模式**：默认使用 Claude Code 自身的 **Auto** 模式（`--permission auto`），请仅在可信工作区使用。传入 `--permission deny` 时仅暴露消息总线与问答工具，禁用 Claude 的 shell/文件工具与工作区设置。
-- **模型与恢复**：通过 `--model <名称>` 指定模型，省略则使用默认模型。恢复时如需切换模式，先停止再配合 `--resume` 传入 `--permission auto|deny`。
+- **模型与恢复**：通过 `zettcode daemon model --harness claude-code` 列出的 `--model <名称>` 指定模型，省略则使用默认模型。恢复时如需切换模式，先停止再配合 `--resume` 传入 `--permission auto|deny`。
 - **本地历史**：记录保存在 `~/.zettcode/daemon/external-history/`（或 `$ZETTCODE_DAEMON_DIR`），请保留该目录以确保恢复完整性校验。
 
 ### Codex（`--harness codex`）
 
 - **平台支持**：支持 macOS 与 Linux（Windows 目前仅支持前台终端 Codex）。
 - **权限与 Plan 模式**：默认 `workspace-write`；传 `--permission read-only` 可禁止写入与提权。`--collaboration-mode plan` 与沙箱独立，会将阻塞式提问发往 `/inbox`。停止后恢复可更改两项设置。
-- **模型与推理强度**：传入 `--model <id>`（不带 `codex:` 前缀）及可选 `--effort <档位>`。
+- **模型与推理强度**：传入 `zettcode daemon model --harness codex` 列出的 `--model <id>` 及可选 `--effort <档位>`。
 - **消息工具**：新建 Codex daemon 可调用 `list_sessions`、`list_groups` 与 `send_message` 与 `@会话` 或所属群组通信。
 - **规则安全检查**：若生效的 Codex 配置层包含 `.rules` 文件，将拒绝以 `workspace-write` 启动。
 
 ### Antigravity CLI（`--harness agy`）
 
 - **权限模式**：新建 AGY daemon 必须显式指定 `--permission auto`。
-- **模型、推理强度与角色**：支持 `--model`、可选 `--effort` 及 `--system`（角色在创建时固定，更换需新建 daemon）。
+- **模型、推理强度与角色**：支持来自 `zettcode daemon model --harness agy` 的 `--model`、可选 `--effort` 及 `--system`（角色在创建时固定，更换需新建 daemon）。
 - **精确恢复**：`zettcode daemon spawn --resume <id>` 严格恢复原 AGY 会话，若远端记录缺失会报错而不会静默另起新会话。
 
 ## 在 `/inbox` 处理后台审批与提问

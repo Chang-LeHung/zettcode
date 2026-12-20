@@ -2305,8 +2305,8 @@ class HubCommand(TuiPlugin):
 
     async def _edit(self, page: HubPage, client: object, chosen: Daemon) -> None:
         """Open the interactive modal editor for one daemon record and apply any saved changes."""
-        from zettcode.sdk import list_models
         from zettcode.sdk.daemons import update_daemon
+        from zettcode.sdk.models import available_models
 
         from .hub_edit import DaemonEditPage, DaemonEditTarget, DaemonPatch, ModelChoice
 
@@ -2326,7 +2326,8 @@ class HubCommand(TuiPlugin):
                 chosen,
             )
             try:
-                configured = await asyncio.to_thread(list_models)
+                workspace = Path(fresh.workspace).expanduser() if fresh.workspace else Path.cwd()
+                configured = await asyncio.to_thread(available_models, workspace)
             except Exception:  # noqa: BLE001 - model list failure must not prevent editing name/title/permission/role
                 configured = ()
             choices = tuple(

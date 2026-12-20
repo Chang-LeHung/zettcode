@@ -63,7 +63,7 @@ from zettcode.wire import BranchCache, SessionCache
 
 from ..dialogue.side import ORIGIN, READER, SIDE, WATCHED, is_ephemeral_side_run, is_side, is_watched_side
 from .index_io import BINARY_READ_FLAGS, file_stamp, same_open_file
-from .layout import claim_workspace, open_workspace
+from .layout import claim_workspace, find_workspace, open_workspace
 from .ledger import GlobalLedger, GlobalLedgerReader, Ledger, LedgerReader, SessionStats
 from .locks import prune_empty
 from .metadata import (
@@ -198,18 +198,25 @@ class SessionPersistenceMixin:
             joined with ``-``, names the workspace folder. ``None`` uses the
             current directory, which is only right for standalone use — the
             runtime always passes the configured workspace.
+        move: Whether opening the store may rename a legacy workspace folder to
+            the readable key. A reader that only lists models or configuration
+            passes ``False`` so it changes nothing on disk.
 
     Folders are created when something is first written to them, not when the store is built: a project
     that is opened and never used leaves nothing in the store.
     """
 
-    def __init__(self, root: str | Path | None = None, workspace: str | Path | None = None) -> None:
+    def __init__(
+        self, root: str | Path | None = None, workspace: str | Path | None = None, *, move: bool = True
+    ) -> None:
         self.root = Path(root) if root is not None else Path.home() / ".zettcode" / "sessions"
         self.workspace = Path(workspace).expanduser().resolve() if workspace is not None else Path.cwd()
         #: Opening it moves a folder an older version named with base64 to the readable name,
         #: or leaves it where it is when something has it open (see :mod:`.layout`). The folder is
         #: made by the first write, not here.
-        self.workspace_dir = open_workspace(self.root, self.workspace)
+        self.workspace_dir = (
+            open_workspace(self.root, self.workspace) if move else find_workspace(self.root, self.workspace)
+        )
         #: The log older versions kept for the whole workspace. Read, never written: see
         #: :mod:`zettcode.engine.storage.metadata`.
         self.legacy_metadata_path = self.workspace_dir / METADATA_FILE
@@ -1430,11 +1437,15 @@ class SessionStore(SessionPersistenceMixin, AgentExtension, SessionStoreService,
             ``None`` uses ``~/.zettcode/sessions``.
         workspace: Project whose sessions this store owns; forwarded to the
             mixin. ``None`` uses the current directory.
+        move: Whether opening the store may rename a legacy workspace folder;
+            see :class:`SessionPersistenceMixin`.
     """
 
-    def __init__(self, root: str | Path | None = None, workspace: str | Path | None = None) -> None:
+    def __init__(
+        self, root: str | Path | None = None, workspace: str | Path | None = None, *, move: bool = True
+    ) -> None:
         self._requests: WeakKeyDictionary[AgentRunContext, _Request] = WeakKeyDictionary()
-        super().__init__(root, workspace)
+        super().__init__(root, workspace, move=move)
 
     async def ledger(self) -> Ledger:
         """Return the workspace ledger, read off the event loop."""

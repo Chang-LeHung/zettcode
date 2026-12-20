@@ -33,21 +33,21 @@ All external daemons register with the same local broker as native sessions:
 ### Claude Code (`--harness claude-code`)
 
 - **Permissions**: Defaults to Claude Code's **Auto** mode (`--permission auto`). Use Auto only in trusted workspaces. Pass `--permission deny` to expose only broker messaging and question tools without Claude's shell/file tools or workspace settings.
-- **Model & resume**: Pass `--model <name>` to pin a model or omit it for Claude Code's default. To change permission mode on resume, stop the daemon and pass `--permission auto|deny` with `--resume`.
+- **Model & resume**: Pass `--model <name>` from `zettcode daemon model --harness claude-code` to pin a model, or omit it for Claude Code's default. To change permission mode on resume, stop the daemon and pass `--permission auto|deny` with `--resume`.
 - **History**: ZettCode stores local `events.jsonl` and metadata under `~/.zettcode/daemon/external-history/` (or `$ZETTCODE_DAEMON_DIR`). Keep these files so ZettCode can verify resume integrity.
 
 ### Codex (`--harness codex`)
 
 - **Platform**: Supported on macOS and Linux (Windows Codex is interactive-only for now).
 - **Permissions & Plan mode**: Defaults to `workspace-write`; pass `--permission read-only` to disallow writes and escalations. Pass `--collaboration-mode plan` (independent of sandbox) to route blocking questions to `/inbox`. Stop and resume to change either setting.
-- **Model & effort**: Pass `--model <id>` (without `codex:` prefix) and optionally `--effort <level>` from Codex's catalog.
+- **Model & effort**: Pass `--model <id>` from `zettcode daemon model --harness codex` and optionally `--effort <level>` from Codex's catalog.
 - **Messaging**: New Codex daemons can call `list_sessions`, `list_groups`, and `send_message` to reach `@session` or groups they belong to.
 - **Rules safety**: Refuses `workspace-write` if an active Codex config layer contains `.rules` files.
 
 ### Antigravity CLI (`--harness agy`)
 
 - **Permissions**: `--permission auto` is required when spawning a new AGY daemon.
-- **Model, effort & role**: Pass `--model`, optional `--effort`, and `--system` (fixed at creation; start a new daemon to change the role).
+- **Model, effort & role**: Pass `--model` from `zettcode daemon model --harness agy`, optional `--effort`, and `--system` (fixed at creation; start a new daemon to change the role).
 - **Resume**: `zettcode daemon spawn --resume <id>` reopens the exact saved AGY conversation and fails instead of silently starting fresh if missing.
 
 ## Handling live approvals & questions (`/inbox`)

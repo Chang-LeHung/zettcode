@@ -403,12 +403,13 @@ def _setting_problem(arguments: argparse.Namespace, state: object) -> str:
     Checked before anything is stopped or written: a level or a model the machine does not have would otherwise be
     saved and fail on the next message, with the old daemon already gone and a chat waiting for an answer.
     """
-    from zettcode.sdk.models import list_models
+    from zettcode.sdk.models import available_models
 
     if arguments.workspace is not None and not Path(arguments.workspace).expanduser().is_dir():
         return f"no such directory: {arguments.workspace}"
+    workspace = Path(arguments.workspace or getattr(state, "workspace", "") or Path.cwd()).expanduser()
     try:
-        models = list(list_models())
+        models = list(available_models(workspace))
     except (OSError, ValueError) as error:
         return f"the model configuration cannot be read: {error}"
     wanted = arguments.model if arguments.model is not None else getattr(state, "model", "")
@@ -515,13 +516,14 @@ def _drop_incompatible_effort(state: object) -> str:
     next start, with the old daemon already gone — so the level goes, and the middle of the new model's list
     applies instead.
     """
-    from zettcode.sdk.models import list_models
+    from zettcode.sdk.models import available_models
 
     effort = getattr(state, "effort", "")
     if not effort:
         return ""
+    workspace = Path(getattr(state, "workspace", "") or Path.cwd()).expanduser()
     try:
-        models = list(list_models())
+        models = list(available_models(workspace))
     except (OSError, ValueError):
         return ""
     wanted = getattr(state, "model", "")
