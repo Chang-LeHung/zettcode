@@ -15,32 +15,60 @@ BindingPriority: TypeAlias = str
 
 _PRIORITIES = ("capture", "bubble")
 _SEPARATORS = re.compile(r"[-+\s]+")
+_MODIFIER_ORDER = ("ctrl", "alt", "shift", "meta")
+_MODIFIER_SET = frozenset(_MODIFIER_ORDER)
 
 
 def normalize_key(value: str) -> str:
-    """Fold every common spelling of a key into one canonical name."""
-    return _SEPARATORS.sub("_", value.strip().lower())
+    """Fold every common spelling of a key into one canonical name, preserving literal ``-`` and ``+`` keys."""
+    cleaned = value.strip().lower()
+    if not cleaned:
+        return ""
+    if cleaned in ("-", "+"):
+        return cleaned
+    if len(cleaned) >= 2 and cleaned[-1] in ("-", "+") and cleaned[-2] in ("-", "+", "_", " "):
+        head = _SEPARATORS.sub("_", cleaned[:-1]).rstrip("_")
+        return f"{head}_{cleaned[-1]}" if head else cleaned[-1]
+    return _SEPARATORS.sub("_", cleaned)
 
 
 def key_id(event: KeyEvent) -> str:
-    """Return the binding name for a key event, including its modifiers.
+    """Return the binding name for a key event, merging folded and flag modifiers in canonical order.
 
     Args:
-        event: Named key press; a modifier already folded into ``key`` is not
-            repeated in the returned name.
+        event: Named key press; modifiers folded into ``key`` and boolean flags on
+            the event are deduplicated and ordered ``ctrl_alt_shift_meta_<key>``.
     """
     name = normalize_key(event.key)
-    prefixes = [
-        modifier
-        for modifier, active in (
-            ("ctrl", event.control),
-            ("alt", event.alt),
-            ("shift", event.shift),
-            ("meta", event.meta),
-        )
-        if active and not name.startswith(f"{modifier}_")
-    ]
-    return "_".join([*prefixes, name]) if prefixes else name
+    if not name:
+        return ""
+    mods: set[str] = set()
+    if event.control:
+        mods.add("ctrl")
+    if event.alt:
+        mods.add("alt")
+    if event.shift:
+        mods.add("shift")
+    if event.meta:
+        mods.add("meta")
+    rest = name
+    while "_" in rest:
+        head, tail = rest.split("_", 1)
+        if head in _MODIFIER_SET and tail:
+            mods.add(head)
+            rest = tail
+        else:
+            break
+    if rest == "backtab":
+        if mods - {"shift"}:
+            mods.add("shift")
+            rest = "tab"
+        else:
+            return "backtab"
+    elif rest == "tab" and mods == {"shift"}:
+        return "backtab"
+    ordered = [mod for mod in _MODIFIER_ORDER if mod in mods]
+    return "_".join([*ordered, rest]) if ordered else rest
 
 
 def event_key(event: AnyEvent) -> str | None:

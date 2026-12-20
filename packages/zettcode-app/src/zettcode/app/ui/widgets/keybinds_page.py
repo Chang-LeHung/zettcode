@@ -271,7 +271,7 @@ class KeybindsPage(Widget):
         note_y = y + height - 3
         if self._capturing:
             note = (
-                f"Listening for '{spec.action}' — press a modifier combo (Ctrl/Option/Cmd/Shift+Tab/F-key), "
+                f"Listening for '{spec.action}' — press any shortcut (Ctrl/Option/Cmd/Shift combos, F1-F12), "
                 "Backspace to unbind, Esc to cancel"
             )
             note_fg = theme.warning
@@ -378,15 +378,23 @@ class KeybindsPage(Widget):
     def _handle_capture(self, event: AnyEvent, host: Host) -> bool:
         spec = self._specs[self._selected]
         if isinstance(event, TextEvent):
-            self._note = (
-                "Use a modifier key (Ctrl/Alt/Shift+Tab) or function key — bare letters are reserved for typing. "
-                "Switch to an English input method if keys are not received."
-            )
+            if event.text and not event.text.isascii():
+                self._note = (
+                    f"Terminal sent {event.text!r} as text instead of a shortcut — enable Kitty keyboard protocol "
+                    f"or 'Option as Esc+', or run `/keybinds {spec.action} <keys>`."
+                )
+            else:
+                self._note = (
+                    "Use a modifier combo (Ctrl/Option/Cmd/Shift) or F1-F12 — bare letters are reserved for typing. "
+                    "Switch to an English input method if keys are not received."
+                )
             host.invalidate()
             return True
         if not isinstance(event, KeyEvent):
             return False
         pressed = key_id(event)
+        if not pressed:
+            return True
         if pressed == "escape":
             self._capturing = False
             self._note = "Rebind cancelled."
@@ -401,13 +409,6 @@ class KeybindsPage(Widget):
             canonical = normalize_keybind(pressed)
         except ValueError as error:
             self._note = str(error)
-            host.invalidate()
-            return True
-        # Require a modifier, backtab, or function key so bare keys do not hijack typing.
-        is_fn = canonical.startswith("f") and canonical[1:].isdigit()
-        has_mod = any(canonical.startswith(f"{mod}_") for mod in ("ctrl", "alt", "shift", "meta"))
-        if not (has_mod or canonical == "backtab" or is_fn):
-            self._note = "Use Ctrl/Alt/Shift+Tab or F1-F12 for global shortcuts."
             host.invalidate()
             return True
         self._capturing = False

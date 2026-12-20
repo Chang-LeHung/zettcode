@@ -67,7 +67,7 @@ def test_terminal_modes_follow_the_declared_capabilities() -> None:
     # The default terminal keeps the exact sequence the runner has always sent, plus
     # the keyboard protocol flags that make Shift-Enter reachable, pushed and popped.
     assert full._enter_sequences() == (
-        "\x1b[?1004h\x1b[?1049h\x1b[?7l\x1b[?25l\x1b[?2004h\x1b[>1u\x1b[?1000h\x1b[?1002h\x1b[?1006h"
+        "\x1b[?1004h\x1b[?1049h\x1b[?7l\x1b[?25l\x1b[?2004h\x1b[>5u\x1b[?1000h\x1b[?1002h\x1b[?1006h"
     )
     assert full._exit_sequences() == (
         "\x1b[?1004l\x1b[0m\x1b[?25h\x1b[?7h\x1b[?1000l\x1b[?1002l\x1b[?1006l\x1b[?2004l\x1b[<u\x1b[?1049l"
@@ -78,7 +78,7 @@ def test_terminal_modes_follow_the_declared_capabilities() -> None:
         output=StringIO(),
         capabilities=TerminalCapabilities(mouse=False, bracketed_paste=False),
     )
-    assert plain._enter_sequences() == "\x1b[?1004h\x1b[?1049h\x1b[?7l\x1b[?25l\x1b[>1u"
+    assert plain._enter_sequences() == "\x1b[?1004h\x1b[?1049h\x1b[?7l\x1b[?25l\x1b[>5u"
     assert plain._exit_sequences() == "\x1b[?1004l\x1b[0m\x1b[?25h\x1b[?7h\x1b[<u\x1b[?1049l"
 
 
@@ -507,3 +507,72 @@ def test_a_meta_sequence_split_across_reads_waits_for_its_final_byte():
 
     assert decoder.feed(b"\x1b\x1b[") == []
     assert [event.key for event in decoder.feed(b"A")] == ["alt_up"]
+
+
+@pytest.mark.parametrize(
+    ("sequence", "expected"),
+    [
+        # Option + Command combos (direct ASCII, Kitty alternate base key, and macOS Option-composed fallback)
+        (b"\x1b[115;11u", "alt_meta_s"),
+        (b"\x1b[223::115;11u", "alt_meta_s"),
+        (b"\x1b[223;11u", "alt_meta_s"),
+        (b"\x1b[730;11u", "alt_meta_k"),
+        (b"\x1b[8220;11u", "alt_meta_["),
+        (b"\x1b[107:75;12u", "alt_shift_meta_k"),
+        # Meta bit 32 (reported by some terminals instead of Super bit 8)
+        (b"\x1b[107;35u", "alt_meta_k"),
+        # Ctrl combined with Alt / Shift / Meta preserves all modifiers
+        (b"\x1b[107;7u", "ctrl_alt_k"),
+        (b"\x1b[107;6u", "ctrl_shift_k"),
+        (b"\x1b[107;15u", "ctrl_alt_meta_k"),
+        (b"\x1b[107;16u", "ctrl_alt_shift_meta_k"),
+        (b"\x1b[93;7u", "ctrl_alt_rbracket"),
+        # Legacy ESC + Ctrl byte for Ctrl+Alt combos
+        (b"\x1b\x0b", "ctrl_alt_k"),
+        # Modified Tab / Space / Cursor keys
+        (b"\x1b[9;6u", "ctrl_shift_tab"),
+        (b"\x1b[1;5Z", "ctrl_shift_tab"),
+        (b"\x1b[32;11u", "alt_meta_space"),
+        (b"\x1b[1;11D", "alt_meta_left"),
+        (b"\x1b\x1b[1;5C", "ctrl_alt_right"),
+    ],
+)
+def test_complex_multi_modifier_sequences_decode_canonically(sequence, expected):
+    assert [event.key for event in InputDecoder().feed(sequence)] == [expected]
+
+
+def test_kitty_release_and_standalone_modifier_events_are_ignored():
+    decoder = InputDecoder()
+    assert decoder.feed(b"\x1b[107;11:3u") == []  # key release
+    assert decoder.feed(b"\x1b[57444;9u") == []  # standalone Super/Command press
+    assert [event.key for event in decoder.feed(b"\x1b[107;11:2u")] == ["alt_meta_k"]  # repeat still fires
+
+
+def test_kitty_shifted_punctuation_and_large_modifier_masks_and_alt_space_and_esc_ctrl_c():
+    decoder = InputDecoder()
+    # Shifted punctuation and non-ASCII letters preserve the Kitty `:shifted` codepoint.
+    assert [e.text for e in decoder.feed(b"\x1b[49:33;2u")] == ["!"]
+    assert [e.text for e in decoder.feed(b"\x1b[45:95;2u")] == ["_"]
+    assert [e.text for e in decoder.feed(b"\x1b[91:123;2u")] == ["{"]
+    assert [e.text for e in decoder.feed(b"\x1b[223:7838;2u")] == ["ẞ"]
+    # Modifier parameter 257 (mask=256, only unknown high bit) must not turn on Ctrl/Alt/Shift/Meta.
+    assert [(e.type, e.text) for e in decoder.feed(b"\x1b[97;257u")] == [(EventType.TEXT, "a")]
+    # ESC Space and high-bit Meta Space decode to named "space" + alt=True so key_id produces "alt_space".
+    from zettcode.tui import key_id
+    from zettcode.tui.input.bridge import translate
+
+    esc_space = [translate(e) for e in decoder.feed(b"\x1b ")]
+    assert [key_id(e) for e in esc_space] == ["alt_space"]
+    # Rapid Esc + Ctrl+C stays two cancel keys rather than merging into unbound ctrl_alt_c.
+    assert [e.key for e in decoder.feed(b"\x1b\x03")] == ["escape", "ctrl_c"]
+
+
+def test_key_id_merges_modifiers_in_canonical_order_and_preserves_punctuation():
+    from zettcode.tui import KeyEvent, key_id
+
+    assert key_id(KeyEvent(key="ctrl_k", alt=True)) == "ctrl_alt_k"
+    assert key_id(KeyEvent(key="meta_s", alt=True)) == "alt_meta_s"
+    assert key_id(KeyEvent(key="-", alt=True, meta=True)) == "alt_meta_-"
+    assert key_id(KeyEvent(key="+", control=True, alt=True)) == "ctrl_alt_+"
+    assert key_id(KeyEvent(key="backtab", shift=True)) == "backtab"
+    assert key_id(KeyEvent(key="backtab", control=True)) == "ctrl_shift_tab"

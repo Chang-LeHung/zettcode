@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -20,8 +21,10 @@ from zettcode.app.agent.session_driver import (
 from zettcode.app.agent.workbench import TuiSessionState, WorkbenchState
 from zettcode.app.agent.worker_pool import StdioTransport, WorkspaceWorkerPool
 from zettcode.app.ui.widgets.workspace_sidebar import (
-    _HINT_SLIDE_HOLD,
-    _HINT_SLIDE_SPEED,
+    _HINT_CYCLE_SECONDS,
+    _HINT_HOLD_SECONDS,
+    _HINT_IN_SECONDS,
+    _HINT_OUT_SECONDS,
     WorkspaceSidebar,
 )
 from zettcode.harness import AssistantText, TurnEnd
@@ -174,7 +177,8 @@ def test_sidebar_renders_mixed_harnesses_and_collapsed_rollup(tmp_path: Path):
     assert "+ Add workspace" in text
     assert "c fold" in text and "p pin" in text and "Shift+Tab" in text
     sidebar.on_blur()
-    assert "Drag" in harness.render().text
+    unfocused = harness.render().text
+    assert "Shift+Tab focus" in unfocused and "Ctrl+X menu" in unfocused
 
     # Hovering over the workspace "+" highlights and freezes ordering without changing actions.
     beta_y = next(i for i, line in enumerate(harness.render().lines) if "beta" in line)
@@ -1443,15 +1447,27 @@ async def test_secondary_session_supports_global_and_session_commands(tmp_path: 
     sec.session_id = "sec-1"
     app._workbench.rekey_session(sec.key, "native:sec-1", session_id="sec-1")
 
+    async def _wait_for(predicate: Callable[[], bool], *, timeout: float = 2.0) -> None:
+        deadline = asyncio.get_running_loop().time() + timeout
+        while not predicate():
+            if asyncio.get_running_loop().time() >= deadline:
+                break
+            await asyncio.sleep(0.02)
+
     # Global UI commands (/help, /sidebar) work natively inside a secondary session.
     assert app.submit("/help") is True
-    await asyncio.sleep(0.02)
+    await _wait_for(
+        lambda: any(
+            "**Keys**" in getattr(e, "text", "") or "**Keys**" in str(getattr(e, "markdown", ""))
+            for e in sec.transcript.entries
+        )
+    )
     assert any(
         "**Keys**" in getattr(e, "text", "") or "**Keys**" in str(getattr(e, "markdown", ""))
         for e in sec.transcript.entries
     )
     assert app.submit("/sidebar") is True
-    await asyncio.sleep(0.02)
+    await _wait_for(lambda: app._sidebar_visible is True)
     assert app._sidebar_visible is True
 
     # /title and /context work against the secondary session via real plugin handlers (ContextPage modal!).
@@ -1460,33 +1476,27 @@ async def test_secondary_session_supports_global_and_session_commands(tmp_path: 
     from zettcode.commands.usage_page import UsagePage
 
     assert app.submit("/title Custom Title") is True
-    await asyncio.sleep(0.02)
+    await _wait_for(lambda: sec.title == "Custom Title")
     assert sec.title == "Custom Title"
     sec.model = app.client.model.name
     assert app.submit("/context") is True
-    await asyncio.sleep(0.02)
+    await _wait_for(lambda: isinstance(app.app.screens.top.widget, ContextPage))
     page = app.app.screens.top.widget
     assert isinstance(page, ContextPage)
     assert page.percent == 80.0
     app.app.dispatch(KeyEvent(key="left"))
     app.app.dispatch(KeyEvent(key="enter"))
-    await asyncio.sleep(0.02)
+    await _wait_for(lambda: sec.compact_percents.get(sec.model) == 75.0)
     assert sec.compact_percents[sec.model] == 75.0
     assert app.submit("/context") is True
-    for _ in range(200):
-        await asyncio.sleep(0.02)
-        if isinstance(app.app.screens.top.widget, ContextPage):
-            break
+    await _wait_for(lambda: isinstance(app.app.screens.top.widget, ContextPage), timeout=4.0)
     page = app.app.screens.top.widget
     assert isinstance(page, ContextPage) and page.percent == 75.0
     app.app.dispatch(KeyEvent(key="escape"))
 
     # /usage runs the real UsageCommand plugin against the secondary workspace worker and opens UsagePage!
     assert app.submit("/usage") is True
-    for _ in range(100):
-        await asyncio.sleep(0.02)
-        if isinstance(app.app.screens.top.widget, UsagePage):
-            break
+    await _wait_for(lambda: isinstance(app.app.screens.top.widget, UsagePage))
     page = app.app.screens.top.widget
     assert isinstance(page, UsagePage), (
         f"expected UsagePage, got {type(page).__name__}; "
@@ -1508,7 +1518,7 @@ async def test_secondary_session_supports_global_and_session_commands(tmp_path: 
 
     # /usage all loads global usage from the remote workspace worker, not from the local store.
     assert app.submit("/usage all") is True
-    await asyncio.sleep(0.02)
+    await _wait_for(lambda: isinstance(app.app.screens.top.widget, UsagePage))
     all_page = app.app.screens.top.widget
     assert isinstance(all_page, UsagePage)
     assert all_page.global_ledger is not None
@@ -1517,23 +1527,27 @@ async def test_secondary_session_supports_global_and_session_commands(tmp_path: 
     app.app.dispatch(KeyEvent(key="escape"))
 
     # /rewind runs the real SessionCommands.rewind plugin, opens RewindPage, rewinds, and recalls prompt text!
+    def _rewind_open() -> bool:
+        panel = app.app.screens.top.widget
+        return (
+            any(isinstance(w, RewindPage) for w in (panel, *getattr(panel, "children", ())))
+            or isinstance(app.app.focused_widget(), RewindPage)
+            or any(type(c).__name__ == "RewindPage" for c in getattr(panel, "children", ()))
+        )
+
     assert app.submit("/rewind") is True
-    await asyncio.sleep(0.02)
-    rewind_panel = app.app.screens.top.widget
-    rewind_widgets = [w for w in (rewind_panel, *getattr(rewind_panel, "children", ())) if isinstance(w, RewindPage)]
-    assert (
-        rewind_widgets
-        or isinstance(app.app.focused_widget(), RewindPage)
-        or any(type(c).__name__ == "RewindPage" for c in getattr(rewind_panel, "children", ()))
-    )
+    await _wait_for(_rewind_open)
+    assert _rewind_open()
     app.app.dispatch(KeyEvent(key="enter"))
-    await asyncio.sleep(0.05)
+    await _wait_for(lambda: app.composer.text == "Second prompt to rewind")
     assert app.composer.text == "Second prompt to rewind"
     app.composer.set_text("")
 
     # /btw streams into the shared SideAnswerPanel popup.
     assert app.submit("/btw what is this?") is True
-    await asyncio.sleep(0.03)
+    await _wait_for(
+        lambda: app.side_answer_panel.answer is not None and "Quick answer" in app.side_answer_panel.body.markdown.text
+    )
     assert app.side_answer_panel.answer is not None
     assert "Quick answer" in app.side_answer_panel.body.markdown.text
     app.app.dispatch(KeyEvent(key="escape"))
@@ -1541,27 +1555,33 @@ async def test_secondary_session_supports_global_and_session_commands(tmp_path: 
     # /export writes standalone HTML to the requested path.
     out_html = tmp_path / "chat.html"
     assert app.submit(f"/export {out_html}") is True
-    await asyncio.sleep(0.02)
+    await _wait_for(lambda: out_html.exists() and out_html.read_text(encoding="utf-8") != "")
     assert out_html.read_text(encoding="utf-8") == "<html><body>exported</body></html>"
 
     # /effort opens real EffortPage rail popup and plays header effort animation on selection.
+    def _effort_open() -> bool:
+        top = app.app.screens.top.widget
+        return any(type(child).__name__ == "EffortPage" for child in top.children) or any(
+            isinstance(w, EffortPage) for w in [getattr(top, "child", None)]
+        )
+
     assert app.submit("/effort") is True
-    await asyncio.sleep(0.02)
-    top = app.app.screens.top.widget
-    assert any(type(child).__name__ == "EffortPage" for child in top.children) or any(
-        isinstance(w, EffortPage) for w in [getattr(top, "child", None)]
-    )
+    await _wait_for(_effort_open)
+    assert _effort_open()
     app.app.dispatch(KeyEvent(key="escape"))
     assert app.submit("/effort high") is True
-    await asyncio.sleep(0.02)
+    await _wait_for(lambda: sec.effort == "high" and app._effort_animation is not None)
     assert sec.effort == "high"
     assert app._effort_animation is not None
 
     # /model opens real ModelPage popup for native secondary sessions.
+    def _model_open() -> bool:
+        panel = app.app.screens.top.widget
+        return any(isinstance(w, ModelPage) for w in (getattr(panel, "child", None), *panel.children))
+
     assert app.submit("/model") is True
-    await asyncio.sleep(0.02)
-    model_panel = app.app.screens.top.widget
-    assert any(isinstance(w, ModelPage) for w in (getattr(model_panel, "child", None), *model_panel.children))
+    await _wait_for(_model_open)
+    assert _model_open()
     app.app.dispatch(KeyEvent(key="escape"))
 
     # Any future third-party TuiPlugin command returning a custom Widget works out-of-the-box in secondary sessions!
@@ -1582,17 +1602,17 @@ async def test_secondary_session_supports_global_and_session_commands(tmp_path: 
         Command("/myplugin", "future plugin widget", "plugin", _future_plugin, when_busy="now"),
     )
     assert app.submit("/myplugin hello") is True
-    await asyncio.sleep(0.02)
+    await _wait_for(lambda: isinstance(app.app.screens.top.widget, Text))
     assert seen_plugin_ctx == {"session_id": "sec-1", "workspace": sec.workspace, "is_remote": True}
     assert isinstance(app.app.screens.top.widget, Text)
     app.app.dispatch(KeyEvent(key="escape"))
 
     # /fork creates a new forked session in the workbench and activates it.
     assert app.submit("/fork") is True
-    await asyncio.sleep(0.02)
+    await _wait_for(lambda: "native:sec-fork-1" in app._workbench.sessions)
     assert "native:sec-fork-1" in app._workbench.sessions
     app._request_activate(sec.key)
-    await asyncio.sleep(0.02)
+    await _wait_for(lambda: app._workbench.active_session() is sec)
 
     # /clear clears the visible transcript while continuing the same session and context.
     sec.transcript.notice("visible sentinel")
@@ -4369,7 +4389,7 @@ async def test_switching_to_old_external_session_displays_context_and_cache_hit(
 
 
 def test_sidebar_footer_keeps_focus_and_session_keys_fixed_while_the_rest_slides(tmp_path: Path, monkeypatch):
-    """The lower-left footer pins two keys and slides the other hints from right to left."""
+    """The lower-left footer keeps labels visible at default width and transitions flow hints calmly."""
     monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
     app = build_app()
     app._workspaces_file = tmp_path / "workspaces.json"
@@ -4385,37 +4405,60 @@ def test_sidebar_footer_keeps_focus_and_session_keys_fixed_while_the_rest_slides
 
     pinned, flow = _sidebar_footer(app)
     width = sidebar.rect.width
-    assert "Shift+Tab" in pinned and "Ctrl+Shift+←/→" in pinned
-    assert "Shift+Tab" not in flow and "Ctrl+Shift" not in flow
-    assert flow == " Drag bar", "the first hint is held at the left edge before it leaves"
+    assert width == 28
+    assert "Shift+Tab focus" in pinned and "^⇧←/→ nav" in pinned
+    assert "Shift+Tab" not in flow and "^⇧←/→" not in flow
+    assert "⌘ Ctrl+X menu" in flow and "1/" in flow and flow.rstrip().endswith("›")
     assert app._status_right().text == "", "the lower-left footer owns the shortcuts while the sidebar is shown"
 
-    # After the hold, the hint slides left one exact column even at the float boundary and clips at the edge.
-    now[0] = 1_000.0 + _HINT_SLIDE_HOLD + 1 / _HINT_SLIDE_SPEED
-    pinned_one, flow_one = _sidebar_footer(app)
-    assert pinned_one == pinned and flow_one == "Drag bar"
-    now[0] = 1_000.0 + _HINT_SLIDE_HOLD + 3.5 / _HINT_SLIDE_SPEED
-    pinned_moved, flow_moved = _sidebar_footer(app)
-    assert pinned_moved == pinned
-    assert flow_moved == "ag bar"
+    # Enriched sidebar hints include thinking, image attach, /keybinds, and /help.
+    _p, enriched_flow = app._sidebar_shortcut_hints()
+    enriched_labels = {lbl for _, lbl in enriched_flow}
+    assert {"thinking", "paste img", "rebind", "commands"} <= enriched_labels
 
-    # The next hint enters from the right edge after the first has left.
-    now[0] = 1_000.0 + _HINT_SLIDE_HOLD + (9 + 5.5) / _HINT_SLIDE_SPEED
-    pinned_enter, flow_enter = _sidebar_footer(app)
-    assert pinned_enter == pinned
-    assert flow_enter == " " * (width - 4) + "Ctrl", "the next hint enters from the right edge"
+    # During the calm hold, the flow hint stays steady and does not spin the 60fps animation token.
+    now[0] = 1_000.0 + _HINT_HOLD_SECONDS * 0.5
+    pinned_hold, flow_hold = _sidebar_footer(app)
+    assert pinned_hold == pinned and flow_hold == flow
+    assert sidebar._hint_animating is False
 
-    # A wider sidebar spends spare columns on the labels; the fixed keys themselves never disappear.
+    # During the brief outgoing drift, the hint shifts left and activates the animation token.
+    now[0] = 1_000.0 + _HINT_HOLD_SECONDS + _HINT_OUT_SECONDS * 0.6
+    pinned_out, flow_out = _sidebar_footer(app)
+    assert pinned_out == pinned
+    assert sidebar._hint_animating is True
+    assert "Ctrl+X menu" in flow_out and "⌘" not in flow_out
+
+    # During the brief incoming ease-out glide, the next hint enters from a right offset with faded opacity.
+    now[0] = 1_000.0 + _HINT_HOLD_SECONDS + _HINT_OUT_SECONDS + _HINT_IN_SECONDS * 0.15
+    canvas_in = app.app.render()
+    flow_y = sidebar.rect.bottom - 1
+    flow_in = "".join(canvas_in.cells[flow_y][sidebar.rect.x + dx].character for dx in range(width))
+    assert sidebar._hint_animating is True
+    assert "2/" in flow_in and flow_in.startswith("   "), "incoming hint starts shifted right"
+
+    # Once the transition lands, the next hint rests steadily at the left margin and releases the animation token.
+    now[0] = 1_000.0 + _HINT_CYCLE_SECONDS + 0.05
+    pinned_next, flow_next = _sidebar_footer(app)
+    assert pinned_next == pinned
+    assert sidebar._hint_animating is False
+    assert "2/" in flow_next and "Ctrl+X menu" not in flow_next
+
+    # A wider sidebar expands the fixed row to full key names and full labels.
     app._workbench.sidebar_width = 60
     app.app.resize(160, 30)
     pinned_wide, _ = _sidebar_footer(app)
     assert "Shift+Tab focus" in pinned_wide and "Ctrl+Shift+←/→ prev/next" in pinned_wide
     assert sidebar.rect.width > width
 
-    # Focusing the sidebar itself brings back its own contextual keys.
+    # Focusing the sidebar itself brings back context-aware sidebar keys, including `i rename` at 28 cols.
+    app._workbench.sidebar_width = 28
+    app.app.resize(120, 30)
     app.app.dispatch(KeyEvent(key="backtab"))
     assert app.app.focused_widget() is app._sidebar
-    assert "c fold" in _canvas_text(app)
+    focused_top, focused_bottom = _sidebar_footer(app)
+    assert "c fold" in focused_top and "p pin" in focused_top and "i rename" in focused_top
+    assert "Enter" in focused_bottom and "n new" in focused_bottom and "Shift+Tab" in focused_bottom
     assert sidebar._hint_animating is False
 
     # Hiding the sidebar hands the rotating hint slot back to the status line.
@@ -4426,7 +4469,7 @@ def test_sidebar_footer_keeps_focus_and_session_keys_fixed_while_the_rest_slides
 
 
 def test_sidebar_footer_steps_between_hints_with_reduced_motion(tmp_path: Path, monkeypatch):
-    """Reduced motion keeps the fixed row but switches whole hints instead of sliding them."""
+    """Reduced motion keeps the fixed row, steps whole hints, and allows click stepping without focus steal."""
     monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
     app = build_app()
     app._workspaces_file = tmp_path / "workspaces.json"
@@ -4435,17 +4478,44 @@ def test_sidebar_footer_steps_between_hints_with_reduced_motion(tmp_path: Path, 
     app.app.reduced_motion = True
     app.app.dispatch(KeyEvent(key="backtab"))
     app.app.dispatch(KeyEvent(key="backtab"))
+    sidebar = app._sidebar
+    assert sidebar is not None
 
     pinned, flow = _sidebar_footer(app)
-    assert "Shift+Tab" in pinned and flow == " Drag bar"
+    assert "Shift+Tab focus" in pinned and "Ctrl+X menu" in flow and "1/" in flow and flow.rstrip().endswith("›")
     app.root.shortcut_index = 1
     _, flow_next = _sidebar_footer(app)
-    assert flow_next.endswith("Ctrl+X menu")
-    assert app._sidebar is not None and app._sidebar._hint_animating is False
+    assert "2/" in flow_next and "Ctrl+X menu" not in flow_next
+    assert sidebar._hint_animating is False
+
+    # Clicking Row 2 under reduced motion steps to hint #3 without stealing composer focus.
+    app.app.dispatch(MouseEvent(action=MouseAction.DOWN, x=sidebar.rect.x + 2, y=sidebar.rect.bottom - 1, button=0))
+    assert app.app.focused_widget() is app.composer
+    _, flow_clicked = _sidebar_footer(app)
+    assert "3/" in flow_clicked
+
+    # Multi-urgent click stepping under reduced motion stays deterministic even across > _HINT_HOLD_SECONDS gaps.
+    now = [1_000.0]
+    app.app.clock = lambda: now[0]
+    pinned_h, sliding_h = app._sidebar_shortcut_hints()
+    sidebar._shortcut_hints = lambda: (
+        pinned_h,
+        (("Ctrl+C/Esc", "interrupt"), ("Ctrl+X !", "next alert"), *sliding_h),
+    )
+    _, urgent_1 = _sidebar_footer(app)
+    assert "Ctrl+C/Esc" in urgent_1 and "1/2 ›" in urgent_1
+    app.app.dispatch(MouseEvent(action=MouseAction.DOWN, x=sidebar.rect.x + 2, y=sidebar.rect.bottom - 1, button=0))
+    _, urgent_2 = _sidebar_footer(app)
+    assert "next alert" in urgent_2 and "2/2 ›" in urgent_2
+    now[0] += _HINT_HOLD_SECONDS + 1.0
+    app.app.dispatch(MouseEvent(action=MouseAction.DOWN, x=sidebar.rect.x + 2, y=sidebar.rect.bottom - 1, button=0))
+    _, urgent_back = _sidebar_footer(app)
+    assert "Ctrl+C/Esc" in urgent_back and "1/2 ›" in urgent_back
+    app.app.close()
 
 
 def test_sidebar_single_row_footer_keeps_the_fixed_prefix_ahead_of_the_flowing_hint(tmp_path: Path, monkeypatch):
-    """A short terminal gives the sidebar one footer row: fixed keys first, hint only in spare room."""
+    """A short terminal gives the sidebar one footer row: fixed keys first, hint in spare room, urgent preempts."""
     monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
     app = build_app()
     app._workspaces_file = tmp_path / "workspaces.json"
@@ -4454,15 +4524,25 @@ def test_sidebar_single_row_footer_keeps_the_fixed_prefix_ahead_of_the_flowing_h
     app.app.dispatch(KeyEvent(key="backtab"))
     app.app.dispatch(KeyEvent(key="backtab"))
     assert app.app.focused_widget() is app.composer
+    sidebar = app._sidebar
+    assert sidebar is not None
 
     narrow = _canvas_text(app).splitlines()[-2].split("│", 1)[0].rstrip()
-    assert "Shift+Tab" in narrow and "Ctrl+Shift+←/→" in narrow
+    assert "Shift+Tab focus" in narrow and "^⇧←/→ nav" in narrow
     assert "…" not in narrow
 
     app._workbench.sidebar_width = 60
     app.app.resize(160, 8)
     wide = _canvas_text(app).splitlines()[-2].split("│", 1)[0]
-    assert "Shift+Tab focus" in wide and "Ctrl+Shift+←/→ prev/next" in wide and "Drag bar" in wide
+    assert "Shift+Tab focus" in wide and "Ctrl+Shift+←/→ prev/next" in wide and "Ctrl+X menu" in wide
+
+    # Urgent hints preempt even a 1-row footer so the user always sees how to interrupt.
+    app._workbench.sidebar_width = 28
+    app.app.resize(120, 8)
+    pinned, sliding = app._sidebar_shortcut_hints()
+    sidebar._shortcut_hints = lambda: (pinned, (("Ctrl+C/Esc", "interrupt"), *sliding))
+    urgent_row = _canvas_text(app).splitlines()[-2].split("│", 1)[0]
+    assert "Ctrl+C/Esc interrupt" in urgent_row
     app.app.close()
 
 
@@ -4479,9 +4559,9 @@ def test_sidebar_fixed_hints_follow_custom_keybinds(tmp_path: Path, monkeypatch)
     app._keybinds["next_workbench_session"] = "ctrl_k"
 
     pinned, flow = _sidebar_footer(app)
-    assert "Ctrl+G focus" in pinned and "Ctrl+J/K" in pinned
+    assert "Ctrl+G focus" in pinned and "Ctrl+J/K nav" in pinned
     assert "Shift+Tab" not in pinned and "Ctrl+Shift" not in pinned
-    assert "Ctrl+G" not in " ".join(flow)
+    assert "Ctrl+G" not in flow
 
 
 async def test_sidebar_slide_animation_runs_only_while_the_footer_is_unfocused_and_stops_on_close(
@@ -4502,53 +4582,79 @@ async def test_sidebar_slide_animation_runs_only_while_the_footer_is_unfocused_a
     token = sidebar._hint_token
     assert token not in app.app.scheduler.animations
 
-    app.app.dispatch(KeyEvent(key="backtab"))  # blur: sliding starts on the next paint
+    app.app.dispatch(KeyEvent(key="backtab"))  # blur: begins in calm hold (timer scheduled, 60fps token idle)
+    _canvas_text(app)
+    assert token not in app.app.scheduler.animations
+    assert sidebar._hint_timer is not None
+    assert sidebar.on_tick() is False
+
+    # Entering the short transition window activates the animation token and repaints on frame change.
+    now[0] += _HINT_HOLD_SECONDS + 0.04
     _canvas_text(app)
     assert token in app.app.scheduler.animations
-    assert sidebar.on_tick() is False, "no repaint while the hint is still held in place"
-    now[0] += _HINT_SLIDE_HOLD + 1.5 / _HINT_SLIDE_SPEED
-    assert sidebar.on_tick() is True, "the next column moved"
+    assert sidebar.on_tick() is False, "no repaint when clock has not advanced to a new visual frame"
+    now[0] += 0.04
+    assert sidebar.on_tick() is True, "transition frame changed"
     _canvas_text(app)
     assert sidebar.on_tick() is False
 
-    app.app.dispatch(KeyEvent(key="backtab"))  # focus: the contextual sidebar keys replace the slide
-    assert token not in app.app.scheduler.animations
-
-    app.app.dispatch(KeyEvent(key="backtab"))  # blur again
-    _canvas_text(app)
-    assert token in app.app.scheduler.animations
-
+    # Advance to hint #2, then push a modal page: pauses animation AND preserves phase across modal duration.
+    now[0] += _HINT_IN_SECONDS + 0.2
+    _, flow_at_2 = _sidebar_footer(app)
+    assert "2/" in flow_at_2
     page = app.app.push_screen(Screen(Text("covering page"), name="page", modal=True))
     _canvas_text(app)
-    assert token not in app.app.scheduler.animations, "a covering page pauses the slide"
+    assert token not in app.app.scheduler.animations, "a covering page pauses the animation"
+    assert sidebar._hint_timer is None
     assert app._status_right().text.strip() != "", "a covered footer no longer takes the status line's keys slot"
+    now[0] += 30.0
+    app.root.shortcut_index += 5
     app.app.pop_screen()
-    _canvas_text(app)
-    assert token in app.app.scheduler.animations and app.app.screens.top is not page
+    _, flow_after_modal = _sidebar_footer(app)
+    assert app.app.screens.top is not page
+    assert "2/" in flow_after_modal, "phase is preserved across covering modal pages instead of restarting"
 
+    # Window blur pauses animation/timer and preserves phase across blur duration.
     app.app.window_focused = False
     _canvas_text(app)
-    assert token not in app.app.scheduler.animations, "an unfocused terminal pauses the slide"
-    app.app.window_focused = True
-    _canvas_text(app)
-    assert token in app.app.scheduler.animations
-
-    sidebar._reset_hint_scroll()
-    assert sidebar.on_tick() is False
-    assert token not in app.app.scheduler.animations, "missing scroll state releases the frame token"
-    _canvas_text(app)
-    assert token in app.app.scheduler.animations
-
-    app.app.dispatch(KeyEvent(key="ctrl_backslash"))  # hiding the sidebar stops the slide immediately
     assert token not in app.app.scheduler.animations
+    assert sidebar._hint_timer is None
+    now[0] += 30.0
+    app.app.window_focused = True
+    _, flow_after_blur = _sidebar_footer(app)
+    assert "2/" in flow_after_blur, "phase is preserved across window blur"
+
+    # Shrinking height to footer_rows == 0 releases timers and animations cleanly.
+    app.app.resize(120, 3)
+    _canvas_text(app)
+    assert token not in app.app.scheduler.animations
+    assert sidebar._hint_timer is None
+    app.app.resize(120, 30)
+    _canvas_text(app)
+
+    # Focusing the sidebar releases the animation token and cancels any pending hold timer.
+    app.app.dispatch(KeyEvent(key="backtab"))
+    assert token not in app.app.scheduler.animations
+    assert sidebar._hint_timer is None
+
+    # Hiding the sidebar stops animation and timer immediately.
+    app.app.dispatch(KeyEvent(key="backtab"))
+    _canvas_text(app)
+    now[0] += _HINT_HOLD_SECONDS + 0.04
+    _canvas_text(app)
+    assert token in app.app.scheduler.animations
+    app.app.dispatch(KeyEvent(key="ctrl_backslash"))
+    assert token not in app.app.scheduler.animations
+    assert sidebar._hint_timer is None
 
     app.app.dispatch(KeyEvent(key="backtab"))  # open and focus
     app.app.dispatch(KeyEvent(key="backtab"))  # blur again
     _canvas_text(app)
-    assert token in app.app.scheduler.animations
+    assert sidebar._hint_timer is not None
 
     app.app.close()
     assert token not in app.app.scheduler.animations
+    assert sidebar._hint_timer is None
 
 
 def test_sidebar_footer_rescues_a_pinned_key_that_the_fixed_row_cannot_fit(tmp_path: Path, monkeypatch):
@@ -4561,27 +4667,34 @@ def test_sidebar_footer_rescues_a_pinned_key_that_the_fixed_row_cannot_fit(tmp_p
     app.app.mount()
     app.app.dispatch(KeyEvent(key="backtab"))
     app.app.dispatch(KeyEvent(key="backtab"))
+
+    # At MIN_SIDEBAR_WIDTH (18), compact keys keep both pinned keys on row 1 without losing either.
     app._workbench.sidebar_width = 18
     app.app.request_layout()
-
-    pinned_line, flow = _sidebar_footer(app)
+    pinned_narrow, flow_narrow = _sidebar_footer(app)
     assert app._sidebar is not None and app._sidebar.rect.width == 18
-    assert pinned_line == " Shift+Tab"
-    assert flow == " Ctrl+Shift+←/→", "the key the fixed row dropped is still advertised in the flow"
+    assert "⇧Tab" in pinned_narrow and "^⇧←/→" in pinned_narrow
+    assert "Ctrl+X menu" in flow_narrow
 
-    app._workbench.sidebar_width = 28
-    app.app.resize(120, 30)
-    app._keybinds["toggle_sidebar_focus"] = "ctrl_alt_shift_9"
-    app.app.request_layout()
-    from zettcode.keybinds import format_keybind
+    # Focused sidebar keeps sensible labels at 36 cols (never cryptic bare `c`) and preserves exit key at 18 cols.
+    session_top = (("c", "fold"), ("p", "pin"), ("i", "rename"), ("x", "close"), ("↑↓", ""))
+    fitted_36 = WorkspaceSidebar._fit_focused_pairs(session_top, 36)
+    assert ("c", "fold") in fitted_36 and ("c", "") not in fitted_36
+    bottom_18 = WorkspaceSidebar._fit_focused_pairs(
+        (("Enter", "open"), ("n", "new"), ("Shift+Tab", "")), 18, preserve_last=True
+    )
+    assert any(k in ("Shift+Tab", "⇧Tab") for k, _ in bottom_18)
 
-    pinned_line, flow = _sidebar_footer(app)
-    assert format_keybind("ctrl_alt_shift_9") in pinned_line
-    assert "prev/next" in flow, "a long custom focus key pushes the session pair into the flow, not off screen"
+    # When pinned keys genuinely exceed the fixed row's budget, overflow keys are rescued into the flow.
+    pinned_pairs = (("SuperLongFocusKey", "focus"), ("AnotherVeryLongKey", "prev/next"))
+    fixed, kept = WorkspaceSidebar._fit_fixed_pairs(pinned_pairs, 20)
+    assert kept == 1 and fixed == (("SuperLongFocusKey", ""),)
+    rescued = app._sidebar._rescue_dropped_pinned(pinned_pairs, kept, (("Ctrl+X", "menu"),), 20)
+    assert rescued[0][0] == "AnotherVeryLongKey"
     app.app.close()
 
 
-def test_sidebar_footer_never_advertises_unbound_keys(tmp_path: Path, monkeypatch):
+def test_sidebar_footer_never_advertises_unbound_keys_and_fills_full_dock(tmp_path: Path, monkeypatch):
     monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
     app = build_app()
     app._workspaces_file = tmp_path / "workspaces.json"
@@ -4600,10 +4713,14 @@ def test_sidebar_footer_never_advertises_unbound_keys(tmp_path: Path, monkeypatc
     assert "(unbound)" not in pinned and "(unbound)" not in flow
     assert "(unbound)" not in _canvas_text(app)
 
-    sidebar._shortcut_hints = None  # the fallback footer filters the same way
+    # Even with empty fixed row (fallback mode), both footer content rows carry the surface dock fill.
+    sidebar._shortcut_hints = None
+    canvas = app.app.render()
+    assert canvas.cells[sidebar.rect.bottom - 2][sidebar.rect.x].style.background == app.app.theme.surface
+    assert canvas.cells[sidebar.rect.bottom - 1][sidebar.rect.x].style.background == app.app.theme.surface
     pinned, flow = _sidebar_footer(app)
     assert "(unbound)" not in pinned and "(unbound)" not in flow
-    assert "Drag bar" in " ".join((pinned, flow))
+    assert "/keybinds rebind" in " ".join((pinned, flow))
 
     app.app.dispatch(KeyEvent(key="backtab"))
     assert "(unbound)" not in _canvas_text(app)
@@ -4623,21 +4740,161 @@ def test_sidebar_sliding_phase_survives_a_hint_list_change(tmp_path: Path, monke
     sidebar = app._sidebar
     assert sidebar is not None
     _sidebar_footer(app)
-    width = sidebar.rect.width
-    now[0] = 1_000.0 + _HINT_SLIDE_HOLD + (9 + width) / _HINT_SLIDE_SPEED
+    now[0] = 1_000.0 + _HINT_CYCLE_SECONDS + 0.1
     _, flow_before = _sidebar_footer(app)
-    assert flow_before == " Ctrl+X menu"
+    assert "2/" in flow_before and "Ctrl+X menu" not in flow_before
     started = sidebar._hint_scroll_start
     sidebar.set_keybind_hints(focus="Shift+Tab", toggle="Ctrl+\\", chord="Ctrl+X")
-    assert sidebar._hint_scroll_start == started, "changing keybind hints does not restart the slide"
+    assert sidebar._hint_scroll_start == started, "changing keybind hints does not restart the cycle"
     pinned, sliding = app._sidebar_shortcut_hints()
-    sidebar._shortcut_hints = lambda: (pinned, (*sliding, ("Ctrl+C", "interrupt")))
+    sidebar._shortcut_hints = lambda: (pinned, (*sliding, ("F9", "custom")))
 
     now[0] += 0.1
     _, flow_after = _sidebar_footer(app)
     assert sidebar._hint_scroll_start == started
-    assert flow_after == " Ctrl+X menu", "a new hint at the end does not restart the slide at Drag bar"
+    assert flow_after.split()[0] == flow_before.split()[0], "a new hint at the end does not restart at hint 1"
     app.app.close()
+
+
+async def test_sidebar_footer_surfaces_urgent_interrupt_and_alert_immediately(tmp_path: Path, monkeypatch):
+    """Urgent hints preempt with semantic colors, alternate cleanly when multiple exist, and pause regular phase."""
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    now = [1_000.0]
+    app.app.clock = lambda: now[0]
+    app.app.resize(120, 30)
+    app.app.mount()
+    app.app.dispatch(KeyEvent(key="backtab"))
+    app.app.dispatch(KeyEvent(key="backtab"))
+    sidebar = app._sidebar
+    assert sidebar is not None
+
+    # Advance to hint #2 in the normal flow so we can verify phase survives a long urgent turn.
+    _sidebar_footer(app)
+    now[0] = 1_000.0 + _HINT_CYCLE_SECONDS + 0.2
+    _, flow_normal = _sidebar_footer(app)
+    assert "2/" in flow_normal
+
+    # Inject a single urgent interrupt hint: surfaces immediately in theme.error without a pager.
+    pinned, sliding = app._sidebar_shortcut_hints()
+    sidebar._shortcut_hints = lambda: (pinned, (("Ctrl+C/Esc", "interrupt"), *sliding))
+    canvas = app.app.render()
+    flow_y = sidebar.rect.bottom - 1
+    flow_row = "".join(canvas.cells[flow_y][sidebar.rect.x + dx].character for dx in range(sidebar.rect.width))
+    assert "Ctrl+C/Esc interrupt" in flow_row
+    assert "1/" not in flow_row and "2/" not in flow_row
+    assert canvas.cells[flow_y][sidebar.rect.x + 1].style.foreground == app.app.theme.error
+    assert sidebar._hint_animating is False
+
+    # Two simultaneous urgent hints (interrupt + alert) schedule a wake timer, hover-freeze, and click-cycle.
+    sidebar._shortcut_hints = lambda: (
+        pinned,
+        (("Ctrl+C/Esc", "interrupt"), ("Ctrl+X !", "next alert"), *sliding),
+    )
+    canvas = app.app.render()
+    assert sidebar._hint_timer is not None
+    now[0] += _HINT_HOLD_SECONDS + 0.1
+    canvas = app.app.render()
+    flow_row = "".join(canvas.cells[flow_y][sidebar.rect.x + dx].character for dx in range(sidebar.rect.width))
+    assert "next alert" in flow_row and "2/2 ›" in flow_row
+    assert canvas.cells[flow_y][sidebar.rect.x + 1].style.foreground == app.app.theme.warning
+
+    # Hovering keeps urgent hint #2 frozen rather than snapping back to hint #1.
+    app.app.dispatch(MouseEvent(action=MouseAction.MOVE, x=sidebar.rect.x + 2, y=flow_y, button=3))
+    now[0] += _HINT_HOLD_SECONDS * 2
+    _, flow_hovered_urgent = _sidebar_footer(app)
+    assert "next alert" in flow_hovered_urgent
+
+    # Clicking Row 2 during urgent mode cycles urgent hints without stealing composer focus
+    # and gives the newly shown urgent hint a full hold window after unhovering.
+    app.app.dispatch(MouseEvent(action=MouseAction.DOWN, x=sidebar.rect.x + 2, y=flow_y, button=0))
+    assert app.app.focused_widget() is app.composer
+    _, flow_clicked_urgent = _sidebar_footer(app)
+    assert "Ctrl+C/Esc" in flow_clicked_urgent
+    app.app.dispatch(MouseEvent(action=MouseAction.MOVE, x=sidebar.rect.right + 10, y=flow_y, button=3))
+    now[0] += _HINT_HOLD_SECONDS * 0.5
+    _, flow_urgent_held = _sidebar_footer(app)
+    assert "Ctrl+C/Esc" in flow_urgent_held, "stepped urgent hint gets a full fresh hold window"
+
+    # Even after a long urgent run (20 s), clearing urgent restores regular hint #2 cleanly.
+    now[0] += 20.0
+    sidebar._shortcut_hints = lambda: (pinned, sliding)
+    _, flow_resumed = _sidebar_footer(app)
+    assert "2/" in flow_resumed
+
+    # Even when compacted to key-only, urgent hints retain their semantic tone.
+    compact_urgent = WorkspaceSidebar._fit_flow_hint(("Ctrl+C/Esc", "interrupt"), 7)
+    assert compact_urgent is not None and compact_urgent.tone == "interrupt"
+    app.app.close()
+
+
+def test_sidebar_footer_hover_pauses_and_click_steps_without_stealing_focus(tmp_path: Path, monkeypatch):
+    """Hovering lifts the row, snaps mid-transition cleanly, shows pointer cursor; clicking steps without focus steal."""
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    now = [1_000.0]
+    app.app.clock = lambda: now[0]
+    app.app.resize(120, 30)
+    app.app.mount()
+    app.app.dispatch(KeyEvent(key="backtab"))
+    app.app.dispatch(KeyEvent(key="backtab"))
+    sidebar = app._sidebar
+    assert sidebar is not None and app.app.focused_widget() is app.composer
+
+    _, flow1 = _sidebar_footer(app)
+    assert "⌘ Ctrl+X menu" in flow1 and "1/" in flow1 and flow1.rstrip().endswith("›")
+    flow_y = sidebar.rect.bottom - 1
+
+    # Move pointer over the flow row mid-transition: snaps to a clean settled hint and highlights the row + pager.
+    now[0] += _HINT_HOLD_SECONDS + _HINT_OUT_SECONDS * 0.5
+    app.app.dispatch(MouseEvent(action=MouseAction.MOVE, x=sidebar.rect.x + 2, y=flow_y, button=3))
+    canvas_hover = app.app.render()
+    flow_paused = "".join(canvas_hover.cells[flow_y][sidebar.rect.x + dx].character for dx in range(sidebar.rect.width))
+    assert "⌘ Ctrl+X menu" in flow_paused, "hovering mid-transition snaps to crisp settled text"
+    assert canvas_hover.cells[flow_y][sidebar.rect.x].style.background == app.app.theme.surface_alt
+    assert canvas_hover.cells[flow_y][sidebar.rect.right - 2].style.foreground == app.app.theme.accent_bright
+    assert sidebar._pointer_cursor_active is True
+    assert sidebar._hint_animating is False
+
+    # Time passing while hovered does not advance the hint.
+    now[0] += _HINT_CYCLE_SECONDS * 3
+    _, flow_still_paused = _sidebar_footer(app)
+    assert flow_still_paused.strip() == flow_paused.strip()
+
+    # Clicking the flow row steps immediately to hint #2 without stealing focus from the composer.
+    app.app.dispatch(MouseEvent(action=MouseAction.DOWN, x=sidebar.rect.x + 2, y=flow_y, button=0))
+    assert app.app.focused_widget() is app.composer
+    _, flow2 = _sidebar_footer(app)
+    assert "2/" in flow2 and "Ctrl+X menu" not in flow2
+
+    # Leaving the footer resets the pointer cursor and resumes the clock cleanly.
+    app.app.dispatch(MouseEvent(action=MouseAction.MOVE, x=sidebar.rect.right + 10, y=flow_y, button=3))
+    assert sidebar._pointer_cursor_active is False
+    now[0] += _HINT_CYCLE_SECONDS + 0.1
+    _, flow3 = _sidebar_footer(app)
+    assert "3/" in flow3
+
+    # Clicking during the incoming half of transition 3 -> 4 (while hint #4 is already gliding in) jumps to #5.
+    now[0] += _HINT_HOLD_SECONDS + _HINT_OUT_SECONDS + _HINT_IN_SECONDS * 0.5
+    _sidebar_footer(app)
+    app.app.dispatch(MouseEvent(action=MouseAction.DOWN, x=sidebar.rect.x + 2, y=flow_y, button=0))
+    _, flow_jumped = _sidebar_footer(app)
+    assert "5/" in flow_jumped
+    app.app.close()
+
+
+def test_sidebar_footer_compacts_verbose_flow_hints_monotonically():
+    """Long hints compact cleanly in narrow sidebars and never drop labels monotonically when widened."""
+    fitted_24 = WorkspaceSidebar._fitting_hints((("Option+↑/↓", "jump to message"),), 24)
+    assert fitted_24 == (("Option+↑/↓", "jump msg"),)
+    fitted_18 = WorkspaceSidebar._fitting_hints((("Option+↑/↓", "jump to message"),), 18)
+    assert fitted_18 == (("⌥↑/↓", "jump msg"),)
+    # Widening from 20 -> 24 with reserve_pager=True must never drop PgUp/PgDn's label.
+    pool = tuple((f"Ctrl+X {i}", f"act{i}") for i in range(9)) + (("PgUp/PgDn", "scroll"),)
+    at_24 = dict(WorkspaceSidebar._fitting_hints(pool, 24, reserve_pager=True))
+    assert at_24.get("PgUp/PgDn") == "scroll"
 
 
 def test_status_line_keeps_its_keys_when_the_sidebar_has_no_footer_rows(tmp_path: Path, monkeypatch):
@@ -4674,9 +4931,126 @@ def test_sidebar_footer_hides_status_keys_but_keeps_plugin_segments(tmp_path: Pa
     app.app.close()
 
 
-def test_sidebar_hint_slicing_keeps_wide_glyphs_aligned():
+def test_sidebar_hint_slicing_and_edge_fade_handle_wide_and_combining_glyphs():
     from zettcode.tui import Span, Style
 
+    # Wide glyph straddling left edge leaves a blank cell; wide glyph overflowing right stops across spans.
     spans = (Span("a界b", Style()), Span("c", Style()))
-    clipped = WorkspaceSidebar._slice_hint_spans(spans, 2, 4)
-    assert "".join(span.text for span in clipped) == " bc"
+    assert "".join(span.text for span in WorkspaceSidebar._slice_hint_spans(spans, 2, 4)) == " bc"
+    overflow_spans = (Span("a界", Style()), Span("x", Style()))
+    assert "".join(span.text for span in WorkspaceSidebar._slice_hint_spans(overflow_spans, 0, 2)) == "a"
+    # Combining mark after left-edge wide padding is not attached to the padding space.
+    comb_spans = (Span("界\u0301a", Style()),)
+    assert "".join(span.text for span in WorkspaceSidebar._slice_hint_spans(comb_spans, 1, 3)) == " a"
+    # Edge fade keeps combining marks glued to their base glyph and preserves style flags.
+    faded = WorkspaceSidebar._fade_edge_spans(
+        (Span("ae\u0301", Style(foreground="#ffffff", background="#2d353b", bold=True)),),
+        background="#2d353b",
+        fade_left=False,
+        fade_right=True,
+    )
+    assert [s.text for s in faded] == ["a", "e\u0301"]
+    assert faded[-1].style.foreground != "#ffffff" and faded[-1].style.bold is True
+
+
+def test_keybinds_page_captures_complex_option_command_and_multi_modifier_combos():
+    from zettcode.app.ui.widgets.keybinds_page import KeybindsPage
+
+    captured: list[tuple[str, str]] = []
+    page = KeybindsPage(
+        {},
+        on_change=lambda action, key: captured.append((action, key)),
+        on_reset_all=lambda: None,
+        on_cancel=lambda: None,
+    )
+    harness = Harness(page, width=90, height=20)
+    # Enter capture mode on toggle_sidebar and press Option+Cmd+S.
+    harness.app.dispatch(KeyEvent(key="enter"))
+    assert page.capturing is True
+    harness.app.dispatch(KeyEvent(key="s", alt=True, meta=True))
+    assert page.capturing is False
+    assert captured[-1] == ("toggle_sidebar", "alt_meta_s")
+
+    # Capture Ctrl+Option+Shift+Cmd+K and Option+Cmd+-.
+    harness.app.dispatch(KeyEvent(key="enter"))
+    harness.app.dispatch(KeyEvent(key="ctrl_k", alt=True, shift=True, meta=True))
+    assert captured[-1] == ("toggle_sidebar", "ctrl_alt_shift_meta_k")
+
+    harness.app.dispatch(KeyEvent(key="enter"))
+    harness.app.dispatch(KeyEvent(key="-", alt=True, meta=True))
+    assert captured[-1] == ("toggle_sidebar", "alt_meta_-")
+
+    # macOS Option-composed text gives an actionable terminal-configuration hint instead of failing silently.
+    harness.app.dispatch(KeyEvent(key="enter"))
+    harness.app.dispatch(TextEvent(text="ß"))
+    assert page.capturing is True
+    assert "Kitty keyboard protocol" in page._note
+
+
+def test_complex_option_command_shortcut_dispatches_end_to_end_from_raw_kitty_bytes(tmp_path: Path, monkeypatch):
+    """Rebinding ``toggle_sidebar`` to ``Option+Cmd+S`` triggers live from raw Kitty ``CSI 223::115;11u`` bytes."""
+    from zettcode.tui.input.bridge import translate
+    from zettcode.tui.input.decoder import InputDecoder
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    app.app.mount()
+    app.rebind_key("toggle_sidebar", "Option+Cmd+S", persist=False)
+    assert app._sidebar_visible is False
+
+    events = [translate(ev) for ev in InputDecoder().feed(b"\x1b[223::115;11u")]
+    assert len(events) == 1
+    app.app.dispatch(events[0])
+    assert app._sidebar_visible is True
+    app.app.close()
+
+
+def test_sidebar_footer_overlapping_hover_and_urgent_pause_does_not_double_shift_and_clears_pointer_cursor(
+    tmp_path: Path, monkeypatch
+):
+    """Overlapping hover + urgent pauses preserve exact phase, and focus/modal clears the pointer cursor."""
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    now = [1_000.0]
+    app.app.clock = lambda: now[0]
+    app.app.resize(120, 30)
+    app.app.mount()
+    app.app.dispatch(KeyEvent(key="backtab"))
+    app.app.dispatch(KeyEvent(key="backtab"))
+    sidebar = app._sidebar
+    assert sidebar is not None
+    flow_y = sidebar.rect.bottom - 1
+
+    # Start at t=1000, hover at t=1001, urgent starts at t=1002, unhover at t=1005, urgent clears at t=1008.
+    _sidebar_footer(app)
+    assert sidebar._hint_scroll_start == 1_000.0
+    now[0] = 1_001.0
+    app.app.dispatch(MouseEvent(action=MouseAction.MOVE, x=sidebar.rect.x + 2, y=flow_y, button=3))
+    assert sidebar._pointer_cursor_active is True
+
+    pinned, sliding = app._sidebar_shortcut_hints()
+    now[0] = 1_002.0
+    sidebar._shortcut_hints = lambda: (pinned, (("Ctrl+C/Esc", "interrupt"), *sliding))
+    _sidebar_footer(app)
+
+    now[0] = 1_005.0
+    app.app.dispatch(MouseEvent(action=MouseAction.MOVE, x=sidebar.rect.right + 10, y=flow_y, button=3))
+    assert sidebar._pointer_cursor_active is False
+
+    now[0] = 1_008.0
+    sidebar._shortcut_hints = lambda: (pinned, sliding)
+    _sidebar_footer(app)
+    # Saved elapsed time must be exactly 1.0s (not negative / shifted into the future).
+    assert sidebar._hint_scroll_start == 1_007.0
+
+    # Hovering Row 1 and clicking it focuses the sidebar AND clears the pointer cursor cleanly.
+    row1_y = sidebar.rect.bottom - 2
+    app.app.dispatch(MouseEvent(action=MouseAction.MOVE, x=sidebar.rect.x + 2, y=row1_y, button=3))
+    assert sidebar._pointer_cursor_active is True
+    app.app.dispatch(MouseEvent(action=MouseAction.DOWN, x=sidebar.rect.x + 2, y=row1_y, button=0))
+    assert app.app.focused_widget() is sidebar
+    assert sidebar._pointer_cursor_active is False
+    app.app.close()

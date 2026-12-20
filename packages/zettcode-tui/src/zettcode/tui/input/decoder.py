@@ -115,7 +115,7 @@ class InputDecoder:
         # "ESC <printable>" is how a terminal spells Alt-<key>; anything else
         # left over is the Escape key on its own.
         if len(data) >= 2 and 0x20 <= data[1] < 0x7F:
-            return InputEvent(EventType.KEY, key=chr(data[1]), alt=True)
+            return InputEvent(EventType.KEY, key="space" if data[1] == 0x20 else chr(data[1]), alt=True)
         return InputEvent(EventType.KEY, key="escape")
 
     def _next(self) -> tuple[InputEvent | None, int, bool]:
@@ -218,13 +218,18 @@ class InputDecoder:
                 return InputEvent(EventType.KEY, key="alt_enter"), 2, False
             if data[1] in (0x08, 0x7F):
                 return InputEvent(EventType.KEY, key="alt_backspace"), 2, False
+            if data[1] in CONTROL_KEYS and data[1] != 0x03:
+                # Exempt 0x03 (Ctrl+C) so a rapid Esc + Ctrl+C abort sequence stays two cancel keys.
+                ctrl_name = CONTROL_KEYS[data[1]]
+                combined = f"ctrl_alt_{ctrl_name[5:]}" if ctrl_name.startswith("ctrl_") else f"alt_{ctrl_name}"
+                return InputEvent(EventType.KEY, key=combined), 2, False
             if data[1] in (ord("["), ord("O")):
                 # ``ESC [`` and ``ESC O`` may still grow into a control sequence
                 # the tables do not list, so wait for the timeout rather than
                 # guessing that the user pressed Alt with a bracket.
                 return None, 0, True
             if 0x20 <= data[1] < 0x7F:
-                return InputEvent(EventType.KEY, key=chr(data[1]), alt=True), 2, False
+                return InputEvent(EventType.KEY, key="space" if data[1] == 0x20 else chr(data[1]), alt=True), 2, False
             return InputEvent(EventType.KEY, key="escape"), 1, False
         if first < 0x20:
             return None, 1, False
@@ -251,11 +256,13 @@ class InputDecoder:
 
 
 def _meta_ascii(byte: int) -> str | None:
-    """Return the printable ASCII character a high-bit Meta byte encodes, if any."""
+    """Return the printable ASCII key a high-bit Meta byte encodes, if any."""
     if not 0x80 <= byte <= 0xFF:
         return None
     masked = byte & 0x7F
-    return chr(masked) if 0x20 <= masked < 0x7F else None
+    if masked == 0x20:
+        return "space"
+    return chr(masked) if 0x20 < masked < 0x7F else None
 
 
 def _could_complete_utf8(data: bytes) -> bool:

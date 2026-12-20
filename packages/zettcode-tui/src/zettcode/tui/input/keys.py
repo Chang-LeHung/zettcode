@@ -78,9 +78,102 @@ CONTROL_KEYS: dict[int, str] = {
 
 
 #: Modifier bits of a modified key, most significant first: the parameter a terminal
-#: reports is one plus a mask, and the lock bits above these are dropped — whether a
-#: program sees Ctrl depends on Caps Lock, which is not a modifier anyone binds.
-MODIFIER_BITS = ((8, "super"), (4, "ctrl"), (2, "alt"), (1, "shift"))
+#: reports is one plus a mask, and lock bits (Caps/Num Lock) are dropped. Both Super (8)
+#: and Meta (32) map to ``super`` (Command/Meta) because terminals disagree on which bit
+#: carries the Command/Meta key.
+MODIFIER_BITS = ((32, "meta"), (8, "super"), (4, "ctrl"), (2, "alt"), (1, "shift"))
+
+#: Kitty keyboard protocol PUA key codes for standalone modifier presses (Left/Right Shift,
+#: Ctrl, Alt, Super, Hyper, Meta, ISO Level 3/5 Shift). Ignored when pressed on their own.
+_KITTY_MODIFIER_KEYS = range(57441, 57455)
+
+#: Fallback map from macOS US-QWERTY Option-composed characters back to their physical ASCII
+#: key when a terminal sends ``CSI <code> ; <mods> u`` without the ``:base`` alternate key.
+_MACOS_OPTION_MAP: dict[str, str] = {
+    "å": "a",
+    "∫": "b",
+    "ç": "c",
+    "∂": "d",
+    "ƒ": "f",
+    "©": "g",
+    "˙": "h",
+    "∆": "j",
+    "˚": "k",
+    "¬": "l",
+    "µ": "m",
+    "ø": "o",
+    "π": "p",
+    "œ": "q",
+    "®": "r",
+    "ß": "s",
+    "†": "t",
+    "√": "v",
+    "∑": "w",
+    "≈": "x",
+    "¥": "y",
+    "Ω": "z",
+    # Option+Shift letters on macOS US layout
+    "Å": "a",
+    "ı": "b",
+    "Ç": "c",
+    "Î": "d",
+    "Ï": "f",
+    "˝": "g",
+    "Ó": "h",
+    "Ô": "j",
+    "": "k",
+    "Ò": "l",
+    "Â": "m",
+    "Ø": "o",
+    "∏": "p",
+    "Œ": "q",
+    "‰": "r",
+    "Í": "s",
+    "ˇ": "t",
+    "◊": "v",
+    "„": "w",
+    "˛": "x",
+    "Á": "y",
+    "¸": "z",
+    # Digits and punctuation
+    "¡": "1",
+    "™": "2",
+    "£": "3",
+    "¢": "4",
+    "∞": "5",
+    "§": "6",
+    "¶": "7",
+    "•": "8",
+    "ª": "9",
+    "º": "0",
+    "–": "-",
+    "≠": "=",
+    "“": "[",
+    "‘": "]",
+    "«": "\\",
+    "…": ";",
+    "æ": "'",
+    "≤": ",",
+    "≥": ".",
+    "÷": "/",
+    "—": "-",
+    "±": "=",
+    "”": "[",
+    "’": "]",
+    "»": "\\",
+    "Ú": ";",
+    "Æ": "'",
+    "¯": ",",
+    "˘": ".",
+    "¿": "/",
+}
+
+#: Punctuation characters that use legacy control-key names when combined with Ctrl.
+_CTRL_PUNCTUATION_NAMES: dict[str, str] = {
+    "\\": "backslash",
+    "]": "rbracket",
+    "_": "underscore",
+}
 
 #: Keys the modified encoding names by code point instead of by character.
 NAMED_CODES: dict[int, str] = {
@@ -131,10 +224,6 @@ LETTER_KEYS: dict[bytes, str] = {
     b"Z": "backtab",
 }
 
-#: Longest modifier parameter this decoder reads. A terminal may report more bits
-#: than there are names for; the extra ones are ignored rather than fatal.
-_MODIFIER_LIMIT = 256
-
 
 def split_csi(data: bytes) -> tuple[bytes, bytes, int] | None:
     """Return ``(parameters, final, length)`` of one complete control sequence.
@@ -171,9 +260,32 @@ def modifiers_of(parameter: bytes) -> tuple[bool, bool, bool, bool]:
         value = int(parameter) if parameter else 1
     except ValueError:
         return (False, False, False, False)
-    mask = max(0, min(value, _MODIFIER_LIMIT) - 1)
+    if value <= 1:
+        return (False, False, False, False)
+    mask = value - 1
     flags = {name: bool(mask & bit) for bit, name in MODIFIER_BITS}
-    return (flags["shift"], flags["alt"], flags["ctrl"], flags["super"])
+    return (flags["shift"], flags["alt"], flags["ctrl"], flags["super"] or flags["meta"])
+
+
+def _event_type_of(parameter: bytes) -> int:
+    """Return the Kitty keyboard event type (1=press, 2=repeat, 3=release; default 1)."""
+    if b":" not in parameter:
+        return 1
+    parts = parameter.split(b":", 1)
+    return _number(parts[1], default=1)
+
+
+def _parse_code_field(field: bytes) -> tuple[int, int | None, int | None]:
+    """Parse a Kitty ``code[:shifted[:base]]`` parameter into ``(code, shifted, base)``."""
+    parts = field.split(b":")
+    code = _number(parts[0], default=-1)
+    shifted = _number(parts[1], default=-1) if len(parts) > 1 and parts[1] else -1
+    base = _number(parts[2], default=-1) if len(parts) > 2 and parts[2] else -1
+    return (
+        code,
+        shifted if shifted >= 0 else None,
+        base if base >= 0 else None,
+    )
 
 
 def modified(base: str, *, shift: bool = False, alt: bool = False, ctrl: bool = False, super_: bool = False) -> str:
@@ -184,6 +296,12 @@ def modified(base: str, *, shift: bool = False, alt: bool = False, ctrl: bool = 
     encoding lands on the same binding as one reached through the fixed table.
     Shift-Tab keeps its own name, which is what the table calls it.
     """
+    if base == "backtab":
+        if alt or ctrl or super_:
+            base = "tab"
+            shift = True
+        else:
+            return "backtab"
     if base == "tab" and shift and not (alt or ctrl or super_):
         return "backtab"
     # The Super bit is the Command key on macOS; bindings spell it ``meta`` (``cmd``/``super``
@@ -237,9 +355,30 @@ def meta_csi(data: bytes) -> tuple[str | None, int] | None:
         return (None, 0)
     parameters, final, length = csi
     named, _ = csi_event(parameters, final)
-    if named not in META_KEYS:
+    if named is None:
         return None
-    return (f"alt_{named}", length + 1)
+    # Allow Alt combined with an already-modified cursor key (e.g. ``ESC ESC [ 1;5C`` -> ``ctrl_alt_right``).
+    mods: set[str] = {"alt"}
+    rest = named
+    while "_" in rest:
+        head, tail = rest.split("_", 1)
+        if head in ("ctrl", "alt", "shift", "meta") and tail:
+            mods.add(head)
+            rest = tail
+        else:
+            break
+    if rest not in META_KEYS:
+        return None
+    return (
+        modified(
+            rest,
+            ctrl="ctrl" in mods,
+            alt="alt" in mods,
+            shift="shift" in mods,
+            super_="meta" in mods,
+        ),
+        length + 1,
+    )
 
 
 def csi_event(parameters: bytes, final: bytes) -> tuple[str | None, str | None]:
@@ -254,57 +393,77 @@ def csi_event(parameters: bytes, final: bytes) -> tuple[str | None, str | None]:
         sequence this program has no name for.
     """
     fields = parameters.split(b";")
+    mod_field = fields[1] if len(fields) > 1 else b""
+    if _event_type_of(mod_field) == 3:
+        # Ignore Kitty key-release events; only presses (1) and repeats (2) act on bindings.
+        return (None, None)
     if final == b"u":
-        return _code_event(_number(fields[0]), modifiers_of(fields[1] if len(fields) > 1 else b""))
+        code, shifted, base_code = _parse_code_field(fields[0])
+        return _code_event(code, modifiers_of(mod_field), shifted_code=shifted, base_code=base_code)
     if final == b"~":
         if len(fields) == 3 and _number(fields[0], default=-1) == 27:
             # xterm's modifyOtherKeys form: 27 ; modifiers ; code ~
-            return _code_event(_number(fields[2]), modifiers_of(fields[1]))
+            return _code_event(_number(fields[2], default=-1), modifiers_of(mod_field))
         base = TILDE_KEYS.get(_number(fields[0], default=-1))
         if base is None:
             return (None, None)
-        shift, alt, ctrl, super_ = modifiers_of(fields[1] if len(fields) > 1 else b"")
+        shift, alt, ctrl, super_ = modifiers_of(mod_field)
         return (modified(base, shift=shift, alt=alt, ctrl=ctrl, super_=super_), None)
     base = LETTER_KEYS.get(final)
     if base is None:
         return (None, None)
-    shift, alt, ctrl, super_ = modifiers_of(fields[1] if len(fields) > 1 else b"")
+    shift, alt, ctrl, super_ = modifiers_of(mod_field)
     return (modified(base, shift=shift, alt=alt, ctrl=ctrl, super_=super_), None)
 
 
-def _code_event(code: int, mods: tuple[bool, bool, bool, bool]) -> tuple[str | None, str | None]:
+def _resolve_modified_ascii(code: int, *, base_code: int | None, alt: bool) -> str | None:
+    """Resolve the physical printable ASCII character for a modified key press."""
+    if 0 <= code <= 0x10FFFF:
+        ch = chr(code)
+        if ch.isascii() and ch.isprintable():
+            return ch
+    if base_code is not None and 0 <= base_code <= 0x10FFFF:
+        base_ch = chr(base_code)
+        if base_ch.isascii() and base_ch.isprintable():
+            return base_ch
+    if alt and 0 <= code <= 0x10FFFF:
+        return _MACOS_OPTION_MAP.get(chr(code))
+    return None
+
+
+def _code_event(
+    code: int,
+    mods: tuple[bool, bool, bool, bool],
+    *,
+    shifted_code: int | None = None,
+    base_code: int | None = None,
+) -> tuple[str | None, str | None]:
     """Return (key, text) for a code point and its modifiers, or (None, None) if unusable."""
     shift, alt, ctrl, super_ = mods
-    if code < 0 or code > 0x10FFFF:
-        return (None, None)
-    character = chr(code)
-    if ctrl or super_:
-        if code in NAMED_CODES:
-            return (modified(NAMED_CODES[code], shift=shift, alt=alt, ctrl=ctrl, super_=super_), None)
-        # A control key means a letter or a punctuation mark: Ctrl with a character
-        # outside ASCII is not something a terminal reports, and naming one after a
-        # letter it is not would be worse than ignoring it.
-        if character.isascii() and character.isprintable():
-            if ctrl:
-                name = control_name(character)
-                if super_:
-                    name = f"ctrl_meta_{name[5:]}" if name.startswith("ctrl_") else f"meta_{name}"
-                return (name, None)
-            # Super alone (Command on macOS) with a printable key is a binding, not text.
-            return (modified(character.lower(), alt=alt, shift=shift, super_=True), None)
+    if code < 0 or code > 0x10FFFF or code in _KITTY_MODIFIER_KEYS:
         return (None, None)
     if code in NAMED_CODES:
         base = NAMED_CODES[code]
-        if base == "space":
-            return (None, " ") if not alt else (modified(base, alt=alt, shift=shift), None)
-        return (modified(base, shift=shift, alt=alt, super_=super_), None)
+        if base == "space" and not (ctrl or alt or super_):
+            return (None, " ")
+        return (modified(base, shift=shift, alt=alt, ctrl=ctrl, super_=super_), None)
+    if ctrl or super_ or alt:
+        resolved = _resolve_modified_ascii(code, base_code=base_code, alt=alt)
+        if resolved is None:
+            return (None, None)
+        if ctrl:
+            if not (alt or shift or super_):
+                return (control_name(resolved), None)
+            base = _CTRL_PUNCTUATION_NAMES.get(resolved, resolved.lower())
+            return (modified(base, shift=shift, alt=alt, ctrl=True, super_=super_), None)
+        return (modified(resolved.lower(), alt=alt, shift=shift, super_=super_), None)
+    if shift and shifted_code is not None and 0 <= shifted_code <= 0x10FFFF:
+        shifted_char = chr(shifted_code)
+        if shifted_char.isprintable():
+            return (None, shifted_char)
+    character = chr(code)
     if not character.isprintable():
         return (None, None)
-    if alt:
-        # Alt with a printable key is not text: without the encoding a terminal spells
-        # it "ESC <key>", which this decoder reads as the key with Alt held, and a
-        # binding is what acts on it.
-        return (modified(character.lower(), alt=True, shift=shift, super_=super_), None)
     return (None, character.upper() if shift and character.isalpha() else character)
 
 
