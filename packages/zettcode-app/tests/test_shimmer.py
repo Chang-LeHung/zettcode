@@ -281,13 +281,109 @@ def test_ultra_breathes_gently_after_the_show_and_stops_under_reduced_motion(mon
     assert app._effort_animation is None
 
     first = [span.style.foreground for span in app._header_right().spans if span.text in "ultra"]
+    assert app.root._breathe_token in app.app.scheduler.animations, "the breath runs on the frame loop's own cadence"
     clock[0] += 1.2
     second = [span.style.foreground for span in app._header_right().spans if span.text in "ultra"]
     assert first != second, "resting ultra label shimmers gently with time"
 
     app.app.reduced_motion = True
-    app.root.sync_ultra_breathe()
-    assert app.root._breathe_timer is None
     still = app._header_right()
+    assert app.root._breathe_token not in app.app.scheduler.animations
     clock[0] += 1.2
     assert app._header_right() == still, "reduced motion keeps the resting ultra label still"
+
+
+def test_ultra_breathes_only_when_the_effort_label_is_visible(monkeypatch):
+    """A hidden effort part or a machine with no model shows no resting label, so the breath holds no token."""
+    from dataclasses import replace
+
+    app, clock = shell(monkeypatch)
+    app.app.clock = lambda: clock[0]
+    app.change_effort("ultra")
+    clock[0] += shimmer_seconds("ultra", SCREEN) + 1.0
+    app.settle_effort_animation()
+    app._header_right()
+    assert app.root._breathe_token in app.app.scheduler.animations
+
+    config = app.agent.runtime.config
+    app.agent.runtime.config = replace(config, statusline_hidden=("effort",))
+    app._header_right()
+    assert app.root._breathe_token not in app.app.scheduler.animations
+    assert app.root.on_tick() is False
+
+    app.agent.runtime.config = config
+    app.agent.runtime.active_model = None
+    app._header_right()
+    assert app.root._breathe_token not in app.app.scheduler.animations
+    assert app.root.on_tick() is False
+
+
+def test_ultra_breath_follows_what_the_header_line_actually_shows(monkeypatch):
+    """A replaced header segment without the word holds no token; a session label with it breathes."""
+    from zettcode.tui import Span, TextLine
+
+    app, clock = shell(monkeypatch)
+    app.app.clock = lambda: clock[0]
+    app.change_effort("ultra")
+    clock[0] += shimmer_seconds("ultra", SCREEN) + 1.0
+    app.settle_effort_animation()
+    app._header_right()
+    assert app.root._breathe_token in app.app.scheduler.animations
+
+    app._side = lambda region, side, **kwargs: TextLine((Span("custom header  "),))
+    app._header_right()
+    assert app.root._breathe_token not in app.app.scheduler.animations
+    assert app.root.on_tick() is False
+
+    app.agent.runtime.active_model = None
+    app._side = lambda region, side, **kwargs: TextLine((Span("gpt-4o \u00b7 ultra  "),))
+    app._header_right()
+    assert app.root._breathe_token in app.app.scheduler.animations
+
+
+def test_hidden_effort_never_breathes_even_if_a_plugin_shows_the_word(monkeypatch):
+    """Paint and token ownership agree: a hidden effort part is never tinted, even if the line says ultra."""
+    from dataclasses import replace
+
+    from zettcode.tui import Span, TextLine
+
+    app, clock = shell(monkeypatch)
+    app.app.clock = lambda: clock[0]
+    app.change_effort("ultra")
+    clock[0] += shimmer_seconds("ultra", SCREEN) + 1.0
+    app.settle_effort_animation()
+    app._header_right()
+    assert app.root._breathe_token in app.app.scheduler.animations
+    app._side = lambda region, side, **kwargs: TextLine((Span("ultra  "),))
+    app.agent.runtime.config = replace(app.agent.runtime.config, statusline_hidden=("effort",))
+
+    first = [(span.text, span.style.foreground) for span in app._header_right().spans]
+    assert app.root._breathe_token not in app.app.scheduler.animations
+    assert app.root.on_tick() is False
+    clock[0] += 1.2
+    second = [(span.text, span.style.foreground) for span in app._header_right().spans]
+    assert first == second, "a hidden effort part is never tinted by the breath"
+
+
+def test_the_breath_does_not_rebuild_the_header_segments_outside_the_paint(monkeypatch):
+    """Header-right segment builders still run once per painted frame while the breath is active."""
+    app, clock = shell(monkeypatch)
+    app.app.clock = lambda: clock[0]
+    app.change_effort("ultra")
+    clock[0] += shimmer_seconds("ultra", SCREEN) + 1.0
+    app.settle_effort_animation()
+    harness = _harness(app)
+    harness.render()
+    assert app.root._breathe_token in app.app.scheduler.animations
+
+    calls: list[tuple[str, str]] = []
+    original = app._side
+
+    def counting(region, side, *args, **kwargs):
+        calls.append((region, side))
+        return original(region, side, *args, **kwargs)
+
+    app._side = counting
+    harness.render()
+
+    assert calls.count(("header", "right")) == 1, "the header-right builders run once per painted frame"

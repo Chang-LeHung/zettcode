@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import math
 from collections.abc import Callable, Mapping, Sequence
 from time import monotonic
@@ -26,9 +25,6 @@ LIT, GROOVE, PASSED, AHEAD, KNOB = "\u2501", "\u2500", "\u25cf", "\u25cb", "\u25
 
 #: High-energy effort levels that get live preview glow on the rail.
 _FX_LEVELS = frozenset({"max", "ultra"})
-
-#: Interval (seconds) between preview shimmer ticks while ``max`` or ``ultra`` is selected in the panel.
-_FX_INTERVAL = 0.06
 
 #: Sparkle cycles for the live badge preview in ``/effort``.
 _MAX_SPARKS = ("\u2726", "\u2727", "\u00b7", "\u22c6")
@@ -133,8 +129,10 @@ class EffortPage(Widget):
         self._origin = float(self.start)
         self._set_off = 0.0
         self._token = f"effort-panel:{id(self)}"
+        self._fx_token = f"{self._token}:fx"
         self._moving = False
-        self._fx_timer: asyncio.TimerHandle | None = None
+        self._slide_running = False
+        self._fx_running = False
 
     @property
     def focusable(self) -> bool:
@@ -154,37 +152,69 @@ class EffortPage(Widget):
     def _now(self) -> float:
         return self.app.clock() if self.app is not None else monotonic()
 
+    def _on_top(self) -> bool:
+        """Return whether the screen holding this panel is the topmost interactive layer."""
+        app = self.app
+        if app is None:
+            return False
+        widget: Widget = self
+        while widget.parent is not None:
+            widget = widget.parent
+        layers = list(app.screens)
+        screen = next((layer for layer in layers if layer.widget is widget), None)
+        if screen is None:
+            return False
+        top = next((layer for layer in reversed(layers) if layer.interactive), app.screens.base)
+        return screen is top
+
+    def _animatable(self) -> bool:
+        """Return whether this panel is topmost and the terminal window holds focus."""
+        app = self.app
+        return app is not None and app.window_focused and self._on_top()
+
+    def _slide_active(self) -> bool:
+        return self._moving and self._animatable()
+
     def _fx_active(self) -> bool:
-        return self.app is not None and not self.app.reduced_motion and self.level in _FX_LEVELS
+        app = self.app
+        return (
+            app is not None
+            and not app.reduced_motion
+            and app.window_focused
+            and self._on_top()
+            and self.level in _FX_LEVELS
+        )
 
-    def _sync_fx_timer(self) -> None:
-        if not self._fx_active():
-            self._stop_fx_timer()
-            return
-        if self._fx_timer is not None:
-            return
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return
-        self._fx_timer = loop.call_later(_FX_INTERVAL, self._fx_step)
+    def _sync_animation(self) -> bool:
+        """Hold each frame-loop token only while its animation is visible and wanted.
 
-    def _stop_fx_timer(self) -> None:
-        if self._fx_timer is not None:
-            self._fx_timer.cancel()
-            self._fx_timer = None
-
-    def _fx_step(self) -> None:
-        self._fx_timer = None
-        if not self._fx_active():
-            return
-        if self.app is not None:
-            self.app.invalidate()
-        self._sync_fx_timer()
+        The slide and the max/ultra preview both run on the scheduler's own frame cadence rather than on a
+        timer of their own, so they move as smoothly as the header's animations and coalesce with any other
+        animation into one frame. Covering the panel or unfocusing the window releases both tokens; becoming
+        visible again re-arms whichever is still running. Turning reduced motion on while a slide is in
+        flight snaps the knob to its level and releases the tokens, returning whether the picture changed.
+        """
+        app = self.app
+        snapped = False
+        if app is not None and app.reduced_motion and self._moving:
+            self._moving = False
+            self._origin = float(self.selected)
+            snapped = True
+        fx = self._fx_active()
+        if fx != self._fx_running:
+            self._fx_running = fx
+            if app is not None:
+                app.scheduler.animate(self._fx_token, active=fx)
+        slide = self._slide_active()
+        if slide != self._slide_running:
+            self._slide_running = slide
+            if app is not None:
+                app.scheduler.animate(self._token, active=slide)
+        return snapped
 
     def on_mount(self) -> None:
         """Start the live preview shimmer when opening on ``max`` or ``ultra``."""
-        self._sync_fx_timer()
+        self._sync_animation()
 
     def position(self) -> float:
         """Return where the knob is on the scale now, in levels from the first: a fraction while it travels."""
@@ -206,31 +236,32 @@ class EffortPage(Widget):
         self._origin = self.position()
         self.selected = index
         self._set_off = self._now()
-        self._sync_fx_timer()
         if self.app is not None and self.app.reduced_motion:
             self._origin = float(index)
             self._moving = False
+            self._sync_animation()
             return
         self._moving = True
-        if self.app is not None:
-            self.app.scheduler.animate(self._token)
+        self._sync_animation()
 
     def on_unmount(self) -> None:
-        """Release the frame loop and preview timer, so a closed panel stops costing frames."""
+        """Release the frame loop, so a closed panel stops costing frames."""
         self._moving = False
-        self._stop_fx_timer()
+        self._slide_running = False
+        self._fx_running = False
         if self.app is not None:
             self.app.scheduler.animate(self._token, active=False)
+            self.app.scheduler.animate(self._fx_token, active=False)
 
     def on_tick(self) -> bool:
-        """Hand the frame loop back once the knob has arrived; say whether the picture is still changing."""
+        """Keep the visible animations flowing on the frame loop, and give each token back when done."""
+        changed = self._sync_animation()
         if self._moving and self.position() == float(self.selected):
             self._moving = False
             self._origin = float(self.selected)
-            if self.app is not None:
-                self.app.scheduler.animate(self._token, active=False)
+            self._sync_animation()
             return True  # the last frame, with the knob on its node
-        return self._moving
+        return changed or self._slide_active() or self._fx_active()
 
     def capture_event(self, event, host: Host) -> bool:
         """Take Escape before the focused widget can."""

@@ -96,7 +96,7 @@ def _compact_label(label: str) -> str:
 
 
 def _hint_tone(pair: _HintPair) -> _HintTone:
-    """Classify whether a hint represents an urgent interrupt, an alert, or a regular tip."""
+    """Classify whether a hint is an alert to preempt the flow, an interrupt tip, or a regular tip."""
     label = pair[1]
     if label in ("interrupt", "stop"):
         return "interrupt"
@@ -1613,8 +1613,11 @@ class WorkspaceSidebar(Widget):
             flow.append(("Drag", "bar"))
             return pinned, (), tuple(flow)
         pinned_hints, sliding = self._shortcut_hints()
-        urgent: list[_HintPair] = [pair for pair in sliding if _hint_tone(pair) != "normal"]
-        regular: list[_HintPair] = [pair for pair in sliding if _hint_tone(pair) == "normal"]
+        # Only alerts preempt the flow row. An interrupt hint is one of the flowing tips (painted in the
+        # error tone when it comes round), so the footer keeps its normal flow while a request runs
+        # instead of sitting still on Ctrl+C/Esc for the whole turn.
+        urgent: list[_HintPair] = [pair for pair in sliding if _hint_tone(pair) == "alert"]
+        regular: list[_HintPair] = [pair for pair in sliding if _hint_tone(pair) != "alert"]
         ordered: list[_HintPair] = []
         if self._hint_chord and self._hint_chord != "(unbound)":
             ordered.append((self._hint_chord, "menu"))
@@ -1844,6 +1847,7 @@ class WorkspaceSidebar(Widget):
                 return
         index = self._shortcut_index()
         pairs = fixed
+        tones = tuple(_hint_tone(pair) for pair in fixed)
         if fixed and kept_count == len(pinned):
             sep_w = _HINT_GAP_WIDTH if any(label for _, label in fixed) else _HINT_SEPARATOR_WIDTH
             room = self._footer_inner_width(width) - self._hint_pairs_width(fixed) - sep_w
@@ -1856,13 +1860,23 @@ class WorkspaceSidebar(Widget):
                     combined = (*fixed, chosen.pair)
                     if self._hint_pairs_width(combined) <= self._footer_inner_width(width):
                         pairs = combined
+                        tones = (*tones, chosen.tone)
         elif not fixed:
             chosen_single = self._rotating_hint(flow_hints, index, width)
             if chosen_single is not None:
                 pairs = (chosen_single.pair,)
+                tones = (chosen_single.tone,)
         if pairs:
             self._paint_hint_line(
-                canvas, x, start_y, width, pairs, emphasis="pinned", background=row_bg, hovered=row_hovered
+                canvas,
+                x,
+                start_y,
+                width,
+                pairs,
+                emphasis="pinned",
+                background=row_bg,
+                tones=tones,
+                hovered=row_hovered,
             )
 
     def _paint_row(

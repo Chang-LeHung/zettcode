@@ -3315,6 +3315,9 @@ async def test_a_request_ending_keeps_a_running_effort_animation_until_it_settle
 
 async def test_ultra_breathe_waits_for_the_show_and_the_request_to_end(monkeypatch):
     """The resting ultra shimmer starts only after busy is false and the switch has settled."""
+    from zettcode.app.ui.widgets import bottom_panel
+    from zettcode.tui import FocusEvent, ListItem, ListPage, Padding, Screen, Slot, Text, VBox
+
     app = build_app(block=True)
     harness = _harness(app)
     clock = [1_000.0]
@@ -3328,12 +3331,14 @@ async def test_ultra_breathe_waits_for_the_show_and_the_request_to_end(monkeypat
 
     app.change_effort("ultra")
     assert app._effort_animation is not None
-    assert app.root._breathe_timer is None, "the show already holds the motion"
+    assert app.root._breathe_token not in app.app.scheduler.animations, "the show already holds the motion"
 
     await _stop(app)
     assert app.busy is False
     assert app._effort_animation is not None
-    assert app.root._breathe_timer is None, "and it does not breathe while the show is still running"
+    assert app.root._breathe_token not in app.app.scheduler.animations, (
+        "and it does not breathe while the show is still running"
+    )
 
     model = app.model
     assert model is not None
@@ -3343,7 +3348,47 @@ async def test_ultra_breathe_waits_for_the_show_and_the_request_to_end(monkeypat
     harness.render()
 
     assert app._effort_animation is None
-    assert app.root._breathe_timer is not None, "once both are over, the resting label breathes"
+    assert app.root._breathe_token in app.app.scheduler.animations, "once both are over, the resting label breathes"
+    assert app.root.on_tick() is True, "and asks the loop to paint its next frame"
+
+    # The frame budget is driven by the tick hook itself: no manual sync and no paint is involved.
+    app.app.dispatch(FocusEvent(focused=False))
+    app.app.tick()
+    assert app.root._breathe_token not in app.app.scheduler.animations, "an unfocused window stops the breath"
+    app.app.dispatch(FocusEvent(focused=True))
+    app.app.tick()
+    assert app.root._breathe_token in app.app.scheduler.animations, "and refocusing restores it"
+    harness.render()
+
+    app.app.push_screen(Screen(Text("covering"), name="page", modal=True))
+    harness.render()
+    assert app.root._breathe_token not in app.app.scheduler.animations, "a page covering the header stops the breath"
+    app.app.pop_screen()
+    harness.render()
+    assert app.root._breathe_token in app.app.scheduler.animations
+
+    app.app.push_screen(Screen(ListPage([ListItem("row", "Row")], title="List"), name="page", modal=True))
+    harness.render()
+    assert app.root._breathe_token not in app.app.scheduler.animations, "a full-screen list page covers the header too"
+    app.app.pop_screen()
+    harness.render()
+    assert app.root._breathe_token in app.app.scheduler.animations
+
+    app.app.push_screen(Screen(bottom_panel(Text("bottom"), rows=3), name="page", modal=True))
+    harness.render()
+    assert app.root._breathe_token in app.app.scheduler.animations, "a bottom panel leaves the header in view"
+    app.app.pop_screen()
+    harness.render()
+    assert app.root._breathe_token in app.app.scheduler.animations
+
+    app.app.push_screen(Screen(VBox([Slot(Padding(Text("content"), 4), flex=1)]), name="page", modal=True))
+    harness.render()
+    assert app.root._breathe_token in app.app.scheduler.animations, (
+        "a transparent container with inset content leaves the header in view"
+    )
+    app.app.pop_screen()
+    harness.render()
+    assert app.root._breathe_token in app.app.scheduler.animations
     app.root.on_unmount()
 
 

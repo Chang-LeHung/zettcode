@@ -38,10 +38,16 @@ from .widgets.effort_page import bloom_background, heat_colour, overdrive_colour
 #: the left side does not fit beside the keys.
 STATUS_GAP = 2
 SPARED_FIRST = ("speed", "cache", "tokens")
+#: The standalone ``ultra`` word in the header's right label; a model name like ``gemini-ultra`` never matches.
+_ULTRA_WORD = re.compile(r"(?:^|[\s\u00b7])(ultra)(?=$|[\s\u00b7])")
 
 
 class BarsMixin(ShellState):
     """Paint each row side from the segments the plugins registered."""
+
+    #: Whether the last resting header paint carried the standalone ``ultra`` word the breath tints. The
+    #: header paint records it and the root reads it, so plugin segment builders still run once per paint.
+    _ultra_painted: bool = False
 
     def _terminal_title(self) -> str:
         """Keep the brand marker, active harness slug, and app name when the active session changes."""
@@ -151,25 +157,42 @@ class BarsMixin(ShellState):
             return self._foreground_effort or ""
         return self.client.effort or ""
 
+    @staticmethod
+    def _carries_ultra(line: TextLine) -> bool:
+        """Return whether ``line`` contains a standalone ``ultra`` word the breath can tint."""
+        return any(_ULTRA_WORD.search(span.text) for span in line.spans)
+
+    def _rests_on_ultra(self) -> bool:
+        """Return whether the last resting header paint carried the standalone ``ultra`` word to breathe.
+
+        The header paint records it in :attr:`_ultra_painted` and the root reads that, so what is painted
+        as breathing and what wakes the frame loop cannot drift apart without rebuilding the line — and
+        calling the plugins' segment builders an extra time outside the paint — on every tick.
+        """
+        return self._ultra_painted
+
     def _breathe_ultra(self, line: TextLine) -> TextLine:
         """Apply a calm, slow plasma breathing shimmer to the resting ``ultra`` effort label in the header."""
-        if (
-            self._active_effort() != "ultra"
-            or self.app.reduced_motion
-            or "effort" in self.agent.runtime.config.statusline_hidden
-        ):
+        active = (
+            self._active_effort() == "ultra"
+            and "effort" not in self.agent.runtime.config.statusline_hidden
+            and self._carries_ultra(line)
+        )
+        painted = active and not self.app.reduced_motion
+        if painted != self._ultra_painted:
+            self._ultra_painted = painted
+            self.root.sync_ultra_breathe()
+        if not painted:
             return line
         theme = self.app.theme
         now = self.app.clock() if self.app is not None else monotonic()
         # Smooth ~4.5-second breathing cycle so the badge feels alive without being distracting.
         pulse = 0.5 + 0.5 * math.sin(now * 1.4)
         strength = 0.42 + 0.48 * pulse
-        # Match standalone ``ultra`` from the end so a model name like ``gemini-ultra`` is never tinted.
-        pattern = re.compile(r"(?:^|[\s\u00b7])(ultra)(?=$|[\s\u00b7])")
         spans = list(line.spans)
         for index in range(len(spans) - 1, -1, -1):
             span = spans[index]
-            matches = list(pattern.finditer(span.text))
+            matches = list(_ULTRA_WORD.finditer(span.text))
             if not matches:
                 continue
             match = matches[-1]
