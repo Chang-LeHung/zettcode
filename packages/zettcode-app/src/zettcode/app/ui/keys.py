@@ -197,9 +197,9 @@ class KeysMixin(ShellState):
             key=lambda hint: hint.pin_rank if hint.pin_rank is not None else 0,
         )
         pinned = tuple((hint.key, hint.label) for hint in ranked)
-        # Keep the lower-left footer's flow identical whether the session is idle or working:
-        # interrupt is shown by the transcript's wait row and the status-line shortcut slot,
-        # so it does not join the sidebar's rotating hints.
+        # Keep the lower-left footer's working flow the idle flow minus the exit hint: interrupt
+        # belongs to the transcript wait row (and the status-line keys slot when the footer does not
+        # own it), so it does not join the sidebar's rotating hints.
         sliding = [
             (hint.key, hint.label)
             for hint in hints

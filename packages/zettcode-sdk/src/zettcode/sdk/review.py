@@ -28,26 +28,43 @@ class CodeReview:
     #: as an answer they could have asked for by typing all of this themselves.
     INTRO = "Review the uncommitted changes in this workspace."
     COLLECT = (
-        "Collect them first: `git status --short` for what changed, `git diff HEAD` for the patch, and the contents "
+        "Then collect them: `git status --short` for what changed, `git diff HEAD` for the patch, and the contents "
         "of any untracked file that belongs to the change."
+    )
+    #: The shell's working directory can differ from the repository the reader meant (a linked worktree or another
+    #: checkout), and a spawned daemon starts in its own working directory unless given `--workspace`. Every path
+    #: in the handoff is therefore the absolute workspace path, never "the current directory".
+    WORKSPACE = (
+        "First confirm the resolved absolute workspace path this session is reviewing: the agent's working "
+        "directory is not necessarily the process's current directory, and it may be a worktree or another checkout "
+        "(for example use `pwd -P` and `git rev-parse --show-toplevel`, and resolve symlinks, since `daemon list "
+        "--json` records the resolved workspace). Run the git commands there, and give that absolute path to the "
+        "reviewer: a daemon spawned without `--workspace` starts in the process's current directory, and an "
+        "existing reviewer may already be attached to a different workspace, so tell it the path and have it "
+        "check its own working directory before collecting the diff."
     )
     #: The reviewer is a session of its own, at the shell level of the reader who asked — never above it, since
     #: nobody here approved anything. The name is chosen for this review rather than fixed in the text: every
     #: review naming its daemon the same thing made the machine's daemon list unreadable. `{spawn}` is the line with
-    #: `REVIEW_NAME` and `self` in it; the model fills the name in rather than reassembling the command.
+    #: `REVIEW_NAME`, `WORKSPACE_PATH` and `self` in it; the model fills the name and resolved workspace path in
+    #: rather than reassembling the command.
     DAEMON = (
         "Have it read by a reviewer of its own, so this conversation keeps its context. Use `{command} list "
         "--json` to find a live reviewer in this workspace for this change whose `parent_session_id` matches the "
-        "`ZETTCODE_SESSION_ID` environment variable in your shell, and reuse it rather than starting another: it "
+        "`ZETTCODE_SESSION_ID` environment variable in your shell and whose `workspace` matches the resolved "
+        "absolute workspace path, and reuse it rather than starting another: it "
         "has read the earlier rounds and already knows this change, which makes it the better reviewer. Send it "
         'what you need with `send_message(to="<session id>", message=...)` — the request as you would put it, and '
-        "that the change is the uncommitted diff this workspace holds, which it can collect itself. Only when "
+        "that the change is the uncommitted diff the workspace at that path holds, which it can collect itself "
+        "after checking its working directory. Only when "
         "there is none, choose a short name for this reviewer — hyphens are fine, and it should say what it "
         "reviews, such as `review-api`, `review-parser`, `review-auth`, or a word from the change — and run\n"
         "\n"
         "    {spawn}\n"
         "\n"
-        "with `REVIEW_NAME` replaced by that name. Take the new session ID it prints. Give it a name that "
+        "with `REVIEW_NAME` replaced by that name and `WORKSPACE_PATH` by the resolved absolute workspace path "
+        "from above (quote shell arguments as needed when that path contains spaces or shell metacharacters). "
+        "Take the new session ID it prints. Give it a name that "
         "tells it apart from the other reviewers on this machine, rather than the same name for every review. Keep the "
         "same name for every round of this review, so `{command} list` finds it again, and do not give two "
         "reviewers the same name.\n"
@@ -117,12 +134,17 @@ class CodeReview:
         means in a process nobody can answer in), and not at all under `deny`.
         """
         command = self.command()
-        parts = [self.INTRO, self.COLLECT]
+        parts = [self.INTRO]
         if level in self.LEVELS:
-            spawn = f"{command} spawn --name REVIEW_NAME --permission {self.LEVELS[level]} --parent-session-id self"
+            parts.extend((self.WORKSPACE, self.COLLECT))
+            spawn = (
+                f"{command} spawn --name REVIEW_NAME --permission {self.LEVELS[level]} "
+                "--workspace WORKSPACE_PATH --parent-session-id self"
+            )
             parts.append(self.DAEMON.format(command=command, spawn=spawn))
             parts.append(self.NOT_YOURS)
         else:
+            parts.append(self.COLLECT)
             parts.append(self.ALONE)
         parts.append(self.SHAPE.format(focus=focus))
         return "\n\n".join(parts)

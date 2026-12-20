@@ -212,7 +212,7 @@ def _format_duration_metric(value: int) -> str:
 
 
 def _format_speed_metric(value: int) -> str:
-    """Format a scaled speed metric for the pie legend."""
+    """Format a scaled speed metric for the pie legend and the Speed column."""
     return format_speed(value / _SPEED_SCALE)
 
 
@@ -470,7 +470,10 @@ def models_tab(
         format_value: Callable[[int], str] = _format_duration_metric
         value_width = 6
     elif pie_mode == "speed":
-        center_label = format_speed(metric_total / _SPEED_SCALE)
+        timed_output = sum(tally.timed_output_tokens for _, tally in ranked)
+        timed_ns = sum(tally.timed_duration_ns for _, tally in ranked)
+        aggregate_speed = timed_output / (timed_ns / 1_000_000_000) if timed_ns > 0 and timed_output > 0 else None
+        center_label = format_speed(aggregate_speed)
         format_value = _format_speed_metric
         value_width = 7
     else:
@@ -583,7 +586,7 @@ def models_tab(
             )
         if show_perf:
             ttft_text = format_duration(tally.avg_ttft_s) if tally.avg_ttft_s is not None else "\u2014"
-            speed_text = format_speed(tally.tokens_per_second)
+            speed_text = _format_speed_metric(_model_metric(tally, "speed"))
             row.extend(
                 [
                     ("  ", "text"),
@@ -1261,8 +1264,9 @@ def donut_chart(
     """Render a smooth coloured Braille donut chart of ``slices``.
 
     Each terminal cell is a 2x4 Braille dot grid, matching standard ~1:2 terminal character
-    aspect ratios so the ring reads as a clean circle. ``center_text`` (up to 6 characters)
-    is centred inside the hollow core.
+    aspect ratios so the ring reads as a clean circle. ``center_text`` is centred inside the
+    hollow core when it is ASCII and at most ``cols - 10`` columns wide (8 columns for the
+    default 18-column donut).
     """
     positive = [item for item in slices if item[1] > 0]
     total = sum(value for _, value, _, _ in positive)

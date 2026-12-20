@@ -48,8 +48,23 @@ def test_the_reviewer_is_started_at_the_readers_level_but_never_above_it():
     brief = review.brief(level="safe", focus="x")
     assert "REVIEW_NAME" in brief
     assert "--parent-session-id self" in brief
+    assert "--workspace WORKSPACE_PATH" in brief
     assert "`ZETTCODE_SESSION_ID`" in brief
     assert "list --json" in brief and "whose `parent_session_id` matches" in brief
+
+
+def test_the_brief_pins_the_absolute_workspace_path_for_a_worktree():
+    brief = CodeReview().brief(level="safe", focus="x")
+
+    assert "working directory is not necessarily the process's current directory" in brief
+    assert "worktree" in brief
+    assert "`pwd -P`" in brief and "`git rev-parse --show-toplevel`" in brief
+    assert "resolve symlinks" in brief
+    assert "`--workspace`" in brief
+    assert "whose `workspace` matches the resolved absolute workspace path" in brief
+    assert "have it check its own working directory" in brief
+    assert "quote shell arguments as needed" in brief
+    assert brief.index("First confirm the resolved absolute workspace path") < brief.index("Then collect them:")
 
 
 def test_under_deny_the_review_is_a_reading_one():

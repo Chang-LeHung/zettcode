@@ -1613,9 +1613,8 @@ class WorkspaceSidebar(Widget):
             flow.append(("Drag", "bar"))
             return pinned, (), tuple(flow)
         pinned_hints, sliding = self._shortcut_hints()
-        # Only alerts preempt the flow row. An interrupt hint is one of the flowing tips (painted in the
-        # error tone when it comes round), so the footer keeps its normal flow while a request runs
-        # instead of sitting still on Ctrl+C/Esc for the whole turn.
+        # Only alerts preempt the flow row. The built-in flow omits interrupt hints before they reach
+        # the footer, but a hint supplied directly still flows and keeps its error tone.
         urgent: list[_HintPair] = [pair for pair in sliding if _hint_tone(pair) == "alert"]
         regular: list[_HintPair] = [pair for pair in sliding if _hint_tone(pair) != "alert"]
         ordered: list[_HintPair] = []
