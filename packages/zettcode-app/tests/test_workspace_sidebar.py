@@ -4572,7 +4572,8 @@ def test_sidebar_single_row_footer_keeps_the_fixed_prefix_ahead_of_the_flowing_h
     assert "Shift+Tab focus" in wide and "Ctrl+Shift+←/→ prev/next" in wide and "Ctrl+X menu" in wide
 
     # An alert still preempts even a 1-row footer so the user always sees an attention jump;
-    # an interrupt hint is a regular flow hint now, so it does not replace or freeze the fixed prefix.
+    # a directly supplied interrupt hint is a regular flow hint now, so it does not replace or
+    # freeze the fixed prefix.
     app._workbench.sidebar_width = 28
     app.app.resize(120, 8)
     pinned, sliding = app._sidebar_shortcut_hints()
@@ -4835,7 +4836,7 @@ def test_sidebar_sliding_phase_survives_a_hint_list_change(tmp_path: Path, monke
 
 
 async def test_sidebar_footer_flow_is_the_same_while_working(tmp_path: Path, monkeypatch):
-    """Working keeps the sidebar footer's flow rotating on the same hints; interrupt stays in status hints."""
+    """Working rotates the sidebar footer on the idle hints minus exit; interrupt stays in status hints."""
     monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
     app = build_app()
     app._workspaces_file = tmp_path / "workspaces.json"
@@ -4858,8 +4859,13 @@ async def test_sidebar_footer_flow_is_the_same_while_working(tmp_path: Path, mon
         assert "interrupt" not in {label for _, label in working_flow}
         assert set(working_flow) <= set(idle_flow), "only keys available while idle (Ctrl+D exit) leave the flow"
         assert any("interrupt" in text for text in app._status_shortcuts())
+        _, _, flow_pairs = sidebar._inactive_hint_groups()
+        fitting = WorkspaceSidebar._fitting_flow_hints(
+            flow_pairs, sidebar.rect.width, reserve_pager=len(flow_pairs) > 1
+        )
         _, flow_row = _sidebar_footer(app)
-        assert "Ctrl+C" not in flow_row and "1/" in flow_row and flow_row.rstrip().endswith("›")
+        assert "Ctrl+C" not in flow_row
+        assert f"1/{len(fitting)} ›" in flow_row, "interrupt does not add a pager slot while working"
         assert sidebar._hint_urgent_active is False
         assert sidebar._hint_timer is not None, "the footer keeps cycling while a request runs"
     finally:
@@ -4890,8 +4896,8 @@ async def test_sidebar_footer_flows_the_interrupt_hint_and_preempts_urgent_alert
     _, flow_normal = _sidebar_footer(app)
     assert "2/" in flow_normal
 
-    # An interrupt hint stays in the flow rotation: at its turn it is painted in the error tone with the
-    # pager and a scheduled cycle wake instead of freezing the footer on Ctrl+C/Esc for the whole request.
+    # A directly supplied interrupt hint stays in the flow rotation: at its turn it is painted in the
+    # error tone with the pager and a scheduled cycle wake instead of freezing the footer on Ctrl+C/Esc.
     pinned, sliding = app._sidebar_shortcut_hints()
     sidebar._shortcut_hints = lambda: (pinned, (("Ctrl+C/Esc", "interrupt"), *sliding))
     canvas = app.app.render()

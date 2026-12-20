@@ -943,8 +943,57 @@ def test_models_tab_speed_sort_aligns_pie_and_share_with_speed():
     assert _pie_legend(body) == [("pie0", "fast-tiny"), ("pie1", "slow-big")], "the pie follows speed order"
     rendered = "\n".join(text_of(line) for line in body)
     assert "Share by model (speed)" in rendered
-    assert "83.3%" in rendered and "16.7%" in rendered
+    table_rows = [text_of(line) for line in body if any(role == "heading" for _, role in line)]
+    assert "83.3%" in table_rows[0] and "16.7%" in table_rows[1], "the Share column follows the speed sort"
     assert "5.00K/s" in rendered and "1.00K/s" in rendered
+    assert "6.00K/s" not in rendered, "the donut center is not the meaningless sum of model rates"
+    assert "1.00K/s" in text_of(body[4]), "the donut center shows the weighted aggregate decode speed"
+
+
+def test_models_tab_speed_legend_uses_the_same_rounded_rate_as_the_table():
+    slow = Totals(
+        requests=1,
+        input_tokens=1_000,
+        output_tokens=496,
+        timed_output_tokens=496,
+        timed_duration_ns=10_000_000_000_000,  # 0.0496 tok/s
+    )
+    _, body = charts.models_tab(ledger_of(models={"slow": slow}), 120, sort_by="speed")
+    rendered = "\n".join(text_of(line) for line in body)
+
+    assert rendered.count("0.1/s") >= 2, "the table and the pie legend round the same rate identically"
+    assert "0.0/s" in text_of(body[4]), "the aggregate center keeps full-rate rounding separately"
+
+
+def test_models_tab_speed_sort_keeps_untimed_models_out_of_the_pie():
+    models = {
+        "timed": Totals(
+            requests=1,
+            input_tokens=10,
+            output_tokens=100,
+            timed_output_tokens=100,
+            timed_duration_ns=1_000_000_000,
+        ),
+        "untimed": Totals(requests=1, input_tokens=10_000, output_tokens=1_000),
+    }
+    _, body = charts.models_tab(ledger_of(models=models), 120, sort_by="speed")
+
+    table_rows = [text_of(line) for line in body if any(role == "heading" for _, role in line)]
+    assert "timed" in table_rows[0] and "untimed" in table_rows[1]
+    assert "0.0%" in table_rows[1]
+    assert _pie_legend(body) == [("pie0", "timed")], "an untimed model has no speed slice"
+
+
+def test_models_tab_unmeasured_timing_sorts_fall_back_to_tokens_pie():
+    models = {
+        "big": Totals(requests=1, input_tokens=10_000, output_tokens=100),
+        "small": Totals(requests=1, input_tokens=100, output_tokens=10),
+    }
+    for sort_by in ("speed", "time"):
+        _, body = charts.models_tab(ledger_of(models=models), 120, sort_by=sort_by)
+        rendered = "\n".join(text_of(line) for line in body)
+        assert "Share by model (tokens)" in rendered
+        assert _pie_legend(body) == [("pie0", "big"), ("pie1", "small")]
 
 
 def test_workspaces_tab_recent_sort_keeps_the_tokens_pie_in_token_order():

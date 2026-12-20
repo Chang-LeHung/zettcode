@@ -11,9 +11,9 @@
 
 ## 评审循环 {#what-happens}
 
-1. 主智能体通过 `git status --short`、`git diff HEAD` 及相关未跟踪文件收集改动。
-2. 查找 `parent_session_id` 与当前 `ZETTCODE_SESSION_ID` 匹配的在线评审者；若不存在，则以简短 `--name`（如 `review-parser`）和 `--parent-session-id self` 启动后台 daemon，并在后续轮次沿用该名称。
-3. 通过 `send_message` 发送改动与关注点后结束当前轮次，不主动轮询。评审者在新轮次中返回具体的 `file:line` 问题列表或 `clean`。
+1. 主智能体先确认解析后的工作区绝对路径——它的工作目录可能是独立的 worktree 或另一份 checkout，而不一定等于进程当前目录，`pwd -P`/`git rev-parse --show-toplevel` 会解析符号链接并得到 `daemon list --json` 记录的路径——然后在该路径下通过 `git status --short`、`git diff HEAD` 及相关未跟踪文件收集改动。
+2. 查找 `parent_session_id` 与当前 `ZETTCODE_SESSION_ID` 匹配且 `workspace` 为该解析后绝对路径的在线评审者；若不存在，则以简短 `--name`（如 `review-parser`）、`--workspace <解析后的绝对路径>`（按需加引号）和 `--parent-session-id self` 启动后台 daemon，并在后续轮次沿用该名称。
+3. 通过 `send_message` 发送改动、工作区路径与关注点后结束当前轮次，不主动轮询。评审者先核对自己的工作目录再收集改动，并在新轮次中返回具体的 `file:line` 问题列表或 `clean`。
 4. 主智能体修复问题并将最新状态发回同一评审者复查，直至评审者回复 `clean`。
 
 ## 评审者权限

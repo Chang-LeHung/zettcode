@@ -315,8 +315,9 @@ cold history.
   pointer cursor, and pauses the cycle (snapping mid-transition cleanly to the settled hint); clicking the flow row
   steps to the next hint without stealing composer focus (including under reduced motion and multi-urgent states);
   covering pages or window blur pause without losing phase; and hint-list edits preserve the current phase. The
-  `interrupt` hint while busy is omitted from the sidebar footer's flow (the wait row and status-line keys slot
-  still show it), so the idle and working flows are identical; `next alert` on pending approval/unread still
+  `interrupt` hint while busy is omitted from the sidebar footer's flow (the transcript wait row still shows it, and
+  the status-line keys slot shows it only when the footer does not own the shortcuts), so the working flow is the idle
+  flow minus the unavailable exit hint and never gains an interrupt tip; `next alert` on pending approval/unread still
   preempts the flow immediately in the warning tone (including in single-row footers and when compacted) while
   pausing the regular phase. Reduced
   motion steps cleanly between whole hints instead. Narrow sidebars compact verbose hints monotonically rather than
