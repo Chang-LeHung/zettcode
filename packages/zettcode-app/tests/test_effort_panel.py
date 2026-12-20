@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 
+import pytest
 from test_zettcode_app import (
     EFFORT_SECONDS,
     _announcements,
@@ -225,9 +226,80 @@ async def test_the_knob_travels_there_and_lights_the_rail_behind_it():
     arrived = knob_column(harness)
     assert middle < arrived
     assert not page.moving
-    assert not any(token.startswith("effort-panel") for token in app.app.scheduler.animations), (
-        "and the loop is given back"
-    )
+    assert page._token not in app.app.scheduler.animations, "the slide token is given back when the knob arrives"
+    assert page._fx_token in app.app.scheduler.animations, "while the max preview keeps its own token"
+
+
+@pytest.mark.parametrize(
+    ("level", "keys"),
+    [("max", ("end", "left")), ("ultra", ("end",))],
+)
+async def test_the_max_and_ultra_preview_flows_on_the_frame_loop_and_gives_it_back(level: str, keys: tuple[str, ...]):
+    """The live preview on ``max``/``ultra`` animates on the scheduler's own cadence, and stops cleanly.
+
+    It holds the frame loop on its own token while the selected level has a preview (not only while the knob
+    slides), so the rail wave and sparkles run at the same smooth rate as the knob; selecting an ordinary
+    level, putting the panel away, covering the panel with another screen or unfocusing the window releases
+    the token (reduced motion's release is pinned in ``test_under_reduced_motion_the_knob_jumps``).
+    """
+    from zettcode.tui import FocusEvent, Screen, Text
+
+    clock = Clock()
+    app, harness = await open_panel(steps=clock)
+    page = _effort_page(app)
+    assert page._fx_token not in app.app.scheduler.animations
+
+    for key in keys:
+        harness.press(key)
+    assert page.level == level
+    assert page._fx_token in app.app.scheduler.animations, "the preview keeps the frame loop awake"
+    clock.now += SLIDE_SECONDS * 2
+    app.app.tick()
+    assert not page.moving
+    assert page._token not in app.app.scheduler.animations, "the slide token is released when the knob arrives"
+    assert page._fx_token in app.app.scheduler.animations, "and the preview token stays while it flows"
+    assert page.on_tick() is True, "the preview changes every frame"
+
+    app.app.dispatch(FocusEvent(focused=False))
+    assert page.on_tick() is False
+    assert page._fx_token not in app.app.scheduler.animations, "an unfocused window releases the preview token"
+    app.app.dispatch(FocusEvent(focused=True))
+    assert page.on_tick() is True
+    assert page._fx_token in app.app.scheduler.animations, "and refocusing brings it back"
+
+    covering = app.app.push_screen(Screen(Text("covering"), name="page", modal=True))
+    assert page.on_tick() is False
+    assert page._fx_token not in app.app.scheduler.animations, "a screen above the panel releases the preview token"
+    app.app.pop_screen()
+    assert app.app.screens.top is not covering
+    assert page.on_tick() is True
+    assert page._fx_token in app.app.scheduler.animations, "and uncovering the panel brings it back"
+
+    app.app.reduced_motion = True
+    assert page.on_tick() is False
+    assert page._fx_token not in app.app.scheduler.animations, "turning reduced motion on releases the preview token"
+    app.app.reduced_motion = False
+    assert page.on_tick() is True
+    assert page._fx_token in app.app.scheduler.animations
+
+    harness.press("home")
+    assert page.level == "off"
+    assert page._token in app.app.scheduler.animations, "the slide token is held while the knob is moving"
+    covering = app.app.push_screen(Screen(Text("covering"), name="page", modal=True))
+    assert page.on_tick() is False
+    assert page._token not in app.app.scheduler.animations, "a screen above the panel pauses the slide token too"
+    app.app.pop_screen()
+    assert page.on_tick() is True
+    assert page._token in app.app.scheduler.animations, "and uncovering the panel resumes the slide"
+    clock.now += SLIDE_SECONDS * 2
+    app.app.tick()
+    assert page._token not in app.app.scheduler.animations
+    assert page._fx_token not in app.app.scheduler.animations, "an ordinary level releases the preview token"
+
+    harness.press("end")
+    assert page._fx_token in app.app.scheduler.animations
+    harness.press("escape")
+    assert page._fx_token not in app.app.scheduler.animations, "putting the panel away releases it too"
 
 
 async def test_a_second_press_mid_slide_carries_on_from_where_the_knob_is():
@@ -348,6 +420,29 @@ async def test_under_reduced_motion_the_knob_jumps():
     assert not page.moving
     assert page.position() == 4.0
     assert not any(token.startswith("effort-panel") for token in app.app.scheduler.animations)
+
+    harness.press("end")
+    assert page.level == "ultra"
+    assert not any(token.startswith("effort-panel") for token in app.app.scheduler.animations), (
+        "reduced motion turns the live preview off and holds no frame-loop token"
+    )
+
+
+async def test_turning_on_reduced_motion_mid_slide_snaps_and_releases_the_slide_token():
+    clock = Clock()
+    app, harness = await open_panel(steps=clock)
+    page = _effort_page(app)
+
+    harness.press("right")
+    assert page._token in app.app.scheduler.animations
+
+    app.app.reduced_motion = True
+
+    assert page.on_tick() is True, "the snapped knob is painted on the frame the toggle is seen"
+    assert not page.moving
+    assert page.position() == float(page.selected)
+    assert page._token not in app.app.scheduler.animations
+    assert page._fx_token not in app.app.scheduler.animations
 
 
 async def test_over_a_running_request_enter_applies_the_level_and_plays_the_header_animation_beside_the_waiting_row(

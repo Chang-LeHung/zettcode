@@ -314,9 +314,10 @@ cold history.
   during holds so idle wakeups stay near zero); hovering lifts the row background, brightens the pager, shows a
   pointer cursor, and pauses the cycle (snapping mid-transition cleanly to the settled hint); clicking the flow row
   steps to the next hint without stealing composer focus (including under reduced motion and multi-urgent states);
-  covering pages or window blur pause without losing phase; and hint-list edits preserve the current phase. Urgent
-  states (`interrupt` while busy, `next alert` on pending approval/unread) preempt the flow immediately in semantic
-  error/warning colors (including in single-row footers and when compacted) while pausing the regular phase. Reduced
+  covering pages or window blur pause without losing phase; and hint-list edits preserve the current phase. The
+  `interrupt` hint while busy stays in the flowing rotation in the semantic error tone, so the footer keeps its
+  normal flow with a request running; `next alert` on pending approval/unread still preempts the flow immediately in
+  the warning tone (including in single-row footers and when compacted) while pausing the regular phase. Reduced
   motion steps cleanly between whole hints instead. Narrow sidebars compact verbose hints monotonically rather than
   dropping them, drop labels before keys on the fixed row, rescue any overflow pinned key into the flow, and a short
   sidebar uses one row that keeps the fixed prefix complete before appending one fitting hint. Focusing the sidebar

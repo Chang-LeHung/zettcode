@@ -4523,17 +4523,29 @@ def test_sidebar_footer_steps_between_hints_with_reduced_motion(tmp_path: Path, 
     pinned_h, sliding_h = app._sidebar_shortcut_hints()
     sidebar._shortcut_hints = lambda: (
         pinned_h,
-        (("Ctrl+C/Esc", "interrupt"), ("Ctrl+X !", "next alert"), *sliding_h),
+        (("Ctrl+X !", "next alert"), ("F2", "next alert"), *sliding_h),
     )
     _, urgent_1 = _sidebar_footer(app)
-    assert "Ctrl+C/Esc" in urgent_1 and "1/2 ›" in urgent_1
+    assert "next alert" in urgent_1 and "1/2 ›" in urgent_1
     app.app.dispatch(MouseEvent(action=MouseAction.DOWN, x=sidebar.rect.x + 2, y=sidebar.rect.bottom - 1, button=0))
     _, urgent_2 = _sidebar_footer(app)
-    assert "next alert" in urgent_2 and "2/2 ›" in urgent_2
+    assert "F2 next alert" in urgent_2 and "2/2 ›" in urgent_2
     now[0] += _HINT_HOLD_SECONDS + 1.0
     app.app.dispatch(MouseEvent(action=MouseAction.DOWN, x=sidebar.rect.x + 2, y=sidebar.rect.bottom - 1, button=0))
     _, urgent_back = _sidebar_footer(app)
-    assert "Ctrl+C/Esc" in urgent_back and "1/2 ›" in urgent_back
+    assert "next alert" in urgent_back and "1/2 ›" in urgent_back
+
+    # An interrupt hint steps through the same whole-hint rotation under reduced motion, in the error tone.
+    app.root.shortcut_index = 1
+    sidebar._hint_manual_step = 0
+    sidebar._shortcut_hints = lambda: (pinned_h, (("Ctrl+C/Esc", "interrupt"), *sliding_h))
+    canvas = app.app.render()
+    content_y, content_rows, _ = sidebar._footer_bounds()
+    flow_y = content_y + 1 if content_rows >= 2 else content_y
+    cells = canvas.cells[flow_y][sidebar.rect.x : sidebar.rect.x + sidebar.rect.width]
+    row = "".join(cell.character for cell in cells)
+    assert "Ctrl+C/Esc" in row
+    assert any(cell.style.foreground == app.app.theme.error for cell in cells)
     app.app.close()
 
 
@@ -4559,13 +4571,56 @@ def test_sidebar_single_row_footer_keeps_the_fixed_prefix_ahead_of_the_flowing_h
     wide = _canvas_text(app).splitlines()[-2].split("│", 1)[0]
     assert "Shift+Tab focus" in wide and "Ctrl+Shift+←/→ prev/next" in wide and "Ctrl+X menu" in wide
 
-    # Urgent hints preempt even a 1-row footer so the user always sees how to interrupt.
+    # An alert still preempts even a 1-row footer so the user always sees an attention jump;
+    # an interrupt hint is a regular flow hint now, so it does not replace or freeze the fixed prefix.
     app._workbench.sidebar_width = 28
     app.app.resize(120, 8)
     pinned, sliding = app._sidebar_shortcut_hints()
-    sidebar._shortcut_hints = lambda: (pinned, (("Ctrl+C/Esc", "interrupt"), *sliding))
+    sidebar._shortcut_hints = lambda: (pinned, (("Ctrl+X !", "next alert"), *sliding))
     urgent_row = _canvas_text(app).splitlines()[-2].split("│", 1)[0]
-    assert "Ctrl+C/Esc interrupt" in urgent_row
+    assert "next alert" in urgent_row
+
+    # At a width where only the compact key fits beside the fixed prefix, the interrupt hint is the
+    # flowing tip in the error tone (its label dropped, its tone kept), and the fixed prefix stays in place.
+    app._workbench.sidebar_width = 53
+    app.app.resize(120, 8)
+    app.root.shortcut_index = 1  # menu is the first flow hint; interrupt is the second
+    sidebar._shortcut_hints = lambda: (pinned, (("Ctrl+C/Esc", "interrupt"), *sliding))
+    canvas = app.app.render()
+    row_cells = canvas.cells[canvas.height - 2][sidebar.rect.x : sidebar.rect.x + sidebar.rect.width]
+    row = "".join(cell.character for cell in row_cells)
+    assert "Shift+Tab focus" in row
+    assert "^C/Esc" in row, "the interrupt hint is shown as the compact key flowing tip"
+    assert "interrupt" not in row and "stop" not in row, "its label is dropped, its tone is kept"
+    assert row_cells[row.index("^C/Esc")].style.foreground == app.app.theme.error
+    app.app.close()
+
+
+def test_sidebar_one_row_footer_passes_the_flow_hints_tone_to_the_painter(tmp_path: Path, monkeypatch):
+    """A one-row footer passes the chosen flow hint's semantic tone through to the painter."""
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 8)
+    app.app.mount()
+    app.app.dispatch(KeyEvent(key="backtab"))
+    app.app.dispatch(KeyEvent(key="backtab"))
+    sidebar = app._sidebar
+    assert sidebar is not None
+    sidebar._hint_chord = sidebar._hint_toggle = sidebar._hint_focus = ""
+    sidebar._shortcut_hints = lambda: ((), (("Ctrl+C/Esc", "interrupt"),))
+
+    painted: list[tuple[tuple[tuple[str, str], ...], tuple[str, ...] | None]] = []
+    real = sidebar._paint_hint_line
+
+    def spy(canvas, x, y, width, pairs, **kwargs):
+        painted.append((tuple(pairs), kwargs.get("tones")))
+        return real(canvas, x, y, width, pairs, **kwargs)
+
+    monkeypatch.setattr(sidebar, "_paint_hint_line", spy)
+    _canvas_text(app)
+
+    assert ((("Ctrl+C/Esc", "interrupt"),), ("interrupt",)) in painted
     app.app.close()
 
 
@@ -4779,8 +4834,8 @@ def test_sidebar_sliding_phase_survives_a_hint_list_change(tmp_path: Path, monke
     app.app.close()
 
 
-async def test_sidebar_footer_surfaces_urgent_interrupt_and_alert_immediately(tmp_path: Path, monkeypatch):
-    """Urgent hints preempt with semantic colors, alternate cleanly when multiple exist, and pause regular phase."""
+async def test_sidebar_footer_flows_the_interrupt_hint_and_preempts_urgent_alerts(tmp_path: Path, monkeypatch):
+    """An interrupt hint is one flowing tip (error tone); urgent alerts preempt and pause the flow phase."""
     monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
     app = build_app()
     app._workspaces_file = tmp_path / "workspaces.json"
@@ -4799,28 +4854,39 @@ async def test_sidebar_footer_surfaces_urgent_interrupt_and_alert_immediately(tm
     _, flow_normal = _sidebar_footer(app)
     assert "2/" in flow_normal
 
-    # Inject a single urgent interrupt hint: surfaces immediately in theme.error without a pager.
+    # An interrupt hint stays in the flow rotation: at its turn it is painted in the error tone with the
+    # pager and a scheduled cycle wake instead of freezing the footer on Ctrl+C/Esc for the whole request.
     pinned, sliding = app._sidebar_shortcut_hints()
     sidebar._shortcut_hints = lambda: (pinned, (("Ctrl+C/Esc", "interrupt"), *sliding))
     canvas = app.app.render()
     flow_y = sidebar.rect.bottom - 1
     flow_row = "".join(canvas.cells[flow_y][sidebar.rect.x + dx].character for dx in range(sidebar.rect.width))
-    assert "Ctrl+C/Esc interrupt" in flow_row
-    assert "1/" not in flow_row and "2/" not in flow_row
+    assert "Ctrl+C/Esc" in flow_row and "2/" in flow_row
     assert canvas.cells[flow_y][sidebar.rect.x + 1].style.foreground == app.app.theme.error
+    assert sidebar._hint_urgent_active is False
+    assert sidebar._hint_animating is False
+    assert sidebar._hint_timer is not None, "the flow keeps cycling while a request runs"
+
+    # A single alert still preempts immediately in the warning tone without a pager.
+    sidebar._shortcut_hints = lambda: (pinned, (("Ctrl+X !", "next alert"), *sliding))
+    canvas = app.app.render()
+    flow_row = "".join(canvas.cells[flow_y][sidebar.rect.x + dx].character for dx in range(sidebar.rect.width))
+    assert "next alert" in flow_row
+    assert "1/" not in flow_row and "2/" not in flow_row
+    assert canvas.cells[flow_y][sidebar.rect.x + 1].style.foreground == app.app.theme.warning
     assert sidebar._hint_animating is False
 
-    # Two simultaneous urgent hints (interrupt + alert) schedule a wake timer, hover-freeze, and click-cycle.
+    # Two simultaneous alerts schedule a wake timer, hover-freeze, and click-cycle.
     sidebar._shortcut_hints = lambda: (
         pinned,
-        (("Ctrl+C/Esc", "interrupt"), ("Ctrl+X !", "next alert"), *sliding),
+        (("Ctrl+X !", "next alert"), ("F2", "next alert"), *sliding),
     )
     canvas = app.app.render()
     assert sidebar._hint_timer is not None
     now[0] += _HINT_HOLD_SECONDS + 0.1
     canvas = app.app.render()
     flow_row = "".join(canvas.cells[flow_y][sidebar.rect.x + dx].character for dx in range(sidebar.rect.width))
-    assert "next alert" in flow_row and "2/2 ›" in flow_row
+    assert "F2" in flow_row and "next alert" in flow_row and "2/2 ›" in flow_row
     assert canvas.cells[flow_y][sidebar.rect.x + 1].style.foreground == app.app.theme.warning
 
     # Hovering keeps urgent hint #2 frozen rather than snapping back to hint #1.
@@ -4834,11 +4900,11 @@ async def test_sidebar_footer_surfaces_urgent_interrupt_and_alert_immediately(tm
     app.app.dispatch(MouseEvent(action=MouseAction.DOWN, x=sidebar.rect.x + 2, y=flow_y, button=0))
     assert app.app.focused_widget() is app.composer
     _, flow_clicked_urgent = _sidebar_footer(app)
-    assert "Ctrl+C/Esc" in flow_clicked_urgent
+    assert "Ctrl+X" in flow_clicked_urgent
     app.app.dispatch(MouseEvent(action=MouseAction.MOVE, x=sidebar.rect.right + 10, y=flow_y, button=3))
     now[0] += _HINT_HOLD_SECONDS * 0.5
     _, flow_urgent_held = _sidebar_footer(app)
-    assert "Ctrl+C/Esc" in flow_urgent_held, "stepped urgent hint gets a full fresh hold window"
+    assert "Ctrl+X" in flow_urgent_held, "stepped urgent hint gets a full fresh hold window"
 
     # Even after a long urgent run (20 s), clearing urgent restores regular hint #2 cleanly.
     now[0] += 20.0
@@ -4846,9 +4912,9 @@ async def test_sidebar_footer_surfaces_urgent_interrupt_and_alert_immediately(tm
     _, flow_resumed = _sidebar_footer(app)
     assert "2/" in flow_resumed
 
-    # Even when compacted to key-only, urgent hints retain their semantic tone.
-    compact_urgent = WorkspaceSidebar._fit_flow_hint(("Ctrl+C/Esc", "interrupt"), 7)
-    assert compact_urgent is not None and compact_urgent.tone == "interrupt"
+    # Even when compacted to key-only, the interrupt hint retains its semantic tone.
+    compact_interrupt = WorkspaceSidebar._fit_flow_hint(("Ctrl+C/Esc", "interrupt"), 7)
+    assert compact_interrupt is not None and compact_interrupt.tone == "interrupt"
     app.app.close()
 
 
@@ -5056,7 +5122,7 @@ def test_sidebar_footer_overlapping_hover_and_urgent_pause_does_not_double_shift
 
     pinned, sliding = app._sidebar_shortcut_hints()
     now[0] = 1_002.0
-    sidebar._shortcut_hints = lambda: (pinned, (("Ctrl+C/Esc", "interrupt"), *sliding))
+    sidebar._shortcut_hints = lambda: (pinned, (("Ctrl+X !", "next alert"), *sliding))
     _sidebar_footer(app)
 
     now[0] = 1_005.0
