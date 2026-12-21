@@ -11,11 +11,12 @@ import tempfile
 import threading
 import time
 import uuid
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any, Literal, cast
 
+from zettcode.filelock import SingletonLock
 from zettcode.paths import DEFAULT_BOT_TASKS_DIR
 from zettcode.session_mode import normalize_bot_id
 
@@ -224,18 +225,42 @@ class BotTaskStore:
             raise ConfigurationError(f"Bot ledger path escaped tasks_dir: {bot_id!r}") from error
         return target
 
+    @contextlib.contextmanager
+    def _file_lock(self, bot_id: str) -> Iterator[None]:
+        ledger = self._ledger_path(bot_id)
+        flock = SingletonLock(ledger.with_name(f".{ledger.name}.lock"))
+        acquired = flock.acquire(wait=5.0)
+        try:
+            yield
+        finally:
+            if acquired:
+                flock.release()
+
+    @staticmethod
+    def _backup_corrupt(path: Path) -> None:
+        stamp = int(time.time())
+        backup = path.with_name(f"{path.name}.corrupt.{stamp}")
+        if not backup.exists():
+            with contextlib.suppress(OSError):
+                os.replace(path, backup)
+
     def _load(self, bot_id: str) -> dict[str, BotTask]:
         path = self._ledger_path(bot_id)
         if not path.is_file():
             return {}
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except json.JSONDecodeError:
+            self._backup_corrupt(path)
+            return {}
+        except OSError:
             return {}
         if not isinstance(raw, dict):
+            self._backup_corrupt(path)
             return {}
         items = raw.get("tasks")
         if not isinstance(items, list):
+            self._backup_corrupt(path)
             return {}
         tasks: dict[str, BotTask] = {}
         for item in items:
@@ -272,8 +297,33 @@ class BotTaskStore:
             raise BotTaskNotFoundError(f"Unknown task {task_id!r} for bot {bot_id!r}")
         return task
 
+    def list_running_daemons(self) -> dict[str, tuple[str, str]]:
+        """Map every currently ``running`` task's ``daemon_session_id`` to ``(bot_id, task_id)``."""
+        mapping: dict[str, tuple[str, str]] = {}
+        with self._lock:
+            root = self.tasks_dir
+            if not root.is_dir():
+                return mapping
+            for ledger_file in sorted(root.glob("*.json")):
+                if ".corrupt." in ledger_file.name:
+                    continue
+                try:
+                    bot_id = normalize_bot_id(ledger_file.stem)
+                except ValueError:
+                    continue
+                if not bot_id:
+                    continue
+                try:
+                    tasks = self._load(bot_id)
+                except (ConfigurationError, ValueError):
+                    continue
+                for task in tasks.values():
+                    if task.status == "running" and task.daemon_session_id:
+                        mapping[task.daemon_session_id] = (bot_id, task.task_id)
+        return mapping
+
     def find_by_daemon(self, daemon_session_id: str) -> BotTask | None:
-        """Find the task associated with ``daemon_session_id`` across all Bot ledgers."""
+        """Find the task associated with ``daemon_session_id`` across all valid Bot ledgers."""
         target_id = daemon_session_id.strip()
         if not target_id:
             return None
@@ -282,8 +332,19 @@ class BotTaskStore:
             if not root.is_dir():
                 return None
             for ledger_file in sorted(root.glob("*.json")):
-                bot_id = ledger_file.stem
-                for task in self._load(bot_id).values():
+                if ".corrupt." in ledger_file.name:
+                    continue
+                try:
+                    bot_id = normalize_bot_id(ledger_file.stem)
+                except ValueError:
+                    continue
+                if not bot_id:
+                    continue
+                try:
+                    tasks = self._load(bot_id)
+                except (ConfigurationError, ValueError):
+                    continue
+                for task in tasks.values():
                     if task.daemon_session_id == target_id:
                         return task
         return None
@@ -350,7 +411,7 @@ class BotTaskStore:
                 norm_perm = cand
 
         now = float(self._clock())
-        with self._lock:
+        with self._lock, self._file_lock(norm_bot):
             tasks = self._load(norm_bot)
             if task_id is not None:
                 resolved_id = task_id.strip()
@@ -420,7 +481,7 @@ class BotTaskStore:
         """Cascade-fail pending tasks whose dependencies failed or were cancelled, returning newly failed tasks."""
         now = float(self._clock())
         newly_failed: list[BotTask] = []
-        with self._lock:
+        with self._lock, self._file_lock(bot_id):
             tasks = self._load(bot_id)
             changed = True
             while changed:
@@ -462,7 +523,7 @@ class BotTaskStore:
     ) -> BotTask:
         """Transition a ``pending`` task into ``running`` with its worktree and daemon session ID."""
         now = float(self._clock())
-        with self._lock:
+        with self._lock, self._file_lock(bot_id):
             tasks = self._load(bot_id)
             existing = tasks.get(task_id)
             if existing is None:
@@ -490,7 +551,7 @@ class BotTaskStore:
     ) -> BotTask:
         """Mark a task ``completed`` with a concise summary and optional output tail."""
         now = float(self._clock())
-        with self._lock:
+        with self._lock, self._file_lock(bot_id):
             tasks = self._load(bot_id)
             existing = tasks.get(task_id)
             if existing is None:
@@ -518,7 +579,7 @@ class BotTaskStore:
     ) -> BotTask:
         """Mark a task ``failed`` with an error message and optional output tail."""
         now = float(self._clock())
-        with self._lock:
+        with self._lock, self._file_lock(bot_id):
             tasks = self._load(bot_id)
             existing = tasks.get(task_id)
             if existing is None:
@@ -546,7 +607,7 @@ class BotTaskStore:
     ) -> BotTask:
         """Mark a task ``cancelled``."""
         now = float(self._clock())
-        with self._lock:
+        with self._lock, self._file_lock(bot_id):
             tasks = self._load(bot_id)
             existing = tasks.get(task_id)
             if existing is None:
@@ -566,7 +627,7 @@ class BotTaskStore:
 
     def delete_bot_tasks(self, bot_id: str) -> None:
         """Delete the entire task ledger file for ``bot_id`` if present."""
-        with self._lock:
+        with self._lock, self._file_lock(bot_id):
             path = self._ledger_path(bot_id)
             with contextlib.suppress(OSError):
                 path.unlink()

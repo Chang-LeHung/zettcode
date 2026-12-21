@@ -15,11 +15,12 @@ import stat
 import tempfile
 import threading
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from zettcode.filelock import SingletonLock
 from zettcode.paths import DEFAULT_BOTS_FILE
 from zettcode.session_mode import normalize_bot_id
 
@@ -126,6 +127,22 @@ def _atomic_write_json(path: Path, payload: dict[str, Any]) -> None:
         raise
 
 
+def _backup_corrupt(path: Path) -> None:
+    """Preserve a corrupted JSON file beside itself before a fresh write can replace it."""
+    stamp = int(time.time())
+    backup = path.with_name(f"{path.name}.corrupt.{stamp}")
+    if not backup.exists():
+        with contextlib.suppress(OSError):
+            os.replace(path, backup)
+
+
+def _require_workspace_dir(path: Path | str) -> Path:
+    ws = _normalize_workspace(path)
+    if not ws.is_dir():
+        raise ConfigurationError(f"Workspace directory does not exist: {ws}")
+    return ws
+
+
 @dataclass(frozen=True, slots=True)
 class BotRecord:
     """Durable definition of one registered Bot."""
@@ -222,18 +239,34 @@ class BotRegistry:
     def path(self) -> Path:
         return self._path if self._path is not None else DEFAULT_BOTS_FILE
 
+    @contextlib.contextmanager
+    def _file_lock(self) -> Iterator[None]:
+        lock_path = self.path.with_name(f".{self.path.name}.lock")
+        flock = SingletonLock(lock_path)
+        acquired = flock.acquire(wait=5.0)
+        try:
+            yield
+        finally:
+            if acquired:
+                flock.release()
+
     def _load_map(self) -> dict[str, BotRecord]:
         target = self.path
         if not target.is_file():
             return {}
         try:
             raw = json.loads(target.read_text(encoding="utf-8"))
-        except (OSError, json.JSONDecodeError):
+        except json.JSONDecodeError:
+            _backup_corrupt(target)
+            return {}
+        except OSError:
             return {}
         if not isinstance(raw, dict):
+            _backup_corrupt(target)
             return {}
         entries = raw.get("bots")
         if not isinstance(entries, list):
+            _backup_corrupt(target)
             return {}
         result: dict[str, BotRecord] = {}
         for item in entries:
@@ -290,16 +323,16 @@ class BotRegistry:
         pinned: bool = False,
     ) -> BotRecord:
         """Create and persist a new Bot record."""
-        cleaned_name = name.strip()
+        cleaned_name = name.strip() if isinstance(name, str) else ""
         if not cleaned_name:
             raise ConfigurationError("Bot name must not be empty")
-        ws = _normalize_workspace(workspace)
+        ws = _require_workspace_dir(workspace)
         norm_role = _normalize_role(role)
         norm_perm = _normalize_permission(worker_permission)
         norm_conc = _normalize_concurrency(max_concurrency)
         now = float(self._clock())
 
-        with self._lock:
+        with self._lock, self._file_lock():
             records = self._load_map()
             if bot_id is not None:
                 try:
@@ -350,7 +383,7 @@ class BotRegistry:
         pinned: bool | _UnsetType = _UNSET,
     ) -> BotRecord:
         """Update one or more fields of an existing Bot and persist atomically."""
-        with self._lock:
+        with self._lock, self._file_lock():
             records = self._load_map()
             try:
                 cleaned_id = normalize_bot_id(bot_id)
@@ -362,32 +395,58 @@ class BotRegistry:
 
             next_name = existing.name
             if not isinstance(name, _UnsetType):
+                if not isinstance(name, str) or not name.strip():
+                    raise ConfigurationError("Bot name must be a non-empty string")
                 next_name = name.strip()
-                if not next_name:
-                    raise ConfigurationError("Bot name must not be empty")
 
-            next_ws = existing.workspace if isinstance(workspace, _UnsetType) else _normalize_workspace(workspace)
-            next_role = existing.role if isinstance(role, _UnsetType) else _normalize_role(role)
+            if isinstance(workspace, _UnsetType):
+                next_ws = existing.workspace
+            else:
+                if not isinstance(workspace, (str, Path)):
+                    raise ConfigurationError("Bot workspace must be a directory path")
+                next_ws = _require_workspace_dir(workspace)
+
+            if isinstance(role, _UnsetType):
+                next_role = existing.role
+            else:
+                if not isinstance(role, str) or not role.strip():
+                    raise ConfigurationError("Bot role must be a non-empty string")
+                next_role = _normalize_role(role)
+
             next_session = existing.session_id if isinstance(session_id, _UnsetType) else _optional_str(session_id)
-            next_perm = (
-                existing.worker_permission
-                if isinstance(worker_permission, _UnsetType)
-                else _normalize_permission(worker_permission)
-            )
-            next_conc = (
-                existing.max_concurrency
-                if isinstance(max_concurrency, _UnsetType)
-                else _normalize_concurrency(max_concurrency)
-            )
+
+            if isinstance(worker_permission, _UnsetType):
+                next_perm = existing.worker_permission
+            else:
+                if not isinstance(worker_permission, str) or not worker_permission.strip():
+                    raise ConfigurationError("Bot worker_permission must be a non-empty string")
+                next_perm = _normalize_permission(worker_permission)
+
+            if isinstance(max_concurrency, _UnsetType):
+                next_conc = existing.max_concurrency
+            else:
+                if max_concurrency is None:
+                    raise ConfigurationError("Bot max_concurrency must be an integer between 1 and 32")
+                next_conc = _normalize_concurrency(max_concurrency)
+
             next_model = existing.model if isinstance(model, _UnsetType) else _optional_str(model)
             next_effort = existing.effort if isinstance(effort, _UnsetType) else _optional_str(effort)
-            next_prompt = (
-                existing.custom_prompt
-                if isinstance(custom_prompt, _UnsetType)
-                else (custom_prompt.strip() if isinstance(custom_prompt, str) else "")
-            )
+
+            if isinstance(custom_prompt, _UnsetType):
+                next_prompt = existing.custom_prompt
+            else:
+                if not isinstance(custom_prompt, str):
+                    raise ConfigurationError("Bot custom_prompt must be a string")
+                next_prompt = custom_prompt.strip()
+
             next_base = existing.base_branch if isinstance(base_branch, _UnsetType) else _optional_str(base_branch)
-            next_pinned = existing.pinned if isinstance(pinned, _UnsetType) else bool(pinned)
+
+            if isinstance(pinned, _UnsetType):
+                next_pinned = existing.pinned
+            else:
+                if not isinstance(pinned, bool):
+                    raise ConfigurationError("Bot pinned must be a boolean")
+                next_pinned = pinned
 
             updated = BotRecord(
                 bot_id=existing.bot_id,
@@ -411,7 +470,7 @@ class BotRegistry:
 
     def delete(self, bot_id: str) -> BotRecord:
         """Remove a Bot from the registry and return the deleted record."""
-        with self._lock:
+        with self._lock, self._file_lock():
             records = self._load_map()
             try:
                 cleaned_id = normalize_bot_id(bot_id)

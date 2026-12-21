@@ -333,9 +333,6 @@ class ZettCodeApp(
             max_entries=agent.runtime.config.transcript_max_entries,
         )
         self._init_workbench()
-        # The plugins' commands reach the shell through the context they are run with, and the words their menus
-        # offer through this link; the shell and workbench are built enough by now that either may follow it.
-        agent.attach_host(self)
         if agent.runtime.config.tips:
             self._transcript.tip_deck = TipDeck(agent.plugin_tips)
         self._transcript.welcome(WELCOME)
@@ -523,6 +520,9 @@ class ZettCodeApp(
         self._session_title: str | None = None
         self._usage = Usage()
         self._install_keymap()
+        # Attach after the shell, TUI app, workbench, and keymap are fully constructed so plugin attach callbacks
+        # (e.g. syncing persisted Bots into the sidebar) never observe half-initialized shell attributes.
+        agent.attach_host(self)
         if self._registered_right_panels():
             self._sync_right_panel()
 

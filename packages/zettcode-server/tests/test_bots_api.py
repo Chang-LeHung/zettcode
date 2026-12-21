@@ -160,9 +160,37 @@ async def test_bot_roles_and_bots_crud_and_task_endpoints(tmp_path: Path):
         assert t2_after.status_code == 200
         assert t2_after.json()["status"] == "running"
 
+        # Explicit null on non-nullable fields returns 422 (never 500); missing workspace dir returns 400.
+        assert (await http.patch("/bots/planner", json={"name": None})).status_code == 422
+        assert (await http.patch("/bots/planner", json={"workspace": None})).status_code == 422
+        assert (
+            await http.post("/bots", json={"name": "BadWS", "workspace": str(tmp_path / "missing-dir")})
+        ).status_code == 400
+
         # 404s for missing bot or task.
         assert (await http.get("/bots/unknown")).status_code == 404
         assert (await http.get("/bots/planner/tasks/unknown")).status_code == 404
+
+        # Server Runner._received consumes active worker daemon replies without queueing raw turns.
+        from zettcode.sdk.types import IncomingMessage
+        from zettcode.server.runner import Runner
+
+        runner = Runner(Settings(workspace=repo, token=None), lambda: FakeClient(), bot_coordinator=_coordinator)
+        await runner.start()
+        try:
+            running_t2 = _coordinator.get_task("planner", "t2")
+            assert running_t2.daemon_session_id is not None
+            receipt = runner.received(
+                IncomingMessage(sender_id=running_t2.daemon_session_id, sender="worker", text="Docs written!")
+            )
+            assert receipt.accepted is True and receipt.disposition == "consumed"
+            assert list(runner.waiting_entries()) == []
+            import asyncio
+
+            await asyncio.sleep(0.1)
+            assert _coordinator.get_task("planner", "t2").status == "completed"
+        finally:
+            await runner.close()
 
         # Delete bot cleans up.
         deleted = await http.delete("/bots/planner", params={"cleanup_worktrees": True})

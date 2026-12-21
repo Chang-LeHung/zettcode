@@ -1109,49 +1109,57 @@ def create_app(
     async def list_bots(runner: RunnerDep) -> BotsOut:
         """List all registered Bots along with their live task counts."""
         coordinator = runner.bots
-        return BotsOut(bots=[bot_out(bot, coordinator.counts(bot.bot_id)) for bot in coordinator.list_bots()])
+        bots = await asyncio.to_thread(coordinator.list_bots)
+        counts = await asyncio.to_thread(lambda: [coordinator.counts(bot.bot_id) for bot in bots])
+        return BotsOut(bots=[bot_out(bot, count) for bot, count in zip(bots, counts, strict=True)])
 
     @protected.post("/bots", response_model=BotOut, tags=["bots"], status_code=201)
     async def create_bot(body: BotCreate, runner: RunnerDep) -> BotOut:
         """Register a new Bot targeting a workspace directory."""
         coordinator = runner.bots
         workspace = Path(body.workspace) if body.workspace is not None else runner.settings.workspace
-        created = coordinator.create_bot(
-            body.name,
-            workspace,
-            bot_id=body.bot_id,
-            role=body.role,
-            session_id=body.session_id,
-            worker_permission=body.worker_permission,
-            max_concurrency=body.max_concurrency,
-            model=body.model,
-            effort=body.effort,
-            custom_prompt=body.custom_prompt,
-            base_branch=body.base_branch,
-            pinned=body.pinned,
+        created = await asyncio.to_thread(
+            partial(
+                coordinator.create_bot,
+                body.name,
+                workspace,
+                bot_id=body.bot_id,
+                role=body.role,
+                session_id=body.session_id,
+                worker_permission=body.worker_permission,
+                max_concurrency=body.max_concurrency,
+                model=body.model,
+                effort=body.effort,
+                custom_prompt=body.custom_prompt,
+                base_branch=body.base_branch,
+                pinned=body.pinned,
+            )
         )
-        return bot_out(created, coordinator.counts(created.bot_id))
+        counts = await asyncio.to_thread(coordinator.counts, created.bot_id)
+        return bot_out(created, counts)
 
     @protected.get("/bots/{bot_id}", response_model=BotOut, tags=["bots"])
     async def get_bot(bot_id: str, runner: RunnerDep) -> BotOut:
         """Fetch one registered Bot and its task counts."""
         coordinator = runner.bots
-        record = coordinator.get_bot(bot_id)
-        return bot_out(record, coordinator.counts(record.bot_id))
+        record = await asyncio.to_thread(coordinator.get_bot, bot_id)
+        counts = await asyncio.to_thread(coordinator.counts, record.bot_id)
+        return bot_out(record, counts)
 
     @protected.patch("/bots/{bot_id}", response_model=BotOut, tags=["bots"])
     async def update_bot(bot_id: str, body: BotUpdate, runner: RunnerDep) -> BotOut:
         """Update fields on an existing Bot."""
         coordinator = runner.bots
         fields = body.model_dump(exclude_unset=True)
-        updated = coordinator.update_bot(bot_id, **fields)
-        return bot_out(updated, coordinator.counts(updated.bot_id))
+        updated = await asyncio.to_thread(partial(coordinator.update_bot, bot_id, **fields))
+        counts = await asyncio.to_thread(coordinator.counts, updated.bot_id)
+        return bot_out(updated, counts)
 
     @protected.delete("/bots/{bot_id}", response_model=BotOut, tags=["bots"])
     async def delete_bot(bot_id: str, runner: RunnerDep, cleanup_worktrees: bool = False) -> BotOut:
         """Stop running tasks for a Bot, remove its ledger, and delete it from the registry."""
         coordinator = runner.bots
-        counts = coordinator.counts(bot_id)
+        counts = await asyncio.to_thread(coordinator.counts, bot_id)
         deleted = await coordinator.delete_bot(bot_id, cleanup_worktrees=cleanup_worktrees)
         return bot_out(deleted, counts)
 
@@ -1163,10 +1171,11 @@ def create_app(
     ) -> BotTasksOut:
         """List tasks tracked in one Bot's ledger, optionally filtered by status."""
         coordinator = runner.bots
-        tasks = coordinator.list_tasks(bot_id, status=status)
+        tasks = await asyncio.to_thread(partial(coordinator.list_tasks, bot_id, status=status))
+        counts = await asyncio.to_thread(coordinator.counts, bot_id)
         return BotTasksOut(
             bot_id=bot_id,
-            counts=bot_counts_out(coordinator.counts(bot_id)),
+            counts=bot_counts_out(counts),
             tasks=[bot_task_out(task) for task in tasks],
         )
 
@@ -1192,7 +1201,8 @@ def create_app(
     @protected.get("/bots/{bot_id}/tasks/{task_id}", response_model=BotTaskOut, tags=["bots"])
     async def get_bot_task(bot_id: str, task_id: str, runner: RunnerDep) -> BotTaskOut:
         """Fetch one task from a Bot's ledger, including its output excerpt and status."""
-        return bot_task_out(runner.bots.get_task(bot_id, task_id))
+        task = await asyncio.to_thread(runner.bots.get_task, bot_id, task_id)
+        return bot_task_out(task)
 
     @protected.post("/bots/{bot_id}/tasks/{task_id}/cancel", response_model=BotTaskOut, tags=["bots"])
     async def cancel_bot_task(

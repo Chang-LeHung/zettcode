@@ -16,7 +16,13 @@ from .extension import BotOrchestratorExtension
 from .roles import BUILTIN_BOT_ROLES
 from .runtime import get_bot_coordinator
 
-__all__ = ["BotsAgentPlugin", "parse_bot_command_args", "render_bots_markdown", "render_tasks_markdown"]
+__all__ = [
+    "BotsAgentPlugin",
+    "parse_bot_command_args",
+    "parse_dispatch_args",
+    "render_bots_markdown",
+    "render_tasks_markdown",
+]
 
 
 def render_bots_markdown(coordinator: BotCoordinator) -> str:
@@ -69,11 +75,15 @@ def render_tasks_markdown(coordinator: BotCoordinator, bot_id: str) -> str:
 
 
 def parse_bot_command_args(raw: str) -> tuple[str, list[str], dict[str, str]]:
-    """Split ``/bot <subcommand> [positionals...] [--key value ...]`` cleanly."""
+    """Split ``/bot <subcommand> [positionals...] [--key value ...]`` cleanly.
+
+    Raises:
+        ValueError: When a ``--key`` option is missing its value.
+    """
     try:
         tokens = shlex.split(raw)
-    except ValueError:
-        tokens = raw.split()
+    except ValueError as error:
+        raise ValueError(f"Could not parse arguments: {error}") from error
     if not tokens:
         return "list", [], {}
     sub = tokens[0].lower()
@@ -82,22 +92,42 @@ def parse_bot_command_args(raw: str) -> tuple[str, list[str], dict[str, str]]:
     idx = 1
     while idx < len(tokens):
         tok = tokens[idx]
+        if tok == "--":
+            positionals.extend(tokens[idx + 1 :])
+            break
         if tok.startswith("--") and len(tok) > 2:
             key = tok[2:].replace("-", "_")
             if "=" in key:
                 opt_k, opt_v = key.split("=", 1)
+                if not opt_k:
+                    raise ValueError(f"Invalid option: {tok!r}")
                 options[opt_k] = opt_v
                 idx += 1
-            elif idx + 1 < len(tokens):
+            elif idx + 1 < len(tokens) and not tokens[idx + 1].startswith("--"):
                 options[key] = tokens[idx + 1]
                 idx += 2
             else:
-                options[key] = "true"
-                idx += 1
+                raise ValueError(f"Option {tok} requires a value")
         else:
             positionals.append(tok)
             idx += 1
     return sub, positionals, options
+
+
+def parse_dispatch_args(positionals: list[str]) -> tuple[str, str]:
+    """Extract ``(title, prompt)`` from already-option-stripped positional tokens for ``/bot dispatch``."""
+    if not positionals:
+        return "", ""
+    if "::" in positionals:
+        sep = positionals.index("::")
+        title = " ".join(positionals[:sep]).strip()
+        prompt = " ".join(positionals[sep + 1 :]).strip()
+        return title, prompt
+    joined = " ".join(positionals).strip()
+    if "::" in joined:
+        left, right = joined.split("::", 1)
+        return left.strip(), right.strip()
+    return joined, joined
 
 
 class BotsAgentPlugin(Plugin[PluginContext]):

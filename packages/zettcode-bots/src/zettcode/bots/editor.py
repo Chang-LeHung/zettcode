@@ -61,7 +61,19 @@ class BotEditorPage(Widget):
     ) -> None:
         super().__init__()
         self._existing = existing
-        self._roles = tuple(roles) or BUILTIN_BOT_ROLES
+        base_roles = tuple(roles) or BUILTIN_BOT_ROLES
+        if existing is not None and not any(r.name == existing.role for r in base_roles):
+            preserved = BotRole(
+                name=existing.role,
+                title=f"{existing.role} (custom)",
+                description="Preserved custom or unloaded plugin role",
+                system_prompt="",
+                default_worker_permission=existing.worker_permission,
+                default_max_concurrency=existing.max_concurrency,
+            )
+            self._roles: tuple[BotRole, ...] = (preserved, *base_roles)
+        else:
+            self._roles = base_roles
         self._on_submit = on_submit
         self._on_cancel = on_cancel
         self._error: str = ""
@@ -122,6 +134,11 @@ class BotEditorPage(Widget):
         h = min(constraints.max_height or 16, 16)
         return constraints.constrain(Size(max(36, w), max(12, h)))
 
+    def set_error(self, message: str) -> None:
+        """Display an inline validation or persistence error without closing the modal."""
+        self._error = message
+        self.invalidate()
+
     def layout(self, rect: Rect) -> None:
         super().layout(rect)
         self._row_rects.clear()
@@ -130,20 +147,35 @@ class BotEditorPage(Widget):
         label_w = 14
         field_x = inner_x + label_w
         field_w = max(8, inner_w - label_w)
-        y = rect.y + 2
-        rows = (
-            (0, self._name, 1),
-            (1, self._workspace, 1),
-            (2, None, 1),
-            (3, None, 1),
-            (4, self._concurrency, 1),
-            (5, self._prompt, max(1, min(3, rect.bottom - (y + 8)))),
+        # Reserve 1 header row + 1 footer row (+ 1 error row when space allows).
+        compact = rect.height < 16
+        gap = 0 if compact else 1
+        y = rect.y + (1 if compact else 2)
+        footer_reserve = 2 if rect.height >= 10 else 1
+        content_bottom = max(y + 1, rect.bottom - footer_reserve)
+
+        single_rows: tuple[tuple[int, TextArea | None], ...] = (
+            (0, self._name),
+            (1, self._workspace),
+            (2, None),
+            (3, None),
+            (4, self._concurrency),
         )
-        for row_id, widget, row_h in rows:
-            self._row_rects[row_id] = Rect(inner_x, y, inner_w, row_h)
-            if widget is not None:
-                widget.layout(Rect(field_x, y, field_w, row_h))
-            y += row_h + 1
+        for row_id, widget in single_rows:
+            if y < content_bottom:
+                self._row_rects[row_id] = Rect(inner_x, y, inner_w, 1)
+                if widget is not None:
+                    widget.layout(Rect(field_x, y, field_w, 1))
+            elif widget is not None:
+                widget.layout(Rect(field_x, y, 0, 0))
+            y += 1 + gap
+
+        prompt_h = max(0, min(3, content_bottom - y))
+        if prompt_h > 0:
+            self._row_rects[5] = Rect(inner_x, y, inner_w, prompt_h)
+            self._prompt.layout(Rect(field_x, y, field_w, prompt_h))
+        else:
+            self._prompt.layout(Rect(field_x, y, 0, 0))
 
     def render(self, canvas: Canvas) -> None:
         if self.rect.empty:
@@ -307,6 +339,21 @@ class BotEditorPage(Widget):
         return False
 
     def capture_event(self, event: AnyEvent, host: Host) -> bool:
+        if isinstance(event, MouseEvent) and event.action is MouseAction.DOWN and event.button in (0, 1):
+            for row_id, row_rect in self._row_rects.items():
+                if row_rect.contains(event.x, event.y):
+                    self._active_row = row_id
+                    if row_id in (2, 3):
+                        self._cycle_option(1, host)
+                        self._focus_active(host)
+                        return True
+                    # Let the TextArea itself also process the click for cursor placement, while keeping _active_row synced.
+                    editor = self._active_editor()
+                    if editor is not None and not editor.rect.contains(event.x, event.y):
+                        self._focus_active(host)
+                        return True
+                    host.invalidate()
+                    return False
         if isinstance(event, (KeyEvent, TextEvent)):
             key = event_key(event)
             if key == "escape":

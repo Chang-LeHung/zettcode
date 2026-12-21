@@ -25,7 +25,6 @@ shell is exactly what it was.
 from __future__ import annotations
 
 import asyncio
-import contextlib
 from typing import TYPE_CHECKING
 
 from zettcode.broker.client import Receipt
@@ -245,14 +244,16 @@ class MessagingMixin(ShellState):
             if relayed.direct or relayed.images or not relayed.text.strip():
                 return Receipt(False, "External foreground sessions accept ordinary text messages only")
             return relay.receive(relayed)
+        if relayed.sender_id:
+            for interceptor in tuple(getattr(self, "_relay_interceptors", ())):
+                try:
+                    if interceptor(relayed.sender_id, relayed.text):
+                        return Receipt(True, disposition="consumed")
+                except Exception:  # noqa: BLE001 - isolate plugin relay interceptors
+                    pass
         if self.client.session.locked:
             return Receipt(False, "this session is open in another ZettCode process, so it is read-only here")
-        receipt = self._relay.receive(relayed)
-        if receipt.accepted and relayed.sender_id:
-            for observer in tuple(getattr(self, "_relay_observers", ())):
-                with contextlib.suppress(Exception):
-                    observer(relayed.sender_id, relayed.text)
-        return receipt
+        return self._relay.receive(relayed)
 
     def _relayed_waits(self, relayed: Relayed) -> None:
         """Draw one message that now waits for the request in flight to end."""
