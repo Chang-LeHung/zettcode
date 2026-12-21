@@ -21,6 +21,7 @@ members = [
     "zettcode-engine",
     "zettcode-files",
     "zettcode-gateway",
+    "zettcode-git-status",
     "zettcode-guidance",
     "zettcode-harness",
     "zettcode-harness-agy",
@@ -3069,6 +3070,7 @@ dependencies = [
 [package.optional-dependencies]
 all = [
     { name = "zettcode-code-agents" },
+    { name = "zettcode-git-status" },
     { name = "zettcode-models" },
     { name = "zettcode-monitor" },
     { name = "zettcode-recap" },
@@ -3076,6 +3078,9 @@ all = [
 ]
 code-agents = [
     { name = "zettcode-code-agents" },
+]
+git-status = [
+    { name = "zettcode-git-status" },
 ]
 models = [
     { name = "zettcode-models" },
@@ -3103,6 +3108,8 @@ requires-dist = [
     { name = "zettcode-engine", extras = ["tiktoken"], editable = "packages/zettcode-engine" },
     { name = "zettcode-files", editable = "packages/zettcode-files" },
     { name = "zettcode-gateway", editable = "packages/zettcode-gateway" },
+    { name = "zettcode-git-status", marker = "extra == 'all'", editable = "packages/zettcode-git-status" },
+    { name = "zettcode-git-status", marker = "extra == 'git-status'", editable = "packages/zettcode-git-status" },
     { name = "zettcode-guidance", editable = "packages/zettcode-guidance" },
     { name = "zettcode-instructions", editable = "packages/zettcode-instructions" },
     { name = "zettcode-jit-harness", editable = "packages/zettcode-jit-harness" },
@@ -3130,7 +3137,7 @@ requires-dist = [
     { name = "zettcode-truncation", editable = "packages/zettcode-truncation" },
     { name = "zettcode-tui", editable = "packages/zettcode-tui" },
 ]
-provides-extras = ["all", "claude-code", "code-agents", "models", "monitor", "recap", "ssh"]
+provides-extras = ["all", "claude-code", "code-agents", "git-status", "models", "monitor", "recap", "ssh"]
 
 [[package]]
 name = "zettcode-app"
@@ -3316,6 +3323,30 @@ requires-dist = [
     { name = "zettcode-broker", editable = "packages/zettcode-broker" },
     { name = "zettcode-engine", editable = "packages/zettcode-engine" },
     { name = "zettcode-sdk", editable = "packages/zettcode-sdk" },
+]
+
+[[package]]
+name = "zettcode-git-status"
+source = { editable = "packages/zettcode-git-status" }
+dependencies = [
+    { name = "zettcode-plugin-api" },
+]
+
+[package.dev-dependencies]
+dev = [
+    { name = "packaging" },
+    { name = "pytest" },
+    { name = "pytest-asyncio" },
+]
+
+[package.metadata]
+requires-dist = [{ name = "zettcode-plugin-api", editable = "packages/zettcode-plugin-api" }]
+
+[package.metadata.requires-dev]
+dev = [
+    { name = "packaging", specifier = ">=24,<27" },
+    { name = "pytest", specifier = ">=8,<9" },
+    { name = "pytest-asyncio", specifier = ">=0.26,<2" },
 ]
 
 [[package]]
@@ -3821,6 +3852,7 @@ dev = [
     { name = "viztracer" },
     { name = "zettcode" },
     { name = "zettcode-code-agents" },
+    { name = "zettcode-git-status" },
     { name = "zettcode-im" },
     { name = "zettcode-models" },
     { name = "zettcode-monitor" },
@@ -3844,6 +3876,7 @@ dev = [
     { name = "viztracer", specifier = ">=1.1.1" },
     { name = "zettcode", editable = "packages/zettcode" },
     { name = "zettcode-code-agents", editable = "packages/zettcode-code-agents" },
+    { name = "zettcode-git-status", editable = "packages/zettcode-git-status" },
     { name = "zettcode-im", editable = "packages/zettcode-im" },
     { name = "zettcode-models", editable = "packages/zettcode-models" },
     { name = "zettcode-monitor", editable = "packages/zettcode-monitor" },

@@ -41,6 +41,7 @@ dev = [
   "zettcode-models",
   "zettcode-code-agents",
   "zettcode-ssh",
+  "zettcode-git-status",
   # The chat bridge is a program of its own, not a dependency of `zettcode`, but its suite runs in this environment
   # like every other member's.
   "zettcode-im",
@@ -87,6 +88,7 @@ zettcode-recap = { workspace = true }
 zettcode-models = { workspace = true }
 zettcode-code-agents = { workspace = true }
 zettcode-ssh = { workspace = true }
+zettcode-git-status = { workspace = true }
 zettcode-im = { workspace = true }
 
 [tool.mypy]
@@ -128,6 +130,7 @@ mypy_path = [
   "packages/zettcode-models/src",
   "packages/zettcode-code-agents/src",
   "packages/zettcode-ssh/src",
+  "packages/zettcode-git-status/src",
   "packages/zettcode/src",
   "packages/zettcode",
   ".github/scripts",
@@ -170,6 +173,7 @@ files = [
   "packages/zettcode-models/src",
   "packages/zettcode-code-agents/src",
   "packages/zettcode-ssh/src",
+  "packages/zettcode-git-status/src",
   ".github/scripts",
 ]
 # Check the pydantic storage models as models, not as plain classes.

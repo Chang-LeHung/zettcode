@@ -252,17 +252,19 @@ smoke: gateway-page
 	@# The HTML trace ships as package data: a packaging change that drops the
 	@# template, its stylesheet, or its script has to fail here, not at export time.
 	$(SMOKE_DIR)/venv/bin/python -c "from importlib.resources import files; names = sorted(p.name for p in files('zettcode.engine.export').joinpath('trace').iterdir()); assert names == ['script.js', 'style.css', 'template.html'], names; print('trace assets:', names)"
-	@# The two plugins are built from this checkout and installed beside the program's wheels, and each has to register
-	@# its command under this version. That is the layout this tree is: a plugin imports the contract (`zettcode-plugin-api`),
-	@# so a plugin released before the contract moved cannot load here, and installing the *published* extras from PyPI
-	@# would test those old releases and not the code in front of us. Whether the extras' ranges resolve against what is
-	@# published is a question for the release, once the plugins exist on this layout; `test_each_extra_names_a_plugin...`
-	@# holds the ranges against the versions built here until then.
+	@# The plugins are built from this checkout and installed beside the program's wheels: the command plugins have to
+	@# register their commands under this version, and git-status has to load and activate with a screen. That is the
+	@# layout this tree is: a plugin imports the contract (`zettcode-plugin-api`), so a plugin released before the
+	@# contract moved cannot load here, and installing the *published* extras from PyPI would test those old releases
+	@# and not the code in front of us. Whether the extras' ranges resolve against what is published is a question for
+	@# the release, once the plugins exist on this layout; `test_each_extra_names_a_plugin...` holds the ranges against
+	@# the versions built here until then.
 	$(UV) build --package zettcode-monitor --out-dir $(SMOKE_DIR)/plugins
 	$(UV) build --package zettcode-recap --out-dir $(SMOKE_DIR)/plugins
 	$(UV) build --package zettcode-ssh --out-dir $(SMOKE_DIR)/plugins
+	$(UV) build --package zettcode-git-status --out-dir $(SMOKE_DIR)/plugins
 	$(UV) pip install --python $(SMOKE_DIR)/venv/bin/python --find-links $(SMOKE_DIR) $(SMOKE_DIR)/plugins/*.whl
-	$(SMOKE_DIR)/venv/bin/python -c "import tempfile, pathlib; from zettcode.config import ModelConfig, ZettCodeConfig; from zettcode.app.plugins.loader import load_terminal_plugins; root = pathlib.Path(tempfile.mkdtemp()); (root / 'w').mkdir(); config = ZettCodeConfig(workspace=root / 'w', models=(ModelConfig(model='m', token='t'),), store=root / 'store', plugins_file=root / 'plugins.json', mcp_enabled=False, skills_enabled=False, harness_dir=root / 'harness'); from zettcode.plugin_api import POLICY, ShellPolicy; bundle = load_terminal_plugins(config, shared={POLICY: ShellPolicy()}); names = [command.name for command in bundle.commands]; failed = dict(bundle.failed); assert all(n in names for n in ('/monitor', '/recap', '/ssh')), repr({k: failed[k] for k in ('monitor', 'recap', 'ssh') if k in failed}); print('plugins:', '/monitor', '/recap', '/ssh')"
+	$(SMOKE_DIR)/venv/bin/python -c "import tempfile, pathlib; from zettcode.config import ModelConfig, ZettCodeConfig; from zettcode.app.plugins.loader import load_terminal_plugins; root = pathlib.Path(tempfile.mkdtemp()); (root / 'w').mkdir(); config = ZettCodeConfig(workspace=root / 'w', models=(ModelConfig(model='m', token='t'),), store=root / 'store', plugins_file=root / 'plugins.json', mcp_enabled=False, skills_enabled=False, harness_dir=root / 'harness'); from zettcode.plugin_api import POLICY, ShellPolicy; bundle = load_terminal_plugins(config, shared={POLICY: ShellPolicy()}); names = [command.name for command in bundle.commands]; failed = dict(bundle.failed); assert all(n in names for n in ('/monitor', '/recap', '/ssh')), repr({k: failed[k] for k in ('monitor', 'recap', 'ssh') if k in failed}); plugins = [plugin.name for plugin in bundle.plugins]; assert 'git-status' in plugins, repr({k: failed[k] for k in ('git-status',) if k in failed}); print('plugins:', '/monitor', '/recap', '/ssh', 'git-status')"
 
 check:
 	@echo "--- changed since $(BASE) ---"

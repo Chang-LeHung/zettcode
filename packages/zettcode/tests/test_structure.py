@@ -449,12 +449,13 @@ def test_each_extra_names_a_plugin_this_workspace_builds_in_a_range_that_admits_
     """
     project = tomllib.loads((PROJECT / "pyproject.toml").read_text(encoding="utf-8"))
     extras = project["project"]["optional-dependencies"]
-    assert set(extras) == {"all", "claude-code", "code-agents", "models", "monitor", "recap", "ssh"}
+    assert set(extras) == {"all", "claude-code", "code-agents", "git-status", "models", "monitor", "recap", "ssh"}
     assert extras["claude-code"] == [], "the old install extra is an alias for the default installation"
 
     built = {path.name for path in (ROOT / "packages").iterdir() if (path / "pyproject.toml").is_file()}
     plugins = {
         "code-agents": "zettcode-code-agents",
+        "git-status": "zettcode-git-status",
         "models": "zettcode-models",
         "monitor": "zettcode-monitor",
         "recap": "zettcode-recap",
@@ -1366,6 +1367,7 @@ KNOWS_THE_CONTRACT = {
     "zettcode",
     "zettcode-app",
     "zettcode-commands",
+    "zettcode-git-status",
     "zettcode-jit-harness",
     "zettcode-models",
     "zettcode-monitor",
@@ -1438,7 +1440,14 @@ def test_a_part_the_program_is_made_of_is_never_discoverable_as_a_plugin():
     for name in parts:
         settings = tomllib.loads((ROOT / "packages" / name / "pyproject.toml").read_text(encoding="utf-8"))
         assert not settings.get("tool", {}).get("zettcode", {}).get("plugin"), name
-    for name in ("zettcode-code-agents", "zettcode-models", "zettcode-monitor", "zettcode-recap"):
+    for name in (
+        "zettcode-code-agents",
+        "zettcode-git-status",
+        "zettcode-models",
+        "zettcode-monitor",
+        "zettcode-recap",
+        "zettcode-ssh",
+    ):
         settings = tomllib.loads((ROOT / "packages" / name / "pyproject.toml").read_text(encoding="utf-8"))
         assert settings["tool"]["zettcode"]["plugin"] is True, name
 
@@ -1542,6 +1551,7 @@ def test_the_screen_group_holds_exactly_the_plugins_that_draw():
     }
     assert marked == {
         "zettcode-code-agents",
+        "zettcode-git-status",
         "zettcode-models",
         "zettcode-monitor",
         "zettcode-recap",

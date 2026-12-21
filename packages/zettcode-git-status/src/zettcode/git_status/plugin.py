@@ -1,0 +1,129 @@
+"""The ``git-status`` plugin: the branch and uncommitted line counts in a shell row."""
+
+from __future__ import annotations
+
+import math
+from typing import cast
+
+from zettcode.plugin_api import (
+    PluginContext,
+    ShellContext,
+    Span,
+    Style,
+    TextLine,
+    TuiPlugin,
+    truncate,
+)
+
+from .status import GIT_TIMEOUT, GitStatusCache
+
+__all__ = ["BRANCH_MARK", "GitStatusPlugin"]
+
+#: The mark in front of the branch name: "\uf418" (Nerd Font git-branch).
+BRANCH_MARK = "\uf418"
+
+#: The rows a segment may be placed on, and the sides of one row.
+POSITIONS = ("header", "status")
+SIDES = ("left", "right")
+
+#: The least columns a branch name is shortened to.
+MIN_BRANCH_WIDTH = 4
+
+
+def _choice(value: object, key: str, allowed: tuple[str, ...]) -> str:
+    """Return one configured word after checking it against ``allowed``."""
+    word = str(value).strip().lower()
+    if word == "statusline" and "status" in allowed:
+        word = "status"
+    if word not in allowed:
+        options = " or ".join(f"{option!r}" for option in allowed)
+        raise ValueError(f"[plugins.git-status] {key} must be {options}, not {value!r}")
+    return word
+
+
+class GitStatusPlugin(TuiPlugin):
+    """Show the git branch and uncommitted added and removed lines in the header or status line."""
+
+    name = "git-status"
+    description = "Show the git branch and uncommitted added/removed lines in the header or status line"
+
+    def __init__(self) -> None:
+        """Start at the default placement with an empty status cache."""
+        self._position = "header"
+        self._side = "left"
+        self._branch_width = 20
+        self._icon = BRANCH_MARK
+        self._show_diff = True
+        self._cache = GitStatusCache()
+
+    def activate(self, ctx: PluginContext) -> None:
+        """Read the placement settings and register the row segment when a screen is attached."""
+        if ctx.tui is None:
+            return
+        given = ctx.settings.declare(
+            position="header",
+            side="left",
+            branch_width=20,
+            icon=BRANCH_MARK,
+            refresh_seconds=2.0,
+            timeout_seconds=GIT_TIMEOUT,
+            show_diff=True,
+        )
+        unknown = sorted(set(ctx.config.plugin_settings.get(ctx.settings.plugin, {})) - set(given))
+        if unknown:
+            raise ValueError(
+                f"[plugins.git-status] unknown setting {', '.join(unknown)}; accepts only {', '.join(sorted(given))}"
+            )
+        position = _choice(given["position"], "position", POSITIONS)
+        side = _choice(given["side"], "side", SIDES)
+        branch_width = cast(int, given["branch_width"])
+        if branch_width < MIN_BRANCH_WIDTH:
+            raise ValueError(
+                f"[plugins.git-status] branch_width must be at least {MIN_BRANCH_WIDTH}, not {branch_width}"
+            )
+        refresh_seconds = cast(float, given["refresh_seconds"])
+        if not math.isfinite(refresh_seconds) or refresh_seconds <= 0:
+            raise ValueError(
+                f"[plugins.git-status] refresh_seconds must be greater than 0 and finite, not {refresh_seconds:g}"
+            )
+        timeout_seconds = cast(float, given["timeout_seconds"])
+        if not math.isfinite(timeout_seconds) or timeout_seconds <= 0:
+            raise ValueError(
+                f"[plugins.git-status] timeout_seconds must be greater than 0 and finite, not {timeout_seconds:g}"
+            )
+        self._position = position
+        self._side = side
+        self._branch_width = branch_width
+        self._icon = str(given["icon"]).strip()
+        self._show_diff = bool(given["show_diff"])
+        self._cache = GitStatusCache(
+            refresh_seconds=refresh_seconds, timeout=timeout_seconds, show_diff=self._show_diff
+        )
+        ctx.tui.register_turn_end_handler(lambda _completed: self._cache.invalidate())
+        ctx.tui.register_focus_handler(self._focus)
+        register = {
+            ("header", "left"): ctx.tui.register_header_left,
+            ("header", "right"): ctx.tui.register_header_right,
+            ("status", "left"): ctx.tui.register_status_left,
+            ("status", "right"): ctx.tui.register_status_right,
+        }[(self._position, self._side)]
+        register(self.render, name="git-status")
+
+    def _focus(self, focused: bool) -> None:
+        """Refresh the reading when the terminal window comes back into focus."""
+        if focused:
+            self._cache.invalidate()
+
+    def render(self, context: ShellContext) -> TextLine | None:
+        """Return the branch and line counts for the session's workspace, or nothing outside a repository."""
+        status = self._cache.get(context.session.workspace)
+        if status is None:
+            return None
+        theme = context.display.theme
+        branch = truncate(status.branch, self._branch_width)
+        label = f"{self._icon} {branch}" if self._icon else branch
+        spans = [Span(label, Style(foreground=theme.muted))]
+        if self._show_diff and status.changed:
+            spans.append(Span(f"  +{status.added}", Style(foreground=theme.addition)))
+            spans.append(Span(f" -{status.removed}", Style(foreground=theme.deletion)))
+        return TextLine(tuple(spans))
