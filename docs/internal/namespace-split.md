@@ -72,9 +72,10 @@ union of what is installed and every distribution contributes its own parts to i
 | `zettcode` | `zettcode/cli.py`, `plugin_cli.py`, `oneshot.py`, `acp_agent.py`, the console scripts | the program's component distributions, plus `agent-client-protocol` for ACP |
 
 The plugins are distributions too, and they ship inside the same namespace: `zettcode-code-agents` puts its module at `zettcode/code_agents/`, `zettcode-models` at `zettcode/models/`,
-`zettcode-monitor` at `zettcode/monitor/`, `zettcode-recap` at `zettcode/recap/`, and `zettcode-ssh` at
-`zettcode/ssh/` (remote tools over OpenSSH, depending only on `zettcode-plugin-api` and `zett-agent`), so no
-distribution has a top-level import root of its own. A test holds that:
+`zettcode-monitor` at `zettcode/monitor/`, `zettcode-recap` at `zettcode/recap/`, `zettcode-ssh` at
+`zettcode/ssh/` (remote tools over OpenSSH, depending only on `zettcode-plugin-api` and `zett-agent`), and
+`zettcode-git-status` at `zettcode/git_status/` (the git branch and working-tree line counts in the header or status
+line, depending only on `zettcode-plugin-api`), so no distribution has a top-level import root of its own. A test holds that:
 `test_every_distribution_ships_under_the_zettcode_namespace`.
 
 `zettcode` stays the distribution a reader installs: it keeps both console scripts (the rules for that are in

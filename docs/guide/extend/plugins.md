@@ -29,7 +29,7 @@ Plugins execute arbitrary Python inside the ZettCode process with full access to
 
 ## First-party plugins
 
-Install all five official plugins with `zettcode[all]`, or install individual extras:
+Install all six official plugins with `zettcode[all]`, or install individual extras:
 
 | Package | Adds | Extra |
 | --- | --- | --- |
@@ -38,6 +38,7 @@ Install all five official plugins with `zettcode[all]`, or install individual ex
 | `zettcode-monitor` | `/monitor`: record every model call and answer, export as unredacted HTML | `zettcode[monitor]` |
 | `zettcode-code-agents` | Codex, Claude Code, and Gemini backends for [Gateway](/guide/multi-agent/gateway) bots (not the terminal) | `zettcode[code-agents]` |
 | `zettcode-ssh` | Terminal `/ssh` panel: connect to an SSH host by key/agent or password and edit remote files over one persistent connection | `zettcode[ssh]` |
+| `zettcode-git-status` | Header or status line: the current git branch and uncommitted added/removed line counts | `zettcode[git-status]` |
 
 ### `/monitor`
 
@@ -50,6 +51,29 @@ Use `←` / `→` to toggle switches, `Enter` to apply and close (on **Export**,
 ### `/ssh`
 
 The `/ssh` panel lists literal host aliases from `~/.ssh/config`, accepts manual host entry, and requires full permission. Passwords are prompted in the panel and held in memory only — never saved to disk or inherited by spawned daemons. The remote host requires Python 3.10+ and needs no remote ZettCode installation.
+
+### Git branch and changes
+
+`zettcode-git-status` draws the current branch and the workspace's uncommitted added/removed line counts — tracked
+changes against `HEAD`, plus lines of untracked non-ignored text files (stopping after 2000 files or 4 MiB read;
+binaries are skipped) — styled with the theme's addition and deletion colours. It sits in the header's left side by
+default; set its placement in `config.toml`:
+
+```toml
+[plugins.git-status]
+position = "header"      # "header" or "status"
+side = "left"            # "left" or "right"
+branch_width = 20        # columns before a long branch is shortened with an ellipsis
+icon = ""               # Nerd Font git-branch mark; "⑂" works without one, "" hides it
+refresh_seconds = 2.0    # how long one git reading is reused
+timeout_seconds = 1.5    # one shared deadline for the reading, also bounding a paint's stall
+show_diff = true         # false shows the branch alone
+```
+
+The reading refreshes when a turn ends or the terminal regains focus. It runs synchronously on paint under its single
+`timeout_seconds` deadline, so a slow repository can delay a frame by at most that long; set `timeout_seconds` lower
+if that matters. Outside a git repository the segment is left out; on a detached `HEAD` the short commit hash stands
+in for the branch.
 
 ## Enabling and disabling plugins
 

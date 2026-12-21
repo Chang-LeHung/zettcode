@@ -75,6 +75,8 @@ code-agents = ["zettcode-code-agents>=0.6.0,<0.7"]
 # Kept for existing install commands; the SDK now installs the Claude adapter by default.
 claude-code = []
 ssh = ["zettcode-ssh>=0.6.0,<0.7"]
+# The git branch and uncommitted added/removed line counts in the header or status line. An extra on the same line.
+git-status = ["zettcode-git-status>=0.6.0,<0.7"]
 # Every plugin this repository publishes, for a reader who wants the lot: `pip install "zettcode[all]"`.
 all = [
   "zettcode-monitor>=0.6.0,<0.7",
@@ -82,6 +84,7 @@ all = [
   "zettcode-models>=0.6.0,<0.7",
   "zettcode-code-agents>=0.6.0,<0.7",
   "zettcode-ssh>=0.6.0,<0.7",
+  "zettcode-git-status>=0.6.0,<0.7",
 ]
 
 [project.scripts]

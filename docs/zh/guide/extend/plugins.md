@@ -29,7 +29,7 @@ zettcode plugin uninstall <name>
 
 ## 官方插件
 
-使用 `zettcode[all]` 一次安装全部五个官方插件，或按需安装对应 extra：
+使用 `zettcode[all]` 一次安装全部六个官方插件，或按需安装对应 extra：
 
 | 包 | 功能 | Extra |
 | --- | --- | --- |
@@ -38,6 +38,7 @@ zettcode plugin uninstall <name>
 | `zettcode-monitor` | `/monitor`：记录每次模型调用与回答，导出为不脱敏 HTML | `zettcode[monitor]` |
 | `zettcode-code-agents` | 为[网关](/zh/guide/multi-agent/gateway)机器人提供 Codex、Claude Code 和 Gemini 后端（不影响终端） | `zettcode[code-agents]` |
 | `zettcode-ssh` | 终端 `/ssh` 面板：通过密钥/agent 或密码连接 SSH 主机，经单条长连接操作远端文件 | `zettcode[ssh]` |
+| `zettcode-git-status` | 在 header 或状态行展示当前 git 分支与未提交的新增/删除行数 | `zettcode[git-status]` |
 
 ### `/monitor`
 
@@ -50,6 +51,27 @@ zettcode plugin uninstall <name>
 ### `/ssh`
 
 `/ssh` 面板列出 `~/.ssh/config` 中的具体主机别名，也支持手动输入，连接需要 `full` 权限。密码在面板内输入并仅驻留内存，不落盘，也不会被子进程 daemon 继承。远端主机需要 Python 3.10+，无需安装 ZettCode。
+
+### Git 分支与改动
+
+`zettcode-git-status` 展示当前分支以及工作区未提交的新增/删除行数——包括已跟踪文件相对 `HEAD` 的改动和未跟踪
+文本文件的新增行（最多读取 2000 个文件或 4 MiB，二进制文件跳过）——新增行与删除行分别使用主题的 addition 与
+deletion 颜色。默认位于 header 左侧，可在 `config.toml` 中调整位置：
+
+```toml
+[plugins.git-status]
+position = "header"      # "header" 或 "status"
+side = "left"            # "left" 或 "right"
+branch_width = 20        # 分支名最多占多少列，超出以省略号截断
+icon = ""               # Nerd Font 的 git 分支图标；无 Nerd Font 可用 "⑂"，"" 表示不显示
+refresh_seconds = 2.0    # 一次 git 读取的复用时长
+timeout_seconds = 1.5    # 单次读取共享的总超时，也限定了绘制可能被阻塞的时长
+show_diff = true         # false 只显示分支
+```
+
+每轮对话结束或终端重新获得焦点时会立即刷新读取结果。读取在绘制时同步执行，共用同一个
+`timeout_seconds` 截止时间，因此慢仓库最多让一帧延迟这么久；如有需要可调低 `timeout_seconds`。不在 git
+仓库中时不显示；detached `HEAD` 时用短提交哈希代替分支名。
 
 ## 启用与禁用插件
 
