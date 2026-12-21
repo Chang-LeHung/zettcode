@@ -207,7 +207,8 @@ class WorkbenchMixin(ShellState):
     _workbench_stopped: bool
     _on_new_bot_callback: Callable[[], None] | None
     _on_activate_bot_callback: Callable[[str], None] | None
-    _relay_observers: list[Callable[[str, str], None]]
+    _on_toggle_pin_bot_callback: Callable[[str, bool], None] | None
+    _relay_interceptors: list[Callable[[str, str], bool]]
     _workbench_cleanups: list[Callable[[], None]]
     _primary_session_key: str | None
     _primary_running: bool
@@ -250,7 +251,8 @@ class WorkbenchMixin(ShellState):
         self._workbench_stopped = False
         self._on_new_bot_callback = None
         self._on_activate_bot_callback = None
-        self._relay_observers = []
+        self._on_toggle_pin_bot_callback = None
+        self._relay_interceptors = []
         self._workbench_cleanups = []
         self._primary_session_key = None
         self._primary_running = False
@@ -1131,13 +1133,21 @@ class WorkbenchMixin(ShellState):
         """Register or clear the handler invoked when clicking a Bot row that has no active session yet."""
         self._on_activate_bot_callback = callback
 
-    def add_relay_observer(self, callback: Callable[[str, str], None]) -> Callable[[], None]:
-        """Register a non-blocking observer notified with ``(sender_id, text)`` when a broker message arrives."""
-        self._relay_observers.append(callback)
+    def set_on_toggle_pin_bot(self, callback: Callable[[str, bool], None] | None) -> None:
+        """Register or clear a callback notified when the user pins/unpins a Bot from the left sidebar."""
+        self._on_toggle_pin_bot_callback = callback
+
+    def add_relay_interceptor(self, callback: Callable[[str, str], bool]) -> Callable[[], None]:
+        """Register a non-blocking broker message interceptor checked before entering the session relay queue.
+
+        Return ``True`` when the message was consumed (e.g. a worktree daemon completion reply handled by
+        :class:`~zettcode.sdk.bot_runner.BotCoordinator`), suppressing duplicate turns in the Bot's conversation.
+        """
+        self._relay_interceptors.append(callback)
 
         def _remove() -> None:
             with contextlib.suppress(ValueError):
-                self._relay_observers.remove(callback)
+                self._relay_interceptors.remove(callback)
 
         return _remove
 
@@ -1152,6 +1162,8 @@ class WorkbenchMixin(ShellState):
         """
         from ..agent.workbench import BotEntry, SessionStatus, native_session_key
 
+        if getattr(self, "app", None) is None:
+            return
         if self._workbench is None and not bots:
             return
         workbench = self._ensure_workbench()
@@ -1168,6 +1180,10 @@ class WorkbenchMixin(ShellState):
                 if existing is not None and existing.session_key in workbench.sessions:
                     session_key = existing.session_key
             status: SessionStatus = "working" if running_tasks > 0 else "idle"
+            if pinned:
+                workbench.pinned_bot_ids.add(bot_id)
+            else:
+                workbench.pinned_bot_ids.discard(bot_id)
             workbench.upsert_bot(
                 BotEntry(
                     bot_id=bot_id,
@@ -1190,11 +1206,15 @@ class WorkbenchMixin(ShellState):
         self,
         bot_id: str,
         *,
+        workspace: Path | None = None,
         name: str | None = None,
         session_id: str | None = None,
     ) -> str:
-        """Open or create the persistent ``mode="bot"`` conversation for ``bot_id`` and switch to it."""
+        """Open or create the persistent ``mode="bot"`` conversation for ``bot_id`` in its workspace."""
+        from zettcode.sdk.errors import SessionBusyError, SessionNotFoundError
         from zettcode.session_mode import MODE_BOT
+
+        from ..agent.workbench import TuiSessionState, native_session_key
 
         workbench = self._ensure_workbench()
         linked = workbench.session_for_bot(bot_id)
@@ -1202,27 +1222,113 @@ class WorkbenchMixin(ShellState):
             await self._workbench_activate(linked.key)
             return linked.session_id or linked.key
 
+        primary_ws = self.client.workspace.expanduser().resolve()
+        target_ws = workspace.expanduser().resolve() if workspace is not None else primary_ws
+
+        if target_ws != primary_ws:
+            entry = workbench.ensure_workspace(target_ws, added_at=time())
+            entry.collapsed = False
+            if session_id:
+                cand_key = native_session_key(session_id)
+                existing = workbench.sessions.get(cand_key)
+                if existing is not None and existing.workspace == target_ws:
+                    existing.mode = MODE_BOT
+                    existing.bot_id = bot_id
+                    if bot_id in workbench.bots:
+                        workbench.bots[bot_id].session_key = existing.key
+                    await self._workbench_activate(existing.key)
+                    return existing.session_id or existing.key
+            self._workbench_draft_seq += 1
+            key = native_session_key(session_id) if session_id else f"draft:bot:{bot_id}:{self._workbench_draft_seq}"
+            transcript = self._new_secondary_transcript()
+            transcript.welcome(WELCOME)
+            model = entry.default_model or (self.model.name if self.model is not None else None)
+            session = TuiSessionState(
+                key=key,
+                workspace=target_ws,
+                session_id=session_id,
+                runtime_kind="native",
+                mode=MODE_BOT,
+                bot_id=bot_id,
+                model=model,
+                title=name or bot_id,
+                transcript=transcript,
+                status="idle",
+                last_activity_at=time(),
+            )
+            workbench.add_session(session)
+            if bot_id in workbench.bots:
+                workbench.bots[bot_id].session_key = session.key
+            self._warm_workspace_worker(target_ws)
+            self._save_workbench()
+            self._switch_active_view(session)
+            self._focus_composer()
+            self._sync_right_panel(reset_override=True)
+            self._invalidate_workbench()
+            return session.session_id or session.key
+
+        # Bot targets the primary workspace: refuse switching the primary client while a model turn is in progress.
+        if getattr(self.client, "busy", False):
+            raise SessionBusyError("Cannot switch to a Bot session while a turn is in progress")
+
+        # Leave any active external foreground session so the primary Bot session is never bound to it.
+        if self._foreground_choice is not None:
+            leave_fg = getattr(self, "_leave_foreground", None)
+            if callable(leave_fg):
+                leave_fg()
+            else:
+                self._foreground_choice = None
+                self._foreground_session = None
+
         if session_id:
+            resumed = False
             try:
-                await self.resume_session(session_id)
-                self.client.session.set_mode(MODE_BOT, bot_id=bot_id)
-                self._sync_primary_workbench()
-                self._sync_right_panel(reset_override=True)
-                return self.client.session.id
-            except Exception:  # noqa: BLE001 - fall back to creating a fresh bot session
-                pass
+                await self.resume_session(session_id, allow_foreground=True)
+                resumed = True
+            except (SessionNotFoundError, FileNotFoundError, LookupError):
+                resumed = False
+            if resumed:
+                if self._visible_is_primary():
+                    self.client.session.set_mode(MODE_BOT, bot_id=bot_id)
+                    self._sync_primary_workbench()
+                    if bot_id in workbench.bots and self._primary_session_key is not None:
+                        workbench.bots[bot_id].session_key = self._primary_session_key
+                    self._sync_right_panel(reset_override=True)
+                    self._invalidate_workbench()
+                    return self.client.session.id
+                active = workbench.active_session()
+                if active is not None:
+                    active.mode = MODE_BOT
+                    active.bot_id = bot_id
+                    if bot_id in workbench.bots:
+                        workbench.bots[bot_id].session_key = active.key
+                    self._sync_right_panel(reset_override=True)
+                    self._invalidate_workbench()
+                    return active.session_id or active.key
 
         self.agent.new_session(mode=MODE_BOT, bot_id=bot_id)
         if name:
             with contextlib.suppress(Exception):
                 await self.client.session.rename(name)
-        new_id = self.client.session.id
+        self._primary_transcript.clear()
+        self._primary_transcript.welcome(WELCOME)
+        self._session_title = name or self.client.session.title
+        self._usage = self.client.usage
         self._sync_primary_workbench()
-        if bot_id in workbench.bots and self._primary_session_key is not None:
-            workbench.bots[bot_id].session_key = self._primary_session_key
+        if (
+            self._primary_session_key is not None
+            and (primary_state := workbench.sessions.get(self._primary_session_key)) is not None
+        ):
+            primary_state.title = name or primary_state.title
+            if not self._visible_is_primary():
+                self._switch_active_view(primary_state)
+            if bot_id in workbench.bots:
+                workbench.bots[bot_id].session_key = self._primary_session_key
+        self._sync_lock()
+        self._refresh_tasks()
         self._sync_right_panel(reset_override=True)
         self._invalidate_workbench()
-        return new_id
+        return self.client.session.id
 
     def _right_panel_focused(self) -> bool:
         """Return whether keyboard focus currently sits inside the right sidebar."""
@@ -1262,6 +1368,9 @@ class WorkbenchMixin(ShellState):
                 workbench.pinned_bot_ids.add(bot_id)
             else:
                 workbench.pinned_bot_ids.discard(bot_id)
+            if self._on_toggle_pin_bot_callback is not None:
+                with contextlib.suppress(Exception):
+                    self._on_toggle_pin_bot_callback(bot_id, bot.pinned)
             self._save_workbench()
             self._invalidate_workbench()
 

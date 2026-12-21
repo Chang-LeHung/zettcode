@@ -1446,11 +1446,11 @@ class Runner:
 
     @property
     def bots(self) -> BotCoordinator:
-        """Return the server's Bot coordinator for managing Bots, worktrees, and task queues."""
+        """Return the server's Bot coordinator (shared process singleton unless overridden)."""
         if self._bots is None:
-            from zettcode.sdk.bot_runner import BotCoordinator
+            from zettcode.sdk.bot_runner import get_default_coordinator
 
-            self._bots = BotCoordinator()
+            self._bots = get_default_coordinator()
         return self._bots
 
     @property
@@ -1566,6 +1566,10 @@ class Runner:
         stream rather than in its inbox. Everything else is held, and the chat answers it when its next poll asks
         for one — holding is what lets the editor draw the turn as one of its own, with the sender's name on it.
         """
+        coordinator = self._bots
+        if coordinator is not None and message.sender_id and coordinator.is_active_worker(message.sender_id):
+            asyncio.ensure_future(coordinator.handle_worker_message(message.sender_id, message.text))
+            return Receipt(True, disposition="consumed")
         if getattr(slot.client.session, "locked", False):
             return Receipt(False, "this session is open read-only in another process", busy=False)
         if message.mode == MODE_STEER and not message.direct and slot.busy and not slot.side:

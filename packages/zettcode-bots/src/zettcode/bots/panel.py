@@ -201,6 +201,7 @@ class BotTasksWidget(Widget):
         self._row_hitboxes: dict[int, _TaskRow] = {}
         self._unsubscribe: Callable[[], None] | None = coordinator.subscribe(self._on_bot_changed)
         self._background_tasks: set[asyncio.Task[object]] = set()
+        self._unmounted = False
 
     @property
     def focusable(self) -> bool:
@@ -220,12 +221,12 @@ class BotTasksWidget(Widget):
             self.invalidate()
 
     def on_unmount(self) -> None:
+        self._unmounted = True
         if self._unsubscribe is not None:
             self._unsubscribe()
             self._unsubscribe = None
-        for pending in list(self._background_tasks):
-            if not pending.done():
-                pending.cancel()
+        # Do not cancel in-flight coordinator mutations (e.g. cancel_task) on unmount so a stopped daemon
+        # never leaves its ledger entry stuck in 'running'. Clear references as tasks finish.
         self._background_tasks.clear()
 
     def _rows(self) -> tuple[list[_TaskRow], BotTaskCounts, int]:
@@ -281,11 +282,14 @@ class BotTasksWidget(Widget):
         async def _run() -> None:
             try:
                 await self._coordinator.cancel_task(bot_id, task.task_id, reason="Cancelled from Bot Tasks panel")
-                self._context.notify(f"Cancelled task {task.task_id}: {task.title}")
+                if not self._unmounted:
+                    self._context.notify(f"Cancelled task {task.task_id}: {task.title}")
             except Exception as error:  # noqa: BLE001
-                self._context.notify(f"Could not cancel {task.task_id}: {error}")
+                if not self._unmounted:
+                    self._context.notify(f"Could not cancel {task.task_id}: {error}")
             finally:
-                self._context.request_refresh()
+                if not self._unmounted:
+                    self._context.request_refresh()
 
         try:
             loop = asyncio.get_running_loop()
@@ -303,12 +307,14 @@ class BotTasksWidget(Widget):
         async def _run() -> None:
             try:
                 dead = await self._coordinator.reconcile(bot_id)
-                if dead:
+                if dead and not self._unmounted:
                     self._context.notify(f"Marked {len(dead)} exited worker task(s) as failed")
             except Exception as error:  # noqa: BLE001
-                self._context.notify(f"Refresh failed: {error}")
+                if not self._unmounted:
+                    self._context.notify(f"Refresh failed: {error}")
             finally:
-                self._context.request_refresh()
+                if not self._unmounted:
+                    self._context.request_refresh()
 
         try:
             loop = asyncio.get_running_loop()
@@ -526,27 +532,28 @@ class BotTasksPanel(RightPanelProvider):
     """Built-in right sidebar provider showing worktree tasks for ``mode="bot"`` sessions."""
 
     name = "bot-tasks"
-    title = "Bot Tasks"
     modes = (MODE_BOT,)
     auto_open = True
     priority = 50
 
     def __init__(self, *, coordinator_provider: Callable[[], BotCoordinator] = get_bot_coordinator) -> None:
         self._coordinator_provider = coordinator_provider
+        self._current_bot_id: str | None = None
 
-    def _title_for(self, context: RightPanelContext) -> str:
-        if context.bot_id:
-            bot = self._coordinator_provider().registry.find(context.bot_id)
+    @property
+    def title(self) -> str:  # type: ignore[override]
+        if self._current_bot_id:
+            bot = self._coordinator_provider().registry.find(self._current_bot_id)
             if bot is not None:
                 return f"{bot.name} · Tasks"
         return "Bot Tasks"
 
     def build(self, context: RightPanelContext) -> Widget:
-        self.title = self._title_for(context)
+        self._current_bot_id = context.bot_id
         return BotTasksWidget(context, coordinator=self._coordinator_provider())
 
     def update(self, widget: Widget, context: RightPanelContext) -> None:
-        self.title = self._title_for(context)
+        self._current_bot_id = context.bot_id
         if isinstance(widget, BotTasksWidget):
             widget.update_context(context)
 

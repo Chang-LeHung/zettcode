@@ -7,6 +7,7 @@ dedicated branch so concurrent worker daemons never interfere with the user's pr
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import re
 from dataclasses import dataclass
 from pathlib import Path
@@ -53,9 +54,15 @@ async def _run_git(cwd: Path, *args: str, timeout: float = 30.0) -> tuple[int, s
     try:
         stdout_b, stderr_b = await asyncio.wait_for(proc.communicate(), timeout=timeout)
     except asyncio.TimeoutError as error:
-        proc.kill()
-        await proc.wait()
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        with contextlib.suppress(Exception):
+            await asyncio.wait_for(proc.wait(), timeout=1.0)
         raise WorktreeError(f"git {' '.join(args)} timed out after {timeout:g}s") from error
+    except asyncio.CancelledError:
+        with contextlib.suppress(ProcessLookupError):
+            proc.kill()
+        raise
     return (
         proc.returncode if proc.returncode is not None else 1,
         stdout_b.decode("utf-8", errors="replace").strip(),
@@ -72,6 +79,7 @@ class WorktreeInfo:
     base_ref: str
     repo_root: Path
     head_commit: str = ""
+    branch_created: bool = False
 
 
 class WorktreeManager:
@@ -145,9 +153,11 @@ class WorktreeManager:
         resolved_branch = sanitize_branch_name(branch) if branch else sanitize_branch_name(f"bot/{bot_id}/{task_id}")
         resolved_base = (base_ref or "HEAD").strip() or "HEAD"
 
+        branch_created = False
         if await self._branch_exists(repo, resolved_branch):
             code, _out, stderr = await _run_git(repo, "worktree", "add", str(target), resolved_branch)
         else:
+            branch_created = True
             code, _out, stderr = await _run_git(
                 repo,
                 "worktree",
@@ -167,6 +177,7 @@ class WorktreeManager:
             base_ref=resolved_base,
             repo_root=repo,
             head_commit=head_sha if code_head == 0 else "",
+            branch_created=branch_created,
         )
 
     async def remove(
@@ -177,9 +188,16 @@ class WorktreeManager:
         force: bool = True,
         delete_branch: str | None = None,
     ) -> None:
-        """Remove a managed git worktree, optionally deleting its branch."""
+        """Remove a managed git worktree inside :attr:`root`, optionally deleting its branch."""
         repo = await self.repo_root(workspace)
         target = Path(worktree_path).expanduser().resolve()
+        base = self.root
+        try:
+            rel = target.relative_to(base)
+        except ValueError as error:
+            raise WorktreeError(f"Refusing to remove worktree outside managed root {base}: {target}") from error
+        if not rel.parts:
+            raise WorktreeError(f"Refusing to remove managed worktree root itself: {target}")
         args = ["worktree", "remove"]
         if force:
             args.append("--force")

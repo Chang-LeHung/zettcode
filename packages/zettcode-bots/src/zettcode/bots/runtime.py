@@ -1,10 +1,17 @@
-"""Process-shared :class:`~zettcode.sdk.bot_runner.BotCoordinator` accessor for the Bot plugins."""
+"""Process-shared :class:`~zettcode.sdk.bot_runner.BotCoordinator` accessor for the Bot plugins.
+
+Delegates directly to :func:`zettcode.sdk.bot_runner.get_default_coordinator` so the TUI plugin, agent extension,
+plain ``/bot`` command, and ``zettcode-server`` Runner always operate on the exact same coordinator instance.
+"""
 
 from __future__ import annotations
 
-import threading
-
-from zettcode.sdk.bot_runner import BotCoordinator
+from zettcode.sdk.bot_runner import (
+    BotCoordinator,
+    get_default_coordinator,
+    reset_default_coordinator,
+    set_default_coordinator,
+)
 
 __all__ = [
     "get_bot_coordinator",
@@ -12,29 +19,17 @@ __all__ = [
     "set_bot_coordinator",
 ]
 
-_LOCK = threading.Lock()
-_COORDINATOR: BotCoordinator | None = None
-
 
 def get_bot_coordinator() -> BotCoordinator:
-    """Return the shared in-process :class:`BotCoordinator`, creating it lazily on first use."""
-    global _COORDINATOR
-    with _LOCK:
-        if _COORDINATOR is None:
-            _COORDINATOR = BotCoordinator()
-        return _COORDINATOR
+    """Return the shared in-process :class:`BotCoordinator`."""
+    return get_default_coordinator()
 
 
 def set_bot_coordinator(coordinator: BotCoordinator) -> BotCoordinator:
-    """Replace the shared in-process :class:`BotCoordinator` (used by tests and custom hosts)."""
-    global _COORDINATOR
-    with _LOCK:
-        _COORDINATOR = coordinator
-        return coordinator
+    """Replace the shared in-process :class:`BotCoordinator`."""
+    return set_default_coordinator(coordinator)
 
 
 def reset_bot_coordinator() -> None:
-    """Reset the shared :class:`BotCoordinator` so the next lookup constructs a fresh instance."""
-    global _COORDINATOR
-    with _LOCK:
-        _COORDINATOR = None
+    """Reset the shared in-process :class:`BotCoordinator`."""
+    reset_default_coordinator()

@@ -13,7 +13,7 @@ from __future__ import annotations
 import asyncio
 import dataclasses
 import logging
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from datetime import date, datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -271,6 +271,14 @@ class _RemoteSession:
     @property
     def locked(self) -> bool:
         return self._session.locked
+
+    @property
+    def mode(self) -> str:
+        return self._session.mode
+
+    @property
+    def bot_id(self) -> str | None:
+        return self._session.bot_id
 
     @property
     def path(self) -> Path | None:
@@ -892,6 +900,26 @@ class SecondaryCommandHost(CommandHost, CommandUi):
         return workbench is not None and workbench.active_session_key == self._session.key
 
     # -- Shell UI delegation ----------------------------------------------------------------------
+    @property
+    def app(self) -> Any:
+        return self._shell.app
+
+    def flash(self, message: str, *, level: str = "info") -> None:
+        self._shell.flash(message, level=level)
+
+    def sync_bot_entries(self, bots: Sequence[tuple[str, str, Path, str, str | None, int, int, bool]]) -> None:
+        self._shell.sync_bot_entries(bots)
+
+    async def open_bot_session(
+        self,
+        bot_id: str,
+        *,
+        workspace: Path | None = None,
+        name: str | None = None,
+        session_id: str | None = None,
+    ) -> str:
+        return await self._shell.open_bot_session(bot_id, workspace=workspace, name=name, session_id=session_id)
+
     def close_page(self) -> None:
         self._shell.close_page()
 

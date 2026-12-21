@@ -1110,6 +1110,22 @@ class BotUpdate(BaseModel):
     base_branch: str | None = None
     pinned: bool | None = None
 
+    @field_validator(
+        "name",
+        "workspace",
+        "role",
+        "worker_permission",
+        "max_concurrency",
+        "custom_prompt",
+        "pinned",
+        mode="before",
+    )
+    @classmethod
+    def _reject_explicit_null(cls, value: object) -> object:
+        if value is None:
+            raise ValueError("Field cannot be null")
+        return value
+
 
 BotTaskStatusName = Literal["pending", "running", "completed", "failed", "cancelled"]
 

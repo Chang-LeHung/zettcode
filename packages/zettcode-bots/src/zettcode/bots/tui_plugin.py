@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
+import logging
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -15,9 +17,11 @@ from zettcode.sdk.errors import ZettCodeError
 
 from .editor import BotEditorDraft, BotEditorPage
 from .panel import BotTasksPanel
-from .plugin import parse_bot_command_args, render_bots_markdown, render_tasks_markdown
+from .plugin import parse_bot_command_args, parse_dispatch_args, render_bots_markdown, render_tasks_markdown
 from .roles import BUILTIN_BOT_ROLES
 from .runtime import get_bot_coordinator
+
+logger = logging.getLogger("zettcode.bots.tui")
 
 __all__ = ["BotsTuiPlugin"]
 
@@ -71,6 +75,17 @@ class BotsTuiPlugin(TuiPlugin):
 
     def __init__(self, *, coordinator_provider: Callable[[], BotCoordinator] = get_bot_coordinator) -> None:
         self._coordinator_provider = coordinator_provider
+        self._bg_tasks: set[asyncio.Task[object]] = set()
+
+    def _spawn_bg(self, coro: Any) -> None:
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            coro.close()
+            return
+        task = loop.create_task(coro)
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._bg_tasks.discard)
 
     def activate(self, ctx: PluginContext) -> None:
         tui = ctx.tui
@@ -105,53 +120,80 @@ class BotsTuiPlugin(TuiPlugin):
         if set_activate is not None:
             set_activate(lambda bot_id: self._schedule_open_bot(host, bot_id))
 
-        add_relay = getattr(host, "add_relay_observer", None)
-        if add_relay is not None:
-            unsub_relay = add_relay(self._schedule_worker_message)
+        set_pin = getattr(host, "set_on_toggle_pin_bot", None)
+        if set_pin is not None:
+
+            def _on_pin(bot_id: str, pinned: bool) -> None:
+                with contextlib.suppress(ZettCodeError, OSError):
+                    coordinator.update_bot(bot_id, pinned=pinned)
+
+            set_pin(_on_pin)
+
+        add_interceptor = getattr(host, "add_relay_interceptor", None)
+        if add_interceptor is not None:
+            unsub_relay = add_interceptor(self._intercept_worker_message)
             if add_cleanup is not None:
                 add_cleanup(unsub_relay)
 
-    def _schedule_worker_message(self, sender_id: str, text: str) -> None:
+        # Schedule startup reconciliation if any persisted Bot has active or queued work.
+        if any(
+            (counts := coordinator.counts(b.bot_id)).running > 0 or counts.pending > 0 for b in coordinator.list_bots()
+        ):
+
+            async def _startup_reconcile() -> None:
+                try:
+                    await coordinator.reconcile_all()
+                except Exception as error:  # noqa: BLE001
+                    logger.warning("bots_ui.startup_reconcile_failed", extra={"reason": str(error)})
+
+            self._spawn_bg(_startup_reconcile())
+
+    def _intercept_worker_message(self, sender_id: str, text: str) -> bool:
+        """Consume raw worktree daemon replies in O(1) before they enter the Bot's normal relay queue."""
         coordinator = self._coordinator_provider()
-        if coordinator.tasks.find_by_daemon(sender_id) is None:
-            return
+        if not coordinator.is_active_worker(sender_id):
+            return False
 
         async def _run() -> None:
-            await coordinator.handle_worker_message(sender_id, text)
+            try:
+                await coordinator.handle_worker_message(sender_id, text)
+            except Exception as error:  # noqa: BLE001
+                logger.warning("bots_ui.worker_message_failed", extra={"sender_id": sender_id, "reason": str(error)})
 
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return
-        loop.create_task(_run())
+        self._spawn_bg(_run())
+        return True
 
     def _schedule_open_bot(self, host: CommandHost, bot_id: str) -> None:
         async def _run() -> None:
-            await self._activate_bot(host, bot_id)
+            try:
+                await self._activate_bot(host, bot_id)
+            except Exception as error:  # noqa: BLE001 - surface open failures to the user cleanly
+                flash = getattr(host, "flash", None)
+                if flash is not None:
+                    flash(f"Could not open Bot '{bot_id}': {error}", level="error")
+                else:
+                    logger.warning("bots_ui.open_bot_failed", extra={"bot_id": bot_id, "reason": str(error)})
 
-        try:
-            loop = asyncio.get_running_loop()
-        except RuntimeError:
-            return
-        loop.create_task(_run())
+        self._spawn_bg(_run())
 
-    async def _activate_bot(self, host: CommandHost, bot_id: str) -> BotRecord:
+    async def _activate_bot(self, host: CommandHost, bot_id: str) -> tuple[BotRecord, bool]:
         coordinator = self._coordinator_provider()
         bot = coordinator.get_bot(bot_id)
         opener = getattr(host, "open_bot_session", None)
-        if opener is not None:
-            sid = await opener(bot.bot_id, name=bot.name, session_id=bot.session_id)
-            if sid and sid != bot.session_id:
-                bot = coordinator.update_bot(bot.bot_id, session_id=sid)
-            _sync_host_bots(host, coordinator)
-        return bot
+        if opener is None:
+            return bot, False
+        sid = await opener(bot.bot_id, workspace=bot.workspace, name=bot.name, session_id=bot.session_id)
+        if sid and sid != bot.session_id and not sid.startswith("draft:"):
+            bot = coordinator.update_bot(bot.bot_id, session_id=sid)
+        _sync_host_bots(host, coordinator)
+        return bot, True
 
     def _build_editor_widget(self, host: CommandHost, *, existing: BotRecord | None) -> BotEditorPage:
         coordinator = self._coordinator_provider()
         roles = getattr(host.client, "bot_roles", None) or BUILTIN_BOT_ROLES
+        page_holder: list[BotEditorPage] = []
 
         def _on_submit(draft: BotEditorDraft) -> None:
-            host.close_page()
             try:
                 if existing is None:
                     created = coordinator.create_bot(
@@ -162,6 +204,7 @@ class BotsTuiPlugin(TuiPlugin):
                         max_concurrency=draft.max_concurrency,
                         custom_prompt=draft.custom_prompt,
                     )
+                    host.close_page()
                     _sync_host_bots(host, coordinator)
                     self._schedule_open_bot(host, created.bot_id)
                 else:
@@ -174,19 +217,25 @@ class BotsTuiPlugin(TuiPlugin):
                         max_concurrency=draft.max_concurrency,
                         custom_prompt=draft.custom_prompt,
                     )
+                    host.close_page()
                     _sync_host_bots(host, coordinator)
-            except ZettCodeError as error:
-                flash = getattr(host, "flash", None)
-                if flash is not None:
-                    flash(str(error), level="error")
+            except (ZettCodeError, OSError, ValueError) as error:
+                if page_holder:
+                    page_holder[0].set_error(str(error))
+                else:
+                    flash = getattr(host, "flash", None)
+                    if flash is not None:
+                        flash(str(error), level="error")
 
-        return BotEditorPage(
+        page = BotEditorPage(
             default_workspace=host.client.workspace,
             roles=roles,
             existing=existing,
             on_submit=_on_submit,
             on_cancel=host.close_page,
         )
+        page_holder.append(page)
+        return page
 
     def _open_editor_modal(self, host: CommandHost, *, existing: BotRecord | None) -> None:
         from zettcode.tui import Screen
@@ -231,10 +280,16 @@ class BotsTuiPlugin(TuiPlugin):
                     custom_prompt=opts.get("prompt", ""),
                     base_branch=opts.get("base_branch"),
                 )
+                opened = False
                 if host is not None:
-                    await self._activate_bot(host, created.bot_id)
+                    created, opened = await self._activate_bot(host, created.bot_id)
+                note = (
+                    f"Created and opened Bot '{created.name}' ({created.bot_id})"
+                    if opened
+                    else f"Created Bot '{created.name}' ({created.bot_id})"
+                )
                 return CommandResult(
-                    notification=f"Created and opened Bot '{created.name}' ({created.bot_id})",
+                    notification=note,
                     message=(
                         f"Created Bot **{created.name}** (`{created.bot_id}`) targeting `{created.workspace}` "
                         f"(role `{created.role}`, worker permission `{created.worker_permission}`, "
@@ -282,7 +337,9 @@ class BotsTuiPlugin(TuiPlugin):
                     return CommandResult(notification="Usage: /bot open <bot_id>")
                 if host is None:
                     return CommandResult(notification="Cannot open a Bot session without a terminal host")
-                bot = await self._activate_bot(host, bot_id)
+                bot, opened = await self._activate_bot(host, bot_id)
+                if not opened:
+                    return CommandResult(notification=f"Current host cannot switch to Bot '{bot.name}' ({bot.bot_id})")
                 return CommandResult(notification=f"Switched to Bot '{bot.name}' ({bot.bot_id})")
 
             if sub == "tasks":
@@ -295,16 +352,17 @@ class BotsTuiPlugin(TuiPlugin):
                 bot_id = opts.get("bot_id") or _active_bot_id(host) or ""
                 if not bot_id:
                     return CommandResult(notification="Switch to a Bot session or pass --bot-id <id>")
-                raw_rest = context.argument.strip()[len("dispatch") :].strip()
-                if "::" in raw_rest:
-                    title_part, prompt_part = raw_rest.split("::", 1)
-                    title, prompt = title_part.strip(), prompt_part.strip()
-                else:
-                    title = " ".join(pos).strip()
-                    prompt = title
+                title, prompt = parse_dispatch_args(pos)
                 if not title or not prompt:
-                    return CommandResult(notification="Usage: /bot dispatch <title> :: <prompt>")
-                task = await coordinator.submit_task(bot_id, title, prompt)
+                    return CommandResult(notification="Usage: /bot dispatch [--bot-id <id>] <title> :: <prompt>")
+                task = await coordinator.submit_task(
+                    bot_id,
+                    title,
+                    prompt,
+                    branch=opts.get("branch"),
+                    base_ref=opts.get("base_branch") or opts.get("base_ref"),
+                    permission=opts.get("permission"),
+                )
                 if host is not None:
                     _sync_host_bots(host, coordinator)
                 return CommandResult(
@@ -327,8 +385,9 @@ class BotsTuiPlugin(TuiPlugin):
             if sub == "delete":
                 bot_id = pos[0] if pos else (opts.get("bot_id") or _active_bot_id(host) or "")
                 if not bot_id:
-                    return CommandResult(notification="Usage: /bot delete <bot_id>")
-                deleted = await coordinator.delete_bot(bot_id)
+                    return CommandResult(notification="Usage: /bot delete <bot_id> [--cleanup-worktrees true]")
+                cleanup = opts.get("cleanup_worktrees", "").lower() in ("1", "true", "yes")
+                deleted = await coordinator.delete_bot(bot_id, cleanup_worktrees=cleanup)
                 if host is not None:
                     _sync_host_bots(host, coordinator)
                 return CommandResult(notification=f"Deleted Bot '{deleted.name}' ({deleted.bot_id})")

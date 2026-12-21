@@ -62,15 +62,29 @@ def test_bot_registry_crud_persistence_and_validation(tmp_path: Path):
     assert cleared.model is None
     assert cleared.session_id == "sess-bot-1"
 
-    # Validation errors.
+    # Validation errors: duplicate id, bad permission, bad concurrency, missing workspace dir, explicit None on update.
     with pytest.raises(ConfigurationError):
         reloaded.create("Dup", repo, bot_id="release-bot")
     with pytest.raises(ConfigurationError):
         reloaded.create("Bad", repo, worker_permission="yolo")
     with pytest.raises(ConfigurationError):
         reloaded.create("Bad", repo, max_concurrency=0)
+    with pytest.raises(ConfigurationError):
+        reloaded.create("MissingDir", tmp_path / "does-not-exist")
+    with pytest.raises(ConfigurationError):
+        reloaded.update("release-bot", name=None)  # type: ignore[arg-type]
+    with pytest.raises(ConfigurationError):
+        reloaded.update("release-bot", workspace=None)  # type: ignore[arg-type]
     with pytest.raises(BotNotFoundError):
         reloaded.get("missing-bot")
+
+    # Corrupt JSON is backed up before a fresh write instead of silently destroyed.
+    corrupt_file = tmp_path / "corrupt_bots.json"
+    corrupt_file.write_text("{broken json", encoding="utf-8")
+    corrupt_reg = BotRegistry(corrupt_file)
+    assert corrupt_reg.list() == []
+    backups = list(tmp_path.glob("corrupt_bots.json.corrupt.*"))
+    assert len(backups) == 1
 
     deleted = reloaded.delete("release-bot")
     assert deleted.bot_id == "release-bot"
@@ -117,6 +131,10 @@ async def test_worktree_manager_creates_inspects_and_removes_git_worktrees(tmp_p
     non_git.mkdir()
     with pytest.raises(WorktreeError):
         await manager.create("bot-a", "t-3", non_git)
+
+    # remove() refuses paths outside the managed worktrees root.
+    with pytest.raises(WorktreeError):
+        await manager.remove(repo, repo)
 
     assert sanitize_branch_name("feat//my branch..1") == "feat/my-branch-1"
 
@@ -263,3 +281,60 @@ async def test_bot_coordinator_orchestrates_concurrency_dependencies_wakeups_and
     assert "daemon-4" in stopped
     assert coordinator.list_bots() == []
     assert len(changes) >= 4
+
+    # Stray invalid JSON filename in tasks_dir never breaks find_by_daemon, and late worker messages after delete_bot are safe.
+    (tmp_path / "tasks" / "bad name!.json").write_text("{}", encoding="utf-8")
+    assert tasks.find_by_daemon("daemon-4") is None
+    assert await coordinator.handle_worker_message("daemon-4", "late reply") is None
+
+
+async def test_bot_coordinator_launch_failure_notifies_and_preserves_existing_branch(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    # Create a pre-existing branch before scheduling.
+    subprocess.run(["git", "branch", "existing-feat"], cwd=repo, check=True, capture_output=True)
+
+    registry = BotRegistry(tmp_path / "bots.json")
+    tasks = BotTaskStore(tmp_path / "tasks")
+    worktrees = WorktreeManager(tmp_path / "worktrees")
+    changes: list[str] = []
+
+    async def failing_spawn(_workspace: Path, **_kwargs):
+        raise RuntimeError("spawn exploded")
+
+    coordinator = BotCoordinator(
+        registry=registry,
+        tasks=tasks,
+        worktrees=worktrees,
+        spawn_worker=failing_spawn,
+        on_change=changes.append,
+    )
+    bot = coordinator.create_bot("FailBot", repo, bot_id="failbot", max_concurrency=1)
+    changes.clear()
+
+    task = await coordinator.submit_task(
+        bot.bot_id,
+        "Will fail",
+        "Trigger launch failure",
+        task_id="t1",
+        branch="existing-feat",
+    )
+    assert task.status == "failed"
+    assert "spawn exploded" in task.error
+    # Listener MUST be notified on launch failure (enqueue + failure transition).
+    assert len(changes) >= 2
+    # Pre-existing branch MUST NOT be deleted by launch-failure rollback!
+    branches = subprocess.run(["git", "branch", "--list", "existing-feat"], cwd=repo, capture_output=True, text=True)
+    assert "existing-feat" in branches.stdout
+
+    # reconcile_all() reconciles dead running tasks and resumes queued pending work.
+    tasks.mark_running(
+        bot.bot_id,
+        "t1",
+        worktree_path=tmp_path / "worktrees" / "failbot" / "t1",
+        branch="existing-feat",
+        daemon_session_id="dead-d1",
+    )
+    res = await coordinator.reconcile_all()
+    assert "failbot" in res
+    assert coordinator.get_task("failbot", "t1").status == "failed"

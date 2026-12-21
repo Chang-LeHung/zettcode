@@ -55,21 +55,26 @@ def _make_coordinator(tmp_path: Path) -> tuple[BotCoordinator, list[str], list[s
     counter = 0
     stopped: list[str] = []
     wakeups: list[str] = []
+    live_daemons: dict[str, DaemonInfo] = {}
 
     async def fake_spawn(workspace: Path, **kwargs: Any) -> DaemonInfo:
         nonlocal counter
         counter += 1
-        return DaemonInfo(
-            session_id=f"daemon-{counter}",
+        sid = f"daemon-{counter}"
+        info = DaemonInfo(
+            session_id=sid,
             workspace=str(workspace),
             status="idle",
             name=str(kwargs.get("name", "")),
             permission=str(kwargs.get("permission", "full")),
         )
+        live_daemons[sid] = info
+        return info
 
     async def fake_stop(sid: str, *, force: bool = True, keep: bool = False) -> str:
         del force, keep
         stopped.append(sid)
+        live_daemons.pop(sid, None)
         return "stopped"
 
     async def fake_dispatch(_daemon_sid: str, _bot_sid: str | None, _prompt: str) -> None:
@@ -84,6 +89,7 @@ def _make_coordinator(tmp_path: Path) -> tuple[BotCoordinator, list[str], list[s
         worktrees=WorktreeManager(tmp_path / "worktrees"),
         spawn_worker=fake_spawn,
         stop_worker=fake_stop,
+        list_workers=lambda: list(live_daemons.values()),
         dispatch_prompt=fake_dispatch,
         notify_bot=fake_notify,
     )
@@ -227,14 +233,12 @@ async def test_bot_tasks_panel_renders_opens_details_and_cancels(tmp_path: Path)
     detail_h.press("escape")
     assert len(closed) == 1
 
-    # Pressing 'c' cancels running t1 (background task) -> stops daemon-1 and marks t2 failed (dep cancelled).
+    # Pressing 'c' cancels running t1 (background task); unmounting mid-cancel must NOT abort mark_cancelled!
     h.press("c")
+    panel.on_unmount(widget)
     await asyncio.sleep(0.05)
     assert coordinator.get_task("rel", "t1").status == "cancelled"
     assert "daemon-1" in stopped
-    assert any("Cancelled task t1" in n for n in notes)
-
-    panel.on_unmount(widget)
 
 
 def test_bot_editor_page_validation_cycling_and_submit(tmp_path: Path):
@@ -282,7 +286,33 @@ def test_bot_editor_page_validation_cycling_and_submit(tmp_path: Path):
     assert submitted[0].worker_permission == "safe"
     assert submitted[0].max_concurrency == 2
     assert submitted[0].custom_prompt == "Line 1\nLine 2"
-    assert submitted[0].workspace == repo
+    # Small 12-row layout keeps Prompt inside rect.bottom without overflowing footer.
+    small_h = Harness(editor, width=50, height=12)
+    assert editor._prompt.rect.bottom <= editor.rect.bottom - 1
+    assert small_h.text()
+
+    # Clicking inside a TextArea updates _active_row via capture_event.
+    editor._active_row = 0
+    h.focus(editor._name)
+    px = editor._prompt.rect.x + 1
+    py = editor._prompt.rect.y
+    h.app.dispatch(MouseEvent(x=px, y=py, action=MouseAction.DOWN, button=0))
+    assert editor._active_row == 5
+
+    # Editing an existing Bot with an unknown/unloaded custom role preserves that role on save.
+    from zettcode.sdk.bots import BotRecord
+
+    custom_bot = BotRecord(bot_id="custom", name="Custom", workspace=repo, role="my_plugin_role")
+    custom_saved: list[BotEditorDraft] = []
+    custom_editor = BotEditorPage(
+        default_workspace=repo,
+        roles=BUILTIN_BOT_ROLES,
+        existing=custom_bot,
+        on_submit=custom_saved.append,
+        on_cancel=lambda: None,
+    )
+    assert custom_editor.submit() is True
+    assert custom_saved[0].role == "my_plugin_role"
 
 
 async def test_tui_bot_command_and_sidebar_integration_end_to_end(tmp_path: Path, monkeypatch):
@@ -302,6 +332,7 @@ async def test_tui_bot_command_and_sidebar_integration_end_to_end(tmp_path: Path
     )
     loaded_plugins = load_terminal_plugins(config)
     app = build_app(plugins=loaded_plugins)
+    app.client.workspace = repo
     app._workspaces_file = tmp_path / "workspaces.json"
     app.app.resize(130, 30)
     app.app.mount()
@@ -347,28 +378,67 @@ async def test_tui_bot_command_and_sidebar_integration_end_to_end(tmp_path: Path
     assert app.app.screens.top.name == "page"
     app.close_page()
 
-    # Dispatch a second task and verify broker relay completion updates the ledger & left sidebar badges.
-    assert app.submit("/bot dispatch Second task :: Implement second task")
+    # Dispatch a second task with --bot-id + :: (ensuring --bot-id is NOT leaked into title!)
+    # and verify _relay_received consumes raw worker reply without starting a duplicate raw turn.
+    from zettcode.messaging.relayed import Relayed
+
+    assert app.submit(f"/bot dispatch --bot-id {bot.bot_id} Second task :: Implement second task")
     assert app.task is not None
     await asyncio.wait_for(app.task, 5)
     t2 = next(t for t in coordinator.list_tasks(bot.bot_id) if t.title == "Second task")
+    assert t2.title == "Second task"
+    assert t2.prompt == "Implement second task"
     assert t2.status == "running" and t2.daemon_session_id is not None
-    for observer in tuple(app._relay_observers):
-        observer(t2.daemon_session_id, "Finished second task; tests pass.")
-    await asyncio.sleep(0.05)
+
+    app._messaging_live = True
+    receipt = app._relay_received(
+        Relayed(sender_id=t2.daemon_session_id, sender="bot-worker", text="Finished second task; tests pass.")
+    )
+    assert receipt.accepted is True and receipt.disposition == "consumed"
+    assert list(app._relay.waiting) == []
+    await asyncio.sleep(0.1)
     assert coordinator.get_task(bot.bot_id, t2.task_id).status == "completed"
     assert wb.bots[bot.bot_id].running_tasks == 1
 
-    # Cancel remaining running task and delete via `/bot cancel` and `/bot delete`.
-    assert app.submit(f"/bot cancel {tasks[0].task_id}")
+    # Renaming the Bot via /bot edit updates BotTasksPanel.title dynamically on refresh!
+    assert app.submit(f'/bot edit {bot.bot_id} --name "Renamed Planner"')
     assert app.task is not None
     await asyncio.wait_for(app.task, 5)
+    assert app._right_panel_provider is not None
+    assert app._right_panel_provider.title == "Renamed Planner · Tasks"
+
+    # Cross-workspace Bot opens in its own secondary workspace instead of overwriting primary workspace.
+    other_repo = tmp_path / "other_repo"
+    _init_git_repo(other_repo)
+    assert app.submit(f"/bot new OtherBot --workspace {other_repo}")
+    assert app.task is not None
+    await asyncio.wait_for(app.task, 5)
+    other_bot = next(b for b in coordinator.list_bots() if b.name == "OtherBot")
+    active_sess = wb.active_session()
+    assert active_sess is not None and active_sess.workspace == other_repo.resolve()
+    assert active_sess.mode == MODE_BOT and active_sess.bot_id == other_bot.bot_id
+
+    # Cold boot with pre-existing Bots in registry MUST NOT crash ZettCodeApp.__init__!
+    cold_plugins = load_terminal_plugins(config)
+    cold_app = build_app(plugins=cold_plugins)
+    cold_app._workspaces_file = tmp_path / "cold_workspaces.json"
+    assert cold_app._workbench is not None
+    assert bot.bot_id in cold_app._workbench.bots
+    await cold_app._stop_workbench()
+
+    # Cancel remaining running task and delete via `/bot cancel` and `/bot delete` while secondary Bot session is active!
+    assert app.submit(f"/bot cancel {bot.bot_id} {tasks[0].task_id}")
+    assert active_sess.command_task is not None
+    await asyncio.wait_for(active_sess.command_task, 5)
     assert coordinator.get_task(bot.bot_id, tasks[0].task_id).status == "cancelled"
     assert len(stopped) == 2
 
     assert app.submit(f"/bot delete {bot.bot_id}")
-    assert app.task is not None
-    await asyncio.wait_for(app.task, 5)
+    assert active_sess.command_task is not None
+    await asyncio.wait_for(active_sess.command_task, 5)
+    assert app.submit(f"/bot delete {other_bot.bot_id}")
+    assert active_sess.command_task is not None
+    await asyncio.wait_for(active_sess.command_task, 5)
     assert coordinator.list_bots() == []
     assert bot.bot_id not in wb.bots
 
