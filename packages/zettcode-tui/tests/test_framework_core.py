@@ -225,6 +225,85 @@ def test_every_glyph_the_interface_draws_is_one_cell_wide():
         assert display_width(glyph) == 1, f"{glyph!r} is not one cell wide"
 
 
+def test_every_icon_in_every_icon_set_is_one_cell_wide_and_switchable():
+    """Both Nerd Font and Unicode icon sets guarantee 1-cell glyphs and clean TuiApp switching."""
+    from dataclasses import fields
+
+    import pytest
+
+    from zettcode.tui import ICON_SETS, NERD_ICONS, UNICODE_ICONS, current_icons, icons_named, use_icons
+    from zettcode.tui.render import display_width
+
+    assert icons_named(None) is NERD_ICONS
+    assert icons_named("nerd") is NERD_ICONS
+    assert icons_named("UNICODE") is UNICODE_ICONS
+    with pytest.raises(ValueError, match="Unknown icon set"):
+        icons_named("ascii")
+
+    for icon_set in ICON_SETS.values():
+        for item in fields(icon_set):
+            if item.name == "name":
+                continue
+            glyph = getattr(icon_set, item.name)
+            assert display_width(glyph) == 1, f"{icon_set.name}.{item.name}={glyph!r} is not one cell wide"
+        assert icon_set.role_icon("orchestrator") == icon_set.bot_orchestrator
+        assert icon_set.role_icon("implementer") == icon_set.bot_implementer
+        assert icon_set.role_icon("reviewer") == icon_set.bot_reviewer
+        assert icon_set.role_icon("debugger") == icon_set.bot_debugger
+        assert icon_set.role_icon("maintainer") == icon_set.bot_maintainer
+        assert icon_set.role_icon("custom-role") == icon_set.bot
+
+    panel = Panel()
+    harness = Harness(panel, width=20, height=4, icons=UNICODE_ICONS)
+    assert panel.icons is UNICODE_ICONS
+    assert current_icons() is NERD_ICONS
+    with use_icons(UNICODE_ICONS):
+        assert current_icons() is UNICODE_ICONS
+    assert current_icons() is NERD_ICONS
+    harness.app.icons = NERD_ICONS
+    assert panel.icons is NERD_ICONS
+
+
+def test_the_apps_icon_set_is_bound_while_measuring_dispatching_and_ticking():
+    """A row a widget builds outside ``render`` must not fall back to the default icons.
+
+    Measuring is where a widget asks a presenter for its rows, and a click hit-tests the transcript, so both
+    build rows that are then cached; reading the ambient default there would leave Nerd glyphs on a Unicode app.
+    """
+    from zettcode.tui import UNICODE_ICONS, current_icons
+
+    seen: list[tuple[str, str]] = []
+
+    class Probe(Widget):
+        def measure(self, constraints: Constraints) -> Size:
+            seen.append(("measure", current_icons().name))
+            return constraints.constrain(Size(4, 1))
+
+        def layout(self, rect: Rect) -> None:
+            seen.append(("layout", current_icons().name))
+            super().layout(rect)
+
+        def render(self, canvas) -> None:
+            seen.append(("render", current_icons().name))
+
+        def handle(self, event: AnyEvent, host: Host) -> bool:
+            seen.append(("handle", current_icons().name))
+            return True
+
+        def on_tick(self) -> bool:
+            seen.append(("tick", current_icons().name))
+            return False
+
+    app = TuiApp(Probe(), width=10, height=2, icons=UNICODE_ICONS)
+    app.render()
+    app.dispatch(KeyEvent(key="a"))
+    app.tick()
+
+    assert [phase for phase, _ in seen] == ["layout", "render", "handle", "tick"]
+    assert {name for _, name in seen} == {"unicode"}
+    assert current_icons().name == "nerd"
+
+
 def test_constraints_clamp_measurements_and_deflate():
     assert Constraints.tight(Size(10, 5)).constrain(Size(3, 3)) == Size(10, 5)
     assert Constraints.loose(Size(10, 5)).constrain(Size(100, 100)) == Size(10, 5)

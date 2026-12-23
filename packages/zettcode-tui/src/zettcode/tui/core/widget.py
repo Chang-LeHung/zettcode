@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Sequence
 from typing import TYPE_CHECKING
 
+from ..icons import IconSet, current_icons
 from ..render import Canvas
 from .events import AnyEvent
 from .geometry import Constraints, Point, Rect, Size
@@ -37,6 +38,11 @@ class Widget:
     def theme(self) -> Theme:
         """Return the active theme, or the default before this tree is mounted."""
         return self.app.theme if self.app is not None else DARK
+
+    @property
+    def icons(self) -> IconSet:
+        """Return the active icon set, or the ambient default before this tree is mounted."""
+        return self.app.icons if self.app is not None else current_icons()
 
     @property
     def focusable(self) -> bool:

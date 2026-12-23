@@ -115,6 +115,7 @@ SETTINGS: tuple[str, ...] = (
     "themes_dir",
     "pet",
     "pet_position",
+    "icons",
     "reasoning_effort",
     "shell_approval",
     "reduced_motion",
@@ -401,7 +402,7 @@ class Client:
             context window. ``None`` uses the configured model threshold. Never written to disk.
         shared: Services handed to the plugins before activation, by name; a front end uses this for values its
             plugin flags parsed. A name the runtime owns is refused.
-        store, theme_file, theme, themes_dir, pet, pet_position, reasoning_effort, shell_approval, reduced_motion,
+        store, theme_file, theme, themes_dir, pet, pet_position, icons, reasoning_effort, shell_approval, reduced_motion,
         parallel_tool_call, max_iterations, transcript_max_entries, mouse_scroll_speed, tips, agents_md_enabled,
         ask_user_enabled, skills_enabled, skill_roots, skills_scope, mcp_enabled, mcp_config, mcp_scope,
         self_compaction, statusline_hidden, plugins_enabled, disabled_plugins, enabled_plugins, plugin_settings, plugins_file, plugins_dir, subagent_enabled,
@@ -451,6 +452,7 @@ class Client:
         themes_dir: str | Path = _UNSET,
         pet: str | None = _UNSET,
         pet_position: tuple[float, float] | None = _UNSET,
+        icons: str = _UNSET,
         reasoning_effort: ReasoningEffort | str = _UNSET,
         shell_approval: ShellApprovalMode | str = _UNSET,
         reduced_motion: bool = _UNSET,

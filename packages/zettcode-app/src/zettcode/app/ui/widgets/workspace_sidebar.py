@@ -20,6 +20,7 @@ from zettcode.tui import (
     Canvas,
     Constraints,
     Host,
+    IconSet,
     KeyEvent,
     MouseAction,
     MouseEvent,
@@ -30,6 +31,7 @@ from zettcode.tui import (
     TextEvent,
     Theme,
     Widget,
+    current_icons,
     event_key,
 )
 from zettcode.tui.render import blend, display_width, truncate
@@ -106,18 +108,19 @@ def _hint_tone(pair: _HintPair) -> _HintTone:
     return "normal"
 
 
-def _hint_glyph(pair: _HintPair, tone: _HintTone) -> str:
+def _hint_glyph(pair: _HintPair, tone: _HintTone, icons: IconSet | None = None) -> str:
     """Pick a subtle 1-cell semantic icon for a flow hint."""
+    active_icons = icons if icons is not None else current_icons()
     if tone == "interrupt":
         return "■"
     if tone == "alert":
-        return "!"
+        return active_icons.attention
     key, label = pair
     if key.startswith("/") or label in ("menu", "rebind", "commands"):
         return "⌘"
     if label in ("switch", "new", "jump to message", "jump msg", "scroll", "prev/next", "nav"):
-        return "▸"
-    return "◈"
+        return active_icons.chevron_right
+    return active_icons.hint_default
 
 
 @dataclass(frozen=True, slots=True)
@@ -209,19 +212,23 @@ def _rollup_spans(
     theme: Theme,
     *,
     bg: str | None,
+    icons: IconSet | None = None,
 ) -> tuple[Span, ...]:
     """Build coloured live-status count spans (attention, working, unread)."""
+    active_icons = icons if icons is not None else current_icons()
     spans: list[Span] = []
     if attn:
-        spans.append(Span(f"{attn}!", Style(foreground=theme.warning, background=bg, bold=True)))
+        spans.append(Span(f"{attn}{active_icons.attention}", Style(foreground=theme.warning, background=bg, bold=True)))
     if work:
         if spans:
             spans.append(Span(" ", Style(background=bg)))
-        spans.append(Span(f"{work}⚡", Style(foreground=theme.accent, background=bg, bold=True)))
+        spans.append(Span(f"{work}{active_icons.working}", Style(foreground=theme.accent, background=bg, bold=True)))
     if unread:
         if spans:
             spans.append(Span(" ", Style(background=bg)))
-        spans.append(Span(f"{unread}●", Style(foreground=theme.addition, background=bg, bold=True)))
+        spans.append(
+            Span(f"{unread}{active_icons.session_unread}", Style(foreground=theme.addition, background=bg, bold=True))
+        )
     return tuple(spans)
 
 
@@ -681,6 +688,7 @@ class WorkspaceSidebar(Widget):
 
     def _paint_header(self, canvas: Canvas, y: int) -> None:
         theme = self.theme
+        icons = self.icons
         x = self.rect.x
         width = self.rect.width
         fill = theme.surface_alt
@@ -689,7 +697,7 @@ class WorkspaceSidebar(Widget):
         right_end = x + width
         has_expanded = any(not entry.collapsed for entry in self.workbench.workspaces.values())
         if self._on_collapse_all is not None and width >= 18:
-            fold_glyph = "⊟" if has_expanded else "⊞"
+            fold_glyph = icons.collapse_all if has_expanded else icons.expand_all
             fold_label = f" {fold_glyph} "
             fold_w = display_width(fold_label)
             fold_x = right_end - fold_w
@@ -713,15 +721,17 @@ class WorkspaceSidebar(Widget):
             right_end = fold_x
 
         attn, work, unread = self.workbench.global_summary()
-        summary = _rollup_spans(attn, work, unread, theme, bg=fill)
+        summary = _rollup_spans(attn, work, unread, theme, bg=fill, icons=icons)
         summary_w = sum(display_width(span.text) for span in summary)
         avail = right_end - x
         full_title = "Workspaces"
         short_title = "WS"
+        lead = f" {icons.workspaces} "
+        lead_w = display_width(lead)
         if summary_w > 0:
-            if avail >= display_width(f" ◫ {full_title}") + summary_w + 1:
+            if avail >= display_width(f"{lead}{full_title}") + summary_w + 1:
                 title_text = full_title
-            elif avail >= display_width(f" ◫ {short_title}") + summary_w + 1:
+            elif avail >= display_width(f"{lead}{short_title}") + summary_w + 1:
                 title_text = short_title
             else:
                 title_text = full_title if width >= 22 else short_title
@@ -736,9 +746,9 @@ class WorkspaceSidebar(Widget):
 
         left_budget = max(1, right_end - x)
         title_spans = (
-            Span(" ◫ ", Style(foreground=theme.accent, background=fill, bold=True)),
+            Span(lead, Style(foreground=theme.accent, background=fill, bold=True)),
             Span(
-                truncate(title_text, max(0, left_budget - 3), ellipsis=ELLIPSIS),
+                truncate(title_text, max(0, left_budget - lead_w), ellipsis=ELLIPSIS),
                 Style(foreground=theme.text, background=fill, bold=True),
             ),
         )
@@ -899,7 +909,7 @@ class WorkspaceSidebar(Widget):
             fg = theme.warning
         elif hint.glyph == "⌘":
             fg = theme.accent_bright if hovered else theme.accent
-        elif hint.glyph == "▸":
+        elif hint.glyph in (self.icons.chevron_right, "▸"):
             fg = theme.accent_bright if hovered else blend(theme.subtle, theme.accent_bright, 0.5)
         else:
             fg = theme.accent_bright if hovered else theme.subtle
@@ -1995,6 +2005,7 @@ class WorkspaceSidebar(Widget):
         bot_sessions: Mapping[str, TuiSessionState] | None = None,
     ) -> None:
         theme = self.theme
+        icons = self.icons
         x = self.rect.x
         guide_fg = blend(theme.border, theme.muted, 0.55)
         sel_sub = blend(theme.subtle, theme.text, 0.65)
@@ -2006,7 +2017,7 @@ class WorkspaceSidebar(Widget):
                 if section_id == "bots"
                 else self.workbench.workspaces_section_collapsed
             )
-            arrow = "▸" if collapsed else "▾"
+            arrow = icons.chevron_right if collapsed else icons.chevron_down
             title = "BOTS" if section_id == "bots" else "WORKSPACES"
             right_end = x + width
 
@@ -2044,10 +2055,12 @@ class WorkspaceSidebar(Widget):
                     owned_bot_keys={s.key for s in bot_sessions.values()} if bot_sessions is not None else None
                 )
             )
-            sec_icon = "◈" if section_id == "bots" else "◫"
+            sec_icon = (
+                icons.bots if section_id == "bots" else (icons.root_folder if collapsed else icons.root_folder_open)
+            )
             prefix_w = display_width(f" {arrow} {sec_icon} ")
             if collapsed:
-                rollup = _rollup_spans(attn, work, unread, theme, bg=bg)
+                rollup = _rollup_spans(attn, work, unread, theme, bg=bg, icons=icons)
                 rollup_w = sum(display_width(span.text) for span in rollup)
                 if rollup_w > 0 and right_end - x >= prefix_w + len(title) + rollup_w + 1:
                     rx = right_end - rollup_w
@@ -2119,7 +2132,8 @@ class WorkspaceSidebar(Widget):
 
         if row.kind == "workspace" and row.workspace is not None:
             entry = self.workbench.workspaces[row.workspace]
-            arrow = "▸" if entry.collapsed else "▾"
+            arrow = icons.chevron_right if entry.collapsed else icons.chevron_down
+            folder_icon = icons.folder if entry.collapsed else icons.folder_open
             attn, work, unread = self.workbench.workspace_summary(row.workspace)
             score = scores.get(row.workspace, 0)
             plus = " + "
@@ -2153,14 +2167,12 @@ class WorkspaceSidebar(Widget):
             prefix_spans: list[Span] = [
                 Span(" ", Style(background=bg)),
                 Span(f"{arrow} ", Style(foreground=arrow_fg, background=bg)),
+                Span(f"{folder_icon} ", Style(foreground=ws_icon_fg, background=bg)),
             ]
-            if entry.pinned:
-                prefix_spans.append(Span("★ ", Style(foreground=theme.accent_bright, background=bg, bold=True)))
-            prefix_spans.append(Span("▣ ", Style(foreground=ws_icon_fg, background=bg)))
             prefix_w = sum(display_width(span.text) for span in prefix_spans)
 
             if entry.collapsed:
-                rollup = _rollup_spans(attn, work, unread, theme, bg=bg)
+                rollup = _rollup_spans(attn, work, unread, theme, bg=bg, icons=icons)
                 rollup_w = sum(display_width(span.text) for span in rollup)
                 if rollup_w > 0 and right_end - x >= prefix_w + 5 + rollup_w + 1:
                     rx = right_end - rollup_w
@@ -2180,6 +2192,18 @@ class WorkspaceSidebar(Widget):
                             max_width=count_w,
                         )
                         right_end = cx - 1
+
+            if entry.pinned:
+                pin_w = display_width(icons.pinned)
+                if right_end - x >= prefix_w + 5 + pin_w + 1:
+                    px = right_end - pin_w
+                    canvas.draw_spans(
+                        px,
+                        y,
+                        (Span(icons.pinned, Style(foreground=theme.accent_bright, background=bg, bold=True)),),
+                        max_width=pin_w,
+                    )
+                    right_end = px - 1
 
             left_budget = max(1, right_end - x)
             name_budget = max(1, left_budget - prefix_w)
@@ -2201,7 +2225,7 @@ class WorkspaceSidebar(Widget):
             # Build optional right-side metadata from right to left, leaving room for the title.
             right_parts: list[tuple[str, Style]] = []
             if session.pinned:
-                right_parts.append(("★", Style(foreground=theme.accent_bright, background=bg, bold=True)))
+                right_parts.append((icons.pinned, Style(foreground=theme.accent_bright, background=bg, bold=True)))
             if session.locked:
                 right_parts.append(("[ro]", Style(foreground=theme.warning, background=bg)))
             if session.mode == MODE_BOT:
@@ -2315,17 +2339,19 @@ class WorkspaceSidebar(Widget):
         flags: tuple[bool, bool, bool] | None = None,
     ) -> tuple[str, str]:
         theme = self.theme
+        icons = self.icons
         attention, working, unread = flags if flags is not None else self.workbench.bot_live_flags(bot.bot_id)
         if attention:
-            return "!", theme.warning
+            return icons.attention, theme.warning
         if working:
             reduced = self.app is not None and self.app.reduced_motion
-            return ("⚡" if reduced else SPINNER[self._spinner_index % len(SPINNER)]), theme.accent
+            return (icons.working if reduced else SPINNER[self._spinner_index % len(SPINNER)]), theme.accent
         if unread:
-            return "●", theme.addition
+            return icons.session_unread, theme.addition
+        role_glyph = icons.role_icon(bot.role)
         if active:
-            return "◈", theme.accent_bright
-        return "◈", theme.accent_bright if selected else theme.tools.subagent
+            return role_glyph, theme.accent_bright
+        return role_glyph, theme.accent_bright if selected else theme.tools.subagent
 
     def _paint_bot_row(
         self,
@@ -2342,21 +2368,27 @@ class WorkspaceSidebar(Widget):
         bot_sessions: Mapping[str, TuiSessionState] | None = None,
     ) -> None:
         theme = self.theme
+        icons = self.icons
         flags = self.workbench.bot_live_flags(bot.bot_id, bot_sessions=bot_sessions)
         attention, working, unread = flags
         glyph, glyph_fg = self._bot_glyph(bot, active=active, selected=selected, flags=flags)
         right_parts: list[tuple[str, Style]] = []
         if bot.pinned:
-            right_parts.append(("★", Style(foreground=theme.accent_bright, background=bg, bold=True)))
+            right_parts.append((icons.pinned, Style(foreground=theme.accent_bright, background=bg, bold=True)))
         if bot.running_tasks > 0:
             right_parts.append(
-                (f"{bot.running_tasks}⚡", Style(foreground=theme.accent_bright, background=bg, bold=True))
+                (
+                    f"{bot.running_tasks}{icons.task_running}",
+                    Style(foreground=theme.accent_bright, background=bg, bold=True),
+                )
             )
         if bot.pending_tasks > 0:
-            right_parts.append((f"{bot.pending_tasks}…", Style(foreground=theme.warning, background=bg, bold=True)))
+            right_parts.append(
+                (f"{bot.pending_tasks}{icons.task_pending}", Style(foreground=theme.warning, background=bg, bold=True))
+            )
         ws_label = labels.get(bot.workspace, bot.workspace.name or str(bot.workspace))
         if ws_label and self.rect.width >= _TIME_MIN_WIDTH:
-            right_parts.append((f"▣ {ws_label}", Style(foreground=theme.muted, background=bg)))
+            right_parts.append((f"{icons.folder} {ws_label}", Style(foreground=theme.muted, background=bg)))
 
         lead = "▌ " if active else "  "
         lead_w = display_width(lead) + display_width(glyph) + 1
@@ -2397,22 +2429,23 @@ class WorkspaceSidebar(Widget):
 
     def _session_glyph(self, session: TuiSessionState, *, selected: bool = False) -> tuple[str, str]:
         theme = self.theme
+        icons = self.icons
         if session.is_attention:
-            return "!", theme.warning
+            return icons.attention, theme.warning
         if session.is_working:
             reduced = self.app is not None and self.app.reduced_motion
-            return ("⚡" if reduced else SPINNER[self._spinner_index % len(SPINNER)]), theme.accent
+            return (icons.working if reduced else SPINNER[self._spinner_index % len(SPINNER)]), theme.accent
         if session.unread:
-            return "●", theme.addition
+            return icons.session_unread, theme.addition
         if session.key == self.workbench.active_session_key:
-            return "▸", theme.accent
-        return "○", blend(theme.subtle, theme.text, 0.65) if selected else theme.muted
+            return icons.session_active, theme.accent_bright
+        return icons.session, blend(theme.subtle, theme.text, 0.65) if selected else theme.muted
 
     def _paint_rename_row(self, canvas: Canvas, x: int, y: int, width: int, bg: str | None) -> None:
         theme = self.theme
         edit_bg = theme.surface_alt if hasattr(theme, "surface_alt") else (bg or theme.selection)
         canvas.fill(x, y, width, 1, Style(background=edit_bg))
-        prefix = "  ✎ "
+        prefix = f"  {self.icons.edit} "
         prefix_w = display_width(prefix)
         budget = max(1, width - prefix_w)
         text = self._rename_text

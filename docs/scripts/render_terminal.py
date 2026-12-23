@@ -368,6 +368,8 @@ def preview_app(
                 reasoning_effort=ReasoningEffort.ULTRA if hero else ReasoningEffort.MEDIUM,
                 # The picture shows the companion: it is off in a real start, and the penguin is the one the README wears.
                 pet="penguin",
+                # Web browsers rarely carry a Nerd Font, so render the published SVG with the 1-cell Unicode icon set.
+                icons="unicode",
                 statusline_hidden=(),
                 skills_enabled=False,
                 mcp_enabled=False,

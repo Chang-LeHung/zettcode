@@ -254,6 +254,7 @@ class RightSidebarContainer(Widget):
 
     def _paint_header(self, canvas: Canvas, y: int) -> None:
         theme = self.theme
+        icons = self.icons
         x = self.rect.x
         width = self.rect.width
         focused_inside = self.app is not None and self.contains_widget(self.app.focused_widget())
@@ -262,7 +263,7 @@ class RightSidebarContainer(Widget):
 
         right_end = x + width
         if width >= 8:
-            close_label = " × "
+            close_label = f" {icons.close} "
             close_w = display_width(close_label)
             close_x = right_end - close_w
             hovered = self._pointer_in(y, close_x, right_end)
@@ -290,12 +291,12 @@ class RightSidebarContainer(Widget):
         if focused_inside:
             lead_spans: tuple[Span, ...] = (
                 Span("▌", Style(foreground=theme.accent_bright, background=fill, bold=True)),
-                Span("◈ ", Style(foreground=theme.accent_bright, background=fill, bold=True)),
+                Span(f"{icons.panel} ", Style(foreground=theme.accent_bright, background=fill, bold=True)),
             )
             lead_w = 3
             title_fg = theme.text
         else:
-            lead_spans = (Span(" ◈ ", Style(foreground=theme.tools.subagent, background=fill, bold=True)),)
+            lead_spans = (Span(f" {icons.panel} ", Style(foreground=theme.tools.subagent, background=fill, bold=True)),)
             lead_w = 3
             title_fg = blend(theme.subtle, theme.text, 0.65)
         title_budget = max(0, left_budget - lead_w)

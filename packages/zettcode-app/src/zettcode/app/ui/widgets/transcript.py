@@ -27,6 +27,7 @@ from zettcode.tui import (
     SEPARATOR,
     Canvas,
     Host,
+    IconSet,
     LineSource,
     MouseAction,
     MouseEvent,
@@ -36,6 +37,7 @@ from zettcode.tui import (
     Style,
     TextLine,
     Theme,
+    current_icons,
 )
 from zettcode.tui.render import display_width
 
@@ -73,6 +75,7 @@ class TranscriptSource(LineSource):
         self._width = 0
         self._version = -1
         self._theme: Theme | None = None
+        self._icons: IconSet | None = None
         self._presenters: Presenters | None = None
         self._detailed_presenters: Presenters | None = None
         self._starts: list[int] = []
@@ -148,13 +151,15 @@ class TranscriptSource(LineSource):
 
         Only the entries the model marked dirty are re-measured. Streaming one
         answer dirties a single index, so a token lands in O(1) work instead of
-        re-walking every entry ever written; a width, theme, or presenter change
-        still rebuilds the whole list because it invalidates every block.
+        re-walking every entry ever written; a width, theme, icon, or presenter
+        change still rebuilds the whole list because it invalidates every block.
         """
+        icons = current_icons()
         if (
             width == self._width
             and self.transcript.version == self._version
             and self._theme == self.theme
+            and self._icons is icons
             and self._presenters is self.transcript.presenters
         ):
             return
@@ -166,6 +171,7 @@ class TranscriptSource(LineSource):
             compact
             or width != self._width
             or self._theme != self.theme
+            or self._icons is not icons
             or self._presenters is not self.transcript.presenters
         )
         dirty = None if rebuild_all else self.transcript.take_dirty()
@@ -176,6 +182,7 @@ class TranscriptSource(LineSource):
         self._width = width
         self._version = self.transcript.version
         self._theme = self.theme
+        self._icons = icons
         self._presenters = self.transcript.presenters
         frame = self.frame()
         if compact:

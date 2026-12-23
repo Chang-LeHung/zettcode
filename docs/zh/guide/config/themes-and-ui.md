@@ -24,6 +24,15 @@ ZettCode 内置 16 套命名配色方案：
 theme = "nord"
 ```
 
+### 侧边栏与 Bot 面板图标 {#icons}
+
+工作区侧边栏与 Bot 任务面板默认使用 Nerd Font 图标（VS Code Codicons 与 Octicons，与 `git-status` 插件一致）。若终端未安装 Nerd Font 字体，可在 `~/.zettcode/config.toml` 的 `[ui]` 段切换为精简的单宽 Unicode 回退集：
+
+```toml
+[ui]
+icons = "unicode"   # "nerd"（默认）或 "unicode"
+```
+
 ### 自定义配色方案 {#custom-palettes}
 
 在 `~/.zettcode/themes/<名称>.toml`（名称由字母、数字、`.`、`_`、`-` 组成）创建文件，下次打开 `/theme` 即可直接选择，无需重启。可附带单行 `description` 显示在菜单旁：

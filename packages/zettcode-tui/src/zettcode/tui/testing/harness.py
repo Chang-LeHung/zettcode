@@ -18,6 +18,7 @@ from ..core.events import AnyEvent, KeyEvent, MouseAction, MouseEvent, PasteEven
 from ..core.geometry import Point
 from ..core.theme import Theme
 from ..core.widget import Widget
+from ..icons import IconSet
 from ..render import Canvas, DifferentialRenderer, Span, Style
 
 
@@ -49,6 +50,7 @@ class Harness:
         height: int = 24,
         clock: Callable[[], float] | None = None,
         theme: Theme | None = None,
+        icons: IconSet | None = None,
     ) -> None:
         """Wrap an existing app, or build one around ``root`` at the given size.
 
@@ -67,7 +69,7 @@ class Harness:
             self.root = app.root
         elif root is not None:
             self.root = root
-            self.app = TuiApp(root, width=width, height=height, theme=theme, clock=self.clock)
+            self.app = TuiApp(root, width=width, height=height, theme=theme, icons=icons, clock=self.clock)
         else:
             raise TypeError("Harness needs a root widget or an existing app")
         self._output = StringIO()
