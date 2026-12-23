@@ -1056,6 +1056,8 @@ class KeysMixin(ShellState):
         if top is not None and top.name in (PAGE_SCREEN, ASK_SCREEN):
             return False
         mode = self.transcript.toggle_tool_display()
+        if self._primary_transcript is not self.transcript:
+            self._primary_transcript.set_tool_display(mode)
         self.flash(
             "Tools folded — Ctrl+O to expand" if mode is ToolDisplayMode.COMPACT else "Tools expanded — Ctrl+O to fold"
         )

@@ -1,7 +1,7 @@
 """Durable registry of first-class Bots stored in ``~/.zettcode/bots.json``.
 
 A Bot is a named, persistent orchestrator targeting a workspace directory with a configured role (e.g.
-``"orchestrator"``), worker daemon shell permission level (default ``"full"``), concurrency limit (default ``3``),
+``"orchestrator"``), worker daemon shell permission level (default ``"full"``), concurrency limit (default ``5``),
 and a primary ``mode="bot"`` conversation session.
 """
 
@@ -15,6 +15,7 @@ import stat
 import tempfile
 import threading
 import time
+import uuid
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from pathlib import Path
@@ -22,7 +23,7 @@ from typing import Any
 
 from zettcode.filelock import SingletonLock
 from zettcode.paths import DEFAULT_BOTS_FILE
-from zettcode.session_mode import normalize_bot_id
+from zettcode.session_mode import MODE_BOT, MODE_GENERAL, normalize_bot_id
 
 from .errors import BotNotFoundError, ConfigurationError
 
@@ -35,14 +36,16 @@ __all__ = [
     "BotRegistry",
     "create_bot",
     "delete_bot",
+    "detach_bot_session_metadata",
     "get_bot",
     "list_bots",
     "update_bot",
+    "verify_bot_session_ownership",
 ]
 
 DEFAULT_BOT_ROLE = "orchestrator"
 DEFAULT_BOT_WORKER_PERMISSION = "full"
-DEFAULT_BOT_MAX_CONCURRENCY = 3
+DEFAULT_BOT_MAX_CONCURRENCY = 5
 VALID_BOT_WORKER_PERMISSIONS = frozenset({"deny", "ask", "safe", "full"})
 
 _ROLE_PATTERN = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
@@ -143,6 +146,104 @@ def _require_workspace_dir(path: Path | str) -> Path:
     return ws
 
 
+def verify_bot_session_ownership(
+    workspace: Path | str,
+    session_id: str,
+    bot_id: str,
+    *,
+    root: Path | None = None,
+) -> bool:
+    """Return whether ``session_id`` in ``workspace`` is a persisted native Bot session owned by ``bot_id``."""
+    from zettcode.engine.storage.store import SessionPersistenceMixin
+
+    norm_bot = normalize_bot_id(bot_id)
+    cleaned_sid = session_id.strip() if isinstance(session_id, str) else ""
+    if not norm_bot or not cleaned_sid:
+        return False
+    ws = _normalize_workspace(workspace)
+    store = (
+        SessionPersistenceMixin(workspace=ws, root=root) if root is not None else SessionPersistenceMixin(workspace=ws)
+    )
+    try:
+        folder = store.session_dir(cleaned_sid)
+    except ValueError:
+        return False
+    if folder.is_symlink() or not folder.is_dir():
+        return False
+    try:
+        mode = store.session_mode(cleaned_sid)
+        owner = store.session_bot_id(cleaned_sid)
+    except (OSError, ValueError):
+        return False
+    return mode == MODE_BOT and owner == norm_bot
+
+
+def detach_bot_session_metadata(
+    workspace: Path | str,
+    session_id: str,
+    bot_id: str,
+    *,
+    root: Path | None = None,
+    strict: bool = False,
+) -> bool:
+    """Reset a persisted Bot session's mode back to ``general`` under its session locks when owned by ``bot_id``.
+
+    Used when a Bot moves to a different workspace so the old workspace's session history is preserved as an ordinary
+    session rather than remaining an orphaned ``mode="bot"`` conversation. When ``strict=True``, lock contention or
+    write failures raise :class:`ConfigurationError` instead of returning ``False`` silently.
+    """
+    from zettcode.engine.storage.locks import LOCK_FILE, session_lifecycle_lock
+    from zettcode.engine.storage.store import SessionPersistenceMixin
+
+    norm_bot = normalize_bot_id(bot_id)
+    cleaned_sid = session_id.strip() if isinstance(session_id, str) else ""
+    if not norm_bot or not cleaned_sid:
+        return False
+    ws = _normalize_workspace(workspace)
+    store = (
+        SessionPersistenceMixin(workspace=ws, root=root) if root is not None else SessionPersistenceMixin(workspace=ws)
+    )
+    try:
+        folder = store.session_dir(cleaned_sid)
+    except ValueError:
+        return False
+    if folder.is_symlink() or not folder.is_dir():
+        return False
+    lifecycle = session_lifecycle_lock(folder)
+    if not lifecycle.acquire(wait=1.0):
+        if strict:
+            raise ConfigurationError(
+                f"Cannot detach Bot session {cleaned_sid} in {ws}: timed out waiting for session lifecycle lock"
+            )
+        return False
+    try:
+        if folder.is_symlink() or not folder.is_dir():
+            return False
+        lock = SingletonLock(folder / LOCK_FILE)
+        if not lock.acquire():
+            if strict:
+                raise ConfigurationError(
+                    f"Cannot detach Bot session {cleaned_sid} in {ws}: session is currently open or locked; "
+                    "detach or close it first"
+                )
+            return False
+        try:
+            mode = store.session_mode(cleaned_sid)
+            owner = store.session_bot_id(cleaned_sid)
+            if mode != MODE_BOT or owner != norm_bot:
+                return False
+            store.set_mode(cleaned_sid, MODE_GENERAL, bot_id=None)
+            return True
+        except (OSError, ValueError) as error:
+            if strict:
+                raise ConfigurationError(f"Cannot detach Bot session {cleaned_sid} in {ws}: {error}") from error
+            return False
+        finally:
+            lock.release()
+    finally:
+        lifecycle.release()
+
+
 @dataclass(frozen=True, slots=True)
 class BotRecord:
     """Durable definition of one registered Bot."""
@@ -159,6 +260,8 @@ class BotRecord:
     custom_prompt: str = ""
     base_branch: str | None = None
     pinned: bool = False
+    deleting: bool = False
+    generation: str = ""
     created_at: float = 0.0
     updated_at: float = 0.0
 
@@ -176,6 +279,8 @@ class BotRecord:
             "custom_prompt": self.custom_prompt,
             "base_branch": self.base_branch,
             "pinned": self.pinned,
+            "deleting": self.deleting,
+            "generation": self.generation,
             "created_at": self.created_at,
             "updated_at": self.updated_at,
         }
@@ -209,6 +314,7 @@ class BotRecord:
         created = data.get("created_at")
         updated = data.get("updated_at")
         raw_prompt = data.get("custom_prompt")
+        raw_gen = data.get("generation")
         return cls(
             bot_id=bot_id,
             name=name,
@@ -222,6 +328,8 @@ class BotRecord:
             custom_prompt=raw_prompt if isinstance(raw_prompt, str) else "",
             base_branch=_optional_str(data.get("base_branch")),
             pinned=bool(data.get("pinned", False)),
+            deleting=bool(data.get("deleting", False)),
+            generation=raw_gen.strip() if isinstance(raw_gen, str) else "",
             created_at=float(created) if isinstance(created, (int, float)) else 0.0,
             updated_at=float(updated) if isinstance(updated, (int, float)) else 0.0,
         )
@@ -244,11 +352,12 @@ class BotRegistry:
         lock_path = self.path.with_name(f".{self.path.name}.lock")
         flock = SingletonLock(lock_path)
         acquired = flock.acquire(wait=5.0)
+        if not acquired:
+            raise OSError(f"Timed out waiting for lock on {self.path}")
         try:
             yield
         finally:
-            if acquired:
-                flock.release()
+            flock.release()
 
     def _load_map(self) -> dict[str, BotRecord]:
         target = self.path
@@ -256,7 +365,7 @@ class BotRegistry:
             return {}
         try:
             raw = json.loads(target.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
             _backup_corrupt(target)
             return {}
         except OSError:
@@ -282,14 +391,15 @@ class BotRegistry:
         payload = {"version": _SCHEMA_VERSION, "bots": [record.to_dict() for record in ordered]}
         _atomic_write_json(self.path, payload)
 
-    def list(self) -> list[BotRecord]:
+    def list(self, *, include_deleting: bool = False) -> list[BotRecord]:
         """Return all registered Bots sorted pinned-first, then by name."""
         with self._lock:
             records = self._load_map()
-            return sorted(records.values(), key=lambda r: (0 if r.pinned else 1, r.name.casefold(), r.bot_id))
+            values = [r for r in records.values() if include_deleting or not r.deleting]
+            return sorted(values, key=lambda r: (0 if r.pinned else 1, r.name.casefold(), r.bot_id))
 
-    def find(self, bot_id: str) -> BotRecord | None:
-        """Return the Bot with ``bot_id``, or ``None`` if not registered."""
+    def find(self, bot_id: str, *, include_deleting: bool = False) -> BotRecord | None:
+        """Return the Bot with ``bot_id``, or ``None`` if not registered (or deleting unless requested)."""
         try:
             cleaned = normalize_bot_id(bot_id)
         except ValueError:
@@ -297,14 +407,31 @@ class BotRegistry:
         if not cleaned:
             return None
         with self._lock:
-            return self._load_map().get(cleaned)
+            record = self._load_map().get(cleaned)
+            if record is None or (record.deleting and not include_deleting):
+                return None
+            return record
 
-    def get(self, bot_id: str) -> BotRecord:
+    def get(self, bot_id: str, *, include_deleting: bool = False) -> BotRecord:
         """Return the Bot with ``bot_id``, raising :class:`BotNotFoundError` if missing."""
-        record = self.find(bot_id)
+        record = self.find(bot_id, include_deleting=include_deleting)
         if record is None:
             raise BotNotFoundError(f"Unknown bot: {bot_id!r}")
         return record
+
+    @staticmethod
+    def _ensure_session_unique(
+        records: dict[str, BotRecord],
+        *,
+        bot_id: str,
+        workspace: Path,
+        session_id: str | None,
+    ) -> None:
+        if not session_id:
+            return
+        for other in records.values():
+            if other.bot_id != bot_id and other.workspace == workspace and other.session_id == session_id:
+                raise ConfigurationError(f"Session {session_id!r} is already bound to Bot {other.bot_id!r}")
 
     def create(
         self,
@@ -330,6 +457,7 @@ class BotRegistry:
         norm_role = _normalize_role(role)
         norm_perm = _normalize_permission(worker_permission)
         norm_conc = _normalize_concurrency(max_concurrency)
+        norm_session = _optional_str(session_id)
         now = float(self._clock())
 
         with self._lock, self._file_lock():
@@ -346,12 +474,13 @@ class BotRegistry:
             else:
                 resolved_id = _slugify_bot_id(cleaned_name, set(records))
 
+            self._ensure_session_unique(records, bot_id=resolved_id, workspace=ws, session_id=norm_session)
             record = BotRecord(
                 bot_id=resolved_id,
                 name=cleaned_name,
                 workspace=ws,
                 role=norm_role,
-                session_id=_optional_str(session_id),
+                session_id=norm_session,
                 worker_permission=norm_perm,
                 max_concurrency=norm_conc,
                 model=_optional_str(model),
@@ -359,6 +488,8 @@ class BotRegistry:
                 custom_prompt=custom_prompt.strip() if isinstance(custom_prompt, str) else "",
                 base_branch=_optional_str(base_branch),
                 pinned=bool(pinned),
+                deleting=False,
+                generation=uuid.uuid4().hex[:12],
                 created_at=now,
                 updated_at=now,
             )
@@ -381,6 +512,7 @@ class BotRegistry:
         custom_prompt: str | _UnsetType = _UNSET,
         base_branch: str | None | _UnsetType = _UNSET,
         pinned: bool | _UnsetType = _UNSET,
+        before_commit: Callable[[BotRecord, BotRecord], None] | None = None,
     ) -> BotRecord:
         """Update one or more fields of an existing Bot and persist atomically."""
         with self._lock, self._file_lock():
@@ -390,7 +522,7 @@ class BotRegistry:
             except ValueError as error:
                 raise BotNotFoundError(f"Unknown bot: {bot_id!r}") from error
             existing = records.get(cleaned_id or "")
-            if existing is None:
+            if existing is None or existing.deleting:
                 raise BotNotFoundError(f"Unknown bot: {bot_id!r}")
 
             next_name = existing.name
@@ -413,7 +545,13 @@ class BotRegistry:
                     raise ConfigurationError("Bot role must be a non-empty string")
                 next_role = _normalize_role(role)
 
-            next_session = existing.session_id if isinstance(session_id, _UnsetType) else _optional_str(session_id)
+            if isinstance(session_id, _UnsetType):
+                # Moving a Bot to a different workspace detaches any session bound to the old workspace.
+                next_session = None if next_ws != existing.workspace else existing.session_id
+            else:
+                next_session = _optional_str(session_id)
+
+            self._ensure_session_unique(records, bot_id=existing.bot_id, workspace=next_ws, session_id=next_session)
 
             if isinstance(worker_permission, _UnsetType):
                 next_perm = existing.worker_permission
@@ -461,6 +599,45 @@ class BotRegistry:
                 custom_prompt=next_prompt,
                 base_branch=next_base,
                 pinned=next_pinned,
+                deleting=existing.deleting,
+                generation=existing.generation,
+                created_at=existing.created_at,
+                updated_at=float(self._clock()),
+            )
+            if before_commit is not None:
+                before_commit(existing, updated)
+            records[existing.bot_id] = updated
+            self._save_map(records)
+            return updated
+
+    def mark_deleting(self, bot_id: str) -> BotRecord:
+        """Persist ``deleting=True`` atomically so no process can enqueue or launch work while deleting."""
+        with self._lock, self._file_lock():
+            records = self._load_map()
+            try:
+                cleaned_id = normalize_bot_id(bot_id)
+            except ValueError as error:
+                raise BotNotFoundError(f"Unknown bot: {bot_id!r}") from error
+            existing = records.get(cleaned_id or "")
+            if existing is None:
+                raise BotNotFoundError(f"Unknown bot: {bot_id!r}")
+            if existing.deleting:
+                return existing
+            updated = BotRecord(
+                bot_id=existing.bot_id,
+                name=existing.name,
+                workspace=existing.workspace,
+                role=existing.role,
+                session_id=existing.session_id,
+                worker_permission=existing.worker_permission,
+                max_concurrency=existing.max_concurrency,
+                model=existing.model,
+                effort=existing.effort,
+                custom_prompt=existing.custom_prompt,
+                base_branch=existing.base_branch,
+                pinned=existing.pinned,
+                deleting=True,
+                generation=existing.generation,
                 created_at=existing.created_at,
                 updated_at=float(self._clock()),
             )
@@ -468,17 +645,67 @@ class BotRegistry:
             self._save_map(records)
             return updated
 
-    def delete(self, bot_id: str) -> BotRecord:
-        """Remove a Bot from the registry and return the deleted record."""
+    def compare_and_clear_session(self, workspace: Path | str, session_id: str) -> tuple[str, ...]:
+        """Atomically clear ``session_id`` on any Bot bound to ``(workspace, session_id)``, returning affected ids."""
+        cleaned_sid = session_id.strip() if isinstance(session_id, str) else ""
+        if not cleaned_sid:
+            return ()
+        norm_ws = _normalize_workspace(workspace)
+        cleared: list[str] = []
+        with self._lock, self._file_lock():
+            records = self._load_map()
+            now = float(self._clock())
+            for bid, rec in list(records.items()):
+                if rec.workspace == norm_ws and rec.session_id == cleaned_sid:
+                    records[bid] = BotRecord(
+                        bot_id=rec.bot_id,
+                        name=rec.name,
+                        workspace=rec.workspace,
+                        role=rec.role,
+                        session_id=None,
+                        worker_permission=rec.worker_permission,
+                        max_concurrency=rec.max_concurrency,
+                        model=rec.model,
+                        effort=rec.effort,
+                        custom_prompt=rec.custom_prompt,
+                        base_branch=rec.base_branch,
+                        pinned=rec.pinned,
+                        deleting=rec.deleting,
+                        generation=rec.generation,
+                        created_at=rec.created_at,
+                        updated_at=now,
+                    )
+                    cleared.append(bid)
+            if cleared:
+                self._save_map(records)
+        return tuple(cleared)
+
+    def delete(
+        self,
+        bot_id: str,
+        *,
+        include_deleting: bool = True,
+        expected_generation: str | None = None,
+    ) -> BotRecord:
+        """Remove a Bot from the registry and return the deleted record.
+
+        When ``expected_generation`` is provided, performs a compare-and-swap check under the registry lock so a
+        delayed teardown from an older generation can never delete a freshly recreated Bot with the same ``bot_id``.
+        """
         with self._lock, self._file_lock():
             records = self._load_map()
             try:
                 cleaned_id = normalize_bot_id(bot_id)
             except ValueError as error:
                 raise BotNotFoundError(f"Unknown bot: {bot_id!r}") from error
-            removed = records.pop(cleaned_id or "", None)
-            if removed is None:
+            existing = records.get(cleaned_id or "")
+            if existing is None or (existing.deleting and not include_deleting):
                 raise BotNotFoundError(f"Unknown bot: {bot_id!r}")
+            if expected_generation is not None and existing.generation != expected_generation:
+                raise BotNotFoundError(
+                    f"Bot {bot_id!r} generation mismatch (expected {expected_generation!r}, found {existing.generation!r})"
+                )
+            removed = records.pop(existing.bot_id)
             self._save_map(records)
             return removed
 

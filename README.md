@@ -18,9 +18,9 @@ context. **Agent teams** combine your interactive session with [background agent
 [group chat](https://chang-lehung.github.io/zettcode/guide/multi-agent/messaging) to coordinate several.
 
 <p align="center">
-  <img src="docs/public/terminal.svg" width="1100" alt="A ZettCode session with the workspace sidebar open and the ultra effort animation in the header, showing file reads, an edit, and a passing test" />
+  <img src="docs/public/terminal.svg" width="1100" alt="A ZettCode session with the Bots and workspaces sidebar on the left, the Bot Tasks panel on the right, and the ultra effort animation in the header, showing file reads, an edit, and a passing test" />
 </p>
-<p align="center"><sub>Example conversation rendered with ZettCode’s terminal widgets, with the workspace sidebar open, the ultra effort animation looping in the header, and the penguin animating.</sub></p>
+<p align="center"><sub>Example conversation rendered with ZettCode’s terminal widgets, showing Bots & workspaces on the left, the Bot Tasks worktree panel on the right, the ultra effort animation looping in the header, and the penguin animating.</sub></p>
 
 ## Quick start
 

@@ -108,7 +108,7 @@ def test_every_import_in_an_example_resolves(page):
 
 @pytest.mark.parametrize("page", PAGES)
 def test_every_error_the_pages_name_exists(page):
-    from zettcode.sdk import errors
+    from zettcode.sdk import bot_runner, errors
 
     text = (ROOT / page).read_text(encoding="utf-8")
     named = {
@@ -117,7 +117,7 @@ def test_every_error_the_pages_name_exists(page):
         if not hasattr(builtins, name) and not hasattr(asyncio, name)
     }
 
-    assert {name for name in named if not hasattr(errors, name)} == set()
+    assert {name for name in named if not hasattr(errors, name) and not hasattr(bot_runner, name)} == set()
 
 
 def test_the_error_pages_name_every_error():

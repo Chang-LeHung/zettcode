@@ -12,6 +12,8 @@ _EXPORTS = {
     "Completer": ".completion",
     "CompletionItem": ".completion",
     "CompletionPopup": ".completion",
+    "ConfirmAction": ".dialog",
+    "ConfirmDialog": ".dialog",
     "ConsolePanel": ".console",
     "Dialog": ".dialog",
     "DialogAction": ".dialog",
@@ -72,7 +74,7 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers, not the runtime
     from .collapsible import Collapsible
     from .completion import Completer, CompletionItem, CompletionPopup
     from .console import ConsolePanel
-    from .dialog import Dialog, DialogAction
+    from .dialog import ConfirmAction, ConfirmDialog, Dialog, DialogAction
     from .diff import DiffLine, DiffSegment, DiffView, build_unified, paired_rows, parse_unified, word_diff
     from .list import ListItem, ListView
     from .list_page import ListPage
@@ -113,6 +115,8 @@ __all__ = [
     "Completer",
     "CompletionItem",
     "CompletionPopup",
+    "ConfirmAction",
+    "ConfirmDialog",
     "ConsolePanel",
     "Dialog",
     "DialogAction",

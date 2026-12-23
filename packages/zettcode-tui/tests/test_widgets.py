@@ -9,12 +9,17 @@ from zettcode.tui import (
     Column,
     CompletionItem,
     CompletionPopup,
+    ConfirmAction,
+    ConfirmDialog,
     Constraints,
     Dialog,
     DialogAction,
+    KeyEvent,
     ListItem,
     ListPage,
     ListView,
+    MouseAction,
+    MouseEvent,
     Point,
     ProgressBar,
     Rect,
@@ -627,6 +632,118 @@ def test_dialog_moves_between_actions_and_cancels():
     harness.press("escape")
 
     assert calls == ["no", "cancel"]
+
+
+def test_confirm_dialog_centers_with_scrim_and_handles_keys_and_mouse():
+    calls: list[str] = []
+    controls: list[str] = []
+    dialog = ConfirmDialog(
+        "2 active session(s) running. Cancel them and exit?",
+        title="Exit ZettCode",
+        tone="warning",
+        default_index=1,
+        actions=(
+            ConfirmAction("Cancel runs & exit", lambda: calls.append("exit"), tone="danger"),
+            ConfirmAction("Stay", lambda: calls.append("stay"), tone="primary"),
+        ),
+        on_cancel=lambda: calls.append("cancel"),
+    )
+    app = TuiApp(Label("base background text"), width=100, height=28)
+    app.set_control_handler(controls.append)
+    app.mount()
+    app.push_screen(Screen(centered(dialog, scrim=True), name="confirm", modal=True))
+
+    canvas = app.render()
+    # Card is strictly centered inside the 100x28 terminal, never stretched full-screen.
+    assert dialog.rect.x > 0
+    assert dialog.rect.y > 0
+    assert dialog.rect.x + dialog.rect.width < 100
+    assert dialog.rect.y + dialog.rect.height < 28
+    assert canvas.cell_at(dialog.rect.x, dialog.rect.y).character == "╭"
+    assert canvas.cell_at(dialog.rect.x, dialog.rect.y + dialog.rect.height - 1).character == "╰"
+    # Backdrop cells outside the card are dimmed; cells inside the card remain crisp.
+    assert canvas.cell_at(0, 0).style.dim is True
+    assert canvas.cell_at(dialog.rect.x + 2, dialog.rect.y + 1).style.dim is False
+    assert app.focused_widget() is dialog
+    assert dialog.action_index == 1
+
+    # Keyboard navigation & confirmation.
+    app.dispatch(KeyEvent(key="left"))
+    assert dialog.action_index == 0
+    app.dispatch(KeyEvent(key="enter"))
+    assert calls == ["exit"]
+
+    # Escape cancels.
+    app.dispatch(KeyEvent(key="escape"))
+    assert calls == ["exit", "cancel"]
+
+    # Mouse hover sets pointer cursor and leaving onto overlay scrim clears hover & cursor.
+    by, bx0, bx1, idx = dialog._button_hitboxes[1]
+    assert idx == 1
+    app.dispatch(MouseEvent(action=MouseAction.MOVE, x=bx0 + 1, y=by, button=3))
+    assert dialog._hovered_index == 1
+    assert any("pointer" in seq for seq in controls)
+
+    app.dispatch(MouseEvent(action=MouseAction.MOVE, x=0, y=0, button=3))
+    assert dialog._hovered_index is None
+    assert controls[-1] == "\x1b]22;\x1b\\"
+
+    # Default index auto-selects the first non-danger action, and tiny unreadable screens refuse danger confirms.
+    danger_calls: list[str] = []
+    guarded = ConfirmDialog(
+        "Delete everything?",
+        title="Delete",
+        tone="danger",
+        actions=(
+            ConfirmAction("Delete", lambda: danger_calls.append("delete"), tone="danger"),
+            ConfirmAction("Cancel", lambda: danger_calls.append("cancel")),
+        ),
+    )
+    assert guarded.action_index == 1  # Safe Cancel selected by default
+    tiny_app = TuiApp(Label("bg"), width=30, height=4)
+    tiny_app.mount()
+    tiny_app.push_screen(Screen(centered(guarded, scrim=True), name="confirm", modal=True))
+    tiny_app.render()
+    guarded.action_index = 0
+    tiny_app.dispatch(KeyEvent(key="enter"))
+    assert danger_calls == []
+
+    # Mouse click activates the clicked pill button directly.
+    app.dispatch(MouseEvent(action=MouseAction.DOWN, x=bx0 + 1, y=by, button=0))
+    assert dialog.action_index == 1
+    assert calls == ["exit", "cancel", "stay"]
+
+
+def test_a_narrow_confirm_dialog_moves_only_over_the_buttons_it_drew():
+    calls: list[str] = []
+    names = ("first", "second", "third")
+    dialog = ConfirmDialog(
+        "Permanently delete session 'Pagination for /users' and its saved history?",
+        title="Delete session",
+        actions=(
+            ConfirmAction("Cancel run & delete", lambda: calls.append(names[0])),
+            ConfirmAction("Delete", lambda: calls.append(names[1])),
+            ConfirmAction("Keep", lambda: calls.append(names[2])),
+        ),
+        on_cancel=lambda: calls.append("cancel"),
+    )
+    app = TuiApp(Label("bg"), width=40, height=14)
+    app.mount()
+    app.push_screen(Screen(centered(dialog, scrim=True), name="confirm", modal=True))
+    app.render()
+    drawn = sorted(dialog._rendered_action_indices)
+    assert 0 < len(drawn) < len(dialog.actions), "the narrow screen must clip at least one button"
+
+    for _ in range(len(dialog.actions) + 2):
+        app.dispatch(KeyEvent(key="right"))
+        assert dialog.action_index in drawn
+    for _ in range(len(dialog.actions) + 2):
+        app.dispatch(KeyEvent(key="left"))
+        assert dialog.action_index in drawn
+
+    # Enter runs the button the reader can see, never one that was clipped.
+    app.dispatch(KeyEvent(key="enter"))
+    assert calls == [names[dialog.action_index]]
 
 
 def test_text_area_edits_wraps_and_reports_the_cursor():

@@ -361,6 +361,7 @@ class ZettCodeApp(
             lambda: self._commands,
             lambda: self._active_mentions(),
             subcommand_items=self._subcommand_items,
+            session_mode=self._active_session_mode,
         )
         self.composer = Composer(
             prompt=f"{PROMPT} ",
@@ -778,6 +779,7 @@ class ZettCodeApp(
         if self.client.session.locked:
             self._start_lock_watch()
         self._start_messaging()
+        self._run_workbench_startup()
 
     def _warm_runtime(self) -> None:
         """Start the runtime behind the first frame: its provider, its client, its token counter.
@@ -1783,6 +1785,16 @@ class ZettCodeApp(
             # half-installed package is not a thing to hand a prompt to.
             self.flash("updating ZettCode \u2014 this window takes no input until it is done", level="info")
             return False
+        # A visible secondary uses the native surface whatever the hidden primary is, so its draft is routed too.
+        if (
+            explicit_command is not False
+            and value.startswith("/")
+            and (self._foreground_choice is None or not self._visible_is_primary())
+        ):
+            route = self._input_surface().route_submit(value)
+            if isinstance(route, BlockedCommandRoute):
+                self.flash(route.reason, level="error")
+                return False
         if (handled := self._workbench_submit(value, command=command)) is not None:
             return handled
         if command and not self._visible_is_primary():

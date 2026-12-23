@@ -307,16 +307,25 @@ def _extension_class() -> Callable[..., SubAgentExtension]:
             names = {extension.name for extension in fresh}
             defaults = (*definition.extensions, *self._inherited(definition, context))
             extensions = (*(extension for extension in defaults if extension.name not in names), *fresh)
-            child = await RelayingAgent.create(
-                parent,
-                config=AgentRunConfig(session_id=child_session_id, parent_session_id=context.session_id),
-                system_prompt=definition.system_prompt,
-                tools=definition.tools,
-                extensions=(*extensions, SubagentShellActivity()),
-                reasoning_effort=effort,
-                max_iterations=definition.max_iterations,
-            )
-            child.relay = relay_to(context, current_tool_call_id())
+            stores = [extension for extension in extensions if isinstance(extension, SessionStore)]
+            for extension in stores:
+                extension.bind_agent_name(child_session_id, definition.name)
+            try:
+                child = await RelayingAgent.create(
+                    parent,
+                    config=AgentRunConfig(session_id=child_session_id, parent_session_id=context.session_id),
+                    system_prompt=definition.system_prompt,
+                    tools=definition.tools,
+                    extensions=(*extensions, SubagentShellActivity()),
+                    reasoning_effort=effort,
+                    max_iterations=definition.max_iterations,
+                )
+                child.relay = relay_to(context, current_tool_call_id())
+            except BaseException:
+                # The child never ran, so no request of its will finish and forget the binding.
+                for extension in stores:
+                    extension.unbind_agent_name(child_session_id)
+                raise
             return child
 
         def _build_tool(self, context: AgentRunContext, subagents: Any) -> AgentTool:

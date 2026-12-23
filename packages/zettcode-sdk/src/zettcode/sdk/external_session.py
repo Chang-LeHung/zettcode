@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import shutil
 from collections.abc import Awaitable, Callable, Iterator, Mapping
 from contextlib import AsyncExitStack
 from dataclasses import dataclass, replace
@@ -16,6 +17,7 @@ from uuid import UUID, uuid4
 
 from zettcode.daemon.external_usage import ExternalUsage, effort_id, model_id, tokens
 from zettcode.engine.storage.layout import claim_workspace, find_workspace
+from zettcode.filelock import SingletonLock
 from zettcode.harness import (
     ApprovalCapability,
     ApprovalDecision,
@@ -310,6 +312,81 @@ def list_foreground_sessions(workspace: Path, *, limit: int = 20) -> list[Foregr
     return nlargest(limit, summaries(), key=lambda info: (info.updated_at, info.id))
 
 
+def _acquire_external_writer(journal: ExternalHistory, *, busy_message: str) -> SingletonLock:
+    """Acquire ``journal.writer_lock()`` coordinated by the sibling lifecycle lock so delete cannot race open."""
+    lifecycle = journal.lifecycle_lock()
+    if not lifecycle.acquire(wait=2.0):
+        raise SessionLockedError(busy_message)
+    try:
+        lock = journal.writer_lock()
+        if not lock.acquire():
+            raise SessionLockedError(busy_message)
+        return lock
+    finally:
+        lifecycle.release()
+
+
+async def _acquire_external_writer_async(journal: ExternalHistory, *, busy_message: str) -> SingletonLock:
+    # The lifecycle lock can wait up to two seconds. If we stop waiting first, release any lock the thread acquires.
+    acquire = asyncio.create_task(asyncio.to_thread(_acquire_external_writer, journal, busy_message=busy_message))
+    try:
+        return await asyncio.shield(acquire)
+    except asyncio.CancelledError:
+
+        def _release_abandoned_lock(done: asyncio.Task[SingletonLock]) -> None:
+            if not done.cancelled() and done.exception() is None:
+                done.result().release()
+
+        acquire.add_done_callback(_release_abandoned_lock)
+        raise
+
+
+def delete_foreground_session(workspace: Path, session_id: str) -> None:
+    """Permanently delete a local interactive external session journal when no writer holds its lock.
+
+    Refuses daemon external-history directories (``foreground=False``) so background daemons are never corrupted.
+
+    Raises:
+        SessionNotFoundError: No interactive foreground external session with ``session_id`` exists in ``workspace``.
+        SessionLockedError: A turn or another process holds the session's writer lock.
+    """
+    workspace = workspace.expanduser().resolve()
+    journal = _journal(workspace, session_id)
+    folder = journal.path.parent
+    if folder.is_symlink():
+        raise SessionNotFoundError(f"No interactive external session {session_id} in this workspace")
+    lifecycle = journal.lifecycle_lock()
+    if not lifecycle.acquire():
+        raise SessionLockedError(f"External session {session_id} already has a writer")
+    try:
+        if folder.is_symlink() or not folder.is_dir():
+            raise SessionNotFoundError(f"No interactive external session {session_id} in this workspace")
+        summary = journal.summary(session_id)
+        if summary is None or not summary.foreground:
+            raise SessionNotFoundError(f"No interactive external session {session_id} in this workspace")
+        lock = journal.writer_lock()
+        if not lock.acquire():
+            raise SessionLockedError(f"External session {session_id} already has a writer")
+        released = False
+        try:
+            # Re-verify under lock so a concurrent replacement cannot delete a non-foreground journal.
+            summary_locked = journal.summary(session_id)
+            if summary_locked is None or not summary_locked.foreground:
+                raise SessionNotFoundError(f"No interactive external session {session_id} in this workspace")
+            if os_name == "nt":
+                # Windows cannot unlink an open lock file; keep the sibling lifecycle lock held across release + rmtree.
+                lock.release()
+                released = True
+                shutil.rmtree(folder)
+                return
+            shutil.rmtree(folder)
+        finally:
+            if not released:
+                lock.release()
+    finally:
+        lifecycle.release()
+
+
 def _foreground_status(
     raw: object, unfinished: bool, saved_effort: str | None
 ) -> tuple[ExternalUsage, str | None, str | None]:
@@ -377,8 +454,16 @@ class ForegroundSession:
             handle, _ = await open_bound_effort(backend.load(), opening, backend.descriptor.startup_timeout)
         else:
             await discover_effort(backend.load(), opening, backend.descriptor.startup_timeout)
-        return cls._create(
-            workspace, harness, model, session_id, effort, workspace_write, collaboration_mode, handle=handle
+        return await asyncio.to_thread(
+            cls._create,
+            workspace,
+            harness,
+            model,
+            session_id,
+            effort,
+            workspace_write,
+            collaboration_mode,
+            handle=handle,
         )
 
     @classmethod
@@ -408,9 +493,7 @@ class ForegroundSession:
         session = cls(workspace, session_id, harness, model, workspace_write, collaboration_mode)
         journal = _journal(workspace, session.id)
         claim_workspace(journal.path.parent.parent, workspace)
-        lock = journal.writer_lock()
-        if not lock.acquire():
-            raise SessionLockedError(f"External session {session.id} already has a writer")
+        lock = _acquire_external_writer(journal, busy_message=f"External session {session.id} already has a writer")
         try:
             journal.initialize(
                 session.id,
@@ -525,8 +608,8 @@ class ForegroundSession:
             request_approval=_deny_probe_approval if workspace_write else None,
         )
         handle, levels = await open_bound_effort(backend.load(), opening, backend.descriptor.startup_timeout)
-        session = cls._create(
-            workspace, harness, model, session_id, None, workspace_write, collaboration_mode, handle=handle
+        session = await asyncio.to_thread(
+            cls._create, workspace, harness, model, session_id, None, workspace_write, collaboration_mode, handle=handle
         )
         return session, levels
 
@@ -567,10 +650,12 @@ class ForegroundSession:
         journal = _journal(self.workspace, self.id)
         if not journal.path.is_file():
             raise SessionNotFoundError(f"No interactive external session {self.id} in this workspace")
-        lock = journal.writer_lock()
-        if not lock.acquire():
-            raise SessionLockedError(f"External session {self.id} is busy; wait for the current operation to finish")
+        lock = await _acquire_external_writer_async(
+            journal, busy_message=f"External session {self.id} is busy; wait for the current operation to finish"
+        )
         try:
+            if not journal.path.is_file():
+                raise SessionNotFoundError(f"No interactive external session {self.id} in this workspace")
             if self.read(self.workspace, self.id) != self:
                 raise ConfigurationError("The requested harness, model or modes do not match the saved session")
             _check_modes(backend.descriptor.capabilities, self.workspace_write, self.collaboration_mode)
@@ -651,10 +736,12 @@ class ForegroundSession:
         journal = _journal(self.workspace, self.id)
         if not journal.path.is_file():
             raise SessionNotFoundError(f"No interactive external session {self.id} in this workspace")
-        lock = journal.writer_lock()
-        if not lock.acquire():
-            raise SessionLockedError(f"External session {self.id} already has a turn running")
+        lock = await _acquire_external_writer_async(
+            journal, busy_message=f"External session {self.id} already has a turn running"
+        )
         try:
+            if not journal.path.is_file():
+                raise SessionNotFoundError(f"No interactive external session {self.id} in this workspace")
             if self.read(self.workspace, self.id) != self:
                 raise ConfigurationError("The requested harness, model or modes do not match the saved session")
             if not (capabilities.resume and capabilities.select_model):

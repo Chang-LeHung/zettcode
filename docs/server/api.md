@@ -16,9 +16,10 @@ Every endpoint answers JSON unless it says otherwise, and every failure uses the
 | --- | --- | --- |
 | `invalid` | 400 / 422 | A setting names something that does not exist; a body fails validation; a command holds a shell character. |
 | `unauthorized` | 401 | The token is missing or wrong. |
-| `not_found` | 404 | No such session, or no such plugin command. |
-| `busy` | 409 | A run is in progress and this needs the conversation. |
+| `not_found` | 404 | No such session, plugin command, Bot, or Bot task. |
+| `busy` | 409 | A run is in progress or the session is otherwise in use. |
 | `locked` | 409 | Another process has the session open. |
+| `worktree_error` | 409 | A Git worktree operation failed. |
 | `nothing_to_do` | 409 | There is no interrupted request to continue. |
 | `no_model` | 409 | No model is configured yet, so there is no agent to run a prompt with. Add one with `POST /models`. |
 | `timeout` | 504 | The run's deadline passed. |
@@ -46,8 +47,8 @@ Except on `/health`, every endpoint requires `Authorization: Bearer <token>` whe
 | `PATCH` | `/settings` | `{"model"?, "effort"?, "permission"?, "harness"?, "compact_percent"?}` | The same as `GET /settings`, after the change. At least one field. `permission` is `deny`, `ask`, `safe` or `full` (`auto` is the old name of `full` and is answered as `full`); `harness` turns the just-in-time tool harness on or off from the next prompt. `compact_percent` is above 0 and at most 100, applies from the next request and is written to the configuration file; when the file cannot be written the answer carries `"unsaved": "<why>"` and the change holds for this run only. Moving `compact_percent` is refused with `409` while a run is in progress; the other fields are not. |
 | `GET` | `/plugins` | — | `{"loaded": [...], "failures": [...], "entries": [{"name","origin","required","enabled","failure","setting","switchable","why"}], "triggers": [{"name","scope","state","detail"}]}`: the names, the messages for what failed, every plugin a panel shows — which includes rows a switch cannot move (a plugin the program requires, everything under `[plugins] enabled = false`); `switchable` and `why` are those rows. `origin` is the plugin's entry-point name and the one a switch is written with; `enabled` says whether the **next start** does its work; `required` means the program cannot run without it; `setting` is the configuration key that decides the plugin (`"skills.enabled"`), empty for one that `[plugins] disable` holds. Every plugin is listed, loaded or not. `triggers` is where each trigger the loaded plugins registered is now, once the runtime has started: `scope` is `process` or `machine`, `state` is `pending`, `standby`, `running`, `skipped`, `finished`, `failed` or `stopped`, and `detail` is why for `standby`, `skipped` and `failed` — empty otherwise. |
 | `PUT` | `/plugins/{name}` | `{"enabled": true\|false}` | That plugin, as the list now shows it. Nothing loads or unloads in the running server: a switch is read when a process starts, so a client that wants it now restarts the server. A plugin with a setting is recorded in that key of the server's configuration file, any other in `[plugins] disable` there; a name the installation does not have is refused (`400 invalid`). |
-| `GET` | `/commands` | — | `{"commands": [{"name", "summary", "when_busy", "subcommands", "needs_more"}]}`; `subcommands` are the words a command takes first, and `needs_more` the ones a menu fills in and waits on rather than runs |
-| `POST` | `/commands/{name}` | `{"argument"}` | `{"message", "notification", "prompt", "shown", "markdown", "cache"}` — a `prompt` is sent as the next `POST /prompts`, with `shown` as its line and `cache` as its mode; a `markdown` document is shown in a view of its own. A `when_busy="refuse"` command is answered `409 busy` while a run is in progress |
+| `GET` | `/commands` | — | `{"commands": [{"name", "summary", "when_busy", "subcommands", "needs_more"}]}`. The optional `session_id` query parameter filters commands and subcommands by that session's mode (open or stored); omit it for the current session. If the target has no readable mode, the filter uses `general`. `subcommands` are the words a command takes first, and `needs_more` the ones a menu fills in and waits on rather than runs. |
+| `POST` | `/commands/{name}` | `{"argument"?, "session_id"?}` | `{"message", "notification", "prompt", "shown", "markdown", "cache"}` — a `prompt` is sent as the next `POST /prompts`, with `shown` as its line and `cache` as its mode; a `markdown` document is shown in a view of its own. The body can target a session, falling back to the `session_id` query parameter and then the current session. A command restricted to another mode is `400 invalid`; a `when_busy="refuse"` command is `409 busy` while a run is in progress. |
 | `GET` | `/mentions?query=&limit=50` | — | `{"mentions": [{"token","kind","name","description"}]}`: the files, skills and plugin resources an `@` can reference. |
 | `POST` | `/doctor` | `{"timeout"?: 30}` | `{"checks": [{"model","model_id","ok","seconds","detail","input_tokens","output_tokens"}]}`: every configured model asked one short question. |
 
@@ -91,10 +92,12 @@ The *current* session is the conversation the next prompt continues. A server st
 
 | Method | Path | Body | Answers |
 | --- | --- | --- | --- |
-| `GET` | `/sessions?limit=20` | — | `{"sessions": [{"id","title","created_at","updated_at","current","running"}]}`, most recently active first. `running` is true for a session a run is going in now, the current one or one put aside. |
-| `POST` | `/sessions` | `{"title"?}` | 201 with the new session, which becomes current. A run in the conversation being left goes on there. |
-| `GET` | `/sessions/current` | — | `{"id","title","locked","usage"}` |
-| `POST` | `/sessions/{id}/open` | — | The opened session, now current. 404 when it does not exist. A run in the conversation being left goes on there; opening a conversation that is running brings it back as it is. |
+| `GET` | `/sessions?limit=20` | — | `{"sessions": [{"id","title","created_at","updated_at","current","running","mode","bot_id"}]}`, most recently active first. `running` is true for a session a run is going in now, the current one or one put aside. |
+| `POST` | `/sessions` | `{"title"?, "pin"?, "mode"?, "bot_id"?}` | 201 with the new session in the list's shape. It becomes current; a run in the conversation being left goes on there. `pin` defaults to false and `mode` to `general`. |
+| `GET` | `/sessions/current` | — | `{"id","title","locked","usage","mode","bot_id"}` (`CurrentSessionOut`). |
+| `POST` | `/sessions/{id}/open` | `{"pin"?}` (optional) | The opened session (`CurrentSessionOut`), now current. 404 when it does not exist. A run in the conversation being left goes on there; opening a conversation that is running brings it back as it is. `pin` keeps the slot open while held, even when idle and put aside. |
+| `DELETE` | `/sessions/{id}` | — | 200 `{"deleted": true}`. Permanently deletes a stored native session in the server's workspace. If it is current, the server switches to a fresh session. Returns `404 not_found` for an unknown session, `409 busy` if it is in use, or `409 locked` if another process holds it. |
+| `POST` | `/sessions/{id}/mode` | `{"mode", "bot_id"?}` | 200 `CurrentSessionOut` after saving the mode (`general` for ordinary sessions, `bot` for Bot sessions). Omitting `bot_id` clears it. Returns `404 not_found` for an unknown session or `409 locked` if another process holds it. Invalid mode or Bot ID values are `400 invalid`; a malformed body is `422 invalid`. |
 | `POST` | `/sessions/current/send` | `{"to","text","mode"?}` | `{"to","disposition"}`: a message to another ZettCode session (its handle or id), as the reader's own words. `mode` is `steer` (the default: hand it to the request that session is running) or `followup` (wait until that request ends); `disposition` is `started`, `steered`, `queued`, or `delivered` (a chat window kept it without starting a turn). 404 `unreachable` when nobody could take it. |
 | `POST` | `/sessions/current/rename` | `{"title"}` | The session, renamed. |
 | `POST` | `/sessions/current/name` | — | The model names the conversation and the new name is returned. |
@@ -122,6 +125,43 @@ The *current* session is the conversation the next prompt continues. A server st
 `cache_share` is `null` when there is no input yet or when the provider reported no cache read; `cache_reported` tells
 the two apart, and is `false` in the second case. A client that divides the counters itself should stop when it is
 `false`, the way the terminal leaves the item out.
+
+## Bots
+
+The Bot registry and task ledger are available before a model is configured. Role templates come from loaded plugins,
+so `/bot-roles` returns an empty list until the server is ready.
+
+| Method | Path | Body | Answers |
+| --- | --- | --- | --- |
+| `GET` | `/bot-roles` | — | 200 `{"roles": [{"name","title","description","default_worker_permission","default_max_concurrency"}]}`. |
+| `GET` | `/bots` | — | 200 `{"bots": [BotOut, ...]}`, including Bots whose deletion is incomplete. |
+| `POST` | `/bots` | `{"name", "workspace"?, "bot_id"?, "role"?, "session_id"?, "worker_permission"?, "max_concurrency"?, "model"?, "effort"?, "custom_prompt"?, "base_branch"?, "pinned"?}` | 201 `BotOut`. The workspace defaults to the server's workspace, `role` to `orchestrator`, `worker_permission` to `full`, `max_concurrency` to 5 (allowed range 1–32), `custom_prompt` to an empty string, and `pinned` to false. Omit `bot_id` to generate one from `name`; binding a `session_id` at creation requires an explicit `bot_id`. |
+| `GET` | `/bots/{bot_id}` | — | 200 `BotOut`, even when `deleting` is true. |
+| `PATCH` | `/bots/{bot_id}` | Any field from `POST /bots` except `bot_id`, all optional | 200 `BotOut`. Omitted fields are unchanged; explicit `null` clears `session_id`, `model`, `effort` or `base_branch`. Changing workspace without explicitly binding a session clears the previous binding. |
+| `DELETE` | `/bots/{bot_id}` | — | 200 `BotOut` for the removed Bot, with task counts taken before deletion. Stops its workers, removes its task ledger, and removes its registry entry. Set query parameter `cleanup_worktrees=true` to remove task worktrees as well (default false). |
+| `GET` | `/bots/{bot_id}/tasks` | — | 200 `{"bot_id", "counts", "tasks": [BotTaskOut, ...]}`. The optional `status` query parameter filters `tasks` but not `counts`. |
+| `POST` | `/bots/{bot_id}/tasks` | `{"title", "prompt", "task_id"?, "depends_on"?, "branch"?, "base_ref"?, "permission"?, "model"?, "effort"?, "auto_start"?}` | 201 `BotTaskOut`. `depends_on` is a list of task IDs (empty by default); `auto_start` defaults to true and asks the coordinator to start eligible work. The returned task need not be running. |
+| `GET` | `/bots/{bot_id}/tasks/{task_id}` | — | 200 `BotTaskOut`. |
+| `POST` | `/bots/{bot_id}/tasks/{task_id}/cancel` | `{"reason"?, "cleanup_worktree"?}` (optional) | 200 `BotTaskOut`. Cancels pending or running work, stopping its daemon first if needed. A terminal task is returned unchanged. `reason` defaults to `Cancelled by user`; `cleanup_worktree` defaults to false. If cancellation succeeds but worktree removal fails, the response still reports the cancelled task with a non-null `warning`. |
+
+`BotOut` has `bot_id`, `name`, `workspace` (a path string), `role`, `session_id`, `worker_permission`,
+`max_concurrency`, `model`, `effort`, `custom_prompt`, `base_branch`, `pinned`, `deleting`, `created_at`,
+`updated_at`, and `counts`. `session_id`, `model`, `effort`, and `base_branch` may be `null`. `counts` has integer
+fields `running`, `pending`, `completed`, `failed`, `cancelled`, and `total`.
+
+`BotTaskOut` has `task_id`, `bot_id`, `title`, `prompt`, `status`, `depends_on`, `branch`, `base_ref`,
+`worktree_path`, `daemon_session_id`, `permission`, `model`, `effort`, `summary`, `output_excerpt`, `error`,
+`warning`, `created_at`, `started_at`, `finished_at`, and `updated_at`. `status` is `pending`, `running`,
+`completed`, `failed`, or `cancelled`. `depends_on` is an array of strings. `branch`, `base_ref`, `worktree_path`,
+`daemon_session_id`, `permission`, `model`, `effort`, `warning`, `started_at`, and `finished_at` may be `null`.
+Bot and task times are Unix seconds. Permissions are `deny`, `ask`, `safe`, or `full`; request bodies also accept
+`auto` as an alias for `full`.
+
+An unknown Bot or task is `404 not_found`. Request validation failures are `422 invalid`; rejected operations,
+such as an invalid dependency or a session binding that does not match the Bot's ID, mode and workspace, are
+`400 invalid`. If Bot deletion starts but cannot finish (for example, a worker cannot be stopped), it returns
+`400 invalid` and the Bot remains visible to `GET /bots` and `GET /bots/{bot_id}` with `deleting: true`. While in
+this state, edits and task routes treat the Bot as unavailable (`404 not_found`). Retry `DELETE` to finish.
 
 ## Running
 

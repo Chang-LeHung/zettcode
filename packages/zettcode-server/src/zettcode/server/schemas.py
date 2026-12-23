@@ -365,6 +365,13 @@ class SessionOpen(BaseModel):
     pin: bool = False
 
 
+class SessionModeUpdate(BaseModel):
+    """Update the operating mode and optional owning Bot identity of a session."""
+
+    mode: str = Field(min_length=1)
+    bot_id: str | None = None
+
+
 class RenameRequest(BaseModel):
     """A new name for a session."""
 
@@ -492,6 +499,12 @@ class ClosedOut(BaseModel):
     """Whether a session slot was open and closed."""
 
     closed: bool
+
+
+class DeletedOut(BaseModel):
+    """Whether a stored session was deleted from disk."""
+
+    deleted: bool
 
 
 class PinnedOut(BaseModel):
@@ -1023,7 +1036,7 @@ class BotRoleOut(BaseModel):
     title: str
     description: str
     default_worker_permission: PermissionName = "full"
-    default_max_concurrency: int = 3
+    default_max_concurrency: int = 5
 
 
 class BotRolesOut(BaseModel):
@@ -1052,12 +1065,13 @@ class BotOut(BaseModel):
     role: str = "orchestrator"
     session_id: str | None = None
     worker_permission: PermissionName = "full"
-    max_concurrency: int = 3
+    max_concurrency: int = 5
     model: str | None = None
     effort: str | None = None
     custom_prompt: str = ""
     base_branch: str | None = None
     pinned: bool = False
+    deleting: bool = False
     created_at: float = 0.0
     updated_at: float = 0.0
     counts: BotTaskCountsOut = Field(default_factory=BotTaskCountsOut)
@@ -1080,7 +1094,7 @@ class BotCreate(BaseModel):
     role: str = "orchestrator"
     session_id: str | None = None
     worker_permission: PermissionInput = "full"
-    max_concurrency: int = Field(default=3, ge=1, le=32)
+    max_concurrency: int = Field(default=5, ge=1, le=32)
     model: str | None = None
     effort: str | None = None
     custom_prompt: str = ""
@@ -1149,6 +1163,7 @@ class BotTaskOut(BaseModel):
     summary: str = ""
     output_excerpt: str = ""
     error: str = ""
+    warning: str | None = None
     created_at: float = 0.0
     started_at: float | None = None
     finished_at: float | None = None

@@ -8,7 +8,24 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+from zettcode.session_mode import normalize_session_mode
+
 __all__ = ["Subcommand"]
+
+
+def _normalized_modes(value: object) -> tuple[str, ...]:
+    """Return ``value`` as a tuple of normalized mode names, refusing a bare string or an invalid name.
+
+    ``matches_mode`` compares the names as given, so ``("BOT",)`` would silently never match and a bare
+    ``"bot"`` would be read as its characters. Both are mistakes worth failing at creation for.
+    """
+    if value is None:
+        return ()
+    if isinstance(value, str):
+        raise ValueError(f"Session modes must be a tuple of mode names, not a string: {value!r}")
+    if not isinstance(value, (tuple, list, set, frozenset)):
+        raise ValueError(f"Session modes must be a tuple of mode names, not {type(value).__name__}")
+    return tuple(normalize_session_mode(item) for item in value)
 
 
 @dataclass(frozen=True, slots=True)
@@ -23,9 +40,19 @@ class Subcommand:
             Enter on it runs the command with it, as for a model or a level that says everything.
         current: The word names what is in force now. The menu marks it and opens with it highlighted,
             so Enter straight after the space changes nothing.
+        modes: Optional session modes (e.g. ``("bot",)``) in which this subcommand is offered by completion.
+            Empty means all session modes.
     """
 
     name: str
     description: str = ""
     needs_more: bool = False
     current: bool = False
+    modes: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "modes", _normalized_modes(self.modes))
+
+    def matches_mode(self, mode: str) -> bool:
+        """Return whether this subcommand should be offered for ``mode``."""
+        return not self.modes or mode in self.modes

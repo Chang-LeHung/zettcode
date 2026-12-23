@@ -431,6 +431,8 @@ class NativeServerDriver(SessionDriver):
         approvals_mode: str | None = "ask",
         model: str | None = None,
         effort: str | None = None,
+        mode: str | None = None,
+        bot_id: str | None = None,
     ) -> None:
         self.session_key = session_key
         self.workspace = workspace
@@ -446,6 +448,8 @@ class NativeServerDriver(SessionDriver):
         self.approvals_mode = approval_mode_for_permission(raw_mode)
         self.model = model
         self.effort = effort
+        self.mode = mode
+        self.bot_id = bot_id
         self._synced_settings: tuple[int, str, str | None, str | None, str | None] | None = None
         self._worker: StdioServerClient | None = None
         self._running = False
@@ -499,7 +503,7 @@ class NativeServerDriver(SessionDriver):
             self._bound_worker = None
             self._synced_settings = None
         if self._session_id is None:
-            created = await worker.new_session(pin=True)
+            created = await worker.new_session(pin=True, mode=self.mode, bot_id=self.bot_id)
             self._session_id = created
             self._bound_worker = worker
             self._opened = True
@@ -519,6 +523,10 @@ class NativeServerDriver(SessionDriver):
             # open cannot reuse or tidy the slot before this driver records it.
             opened = await worker.open_session(self._session_id, pin=True)
             self._opened = True
+            if self.mode is not None and (
+                not isinstance(opened, dict) or opened.get("mode") != self.mode or opened.get("bot_id") != self.bot_id
+            ):
+                await worker.set_session_mode(self._session_id, self.mode, bot_id=self.bot_id)
             raw_usage = opened.get("usage") if isinstance(opened, dict) else None
             if isinstance(raw_usage, dict):
                 self.sink.on_usage(self.session_key, _usage_from_dict(raw_usage))

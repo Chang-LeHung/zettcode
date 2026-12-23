@@ -78,7 +78,7 @@ PYTHON_ONLY: dict[str, dict[str, str]] = {
         "service": "in-process plugin services; the server exposes its own resources over HTTP",
         "find": "in-process plugin services; the server exposes its own resources over HTTP",
         "services": "in-process plugin services; the server exposes its own resources over HTTP",
-        "bot_roles": "in-process plugin role templates; HTTP bot management endpoints land with the Bot registry",
+        "bot_roles": "in-process plugin role templates; `GET /bot-roles` lists them over HTTP, and no TypeScript method calls it yet",
     },
     "Session": {
         "id": "read with `session.info()`, a property cannot be asynchronous",
@@ -87,7 +87,7 @@ PYTHON_ONLY: dict[str, dict[str, str]] = {
         "locked": "read with `session.info()`",
         "mode": "read with `session.info()`",
         "bot_id": "read with `session.info()`",
-        "set_mode": "HTTP clients pass mode on `POST /sessions`; mutating an existing session's mode is an SDK/runtime operation",
+        "set_mode": "HTTP clients pass mode on `POST /sessions`; `POST /sessions/{session_id}/mode` changes an existing session, and no TypeScript method calls it yet",
         "retake": "the server process holds the lock; a program over HTTP never has one to take back",
         "tasks": "the plan is shown by the terminal's panel; no HTTP client has asked for it yet",
         "side_stream": "the terminal's ephemeral /btw lane; HTTP ask still uses the ordinary run slot",

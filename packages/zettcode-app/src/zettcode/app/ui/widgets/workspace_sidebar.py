@@ -239,6 +239,7 @@ class WorkspaceSidebar(Widget):
         on_toggle_pin_workspace: Callable[[Path], None],
         on_toggle_pin_session: Callable[[str], None],
         on_close_session: Callable[[str], None],
+        on_delete_session: Callable[[str], None] | None = None,
         on_add_workspace: Callable[[], None],
         on_leave: Callable[[], None],
         on_collapse_history: Callable[[Path], None] | None = None,
@@ -247,6 +248,8 @@ class WorkspaceSidebar(Widget):
         on_rename_session: Callable[[str, str], None] | None = None,
         on_activate_bot: Callable[[str], None] | None = None,
         on_new_bot: Callable[[], None] | None = None,
+        on_edit_bot: Callable[[str], None] | None = None,
+        on_delete_bot: Callable[[str], None] | None = None,
         on_toggle_section: Callable[[Literal["bots", "workspaces"]], None] | None = None,
         on_toggle_pin_bot: Callable[[str], None] | None = None,
         shortcut_hints: Callable[[], tuple[tuple[_HintPair, ...], tuple[_HintPair, ...]]] | None = None,
@@ -262,6 +265,7 @@ class WorkspaceSidebar(Widget):
         self._on_toggle_pin_workspace = on_toggle_pin_workspace
         self._on_toggle_pin_session = on_toggle_pin_session
         self._on_close_session = on_close_session
+        self._on_delete_session = on_delete_session
         self._on_add_workspace = on_add_workspace
         self._on_leave = on_leave
         self._on_collapse_history = on_collapse_history
@@ -270,6 +274,8 @@ class WorkspaceSidebar(Widget):
         self._on_rename_session = on_rename_session
         self._on_activate_bot = on_activate_bot
         self._on_new_bot = on_new_bot
+        self._on_edit_bot = on_edit_bot
+        self._on_delete_bot = on_delete_bot
         self._on_toggle_section = on_toggle_section
         self._on_toggle_pin_bot = on_toggle_pin_bot
         self._clock: Callable[[], float] = clock if clock is not None else getattr(workbench, "_clock", time)
@@ -319,6 +325,16 @@ class WorkspaceSidebar(Widget):
     def set_on_new_bot(self, callback: Callable[[], None] | None) -> None:
         """Install or clear the callback invoked by the ``BOTS`` section's ``+`` / ``+ New bot`` affordance."""
         self._on_new_bot = callback
+        self._request_repaint()
+
+    def set_on_edit_bot(self, callback: Callable[[str], None] | None) -> None:
+        """Install or clear the callback invoked when pressing ``e`` on a Bot row."""
+        self._on_edit_bot = callback
+        self._request_repaint()
+
+    def set_on_delete_bot(self, callback: Callable[[str], None] | None) -> None:
+        """Install or clear the callback invoked when pressing ``d`` or ``Delete`` on a Bot row."""
+        self._on_delete_bot = callback
         self._request_repaint()
 
     def set_keybind_hints(self, *, focus: str, toggle: str, chord: str) -> None:
@@ -1674,6 +1690,7 @@ class WorkspaceSidebar(Widget):
             if self._hint_toggle:
                 flow.append((self._hint_toggle, "hide"))
             flow.append(("/keybinds", "rebind"))
+            flow.append(("[ ]", "size"))
             flow.append(("Drag", "bar"))
             return pinned, (), tuple(flow)
         pinned_hints, sliding = self._shortcut_hints()
@@ -1685,6 +1702,7 @@ class WorkspaceSidebar(Widget):
         if self._hint_chord and self._hint_chord != "(unbound)":
             ordered.append((self._hint_chord, "menu"))
         ordered.extend(regular)
+        ordered.append(("[ ]", "size"))
         ordered.append(("Drag", "bar"))
         return tuple(pinned_hints), tuple(dict.fromkeys(urgent)), tuple(dict.fromkeys(ordered))
 
@@ -1715,17 +1733,25 @@ class WorkspaceSidebar(Widget):
             new_hint: tuple[_HintPair, ...] = (("n", "new"),) if (not is_bots or self._on_new_bot is not None) else ()
             bottom: tuple[_HintPair, ...] = (*new_hint, ("Esc", "back"), *focus_hint)
         elif selected_row is not None and selected_row.kind == "bot":
-            top = (("Enter", "open"), ("p", "pin"), ("↑↓", "move"))
-            new_bot_hint: tuple[_HintPair, ...] = (("n", "new bot"),) if self._on_new_bot is not None else ()
-            bottom = (*new_bot_hint, ("Esc", "back"), *focus_hint)
+            top_items: list[_HintPair] = []
+            if self._on_edit_bot is not None:
+                top_items.append(("e", "edit"))
+            top_items.append(("p", "pin"))
+            if self._on_delete_bot is not None:
+                top_items.append(("d", "del"))
+            top_items.append(("↑↓", ""))
+            top = tuple(top_items)
+            new_bot_hint: tuple[_HintPair, ...] = (("n", "new"),) if self._on_new_bot is not None else ()
+            bottom = (("Enter", "open"), *new_bot_hint, ("c", "fold"), *focus_hint)
         elif selected_row is not None and selected_row.kind == "workspace":
-            top = (("c", "fold"), ("p", "pin"), ("a", "all"), ("↑↓", ""))
+            top = (("c", "fold"), ("p", "pin"), ("a", "all"), ("[ ]", "size"), ("↑↓", ""))
             bottom = (("Enter", "fold"), ("n", "new"), *focus_hint)
         elif selected_row is not None and selected_row.kind in ("more", "less", "add", "add_bot"):
             top = (("↑↓", "move"), ("Enter", "open"), ("Esc", "back"))
             bottom = (("c", "fold"), ("p", "pin"), *focus_hint)
         else:
-            top = (("c", "fold"), ("p", "pin"), ("i", "rename"), ("x", "close"), ("↑↓", ""))
+            del_hint: tuple[_HintPair, ...] = (("d", "del"),) if self._on_delete_session is not None else ()
+            top = (("c", "fold"), ("p", "pin"), ("i", "rename"), *del_hint, ("x", "detach"), ("↑↓", ""))
             bottom = (("Enter", "open"), ("n", "new"), *focus_hint)
         return top, bottom
 
@@ -2018,7 +2044,8 @@ class WorkspaceSidebar(Widget):
                     owned_bot_keys={s.key for s in bot_sessions.values()} if bot_sessions is not None else None
                 )
             )
-            prefix_w = display_width(f" {arrow} ")
+            sec_icon = "◈" if section_id == "bots" else "◫"
+            prefix_w = display_width(f" {arrow} {sec_icon} ")
             if collapsed:
                 rollup = _rollup_spans(attn, work, unread, theme, bg=bg)
                 rollup_w = sum(display_width(span.text) for span in rollup)
@@ -2042,14 +2069,17 @@ class WorkspaceSidebar(Widget):
                         right_end = cx - 1
 
             left_budget = max(1, right_end - x)
-            label_fg = theme.text if selected else theme.subtle
-            arrow_fg = theme.accent_bright if selected else theme.muted
+            bot_accent = theme.tools.subagent
+            icon_fg = theme.accent_bright if selected else (bot_accent if section_id == "bots" else theme.accent)
+            label_fg = theme.text if selected else (bot_accent if section_id == "bots" else theme.subtle)
+            arrow_fg = theme.accent_bright if selected else (bot_accent if section_id == "bots" else theme.muted)
             canvas.draw_spans(
                 x,
                 y,
                 (
                     Span(" ", Style(background=bg)),
                     Span(f"{arrow} ", Style(foreground=arrow_fg, background=bg, bold=True)),
+                    Span(f"{sec_icon} ", Style(foreground=icon_fg, background=bg, bold=True)),
                     Span(
                         truncate(title, max(1, left_budget - prefix_w), ellipsis=ELLIPSIS),
                         Style(foreground=label_fg, background=bg, bold=True),
@@ -2118,12 +2148,15 @@ class WorkspaceSidebar(Widget):
             right_end = plus_x
 
             arrow_fg = sel_sub if selected else (theme.subtle if not entry.collapsed else theme.muted)
+            warm = score > 0 or entry.pinned or attn > 0 or work > 0
+            ws_icon_fg = theme.accent_bright if selected else (theme.accent if warm else theme.muted)
             prefix_spans: list[Span] = [
                 Span(" ", Style(background=bg)),
                 Span(f"{arrow} ", Style(foreground=arrow_fg, background=bg)),
             ]
             if entry.pinned:
                 prefix_spans.append(Span("★ ", Style(foreground=theme.accent_bright, background=bg, bold=True)))
+            prefix_spans.append(Span("▣ ", Style(foreground=ws_icon_fg, background=bg)))
             prefix_w = sum(display_width(span.text) for span in prefix_spans)
 
             if entry.collapsed:
@@ -2151,7 +2184,6 @@ class WorkspaceSidebar(Widget):
             left_budget = max(1, right_end - x)
             name_budget = max(1, left_budget - prefix_w)
             name = truncate(labels.get(row.workspace, entry.label), name_budget, ellipsis=ELLIPSIS)
-            warm = score > 0 or entry.pinned or attn > 0 or work > 0
             name_fg = theme.text if (warm or selected) else blend(theme.subtle, theme.text, 0.25)
             prefix_spans.append(Span(name, Style(foreground=name_fg, background=bg, bold=True)))
             canvas.draw_spans(x, y, tuple(prefix_spans), max_width=left_budget)
@@ -2293,7 +2325,7 @@ class WorkspaceSidebar(Widget):
             return "●", theme.addition
         if active:
             return "◈", theme.accent_bright
-        return "◈", theme.accent if selected else blend(theme.accent, theme.subtle, 0.35)
+        return "◈", theme.accent_bright if selected else theme.tools.subagent
 
     def _paint_bot_row(
         self,
@@ -2317,12 +2349,14 @@ class WorkspaceSidebar(Widget):
         if bot.pinned:
             right_parts.append(("★", Style(foreground=theme.accent_bright, background=bg, bold=True)))
         if bot.running_tasks > 0:
-            right_parts.append((f"{bot.running_tasks}⚡", Style(foreground=theme.accent, background=bg, bold=True)))
+            right_parts.append(
+                (f"{bot.running_tasks}⚡", Style(foreground=theme.accent_bright, background=bg, bold=True))
+            )
         if bot.pending_tasks > 0:
-            right_parts.append((f"{bot.pending_tasks}…", Style(foreground=theme.subtle, background=bg)))
+            right_parts.append((f"{bot.pending_tasks}…", Style(foreground=theme.warning, background=bg, bold=True)))
         ws_label = labels.get(bot.workspace, bot.workspace.name or str(bot.workspace))
         if ws_label and self.rect.width >= _TIME_MIN_WIDTH:
-            right_parts.append((ws_label, Style(foreground=theme.muted, background=bg)))
+            right_parts.append((f"▣ {ws_label}", Style(foreground=theme.muted, background=bg)))
 
         lead = "▌ " if active else "  "
         lead_w = display_width(lead) + display_width(glyph) + 1
@@ -2670,7 +2704,10 @@ class WorkspaceSidebar(Widget):
         row = rows[idx]
         _, list_height = self._list_bounds()
         key = event_key(event)
-        if key in ("enter", "i", "p", "x", "n", "c", "left", "h", "right", "l") and list_height > 0:
+        if (
+            key in ("enter", "i", "p", "x", "d", "delete", "backspace", "e", "n", "c", "left", "h", "right", "l")
+            and list_height > 0
+        ):
             if not self._scroll_top <= idx < self._scroll_top + list_height:
                 # The first row action after scrolling reveals its target rather than acting blindly.
                 self._follow_selection = True
@@ -2811,13 +2848,23 @@ class WorkspaceSidebar(Widget):
             if row.kind in ("workspace", "more", "less") and row.workspace is not None:
                 self._on_toggle_pin_workspace(row.workspace)
                 return True
+        if key == "e" and row.kind == "bot" and row.session_key is not None and self._on_edit_bot is not None:
+            self._on_edit_bot(row.session_key)
+            return True
+        if key in ("d", "delete", "backspace"):
+            if row.kind == "bot" and row.session_key is not None and self._on_delete_bot is not None:
+                self._on_delete_bot(row.session_key)
+                return True
+            if row.kind == "session" and row.session_key is not None and self._on_delete_session is not None:
+                self._on_delete_session(row.session_key)
+                return True
         if key == "x" and row.kind == "session" and row.session_key is not None:
             self._on_close_session(row.session_key)
             return True
-        if key == "[" and self._on_resize is not None:
+        if key in ("[", "【") and self._on_resize is not None:
             self._on_resize(-2)
             return True
-        if key == "]" and self._on_resize is not None:
+        if key in ("]", "】") and self._on_resize is not None:
             self._on_resize(2)
             return True
         if key in ("escape", "tab", "backtab"):
@@ -2867,10 +2914,12 @@ class SidebarDivider(Widget):
         *,
         on_drag: Callable[[int], None],
         on_drag_end: Callable[[], None],
+        is_focused: Callable[[], bool] | None = None,
     ) -> None:
         super().__init__()
         self._on_drag = on_drag
         self._on_drag_end = on_drag_end
+        self._is_focused = is_focused
         self._hovered = False
         self._dragging = False
         self._moved = False
@@ -2899,10 +2948,13 @@ class SidebarDivider(Widget):
         if self.rect.empty:
             return
         theme = self.theme
-        active = self._dragging or self._hovered
+        focused = bool(self._is_focused()) if self._is_focused is not None else False
+        active = self._dragging or self._hovered or focused
         mid_start = self.rect.height // 2 - 1
         mid_end = mid_start + 3
-        accent_style = Style(foreground=theme.accent, bold=self._dragging)
+        accent_style = Style(
+            foreground=theme.accent_bright if focused else theme.accent, bold=self._dragging or focused
+        )
         idle_style = Style(foreground=theme.border)
         grip_idle = Style(foreground=theme.muted)
         for dy in range(self.rect.height):

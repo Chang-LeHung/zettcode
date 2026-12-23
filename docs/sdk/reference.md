@@ -10,7 +10,7 @@ The package exports the everyday names from `zettcode.sdk`. Everything else is i
 
 | Module | Holds |
 | --- | --- |
-| [`zettcode.sdk`](#zettcode-sdk) | `Client`, `Session`, `RunStream`, `prompt`, `prompt_sync`, `RunResult`, `Usage`, `Image`, `PlainCommand` and the two results a plain command answers with, the common events and handlers, three errors |
+| [`zettcode.sdk`](#zettcode-sdk) | `Client`, `Session`, `RunStream`, `prompt`, `prompt_sync`, `RunResult`, `Usage`, `Image`, `PlainCommand` and its results, common events and handlers, Bot registry and task types, worktree management, and common errors |
 | [`zettcode.sdk.client`](#zettcode-sdk-client) | `Client`, `Sessions`, `PluginReport`, `prompt`, `prompt_sync` |
 | [`zettcode.sdk.session`](#zettcode-sdk-session) | `Session`, `RunStream` |
 | [`zettcode.sdk.events`](#zettcode-sdk-events) | every event, `AnyEvent` |
@@ -19,7 +19,11 @@ The package exports the everyday names from `zettcode.sdk`. Everything else is i
 | [`zettcode.sdk.external_history`](#zettcode-sdk-external-history) | `HistoryPage`, `HistoryEvent` |
 | [`zettcode.sdk.handlers`](#zettcode-sdk-handlers) | approval rules and handler types |
 | [`zettcode.sdk.models`](#zettcode-sdk-models) | `list_models`, `available_models`, `add_model`, `update_model`, `remove_model` |
-| [`zettcode.sdk.errors`](#zettcode-sdk-errors) | every error |
+| [`zettcode.sdk.bots`](#zettcode-sdk-bots) | `BotRecord`, `BotRegistry`, registry helpers |
+| [`zettcode.sdk.bot_tasks`](#zettcode-sdk-bot-tasks) | `BotTask`, `BotTaskCounts`, `BotTaskStore`, `TaskStatus` |
+| [`zettcode.sdk.worktrees`](#zettcode-sdk-worktrees) | `WorktreeInfo`, `WorktreeManager`, `sanitize_branch_name` |
+| [`zettcode.sdk.bot_runner`](#zettcode-sdk-bot-runner) | `BotCoordinator`, coordinator helpers, worker transcripts, `TaskCancelWorktreeError` |
+| [`zettcode.sdk.errors`](#zettcode-sdk-errors) | SDK errors, except `TaskCancelWorktreeError` in `bot_runner` |
 
 ## zettcode.sdk
 
@@ -58,6 +62,17 @@ from zettcode.sdk import (
     list_models,
     update_model,
     remove_model,
+    BotCoordinator,
+    BotRecord,
+    BotRegistry,
+    BotTask,
+    BotTaskCounts,
+    BotTaskStore,
+    WorktreeInfo,
+    WorktreeManager,
+    BotNotFoundError,
+    BotTaskNotFoundError,
+    WorktreeError,
     ZettCodeError,
     ConfigurationError,
     RunError,
@@ -151,6 +166,7 @@ The agent for one workspace. An async context manager. Every configuration field
 | `harness` | `bool` | Whether the just-in-time harness is on. |
 | `usage` | `Usage` | What the current session has spent. |
 | `plugins` | `PluginReport` | The plugins that loaded, every one a switch can reach (`entries`), and the failures. |
+| `bot_roles` | `tuple[BotRole, ...]` | Bot role templates registered by the loaded plugins. `BotRole` is defined in `zettcode.session_mode`. |
 | `deliver(prompt, *, mode="steer", images=(), mentions=False, instructions=None, origin="event")` | `str` | Hands this session a message from something that is not the reader — another session, a timer, a webhook. `"steer"` goes into the request that is running; `"followup"` (or a message that arrives while nothing runs) becomes the next turn. Returns `"steered"`, `"queued"` or `"started"`. |
 | `self_compaction` | `bool` | Whether the model may compact this session itself. |
 | `self_compaction_choice` | `bool \| None` | This session's own choice, or `None` when it follows the configuration. |
@@ -201,13 +217,24 @@ The agent for one workspace. An async context manager. Every configuration field
 | Method | Returns | Does |
 | --- | --- | --- |
 | `await list(*, limit=20)` | `list[SessionInfo]` | Stored sessions, most recently active first. |
-| `new()` | `Session` | Starts an empty conversation and makes it current. |
+| `new(*, mode="general", bot_id=None)` | `Session` | Starts an empty conversation in the given mode and makes it current. |
+| `await delete(session_id, *, workspace=None, expected_bot_id=None)` | `None` | Permanently deletes a stored native session. See below for workspace selection and ownership checks. |
 | `await open(session_id)` | `Session` | Continues a stored conversation and makes it current. |
 | `await latest()` | `Session \| None` | Continues the most recently active one. |
 | `await read_history(source, *, before=None)` | `NativeHistory \| HistoryPage` | Reads [local conversation history](./sessions#reading-history) without opening the session. |
 | `await read(session_id)` | `StoredSession` | Reads a stored conversation without making it current: the expensive half of `open`. Safe beside a run. |
 | `read_blocking(session_id)` | `StoredSession` | The same on the calling thread, for code that is already on a worker. |
 | `install(stored)` | `Session` | Makes a `StoredSession` current: the cheap half of `open`. Raises `SessionBusyError` during a run. |
+
+For `delete`, an omitted or blank `workspace` means the client's workspace. A different workspace (a string or
+`Path`) selects that workspace's sessions under the same store root, without switching the client's conversation.
+Deleting the client's current session switches to a fresh one first. With `expected_bot_id`, the target must still
+be in `bot` mode and owned by that ID when the directory is removed; the check runs under the lifecycle lock.
+
+`delete` raises `SessionNotFoundError` for an unknown or invalid session ID, `SessionBusyError` if deleting the
+current session during a run, `SessionLockedError` if another process holds the session, `ConfigurationError` for
+a mode or ownership mismatch, or `ClientClosedError` if the client was closed. An invalid nonblank
+`expected_bot_id` raises `ValueError`.
 
 `StoredSession(id, title, model, usage, records)`: `records` is the parsed file for a front end that draws the conversation itself; its type belongs to the engine, so do not depend on its shape.
 
@@ -284,6 +311,12 @@ A handle on one stored conversation. Obtain it from `client.session`, `client.se
 | `tasks()` | `tuple[TaskInfo, ...]` | The plan the model keeps for this session; `TaskInfo(status, content)`, `status` being `pending`, `in_progress` or `completed`. |
 | `path` | `Path` | The file the conversation is stored in. |
 | `current` | `bool` | Whether the next run would use it without switching. |
+| `mode` | `str` | The session's operating mode (`general` by default; `bot` for Bot sessions). |
+| `bot_id` | `str \| None` | The owning Bot ID, if set. |
+
+`set_mode(mode, *, bot_id=None, remember=True)` returns the normalized mode and saves the mode and owner by
+default. `remember=False` changes only the current session in memory. Raises `SessionLockedError` if the
+session is locked or `ValueError` for an invalid value.
 
 #### Running
 
@@ -472,7 +505,8 @@ Properties: `ok` (`stop is None`) and `failed_tools`.
 
 ### `SessionInfo`
 
-`id`, `title: str or None`, `created_at: datetime`, `updated_at: datetime`.
+`id`, `title: str or None`, `created_at: datetime`, `updated_at: datetime`, `model`, `context_tokens`,
+`context_window`, `cache_hit_rate`, `session_cache`, `mode: str = "general"`, and `bot_id: str or None = None`.
 
 ### `Message` and `ToolCallInfo`
 
@@ -550,18 +584,80 @@ What a tally in the usage ledger holds: `requests`, `input_tokens`, `output_toke
 | `QuestionHandler` | `Callable[[QuestionAsked], str \| None \| Awaitable[str \| None]]` |
 | `SHELL_META` | The characters that stop a command from matching a prefix rule. |
 
-## zettcode.sdk.bots, bot_tasks, worktrees, and bot_runner
+## zettcode.sdk.bots
 
-| Class | Meaning |
+`BotRecord` has `bot_id`, `name`, `workspace` (`Path`), `role`, `session_id`, `worker_permission`, `max_concurrency`,
+`model`, `effort`, `custom_prompt`, `base_branch`, `pinned`, `deleting`, `generation`, `created_at`, and `updated_at`.
+The registry sets `generation` on creation so a Bot recreated with the same ID is a new identity. The timestamps are
+Unix seconds. The default role is `orchestrator`, worker permission `full`, and max concurrency 5.
+
+`BotRegistry(path=None, *, clock=None)` stores records in JSON (`~/.zettcode/bots.json` by default). `list`, `find`,
+and `get` skip `deleting` records unless passed `include_deleting=True`. `find` returns `None` when a record is
+unavailable; `get` raises `BotNotFoundError`. `delete(bot_id, *, include_deleting=True, expected_generation=None)`
+removes only the registry entry; it can refuse a stale generation. Use `BotCoordinator.delete_bot` for teardown.
+
+Module helpers `list_bots(*, path=None)`, `get_bot(bot_id, *, path=None)`,
+`create_bot(name, workspace, *, path=None, ...)`, `update_bot(bot_id, *, path=None, **fields)`, and
+`delete_bot(bot_id, *, path=None)` mirror the registry operations. `create_bot` accepts the record's settings from
+`bot_id` through `pinned`. `verify_bot_session_ownership(workspace, session_id, bot_id, *, root=None)` checks the
+stored mode and owner; `detach_bot_session_metadata(workspace, session_id, bot_id, *, root=None, strict=False)`
+resets an owned session to `general` under its locks without deleting its history. With `strict=True`, contention
+or write failures raise `ConfigurationError`.
+
+## zettcode.sdk.bot_tasks {#zettcode-sdk-bot-tasks}
+
+`BotTask` records `task_id`, `bot_id`, `title`, `prompt`, `status`, `depends_on` (a tuple of IDs), `branch`, `base_ref`,
+`worktree_path` (`Path` or `None`), `daemon_session_id`, `permission`, `model`, `effort`, `summary`, `output_excerpt`,
+`error`, `bot_generation`, `claim_token`, `claim_expires_at`, `coordinator_session_id`, `worker_name`, `dispatched`,
+`created_at`, `started_at`, `finished_at`, and `updated_at`. `TaskStatus` is `pending`, `running`, `completed`, `failed`,
+or `cancelled`; `is_terminal` is true for the last three. `BotTaskCounts` has one integer per status, plus
+properties `total` (all statuses) and `finished` (terminal statuses).
+
+`BotTaskStore(tasks_dir=None, *, clock=None)` persists per-Bot ledgers, validates task dependencies, and claims
+runnable tasks up to the concurrency limit. `refresh_claim(bot_id, task_id, *, claim_token, lease_seconds=60.0)` extends an unattached claim whose token
+still matches, returning the updated `BotTask` or `None` if the task is no longer eligible for renewal.
+`mark_cancelled(bot_id, task_id, *, reason="Cancelled by user", expected_daemon_session_id=None,
+expected_bot_generation=None, require_unattached=False)` returns the updated task (or an already-terminal task
+unchanged). It returns `None` if a guard fails on an active task; `require_unattached=True` refuses cancellation
+if a daemon has attached since the caller read the task.
+
+## zettcode.sdk.worktrees
+
+`WorktreeInfo(path, branch, base_ref, repo_root, head_commit="", branch_created=False)`: `path` and `repo_root` are
+`Path` values; `branch_created` reports whether the create call made the branch instead of reusing one.
+`WorktreeManager(root=None)` manages Git worktrees. `await create(bot_id, task_id, workspace, *, branch=None,
+base_ref=None, generation="", attempt="")` returns `WorktreeInfo`; `generation` and `attempt` scope the directory
+and default branch to one launch. `await remove(workspace, worktree_path, *, force=True, delete_branch=None)`
+removes the worktree and, if named, its branch. `list_worktrees(workspace)` and `status_summary(worktree_path)`
+are async. `sanitize_branch_name(raw)` normalizes a branch name, raising `WorktreeError` if nothing usable remains.
+
+## zettcode.sdk.bot_runner {#zettcode-sdk-bot-runner}
+
+`BotCoordinator` handles Bot changes, task queueing, worker launch, cancellation, and broker completion messages.
+`list_bots(*, include_deleting=False)` can include records left in teardown. `await delete_bot(bot_id, *,
+cleanup_worktrees=False)` stops workers, optionally removes worktrees, then removes the ledger and Bot record.
+If teardown fails after it starts, the record stays `deleting=True` and deletion can be retried.
+
+`await cancel_task(bot_id, task_id, *, reason="Cancelled by user", cleanup_worktree=False)` returns a `BotTask`.
+If stopping the worker fails, it raises `ConfigurationError` without cancelling the task. If cancellation succeeded
+but removing the worktree failed, it raises `TaskCancelWorktreeError` (a `ConfigurationError`) with `task` (already
+cancelled) and `worktree_error` (the underlying exception).
+
+`is_known_active_worker(sender_session_id)` checks only this coordinator's in-memory worker map.
+`is_active_worker(sender_session_id)` can also refresh from the persisted task ledger.
+
+| Helper | Result |
 | --- | --- |
-| `BotRecord` | Durable definition of a registered Bot (`bot_id`, `name`, `workspace`, `role`, `session_id`, `worker_permission`, `max_concurrency`, `model`, `effort`, `custom_prompt`, `base_branch`, `pinned`). |
-| `BotRegistry` | Thread-safe JSON registry of Bots (`~/.zettcode/bots.json` by default). |
-| `BotTask` | One worktree-dispatched task in a Bot's ledger (`pending`, `running`, `completed`, `failed`, `cancelled`) with dependencies, branch/worktree metadata, summary, and output excerpt. |
-| `BotTaskCounts` | Task status rollup (`running`, `pending`, `completed`, `failed`, `cancelled`, `total`). |
-| `BotTaskStore` | Persistent per-Bot JSON task ledger with DAG dependency validation and concurrency scheduling. |
-| `WorktreeInfo` | Metadata for one managed git worktree (`path`, `branch`, `base_ref`, `repo_root`, `head_commit`). |
-| `WorktreeManager` | Async git worktree helper (`create`, `remove`, `list_worktrees`, `status_summary`). |
-| `BotCoordinator` | Orchestrates Bot CRUD, task queueing, worktree daemon dispatch, cancellation, and broker completion wakeups. |
+| `get_default_coordinator()` | The current context's override, or a lazily created process-wide `BotCoordinator`. |
+| `set_default_coordinator(coordinator)` / `reset_default_coordinator()` | Replace (and return) or clear the process-wide coordinator; neither closes the previous instance. |
+| `use_bot_coordinator(coordinator)` | Context manager that temporarily sets a context-local override. Pass `None` to use the process-wide default in the block. |
+| `format_worker_prompt(bot, task, worktree)` | The initial work brief as a string. |
+| `format_completion_wakeup(bot, task, *, started_next=(), counts=None, git_summary="")` | The completion message as a string. |
+| `read_worker_transcript(task, *, max_messages=60, log_lines=120, store_root=None)` | A best-effort `WorkerTranscript` with status, recent persisted messages, and log tail. |
+
+`WorkerTranscript(daemon_session_id, daemon_status=None, messages=(), log_tail="")` holds a tuple of
+`WorkerMessage(role, text, tool_calls=(), tool_name="", is_error=False)`. An unattached task has no daemon ID;
+missing logs or conversation data leave the corresponding fields empty.
 
 ## zettcode.sdk.errors
 

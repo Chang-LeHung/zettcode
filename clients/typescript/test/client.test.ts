@@ -318,6 +318,32 @@ describe("the JSON API", () => {
     assert.equal((await client.session.rename("New")).title, "New");
   });
 
+  test("session deletion uses DELETE with an escaped id and preserves server errors", async () => {
+    const baseUrl = "http://test";
+    const requests: unknown[] = [];
+    const client = new ZettCodeClient({
+      baseUrl,
+      fetch: async (url, init) => {
+        requests.push([init?.method, url, init?.body]);
+        if (url === `${baseUrl}/sessions/a%2Fb`) return Response.json({ deleted: true });
+        return Response.json({ error: "locked", message: "Session is open elsewhere" }, { status: 409 });
+      },
+    });
+
+    assert.equal(await client.sessions.delete("a/b"), undefined);
+    await assert.rejects(client.sessions.delete("held"), (error: unknown) => {
+      assert.ok(error instanceof ZettCodeError);
+      assert.equal(error.code, "locked");
+      assert.equal(error.status, 409);
+      assert.equal(error.message, "Session is open elsewhere");
+      return true;
+    });
+    assert.deepEqual(requests, [
+      ["DELETE", `${baseUrl}/sessions/a%2Fb`, undefined],
+      ["DELETE", `${baseUrl}/sessions/held`, undefined],
+    ]);
+  });
+
   test("the rest of the conversation endpoints answer what the server says", async () => {
     const server = await start((request, response) => {
       if (request.url === "/sessions/current/name") return json(response, { id: "s", title: "Named", current: true });

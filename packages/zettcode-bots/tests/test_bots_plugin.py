@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import json
 import subprocess
+from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -51,6 +52,17 @@ def _init_git_repo(repo: Path) -> None:
     subprocess.run(["git", "commit", "-m", "initial"], cwd=repo, check=True, capture_output=True)
 
 
+async def _eventually(condition: Callable[[], bool], *, timeout: float = 5.0) -> bool:
+    """Wait until ``condition`` holds, so that a background task's own timing does not decide what a test asserts."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + timeout
+    while not condition():
+        if loop.time() >= deadline:
+            return False
+        await asyncio.sleep(0.02)
+    return True
+
+
 def _make_coordinator(tmp_path: Path) -> tuple[BotCoordinator, list[str], list[str]]:
     counter = 0
     stopped: list[str] = []
@@ -64,7 +76,7 @@ def _make_coordinator(tmp_path: Path) -> tuple[BotCoordinator, list[str], list[s
         info = DaemonInfo(
             session_id=sid,
             workspace=str(workspace),
-            status="idle",
+            status="working",
             name=str(kwargs.get("name", "")),
             permission=str(kwargs.get("permission", "full")),
         )
@@ -94,6 +106,46 @@ def _make_coordinator(tmp_path: Path) -> tuple[BotCoordinator, list[str], list[s
         notify_bot=fake_notify,
     )
     return coordinator, stopped, wakeups
+
+
+async def test_tui_teardown_drains_worker_reply_without_closing_shared_coordinator(tmp_path: Path, monkeypatch):
+    from zettcode.bots.tui_plugin import BotsTuiPlugin
+
+    coordinator, _, _ = _make_coordinator(tmp_path)
+    plugin = BotsTuiPlugin(coordinator_provider=lambda: coordinator)
+    cleanups = []
+    async_cleanups = []
+    interceptors = []
+    release = asyncio.Event()
+    handled = asyncio.Event()
+
+    async def finish_reply(_sender, _text):
+        await release.wait()
+        handled.set()
+
+    async def reject_close():
+        pytest.fail("The shell does not own the coordinator")
+
+    def add_interceptor(intercept):
+        interceptors.append(intercept)
+        return lambda: interceptors.remove(intercept)
+
+    monkeypatch.setattr(coordinator, "is_known_active_worker", lambda sender: sender == "worker")
+    monkeypatch.setattr(coordinator, "handle_worker_message", finish_reply)
+    monkeypatch.setattr(coordinator, "aclose", reject_close)
+    host = SimpleNamespace(
+        add_workbench_cleanup=cleanups.append,
+        add_workbench_async_cleanup=async_cleanups.append,
+        add_relay_interceptor=add_interceptor,
+    )
+    plugin._attach_shell(host)
+    assert interceptors[0]("worker", "Done!") is True
+    for cleanup in cleanups:
+        cleanup()
+    release.set()
+    for cleanup_async in async_cleanups:
+        await asyncio.wait_for(cleanup_async(), 5)
+    assert handled.is_set()
 
 
 @pytest.fixture(autouse=True)
@@ -176,14 +228,17 @@ async def test_mode_gated_extension_injects_prompt_and_tools_only_in_bot_mode(tm
 
     detail = json.loads(await bot_ctx.tools[BOT_GET_TASK_TOOL].handler(task_id=task_id))
     assert detail["prompt"] == "Fix the crash"
-    assert detail["branch"] == f"bot/planner/{task_id}"
+    assert detail["branch"].startswith(f"bot/planner/{task_id}-")
 
     cancelled = json.loads(await bot_ctx.tools[BOT_CANCEL_TASK_TOOL].handler(task_id=task_id, reason="stop"))
     assert cancelled["status"] == "cancelled"
     assert len(stopped) == 1
 
 
-async def test_bot_tasks_panel_renders_opens_details_and_cancels(tmp_path: Path):
+async def test_bot_tasks_panel_renders_opens_details_and_cancels(tmp_path: Path, monkeypatch):
+    import threading
+
+    ui_thread = threading.get_ident()
     repo = tmp_path / "repo"
     _init_git_repo(repo)
     coordinator, stopped, _wakeups = _make_coordinator(tmp_path)
@@ -193,6 +248,13 @@ async def test_bot_tasks_panel_renders_opens_details_and_cancels(tmp_path: Path)
     t2 = await coordinator.submit_task(bot.bot_id, "Run smoke", "Verify built wheel", task_id="t2", depends_on=["t1"])
     assert t1.status == "running" and t2.status == "pending"
 
+    list_tasks = coordinator.tasks.list_tasks
+
+    def off_thread_list(*args, **kwargs):
+        assert threading.get_ident() != ui_thread, "Task panel read the ledger on the UI thread"
+        return list_tasks(*args, **kwargs)
+
+    monkeypatch.setattr(coordinator.tasks, "list_tasks", off_thread_list)
     modals: list[Widget] = []
     notes: list[str] = []
     refreshes: list[bool] = []
@@ -212,7 +274,7 @@ async def test_bot_tasks_panel_renders_opens_details_and_cancels(tmp_path: Path)
     assert panel.matches(ctx) is True
     widget = panel.build(ctx)
     assert isinstance(widget, BotTasksWidget)
-    assert panel.title == "Release · Tasks"
+    assert await _eventually(lambda: panel.title == "Release · Tasks")
 
     h = Harness(widget, width=36, height=16)
     h.focus(widget)
@@ -226,18 +288,71 @@ async def test_bot_tasks_panel_renders_opens_details_and_cancels(tmp_path: Path)
     h.press("enter")
     assert len(modals) == 1
     assert isinstance(modals[0], BotTaskDetailWidget)
-    detail_h = Harness(modals[0], width=60, height=16)
+    detail_h = Harness(modals[0], width=64, height=18)
     detail_text = detail_h.text()
     assert "Build release wheel" in detail_text
     assert "bot/rel/t1" in detail_text
+    assert "1 Overview" in detail_text and "2 Worker" in detail_text and "3 Log" in detail_text
     detail_h.press("escape")
     assert len(closed) == 1
+
+    # Left collapses the selected task's section (and focuses that section header); Right expands it and enters task!
+    h.press("left")
+    assert "running" in widget._collapsed
+    assert "Build wheel" not in h.text()
+    h.press("right")
+    assert "running" not in widget._collapsed
+    assert "Build wheel" in h.text()
+    h.press("right")
+    assert widget._selected_task_id == "t1"
+
+    # Pressing 'm' opens Worker Messages tab directly; 'o' opens Daemon Log tab directly.
+    h.write("m")
+    assert len(modals) == 2
+    assert isinstance(modals[1], BotTaskDetailWidget)
+    assert modals[1].active_tab == "messages"
+    h.write("o")
+    assert len(modals) == 3
+    assert isinstance(modals[2], BotTaskDetailWidget)
+    assert modals[2].active_tab == "log"
+
+    # BotTaskDetailWidget renders live worker conversation messages (assistant + tool calls + tool results) & tabs.
+    from zettcode.sdk.bot_runner import WorkerMessage, WorkerTranscript
+
+    sample_transcript = WorkerTranscript(
+        daemon_session_id="daemon-1",
+        daemon_status="working",
+        messages=(
+            WorkerMessage(role="user", text="Build release wheel"),
+            WorkerMessage(role="assistant", text="Running build now.", tool_calls=("bash(command=uv build)",)),
+            WorkerMessage(role="tool", tool_name="bash", text="Built zettcode-0.6.0.whl"),
+        ),
+        log_tail="2026-12-21 worker started\nrunning bash tool",
+    )
+    inspected = BotTaskDetailWidget(
+        coordinator.get_task("rel", "t1"),
+        on_close=lambda: closed.append(True),
+        initial_tab="messages",
+        transcript_loader=lambda _t: sample_transcript,
+    )
+    assert inspected._load_task is not None
+    await asyncio.wait_for(inspected._load_task, 5.0)
+    ins_h = Harness(inspected, width=72, height=20)
+    msg_frame = ins_h.text()
+    assert "2 Worker (3)" in msg_frame
+    assert "Running build now." in msg_frame
+    assert "bash(command=uv build)" in msg_frame
+    assert "Built zettcode-0.6.0.whl" in msg_frame
+    ins_h.press("tab")
+    assert inspected.active_tab == "log"
+    assert "worker started" in ins_h.text()
+    ins_h.press("1")
+    assert inspected.active_tab == "overview"
 
     # Pressing 'c' cancels running t1 (background task); unmounting mid-cancel must NOT abort mark_cancelled!
     h.press("c")
     panel.on_unmount(widget)
-    await asyncio.sleep(0.05)
-    assert coordinator.get_task("rel", "t1").status == "cancelled"
+    assert await _eventually(lambda: coordinator.get_task("rel", "t1").status == "cancelled")
     assert "daemon-1" in stopped
 
 
@@ -269,13 +384,18 @@ def test_bot_editor_page_validation_cycling_and_submit(tmp_path: Path):
     assert editor._prompt.text == "Line 1\nLine 2"
     assert submitted == []
 
-    # Fill name, cycle role to 'reviewer' (default perm 'safe', concurrency 2), and submit via Enter in Prompt.
+    # Default concurrency is 5 across built-in roles.
+    assert editor._concurrency.text == "5"
+
+    # Fill name, cycle role across built-in presets to 'reviewer' (default perm 'safe', concurrency 5), and submit.
     editor._name.set_text("Audit Bot")
     editor._active_row = 2
     h.focus(editor)
     h.app.dispatch(KeyEvent(key="right"))
+    assert editor._roles[editor._role_idx].name == "implementer"
+    h.app.dispatch(KeyEvent(key="right"))
     assert editor._roles[editor._role_idx].name == "reviewer"
-    assert editor._concurrency.text == "2"
+    assert editor._concurrency.text == "5"
 
     editor._active_row = 5
     h.focus(editor._prompt)
@@ -284,8 +404,23 @@ def test_bot_editor_page_validation_cycling_and_submit(tmp_path: Path):
     assert submitted[0].name == "Audit Bot"
     assert submitted[0].role == "reviewer"
     assert submitted[0].worker_permission == "safe"
-    assert submitted[0].max_concurrency == 2
+    assert submitted[0].max_concurrency == 5
     assert submitted[0].custom_prompt == "Line 1\nLine 2"
+
+    # Cycling to Custom enables typing any custom role slug inline.
+    editor._active_row = 2
+    h.focus(editor)
+    for _ in range(8):
+        if editor._is_custom_role:
+            break
+        h.app.dispatch(KeyEvent(key="right"))
+    assert editor._is_custom_role
+    assert "Custom" in h.text()
+    h.app.dispatch(KeyEvent(key="tab"))
+    assert editor._active_row == 6
+    editor._custom_role.set_text("release-lead")
+    assert editor.submit() is True
+    assert submitted[-1].role == "release-lead"
     # Small 12-row layout keeps Prompt inside rect.bottom without overflowing footer.
     small_h = Harness(editor, width=50, height=12)
     assert editor._prompt.rect.bottom <= editor.rect.bottom - 1
@@ -396,16 +531,15 @@ async def test_tui_bot_command_and_sidebar_integration_end_to_end(tmp_path: Path
     )
     assert receipt.accepted is True and receipt.disposition == "consumed"
     assert list(app._relay.waiting) == []
-    await asyncio.sleep(0.1)
-    assert coordinator.get_task(bot.bot_id, t2.task_id).status == "completed"
-    assert wb.bots[bot.bot_id].running_tasks == 1
+    assert await _eventually(lambda: coordinator.get_task(bot.bot_id, t2.task_id).status == "completed")
+    assert await _eventually(lambda: wb.bots[bot.bot_id].running_tasks == 1)
 
     # Renaming the Bot via /bot edit updates BotTasksPanel.title dynamically on refresh!
     assert app.submit(f'/bot edit {bot.bot_id} --name "Renamed Planner"')
     assert app.task is not None
     await asyncio.wait_for(app.task, 5)
     assert app._right_panel_provider is not None
-    assert app._right_panel_provider.title == "Renamed Planner · Tasks"
+    assert await _eventually(lambda: app._right_panel_provider.title == "Renamed Planner · Tasks")
 
     # Cross-workspace Bot opens in its own secondary workspace instead of overwriting primary workspace.
     other_repo = tmp_path / "other_repo"
@@ -422,8 +556,7 @@ async def test_tui_bot_command_and_sidebar_integration_end_to_end(tmp_path: Path
     cold_plugins = load_terminal_plugins(config)
     cold_app = build_app(plugins=cold_plugins)
     cold_app._workspaces_file = tmp_path / "cold_workspaces.json"
-    assert cold_app._workbench is not None
-    assert bot.bot_id in cold_app._workbench.bots
+    assert await _eventually(lambda: cold_app._workbench is not None and bot.bot_id in cold_app._workbench.bots)
     await cold_app._stop_workbench()
 
     # Cancel remaining running task and delete via `/bot cancel` and `/bot delete` while secondary Bot session is active!
@@ -443,3 +576,536 @@ async def test_tui_bot_command_and_sidebar_integration_end_to_end(tmp_path: Path
     assert bot.bot_id not in wb.bots
 
     await app._stop_workbench()
+
+
+async def test_bot_tasks_panel_shortcuts_colors_and_sidebar_delete_edit(tmp_path: Path):
+    from zettcode.app.plugins import load_terminal_plugins
+    from zettcode.config import ModelConfig, ZettCodeConfig
+    from zettcode.tui import DARK
+
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    coordinator, stopped, _wakeups = _make_coordinator(tmp_path)
+    set_bot_coordinator(coordinator)
+    bot = coordinator.create_bot("Builder", repo, bot_id="builder", role="orchestrator", worker_permission="safe")
+    t1 = await coordinator.submit_task(bot.bot_id, "Compile", "Compile binary", task_id="t1")
+    await coordinator.submit_task(bot.bot_id, "Package", "Package archive", task_id="t2", depends_on=["t1"])
+    t3 = await coordinator.submit_task(bot.bot_id, "Lint", "Run linter", task_id="t3")
+    await coordinator.cancel_task(bot.bot_id, t3.task_id, reason="superseded")
+
+    # Verify BotTasksWidget renders Bot role/permission strip, distinct semantic colors, and clear shortcut footers.
+    edits: list[str] = []
+    ctx = RightPanelContext(
+        session_id="sess-builder",
+        mode=MODE_BOT,
+        bot_id=bot.bot_id,
+        workspace=repo,
+        open_modal=lambda _w: None,
+        notify=lambda _m: None,
+        request_refresh=lambda: None,
+        close_modal=lambda: None,
+    )
+    panel = BotTasksPanel(coordinator_provider=lambda: coordinator, on_edit_bot=edits.append)
+    widget = panel.build(ctx)
+    assert isinstance(widget, BotTasksWidget)
+
+    h = Harness(widget, width=36, height=18)
+    h.focus(None)
+    assert await _eventually(lambda: "orchestrator" in h.text())
+    unfocused_frame = h.text()
+    assert "orchestrator" in unfocused_frame
+    assert "safe" in unfocused_frame
+    assert "focus" in unfocused_frame and "hide" in unfocused_frame
+    assert "view" in unfocused_frame and "cancel" in unfocused_frame
+
+    h.focus(widget)
+    focused_frame = h.text()
+    assert "↑↓ nav" in focused_frame and "Enter view" in focused_frame and "c cancel" in focused_frame
+    assert "r sync" in focused_frame and "e edit" in focused_frame and "Esc back" in focused_frame
+
+    # Pressing 'e' inside the Bot Tasks panel triggers on_edit_bot.
+    h.press("e")
+    assert edits == [bot.bot_id]
+
+    # Semantic color check: running glyph uses accent_bright, pending uses warning, cancelled uses muted.
+    assert widget._task_glyph(coordinator.get_task(bot.bot_id, t1.task_id))[1] == DARK.accent_bright
+    assert widget._task_glyph(coordinator.get_task(bot.bot_id, "t2"))[1] == DARK.warning
+    assert widget._task_glyph(coordinator.get_task(bot.bot_id, t3.task_id))[1] == DARK.muted
+
+    # End-to-end: pressing 'e' on a Bot row in the left sidebar opens BotEditorPage;
+    # pressing 'd' opens Delete Bot confirmation dialog and deleting collapses the right sidebar.
+    config = ZettCodeConfig(
+        workspace=repo,
+        models=(ModelConfig(model="gpt-5", token="test-token"),),
+        plugins_dir=tmp_path / "plugins",
+    )
+    plugins = load_terminal_plugins(config)
+    app = build_app(plugins=plugins)
+    app.client.workspace = repo
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(130, 32)
+    app.app.mount()
+    await app.open_bot_session(bot.bot_id, workspace=repo, name=bot.name)
+    assert app._right_panel_visible is True
+    assert await _eventually(lambda: bot.bot_id in app._ensure_workbench().bots)
+
+    app._toggle_sidebar()
+    assert app._sidebar is not None
+    app.app.focus(app._sidebar)
+    app._sidebar._selected = ("bot", repo.resolve(), bot.bot_id)
+    app.app.dispatch(TextEvent(text="e"))
+    assert await _eventually(lambda: app.app.screens.top.name == "page")
+    app.close_page()
+
+    app.app.focus(app._sidebar)
+    app._sidebar._selected = ("bot", repo.resolve(), bot.bot_id)
+    app.app.dispatch(TextEvent(text="d"))
+    assert await _eventually(lambda: app.app.screens.top.name == "page")
+    from zettcode.tui import ConfirmDialog
+
+    dialog = app.app.focused_widget()
+    assert isinstance(dialog, ConfirmDialog)
+    assert dialog.current_action is not None and dialog.current_action.label == "Cancel"
+    app.app.dispatch(KeyEvent(key="enter"))
+    assert app.app.screens.top.name != "page"
+    assert coordinator.registry.find(bot.bot_id) is not None
+
+    # Open Delete Bot modal again, explicitly select "Delete Bot" (index 0), and confirm.
+    app.app.focus(app._sidebar)
+    app._sidebar._selected = ("bot", repo.resolve(), bot.bot_id)
+    app.app.dispatch(TextEvent(text="d"))
+    assert await _eventually(lambda: app.app.screens.top.name == "page")
+    app.app.dispatch(KeyEvent(key="right"))  # wraps from Cancel to Delete Bot (index 0)
+    app.app.dispatch(KeyEvent(key="enter"))
+    # The delete runs in the background: wait for the record to go and for the shell to drop the Bot with it.
+    assert await _eventually(
+        lambda: (
+            coordinator.registry.find(bot.bot_id) is None
+            and bot.bot_id not in (app._workbench.bots if app._workbench is not None else {})
+            and app._right_panel_visible is False
+        )
+    )
+    assert len(stopped) >= 1
+    await app._stop_workbench()
+
+
+async def test_dispatch_flags_after_separator_narrow_panel_and_cross_workspace_driver_mode(tmp_path: Path):
+    from zettcode.app.agent.session_driver import NativeServerDriver
+    from zettcode.bots.plugin import parse_bot_command_args, parse_dispatch_args
+
+    # Flags after `::` in `/bot dispatch` MUST remain verbatim inside the prompt (not parsed as options!).
+    sub, pos, opts = parse_bot_command_args("dispatch --bot-id b1 Run tests :: pytest --cov --maxfail=1")
+    assert sub == "dispatch"
+    assert opts == {"bot_id": "b1"}
+    title, prompt = parse_dispatch_args(pos)
+    assert title == "Run tests"
+    assert prompt == "pytest --cov --maxfail=1"
+
+    sub2, pos2, opts2 = parse_bot_command_args("dispatch Fix :: git diff --stat")
+    assert sub2 == "dispatch" and opts2 == {}
+    assert parse_dispatch_args(pos2) == ("Fix", "git diff --stat")
+
+    # Narrow/compact BotTasksWidget renders cleanly without crashing.
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    coordinator, _stopped, _wakeups = _make_coordinator(tmp_path)
+    bot = coordinator.create_bot("Compact", repo, bot_id="compact")
+    ctx = RightPanelContext(
+        session_id="s1",
+        mode=MODE_BOT,
+        bot_id=bot.bot_id,
+        workspace=repo,
+        open_modal=lambda _w: None,
+        notify=lambda _m: None,
+        request_refresh=lambda: None,
+        close_modal=lambda: None,
+    )
+    widget = BotTasksPanel(coordinator_provider=lambda: coordinator).build(ctx)
+    compact_h = Harness(widget, width=22, height=8)
+    assert await _eventually(lambda: "RUNNING" in compact_h.text())
+
+    # NativeServerDriver forwards mode="bot" and bot_id when creating a remote cross-workspace session.
+    recorded_new: list[dict[str, Any]] = []
+
+    class _FakeWorker:
+        async def new_session(self, **kwargs: Any) -> str:
+            recorded_new.append(kwargs)
+            return "remote-bot-sid-1"
+
+        async def get_settings(self, **_kwargs: Any) -> dict[str, Any]:
+            return {"permission": "full"}
+
+    class _FakePool:
+        async def acquire(self, _ws: Path) -> _FakeWorker:
+            return _FakeWorker()
+
+    bound_events: list[tuple[str, str]] = []
+
+    class _FakeSink:
+        def on_session_bound(self, key: str, sid: str) -> None:
+            bound_events.append((key, sid))
+
+        def on_permission(self, _key: str, _perm: str) -> None:
+            pass
+
+    driver = NativeServerDriver(
+        "draft:bot:compact:1",
+        repo,
+        SimpleNamespace(),  # type: ignore[arg-type]
+        _FakePool(),  # type: ignore[arg-type]
+        _FakeSink(),  # type: ignore[arg-type]
+        mode=MODE_BOT,
+        bot_id=bot.bot_id,
+    )
+    _worker, created_sid = await driver._ensure_worker_and_session()
+    assert created_sid == "remote-bot-sid-1"
+    assert recorded_new == [{"pin": True, "mode": MODE_BOT, "bot_id": bot.bot_id}]
+    assert bound_events == [("draft:bot:compact:1", "remote-bot-sid-1")]
+    await coordinator.aclose()
+
+
+def test_bot_tools_presenter_renders_table_and_cards_and_registers_via_plugin():
+    from zettcode.bots import BotToolsPresenter
+    from zettcode.plugin_api.entries import EntryStatus, ToolEntry
+    from zettcode.tui import DARK
+
+    presenter = BotToolsPresenter()
+
+    list_payload = json.dumps(
+        {
+            "bot_id": "planner",
+            "counts": {"running": 1, "pending": 1, "completed": 1, "failed": 0, "cancelled": 0, "total": 3},
+            "tasks": [
+                {
+                    "task_id": "t-001",
+                    "title": "Add pagination",
+                    "status": "running",
+                    "branch": "bot/planner/page",
+                    "depends_on": [],
+                },
+                {
+                    "task_id": "t-002",
+                    "title": "Update docs",
+                    "status": "pending",
+                    "branch": None,
+                    "depends_on": ["t-001"],
+                },
+                {
+                    "task_id": "t-000",
+                    "title": "Audit indexes",
+                    "status": "completed",
+                    "branch": "bot/planner/idx",
+                    "depends_on": [],
+                },
+            ],
+        }
+    )
+    list_entry = ToolEntry(
+        id=1,
+        call_id="c1",
+        tool=BOT_LIST_TASKS_TOOL,
+        title="bot_list_tasks",
+        text=list_payload,
+        status=EntryStatus.COMPLETED,
+        duration=0.12,
+    )
+    assert presenter.handle(list_entry, lambda _e: None) is presenter  # type: ignore[arg-type,return-value]
+    rendered_list = "\n".join(line.text for line in presenter.lines(list_entry, 88, DARK, 0))
+    assert "Bot Tasks planner" in rendered_list
+    assert (
+        "ID" in rendered_list and "STATUS" in rendered_list and "TITLE" in rendered_list and "BRANCH" in rendered_list
+    )
+    assert "t-001" in rendered_list and "⚡ running" in rendered_list and "Add pagination" in rendered_list
+    assert "t-002" in rendered_list and "◷ pending" in rendered_list and "t-001" in rendered_list
+    assert "t-000" in rendered_list and "✓ done" in rendered_list
+
+    dispatch_entry = ToolEntry(
+        id=2,
+        call_id="c2",
+        tool=BOT_DISPATCH_TASK_TOOL,
+        title="bot_dispatch_task",
+        text=json.dumps(
+            {
+                "task_id": "t-001",
+                "title": "Add pagination",
+                "status": "running",
+                "branch": "bot/planner/page",
+                "daemon_session_id": "daemon-9",
+                "worktree_path": "/tmp/wt/t-001",
+                "depends_on": [],
+            }
+        ),
+        status=EntryStatus.COMPLETED,
+        duration=0.4,
+    )
+    rendered_dispatch = "\n".join(line.text for line in presenter.lines(dispatch_entry, 88, DARK, 0))
+    assert "Dispatch Task Add pagination" in rendered_dispatch
+    assert "id: t-001" in rendered_dispatch and "worker: daemon-9" in rendered_dispatch
+
+    cancel_entry = ToolEntry(
+        id=3,
+        call_id="c3",
+        tool=BOT_CANCEL_TASK_TOOL,
+        title="bot_cancel_task",
+        text=json.dumps({"task_id": "t-001", "title": "Add pagination", "status": "cancelled", "error": "superseded"}),
+        status=EntryStatus.COMPLETED,
+    )
+    rendered_cancel = "\n".join(line.text for line in presenter.lines(cancel_entry, 88, DARK, 0))
+    assert "Cancel Task t-001 · Add pagination" in rendered_cancel
+    assert "Reason: superseded" in rendered_cancel
+
+
+async def test_round7_bot_command_extension_point_and_separate_status_sections(tmp_path: Path):
+    """Verify mode-scoped Bot command extension point, separated status sections, and accurate cancel reporting."""
+    from zettcode.app.plugins import load_terminal_plugins
+    from zettcode.app.ui.input_surface import BlockedCommandRoute, HostCommandRoute
+    from zettcode.bots.extension import BOT_CANCEL_TASK_TOOL
+    from zettcode.bots.plugin import render_tasks_markdown
+    from zettcode.bots.presenters import BotToolsPresenter
+    from zettcode.config import ModelConfig, ZettCodeConfig
+    from zettcode.plugin_api import EntryStatus, ToolEntry
+    from zettcode.tui import DARK
+
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    coordinator, _stopped, _wakeups = _make_coordinator(tmp_path)
+    set_bot_coordinator(coordinator)
+    bot = coordinator.create_bot("Release Bot", repo, bot_id="relbot", max_concurrency=3)
+    t_done = await coordinator.submit_task(bot.bot_id, "Done job", "Do it", task_id="t1")
+    await coordinator.handle_worker_message(t_done.daemon_session_id or "", "All green")
+    t_fail = await coordinator.submit_task(bot.bot_id, "Broken job", "Break", task_id="t2")
+    await coordinator.handle_worker_message(t_fail.daemon_session_id or "", "The turn failed: boom")
+    t_canc = await coordinator.submit_task(bot.bot_id, "Stopped job", "Stop", task_id="t3")
+    await coordinator.cancel_task(bot.bot_id, t_canc.task_id, reason="no longer needed")
+
+    # 1. BotTasksWidget and render_tasks_markdown separate COMPLETED, FAILED, and CANCELLED sections.
+    ctx = RightPanelContext(
+        session_id="sess-rel",
+        mode=MODE_BOT,
+        bot_id=bot.bot_id,
+        workspace=repo,
+        open_modal=lambda _w: None,
+        notify=lambda _m: None,
+        request_refresh=lambda: None,
+        close_modal=lambda: None,
+    )
+    widget = BotTasksPanel(coordinator_provider=lambda: coordinator).build(ctx)
+    assert isinstance(widget, BotTasksWidget)
+    harness = Harness(widget, width=38, height=24)
+    assert await _eventually(lambda: "COMPLETED (1)" in harness.text())
+    frame = harness.text()
+    assert "COMPLETED (1)" in frame
+    assert "FAILED (1)" in frame
+    assert "CANCELLED (1)" in frame
+
+    md = render_tasks_markdown(coordinator, bot.bot_id)
+    assert "**Completed**" in md and "**Failed**" in md and "**Cancelled**" in md
+
+    # 2. BotToolsPresenter reports actual status on cancel (not hardcoded cancelled).
+    presenter = BotToolsPresenter()
+    already_done_entry = ToolEntry(
+        id=9,
+        call_id="c9",
+        tool=BOT_CANCEL_TASK_TOOL,
+        title="bot_cancel_task",
+        text=json.dumps({"task_id": "t1", "title": "Done job", "status": "completed", "summary": "All green"}),
+        status=EntryStatus.COMPLETED,
+    )
+    rendered_cancel = "\n".join(line.text for line in presenter.lines(already_done_entry, 80, DARK, 0))
+    assert "completed" in rendered_cancel
+    assert "⊘ cancelled" not in rendered_cancel
+
+    # 3. Mode-scoped Bot command plugin extension point (`register_bot_command` + `Subcommand.modes`).
+    config = ZettCodeConfig(
+        workspace=repo,
+        models=(ModelConfig(model="gpt-5", token="test-token"),),
+        plugins_dir=tmp_path / "plugins",
+    )
+    plugins = load_terminal_plugins(config)
+    app = build_app(plugins=plugins)
+    app.client.workspace = repo
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(130, 32)
+    app.app.mount()
+
+    # In general mode: Bot-only commands (/tasks, /dispatch, /cancel) are hidden from completion & blocked on submit,
+    # and /bot subcommands hide tasks/dispatch/cancel.
+    gen_surface = app._input_surface()
+    gen_slashes = {item.value for item in gen_surface.slash_items("/")}
+    assert "/bot" in gen_slashes
+    assert "/tasks" not in gen_slashes
+    assert "/dispatch" not in gen_slashes
+    assert "/cancel" not in gen_slashes
+    gen_bot_subs = {item.value for item in gen_surface.subcommand_items("/bot", "")}
+    assert {"list", "new", "edit", "open", "delete"} <= gen_bot_subs
+    assert not ({"tasks", "dispatch", "cancel"} & gen_bot_subs)
+    assert isinstance(gen_surface.route_submit("/dispatch Foo :: Bar"), BlockedCommandRoute)
+
+    from zettcode.bots.tui_plugin import BotsTuiPlugin
+    from zettcode.plugin_api.commands import CommandContext
+
+    handler = BotsTuiPlugin(coordinator_provider=lambda: coordinator)._handle_bot_command
+    for arg in (f"tasks {bot.bot_id}", f"cancel {bot.bot_id} t3", f"dispatch --bot-id {bot.bot_id} Try :: Run"):
+        result = await handler(CommandContext(argument=arg, ui=app, host=app))
+        assert result.notification.endswith("is only available in bot sessions.")
+    assert len(coordinator.list_tasks(bot.bot_id)) == 3
+
+    # Side effects that hit a contended ledger/registry lock are reported, not raised out of the TUI.
+    def contended(*args, **kwargs):
+        raise OSError("Bot registry lock timed out")
+
+    from unittest.mock import patch
+
+    with patch.object(coordinator, "create_bot", contended):
+        result = await handler(CommandContext(argument="new Waiting", ui=app, host=app))
+    assert result.notification == "Bot registry lock timed out"
+
+    # In Bot mode: /tasks, /dispatch, /cancel appear in completion & route cleanly, and /bot shows all subcommands!
+    await app.open_bot_session(bot.bot_id, workspace=repo, name=bot.name)
+    bot_surface = app._input_surface()
+    bot_slashes = {item.value for item in bot_surface.slash_items("/")}
+    assert {"/bot", "/tasks", "/dispatch", "/cancel"} <= bot_slashes
+    bot_subs = {item.value for item in bot_surface.subcommand_items("/bot", "")}
+    assert {"list", "new", "edit", "open", "delete", "tasks", "dispatch", "cancel"} <= bot_subs
+    assert isinstance(bot_surface.route_submit("/tasks"), HostCommandRoute)
+    await app._stop_workbench()
+
+
+async def test_round9_detail_async_custom_store_and_cancel_worktree_warning(tmp_path: Path, monkeypatch):
+    """Round 9 regression: async BotTaskDetailWidget uses custom store_root and cancel reports worktree warning."""
+    from zett_agent.messages import AssistantMessage, UserMessage
+
+    from zettcode.bots.panel import BotTaskDetailWidget, BotTasksPanel, BotTasksWidget
+    from zettcode.engine.storage.store import SessionPersistenceMixin
+    from zettcode.plugin_api.right_panel import RightPanelContext
+    from zettcode.sdk.bot_runner import BotCoordinator, TaskCancelWorktreeError
+    from zettcode.sdk.bot_tasks import BotTaskStore
+    from zettcode.sdk.bots import BotRegistry
+    from zettcode.sdk.worktrees import WorktreeManager
+
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    custom_store = tmp_path / "custom-store"
+    wt_dir = tmp_path / "wt" / "asyncbot" / "t1"
+    wt_dir.mkdir(parents=True)
+
+    from zettcode.config import ZettCodeConfig
+
+    monkeypatch.setattr(
+        "zettcode.config.load_config",
+        lambda workspace, **kwargs: ZettCodeConfig(workspace=workspace, models=(), store=custom_store),
+    )
+    wt_store = SessionPersistenceMixin(workspace=wt_dir, root=custom_store)
+    await wt_store.append("d-async-1", "r1", UserMessage(content="Inspect custom store"))
+    await wt_store.append("d-async-1", "r1", AssistantMessage(content="Loaded cleanly off-thread"))
+
+    registry = BotRegistry(tmp_path / "bots.json")
+    tasks = BotTaskStore(tmp_path / "tasks")
+    worktrees = WorktreeManager(tmp_path / "wt")
+    bot = registry.create("AsyncBot", repo, bot_id="asyncbot")
+    tasks.enqueue("asyncbot", "Custom Store Task", "Inspect custom store", task_id="t1", bot_generation=bot.generation)
+    task = tasks.mark_running(
+        "asyncbot", "t1", worktree_path=wt_dir, branch="bot/asyncbot/t1", daemon_session_id="d-async-1"
+    )
+
+    coord = BotCoordinator(registry=registry, tasks=tasks, worktrees=worktrees)
+    opened_modals: list[object] = []
+    notices: list[str] = []
+    ctx = RightPanelContext(
+        session_id="s-async",
+        mode=MODE_BOT,
+        bot_id=bot.bot_id,
+        workspace=repo,
+        open_modal=opened_modals.append,
+        notify=notices.append,
+        request_refresh=lambda: None,
+        close_modal=lambda: None,
+    )
+    panel = BotTasksPanel(coordinator_provider=lambda: coord)
+    widget = panel.build(ctx)
+    assert isinstance(widget, BotTasksWidget)
+    widget._open_details(task, initial_tab="messages")
+    assert len(opened_modals) == 1
+    detail = opened_modals[0]
+    assert isinstance(detail, BotTaskDetailWidget)
+    # Async load completes in background thread and populates Worker Messages from custom store.
+    assert detail._load_task is not None
+    await asyncio.wait_for(detail._load_task, 5.0)
+    rendered = Harness(detail, width=80, height=20).text()
+    assert "Inspect custom store" in rendered
+    assert "Loaded cleanly off-thread" in rendered
+
+    # `_schedule_cancel` catching `TaskCancelWorktreeError` notifies cancellation succeeded with a worktree warning.
+    async def raise_wt_warn(*_a: object, **_kw: object) -> object:
+        raise TaskCancelWorktreeError(
+            tasks.mark_cancelled("asyncbot", "t1", reason="panel") or task,
+            OSError("busy worktree"),
+        )
+
+    coord.cancel_task = raise_wt_warn  # type: ignore[method-assign]
+    widget._schedule_cancel(task)
+    assert widget._background_tasks
+    await asyncio.gather(*list(widget._background_tasks))
+    assert any("Cancelled task t1" in msg and "worktree cleanup failed" in msg for msg in notices)
+    widget.on_unmount()
+
+    # Round 10 #5: Failing transcript loader fails once (no infinite per-frame retry) and retries only on `r`.
+    load_calls = 0
+
+    def failing_loader(_t: object) -> object:
+        nonlocal load_calls
+        load_calls += 1
+        raise OSError("disk unreachable")
+
+    err_detail = BotTaskDetailWidget(
+        task,
+        on_close=lambda: None,
+        initial_tab="messages",
+        transcript_loader=failing_loader,  # type: ignore[arg-type]
+    )
+    assert err_detail._load_task is not None
+    await asyncio.wait_for(err_detail._load_task, 5.0)
+    assert load_calls == 1
+    err_h = Harness(err_detail, width=80, height=16)
+    first_frame = err_h.text()
+    second_frame = err_h.text()
+    assert "disk unreachable" in first_frame and "Press r to retry" in second_frame
+    assert load_calls == 1
+    # Pressing `r` manually triggers one explicit retry.
+    err_h.write("r")
+    assert err_detail._load_task is not None
+    await asyncio.wait_for(err_detail._load_task, 5.0)
+    assert load_calls == 2
+    err_detail.on_unmount()
+    assert err_detail._load_task is None
+
+    # Round 10 #4: `bot_cancel_task` LLM tool returns `status: "cancelled"` + `warning` on `TaskCancelWorktreeError`.
+    from zettcode.bots.extension import BotOrchestratorExtension
+
+    ext = BotOrchestratorExtension(coordinator_provider=lambda: coord)
+    cancel_tool = ext._cancel_tool(bot.bot_id)
+    tool_raw = await cancel_tool.handler(task_id="t1", cleanup_worktree=True)
+    tool_payload = json.loads(tool_raw)
+    assert tool_payload["task_id"] == "t1"
+    assert tool_payload["status"] == "cancelled"
+    assert "busy worktree" in tool_payload["worktree_error"]
+    assert "worktree" in tool_payload["warning"]
+
+    # Round 11 #5: BotToolsPresenter renders `Warning:` on cancel card when worktree cleanup warned.
+    from zettcode.bots.presenters import BotToolsPresenter
+    from zettcode.plugin_api.entries import EntryStatus, ToolEntry
+    from zettcode.tui import DARK
+
+    presenter = BotToolsPresenter()
+    warn_entry = ToolEntry(
+        id=10,
+        call_id="c10",
+        tool=cancel_tool.name,
+        title=cancel_tool.name,
+        text=tool_raw,
+        status=EntryStatus.COMPLETED,
+    )
+    rendered_warn = "\n".join(line.text for line in presenter.lines(warn_entry, 80, DARK, 0))
+    assert "Warning:" in rendered_warn and "worktree" in rendered_warn
+
+    await coord.aclose()

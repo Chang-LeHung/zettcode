@@ -14,7 +14,7 @@ This document records the agreed architecture and 4-PR roadmap for Orca-style **
 3. **Strict layering (`packages/zettcode/tests/test_structure.py`).**
    - `zettcode-engine`: `mode`, `bot_id`, `session_mode()`, `BotRole` contract & registry. Imports nothing from `sdk`, `daemon`, `broker`, `server`, `tui`, or `app`.
    - `zettcode-plugin-api`: `RightPanelProvider` and `RightPanelContext` ABCs plus re-exports of engine mode/role contracts.
-   - `zettcode-sdk` & `zettcode-server`: Bot registry (`~/.zettcode/bots.json`), git worktree manager, persistent task ledger (`pending`/`running`/`completed`/`failed`/`cancelled`) with dependency & concurrency queue (default 3), daemon orchestration (`--permission` per Bot, default `full`, broker `Choice` bridging), and HTTP/stdio endpoints.
+   - `zettcode-sdk` & `zettcode-server`: Bot registry (`~/.zettcode/bots.json`), git worktree manager, persistent task ledger (`pending`/`running`/`completed`/`failed`/`cancelled`) with dependency & concurrency queue (default 5), daemon orchestration (`--permission` per Bot, default `full`, broker `Choice` bridging), and HTTP/stdio endpoints.
    - `zettcode-app`: Left `BOTS` + `WORKSPACES` sidebar hierarchy, right sidebar slot & divider, unified pointer/hover management, and focus/keybinds.
    - `zettcode-bots`: Program-internal plugin distribution (`zettcode.plugin` + `zettcode.tui`) providing built-in role presets (e.g. `orchestrator`), mode-gated prompt injection & task dispatch tools, interactive right-hand `BotTasksPanel` (Running / Pending / Completed, task details & daemon output summary, cancel), and `/bot` management.
 

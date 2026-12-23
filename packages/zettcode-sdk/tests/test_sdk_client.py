@@ -581,6 +581,88 @@ async def test_a_session_open_in_another_client_is_locked_for_the_second_and_can
                 await second.run("not allowed")
 
 
+# -- session deletion -----------------------------------------------------------------------------
+
+
+async def test_cancelling_active_session_delete_leaves_the_new_session_and_finishes_disk_cleanup(tmp_path, monkeypatch):
+    import asyncio
+    import threading
+
+    async with client_for(tmp_path) as client:
+        old = client.sessions.new()
+        await old.rename("To delete")
+        folder = client._agent.runtime.persistence.session_dir(old.id)
+        loop = asyncio.get_running_loop()
+        started = asyncio.Event()
+        release = threading.Event()
+        delete = client._agent.delete_session
+
+        def gated_delete(session_id, **kwargs):
+            loop.call_soon_threadsafe(started.set)
+            assert release.wait(5.0), "test did not release the deletion"
+            return delete(session_id, **kwargs)
+
+        monkeypatch.setattr(client._agent, "delete_session", gated_delete)
+        waiter = asyncio.create_task(client.sessions.delete(old.id))
+        try:
+            await asyncio.wait_for(started.wait(), 5.0)
+            replacement = client.session.id
+            assert replacement != old.id and folder.is_dir()
+            waiter.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await waiter
+        finally:
+            release.set()
+            if not waiter.done():
+                waiter.cancel()
+                await asyncio.gather(waiter, return_exceptions=True)
+        deadline = loop.time() + 5.0
+        while old.id in client._handles and loop.time() < deadline:
+            await asyncio.sleep(0.01)
+        assert not folder.exists()
+        assert old.id not in client._handles and old.id not in client._fresh
+        assert client.session.id == replacement
+
+
+@pytest.mark.parametrize("cross_workspace", [False, True])
+async def test_delete_removes_a_session_owned_by_the_expected_bot(tmp_path, cross_workspace):
+    from zett_agent.messages import UserMessage
+
+    from zettcode.engine.storage.store import SessionStore
+    from zettcode.sdk.errors import SessionNotFoundError
+    from zettcode.session_mode import MODE_BOT
+
+    async with client_for(tmp_path) as client:
+        active = client.sessions.new(mode=MODE_BOT, bot_id="planner")
+        await active.rename("Active Bot")
+        persistence = client._agent.runtime.persistence
+        local_folder = persistence.session_dir(active.id)
+        workspace = None
+        if cross_workspace:
+            workspace = tmp_path / "other"
+            workspace.mkdir()
+            other = SessionStore(persistence.root, workspace)
+            # Reuse the ID in another workspace to make sure an explicit workspace never targets the local session.
+            await other.append(active.id, "r1", UserMessage(content="Remote work"))
+            other.set_mode(active.id, MODE_BOT, bot_id="planner")
+            folder = other.session_dir(active.id)
+        else:
+            folder = local_folder
+
+        with pytest.raises(ConfigurationError, match="Refusing to delete session"):
+            await client.sessions.delete(active.id, workspace=workspace, expected_bot_id="other-bot")
+        assert folder.is_dir() and client.session.id == active.id
+
+        await client.sessions.delete(active.id, workspace=workspace, expected_bot_id="planner")
+        assert not folder.exists()
+        if cross_workspace:
+            assert local_folder.is_dir() and client.session.id == active.id
+        else:
+            assert client.session.id != active.id
+        with pytest.raises(SessionNotFoundError):
+            await client.sessions.delete(active.id, workspace=workspace)
+
+
 # -- one run at a time ----------------------------------------------------------------------------
 
 

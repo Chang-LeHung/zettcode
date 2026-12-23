@@ -16,6 +16,7 @@ it is given a configuration of its own (see :class:`Client`).
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import dataclasses
 import difflib
 import functools
@@ -539,6 +540,7 @@ class Client:
         self._delivering: set[asyncio.Task[object]] = set()
         self._inbox_start()
         self._fresh = {runtime.session_id}
+        self._session_epoch: int = 0
         try:
             runtime.compact_percent_override = compact_percent
             if model is not None:
@@ -1270,6 +1272,7 @@ class Client:
 
     def _describe_switch(self) -> None:
         """Tell the broker which conversation is current the moment it changes, so mail for the old one is refused."""
+        self._session_epoch = getattr(self, "_session_epoch", 0) + 1
         if self._messenger is not None:
             self._describe(busy=self.busy)
 
@@ -1304,9 +1307,9 @@ class Client:
         """Continue a stored session at construction, where nothing else can be running."""
         try:
             stored = self._agent.load_session(session_id)
+            self._agent.install_session(stored)
         except (ValueError, OSError) as error:
             raise SessionNotFoundError(f"Cannot open session {session_id!r}: {error}") from error
-        self._agent.install_session(stored)
 
     async def _switch_to(self, session_id: str, by: RunStream | None = None) -> None:
         """Make ``session_id`` the conversation the agent works on, reading it from the store if it is stored.
@@ -1327,7 +1330,10 @@ class Client:
                 self._agent.use_session(session_id)  # started here and never written: there is nothing to read
                 self._describe_switch()
                 return
-            self._agent.install_session(stored)
+            try:
+                self._agent.install_session(stored)
+            except (ValueError, OSError) as error:
+                raise SessionNotFoundError(f"Cannot open session {session_id!r}: {error}") from error
             self._describe_switch()
 
     # -- what to run on --
@@ -2309,6 +2315,160 @@ class Sessions:
         client._fresh.add(session_id)
         client._describe_switch()
         return client._handle(session_id)
+
+    async def delete(
+        self,
+        session_id: str,
+        *,
+        workspace: str | Path | None = None,
+        expected_bot_id: str | None = None,
+    ) -> None:
+        """Permanently delete a stored native session from disk.
+
+        If ``session_id`` is this client's currently active session, the client first switches to a fresh empty
+        session (releasing its lock) before deleting the old session directory.
+
+        Args:
+            session_id: The session to delete.
+            workspace: The project the session belongs to; ``None`` uses this client's own workspace.
+            expected_bot_id: When set, atomically verifies under the session lifecycle lock that the stored
+                session is ``mode="bot"`` owned by ``expected_bot_id`` before removing it.
+
+        Raises:
+            SessionNotFoundError: No such stored session exists (or ``session_id`` is invalid).
+            SessionBusyError: Deleting the currently active session while a run is in progress.
+            SessionLockedError: Another process holds the session open.
+            ConfigurationError: ``expected_bot_id`` did not match the stored session's mode/owner.
+            ClientClosedError: The client was closed.
+        """
+        from zettcode.engine.storage.locks import LOCK_FILE, SessionLocked
+        from zettcode.session_mode import MODE_BOT, normalize_bot_id
+
+        client = self._client
+        client._check_open()
+        if not isinstance(session_id, str) or not session_id.strip():
+            raise SessionNotFoundError("A session id is required")
+        target = session_id.strip()
+        norm_expected_bot = normalize_bot_id(expected_bot_id) if expected_bot_id else None
+        persistence = client._agent.runtime.persistence
+        session_dir_fn = getattr(persistence, "session_dir", None)
+        if session_dir_fn is None:
+            raise SessionNotFoundError(f"Unknown session: {target}")
+        own = persistence.workspace
+        target_ws = Path(workspace).expanduser().resolve() if workspace is not None and str(workspace).strip() else own
+        is_own = target_ws == own
+
+        def _make_ownership_verifier(store_obj: Any) -> Callable[[], None] | None:
+            if norm_expected_bot is None:
+                return None
+
+            def _verify() -> None:
+                mode_fn = getattr(store_obj, "session_mode", None)
+                bot_fn = getattr(store_obj, "session_bot_id", None)
+                mode = mode_fn(target) if callable(mode_fn) else None
+                owner = normalize_bot_id(bot_fn(target)) if callable(bot_fn) else None
+                if mode != MODE_BOT or owner != norm_expected_bot:
+                    raise ConfigurationError(
+                        f"Refusing to delete session {target!r}: expected bot {norm_expected_bot!r}, "
+                        f"found mode={mode!r}, bot_id={owner!r}"
+                    )
+
+            return _verify
+
+        if is_own and target == client.session.id:
+            client._check_free()
+            try:
+                folder = session_dir_fn(target)
+            except ValueError as error:
+                raise SessionNotFoundError(str(error)) from error
+            if folder.is_symlink():
+                raise SessionNotFoundError(f"Refusing to delete symlinked session directory: {target!r}")
+            # Verify the active session has persisted files beyond a bare lock before switching away.
+            has_data = folder.is_dir() and any(entry.name != LOCK_FILE for entry in folder.iterdir())
+            if not has_data:
+                raise SessionNotFoundError(f"Unknown session: {target}")
+            verifier = _make_ownership_verifier(persistence)
+            if verifier is not None:
+                verifier()
+            previous_id = target
+            self.new()
+            switch_epoch = client._session_epoch
+            delete_task = asyncio.create_task(
+                asyncio.to_thread(client._agent.delete_session, previous_id, verify=verifier)
+            )
+            try:
+                deleted = await asyncio.shield(delete_task)
+            except asyncio.CancelledError:
+                # Let the in-flight disk delete settle in the background and clean up caches without leaving stale state.
+                def _reconcile_cancelled(done: asyncio.Task[bool]) -> None:
+                    with contextlib.suppress(Exception):
+                        if not done.cancelled() and done.exception() is None:
+                            client._fresh.discard(previous_id)
+                            client._handles.pop(previous_id, None)
+
+                delete_task.add_done_callback(_reconcile_cancelled)
+                raise
+            except SessionLocked as error:
+                if client._session_epoch == switch_epoch and not client.busy:
+                    with contextlib.suppress(Exception):
+                        client._agent.use_session(previous_id)
+                        client._describe_switch()
+                raise SessionLockedError(str(error)) from error
+            except ConfigurationError:
+                if client._session_epoch == switch_epoch and not client.busy:
+                    with contextlib.suppress(Exception):
+                        client._agent.use_session(previous_id)
+                        client._describe_switch()
+                raise
+            except (ValueError, OSError) as error:
+                if client._session_epoch == switch_epoch and not client.busy:
+                    with contextlib.suppress(Exception):
+                        client._agent.use_session(previous_id)
+                        client._describe_switch()
+                if isinstance(error, ValueError):
+                    raise SessionNotFoundError(str(error)) from error
+                raise
+            if not deleted:
+                client._fresh.discard(previous_id)
+                client._handles.pop(previous_id, None)
+                raise SessionNotFoundError(f"Unknown session: {previous_id}")
+            client._fresh.discard(previous_id)
+            client._handles.pop(previous_id, None)
+            return
+        if is_own:
+            verifier = _make_ownership_verifier(persistence)
+            try:
+                deleted = await asyncio.to_thread(client._agent.delete_session, target, verify=verifier)
+            except SessionLocked as error:
+                raise SessionLockedError(str(error)) from error
+            except ConfigurationError:
+                raise
+            except ValueError as error:
+                raise SessionNotFoundError(str(error)) from error
+            if not deleted:
+                client._fresh.discard(target)
+                client._handles.pop(target, None)
+                raise SessionNotFoundError(f"Unknown session: {target}")
+            client._fresh.discard(target)
+            client._handles.pop(target, None)
+            return
+
+        store = self._store(target_ws)
+        verifier = _make_ownership_verifier(store)
+
+        def _delete_other() -> bool:
+            return store.delete_session(target, verify=verifier)
+
+        try:
+            deleted = await asyncio.to_thread(_delete_other)
+        except SessionLocked as error:
+            raise SessionLockedError(str(error)) from error
+        except ConfigurationError:
+            raise
+        except ValueError as error:
+            raise SessionNotFoundError(str(error)) from error
+        if not deleted:
+            raise SessionNotFoundError(f"Unknown session: {target}")
 
     async def open(self, session_id: str) -> Session:
         """Continue a stored conversation and make it current.

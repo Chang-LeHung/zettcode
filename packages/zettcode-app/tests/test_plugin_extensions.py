@@ -335,7 +335,7 @@ def test_the_agent_plugins_load_without_failures_and_have_distinct_names(tmp_pat
 
     assert plugins.failures == ()
     #: The terminal's published parts, kept in step by hand with `support/conftest.PROGRAM_PARTS` and the pyprojects.
-    terminal_parts = ("shell", "turn-line", "commands", "presenters", "pets", "themes")
+    terminal_parts = ("shell", "turn-line", "commands", "presenters", "pets", "themes", "bots-ui")
     listed = [*terminal_parts, *(plugin.name for plugin in AGENT_PLUGINS)]
     assert len(listed) == len(set(listed))
 
@@ -352,11 +352,12 @@ def test_a_run_with_the_optional_tools_off_hands_the_agent_the_extensions_in_reg
 
     # `AskUserExtension` is first and `AgentsMdExtension` stands where the `project-instructions` part sorts: the
     # parts that came out of the SDK's list (`ask-user`, `project-instructions`, `todos`, and now `long-output`,
-    # `tool-guidelines` and `tool-output`) have no rank of their own, so they are activated at rank 0, ahead of the
-    # SDK's `capabilities`, and register their extensions there. What the agent runs in which order is each
+    # `tool-guidelines`, `tool-output` and `bots`) have no rank of their own, so they are activated at rank 0, ahead of
+    # the SDK's `capabilities`, and register their extensions there. What the agent runs in which order is each
     # extension's priority (see the run-order list below), not this list.
     assert [extension.name for extension in extensions] == [
         "AskUserExtension",
+        "BotOrchestratorExtension",
         "CodingBundle",
         "PluginChildEnvironment",
         "DaemonGuideExtension",
@@ -389,6 +390,7 @@ def test_a_run_with_the_optional_tools_off_hands_the_agent_the_extensions_in_reg
         "ShellDenyExtension",
         "PluginChildEnvironment",
         "AskUserExtension",
+        "BotOrchestratorExtension",
         "CodingBundle",
         "LongOutputExtension",
         "ToolGuidelinesExtension",
@@ -420,6 +422,7 @@ def test_a_coding_child_is_given_these_of_the_extensions_the_parent_runs_and_not
     # run time is their priority. The messaging extension sits between the coding bundle and the skills because the
     # `messaging` part sorts there among the rank-0 activations.
     assert shared == [
+        "BotOrchestratorExtension",
         "CodingBundle",
         "PluginChildEnvironment",
         "DaemonGuideExtension",
@@ -434,7 +437,7 @@ def test_a_coding_child_is_given_these_of_the_extensions_the_parent_runs_and_not
     assert "ParentModelSubAgents" not in shared and "SwitchedHarness" not in shared, "no task, no harness"
     assert "AskUserExtension" not in shared, "a child works through its task; it does not ask the person"
     assert "TodoWriteExtension" not in shared, "its plan would be drawn for nobody"
-    assert with_messaging == [*shared[:4], "SessionMessagingExtension", *shared[4:]]
+    assert with_messaging == [*shared[:5], "SessionMessagingExtension", *shared[5:]]
 
 
 def test_every_switch_adds_its_extension_at_its_place(tmp_path):
@@ -446,8 +449,9 @@ def test_every_switch_adds_its_extension_at_its_place(tmp_path):
         # The parts of other distributions that used to be listed here (`ask-user`, `project-instructions`, `todos`)
         # and the ones that left the SDK's list for their own (`long-output`, `tool-guidelines`, `tool-output`, and
         # now `messaging`) are activated at rank 0, sorted by name, so their extensions register ahead of the SDK's
-        # `capabilities`.
+        # `capabilities`. The `bots` part sorts right after `ask-user` among them.
         "AskUserExtension",
+        "BotOrchestratorExtension",
         "CodingBundle",
         "PluginChildEnvironment",
         "DaemonGuideExtension",
@@ -495,6 +499,7 @@ def test_the_order_the_agent_runs_them_in_is_the_priority_of_each(tmp_path):
         "SkillExtension",
         "PluginChildEnvironment",
         "AskUserExtension",
+        "BotOrchestratorExtension",
         "CodingBundle",
         "LongOutputExtension",
         "TodoWriteExtension",

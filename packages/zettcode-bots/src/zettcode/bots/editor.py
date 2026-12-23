@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -26,13 +27,23 @@ from zettcode.tui import (
     Widget,
     event_key,
 )
-from zettcode.tui.render import truncate
+from zettcode.tui.render import blend, display_width, truncate
 
-from .roles import BUILTIN_BOT_ROLES
+from .panel import _paint_key_hints, _permission_color
+from .roles import BUILTIN_BOT_ROLES, CUSTOM_ROLE_NAME
 
 __all__ = ["BotEditorDraft", "BotEditorPage"]
 
 _PERMISSIONS = ("full", "safe", "ask", "deny")
+_ROLE_SLUG_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
+_CUSTOM_PRESET = BotRole(
+    name=CUSTOM_ROLE_NAME,
+    title="Custom",
+    description="Type any custom role slug",
+    system_prompt="",
+    default_worker_permission="full",
+    default_max_concurrency=5,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -61,19 +72,8 @@ class BotEditorPage(Widget):
     ) -> None:
         super().__init__()
         self._existing = existing
-        base_roles = tuple(roles) or BUILTIN_BOT_ROLES
-        if existing is not None and not any(r.name == existing.role for r in base_roles):
-            preserved = BotRole(
-                name=existing.role,
-                title=f"{existing.role} (custom)",
-                description="Preserved custom or unloaded plugin role",
-                system_prompt="",
-                default_worker_permission=existing.worker_permission,
-                default_max_concurrency=existing.max_concurrency,
-            )
-            self._roles: tuple[BotRole, ...] = (preserved, *base_roles)
-        else:
-            self._roles = base_roles
+        base_roles = tuple(r for r in (roles or BUILTIN_BOT_ROLES) if r.name != CUSTOM_ROLE_NAME) or BUILTIN_BOT_ROLES
+        self._roles: tuple[BotRole, ...] = (*base_roles, _CUSTOM_PRESET)
         self._on_submit = on_submit
         self._on_cancel = on_cancel
         self._error: str = ""
@@ -82,6 +82,9 @@ class BotEditorPage(Widget):
             prompt="", placeholder="e.g. Release Orchestrator", max_height=1, on_submit=lambda _: False
         )
         self._workspace = TextArea(prompt="", max_height=1, on_submit=lambda _: False)
+        self._custom_role = TextArea(
+            prompt="", placeholder="e.g. release-lead", max_height=1, on_submit=lambda _: False
+        )
         self._concurrency = TextArea(prompt="", max_height=1, on_submit=lambda _: False)
         self._prompt = TextArea(
             prompt="",
@@ -95,23 +98,47 @@ class BotEditorPage(Widget):
             self._workspace.set_text(str(existing.workspace))
             self._concurrency.set_text(str(existing.max_concurrency))
             self._prompt.set_text(existing.custom_prompt)
-            role_names = [r.name for r in self._roles]
-            self._role_idx = role_names.index(existing.role) if existing.role in role_names else 0
+            role_names = [r.name for r in base_roles]
+            if existing.role in role_names:
+                self._role_idx = role_names.index(existing.role)
+                self._custom_role.set_text("")
+            else:
+                # Unknown or custom role: select Custom preset and populate the editable role slug field.
+                self._role_idx = len(self._roles) - 1
+                self._custom_role.set_text(existing.role)
             self._perm_idx = (
                 _PERMISSIONS.index(existing.worker_permission) if existing.worker_permission in _PERMISSIONS else 0
             )
         else:
             self._name.set_text("")
             self._workspace.set_text(str(default_workspace))
+            self._custom_role.set_text("")
             self._concurrency.set_text(str(self._roles[0].default_max_concurrency))
             self._prompt.set_text("")
             self._role_idx = 0
             default_perm = self._roles[0].default_worker_permission
             self._perm_idx = _PERMISSIONS.index(default_perm) if default_perm in _PERMISSIONS else 0
 
-        self._fields: tuple[TextArea, ...] = (self._name, self._workspace, self._concurrency, self._prompt)
-        self._active_row = 0  # 0=name, 1=workspace, 2=role, 3=permission, 4=concurrency, 5=prompt
+        self._fields: tuple[TextArea, ...] = (
+            self._name,
+            self._workspace,
+            self._custom_role,
+            self._concurrency,
+            self._prompt,
+        )
+        # 0=name, 1=workspace, 2=role preset, 6=custom role slug (when Custom selected),
+        # 3=permission, 4=concurrency, 5=prompt
+        self._active_row = 0
         self._row_rects: dict[int, Rect] = {}
+
+    @property
+    def _is_custom_role(self) -> bool:
+        return self._roles[self._role_idx].name == CUSTOM_ROLE_NAME
+
+    def _row_order(self) -> tuple[int, ...]:
+        if self._is_custom_role:
+            return (0, 1, 2, 6, 3, 4, 5)
+        return (0, 1, 2, 3, 4, 5)
 
     @property
     def focusable(self) -> bool:
@@ -122,7 +149,13 @@ class BotEditorPage(Widget):
         return self._fields
 
     def _active_editor(self) -> TextArea | None:
-        return {0: self._name, 1: self._workspace, 4: self._concurrency, 5: self._prompt}.get(self._active_row)
+        return {
+            0: self._name,
+            1: self._workspace,
+            6: self._custom_role if self._is_custom_role else None,
+            4: self._concurrency,
+            5: self._prompt,
+        }.get(self._active_row)
 
     def _focus_active(self, host: Host) -> None:
         editor = self._active_editor()
@@ -161,14 +194,24 @@ class BotEditorPage(Widget):
             (3, None),
             (4, self._concurrency),
         )
+        custom_placed = False
         for row_id, widget in single_rows:
             if y < content_bottom:
                 self._row_rects[row_id] = Rect(inner_x, y, inner_w, 1)
-                if widget is not None:
+                if row_id == 2 and self._is_custom_role and field_w >= 8:
+                    prefix_w = 12 if field_w > 16 else max(4, field_w // 2)
+                    custom_w = max(4, field_w - prefix_w)
+                    self._custom_role.layout(Rect(field_x + prefix_w, y, custom_w, 1))
+                    self._row_rects[6] = Rect(field_x + prefix_w, y, custom_w, 1)
+                    custom_placed = True
+                elif widget is not None:
                     widget.layout(Rect(field_x, y, field_w, 1))
             elif widget is not None:
                 widget.layout(Rect(field_x, y, 0, 0))
             y += 1 + gap
+
+        if not custom_placed:
+            self._custom_role.layout(Rect(field_x, rect.y, 0, 0))
 
         prompt_h = max(0, min(3, content_bottom - y))
         if prompt_h > 0:
@@ -189,7 +232,7 @@ class BotEditorPage(Widget):
             x + 1,
             y,
             (
-                Span("◈ ", Style(foreground=theme.accent_bright, background=theme.surface_alt, bold=True)),
+                Span("◈ ", Style(foreground=theme.tools.subagent, background=theme.surface_alt, bold=True)),
                 Span(
                     truncate(title, max(1, w - 4), ellipsis=ELLIPSIS),
                     Style(foreground=theme.text, background=theme.surface_alt, bold=True),
@@ -206,8 +249,19 @@ class BotEditorPage(Widget):
             4: "Concurrency",
             5: "Prompt",
         }
-        for row_id, row_rect in self._row_rects.items():
-            active = row_id == self._active_row
+        for row_id in (0, 1, 2, 3, 4, 5):
+            row_rect = self._row_rects.get(row_id)
+            if row_rect is None:
+                continue
+            active = row_id == self._active_row or (row_id == 2 and self._active_row == 6)
+            if active:
+                canvas.draw_text(
+                    x,
+                    row_rect.y,
+                    "▌",
+                    Style(foreground=theme.accent_bright, background=theme.surface, bold=True),
+                    max_width=1,
+                )
             label_style = Style(
                 foreground=theme.accent_bright if active else theme.subtle,
                 background=theme.surface,
@@ -216,26 +270,47 @@ class BotEditorPage(Widget):
             canvas.draw_text(row_rect.x, row_rect.y, f"{labels[row_id]}:", label_style, max_width=13)
             if row_id == 2:
                 role = self._roles[self._role_idx]
-                val = f"◀ {role.title} ({role.name}) ▶"
-                val_style = Style(
-                    foreground=theme.text,
-                    background=theme.selection if active else theme.surface_alt,
-                    bold=active,
-                )
-                canvas.draw_text(
-                    row_rect.x + 14,
-                    row_rect.y,
-                    truncate(val, max(1, row_rect.width - 14)),
-                    val_style,
-                    max_width=max(1, row_rect.width - 14),
-                )
+                role_selector_active = self._active_row == 2
+                val_bg = theme.selection if role_selector_active else theme.surface_alt
+                val_w = max(1, row_rect.width - 14)
+                if self._is_custom_role:
+                    prefix_budget = 11 if val_w > 16 else max(4, val_w // 2 - 1)
+                    val = "◀ Custom ▶" if prefix_budget >= 10 else "◀C▶"
+                    canvas.draw_text(
+                        row_rect.x + 14,
+                        row_rect.y,
+                        truncate(val, prefix_budget, ellipsis=ELLIPSIS),
+                        Style(foreground=theme.tools.subagent, background=val_bg, bold=True),
+                        max_width=prefix_budget,
+                    )
+                else:
+                    val = f"◀ {role.title} ({role.name}) ▶"
+                    val_spans: list[Span] = [
+                        Span(
+                            truncate(val, val_w, ellipsis=ELLIPSIS),
+                            Style(foreground=theme.tools.subagent, background=val_bg, bold=True),
+                        )
+                    ]
+                    used = display_width(val)
+                    if role.description and used + 3 < val_w:
+                        desc_budget = val_w - used - 2
+                        val_spans.append(Span("  ", Style(background=theme.surface)))
+                        val_spans.append(
+                            Span(
+                                truncate(role.description, desc_budget, ellipsis=ELLIPSIS),
+                                Style(foreground=theme.muted, background=theme.surface),
+                            )
+                        )
+                    canvas.draw_spans(row_rect.x + 14, row_rect.y, tuple(val_spans), max_width=val_w)
             elif row_id == 3:
                 perm = _PERMISSIONS[self._perm_idx]
+                perm_fg = _permission_color(theme, perm)
                 val = f"◀ {perm} ▶"
+                val_bg = theme.selection if active else blend(theme.surface_alt, perm_fg, 0.14)
                 val_style = Style(
-                    foreground=theme.text,
-                    background=theme.selection if active else theme.surface_alt,
-                    bold=active,
+                    foreground=perm_fg,
+                    background=val_bg,
+                    bold=True,
                 )
                 canvas.draw_text(
                     row_rect.x + 14,
@@ -262,16 +337,24 @@ class BotEditorPage(Widget):
                 x + 2,
                 footer_y - 1,
                 truncate(self._error, max(1, w - 4), ellipsis=ELLIPSIS),
-                Style(foreground=theme.warning, background=theme.surface, bold=True),
+                Style(foreground=theme.error, background=theme.surface, bold=True),
                 max_width=max(1, w - 4),
             )
-        hint = "Tab/↑↓ field  ◀▶ role/perm  Enter/Ctrl+S save  Shift+Enter newline  Esc cancel"
-        canvas.draw_text(
-            x + 2,
+        _paint_key_hints(
+            canvas,
+            x,
             footer_y,
-            truncate(hint, max(1, w - 4), ellipsis=ELLIPSIS),
-            Style(foreground=theme.muted, background=theme.surface),
-            max_width=max(1, w - 4),
+            w,
+            theme,
+            (
+                ("Tab/↑↓", "field", None),
+                ("◀▶", "cycle", None),
+                ("Enter", "save", "accent"),
+                ("Shift+Enter", "newline", None),
+                ("Esc", "cancel", None),
+            ),
+            background=theme.surface_alt,
+            focused=True,
         )
 
     def cursor(self):
@@ -295,7 +378,19 @@ class BotEditorPage(Widget):
             self._error = f"Workspace directory does not exist: {ws}"
             self.invalidate()
             return False
-        conc_raw = self._concurrency.text.strip() or "3"
+        if self._is_custom_role:
+            role_slug = self._custom_role.text.strip().lower()
+            if not role_slug:
+                self._error = "Custom role slug is required (e.g. release-lead)"
+                self.invalidate()
+                return False
+            if not _ROLE_SLUG_RE.fullmatch(role_slug):
+                self._error = "Role must be lowercase letters, digits, '-' or '_' starting with a letter"
+                self.invalidate()
+                return False
+        else:
+            role_slug = self._roles[self._role_idx].name
+        conc_raw = self._concurrency.text.strip() or "5"
         try:
             conc = int(conc_raw)
         except ValueError:
@@ -310,7 +405,7 @@ class BotEditorPage(Widget):
         draft = BotEditorDraft(
             name=name,
             workspace=ws,
-            role=self._roles[self._role_idx].name,
+            role=role_slug,
             worker_permission=_PERMISSIONS[self._perm_idx],
             max_concurrency=conc,
             custom_prompt=self._prompt.text.strip(),
@@ -319,17 +414,21 @@ class BotEditorPage(Widget):
         return True
 
     def _move_row(self, delta: int, host: Host) -> None:
-        self._active_row = (self._active_row + delta) % 6
+        order = self._row_order()
+        pos = order.index(self._active_row) if self._active_row in order else 0
+        self._active_row = order[(pos + delta) % len(order)]
         self._focus_active(host)
 
     def _cycle_option(self, delta: int, host: Host) -> bool:
         if self._active_row == 2:
             self._role_idx = (self._role_idx + delta) % len(self._roles)
             role = self._roles[self._role_idx]
-            if self._existing is None:
+            if self._existing is None and role.name != CUSTOM_ROLE_NAME:
                 if role.default_worker_permission in _PERMISSIONS:
                     self._perm_idx = _PERMISSIONS.index(role.default_worker_permission)
                 self._concurrency.set_text(str(role.default_max_concurrency))
+            if not self.rect.empty:
+                self.layout(self.rect)
             host.invalidate()
             return True
         if self._active_row == 3:
@@ -340,8 +439,18 @@ class BotEditorPage(Widget):
 
     def capture_event(self, event: AnyEvent, host: Host) -> bool:
         if isinstance(event, MouseEvent) and event.action is MouseAction.DOWN and event.button in (0, 1):
-            for row_id, row_rect in self._row_rects.items():
-                if row_rect.contains(event.x, event.y):
+            # Check custom role inline TextArea before the surrounding row 2 rect.
+            if (
+                self._is_custom_role
+                and not self._custom_role.rect.empty
+                and self._custom_role.rect.contains(event.x, event.y)
+            ):
+                self._active_row = 6
+                host.invalidate()
+                return False
+            for row_id in (0, 1, 2, 3, 4, 5):
+                row_rect = self._row_rects.get(row_id)
+                if row_rect is not None and row_rect.contains(event.x, event.y):
                     self._active_row = row_id
                     if row_id in (2, 3):
                         self._cycle_option(1, host)
@@ -380,8 +489,17 @@ class BotEditorPage(Widget):
 
     def handle(self, event: AnyEvent, host: Host) -> bool:
         if isinstance(event, MouseEvent) and event.action is MouseAction.DOWN and event.button in (0, 1):
-            for row_id, row_rect in self._row_rects.items():
-                if row_rect.contains(event.x, event.y):
+            if (
+                self._is_custom_role
+                and not self._custom_role.rect.empty
+                and self._custom_role.rect.contains(event.x, event.y)
+            ):
+                self._active_row = 6
+                self._focus_active(host)
+                return True
+            for row_id in (0, 1, 2, 3, 4, 5):
+                row_rect = self._row_rects.get(row_id)
+                if row_rect is not None and row_rect.contains(event.x, event.y):
                     self._active_row = row_id
                     if row_id in (2, 3):
                         self._cycle_option(1, host)
@@ -394,8 +512,17 @@ class BotEditorPage(Widget):
 
     def bubble_event(self, event: AnyEvent, host: Host) -> bool:
         if isinstance(event, MouseEvent) and event.action is MouseAction.DOWN and event.button in (0, 1):
-            for row_id, row_rect in self._row_rects.items():
-                if row_rect.contains(event.x, event.y):
+            if (
+                self._is_custom_role
+                and not self._custom_role.rect.empty
+                and self._custom_role.rect.contains(event.x, event.y)
+            ):
+                self._active_row = 6
+                self._focus_active(host)
+                return True
+            for row_id in (0, 1, 2, 3, 4, 5):
+                row_rect = self._row_rects.get(row_id)
+                if row_rect is not None and row_rect.contains(event.x, event.y):
                     self._active_row = row_id
                     self._focus_active(host)
                     return True

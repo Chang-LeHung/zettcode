@@ -380,13 +380,24 @@ class StdioServerClient:
             if not completed and self.usable:
                 asyncio.ensure_future(self._send_cancel_rpc(req_id))
 
-    async def new_session(self, *, title: str | None = None, pin: bool = False) -> str:
+    async def new_session(
+        self,
+        *,
+        title: str | None = None,
+        pin: bool = False,
+        mode: str | None = None,
+        bot_id: str | None = None,
+    ) -> str:
         """Create a fresh session in this workspace and return its id."""
         payload: dict[str, Any] = {}
         if title:
             payload["title"] = title
         if pin:
             payload["pin"] = True
+        if mode:
+            payload["mode"] = mode
+        if bot_id:
+            payload["bot_id"] = bot_id
         reply = await self.request("POST", "/sessions", payload or None)
         assert isinstance(reply.body, dict)
         return str(reply.body["id"])
@@ -396,10 +407,27 @@ class StdioServerClient:
         reply = await self.request("POST", f"/sessions/{session_id}/open", {"pin": True} if pin else None)
         return reply.body if isinstance(reply.body, dict) else {}
 
+    async def set_session_mode(
+        self,
+        session_id: str,
+        mode: str,
+        *,
+        bot_id: str | None = None,
+    ) -> dict[str, Any]:
+        """Update the operating mode and optional Bot identity of a session on this workspace worker."""
+        payload: dict[str, Any] = {"mode": mode, "bot_id": bot_id}
+        reply = await self.request("POST", f"/sessions/{session_id}/mode", payload)
+        return reply.body if isinstance(reply.body, dict) else {}
+
     async def close_session(self, session_id: str) -> bool:
         """Release the worker slot and OS lock for ``session_id`` when idle."""
         reply = await self.request("POST", f"/sessions/{session_id}/close", timeout=2.0)
         return bool(isinstance(reply.body, dict) and reply.body.get("closed"))
+
+    async def delete_session(self, session_id: str) -> bool:
+        """Permanently delete a stored session on this workspace worker."""
+        reply = await self.request("DELETE", f"/sessions/{session_id}", timeout=15.0)
+        return bool(isinstance(reply.body, dict) and reply.body.get("deleted"))
 
     async def pin_session(self, session_id: str) -> bool:
         """Keep ``session_id``'s worker slot open while the caller holds it, even when idle and aside."""

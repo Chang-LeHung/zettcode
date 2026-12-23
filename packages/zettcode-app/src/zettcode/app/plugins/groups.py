@@ -330,6 +330,7 @@ class TuiGroups(TuiGroup):
         when_busy: Any = "refuse",
         subcommands: Any = (),
         background: bool = False,
+        modes: Any = (),
     ) -> Any:
         """Register one slash command the shell will offer and run.
 
@@ -363,6 +364,7 @@ class TuiGroups(TuiGroup):
                 :class:`~zettcode.plugin_api.commands.Subcommand` for a name with a description. A
                 function returning them is asked each time the menu opens. They only suggest;
                 the handler gets whatever was typed as ``context.argument``.
+            modes: Optional session modes (e.g. ``("bot",)``) in which this command is visible and runnable.
 
         Returns:
             The registered command, in case the plugin wants to keep it.
@@ -371,12 +373,15 @@ class TuiGroups(TuiGroup):
             ValueError: When the name is blank, or a command with that name was
                 already registered by this plugin.
         """
+        from zettcode.session_mode import normalize_session_mode
+
         name = name.strip()
         if not name or name == "/":
             raise ValueError("Command name cannot be empty")
         name = name if name.startswith("/") else f"/{name}"
         if any(command.name == name for command in self.registered_commands):
             raise ValueError(f"Command already registered: {name}")
+        norm_modes = tuple(normalize_session_mode(m) for m in modes) if modes else ()
         return self.register_command_provider(
             CommandList(
                 (
@@ -388,6 +393,7 @@ class TuiGroups(TuiGroup):
                         when_busy=when_busy,
                         subcommands=subcommands,
                         background=background,
+                        modes=norm_modes,
                     ),
                 )
             )

@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
+from ..core.events import AnyEvent, MouseAction, MouseEvent
 from ..core.geometry import Constraints, Rect, Size
+from ..core.host import Host
 from ..core.widget import Widget
-from ..render import Canvas
+from ..render import Canvas, Style
 
 HORIZONTAL = ("start", "center", "end", "stretch")
 VERTICAL = ("start", "center", "end", "stretch")
@@ -115,15 +117,18 @@ class Overlay(Widget):
     is always capped to the parent, and ``"stretch"`` fills it.
     """
 
-    def __init__(self, slots: Sequence[OverlaySlot]) -> None:
+    def __init__(self, slots: Sequence[OverlaySlot], *, scrim: bool = False) -> None:
         """Store the slots in paint order, so later slots sit on top.
 
         Args:
             slots: Children to place; each is measured against the full overlay
                 rectangle before its anchor resolves the final position.
+            scrim: When ``True``, dim the underlying canvas cells inside the
+                overlay rectangle before painting the slots.
         """
         super().__init__()
         self.slots = tuple(slots)
+        self.scrim = scrim
 
     @property
     def children(self) -> tuple[Widget, ...]:
@@ -148,21 +153,53 @@ class Overlay(Widget):
             slot.widget.layout(slot.anchor.resolve(rect, measured))
 
     def render(self, canvas: Canvas) -> None:
-        """Paint the children in slot order, so later slots cover earlier ones."""
+        """Paint the optional backdrop scrim and children in slot order."""
+        if self.scrim and not self.rect.empty:
+            dim_fg = self.theme.muted
+            cache: dict[Style, Style] = {}
+
+            def _dim(style: Style) -> Style:
+                cached = cache.get(style)
+                if cached is not None:
+                    return cached
+                dimmed = replace(style, foreground=dim_fg, bold=False, dim=True)
+                cache[style] = dimmed
+                return dimmed
+
+            x, w = self.rect.x, self.rect.width
+            for row_y in range(self.rect.y, self.rect.y + self.rect.height):
+                canvas.restyle(x, row_y, w, _dim)
         for slot in self.slots:
             slot.widget.render(canvas)
+
+    def handle(self, event: AnyEvent, host: Host) -> bool:
+        """Clear child hover state when the pointer moves onto the overlay backdrop."""
+        if isinstance(event, MouseEvent) and event.action is MouseAction.MOVE:
+            for slot in self.slots:
+                clear = getattr(slot.widget, "clear_hover", None)
+                if callable(clear):
+                    clear(host)
+        return False
 
     def interrupt(self) -> bool:
         """Let a child that handles Ctrl-C stop what it is doing before the page closes."""
         return any(slot.widget.interrupt() for slot in self.slots)
 
 
-def centered(widget: Widget, *, horizontal: str = "center", vertical: str = "center") -> Overlay:
+def centered(
+    widget: Widget,
+    *,
+    horizontal: str = "center",
+    vertical: str = "center",
+    scrim: bool = False,
+) -> Overlay:
     """Wrap one widget in a full-rect overlay anchored at the given edges.
 
     Args:
         widget: The single child to place.
         horizontal: Horizontal anchor name, from ``"start"`` to ``"stretch"``.
         vertical: Vertical anchor name, from ``"start"`` to ``"stretch"``.
+        scrim: When ``True``, dim the canvas beneath the overlay so a floating
+            dialog stands out cleanly against the background.
     """
-    return Overlay([OverlaySlot(widget, Anchor(horizontal=horizontal, vertical=vertical))])
+    return Overlay([OverlaySlot(widget, Anchor(horizontal=horizontal, vertical=vertical))], scrim=scrim)

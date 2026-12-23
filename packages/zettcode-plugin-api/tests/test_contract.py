@@ -210,3 +210,29 @@ def test_a_switch_drawn_on_a_selected_row_keeps_that_rows_background():
     assert [cell.style.background for cell in cells] == [DARK.selection] * SWITCH_WIDTH
     rail = "\u2501" * (SWITCH_WIDTH - 1) + "\u25cf"
     assert "".join(cell.character for cell in cells) == rail
+
+
+def test_modes_are_normalized_when_a_command_or_subcommand_is_made_and_a_bare_string_is_refused():
+    from zettcode.plugin_api.commands import Command
+    from zettcode.plugin_api.subcommand import Subcommand
+
+    async def handler(_context):  # pragma: no cover - never run here
+        return None
+
+    command = Command(name="/tasks", description="", type="plugin", handler=handler, modes=("BOT",))
+    assert command.modes == ("bot",)
+    assert command.matches_mode("bot") is True
+    assert command.matches_mode("general") is False
+
+    subcommand = Subcommand("cancel", modes=["Bot"])
+    assert subcommand.modes == ("bot",)
+    assert subcommand.matches_mode("bot") is True
+
+    assert Command(name="/all", description="", type="plugin", handler=handler).modes == ()
+
+    with pytest.raises(ValueError, match="not a string"):
+        Command(name="/x", description="", type="plugin", handler=handler, modes="bot")
+    with pytest.raises(ValueError, match="not a string"):
+        Subcommand("x", modes="bot")
+    with pytest.raises(ValueError):
+        Subcommand("x", modes=("not a mode",))

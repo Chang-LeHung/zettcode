@@ -65,6 +65,7 @@ from .schemas import (
     CompactionOut,
     ContextOut,
     CurrentSessionOut,
+    DeletedOut,
     DoctorOut,
     DoctorRequest,
     ErrorOut,
@@ -105,6 +106,7 @@ from .schemas import (
     SendIn,
     SentOut,
     SessionCreate,
+    SessionModeUpdate,
     SessionOpen,
     SessionOut,
     SessionsOut,
@@ -327,7 +329,7 @@ def create_app(
     Args:
         settings: The workspace, the socket it will be served on, the token and how a run starts.
         client_factory: Builds the client; the real SDK client on the workspace unless a test supplies one.
-        bot_coordinator: Optional :class:`~zettcode.sdk.bot_runner.BotCoordinator` override for Bot endpoints.
+        bot_coordinator: Optional :class:`~zettcode.sdk.bot_runner.BotCoordinator` override for Bot endpoints and plugins.
     """
 
     @asynccontextmanager
@@ -594,6 +596,18 @@ def create_app(
         """Release an idle open slot for ``session_id`` so its session lock is freed."""
         return ClosedOut(closed=await runner.close_session(session_id))
 
+    @protected.delete("/sessions/{session_id}", response_model=DeletedOut, tags=["sessions"])
+    async def delete_session(session_id: str, runner: RunnerDep) -> DeletedOut:
+        """Permanently delete a stored session from disk after releasing its idle slot."""
+        return DeletedOut(deleted=await runner.delete_session(session_id))
+
+    @protected.post("/sessions/{session_id}/mode", response_model=CurrentSessionOut, tags=["sessions"])
+    async def set_session_mode(session_id: str, body: SessionModeUpdate, runner: RunnerDep) -> CurrentSessionOut:
+        """Update the operating mode (``general``/``bot``) and optional ``bot_id`` of a stored session."""
+        async with runner.session_slot(session_id) as slot:
+            slot.client.session.set_mode(body.mode, bot_id=body.bot_id)
+            return current_session_out(slot.client.session)
+
     @protected.post("/sessions/{session_id}/pin", response_model=PinnedOut, tags=["sessions"])
     async def pin_session(session_id: str, runner: RunnerDep) -> PinnedOut:
         """Keep ``session_id``'s slot open while a front end holds it, even when idle and aside."""
@@ -767,13 +781,13 @@ def create_app(
         return await stream_of(runner, request)
 
     @protected.get("/commands", response_model=CommandsOut, tags=["prompts"])
-    async def commands(runner: RunnerDep) -> CommandsOut:
+    async def commands(runner: RunnerDep, session_id: str | None = None) -> CommandsOut:
         """List the commands every front end may run: a name, a summary, and what the run takes.
 
         These are what the plugins registered on ``ctx.commands`` — text and a toast, or a preset for a turn — so a
         client with no terminal can offer them without reimplementing any of them.
         """
-        return CommandsOut(commands=list(runner.commands()))
+        return CommandsOut(commands=list(runner.commands(session_id=session_id)))
 
     @protected.post("/commands/{name}", response_model=CommandOut, tags=["prompts"])
     async def run_command(name: str, body: CommandIn, runner: RunnerDep, session_id: str | None = None) -> CommandOut:
@@ -1109,15 +1123,73 @@ def create_app(
     async def list_bots(runner: RunnerDep) -> BotsOut:
         """List all registered Bots along with their live task counts."""
         coordinator = runner.bots
-        bots = await asyncio.to_thread(coordinator.list_bots)
+        bots = await asyncio.to_thread(coordinator.list_bots, include_deleting=True)
         counts = await asyncio.to_thread(lambda: [coordinator.counts(bot.bot_id) for bot in bots])
         return BotsOut(bots=[bot_out(bot, count) for bot, count in zip(bots, counts, strict=True)])
+
+    def _runner_store_root(runner: Runner, workspace: Path) -> Path | None:
+        from zettcode.config import load_config
+
+        is_local = workspace.expanduser().resolve() == runner.settings.workspace.expanduser().resolve()
+        if is_local:
+            persistence = getattr(
+                getattr(getattr(runner.maybe_client, "_agent", None), "runtime", None), "persistence", None
+            )
+            store_root = getattr(persistence, "root", None)
+            if isinstance(store_root, Path):
+                return store_root
+        with suppress(Exception):
+            return load_config(
+                workspace,
+                path=runner.settings.config_path if is_local else None,
+                require_models=False,
+            ).store
+        return None
+
+    def _validate_bot_session_binding(
+        runner: Runner,
+        *,
+        workspace: Path,
+        session_id: str | None,
+        bot_id: str | None,
+    ) -> None:
+        if not session_id:
+            return
+        from zettcode.sdk.bots import verify_bot_session_ownership
+        from zettcode.sdk.errors import ConfigurationError
+        from zettcode.session_mode import MODE_BOT, normalize_bot_id
+
+        cleaned_sid = session_id.strip()
+        norm_bot = normalize_bot_id(bot_id) if bot_id else None
+        if not norm_bot:
+            raise ConfigurationError("Binding a session_id requires a valid Bot id")
+        norm_ws = workspace.expanduser().resolve()
+        # Accept a live open slot in the same workspace whose in-memory mode/bot_id already matches.
+        if norm_ws == runner.settings.workspace.expanduser().resolve():
+            for slot in runner.slots:
+                if slot.client.session.id == cleaned_sid:
+                    if slot.client.session.mode == MODE_BOT and slot.client.session.bot_id == norm_bot:
+                        return
+                    raise ConfigurationError(f"Session {cleaned_sid!r} is not a Bot session owned by {norm_bot!r}")
+        store_root = _runner_store_root(runner, norm_ws)
+        if not verify_bot_session_ownership(norm_ws, cleaned_sid, norm_bot, root=store_root):
+            raise ConfigurationError(f"Session {cleaned_sid!r} is not a Bot session owned by {norm_bot!r} in {norm_ws}")
 
     @protected.post("/bots", response_model=BotOut, tags=["bots"], status_code=201)
     async def create_bot(body: BotCreate, runner: RunnerDep) -> BotOut:
         """Register a new Bot targeting a workspace directory."""
         coordinator = runner.bots
         workspace = Path(body.workspace) if body.workspace is not None else runner.settings.workspace
+        if body.session_id is not None and body.session_id.strip():
+            await asyncio.to_thread(
+                partial(
+                    _validate_bot_session_binding,
+                    runner,
+                    workspace=workspace,
+                    session_id=body.session_id,
+                    bot_id=body.bot_id,
+                )
+            )
         created = await asyncio.to_thread(
             partial(
                 coordinator.create_bot,
@@ -1142,7 +1214,7 @@ def create_app(
     async def get_bot(bot_id: str, runner: RunnerDep) -> BotOut:
         """Fetch one registered Bot and its task counts."""
         coordinator = runner.bots
-        record = await asyncio.to_thread(coordinator.get_bot, bot_id)
+        record = await asyncio.to_thread(coordinator.registry.get, bot_id, include_deleting=True)
         counts = await asyncio.to_thread(coordinator.counts, record.bot_id)
         return bot_out(record, counts)
 
@@ -1151,7 +1223,21 @@ def create_app(
         """Update fields on an existing Bot."""
         coordinator = runner.bots
         fields = body.model_dump(exclude_unset=True)
-        updated = await asyncio.to_thread(partial(coordinator.update_bot, bot_id, **fields))
+        existing = await asyncio.to_thread(coordinator.get_bot, bot_id)
+        raw_sid = fields.get("session_id")
+        if isinstance(raw_sid, str) and raw_sid.strip():
+            target_ws = Path(fields["workspace"]) if "workspace" in fields else existing.workspace
+            await asyncio.to_thread(
+                partial(
+                    _validate_bot_session_binding,
+                    runner,
+                    workspace=target_ws,
+                    session_id=raw_sid,
+                    bot_id=existing.bot_id,
+                )
+            )
+        store_root = await asyncio.to_thread(_runner_store_root, runner, existing.workspace)
+        updated = await asyncio.to_thread(partial(coordinator.update_bot, bot_id, store_root=store_root, **fields))
         counts = await asyncio.to_thread(coordinator.counts, updated.bot_id)
         return bot_out(updated, counts)
 
@@ -1212,9 +1298,14 @@ def create_app(
         body: BotTaskCancelIn | None = None,
     ) -> BotTaskOut:
         """Cancel a pending or running Bot task, stopping its worktree daemon if running."""
+        from zettcode.sdk.bot_runner import TaskCancelWorktreeError
+
         reason = body.reason if body is not None else "Cancelled by user"
         cleanup = body.cleanup_worktree if body is not None else False
-        task = await runner.bots.cancel_task(bot_id, task_id, reason=reason, cleanup_worktree=cleanup)
+        try:
+            task = await runner.bots.cancel_task(bot_id, task_id, reason=reason, cleanup_worktree=cleanup)
+        except TaskCancelWorktreeError as error:
+            return bot_task_out(error.task, warning=str(error))
         return bot_task_out(task)
 
     @protected.post("/doctor", response_model=DoctorOut, tags=["models"])

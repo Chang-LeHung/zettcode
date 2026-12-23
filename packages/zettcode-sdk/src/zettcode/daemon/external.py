@@ -763,8 +763,14 @@ async def serve_external(options: Options, harness: Harness) -> int:
     journal_lock = daemon.history.writer_lock()
     try:
         claim_workspace(daemon.history.path.parent.parent, options.workspace)
-        if not journal_lock.acquire():
-            return _failed(f"External session {session_id} already has a writer")
+        lifecycle = daemon.history.lifecycle_lock()
+        if not lifecycle.acquire(wait=2.0):
+            return _failed(f"External session {session_id} is busy")
+        try:
+            if not journal_lock.acquire():
+                return _failed(f"External session {session_id} already has a writer")
+        finally:
+            lifecycle.release()
         daemon.mark("starting", starting=True)
         beat = asyncio.create_task(daemon.heartbeat())
         exact = capabilities.resume_after_first_turn or capabilities.daemon_read_only

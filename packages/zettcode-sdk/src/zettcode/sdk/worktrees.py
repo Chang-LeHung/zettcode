@@ -1,7 +1,10 @@
 """Managed git worktrees for isolated Bot task execution.
 
-Each Bot task runs in its own git worktree checked out under ``~/.zettcode/worktrees/<bot_id>/<task_id>`` on a
-dedicated branch so concurrent worker daemons never interfere with the user's primary working tree or each other.
+Each launch of a Bot task runs in its own git worktree checked out under
+``~/.zettcode/worktrees/<bot_id>/<task_id>-<generation>-<attempt>`` on a dedicated branch, so concurrent worker
+daemons never interfere with the user's primary working tree or each other, and nothing an earlier launch left
+behind — a Bot recreated under the same id, or the same task launched again — can block or be inherited by a later
+one. A caller that names neither a generation nor an attempt keeps the plain ``<bot_id>/<task_id>`` layout.
 """
 
 from __future__ import annotations
@@ -9,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import re
+import shutil
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -24,6 +28,8 @@ __all__ = [
 ]
 
 _SAFE_SEGMENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+#: One directory name under ``<root>/<bot_id>``: a task segment plus the generation and attempt that own it.
+_LEAF = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,254}$")
 _BAD_BRANCH_CHARS = re.compile(r"[^A-Za-z0-9._/-]+")
 
 
@@ -37,6 +43,39 @@ def sanitize_branch_name(raw: str) -> str:
     if not cleaned:
         raise WorktreeError(f"Invalid git branch name: {raw!r}")
     return cleaned
+
+
+def _leaf(task_id: str, generation: str, attempt: str) -> str:
+    """Return the directory and default-branch segment of one launch: ``<task_id>[-<generation>][-<attempt>]``.
+
+    ``generation`` is the Bot's identity at the time of the launch and ``attempt`` its claim token. Together they
+    make the worktree and the branch the property of that one launch, so a stale launcher can only ever remove
+    what it created itself, and a relaunch starts from ``base_ref`` instead of inheriting an earlier branch.
+    """
+    parts = [task_id.strip()]
+    if not _SAFE_SEGMENT.fullmatch(parts[0]):
+        raise WorktreeError(f"Invalid task id: {task_id!r}")
+    for label, value in (("generation", generation), ("attempt", attempt)):
+        cleaned = value.strip()
+        if not cleaned:
+            continue
+        if not _SAFE_SEGMENT.fullmatch(cleaned):
+            raise WorktreeError(f"Invalid {label}: {value!r}")
+        parts.append(cleaned)
+    leaf = "-".join(parts)
+    if not _LEAF.fullmatch(leaf):
+        raise WorktreeError(f"Invalid task id: {task_id!r}")
+    return leaf
+
+
+def _remove_directory(target: Path) -> None:
+    """Remove a leftover managed directory that is no longer a worktree of any repository."""
+    if not target.exists():
+        return
+    try:
+        shutil.rmtree(target)
+    except OSError as error:
+        raise WorktreeError(f"Could not remove leftover worktree directory {target}: {error}") from error
 
 
 async def _run_git(cwd: Path, *args: str, timeout: float = 30.0) -> tuple[int, str, str]:
@@ -62,6 +101,10 @@ async def _run_git(cwd: Path, *args: str, timeout: float = 30.0) -> tuple[int, s
     except asyncio.CancelledError:
         with contextlib.suppress(ProcessLookupError):
             proc.kill()
+        transport = getattr(proc, "_transport", None)
+        if transport is not None:
+            with contextlib.suppress(Exception):
+                transport.close()
         raise
     return (
         proc.returncode if proc.returncode is not None else 1,
@@ -92,15 +135,13 @@ class WorktreeManager:
     def root(self) -> Path:
         return (self._root if self._root is not None else DEFAULT_BOT_WORKTREES_DIR).expanduser().resolve()
 
-    def _task_dir(self, bot_id: str, task_id: str) -> Path:
+    def _task_dir(self, bot_id: str, task_id: str, *, generation: str = "", attempt: str = "") -> Path:
         norm_bot = normalize_bot_id(bot_id)
         if not norm_bot:
             raise WorktreeError(f"Invalid bot id: {bot_id!r}")
-        norm_task = task_id.strip()
-        if not _SAFE_SEGMENT.fullmatch(norm_task):
-            raise WorktreeError(f"Invalid task id: {task_id!r}")
+        leaf = _leaf(task_id, generation, attempt)
         base = self.root
-        target = (base / norm_bot / norm_task).resolve()
+        target = (base / norm_bot / leaf).resolve()
         try:
             target.relative_to(base)
         except ValueError as error:
@@ -142,16 +183,29 @@ class WorktreeManager:
         *,
         branch: str | None = None,
         base_ref: str | None = None,
+        generation: str = "",
+        attempt: str = "",
     ) -> WorktreeInfo:
-        """Create a dedicated git worktree for ``(bot_id, task_id)`` off ``base_ref`` (default ``HEAD``)."""
+        """Create a git worktree for one launch of ``(bot_id, task_id)`` off ``base_ref`` (default ``HEAD``).
+
+        ``generation`` (the Bot's identity at the time of the launch) and ``attempt`` (the launch's claim token)
+        scope the directory and the default branch to that one launch; without them the plain ``<bot_id>/<task_id>``
+        directory and ``bot/<bot_id>/<task_id>`` branch are used. An explicit ``branch`` is taken as given.
+        """
         repo = await self.repo_root(workspace)
-        target = self._task_dir(bot_id, task_id)
+        target = self._task_dir(bot_id, task_id, generation=generation, attempt=attempt)
         if target.exists():
             raise WorktreeError(f"Worktree path already exists: {target}")
         target.parent.mkdir(parents=True, exist_ok=True)
 
-        resolved_branch = sanitize_branch_name(branch) if branch else sanitize_branch_name(f"bot/{bot_id}/{task_id}")
+        resolved_branch = (
+            sanitize_branch_name(branch) if branch else sanitize_branch_name(f"bot/{bot_id}/{target.name}")
+        )
         resolved_base = (base_ref or "HEAD").strip() or "HEAD"
+        if resolved_base.startswith("-"):
+            # git would read a leading dash as an option rather than a revision: refuse it instead of letting the
+            # worktree be created in some other mode than the one the task recorded.
+            raise WorktreeError(f"Invalid base ref: {base_ref!r}")
 
         branch_created = False
         if await self._branch_exists(repo, resolved_branch):
@@ -188,8 +242,14 @@ class WorktreeManager:
         force: bool = True,
         delete_branch: str | None = None,
     ) -> None:
-        """Remove a managed git worktree inside :attr:`root`, optionally deleting its branch."""
-        repo = await self.repo_root(workspace)
+        """Remove a managed git worktree inside :attr:`root`, optionally deleting its branch.
+
+        A directory under the managed root that is no longer a worktree of any repository — the repository was
+        deleted or replaced, or its registration was pruned out of band — is removed as the plain directory it has
+        become, so a leftover never keeps a Bot undeletable. A worktree git still has registered and refuses to
+        remove is an error, as before; where the workspace is no longer a repository there is none to delete a
+        branch from.
+        """
         target = Path(worktree_path).expanduser().resolve()
         base = self.root
         try:
@@ -198,13 +258,23 @@ class WorktreeManager:
             raise WorktreeError(f"Refusing to remove worktree outside managed root {base}: {target}") from error
         if not rel.parts:
             raise WorktreeError(f"Refusing to remove managed worktree root itself: {target}")
+        try:
+            repo = await self.repo_root(workspace)
+        except WorktreeError:
+            # Nothing to ask git: the workspace is no longer a repository, so what is left is a plain directory.
+            _remove_directory(target)
+            return
         args = ["worktree", "remove"]
         if force:
             args.append("--force")
         args.append(str(target))
         code, _out, stderr = await _run_git(repo, *args)
         if code != 0 and target.exists():
-            raise WorktreeError(f"git worktree remove failed for {target}: {stderr or 'unknown error'}")
+            await _run_git(repo, "worktree", "prune")
+            if await self._is_registered(repo, target):
+                raise WorktreeError(f"git worktree remove failed for {target}: {stderr or 'unknown error'}")
+            # Pruned out of band (the repository was recreated, or the admin entry is gone): a plain directory.
+            _remove_directory(target)
         await _run_git(repo, "worktree", "prune")
         if delete_branch:
             branch_name = sanitize_branch_name(delete_branch)
@@ -212,6 +282,18 @@ class WorktreeManager:
                 code_del, _o, err_del = await _run_git(repo, "branch", "-D", branch_name)
                 if code_del != 0:
                     raise WorktreeError(f"git branch -D {branch_name} failed: {err_del}")
+
+    async def _is_registered(self, repo: Path, target: Path) -> bool:
+        """Return whether ``target`` is still a registered worktree of ``repo`` (true when git cannot say)."""
+        code, stdout, _ = await _run_git(repo, "worktree", "list", "--porcelain")
+        if code != 0:
+            return True
+        for line in stdout.splitlines():
+            if line.startswith("worktree "):
+                with contextlib.suppress(OSError):
+                    if Path(line[len("worktree ") :].strip()).resolve() == target:
+                        return True
+        return False
 
     async def list_worktrees(self, workspace: Path | str) -> list[WorktreeInfo]:
         """List all git worktrees registered for the repository containing ``workspace``."""

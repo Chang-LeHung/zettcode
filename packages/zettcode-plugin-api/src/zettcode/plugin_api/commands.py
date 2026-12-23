@@ -12,7 +12,7 @@ from zettcode.plugin_api.entries import ThinkingEntry
 from zettcode.registry import Provider
 from zettcode.tui import Widget
 
-from .subcommand import Subcommand
+from .subcommand import Subcommand, _normalized_modes
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only; the agent and the config are not imported by this module
     from zettcode.engine.core import ZettCodeEngine
@@ -400,6 +400,15 @@ class Command:
     build_prompt: Callable[[CommandContext], TurnCommandResult] | None = None
     #: Run without the foreground slot even when idle or another command is working.
     background: bool = False
+    #: Session modes in which this command is visible and executable (empty = all modes; e.g. ``("bot",)``).
+    modes: tuple[str, ...] = ()
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "modes", _normalized_modes(self.modes))
+
+    def matches_mode(self, mode: str) -> bool:
+        """Return whether this command is available in ``mode``."""
+        return not self.modes or mode in self.modes
 
     def busy_policy(self, argument: str) -> BusyPolicy:
         """Resolve the policy for the argument that will be handed to the handler."""

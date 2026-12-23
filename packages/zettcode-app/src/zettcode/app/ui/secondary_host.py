@@ -910,6 +910,30 @@ class SecondaryCommandHost(CommandHost, CommandUi):
     def sync_bot_entries(self, bots: Sequence[tuple[str, str, Path, str, str | None, int, int, bool]]) -> None:
         self._shell.sync_bot_entries(bots)
 
+    def set_on_edit_bot(self, callback: Callable[[str], None] | None) -> None:
+        self._shell.set_on_edit_bot(callback)
+
+    def set_on_delete_bot(self, callback: Callable[[str], None] | None) -> None:
+        self._shell.set_on_delete_bot(callback)
+
+    def set_on_bot_session_bound(self, callback: Callable[[str, str], None] | None) -> None:
+        self._shell.set_on_bot_session_bound(callback)
+
+    def set_on_session_deleted(self, callback: Callable[[str, Path], None] | None) -> None:
+        self._shell.set_on_session_deleted(callback)
+
+    def is_bot_session_busy(self, bot_id: str) -> bool:
+        return self._shell.is_bot_session_busy(bot_id)
+
+    async def leave_deleted_bot_session(
+        self,
+        bot_id: str,
+        *,
+        session_id: str | None = None,
+        workspace: Path | None = None,
+    ) -> str | None:
+        return await self._shell.leave_deleted_bot_session(bot_id, session_id=session_id, workspace=workspace)
+
     async def open_bot_session(
         self,
         bot_id: str,

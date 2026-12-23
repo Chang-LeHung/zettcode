@@ -593,6 +593,64 @@ async def test_cancellation_leaves_no_terminal_event_and_releases_the_session_lo
     assert [event.kind for event in history.events()] == ["open", "user", "assistant", "user", "assistant", "end"]
 
 
+async def test_cancelling_while_waiting_for_the_external_writer_never_stalls_or_leaks_the_lock(setup, monkeypatch):
+    import threading
+
+    workspace, adapter = setup
+    session = ForegroundSession.create(workspace, adapter.id, "model-a")
+    journal = external_session._journal(workspace, session.id)
+    lifecycle = journal.lifecycle_lock()
+    assert lifecycle.acquire()
+    loop = asyncio.get_running_loop()
+    loop_thread = threading.get_ident()
+    waiting = asyncio.Event()
+    released = asyncio.Event()
+    lock_type = type(lifecycle)
+    real_acquire = lock_type.acquire
+    real_release = lock_type.release
+    writer_path = journal.writer_lock().path
+
+    def observe_acquire(lock, wait=0.0):
+        if lock.path == lifecycle.path:
+            assert threading.get_ident() != loop_thread, "waiting must not block the event loop"
+            loop.call_soon_threadsafe(waiting.set)
+        return real_acquire(lock, wait)
+
+    def observe_release(lock):
+        real_release(lock)
+        if lock.path == writer_path:
+            loop.call_soon_threadsafe(released.set)
+
+    monkeypatch.setattr(lock_type, "acquire", observe_acquire)
+    monkeypatch.setattr(lock_type, "release", observe_release)
+    turn = asyncio.create_task(session.prompt(Prompt("not submitted")))
+    try:
+        ready = asyncio.create_task(waiting.wait())
+        try:
+            done, _ = await asyncio.wait({turn, ready}, timeout=2.0, return_when=asyncio.FIRST_COMPLETED)
+            if turn in done:
+                await turn  # Report the underlying failure, not just a missing signal.
+            assert ready in done
+        finally:
+            ready.cancel()
+            await asyncio.gather(ready, return_exceptions=True)
+        turn.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await turn
+    finally:
+        lifecycle.release()
+        if not turn.done():
+            turn.cancel()
+            await asyncio.gather(turn, return_exceptions=True)
+
+    # The acquire thread can now get the writer, but must give it back without starting a turn.
+    await asyncio.wait_for(released.wait(), 2.0)
+    assert not adapter.opened
+    assert not session.history().events
+    adapter.release.set()
+    await session.prompt(Prompt("try again"))
+
+
 async def test_stop_during_foreground_open_cancels_without_journaling_a_prompt(setup, monkeypatch):
     workspace, adapter = setup
     opening = asyncio.Event()

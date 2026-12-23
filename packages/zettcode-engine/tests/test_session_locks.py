@@ -348,3 +348,87 @@ def test_temporary_lock_supports_non_lifo_overlapping_exits(locks: SessionLocks)
     assert not folder_b.exists()
     assert other.claim(B) is True
     other.release()
+
+
+def test_lifecycle_lock_is_store_scoped(tmp_path: Path):
+    """Processes targeting the same store use the same lock beside it, regardless of their temp directories."""
+    from zettcode.engine.storage.locks import session_lifecycle_lock
+
+    store = tmp_path / "sessions"
+    folder = store / "ws-hash" / A
+    lock_a = session_lifecycle_lock(folder)
+    lock_b = session_lifecycle_lock(folder)
+
+    assert lock_a.path == lock_b.path
+    assert lock_a.path.parent == store.parent.resolve() / ".sessions-lifecycle-locks"
+    assert lock_a.acquire() is True
+    try:
+        assert lock_b.acquire() is False
+    finally:
+        lock_a.release()
+
+
+@pytest.mark.skipif(os.name == "nt", reason="Windows must hold the lifecycle lock until removal")
+async def test_delete_releases_both_locks_before_removing_the_detached_folder(tmp_path: Path, monkeypatch):
+    from zett_agent.messages import UserMessage
+
+    from zettcode.engine.storage import locks as locks_mod
+    from zettcode.filelock import is_held
+
+    store = SessionStore(tmp_path / "sessions", tmp_path / "work")
+    await store.append(A, "req", UserMessage(content="old conversation"))
+    folder = store.session_dir(A)
+    writer = SessionLocks(store.session_dir)
+    lifecycle = locks_mod.session_lifecycle_lock(folder)
+    rmtree = locks_mod.shutil.rmtree
+
+    def verify():
+        assert is_held(lifecycle.path)
+        assert is_held(folder / LOCK_FILE)
+
+    def remove(detached):
+        assert lifecycle.acquire(), "a slow removal must not hold the session's lifecycle lock"
+        lifecycle.release()
+        assert detached != folder and detached.parent == folder.parent
+        assert (detached / STORE_FILE).is_file()
+        assert not is_held(detached / LOCK_FILE)
+        assert not folder.exists() and not list(store.session_ids())
+
+        assert writer.claim(A)
+        (folder / STORE_FILE).write_text("replacement", encoding="utf-8")
+        rmtree(detached)
+
+    monkeypatch.setattr(locks_mod.shutil, "rmtree", remove)
+    try:
+        assert store.delete_session(A, verify=verify)
+        assert (folder / STORE_FILE).read_text(encoding="utf-8") == "replacement"
+    finally:
+        writer.release()
+
+
+def test_lifecycle_locks_of_two_sessions_never_contend(tmp_path: Path):
+    """Two sessions that used to share a shard must not hold each other's open, claim, release or delete."""
+    import hashlib
+
+    from zettcode.engine.storage.locks import session_lifecycle_lock
+
+    store = tmp_path / "sessions" / "ws-hash"
+
+    def old_shard(folder: Path) -> int:
+        digest = hashlib.sha256(str(folder.resolve()).encode("utf-8")).digest()
+        return int.from_bytes(digest[:2], "big") % 256
+
+    folder_a = store / A
+    folder_b = next(
+        store / f"{B}-shard-{i}" for i in range(2000) if old_shard(store / f"{B}-shard-{i}") == old_shard(folder_a)
+    )
+    lock_a = session_lifecycle_lock(folder_a)
+    lock_b = session_lifecycle_lock(folder_b)
+    assert lock_a.path != lock_b.path
+    assert lock_a.acquire() is True
+    try:
+        # No waiting: the other session's lifecycle lock is not the one held.
+        assert lock_b.acquire() is True
+        lock_b.release()
+    finally:
+        lock_a.release()

@@ -14,11 +14,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
-from zettcode.paths import DEFAULT_STORE
+from zettcode.paths import DEFAULT_BOT_TASKS_DIR, DEFAULT_BOT_WORKTREES_DIR, DEFAULT_STORE
 from zettcode.plugin_api.entries import EntryKind
 from zettcode.plugin_api.state import TurnContext
 from zettcode.sdk.types import Usage
-from zettcode.session_mode import MODE_GENERAL
+from zettcode.session_mode import MODE_BOT, MODE_GENERAL
 from zettcode.wording import UNTITLED_SESSION
 
 from .conversation.transcript import Transcript
@@ -233,6 +233,8 @@ class TuiSessionState:
     last_turn: TurnContext | None = None
     #: The single in-flight load of an unloaded secondary session, shared by duplicate activations.
     load_task: asyncio.Task[None] | None = None
+    #: True when the most recent load failed specifically because the persisted session does not exist on disk.
+    load_not_found: bool = False
     #: Older external-history cursor and loaded events for scrolling above the initial page.
     external_older: int | None = None
     external_events: tuple[Any, ...] = ()
@@ -506,6 +508,14 @@ class WorkbenchState:
             key=lambda item: (0 if item.pinned else 1, item.name.casefold(), item.bot_id),
         )
 
+    @staticmethod
+    def _is_owned_by_bot(session: TuiSessionState, bot_id: str, workspace: Path | None = None) -> bool:
+        if session.runtime_kind != "native" or session.mode != MODE_BOT or session.bot_id != bot_id:
+            return False
+        if workspace is not None and session.workspace.expanduser().resolve() != workspace.expanduser().resolve():
+            return False
+        return True
+
     def bot_sessions(self) -> dict[str, TuiSessionState]:
         """Map each registered ``bot_id`` to its single owned visible session in O(B + S)."""
         if not self.bots:
@@ -515,13 +525,21 @@ class WorkbenchState:
         for bot_id, entry in self.bots.items():
             if entry.session_key is not None:
                 linked = self.sessions.get(entry.session_key)
-                if linked is not None and linked.key not in self.hidden_keys:
+                if (
+                    linked is not None
+                    and linked.key not in self.hidden_keys
+                    and self._is_owned_by_bot(linked, bot_id, entry.workspace)
+                ):
                     resolved[bot_id] = linked
                     continue
             unresolved.add(bot_id)
         if unresolved:
             for session in self.sessions.values():
-                if session.key not in self.hidden_keys and session.bot_id in unresolved:
+                if (
+                    session.key not in self.hidden_keys
+                    and session.bot_id in unresolved
+                    and self._is_owned_by_bot(session, session.bot_id, self.bots[session.bot_id].workspace)
+                ):
                     resolved[session.bot_id] = session
                     unresolved.discard(session.bot_id)
                     if not unresolved:
@@ -531,12 +549,17 @@ class WorkbenchState:
     def session_for_bot(self, bot_id: str) -> TuiSessionState | None:
         """Return the single primary conversation owned by ``bot_id``, if present in the workbench."""
         entry = self.bots.get(bot_id)
+        expected_ws = entry.workspace if entry is not None else None
         if entry is not None and entry.session_key is not None:
             linked = self.sessions.get(entry.session_key)
-            if linked is not None and linked.key not in self.hidden_keys:
+            if (
+                linked is not None
+                and linked.key not in self.hidden_keys
+                and self._is_owned_by_bot(linked, bot_id, expected_ws)
+            ):
                 return linked
         for session in self.sessions.values():
-            if session.key not in self.hidden_keys and session.bot_id == bot_id:
+            if session.key not in self.hidden_keys and self._is_owned_by_bot(session, bot_id, expected_ws):
                 return session
         return None
 
@@ -1011,7 +1034,7 @@ def load_workbench_prefs(workbench: WorkbenchState, path: Path = DEFAULT_WORKSPA
             norm = normalize_workspace(ws_path)
         except OSError:
             continue
-        if norm not in workbench.workspaces and not norm.is_dir():
+        if norm not in workbench.workspaces and (not norm.is_dir() or _is_managed_bot_worktree(norm)):
             continue
         raw_added = item.get("added_at")
         saved_added = (
@@ -1114,6 +1137,66 @@ def _file_size(path: Path) -> int | None:
         return path.stat().st_size
     except OSError:
         return None
+
+
+def _inspect_native_session_file(data_path: Path) -> tuple[bool, bool, bool, bool]:
+    """Return ``(is_subagent, has_parent, is_fork, has_messages)`` from one native ``data.jsonl`` in a single pass.
+
+    Subagent sessions (e.g. ``explore``, ``coding``, ``reasoning`` spawned by the ``task`` tool) carry a non-null
+    ``agent_name`` on their header line; explicit user forks carry ``is_fork: true``; older subagent files written
+    before ``agent_name`` was stamped carry a non-null ``parent_session_id`` with bare metadata.
+    """
+    has_parent = False
+    is_fork = False
+    try:
+        with data_path.open("rb") as handle:
+            first_line = handle.readline(65_536)
+            if not first_line:
+                return False, False, False, False
+            if first_line.endswith(b"\n"):
+                with contextlib.suppress(ValueError, UnicodeDecodeError):
+                    header = json.loads(first_line)
+                    if isinstance(header, dict):
+                        if header.get("agent_name") is not None:
+                            return True, True, False, False
+                        parent_val = header.get("parent_session_id")
+                        has_parent = isinstance(parent_val, str) and bool(parent_val.strip())
+                        is_fork = header.get("is_fork") is True
+            else:
+                while chunk := handle.read(8192):
+                    newline = chunk.find(b"\n")
+                    if newline >= 0:
+                        if chunk[newline + 1 :].strip():
+                            return False, False, False, True
+                        break
+                else:
+                    return False, False, False, False
+            while chunk := handle.read(8192):
+                if chunk.strip():
+                    return False, has_parent, is_fork, True
+            return False, has_parent, is_fork, False
+    except OSError:
+        return False, False, False, False
+
+
+def _is_legacy_subagent_metadata(metadata: Any) -> bool:
+    """Return whether a parent-linked session's metadata matches a legacy subagent (no interactive fields).
+
+    Explicit user forks (``is_fork=True``) and sessions without a metadata file are never hidden by this
+    heuristic; only persisted metadata written by pre-``agent_name`` subagents (which always wrote a
+    bare metadata file carrying ``parent_session_id`` and no interactive fields) match.
+    """
+    if metadata is None or getattr(metadata, "is_fork", False):
+        return False
+    return (
+        metadata.title is None
+        and metadata.model is None
+        and metadata.effort is None
+        and metadata.permission is None
+        and metadata.self_compact is None
+        and metadata.mode == MODE_GENERAL
+        and metadata.bot_id is None
+    )
 
 
 def _session_has_messages(data_path: Path) -> bool:
@@ -1290,7 +1373,47 @@ def external_session_disk_state(
     return events_stat.st_size, events_stat.st_mtime
 
 
-def _daemon_session_ids(registry_root: Path | None) -> tuple[Any, set[str]]:
+def _is_managed_bot_worktree(ws_path: Path, *, worktrees_root: Path | None = None) -> bool:
+    """Return whether ``ws_path`` sits inside a managed Bot worktrees root (never an interactive workspace)."""
+    roots = [DEFAULT_BOT_WORKTREES_DIR]
+    if worktrees_root is not None and worktrees_root not in roots:
+        roots.append(worktrees_root)
+    try:
+        resolved = ws_path.expanduser().resolve()
+    except OSError:
+        return False
+    for root in roots:
+        try:
+            root_resolved = root.expanduser().resolve()
+            if resolved != root_resolved and resolved.is_relative_to(root_resolved):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _bot_task_daemon_ids(tasks_dir: Path) -> set[str]:
+    """Collect persisted Bot worker ``daemon_session_id`` values from task ledgers (best-effort read-only)."""
+    ids: set[str] = set()
+    if not tasks_dir.is_dir():
+        return ids
+    with contextlib.suppress(OSError):
+        for ledger in tasks_dir.glob("*.json"):
+            if not ledger.is_file():
+                continue
+            with contextlib.suppress(OSError, ValueError):
+                raw = json.loads(ledger.read_text(encoding="utf-8"))
+                tasks = raw.get("tasks") if isinstance(raw, dict) else None
+                if isinstance(tasks, list):
+                    for item in tasks:
+                        if isinstance(item, dict):
+                            sid = item.get("daemon_session_id")
+                            if isinstance(sid, str) and sid.strip():
+                                ids.add(sid.strip())
+    return ids
+
+
+def _daemon_session_ids(registry_root: Path | None, bot_tasks_dir: Path | None) -> tuple[Any, set[str]]:
     from zettcode.daemon.state import Registry
 
     registry = Registry() if registry_root is None else Registry(registry_root)
@@ -1300,6 +1423,7 @@ def _daemon_session_ids(registry_root: Path | None) -> tuple[Any, set[str]]:
         daemon_ids.add(record.folder.name)
         if record.state is not None:
             daemon_ids.add(record.state.session_id)
+    daemon_ids.update(_bot_task_daemon_ids(bot_tasks_dir if bot_tasks_dir is not None else DEFAULT_BOT_TASKS_DIR))
     return registry, daemon_ids
 
 
@@ -1327,7 +1451,13 @@ def _scan_native_folder(
             continue
         meta_path = s_dir / SESSION_METADATA_FILE
         metadata = read_session_metadata(meta_path, sid) if meta_path.is_file() else None
-        if metadata is not None and metadata.daemon_parent_session_id is not None:
+        if metadata is not None and (metadata.is_daemon or metadata.daemon_parent_session_id is not None):
+            continue
+        is_subagent, has_parent, header_is_fork, has_messages = _inspect_native_session_file(data_path)
+        if is_subagent:
+            continue
+        has_parent_link = has_parent or (metadata is not None and metadata.parent_session_id is not None)
+        if has_parent_link and not header_is_fork and _is_legacy_subagent_metadata(metadata):
             continue
         if limit is not None and len(items) >= limit:
             more = idx < len(session_dirs)
@@ -1346,7 +1476,7 @@ def _scan_native_folder(
                 model=metadata.model if metadata is not None else None,
                 effort=metadata.effort if metadata is not None else None,
                 updated_at=updated_at,
-                has_messages=_session_has_messages(data_path),
+                has_messages=has_messages,
                 conversation_bytes=_file_size(data_path),
                 mode=metadata.mode if metadata is not None else MODE_GENERAL,
                 bot_id=metadata.bot_id if metadata is not None else None,
@@ -1413,16 +1543,18 @@ def discover_disk_sessions(
     *,
     store: Path = DEFAULT_STORE,
     registry_root: Path | None = None,
+    bot_tasks_dir: Path | None = None,
+    worktrees_root: Path | None = None,
     max_workspaces: int = MAX_DISCOVERED_WORKSPACES,
     max_per_workspace: int = MAX_DISCOVERED_SESSIONS_PER_WORKSPACE,
 ) -> list[DiscoveredSession]:
-    """Scan local interactive native and external sessions, skipping deleted dirs and daemons."""
+    """Scan interactive native and external sessions. The daemon and Bot data roots are independent."""
     from dataclasses import replace
 
     from zettcode.engine.storage.layout import read_workspace_owner, workspace_folders
     from zettcode.engine.storage.records import STORE_FILE
 
-    registry, daemon_ids = _daemon_session_ids(registry_root)
+    registry, daemon_ids = _daemon_session_ids(registry_root, bot_tasks_dir)
     seen_workspaces: dict[Path, list[DiscoveredSession]] = {}
     has_more_map: dict[Path, bool] = {}
 
@@ -1439,7 +1571,7 @@ def discover_disk_sessions(
                 ws_path = normalize_workspace(raw_ws)
             except OSError:
                 continue
-            if not ws_path.is_dir():
+            if not ws_path.is_dir() or _is_managed_bot_worktree(ws_path, worktrees_root=worktrees_root):
                 continue
             session_dirs = list(workspace_folders(folder))
             latest = max((_native_session_mtime(s_dir) for s_dir in session_dirs), default=_folder_mtime(folder))
@@ -1466,7 +1598,7 @@ def discover_disk_sessions(
                 ws_path = normalize_workspace(raw_ws)
             except OSError:
                 continue
-            if not ws_path.is_dir():
+            if not ws_path.is_dir() or _is_managed_bot_worktree(ws_path, worktrees_root=worktrees_root):
                 continue
             ext_dirs = list(workspace_folders(folder))
             latest = max((_ext_session_mtime(d) for d in ext_dirs), default=_folder_mtime(folder))
@@ -1495,14 +1627,16 @@ def discover_workspace_sessions(
     limit: int | None = None,
     store: Path = DEFAULT_STORE,
     registry_root: Path | None = None,
+    bot_tasks_dir: Path | None = None,
+    worktrees_root: Path | None = None,
 ) -> tuple[list[DiscoveredSession], bool]:
-    """Load additional native + external sessions for a single ``workspace`` on demand."""
+    """Load additional native + external interactive sessions for one workspace."""
     from zettcode.engine.storage.layout import read_workspace_owner, workspace_folders
 
     norm_ws = normalize_workspace(workspace)
-    if not norm_ws.is_dir():
+    if not norm_ws.is_dir() or _is_managed_bot_worktree(norm_ws, worktrees_root=worktrees_root):
         return [], False
-    registry, daemon_ids = _daemon_session_ids(registry_root)
+    registry, daemon_ids = _daemon_session_ids(registry_root, bot_tasks_dir)
     collected: list[DiscoveredSession] = []
     more = False
 

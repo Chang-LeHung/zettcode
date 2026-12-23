@@ -123,6 +123,10 @@ class SessionMetadata(BaseModel):
     parent_session_id: str | None = None
     #: A daemon's explicit broker attachment, independent of a fork or delegation parent.
     daemon_parent_session_id: str | None = None
+    #: Whether this session was created by a background daemon process (excluded from interactive workspace lists).
+    is_daemon: bool = False
+    #: Whether this session was created by an explicit user ``/fork`` (always kept in interactive workspace lists).
+    is_fork: bool = False
     #: Operating mode for this session (``"general"`` by default, ``"bot"`` for a Bot session).
     mode: str = MODE_GENERAL
     #: Optional owning Bot identity when ``mode == "bot"``.
@@ -132,6 +136,11 @@ class SessionMetadata(BaseModel):
     @classmethod
     def _optional_parent(cls, value: object) -> str | None:
         return value if isinstance(value, str) else None
+
+    @field_validator("is_daemon", "is_fork", mode="before")
+    @classmethod
+    def _optional_flag(cls, value: object) -> bool:
+        return value if isinstance(value, bool) else False
 
     @field_validator("mode", mode="before")
     @classmethod

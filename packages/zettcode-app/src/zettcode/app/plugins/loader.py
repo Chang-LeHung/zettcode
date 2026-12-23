@@ -21,6 +21,7 @@ from zettcode.plugin_api.host import HOST_LINK, HostLink
 from zettcode.plugin_api.plugin import TuiPlugin, TuiPlugins
 from zettcode.plugin_api.state import TurnSegment
 from zettcode.sdk.builtins import REQUIRED_AGENT_NAMES
+from zettcode.session_mode import MODE_GENERAL
 from zettcode.tui import RESERVED_THEMES
 
 from .groups import TuiGroups, UiSlots
@@ -114,9 +115,19 @@ def plain_commands(context: PluginContext) -> list[Command]:
                 when_busy=plain.when_busy,  # type: ignore[arg-type]  # the shell validates the word
                 subcommands=plain.subcommands,  # type: ignore[arg-type]
                 build_prompt=_prompt_builder(plain) if plain.when_busy == "prompt" else None,
+                modes=plain.modes,
             )
         )
     return adapted
+
+
+def _plain_session(context: CommandContext) -> tuple[str, str | None]:
+    """Return the (mode, bot_id) of the session a plain command runs in, as this front end knows it."""
+    host = context.host
+    session = getattr(getattr(host, "client", None), "session", None) if host is not None else None
+    mode = getattr(session, "mode", None) or MODE_GENERAL
+    bot_id = getattr(session, "bot_id", None)
+    return str(mode), (bot_id if isinstance(bot_id, str) else None)
 
 
 def _prompt_builder(plain: PlainCommand) -> Callable[[CommandContext], TurnCommandResult]:
@@ -124,7 +135,8 @@ def _prompt_builder(plain: PlainCommand) -> Callable[[CommandContext], TurnComma
 
     def build(context: CommandContext) -> TurnCommandResult:
         level = context.host.client.permission if context.host is not None else "ask"
-        result = plain.handler(PlainCommandContext(argument=context.argument, level=level))
+        mode, bot_id = _plain_session(context)
+        result = plain.handler(PlainCommandContext(argument=context.argument, level=level, mode=mode, bot_id=bot_id))
         if isinstance(result, TurnCommandResult):
             return result
         if inspect.iscoroutine(result):
@@ -140,7 +152,8 @@ def _plain_handler(plain: PlainCommand):
     async def run(context):
         host = context.host
         level = host.client.permission if host is not None else "ask"
-        result = plain.handler(PlainCommandContext(argument=context.argument, level=level))
+        mode, bot_id = _plain_session(context)
+        result = plain.handler(PlainCommandContext(argument=context.argument, level=level, mode=mode, bot_id=bot_id))
         if inspect.isawaitable(result):
             result = await result
         if isinstance(result, TurnCommandResult):

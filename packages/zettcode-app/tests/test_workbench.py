@@ -962,6 +962,43 @@ async def test_discover_excludes_daemons_and_deleted_worktrees(tmp_path: Path, m
     assert keys == {native_session_key("user-sess")}
 
 
+async def test_discover_keeps_default_bot_roots_when_daemon_registry_is_overridden(tmp_path: Path, monkeypatch):
+    from zett_agent.messages import UserMessage
+
+    from zettcode.app.agent.workbench import discover_workspace_sessions
+    from zettcode.daemon.state import Registry
+    from zettcode.sdk.bot_tasks import BotTaskStore
+
+    daemon_root = tmp_path / "daemon"
+    tasks_dir = tmp_path / "bot-tasks"
+    worktrees_root = tmp_path / "worktrees"
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(daemon_root))
+    monkeypatch.setattr("zettcode.app.agent.workbench.DEFAULT_BOT_TASKS_DIR", tasks_dir)
+    monkeypatch.setattr("zettcode.app.agent.workbench.DEFAULT_BOT_WORKTREES_DIR", worktrees_root)
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    worktree = worktrees_root / "planner" / "task-1"
+    worktree.mkdir(parents=True)
+    store = tmp_path / "sessions"
+    project_store = SessionStore(store, repo)
+    await project_store.append("interactive", "r1", UserMessage(content="hello"))
+    await project_store.append("worker", "r2", UserMessage(content="work"))
+    await SessionStore(store, worktree).append("worktree-session", "r3", UserMessage(content="worktree"))
+    ledger = BotTaskStore(tasks_dir)
+    ledger.enqueue("planner", "Task", "Do it", task_id="task-1")
+    ledger.mark_running("planner", "task-1", worktree_path=worktree, branch="work", daemon_session_id="worker")
+
+    registry_root = Registry().root
+    assert registry_root == daemon_root
+    found = discover_disk_sessions(store=store, registry_root=registry_root)
+    assert [item.session_id for item in found] == ["interactive"]
+    paged, more = discover_workspace_sessions(repo, store=store, registry_root=registry_root)
+    assert [item.session_id for item in paged] == ["interactive"]
+    assert not more
+    assert discover_workspace_sessions(worktree, store=store, registry_root=registry_root) == ([], False)
+
+
 async def test_discover_uses_effective_updated_at_and_sorts_latest_session_first(tmp_path: Path, monkeypatch):
     import os
     from time import time

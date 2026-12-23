@@ -116,6 +116,7 @@ class Slot:
     reserved_by: object | None = None
     in_use: int = 0
     catalog_stale: bool = False
+    deleting: bool = False
 
     @property
     def reserved(self) -> bool:
@@ -364,6 +365,10 @@ class Runner:
         self._harnesses: HarnessLibrary | None = None
         #: The Bot coordinator serving `/bots` and `/bots/{bot_id}/tasks`.
         self._bots: BotCoordinator | None = bot_coordinator
+        #: Background tasks spawned by broker worker message interception, drained on close.
+        self._bot_bg_tasks: set[asyncio.Task[object]] = set()
+        #: Shielded delete finalizers so caller cancellation still tidies slots, settings, and Bot links.
+        self._delete_tasks: set[asyncio.Task[object]] = set()
         #: Subscribers waiting for incoming broker messages across open slots.
         self._inbox_subscribers: set[asyncio.Queue[tuple[str, Waiting]]] = set()
         #: Per-session setting overrides recorded by PATCH /settings so they survive idle slot tidying.
@@ -741,6 +746,12 @@ class Runner:
     async def close(self) -> None:
         """Stop everything still running and close every client, which releases the session locks."""
         self._closing = True
+        if self._delete_tasks:
+            _, pending = await asyncio.wait(tuple(self._delete_tasks), timeout=5.0)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        self._delete_tasks.clear()
         extra = tuple(self._closing_slots)
         self._closing_slots.clear()
         slots, self._slot, self._aside = tuple(dict.fromkeys((*self.slots, *extra))), None, []
@@ -756,6 +767,12 @@ class Runner:
                     await ask_task
         for slot in slots:
             await slot.client.aclose()
+        if self._bot_bg_tasks:
+            _, pending = await asyncio.wait(tuple(self._bot_bg_tasks), timeout=5.0)
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+        self._bot_bg_tasks.clear()
 
     @property
     def client(self) -> Client:
@@ -820,22 +837,70 @@ class Runner:
             if owned:
                 await self.release_slot(target, token)
 
-    def commands(self) -> list[dict[str, object]]:
-        """Return every command the plugins registered for all front ends, as the endpoint lists them."""
+    def _persisted_session_mode(self, session_id: str) -> str:
+        """Read ``session_id``'s persisted operating mode without opening a slot or falling back to another slot."""
+        from zettcode.engine.storage.records import SAFE_SESSION_ID
+        from zettcode.engine.storage.store import SessionPersistenceMixin
+
+        if not SAFE_SESSION_ID.match(session_id) or ".." in session_id:
+            return MODE_GENERAL
+        persistence = getattr(getattr(getattr(self._client, "_agent", None), "runtime", None), "persistence", None)
+        if persistence is None:
+            store_root = getattr(self.settings, "store", None)
+            if store_root is None:
+                from zettcode.config import load_config
+
+                with suppress(Exception):
+                    store_root = load_config(
+                        self.settings.workspace,
+                        path=self.settings.config_path,
+                        require_models=False,
+                    ).store
+            persistence = (
+                SessionPersistenceMixin(workspace=self.settings.workspace, root=store_root, move=False)
+                if store_root is not None
+                else SessionPersistenceMixin(workspace=self.settings.workspace, move=False)
+            )
+        try:
+            return str(persistence.session_mode(session_id) or MODE_GENERAL)
+        except Exception:  # noqa: BLE001
+            return MODE_GENERAL
+
+    def commands(self, *, session_id: str | None = None) -> list[dict[str, object]]:
+        """Return every command the plugins registered for the target session's mode, as the endpoint lists them."""
+        if session_id is None:
+            target_slot = self._slot
+            if target_slot is not None:
+                mode = target_slot.client.session.mode
+            elif self._client is not None:
+                mode = self._client.session.mode
+            else:
+                mode = MODE_GENERAL
+        else:
+            target_slot = self._slot_for(session_id)
+            if target_slot is not None:
+                mode = target_slot.client.session.mode
+            else:
+                mode = self._persisted_session_mode(session_id)
         return [
             {
                 "name": command.name,
                 "summary": command.summary,
                 # Clients without the terminal's picker already know how to queue a command preset.
                 "when_busy": "queue" if command.when_busy == "prompt" else command.when_busy,
-                "subcommands": [getattr(word, "name", str(word)) for word in command.subcommands],
+                "subcommands": [
+                    getattr(word, "name", str(word))
+                    for word in command.subcommands
+                    if getattr(word, "matches_mode", lambda _m: True)(mode)
+                ],
                 "needs_more": [
                     getattr(word, "name", str(word))
                     for word in command.subcommands
-                    if getattr(word, "needs_more", False)
+                    if getattr(word, "needs_more", False) and getattr(word, "matches_mode", lambda _m: True)(mode)
                 ],
             }
             for command in self.client.plugins.plain_commands
+            if command.matches_mode(mode)
         ]
 
     async def run_command(self, name: str, argument: str, *, session_id: str | None = None) -> CommandOut:
@@ -846,6 +911,7 @@ class Runner:
 
         Raises:
             KeyError: No plugin registered that name.
+            ConfigurationError: The command is restricted to another session mode.
             SessionBusyError: The command refuses to run while a request is in flight, as the shell refuses it.
         """
         from zettcode.sdk.commands import PlainCommandContext, TextCommandResult, TurnCommandResult
@@ -857,9 +923,19 @@ class Runner:
             command = next((item for item in commands if item.name == wanted), None)
             if command is None:
                 raise KeyError(wanted)
+            session_mode = client.session.mode
+            if not command.matches_mode(session_mode):
+                allowed = "/".join(command.modes)
+                raise ConfigurationError(f"{command.name} is only available in {allowed} sessions.")
             if command.when_busy == "refuse" and slot.busy:
                 raise SessionBusyError("A run is already in progress; wait for it or cancel it")
-            context = PlainCommandContext(argument=argument, level=client.permission, host=_SessionHost(client))
+            context = PlainCommandContext(
+                argument=argument,
+                level=client.permission,
+                host=_SessionHost(client),
+                mode=session_mode,
+                bot_id=client.session.bot_id,
+            )
             result = command.handler(context)
             if inspect.isawaitable(result):
                 result = await result
@@ -1331,6 +1407,128 @@ class Runner:
                 return True
             return False
 
+    async def delete_session(self, session_id: str) -> bool:
+        """Close any idle slot holding ``session_id`` and permanently delete the session from disk."""
+        from zettcode.engine.storage.locks import LOCK_FILE
+        from zettcode.sdk.errors import SessionNotFoundError
+
+        started = False
+
+        async def _delete_locked() -> bool:
+            nonlocal started
+            async with self._switch_lock:
+                started = True
+                return await _delete()
+
+        async def _delete() -> bool:
+            if self._closing:
+                raise SessionBusyError("Server is shutting down")
+            slot = self._slot_for(session_id)
+            if slot is not None and (slot.busy or slot.in_use > 0):
+                raise SessionBusyError("Session is busy; wait for it or cancel before deleting")
+            # Check disk persistence BEFORE disturbing any live slot so a 404 never switches/clears active state.
+            persistence = getattr(getattr(getattr(self.client, "_agent", None), "runtime", None), "persistence", None)
+            if persistence is not None:
+                try:
+                    folder = persistence.session_dir(session_id)
+                except ValueError as error:
+                    raise SessionNotFoundError(str(error)) from error
+                if folder.is_symlink() or not folder.is_dir():
+                    raise SessionNotFoundError(f"Unknown session: {session_id}")
+                if not any(entry.name != LOCK_FILE for entry in folder.iterdir()):
+                    raise SessionNotFoundError(f"Unknown session: {session_id}")
+
+            async def _unbind_bot() -> None:
+                from zettcode.sdk.bot_runner import get_default_coordinator
+
+                coordinator = self._bots if self._bots is not None else get_default_coordinator()
+                try:
+                    await asyncio.to_thread(coordinator.unbind_session, self.settings.workspace, session_id)
+                except Exception as error:  # noqa: BLE001 - session is already deleted; surface unbind failure in logs
+                    logging.getLogger(__name__).warning(
+                        "runner.delete_session.unbind_bot_failed",
+                        extra={"session_id": session_id, "reason": str(error)},
+                    )
+
+            async def _cleanup_after_delete(*, close_aside: bool) -> None:
+                if close_aside and slot is not None:
+                    slot.draft = False
+                    slot.pinned = False
+                    slot.messages.clear()
+                    slot.steered.clear()
+                    if slot in self._aside:
+                        self._aside.remove(slot)
+                    self._closing_slots.add(slot)
+                    try:
+                        await slot.client.aclose()
+                    finally:
+                        self._closing_slots.discard(slot)
+                elif slot is not None and slot is self._slot:
+                    slot.draft = False
+                    slot.pinned = False
+                    slot.messages.clear()
+                    slot.steered.clear()
+                    if slot.client.session.id != session_id:
+                        self._apply_session_settings(slot, slot.client.session.id)
+                self._session_settings.pop(session_id, None)
+                await _unbind_bot()
+
+            is_aside = slot is not None and slot is not self._slot and slot in self._aside
+            if slot is not None:
+                slot.in_use += 1
+                slot.deleting = True
+
+            try:
+                try:
+                    if is_aside and slot is not None:
+                        await slot.client.sessions.delete(session_id)
+                    else:
+                        await self.client.sessions.delete(session_id)
+                except SessionNotFoundError:
+                    # Session disappeared concurrently (e.g. deleted=False); close/tidy any vanished slot,
+                    # cached settings, and stale Bot links so nothing stays pointed at a gone session.
+                    if slot is not None and slot is self._slot and slot.client.session.id == session_id:
+                        try:
+                            slot.client.sessions.new()
+                        except Exception as switch_err:  # noqa: BLE001
+                            logging.getLogger(__name__).warning(
+                                "runner.delete_session.reset_vanished_slot_failed",
+                                extra={"session_id": session_id, "reason": str(switch_err)},
+                            )
+                    await _cleanup_after_delete(close_aside=is_aside)
+                    raise
+                await _cleanup_after_delete(close_aside=is_aside)
+                return True
+            finally:
+                if slot is not None:
+                    slot.deleting = False
+                    slot.in_use = max(0, slot.in_use - 1)
+
+        # The finalizer itself owns the slot lock, even after the request awaiting it goes away.
+        delete_task = asyncio.create_task(_delete_locked())
+        self._delete_tasks.add(delete_task)
+        caller_cancelled = False
+
+        def _track_done(done: asyncio.Task[bool]) -> None:
+            self._delete_tasks.discard(done)
+            if done.cancelled():
+                return
+            exc = done.exception()
+            if exc is not None and caller_cancelled:
+                logging.getLogger(__name__).warning(
+                    "runner.delete_session.background_failed",
+                    extra={"session_id": session_id, "reason": str(exc)},
+                )
+
+        delete_task.add_done_callback(_track_done)
+        try:
+            return await asyncio.shield(delete_task)
+        except asyncio.CancelledError:
+            caller_cancelled = True
+            if not started:
+                delete_task.cancel()
+            raise
+
     async def _make_current(self, slot: Slot) -> None:
         """Look at ``slot``: what was current is put aside while it runs, and closed when it does not."""
         self._refresh_stale_catalog(slot)
@@ -1507,6 +1705,22 @@ class Runner:
         is named only when it is not ``None``: the SDK takes a missing keyword as "the configured value", and a
         keyword it was given as a value.
         """
+        from zettcode.sdk.bot_runner import use_bot_coordinator
+
+        with use_bot_coordinator(self._bots):
+            return await self._build_client(
+                model=model, effort=effort, permission=permission, harness=harness, resume=resume
+            )
+
+    async def _build_client(
+        self,
+        *,
+        model: str | None,
+        effort: str | None,
+        permission: str | None,
+        harness: bool | None,
+        resume: str | None,
+    ) -> Client | None:
         if self._factory is not None:
             return self._factory()
         from zettcode.sdk import Client
@@ -1566,9 +1780,29 @@ class Runner:
         stream rather than in its inbox. Everything else is held, and the chat answers it when its next poll asks
         for one — holding is what lets the editor draw the turn as one of its own, with the sender's name on it.
         """
+        if self._closing or slot.deleting:
+            return Receipt(False, "this session is closing", busy=True)
         coordinator = self._bots
-        if coordinator is not None and message.sender_id and coordinator.is_active_worker(message.sender_id):
-            asyncio.ensure_future(coordinator.handle_worker_message(message.sender_id, message.text))
+        if coordinator is None:
+            from zettcode.sdk.bot_runner import get_default_coordinator
+
+            coordinator = get_default_coordinator()
+        # Worker replies target the coordinator's broker endpoint; consume legacy direct replies only
+        # for workers already known in this process, without parsing ledgers to decide the sender's receipt.
+        if coordinator.is_known_active_worker(message.sender_id):
+
+            async def _handle_worker() -> None:
+                try:
+                    await coordinator.handle_worker_message(message.sender_id, message.text)
+                except Exception as error:  # noqa: BLE001 - isolate background worker completion errors
+                    logging.getLogger(__name__).warning(
+                        "server.bot_worker_message_failed",
+                        extra={"sender_id": message.sender_id, "reason": str(error)},
+                    )
+
+            task: asyncio.Task[object] = asyncio.create_task(_handle_worker())
+            self._bot_bg_tasks.add(task)
+            task.add_done_callback(self._bot_bg_tasks.discard)
             return Receipt(True, disposition="consumed")
         if getattr(slot.client.session, "locked", False):
             return Receipt(False, "this session is open read-only in another process", busy=False)
