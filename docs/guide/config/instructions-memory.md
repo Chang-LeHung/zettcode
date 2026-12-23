@@ -60,8 +60,17 @@ Once enabled, ZettCode maintains two durable memory stores outside your project 
 
 | Scope | Directory | Contents |
 | --- | --- | --- |
-| Personal | `~/memory/personal/` | Your role, workflow preferences, and general corrections. Shared across all workspaces. |
+| Personal | `~/.zettcode/memory/personal/` | Your role, workflow preferences, and general corrections. Shared across all workspaces. |
 | Project | `~/.zettcode/memory/<repo>-<digest>/` | Repository-specific decisions, off-repo context, and project feedback. Shared across worktrees of the same repo. |
+
+If you used an earlier version of ZettCode, your personal notes are still in `~/memory/personal/`. Move them once:
+
+```bash
+mkdir -p ~/.zettcode/memory
+mv ~/memory/personal ~/.zettcode/memory/personal
+```
+
+If `~/.zettcode/memory/personal` already exists — the agent has written to it since the upgrade — `mv` would put the old folder inside it. Copy the files over instead, keeping the newer one wherever both have a file of the same name, then delete `~/memory/personal`.
 
 Each directory contains a `MEMORY.md` index plus topic files it links to:
 
@@ -81,10 +90,9 @@ The agent writes or updates topic files when it learns durable facts: user corre
 Memory directories are created only when the agent has something to save. Inspect the indexes from your shell at any time:
 
 ```bash
-cat ~/memory/personal/MEMORY.md
 cat ~/.zettcode/memory/*/MEMORY.md
 ```
 
-- **Clear memory:** Delete the directory (`~/memory/personal/` or `~/.zettcode/memory/<repo>-<digest>/`). The next session starts clean.
+- **Clear memory:** Delete the directory (`~/.zettcode/memory/personal/` or `~/.zettcode/memory/<repo>-<digest>/`). The next session starts clean.
 - **Ignore temporarily:** Tell the agent in chat to ignore memory, and it treats the index as empty.
 - **Privacy:** Nothing is written inside your repository or committed to Git. Both `MEMORY.md` indexes are sent to your model endpoint on every request, so keep secrets out of memory.

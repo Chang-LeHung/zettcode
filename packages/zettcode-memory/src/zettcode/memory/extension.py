@@ -1,8 +1,9 @@
 """The two memories the model starts a request with, and the guide to background agents.
 
-Personal memory belongs to the reader and lives at ``~/memory/personal``; project memory belongs to the repository
-(every worktree shares it) and lives under ``~/.zettcode/memory``. Each has a ``MEMORY.md`` index, which is the only
-part included in a request; topic files are read on demand with the ordinary file tools.
+Both memories live under ``~/.zettcode/memory``: personal memory belongs to the reader and is the ``personal`` folder
+there; project memory belongs to the repository (every worktree shares it) and is one folder per Git root. Each has a
+``MEMORY.md`` index, which is the only part included in a request; topic files are read on demand with the ordinary
+file tools.
 """
 
 from __future__ import annotations
@@ -18,11 +19,12 @@ from zett_agent.messages import SystemMessage
 
 from zettcode.engine.harness_paths import workspace_directory_name
 
-#: The global personal memory, shared by every workspace.
-PERSONAL_MEMORY_ROOT = Path.home() / "memory" / "personal"
-
-#: Where project memories live, one folder per repository.
+#: Where the memories live: one folder per repository, and the reader's own personal folder beside them.
 PROJECT_MEMORY_ROOT = Path.home() / ".zettcode" / "memory"
+
+#: The personal folder's name inside that root. A repository's folder is always ``<name>-<digest>``, so no
+#: repository can be given this name.
+PERSONAL_MEMORY_DIR = "personal"
 
 #: The index inside a memory folder. Only this file goes into the request.
 MEMORY_INDEX = "MEMORY.md"
@@ -174,8 +176,8 @@ class MemoryExtension(AgentExtension):
     """Put both memory indexes and the rules for keeping them in the model's system messages.
 
     Args:
-        project_root: The root of project memories; ``~/.zettcode/memory`` by default.
-        personal_root: The global personal memory folder; ``~/memory/personal`` by default.
+        project_root: The root both memories live under; ``~/.zettcode/memory`` by default.
+        personal_root: The global personal memory folder; ``<project_root>/personal`` by default.
         workspace: The directory the project memory belongs to; the process working directory by default.
     """
 
@@ -191,7 +193,10 @@ class MemoryExtension(AgentExtension):
     ) -> None:
         """Keep the roots and the workspace; the folders are derived when a request needs them."""
         self.project_root = PROJECT_MEMORY_ROOT if project_root is None else Path(project_root).expanduser()
-        self.personal_root = PERSONAL_MEMORY_ROOT if personal_root is None else Path(personal_root).expanduser()
+        # The personal folder lives inside the root it is given, so a caller that moves the root moves both.
+        self.personal_root = (
+            self.project_root / PERSONAL_MEMORY_DIR if personal_root is None else Path(personal_root).expanduser()
+        )
         self.workspace = None if workspace is None else Path(workspace)
 
     def personal_directory(self) -> Path:

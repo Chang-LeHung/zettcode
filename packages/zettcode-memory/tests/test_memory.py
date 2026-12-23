@@ -45,6 +45,29 @@ def test_the_two_scopes_have_their_own_folders(tmp_path: Path):
     assert extension.personal_directory() != extension.project_directory()
 
 
+def test_both_memories_default_to_folders_under_the_zettcode_home():
+    extension = MemoryExtension(workspace=Path.cwd())
+
+    assert extension.personal_directory() == Path.home() / ".zettcode" / "memory" / "personal"
+    assert extension.project_directory().parent == Path.home() / ".zettcode" / "memory"
+
+
+def test_the_personal_folder_follows_a_given_project_root(tmp_path: Path):
+    extension = MemoryExtension(project_root=tmp_path / "memories", workspace=tmp_path)
+
+    assert extension.personal_directory() == tmp_path / "memories" / "personal"
+
+
+def test_a_repository_named_personal_cannot_take_the_personal_folder(tmp_path: Path):
+    repository = tmp_path / "personal"
+    (repository / ".git").mkdir(parents=True)
+
+    folder = project_memory_directory(tmp_path / "projects", repository)
+
+    assert folder != tmp_path / "projects" / "personal"
+    assert folder.parent == tmp_path / "projects"
+
+
 def test_a_worktree_and_its_repository_share_the_project_memory(tmp_path: Path):
     repository = tmp_path / "repo"
     (repository / ".git").mkdir(parents=True)

@@ -60,8 +60,17 @@ enable = ["memory"]
 
 | 范围 | 目录 | 内容 |
 | --- | --- | --- |
-| 个人 | `~/memory/personal/` | 你的角色、工作偏好与通用纠正。所有工作区共享。 |
+| 个人 | `~/.zettcode/memory/personal/` | 你的角色、工作偏好与通用纠正。所有工作区共享。 |
 | 项目 | `~/.zettcode/memory/<repo>-<digest>/` | 仓库外决策、代码和 Git 未体现的上下文与项目反馈。同一仓库的多个 worktree 共享。 |
+
+如果你用的是更早版本的 ZettCode，个人笔记仍在 `~/memory/personal/`。迁移一次即可：
+
+```bash
+mkdir -p ~/.zettcode/memory
+mv ~/memory/personal ~/.zettcode/memory/personal
+```
+
+如果 `~/.zettcode/memory/personal` 已经存在（升级后 agent 已经往里面写过），`mv` 会把旧目录套进它里面。这时改为把文件复制过去，同名文件保留较新的那份，然后删除 `~/memory/personal`。
 
 每个目录包含一份 `MEMORY.md` 索引以及索引指向的主题文件：
 
@@ -81,10 +90,9 @@ enable = ["memory"]
 在有内容需要保存之前，记忆目录可能尚未创建。随时可在终端中查看索引：
 
 ```bash
-cat ~/memory/personal/MEMORY.md
 cat ~/.zettcode/memory/*/MEMORY.md
 ```
 
-- **清除记忆：** 直接删除对应目录（`~/memory/personal/` 或 `~/.zettcode/memory/<repo>-<digest>/`），下次会话即重新开始积累。
+- **清除记忆：** 直接删除对应目录（`~/.zettcode/memory/personal/` 或 `~/.zettcode/memory/<repo>-<digest>/`），下次会话即重新开始积累。
 - **临时忽略：** 在对话中要求代理忽略记忆，它会将索引视为空。
 - **隐私说明：** 记忆绝不会写入项目仓库或提交到 Git。但两份 `MEMORY.md` 索引每次请求都会发送给模型接口，切勿在其中存放密钥。
