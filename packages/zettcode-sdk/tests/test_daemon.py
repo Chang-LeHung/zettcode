@@ -185,6 +185,8 @@ async def test_live_title_keeps_the_active_turn_and_updates_record_storage_and_r
         worker = asyncio.create_task(daemon.serve())
         try:
             await eventually(lambda: roster.owner_of(session_id) is not None)
+            # Visible in the roster is not yet ready: a daemon answers "still starting" until its record says otherwise.
+            await eventually(lambda: Record(daemon.record.folder).state.status != "starting")
             assert daemon.take(replace(message("first prompt"), direct=True)).accepted
             await asyncio.wait_for(entered.wait(), 2)
             before = Record(daemon.record.folder).state
