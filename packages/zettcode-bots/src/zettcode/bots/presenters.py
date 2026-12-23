@@ -25,6 +25,7 @@ from zettcode.tui import (
     Style,
     TextLine,
     Theme,
+    current_icons,
 )
 from zettcode.tui.render import blend, display_width, layout_rich_lines, truncate, wrap_words
 
@@ -71,17 +72,18 @@ def _parse_json_payload(raw: str) -> dict[str, Any] | None:
 
 
 def _status_badge(status: str, theme: Theme) -> tuple[str, str]:
+    icons = current_icons()
     norm = status.lower()
     if norm == "running":
-        return "⚡ running", theme.accent_bright
+        return f"{icons.task_running} running", theme.accent_bright
     if norm == "pending":
-        return "◷ pending", theme.warning
+        return f"{icons.task_pending} pending", theme.warning
     if norm == "completed":
-        return "✓ done", theme.addition
+        return f"{icons.task_completed} done", theme.addition
     if norm == "failed":
-        return "✗ failed", theme.error
+        return f"{icons.task_failed} failed", theme.error
     if norm == "cancelled":
-        return "⊘ cancel", theme.muted
+        return f"{icons.task_cancelled} cancel", theme.muted
     return norm or "-", theme.subtle
 
 
@@ -203,6 +205,7 @@ class BotToolsPresenter(Presenter[ToolEntry]):
                 payload.get("counts") if isinstance(payload, dict) and isinstance(payload.get("counts"), dict) else None
             )
             if counts is not None and not is_failed:
+                icons = current_icons()
                 run_n = int(counts.get("running", 0))
                 pend_n = int(counts.get("pending", 0))
                 done_n = int(counts.get("completed", 0))
@@ -210,22 +213,31 @@ class BotToolsPresenter(Presenter[ToolEntry]):
                 cancel_n = int(counts.get("cancelled", 0))
                 extras.append(Span("  ", Style()))
                 extras.append(
-                    Span(f"⚡{run_n}", Style(foreground=theme.accent_bright if run_n else theme.muted, bold=run_n > 0))
+                    Span(
+                        f"{icons.task_running}{run_n}",
+                        Style(foreground=theme.accent_bright if run_n else theme.muted, bold=run_n > 0),
+                    )
                 )
                 extras.append(Span(" ", Style()))
                 extras.append(
-                    Span(f"◷{pend_n}", Style(foreground=theme.warning if pend_n else theme.muted, bold=pend_n > 0))
+                    Span(
+                        f"{icons.task_pending}{pend_n}",
+                        Style(foreground=theme.warning if pend_n else theme.muted, bold=pend_n > 0),
+                    )
                 )
                 extras.append(Span(" ", Style()))
                 extras.append(
-                    Span(f"✓{done_n}", Style(foreground=theme.addition if done_n else theme.muted, bold=done_n > 0))
+                    Span(
+                        f"{icons.task_completed}{done_n}",
+                        Style(foreground=theme.addition if done_n else theme.muted, bold=done_n > 0),
+                    )
                 )
                 if fail_n:
                     extras.append(Span(" ", Style()))
-                    extras.append(Span(f"✗{fail_n}", Style(foreground=theme.error, bold=True)))
+                    extras.append(Span(f"{icons.task_failed}{fail_n}", Style(foreground=theme.error, bold=True)))
                 if cancel_n:
                     extras.append(Span(" ", Style()))
-                    extras.append(Span(f"⊘{cancel_n}", Style(foreground=theme.muted, bold=False)))
+                    extras.append(Span(f"{icons.task_cancelled}{cancel_n}", Style(foreground=theme.muted, bold=False)))
             return "Bot Tasks", bot_id, extras
 
         if tool_name == BOT_DISPATCH_TASK_TOOL:

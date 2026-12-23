@@ -6,6 +6,7 @@ import asyncio
 from collections.abc import Callable
 from time import monotonic
 
+from ..icons import NERD_ICONS, IconSet, use_icons
 from ..render import Canvas, Style
 from .events import AnyEvent, FocusEvent, MouseAction, MouseEvent, ResizeEvent
 from .focus import FocusManager, walk
@@ -47,6 +48,7 @@ class TuiApp(Host):
         commands: CommandRegistry | None = None,
         on_copy: Callable[[str], None] | None = None,
         reduced_motion: bool = False,
+        icons: IconSet | None = None,
     ) -> None:
         """Build an app around ``root`` at the given size, theme, and frame budget.
 
@@ -73,6 +75,7 @@ class TuiApp(Host):
         self.width = max(1, width)
         self.height = max(1, height)
         self._theme = theme or DARK
+        self._icons = icons or NERD_ICONS
         self.title = title
         self.auto_theme = auto_theme
         self.clock = clock
@@ -128,6 +131,20 @@ class TuiApp(Host):
         if value == self._theme:
             return
         self._theme = value
+        self.refreshed = True
+        self.scheduler.request_repaint()
+
+    @property
+    def icons(self) -> IconSet:
+        """Return the icon set every widget and presenter reads while painting."""
+        return self._icons
+
+    @icons.setter
+    def icons(self, value: IconSet) -> None:
+        """Adopt a new icon set, forcing the next frame to repaint from scratch."""
+        if value == self._icons:
+            return
+        self._icons = value
         self.refreshed = True
         self.scheduler.request_repaint()
 
@@ -414,8 +431,11 @@ class TuiApp(Host):
         """Assign rectangles for every screen at the current size."""
         self._ensure_mounted()
         rect = Rect(0, 0, self.width, self.height)
-        for screen in self.screens:
-            screen.widget.layout(rect)
+        # Measuring is where a widget asks a presenter for its rows, so the icon set has to be the app's here as
+        # much as it is while painting: a row built during layout and cached would otherwise keep the default.
+        with use_icons(self._icons):
+            for screen in self.screens:
+                screen.widget.layout(rect)
         self._layout_dirty = False
 
     def render(self) -> Canvas:
@@ -432,8 +452,9 @@ class TuiApp(Host):
         canvas = Canvas(self.width, self.height)
         if self.theme.background is not None:
             canvas.fill(0, 0, self.width, self.height, Style(background=self.theme.background))
-        for screen in self.screens:
-            screen.widget.render(canvas)
+        with use_icons(self._icons):
+            for screen in self.screens:
+                screen.widget.render(canvas)
         self._frame = canvas
         self._paint_selection(canvas)
         return canvas
@@ -466,10 +487,11 @@ class TuiApp(Host):
             whatever the first one said: each reacts to the clock whether or not another did.
         """
         changed = False
-        for screen in list(self.screens):
-            for widget in walk(screen.widget):
-                if widget.on_tick() is not False:
-                    changed = True
+        with use_icons(self._icons):
+            for screen in list(self.screens):
+                for widget in walk(screen.widget):
+                    if widget.on_tick() is not False:
+                        changed = True
         return changed
 
     # -- input --------------------------------------------------------------
@@ -483,6 +505,12 @@ class TuiApp(Host):
         Returns:
             Whether some widget or binding consumed the event.
         """
+        # A handler may measure or rebuild rows (a click hit-tests the transcript), so it reads the app's icons too.
+        with use_icons(self._icons):
+            return self._dispatch(event)
+
+    def _dispatch(self, event: AnyEvent) -> bool:
+        """Route one event to the widgets, with the app's icon set already bound."""
         if self._layout_dirty:
             self.layout()
         for listener in self._listeners:

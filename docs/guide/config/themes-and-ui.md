@@ -24,6 +24,15 @@ Sixteen named palettes ship with ZettCode:
 theme = "nord"
 ```
 
+### Sidebar and Bot panel icons {#icons}
+
+The workspace sidebar and Bot panels use Nerd Font icons (VS Code Codicons + Octicons, matching the `git-status` plugin) by default. If your terminal font does not include Nerd Font glyphs, switch to the 1-cell Unicode fallback under `[ui]` in `~/.zettcode/config.toml`:
+
+```toml
+[ui]
+icons = "unicode"   # "nerd" (default) or "unicode"
+```
+
 ### Custom palettes {#custom-palettes}
 
 Create `~/.zettcode/themes/<name>.toml` (using letters, digits, `.`, `_`, or `-`) to add a palette to `/theme` without restarting. Include an optional `description` shown in the menu:

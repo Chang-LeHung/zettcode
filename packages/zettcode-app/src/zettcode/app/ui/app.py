@@ -45,6 +45,7 @@ from zettcode.tui import (
     Theme,
     TuiApp,
     VBox,
+    icons_named,
     walk,
 )
 from zettcode.tui.clipboard import copy_route
@@ -438,6 +439,7 @@ class ZettCodeApp(
         self.app = terminal = TerminalApp(
             self.root,
             theme=theme,
+            icons=icons_named(agent.icons),
             reduced_motion=agent.reduced_motion,
             auto_theme=auto_theme,
             on_copy=self._copied,
@@ -905,6 +907,7 @@ class ZettCodeApp(
             tui.copy_flash = self._panel_copy_flash
         tui.title = self._terminal_title
         tui.reduced_motion = placeholder.reduced_motion
+        tui.icons = placeholder.icons
         tui.auto_theme = placeholder.auto_theme
         if not placeholder.auto_theme:
             tui.theme = placeholder.theme

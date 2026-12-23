@@ -224,6 +224,7 @@ class BotEditorPage(Widget):
         if self.rect.empty:
             return
         theme = self.theme
+        icons = self.icons
         x, y, w, h = self.rect.x, self.rect.y, self.rect.width, self.rect.height
         canvas.fill(x, y, w, h, Style(background=theme.surface))
         title = f"Edit Bot: {self._existing.name}" if self._existing is not None else "New Bot"
@@ -232,7 +233,7 @@ class BotEditorPage(Widget):
             x + 1,
             y,
             (
-                Span("◈ ", Style(foreground=theme.tools.subagent, background=theme.surface_alt, bold=True)),
+                Span(f"{icons.bot} ", Style(foreground=theme.tools.subagent, background=theme.surface_alt, bold=True)),
                 Span(
                     truncate(title, max(1, w - 4), ellipsis=ELLIPSIS),
                     Style(foreground=theme.text, background=theme.surface_alt, bold=True),
@@ -275,7 +276,7 @@ class BotEditorPage(Widget):
                 val_w = max(1, row_rect.width - 14)
                 if self._is_custom_role:
                     prefix_budget = 11 if val_w > 16 else max(4, val_w // 2 - 1)
-                    val = "◀ Custom ▶" if prefix_budget >= 10 else "◀C▶"
+                    val = "‹ Custom ›" if prefix_budget >= 10 else "‹C›"
                     canvas.draw_text(
                         row_rect.x + 14,
                         row_rect.y,
@@ -284,7 +285,8 @@ class BotEditorPage(Widget):
                         max_width=prefix_budget,
                     )
                 else:
-                    val = f"◀ {role.title} ({role.name}) ▶"
+                    role_icon = icons.role_icon(role.name)
+                    val = f"‹ {role_icon} {role.title} ({role.name}) ›"
                     val_spans: list[Span] = [
                         Span(
                             truncate(val, val_w, ellipsis=ELLIPSIS),
@@ -305,7 +307,7 @@ class BotEditorPage(Widget):
             elif row_id == 3:
                 perm = _PERMISSIONS[self._perm_idx]
                 perm_fg = _permission_color(theme, perm)
-                val = f"◀ {perm} ▶"
+                val = f"‹ {perm} ›"
                 val_bg = theme.selection if active else blend(theme.surface_alt, perm_fg, 0.14)
                 val_style = Style(
                     foreground=perm_fg,
@@ -348,7 +350,7 @@ class BotEditorPage(Widget):
             theme,
             (
                 ("Tab/↑↓", "field", None),
-                ("◀▶", "cycle", None),
+                ("‹›", "cycle", None),
                 ("Enter", "save", "accent"),
                 ("Shift+Enter", "newline", None),
                 ("Esc", "cancel", None),

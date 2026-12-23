@@ -169,13 +169,25 @@ def test_sidebar_renders_mixed_harnesses_and_collapsed_rollup(tmp_path: Path):
 
     # Both workspaces are equally (very) active; alpha (primary, added first at 0.0) vs beta, same score -> by
     # added_at then latest activity. Live status only shows as a rollup, never as an ordering input.
-    assert "◫ Workspaces" in text and "1!" in text and "1⚡" in text
-    assert "▸ ▣ beta" in text
-    assert "▾ ▣ alpha" in text and "☆" not in text
+    from zettcode.tui import NERD_ICONS, UNICODE_ICONS
+
+    assert f"{NERD_ICONS.workspaces} Workspaces" in text
+    assert f"1{NERD_ICONS.attention}" in text and f"1{NERD_ICONS.working}" in text
+    assert f"{NERD_ICONS.chevron_right} {NERD_ICONS.folder} beta" in text
+    assert f"{NERD_ICONS.chevron_down} {NERD_ICONS.folder_open} alpha" in text and "☆" not in text
     assert "Fix parser" in text
     assert "cx" in text and "[cx]" not in text
     assert "+ Add workspace" in text
     assert "c fold" in text and "p pin" in text and "Shift+Tab" in text
+
+    # Switching the app to the Unicode fallback swaps every sidebar glyph cleanly without rebuilding the widget.
+    harness.app.icons = UNICODE_ICONS
+    uni_text = harness.render().text
+    assert f"{UNICODE_ICONS.workspaces} Workspaces" in uni_text
+    assert f"{UNICODE_ICONS.chevron_right} {UNICODE_ICONS.folder} beta" in uni_text
+    assert f"{UNICODE_ICONS.chevron_down} {UNICODE_ICONS.folder_open} alpha" in uni_text
+    harness.app.icons = NERD_ICONS
+    harness.render()
     sidebar.on_blur()
     unfocused = harness.render().text
     assert "Shift+Tab focus" in unfocused and "Ctrl+X menu" in unfocused
@@ -3294,10 +3306,12 @@ def test_pinned_active_session_shows_active_arrow_and_one_pin_icon(tmp_path: Pat
         on_add_workspace=lambda: None,
         on_leave=lambda: None,
     )
+    from zettcode.tui import NERD_ICONS
+
     text = Harness(sidebar, width=40, height=10).render().text
     row = next(line for line in text.splitlines() if "Pinned active" in line)
 
-    assert "▸" in row and row.count("★") == 1
+    assert NERD_ICONS.session_active in row and row.count(NERD_ICONS.pinned) == 1
 
 
 def test_sidebar_scrollbar_hit_test_reduced_motion_glyph_header_rollup_and_selection_contrast(tmp_path: Path):
@@ -3339,8 +3353,10 @@ def test_sidebar_scrollbar_hit_test_reduced_motion_glyph_header_rollup_and_selec
     h.focus(sidebar)
     snap = h.render()
 
-    # Wide reduced-motion ⚡ glyph keeps the title cleanly truncated without colliding with the cx badge.
-    work_line = next(line for line in snap.lines[1:] if "⚡" in line)
+    # Reduced-motion working glyph keeps the title cleanly truncated without colliding with the cx badge.
+    from zettcode.tui import NERD_ICONS
+
+    work_line = next(line for line in snap.lines[1:] if NERD_ICONS.working in line)
     assert "…" in work_line and "cx" in work_line
 
     # Clicking the scrollbar strip scrolls the viewport instead of activating the adjacent row,
@@ -3395,7 +3411,7 @@ def test_sidebar_scrollbar_hit_test_reduced_motion_glyph_header_rollup_and_selec
     h.dispatch(KeyEvent(key="down"))
     sel_frame = h.render()
     sel_y = next(i for i, line in enumerate(sel_frame.lines) if "Idle 1" in line)
-    glyph_span = next(span for span in sel_frame.styled[sel_y] if "○" in span.text)
+    glyph_span = next(span for span in sel_frame.styled[sel_y] if NERD_ICONS.session in span.text)
     age_span = next(span for span in sel_frame.styled[sel_y] if "2d" in span.text)
     assert contrast(glyph_span.style.foreground, DARK.selection) >= 4.5
     assert contrast(age_span.style.foreground, DARK.selection) >= 4.5
@@ -3405,7 +3421,12 @@ def test_sidebar_scrollbar_hit_test_reduced_motion_glyph_header_rollup_and_selec
     wb.sessions["s2"].unread = True
     h.resize(22, 10)
     narrow_header = h.render().lines[0]
-    assert "WS" in narrow_header and "1!" in narrow_header and "1⚡" in narrow_header and "1●" in narrow_header
+    assert (
+        "WS" in narrow_header
+        and f"1{NERD_ICONS.attention}" in narrow_header
+        and f"1{NERD_ICONS.working}" in narrow_header
+        and f"1{NERD_ICONS.session_unread}" in narrow_header
+    )
 
 
 async def test_drop_ask_closes_a_primary_ask_screen_even_under_a_toast():

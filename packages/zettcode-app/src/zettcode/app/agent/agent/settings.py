@@ -10,6 +10,7 @@ from collections.abc import Mapping
 from dataclasses import replace
 from pathlib import Path
 
+from zettcode.config import DEFAULT_ICONS
 from zettcode.config_edit import (
     ConfigEditError,
     set_pet,
@@ -29,6 +30,15 @@ class AppearanceMixin(SettingsMixin):
     def reduced_motion(self) -> bool:
         """Return whether decorative animation is disabled."""
         return self.runtime.config.reduced_motion
+
+    @property
+    def icons(self) -> str:
+        """Return the configured icon set name (``"nerd"`` or ``"unicode"``).
+
+        Only read: the set is chosen by editing ``[ui] icons`` in the config file, so a terminal whose font has no
+        Nerd Font glyphs can be switched to the Unicode fallback without a command of its own.
+        """
+        return str(getattr(self.runtime.config, "icons", DEFAULT_ICONS))
 
     def remember_theme(self, name: str) -> Path:
         """Write ``[ui] theme = name`` into the config file, so the next start opens in that palette.

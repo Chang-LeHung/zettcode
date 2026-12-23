@@ -130,7 +130,11 @@ SESSIONS_KEYS = frozenset({"enabled", "trusted_foreground_harnesses"})
 DEFAULT_TRUSTED_FOREGROUND_HARNESSES = ("agy",)
 
 #: Keys the ``[ui]`` table may set.
-UI_KEYS = frozenset({"theme", "pet", "pet_position"})
+UI_KEYS = frozenset({"theme", "pet", "pet_position", "icons"})
+
+#: Icon vocabularies accepted by ``[ui] icons``.
+ICON_SETS = frozenset({"nerd", "unicode"})
+DEFAULT_ICONS = "nerd"
 
 #: The statusline parts that are hidden by default and made visible by choice.
 OFF_BY_DEFAULT: frozenset[str] = frozenset({"pet", "turn-calls", "turn-tools"})
@@ -553,6 +557,7 @@ class ZettCodeConfig:
     themes_dir: Path = DEFAULT_THEMES_DIR
     pet: str | None = None
     pet_position: tuple[float, float] | None = None
+    icons: str = DEFAULT_ICONS
     reasoning_effort: ReasoningEffort = ReasoningEffort.MEDIUM
     shell_approval: ShellApprovalMode = ShellApprovalMode.REVIEW
     reduced_motion: bool = False
@@ -1064,6 +1069,19 @@ def _read_theme_name(raw: object, source: Path) -> str | None:
     return _read_word(raw, "ui.theme", "a palette name", source)
 
 
+def _read_icons(raw: object, source: Path) -> str:
+    """Return the icon set name ``[ui] icons`` asks for (``"nerd"`` or ``"unicode"``)."""
+    if raw is None:
+        return DEFAULT_ICONS
+    word = _read_word(raw, "ui.icons", "'nerd' or 'unicode'", source)
+    assert word is not None
+    cleaned = word.lower()
+    if cleaned not in ICON_SETS:
+        choices = " or ".join(f"'{name}'" for name in sorted(ICON_SETS))
+        raise ValueError(f"Config key 'ui.icons' in {source} must be {choices}, not {raw!r}")
+    return cleaned
+
+
 def _read_word(raw: object, key: str, what: str, source: Path) -> str | None:
     """Return a name the reader typed into the config, rejecting what could not be typed after its command."""
     if raw is None:
@@ -1164,6 +1182,7 @@ def load_config(
         theme=_read_theme_name(ui.get("theme"), source),
         pet=_read_word(ui.get("pet"), "ui.pet", "a pet name", source),
         pet_position=_read_pet_position(ui.get("pet_position"), source),
+        icons=_read_icons(ui.get("icons"), source),
         reduced_motion=reduced_motion_default,
         transcript_max_entries=_typed(
             transcript.get("max_entries", DEFAULT_TRANSCRIPT_MAX_ENTRIES),

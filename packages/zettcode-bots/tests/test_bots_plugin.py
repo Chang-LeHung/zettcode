@@ -824,14 +824,28 @@ def test_bot_tools_presenter_renders_table_and_cards_and_registers_via_plugin():
         duration=0.12,
     )
     assert presenter.handle(list_entry, lambda _e: None) is presenter  # type: ignore[arg-type,return-value]
+    from zettcode.tui import NERD_ICONS, UNICODE_ICONS, use_icons
+
     rendered_list = "\n".join(line.text for line in presenter.lines(list_entry, 88, DARK, 0))
     assert "Bot Tasks planner" in rendered_list
     assert (
         "ID" in rendered_list and "STATUS" in rendered_list and "TITLE" in rendered_list and "BRANCH" in rendered_list
     )
-    assert "t-001" in rendered_list and "⚡ running" in rendered_list and "Add pagination" in rendered_list
-    assert "t-002" in rendered_list and "◷ pending" in rendered_list and "t-001" in rendered_list
-    assert "t-000" in rendered_list and "✓ done" in rendered_list
+    assert (
+        "t-001" in rendered_list
+        and f"{NERD_ICONS.task_running} running" in rendered_list
+        and "Add pagination" in rendered_list
+    )
+    assert (
+        "t-002" in rendered_list and f"{NERD_ICONS.task_pending} pending" in rendered_list and "t-001" in rendered_list
+    )
+    assert "t-000" in rendered_list and f"{NERD_ICONS.task_completed} done" in rendered_list
+
+    with use_icons(UNICODE_ICONS):
+        uni_list = "\n".join(line.text for line in presenter.lines(list_entry, 88, DARK, 0))
+    assert f"{UNICODE_ICONS.task_running} running" in uni_list
+    assert f"{UNICODE_ICONS.task_pending} pending" in uni_list
+    assert f"{UNICODE_ICONS.task_completed} done" in uni_list
 
     dispatch_entry = ToolEntry(
         id=2,
@@ -925,9 +939,11 @@ async def test_round7_bot_command_extension_point_and_separate_status_sections(t
         text=json.dumps({"task_id": "t1", "title": "Done job", "status": "completed", "summary": "All green"}),
         status=EntryStatus.COMPLETED,
     )
+    from zettcode.tui import NERD_ICONS
+
     rendered_cancel = "\n".join(line.text for line in presenter.lines(already_done_entry, 80, DARK, 0))
     assert "completed" in rendered_cancel
-    assert "⊘ cancelled" not in rendered_cancel
+    assert f"{NERD_ICONS.task_cancelled} cancel" not in rendered_cancel
 
     # 3. Mode-scoped Bot command plugin extension point (`register_bot_command` + `Subcommand.modes`).
     config = ZettCodeConfig(
@@ -1123,3 +1139,58 @@ async def test_round9_detail_async_custom_store_and_cancel_worktree_warning(tmp_
     assert "Warning:" in rendered_warn and "worktree" in rendered_warn
 
     await coord.aclose()
+
+
+async def test_bot_tasks_panel_and_editor_respect_nerd_and_unicode_icon_sets(tmp_path: Path):
+    """BotTasksWidget and BotEditorPage paint role-specific Nerd icons and switch cleanly to Unicode fallback."""
+    from zettcode.bots.editor import BotEditorPage
+    from zettcode.tui import NERD_ICONS, UNICODE_ICONS
+
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    coordinator, _stopped, _wakeups = _make_coordinator(tmp_path)
+    bot = coordinator.create_bot("Audit Bot", repo, bot_id="audit", role="reviewer", max_concurrency=4)
+    await coordinator.submit_task(bot.bot_id, "Audit auth", "Check auth", task_id="t1", branch="bot/audit/auth")
+
+    ctx = RightPanelContext(
+        session_id="sess-audit",
+        mode=MODE_BOT,
+        bot_id=bot.bot_id,
+        workspace=repo,
+        open_modal=lambda _w: None,
+        notify=lambda _m: None,
+        request_refresh=lambda: None,
+        close_modal=lambda: None,
+    )
+    widget = BotTasksPanel(coordinator_provider=lambda: coordinator).build(ctx)
+    assert isinstance(widget, BotTasksWidget)
+    harness = Harness(widget, width=38, height=18)
+    assert await _eventually(lambda: "Audit auth" in harness.text())
+
+    nerd_frame = harness.text()
+    assert f"{NERD_ICONS.task_running} 1/4" in nerd_frame
+    assert f"{NERD_ICONS.bot_reviewer} reviewer" in nerd_frame
+    assert f"{NERD_ICONS.folder} repo" in nerd_frame
+    assert f"{NERD_ICONS.branch} auth" in nerd_frame
+    assert f"{NERD_ICONS.chevron_down} RUNNING (1/4)" in nerd_frame
+
+    harness.app.icons = UNICODE_ICONS
+    uni_frame = harness.text()
+    assert f"{UNICODE_ICONS.task_running} 1/4" in uni_frame
+    assert f"{UNICODE_ICONS.bot_reviewer} reviewer" in uni_frame
+    assert f"{UNICODE_ICONS.folder} repo" in uni_frame
+    assert f"{UNICODE_ICONS.branch} auth" in uni_frame
+    assert f"{UNICODE_ICONS.chevron_down} RUNNING (1/4)" in uni_frame
+
+    editor = BotEditorPage(default_workspace=repo, existing=bot, on_submit=lambda _d: None, on_cancel=lambda: None)
+    ed_harness = Harness(editor, width=72, height=16)
+    ed_nerd = ed_harness.text()
+    assert f"{NERD_ICONS.bot} Edit Bot: Audit Bot" in ed_nerd
+    assert f"{NERD_ICONS.bot_reviewer} Code Reviewer (reviewer)" in ed_nerd
+
+    ed_harness.app.icons = UNICODE_ICONS
+    ed_uni = ed_harness.text()
+    assert f"{UNICODE_ICONS.bot} Edit Bot: Audit Bot" in ed_uni
+    assert f"{UNICODE_ICONS.bot_reviewer} Code Reviewer (reviewer)" in ed_uni
+
+    await coordinator.aclose()

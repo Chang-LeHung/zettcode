@@ -25,6 +25,7 @@ from zettcode.tui import (
     Canvas,
     Constraints,
     Host,
+    IconSet,
     KeyEvent,
     MouseAction,
     MouseEvent,
@@ -34,6 +35,7 @@ from zettcode.tui import (
     TextEvent,
     Theme,
     Widget,
+    current_icons,
     event_key,
 )
 from zettcode.tui.render import blend, display_width, truncate, wrap_words
@@ -227,7 +229,7 @@ class BotTaskDetailWidget(Widget):
         self._loading = False
         self._load_error = None
         self._overview_lines = self._build_overview_lines(task, daemon_status=transcript.daemon_status)
-        self._message_lines = self._build_message_lines(task, transcript)
+        self._message_lines = self._build_message_lines(task, transcript, icons=self.icons)
         self._log_lines = self._build_log_lines(task, transcript)
 
     def _load_transcript_sync(self, *, reload_task: bool = False) -> tuple[BotTask, WorkerTranscript]:
@@ -392,8 +394,11 @@ class BotTaskDetailWidget(Widget):
         return lines
 
     @staticmethod
-    def _build_message_lines(task: BotTask, transcript: WorkerTranscript) -> list[_DetailLine]:
+    def _build_message_lines(
+        task: BotTask, transcript: WorkerTranscript, *, icons: IconSet | None = None
+    ) -> list[_DetailLine]:
         """Format live worktree daemon conversation messages & tool calls for the Worker Messages tab."""
+        active_icons = icons if icons is not None else current_icons()
         lines: list[_DetailLine] = []
         if task.daemon_session_id:
             status_text = transcript.daemon_status or ("exited" if task.is_terminal else "starting")
@@ -426,10 +431,10 @@ class BotTaskDetailWidget(Widget):
                         for wrapped in wrap_words(raw, 76) or [""]:
                             lines.append(_DetailLine("body", value=wrapped, tone="text"))
                 for call in msg.tool_calls:
-                    lines.append(_DetailLine("body", value=f"⚡ {call}", tone="warning"))
+                    lines.append(_DetailLine("body", value=f"{active_icons.task_running} {call}", tone="warning"))
             elif msg.role == "tool":
                 tone = "error" if msg.is_error else "addition"
-                icon = "✗" if msg.is_error else "✓"
+                icon = active_icons.task_failed if msg.is_error else active_icons.task_completed
                 lines.append(_DetailLine("heading", f"{icon} {msg.tool_name or 'tool'}", tone=tone))
                 excerpt_lines = msg.text.splitlines()[:8]
                 for raw in excerpt_lines:
@@ -472,6 +477,7 @@ class BotTaskDetailWidget(Widget):
         if self.rect.empty:
             return
         theme = self.theme
+        icons = self.icons
         x, y, w, h = self.rect.x, self.rect.y, self.rect.width, self.rect.height
         canvas.fill(x, y, w, h, Style(background=theme.surface))
         canvas.fill(x, y, w, 1, Style(background=theme.surface_alt))
@@ -480,7 +486,7 @@ class BotTaskDetailWidget(Widget):
         status_pill = f" {self._task.status.upper()} "
         status_bg = blend(theme.surface_alt, status_fg, 0.22)
         header_spans = (
-            Span(" ◈ ", Style(foreground=theme.tools.subagent, background=theme.surface_alt, bold=True)),
+            Span(f" {icons.panel} ", Style(foreground=theme.tools.subagent, background=theme.surface_alt, bold=True)),
             Span(
                 truncate(f"Task {self._task.task_id}", max(1, w - display_width(status_pill) - 5), ellipsis=ELLIPSIS),
                 Style(foreground=theme.text, background=theme.surface_alt, bold=True),
@@ -1006,13 +1012,17 @@ class BotTasksWidget(Widget):
 
     def _paint_summary(self, canvas: Canvas, x: int, y: int, w: int, counts: BotTaskCounts, max_conc: int) -> None:
         theme = self.theme
+        icons = self.icons
         bg = theme.surface
         canvas.fill(x, y, w, 1, Style(background=bg))
         pad = Style(background=bg)
+        gap = " " if w >= 28 else ""
         spans: list[Span] = [Span(" ", pad)]
 
         run_fg = theme.accent_bright if counts.running > 0 else theme.muted
-        spans.append(Span("⚡", Style(foreground=run_fg, background=bg, bold=counts.running > 0)))
+        spans.append(
+            Span(f"{icons.task_running}{gap}", Style(foreground=run_fg, background=bg, bold=counts.running > 0))
+        )
         spans.append(
             Span(
                 f"{counts.running}/{max_conc}",
@@ -1022,20 +1032,30 @@ class BotTasksWidget(Widget):
 
         pend_fg = theme.warning if counts.pending > 0 else theme.muted
         spans.append(Span("  ", pad))
-        spans.append(Span("◷", Style(foreground=pend_fg, background=bg, bold=counts.pending > 0)))
+        spans.append(
+            Span(f"{icons.task_pending}{gap}", Style(foreground=pend_fg, background=bg, bold=counts.pending > 0))
+        )
         spans.append(Span(f"{counts.pending}", Style(foreground=pend_fg, background=bg, bold=counts.pending > 0)))
 
         done_fg = theme.addition if counts.completed > 0 else theme.muted
         spans.append(Span("  ", pad))
-        spans.append(Span("✓", Style(foreground=done_fg, background=bg, bold=counts.completed > 0)))
+        spans.append(
+            Span(f"{icons.task_completed}{gap}", Style(foreground=done_fg, background=bg, bold=counts.completed > 0))
+        )
         spans.append(Span(f"{counts.completed}", Style(foreground=done_fg, background=bg, bold=counts.completed > 0)))
 
         if counts.failed:
             spans.append(Span("  ", pad))
-            spans.append(Span(f"✗{counts.failed}", Style(foreground=theme.error, background=bg, bold=True)))
+            spans.append(
+                Span(
+                    f"{icons.task_failed}{gap}{counts.failed}", Style(foreground=theme.error, background=bg, bold=True)
+                )
+            )
         if counts.cancelled:
             spans.append(Span("  ", pad))
-            spans.append(Span(f"⊘{counts.cancelled}", Style(foreground=theme.muted, background=bg)))
+            spans.append(
+                Span(f"{icons.task_cancelled}{gap}{counts.cancelled}", Style(foreground=theme.muted, background=bg))
+            )
 
         canvas.draw_spans(x, y, tuple(spans), max_width=w)
 
@@ -1043,13 +1063,15 @@ class BotTasksWidget(Widget):
         self, canvas: Canvas, x: int, y: int, w: int, role: str, permission: str, ws_label: str
     ) -> None:
         theme = self.theme
+        icons = self.icons
         bg = blend(theme.surface, theme.surface_alt, 0.35)
         canvas.fill(x, y, w, 1, Style(background=bg))
         perm_fg = _permission_color(theme, permission)
         perm_bg = blend(bg, perm_fg, 0.16)
         role_text = truncate(role, max(4, w - 12), ellipsis=ELLIPSIS)
+        role_icon = icons.role_icon(role)
         left_spans = (
-            Span(" ◈ ", Style(foreground=theme.tools.subagent, background=bg, bold=True)),
+            Span(f" {role_icon} ", Style(foreground=theme.tools.subagent, background=bg, bold=True)),
             Span(role_text, Style(foreground=theme.tools.subagent, background=bg, bold=True)),
             Span(" ", Style(background=bg)),
             Span(f" {permission} ", Style(foreground=perm_fg, background=perm_bg, bold=True)),
@@ -1065,7 +1087,7 @@ class BotTasksWidget(Widget):
                 wx,
                 y,
                 (
-                    Span("▣ ", Style(foreground=theme.subtle, background=bg)),
+                    Span(f"{icons.folder} ", Style(foreground=theme.subtle, background=bg)),
                     Span(ws_text, Style(foreground=theme.muted, background=bg)),
                 ),
                 max_width=ws_w,
@@ -1165,6 +1187,7 @@ class BotTasksWidget(Widget):
         if self.rect.empty:
             return
         theme = self.theme
+        icons = self.icons
         x, y, w, h = self.rect.x, self.rect.y, self.rect.width, self.rect.height
         rows, counts, max_conc, role, permission, ws_label = self._rows()
         sel_row = self._selected_row(rows)
@@ -1212,7 +1235,7 @@ class BotTasksWidget(Widget):
                     bg = theme.surface_alt
                 else:
                     bg = blend(theme.surface, sec_fg, 0.10)
-                arrow = "▸" if row.section in self._collapsed else "▾"
+                arrow = icons.chevron_right if row.section in self._collapsed else icons.chevron_down
                 canvas.fill(x, ry, w, 1, Style(background=bg))
                 lead_span = (
                     Span("▌", Style(foreground=theme.accent_bright, background=bg, bold=True))
@@ -1272,7 +1295,8 @@ class BotTasksWidget(Widget):
                     badge = f"↳{len(task.depends_on)}"
                     badge_fg = theme.warning
                 elif task.branch:
-                    badge = task.branch.rsplit("/", 1)[-1][:10]
+                    short_branch = task.branch.rsplit("/", 1)[-1]
+                    badge = f"{icons.branch} {short_branch[:9]}" if w >= 28 else short_branch[:10]
                     badge_fg = theme.tools.subagent if task.status == "running" else theme.tools.search
                 badge_w = display_width(badge) + 1 if badge and w >= 22 else 0
                 lead_span = (
@@ -1316,15 +1340,16 @@ class BotTasksWidget(Widget):
 
     def _task_glyph(self, task: BotTask) -> tuple[str, str]:
         theme = self.theme
+        icons = self.icons
         if task.status == "running":
-            return "⚡", theme.accent_bright
+            return icons.task_running, theme.accent_bright
         if task.status == "pending":
-            return "◷", theme.warning
+            return icons.task_pending, theme.warning
         if task.status == "completed":
-            return "✓", theme.addition
+            return icons.task_completed, theme.addition
         if task.status == "failed":
-            return "✗", theme.error
-        return "⊘", theme.muted
+            return icons.task_failed, theme.error
+        return icons.task_cancelled, theme.muted
 
     def _update_hover(self, event: MouseEvent, host: Host) -> None:
         inside = self.rect.contains(event.x, event.y)

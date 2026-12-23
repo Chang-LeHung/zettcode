@@ -295,6 +295,7 @@ def test_load_config_reads_models_and_storage(tmp_path: Path):
     config = load_config(tmp_path, path=path)
 
     assert config.store == (Path.home() / ".zettcode" / "sessions").resolve()
+    assert config.icons == "nerd"
     assert [model.model for model in config.models] == ["gpt-4o", "deepseek-chat"]
     assert config.models[1].token == "deepseek-token"
     assert config.models[1].base_url == "https://api.deepseek.com/v1"
@@ -309,6 +310,35 @@ def test_load_config_reads_models_and_storage(tmp_path: Path):
     assert config.models[1].compact_percent == 80.0
     assert config.models[1].compaction_max_tokens == 102_400
     assert config.models[1].shown_name == "DeepSeek Chat"
+
+
+def test_load_config_reads_ui_icons_and_rejects_unknown_value(tmp_path: Path):
+    path = tmp_path / "config.toml"
+    path.write_text('[[models]]\nmodel = "gpt-4o"\ntoken = "t"\n\n[ui]\nicons = "unicode"\n', encoding="utf-8")
+    assert load_config(tmp_path, path=path).icons == "unicode"
+
+    path.write_text('[[models]]\nmodel = "gpt-4o"\ntoken = "t"\n\n[ui]\nicons = "nerd"\n', encoding="utf-8")
+    assert load_config(tmp_path, path=path).icons == "nerd"
+
+    path.write_text('[[models]]\nmodel = "gpt-4o"\ntoken = "t"\n\n[ui]\nicons = "emoji"\n', encoding="utf-8")
+    with pytest.raises(ValueError, match="ui.icons.*'nerd' or 'unicode'"):
+        load_config(tmp_path, path=path)
+
+
+def test_every_icon_set_the_config_accepts_is_one_the_terminal_can_draw():
+    """The engine sits below the terminal and cannot import it, so the two vocabularies are pinned together here.
+
+    A name the file accepts and the terminal has no set for would start cleanly and then fail while painting, and a
+    name the terminal has and the file refuses would be a set the reader can never choose.
+    """
+    from zettcode.config import DEFAULT_ICONS
+    from zettcode.config import ICON_SETS as CONFIG_ICON_SETS
+    from zettcode.tui import ICON_SET_NAMES, icons_named
+
+    assert set(CONFIG_ICON_SETS) == set(ICON_SET_NAMES)
+    assert icons_named(DEFAULT_ICONS).name == DEFAULT_ICONS
+    for name in CONFIG_ICON_SETS:
+        assert icons_named(name).name == name
 
 
 def test_load_config_defaults_to_the_first_model(tmp_path: Path):

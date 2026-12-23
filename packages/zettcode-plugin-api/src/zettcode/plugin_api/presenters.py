@@ -11,7 +11,8 @@ the base class names the registry in its own signature, so moving the registry o
 implementation for a type.
 
 The two line sources here are how a block is cached: the entry keeps the last block it was drawn as, its key made of
-the width, the palette, the registry and what the row looks like, so a frame that changes nothing redraws nothing.
+the width, the palette, the registry, the icon set and what the row looks like, so a frame that changes nothing redraws
+nothing.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ from dataclasses import fields as dataclass_fields
 from typing import Any, ClassVar, Generic, TypeVar
 
 from zettcode._compat import StrEnum
-from zettcode.tui import LineSource, Span, StaticLines, Style, TextLine, Theme
+from zettcode.tui import LineSource, Span, StaticLines, Style, TextLine, Theme, current_icons
 from zettcode.tui.render import inset_line, layout_rich_lines, wrap_words
 
 from .entries import Entry, ToolEntry
@@ -157,7 +158,7 @@ class Presenter(Generic[E], ABC):
             owner: The registry this call came through, part of the key so a
                 transcript given other presenters never reuses these rows.
         """
-        key: tuple[object, ...] = (width, theme, owner, self.look(entry, frame))
+        key: tuple[object, ...] = (width, theme, owner, current_icons(), self.look(entry, frame))
         if entry.block is None or entry.block_key != key:
             margin = min(CONTENT_INDENT, max(0, width - 1))
             content_width = width if self.gutter else max(1, width - margin)

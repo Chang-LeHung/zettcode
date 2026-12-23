@@ -129,6 +129,31 @@ def test_a_later_presenter_for_a_kind_replaces_the_earlier_one():
     assert source.line(1, 40).text.strip() == "handled"
 
 
+def test_a_row_is_drawn_again_when_the_icon_set_changes():
+    """Rows cached under one icon set must not be served to a frame painted with the other.
+
+    A presenter reads its icons from the ambient set, and both the transcript view and the entry itself cache what
+    a presenter drew, so a switch that did not invalidate either would leave the old glyphs on screen for good.
+    """
+    from zettcode.tui import NERD_ICONS, UNICODE_ICONS, Span, Style, current_icons, use_icons
+
+    class IconNotice(Presenter):
+        def handle(self, entry, next):
+            return self if entry.kind is EntryKind.NOTICE else next(entry)
+
+        def lines(self, entry, width, theme, frame):
+            return [TextLine((Span(current_icons().bot, Style()),))]
+
+    transcript = Transcript(presenters=DEFAULT_PRESENTERS.replacing(IconNotice()))
+    transcript.notice("handled")
+    source = TranscriptSource(transcript, theme=DARK)
+
+    with use_icons(NERD_ICONS):
+        assert [row.strip() for row in _rows(source, 40)] == [NERD_ICONS.bot]
+    with use_icons(UNICODE_ICONS):
+        assert [row.strip() for row in _rows(source, 40)] == [UNICODE_ICONS.bot]
+
+
 def test_a_kind_with_no_presenter_is_named_rather_than_guessed_at():
     nobody = Presenters(())
 

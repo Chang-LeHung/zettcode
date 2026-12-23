@@ -278,9 +278,11 @@ def test_left_sidebar_renders_collapsible_bots_and_workspaces_sections(tmp_path:
     snap = h.render()
     text = snap.text
 
-    assert "▾ ◈ BOTS" in text
-    assert "Planner" in text and "2⚡" in text and "1…" in text
-    assert "▾ ◫ WORKSPACES" in text
+    from zettcode.tui import NERD_ICONS
+
+    assert f"{NERD_ICONS.chevron_down} {NERD_ICONS.bots} BOTS" in text
+    assert "Planner" in text and f"2{NERD_ICONS.task_running}" in text and f"1{NERD_ICONS.task_pending}" in text
+    assert f"{NERD_ICONS.chevron_down} {NERD_ICONS.root_folder_open} WORKSPACES" in text
     assert "Fix bug" in text
     assert wb.sort_frozen is False  # Focused on a Bot row — never freezes workspace sort order.
 
@@ -296,7 +298,8 @@ def test_left_sidebar_renders_collapsible_bots_and_workspaces_sections(tmp_path:
     h.press("left")
     assert wb.bots_section_collapsed is True
     collapsed_text = h.render().text
-    assert "▸ ◈ BOTS" in collapsed_text and "1⚡" in collapsed_text
+    assert f"{NERD_ICONS.chevron_right} {NERD_ICONS.bots} BOTS" in collapsed_text
+    assert f"1{NERD_ICONS.working}" in collapsed_text
     assert "Planner" not in collapsed_text
 
     # Clicking '+' on the BOTS section header invokes on_new_bot; clicking '+' on WORKSPACES invokes on_add_workspace.
@@ -783,9 +786,11 @@ async def test_right_panel_ctrl_x_shift_r_ctrl_d_hover_body_click_and_modal_esca
     focused_canvas = app.app.render()
     assert app._right_panel_container is not None
     r_rect = app._right_panel_container.rect
+    from zettcode.tui import NERD_ICONS
+
     focused_header = "".join(focused_canvas.cells[r_rect.y][r_rect.x + dx].character for dx in range(r_rect.width))
     focused_bg = focused_canvas.cells[r_rect.y][r_rect.x + 2].style.background
-    assert focused_header.startswith("▌◈")
+    assert focused_header.startswith(f"▌{NERD_ICONS.panel}")
     assert "FOCUS" not in focused_header
     app._focus_composer()
     unfocused_canvas = app.app.render()
