@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import shlex
 from pathlib import Path
 
@@ -103,6 +104,11 @@ def render_tasks_markdown(coordinator: BotCoordinator, bot_id: str) -> str:
     return "\n".join(lines).rstrip()
 
 
+#: A backslash escapes only whitespace, a quote or another backslash; anywhere else it is an ordinary character, so
+#: that a Windows path typed as ``C:\work\repo`` survives tokenizing with its separators.
+_LITERAL_BACKSLASH = re.compile(r"""\\(?![\s"'\\])""")
+
+
 def parse_bot_command_args(raw: str) -> tuple[str, list[str], dict[str, str]]:
     """Split ``/bot <subcommand> [positionals...] [--key value ...]`` cleanly.
 
@@ -113,7 +119,7 @@ def parse_bot_command_args(raw: str) -> tuple[str, list[str], dict[str, str]]:
         ValueError: When a ``--key`` option is missing its value.
     """
     try:
-        tokens = shlex.split(raw)
+        tokens = shlex.split(_LITERAL_BACKSLASH.sub(r"\\\\", raw))
     except ValueError as error:
         raise ValueError(f"Could not parse arguments: {error}") from error
     if not tokens:
