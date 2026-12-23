@@ -689,6 +689,20 @@ async def test_bot_tasks_panel_shortcuts_colors_and_sidebar_delete_edit(tmp_path
     await app._stop_workbench()
 
 
+def test_a_windows_path_in_bot_command_arguments_keeps_its_backslashes():
+    from zettcode.bots.plugin import parse_bot_command_args, parse_dispatch_args
+
+    sub, pos, opts = parse_bot_command_args(r"new Planner --workspace C:\work\repo --concurrency 2")
+    assert sub == "new"
+    assert pos == ["Planner"]
+    assert opts == {"workspace": r"C:\work\repo", "concurrency": "2"}
+
+    # A backslash before whitespace, a quote or another backslash still escapes it.
+    sub, pos, opts = parse_bot_command_args(r"dispatch Fix\ it :: echo a\ b")
+    assert sub == "dispatch" and opts == {}
+    assert parse_dispatch_args(pos) == ("Fix it", "echo a b")
+
+
 async def test_dispatch_flags_after_separator_narrow_panel_and_cross_workspace_driver_mode(tmp_path: Path):
     from zettcode.app.agent.session_driver import NativeServerDriver
     from zettcode.bots.plugin import parse_bot_command_args, parse_dispatch_args
