@@ -118,6 +118,12 @@ class ExternalHistory:
         """Both daemon and foreground writers hold this lock while changing the journal or its metadata."""
         return SingletonLock(self.path.with_suffix(".lock"))
 
+    def lifecycle_lock(self) -> SingletonLock:
+        """Stable fixed-shard lock outside the session folder coordinating open/write and delete."""
+        from zettcode.engine.storage.locks import session_lifecycle_lock
+
+        return session_lifecycle_lock(self.path.parent)
+
     def _metadata(self) -> _Metadata:
         with self._metadata_path.open(encoding="utf-8") as source:
             return _Metadata(**json.load(source))

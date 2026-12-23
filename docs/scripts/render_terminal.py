@@ -24,26 +24,33 @@ from zett_agent.model import ReasoningEffort
 
 from zettcode.app.agent.agent import TerminalAgent
 from zettcode.app.agent.conversation.shimmer import shimmer_seconds, shimmer_width
-from zettcode.app.agent.workbench import TuiSessionState, WorkbenchState
+from zettcode.app.agent.workbench import BotEntry, TuiSessionState, WorkbenchState
 from zettcode.app.plugins.loader import load_terminal_plugins, terminal_plugins
 from zettcode.app.ui.app import ZettCodeApp
 from zettcode.app.ui.widgets.pet import FRAME_SECONDS
+from zettcode.app.ui.widgets.right_sidebar import RightSidebarContainer
+from zettcode.app.ui.widgets.workspace_sidebar import SidebarDivider
+from zettcode.bots.panel import BotTasksPanel
 from zettcode.config import ModelConfig, ZettCodeConfig
 from zettcode.engine.core import ZettCodeEngine
 from zettcode.engine.plugins.loader import screen_entry_points
 from zettcode.plugin_api.pets import WORKING
+from zettcode.plugin_api.right_panel import RightPanelContext
 from zettcode.plugin_api.state import ShellContext
 from zettcode.presenters.brand import LOGO_PALETTE, LOGO_PIXELS
 from zettcode.presenters.rows import ShellRows
+from zettcode.sdk.bot_tasks import BotTask, BotTaskCounts
+from zettcode.sdk.bots import BotRecord
 from zettcode.tui import DARK, HEADER, SEPARATOR, Canvas
 from zettcode.tui.render import display_width
 from zettcode.tui.render.style import Cell
 
-#: The preview is wide enough for the sidebar and a readable conversation beside it.
-PREVIEW_WIDTH, PREVIEW_HEIGHT = 120, 41
+#: The preview is wide enough for both sidebars (Bots/Workspaces + Bot Tasks) and a readable conversation between them.
+PREVIEW_WIDTH, PREVIEW_HEIGHT = 156, 41
 
-#: Width of the open workspace sidebar, in cells.
+#: Width of the open workspace sidebar and right Bot Tasks sidebar, in cells.
 SIDEBAR_WIDTH = 32
+RIGHT_SIDEBAR_WIDTH = 36
 
 #: The fixed clock the illustrative sidebar counts its ages from, and the start of the effort show.
 PREVIEW_CLOCK = 1_800_000_000.0
@@ -74,12 +81,110 @@ def shimmer_span(app: ZettCodeApp) -> float:
     return shimmer_seconds("ultra", reach)
 
 
-def seed_sidebar(app: ZettCodeApp) -> None:
-    """Open the workspace sidebar on illustrative workspaces and sessions.
+class _PreviewBotCoordinator:
+    """Offline in-memory Bot coordinator feeding illustrative tasks into the hero SVG's right sidebar."""
 
-    The workbench is built in memory instead of read from ``workspaces.json``, and its clock is fixed, so
-    the picture never shows a real path or age and comes out the same on every machine. The sidebar is
-    focused so the selected row and its key hints are visible.
+    def __init__(self, api: Path, web: Path) -> None:
+        self._bots = {
+            "release-bot": BotRecord(
+                bot_id="release-bot",
+                name="Release Bot",
+                workspace=api,
+                role="orchestrator",
+                worker_permission="full",
+                max_concurrency=5,
+                pinned=True,
+                created_at=PREVIEW_CLOCK - 7200,
+                updated_at=PREVIEW_CLOCK - 30,
+            ),
+            "review-bot": BotRecord(
+                bot_id="review-bot",
+                name="Review Bot",
+                workspace=web,
+                role="reviewer",
+                worker_permission="safe",
+                max_concurrency=5,
+                pinned=False,
+                created_at=PREVIEW_CLOCK - 3600,
+                updated_at=PREVIEW_CLOCK - 600,
+            ),
+        }
+        self._tasks = {
+            "release-bot": [
+                BotTask(
+                    task_id="t-a1b2c3",
+                    bot_id="release-bot",
+                    title="Add /users pagination",
+                    prompt="Implement limit/offset pagination and tests.",
+                    status="running",
+                    branch="bot/release/page",
+                    worktree_path=api,
+                    started_at=PREVIEW_CLOCK - 45,
+                    created_at=PREVIEW_CLOCK - 120,
+                    updated_at=PREVIEW_CLOCK - 10,
+                ),
+                BotTask(
+                    task_id="t-d4e5f6",
+                    bot_id="release-bot",
+                    title="Update OpenAPI schema",
+                    prompt="Regenerate OpenAPI spec for paginated /users.",
+                    status="pending",
+                    depends_on=("t-a1b2c3",),
+                    created_at=PREVIEW_CLOCK - 90,
+                    updated_at=PREVIEW_CLOCK - 90,
+                ),
+                BotTask(
+                    task_id="t-90ab12",
+                    bot_id="release-bot",
+                    title="Audit query indexes",
+                    prompt="Verify index coverage for /users ordering.",
+                    status="completed",
+                    branch="bot/release/indexes",
+                    summary="Composite index on users(created_at, id) verified.",
+                    created_at=PREVIEW_CLOCK - 900,
+                    started_at=PREVIEW_CLOCK - 880,
+                    finished_at=PREVIEW_CLOCK - 600,
+                    updated_at=PREVIEW_CLOCK - 600,
+                ),
+            ],
+            "review-bot": [],
+        }
+        # The panel reads through the coordinator's registry and task store, as the real coordinator does.
+        self.registry = self
+        self.tasks = self
+
+    def find(self, bot_id: str) -> BotRecord | None:
+        return self._bots.get(bot_id)
+
+    def get_bot(self, bot_id: str) -> BotRecord:
+        return self._bots[bot_id]
+
+    def list_tasks(self, bot_id: str, *, status: str | None = None) -> list[BotTask]:
+        items = list(self._tasks.get(bot_id, ()))
+        if status is not None:
+            items = [t for t in items if t.status == status]
+        return items
+
+    def counts(self, bot_id: str) -> BotTaskCounts:
+        items = self._tasks.get(bot_id, ())
+        return BotTaskCounts(
+            running=sum(1 for t in items if t.status == "running"),
+            pending=sum(1 for t in items if t.status == "pending"),
+            completed=sum(1 for t in items if t.status == "completed"),
+            failed=sum(1 for t in items if t.status == "failed"),
+            cancelled=sum(1 for t in items if t.status == "cancelled"),
+        )
+
+    def subscribe(self, _listener: Callable[[str], None]) -> Callable[[], None]:
+        return lambda: None
+
+
+def seed_sidebar(app: ZettCodeApp) -> None:
+    """Open both the workspace/Bots sidebar and the right Bot Tasks panel with illustrative offline data.
+
+    The workbench and Bot coordinator are built in memory instead of read from disk, and their clocks are
+    fixed, so the picture never shows a real path or age and comes out the same on every machine. The left
+    sidebar is focused so the selected row and its key hints are visible alongside the live Bot Tasks panel.
     """
     now = PREVIEW_CLOCK
     home = Path.home() / "projects"
@@ -88,6 +193,30 @@ def seed_sidebar(app: ZettCodeApp) -> None:
     workbench.sidebar_width = SIDEBAR_WIDTH
     workbench.ensure_workspace(web, added_at=now - 1_000)
     workbench.ensure_workspace(docs, added_at=now - 2_000)
+    workbench.upsert_bot(
+        BotEntry(
+            bot_id="release-bot",
+            name="Release Bot",
+            workspace=api,
+            role="orchestrator",
+            status="working",
+            running_tasks=1,
+            pending_tasks=1,
+            pinned=True,
+        )
+    )
+    workbench.upsert_bot(
+        BotEntry(
+            bot_id="review-bot",
+            name="Review Bot",
+            workspace=web,
+            role="reviewer",
+            status="idle",
+            running_tasks=0,
+            pending_tasks=0,
+            pinned=False,
+        )
+    )
     for session in (
         TuiSessionState(
             key="native:active",
@@ -150,6 +279,36 @@ def seed_sidebar(app: ZettCodeApp) -> None:
     app._session_title = "Pagination for /users"
     sidebar = app._ensure_sidebar()
     app._sidebar_visible = True
+    # Mount the real BotTasksPanel on the right sidebar using the deterministic offline coordinator.
+    preview_coord = _PreviewBotCoordinator(api, web)
+    panel = BotTasksPanel(coordinator_provider=lambda: preview_coord)  # type: ignore[arg-type,return-value]
+    app._right_panel_width = RIGHT_SIDEBAR_WIDTH
+    app._right_panel_prefs_loaded = True
+    app._right_panel_user_override = True
+    bot_ctx = RightPanelContext(
+        session_id="release-bot",
+        mode="bot",
+        bot_id="release-bot",
+        workspace=api,
+        open_modal=lambda _w: None,
+        notify=lambda _msg: None,
+        request_refresh=lambda: None,
+    )
+    body = panel.build(bot_ctx)
+    container = RightSidebarContainer(
+        title=panel.title or "Bot Tasks",
+        body=body,
+        on_close=lambda: None,
+        on_leave=lambda: None,
+    )
+    app._right_panel_provider = panel
+    app._right_panel_widget = body
+    app._right_panel_container = container
+    app._right_panel_slot.set_child(container)
+    app._right_vrule.set_child(
+        SidebarDivider(on_drag=lambda _dx: None, on_drag_end=lambda: None, is_focused=app._right_panel_focused)
+    )
+    app._right_panel_visible = True
     app.app.focus(sidebar)
 
 

@@ -10,10 +10,12 @@ that has no terminal: the handler cannot reach for a shell it will not have.
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TypeAlias
+
+from zettcode.session_mode import MODE_BOT, MODE_GENERAL, normalize_session_mode
 
 __all__ = [
     "CommandGroups",
@@ -91,6 +93,10 @@ class PlainCommandContext:
     #: The session, for a command that acts on it; ``None`` when the front end running it has no such reach, and the
     #: command then says so rather than failing.
     host: PlainCommandHost | None = None
+    #: Active session mode (e.g. ``"general"`` or ``"bot"``) when invoked from a session-aware front end.
+    mode: str = MODE_GENERAL
+    #: Owning Bot id when ``mode == "bot"``, else ``None``.
+    bot_id: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -160,6 +166,11 @@ class PlainCommand:
     handler: PlainHandler
     when_busy: str = "refuse"
     subcommands: tuple[object, ...] = ()
+    modes: tuple[str, ...] = ()
+
+    def matches_mode(self, mode: str) -> bool:
+        """Return whether this command is available in ``mode``."""
+        return not self.modes or mode in self.modes
 
 
 class CommandGroups:
@@ -181,6 +192,7 @@ class CommandGroups:
         *,
         when_busy: str = "refuse",
         subcommands: tuple[object, ...] = (),
+        modes: Sequence[str] = (),
     ) -> PlainCommand:
         """Add one command that any front end can run.
 
@@ -190,6 +202,7 @@ class CommandGroups:
             handler: Runs with a :class:`PlainCommandContext` and returns a :class:`PlainCommandResult`.
             when_busy: What a front end does when it is typed while a request is in flight.
             subcommands: The words it takes first, offered by a menu that has one.
+            modes: Optional session modes (e.g. ``("bot",)``) in which this command is offered.
 
         Raises:
             ValueError: When the name or the summary is blank, or the name is already taken.
@@ -201,6 +214,26 @@ class CommandGroups:
             raise ValueError(f"Command {command} needs a summary")
         if command in self._commands:
             raise ValueError(f"Command already registered: {command}")
-        registered = PlainCommand(command, summary.strip(), handler, when_busy, tuple(subcommands))
+        norm_modes = tuple(normalize_session_mode(m) for m in modes) if modes else ()
+        registered = PlainCommand(command, summary.strip(), handler, when_busy, tuple(subcommands), norm_modes)
         self._commands[command] = registered
         return registered
+
+    def register_bot_command(
+        self,
+        name: str,
+        summary: str,
+        handler: PlainHandler,
+        *,
+        when_busy: str = "refuse",
+        subcommands: tuple[object, ...] = (),
+    ) -> PlainCommand:
+        """Register a plain slash command scoped exclusively to ``mode="bot"`` sessions."""
+        return self.register(
+            name,
+            summary,
+            handler,
+            when_busy=when_busy,
+            subcommands=subcommands,
+            modes=(MODE_BOT,),
+        )

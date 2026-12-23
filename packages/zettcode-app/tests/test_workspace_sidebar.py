@@ -170,8 +170,8 @@ def test_sidebar_renders_mixed_harnesses_and_collapsed_rollup(tmp_path: Path):
     # Both workspaces are equally (very) active; alpha (primary, added first at 0.0) vs beta, same score -> by
     # added_at then latest activity. Live status only shows as a rollup, never as an ordering input.
     assert "◫ Workspaces" in text and "1!" in text and "1⚡" in text
-    assert "▸ beta" in text
-    assert "▾ alpha" in text and "☆" not in text
+    assert "▸ ▣ beta" in text
+    assert "▾ ▣ alpha" in text and "☆" not in text
     assert "Fix parser" in text
     assert "cx" in text and "[cx]" not in text
     assert "+ Add workspace" in text

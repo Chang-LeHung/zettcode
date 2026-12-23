@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import re
+from typing import Any
 
 import pytest
 
@@ -14,16 +15,14 @@ from zettcode.tui import DARK
 A, B, C = "first tip", "second tip", "third tip"
 
 
-def _plugin_tips() -> tuple[str, ...]:
-    """Every shipped declaration, including default-off memory, not an offline shell's partial bundle.
+def _shipped_declarations() -> list[Any]:
+    """Every shipped plugin declaration, instantiated: the built-in agent plugins and this checkout's entry points.
 
-    Discover only distributions shipped in this checkout: never import third-party or user plugins. Activation
-    filtering belongs to the loader tests; this suite checks even features disabled in the default configuration.
+    Discover only distributions shipped in this checkout: never import third-party or user plugins.
     """
     from importlib.metadata import entry_points
     from pathlib import Path
 
-    from zettcode.commands.plugin import CommandsPlugin
     from zettcode.sdk.builtins import AGENT_PLUGINS
 
     packages = Path(__file__).resolve().parents[2]
@@ -33,7 +32,18 @@ def _plugin_tips() -> tuple[str, ...]:
         *AGENT_PLUGINS,
         *(point.load() for point in points if point.dist is not None and point.dist.name in distributions),
     ]
-    plugins = [cls() for cls in dict.fromkeys(classes)]
+    return [cls() for cls in dict.fromkeys(classes)]
+
+
+def _plugin_tips() -> tuple[str, ...]:
+    """Every shipped declaration, including default-off memory, not an offline shell's partial bundle.
+
+    Activation filtering belongs to the loader tests; this suite checks even features disabled in the default
+    configuration.
+    """
+    from zettcode.commands.plugin import CommandsPlugin
+
+    plugins = _shipped_declarations()
     # Nested command groups are not entry points: the loaded parent passes their activated tips to the loader.
     groups = [group for plugin in plugins if isinstance(plugin, CommandsPlugin) for group in plugin.groups]
     return tuple(dict.fromkeys(tip for plugin in (*plugins, *groups) for tip in plugin.tips))
@@ -225,7 +235,7 @@ def test_the_tips_are_unique_single_sentences_short_enough_to_read_in_a_glance()
         assert len(tip) <= 110, f"too long: {tip}"
 
 
-def test_complete_shipped_declarations_include_all_40_hints_and_default_off_memory():
+def test_complete_shipped_declarations_include_all_41_hints_and_default_off_memory():
     from zettcode.files.plugin import FileResources
     from zettcode.instructions import ProjectInstructions
     from zettcode.memory.plugin import DaemonGuide, Memory
@@ -235,7 +245,7 @@ def test_complete_shipped_declarations_include_all_40_hints_and_default_off_memo
     from zettcode.skills import SkillResources
 
     tips = _plugin_tips()
-    assert len(tips) == 40
+    assert len(tips) == 41
     agent_owners = (
         CommandLine,
         SelfCompaction,
@@ -256,12 +266,25 @@ def test_the_tips_name_the_jump_between_what_the_reader_sent():
 
 
 def test_every_command_a_tip_names_is_one_the_shell_has():
-    from test_zettcode_app import build_app
+    from test_zettcode_app import FakeConfig, build_app
+
+    from zettcode.app.plugins.loader import plain_commands, terminal_context
+    from zettcode.plugin_api.host import HOST_LINK, HostLink
 
     names = {command.name for command in build_app().commands}
     named = {name for tip in _plugin_tips() for name in re.findall(r"(?<![\w/])(/[a-z][a-z-]*)", tip)}
 
     assert named, "the tips do mention commands"
+    # A shipped entry-point declaration brings its own commands (`/bot` comes with the terminal's `bots-ui` part),
+    # and the offline shell above loads only the built-ins: ask each declaration that names a command the shell
+    # lacks what it registers.
+    for plugin in _shipped_declarations():
+        if not {name for tip in plugin.tips for name in re.findall(r"(?<![\w/])(/[a-z][a-z-]*)", tip)} - names:
+            continue
+        ctx = terminal_context(FakeConfig(), {HOST_LINK: HostLink()})  # type: ignore[arg-type]
+        plugin.activate(ctx)
+        assert ctx.tui is not None
+        names.update(command.name for command in (*ctx.tui.registered_commands, *plain_commands(ctx)))
     assert named <= names, f"not commands: {sorted(named - names)}"
 
 

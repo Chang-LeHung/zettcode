@@ -26,9 +26,9 @@ from zettcode.tui import (
     SEPARATOR,
     Anchor,
     Canvas,
+    ConfirmAction,
+    ConfirmDialog,
     Constraints,
-    Dialog,
-    DialogAction,
     Overlay,
     OverlaySlot,
     Rect,
@@ -36,9 +36,9 @@ from zettcode.tui import (
     Size,
     Span,
     Style,
-    Text,
     TextLine,
     Widget,
+    centered,
 )
 from zettcode.wording import UNTITLED_SESSION
 
@@ -206,10 +206,16 @@ class WorkbenchMixin(ShellState):
     _right_panel_failed_key: tuple[str, str, str, str | None] | None
     _workbench_stopped: bool
     _on_new_bot_callback: Callable[[], None] | None
+    _on_edit_bot_callback: Callable[[str], None] | None
+    _on_delete_bot_callback: Callable[[str], None] | None
     _on_activate_bot_callback: Callable[[str], None] | None
     _on_toggle_pin_bot_callback: Callable[[str, bool], None] | None
+    _on_bot_session_bound_callback: Callable[[str, str], None] | None
+    _on_session_deleted_callback: Callable[[str, Path], None] | None
     _relay_interceptors: list[Callable[[str, str], bool]]
     _workbench_cleanups: list[Callable[[], None]]
+    _workbench_async_cleanups: list[Callable[[], Any]]
+    _workbench_startup_callbacks: list[Callable[[], None]]
     _primary_session_key: str | None
     _primary_running: bool
     _primary_transcript: Transcript
@@ -222,6 +228,8 @@ class WorkbenchMixin(ShellState):
     _workbench_quit_confirming: bool
     _workbench_sink: SessionSink | None
     _sidebar_pointer_enabled: bool
+    _pending_delete_keys: set[str]
+    _deleted_session_keys: set[str]
 
     def _init_workbench(self, *, workspaces_file: Path | None = None) -> None:
         """Initialize empty placeholders with zero extra imports or I/O at startup."""
@@ -250,10 +258,16 @@ class WorkbenchMixin(ShellState):
         self._right_panel_failed_key = None
         self._workbench_stopped = False
         self._on_new_bot_callback = None
+        self._on_edit_bot_callback = None
+        self._on_delete_bot_callback = None
         self._on_activate_bot_callback = None
         self._on_toggle_pin_bot_callback = None
+        self._on_bot_session_bound_callback = None
+        self._on_session_deleted_callback = None
         self._relay_interceptors = []
         self._workbench_cleanups = []
+        self._workbench_async_cleanups = []
+        self._workbench_startup_callbacks = []
         self._primary_session_key = None
         self._primary_running = False
         self._primary_transcript = self._transcript
@@ -266,6 +280,8 @@ class WorkbenchMixin(ShellState):
         self._workbench_quit_confirming = False
         self._workbench_sink = None
         self._sidebar_pointer_enabled = False
+        self._pending_delete_keys = set()
+        self._deleted_session_keys = set()
 
     def _workbench_store(self) -> Path:
         from zettcode.paths import DEFAULT_STORE
@@ -395,9 +411,19 @@ class WorkbenchMixin(ShellState):
             return True
         return self._workbench.active_session_key in (None, self._primary_session_key)
 
+    def _active_session_mode(self) -> str:
+        """Return the active conversation's session mode (``"general"`` or ``"bot"``)."""
+        if self._workbench is not None and not self._visible_is_primary():
+            active = self._workbench.active_session()
+            if active is not None:
+                return active.mode or MODE_GENERAL
+        return getattr(self.client.session, "mode", MODE_GENERAL) or MODE_GENERAL
+
     def _ensure_workbench(self) -> WorkbenchState:
         """Lazily construct ``WorkbenchState`` and register the primary in-process session."""
         if self._workbench is not None:
+            if not self._workbench.discovered:
+                self._start_workbench_discovery()
             return self._workbench
         from ..agent.workbench import (
             DEFAULT_WORKSPACES_FILE,
@@ -586,7 +612,13 @@ class WorkbenchMixin(ShellState):
             return None
         return self._workbench.sessions.get(self._primary_session_key)
 
-    def _sync_primary_workbench(self, *, title: str | None = None, usage: Usage | None = None) -> None:
+    def _sync_primary_workbench(
+        self,
+        *,
+        title: str | None = None,
+        usage: Usage | None = None,
+        discard_old_state: bool = False,
+    ) -> None:
         """Keep the in-process primary session entry synchronized after /new, /resume, /fork, or /model."""
         workbench = self._workbench
         if workbench is None or self._primary_session_key is None:
@@ -595,25 +627,26 @@ class WorkbenchMixin(ShellState):
         old = workbench.sessions.get(self._primary_session_key)
         updated = self._build_primary_session_state(workbench, now=time(), title=title, usage=usage)
         if old is not None:
-            updated.pinned = old.pinned
-            updated.draft = old.draft
-            updated.draft_images = old.draft_images
-            updated.draft_pastes = old.draft_pastes
-            updated.follow_ups = old.follow_ups
-            updated.follow_up_selected = old.follow_up_selected
-            updated.follow_ups_held = old.follow_ups_held
-            updated.editing_slot = old.editing_slot
-            updated.steering = old.steering
-            updated.steering_meta = old.steering_meta
-            updated.steering_sent = old.steering_sent
-            updated.side_answer = old.side_answer
-            updated.scroll_top = old.scroll_top
-            updated.follow_tail = old.follow_tail
-            if self._turn_running and old.turn_started_at is not None:
-                updated.turn_started_at = old.turn_started_at
-                updated.last_activity_at = old.last_activity_at
-                updated.activity_estimated = False
-            if updated.key == old.key:
+            if not discard_old_state:
+                updated.pinned = old.pinned
+                updated.draft = old.draft
+                updated.draft_images = old.draft_images
+                updated.draft_pastes = old.draft_pastes
+                updated.follow_ups = old.follow_ups
+                updated.follow_up_selected = old.follow_up_selected
+                updated.follow_ups_held = old.follow_ups_held
+                updated.editing_slot = old.editing_slot
+                updated.steering = old.steering
+                updated.steering_meta = old.steering_meta
+                updated.steering_sent = old.steering_sent
+                updated.side_answer = old.side_answer
+                updated.scroll_top = old.scroll_top
+                updated.follow_tail = old.follow_tail
+                if self._turn_running and old.turn_started_at is not None:
+                    updated.turn_started_at = old.turn_started_at
+                    updated.last_activity_at = old.last_activity_at
+                    updated.activity_estimated = False
+            if updated.key == old.key and not discard_old_state:
                 updated.unread = old.unread
                 updated.sticky_tier2 = old.sticky_tier2
                 updated.attention_since = old.attention_since
@@ -629,8 +662,9 @@ class WorkbenchMixin(ShellState):
                 updated.last_turn = old.last_turn
                 if usage is None:
                     updated.usage = old.usage
-            else:
+            elif updated.key != old.key:
                 del workbench.sessions[old.key]
+                workbench.pinned_session_keys.discard(old.key)
                 if workbench.active_session_key == old.key:
                     workbench.active_session_key = updated.key
         workbench.sessions[updated.key] = updated
@@ -681,6 +715,7 @@ class WorkbenchMixin(ShellState):
                 on_toggle_pin_workspace=self._workbench_toggle_pin_workspace,
                 on_toggle_pin_session=self._workbench_toggle_pin_session,
                 on_close_session=self._workbench_close_session,
+                on_delete_session=self._workbench_delete_session,
                 on_add_workspace=self._workbench_prompt_add_workspace,
                 on_leave=self._focus_composer,
                 on_collapse_history=self._workbench_collapse_history,
@@ -689,6 +724,8 @@ class WorkbenchMixin(ShellState):
                 on_rename_session=self._workbench_rename_session,
                 on_activate_bot=self._workbench_activate_bot,
                 on_new_bot=self._on_new_bot_callback,
+                on_edit_bot=self._on_edit_bot_callback,
+                on_delete_bot=self._on_delete_bot_callback,
                 on_toggle_section=self._workbench_toggle_section,
                 on_toggle_pin_bot=self._workbench_toggle_pin_bot,
                 shortcut_hints=getattr(self, "_sidebar_shortcut_hints", None),
@@ -699,7 +736,11 @@ class WorkbenchMixin(ShellState):
             if callable(sync_hints):
                 sync_hints()
             self._sidebar_vrule.set_child(
-                SidebarDivider(on_drag=self._workbench_resize_sidebar, on_drag_end=self._save_workbench)
+                SidebarDivider(
+                    on_drag=self._workbench_resize_sidebar,
+                    on_drag_end=self._save_workbench,
+                    is_focused=lambda: self._sidebar is not None and self.app.focused_widget() is self._sidebar,
+                )
             )
         return self._sidebar
 
@@ -1089,7 +1130,11 @@ class WorkbenchMixin(ShellState):
             self._right_panel_visible = True
             self._right_panel_slot.set_child(container)
             self._right_vrule.set_child(
-                SidebarDivider(on_drag=self._workbench_resize_right_panel, on_drag_end=self._save_right_panel_prefs)
+                SidebarDivider(
+                    on_drag=self._workbench_resize_right_panel,
+                    on_drag_end=self._save_right_panel_prefs,
+                    is_focused=self._right_panel_focused,
+                )
             )
             self._sync_pointer_hover_tracking()
             self.app.request_layout()
@@ -1128,6 +1173,340 @@ class WorkbenchMixin(ShellState):
         self._on_new_bot_callback = callback
         if self._sidebar is not None:
             self._sidebar.set_on_new_bot(callback)
+
+    def set_on_edit_bot(self, callback: Callable[[str], None] | None) -> None:
+        """Register or clear the handler invoked when pressing ``e`` on a Bot row in the left sidebar."""
+        self._on_edit_bot_callback = callback
+        if self._sidebar is not None:
+            self._sidebar.set_on_edit_bot(callback)
+
+    def set_on_delete_bot(self, callback: Callable[[str], None] | None) -> None:
+        """Register or clear the handler invoked when pressing ``d`` or ``Delete`` on a Bot row in the left sidebar."""
+        self._on_delete_bot_callback = callback
+        if self._sidebar is not None:
+            self._sidebar.set_on_delete_bot(callback)
+
+    def set_on_bot_session_bound(self, callback: Callable[[str, str], None] | None) -> None:
+        """Register or clear a callback invoked when a cross-workspace Bot draft binds its real server session id."""
+        self._on_bot_session_bound_callback = callback
+
+    def set_on_session_deleted(self, callback: Callable[[str, Path], None] | None) -> None:
+        """Register or clear a callback notified after a session is deleted so linked Bot records stay clean."""
+        self._on_session_deleted_callback = callback
+
+    def add_workbench_async_cleanup(self, callback: Callable[[], Any]) -> None:
+        """Register an async teardown callback awaited when the shell stops the workbench."""
+        self._workbench_async_cleanups.append(callback)
+
+    def add_workbench_startup(self, callback: Callable[[], None]) -> None:
+        """Register a callback to run once the event loop is active (or immediately if already started)."""
+        if self._background_started:
+            with contextlib.suppress(Exception):
+                callback()
+            return
+        self._workbench_startup_callbacks.append(callback)
+
+    def _run_workbench_startup(self) -> None:
+        """Start deferred workbench discovery and plugin startup hooks once the asyncio loop is running."""
+        if self._workbench is not None and not self._workbench.discovered:
+            self._start_workbench_discovery()
+        callbacks, self._workbench_startup_callbacks = self._workbench_startup_callbacks, []
+        for callback in callbacks:
+            with contextlib.suppress(Exception):
+                callback()
+
+    def _primary_is_busy(self) -> bool:
+        side = getattr(self, "_side_task", None)
+        return bool(
+            getattr(self.client, "busy", False)
+            or getattr(self, "_turn_running", False)
+            or (side is not None and not side.done())
+        )
+
+    def is_bot_session_busy(self, bot_id: str) -> bool:
+        """Return whether the Bot's conversation currently has an active turn or side question in flight."""
+        if getattr(self.client.session, "bot_id", None) == bot_id and self._primary_is_busy():
+            return True
+        workbench = self._workbench
+        if workbench is not None:
+            linked = workbench.session_for_bot(bot_id)
+            if linked is not None and (
+                linked.is_live or (linked.side_task is not None and not linked.side_task.done())
+            ):
+                return True
+        return False
+
+    async def leave_deleted_bot_session(
+        self,
+        bot_id: str,
+        *,
+        session_id: str | None = None,
+        workspace: Path | None = None,
+    ) -> str | None:
+        """Detach, switch away from, and delete a deleted Bot's verified session.
+
+        Returns an error description if the Bot's session could not be removed from disk (never silently swallowing
+        busy/locked/IO errors), or ``None`` when cleanup completed cleanly.
+        """
+        from zettcode.sdk.bots import verify_bot_session_ownership
+        from zettcode.sdk.errors import ConfigurationError, SessionBusyError, SessionLockedError, SessionNotFoundError
+        from zettcode.session_mode import MODE_BOT
+
+        from ..agent.workbench import native_session_key
+
+        workbench = self._workbench
+        expected_ws = workspace.expanduser().resolve() if workspace is not None else None
+        store_root = getattr(getattr(getattr(self.client, "_agent", None), "runtime", None), "persistence", None)
+        root_path = getattr(store_root, "root", None)
+
+        def _is_owned_loaded(sess: TuiSessionState) -> bool:
+            if sess.runtime_kind != "native" or sess.mode != MODE_BOT or sess.bot_id != bot_id:
+                return False
+            if expected_ws is not None and sess.workspace.expanduser().resolve() != expected_ws:
+                return False
+            return True
+
+        # Prefer the exact bound session_id from the deleted BotRecord when present so an unrelated session in the
+        # same workspace with a stale bot_id is never targeted by mistake.
+        linked: TuiSessionState | None = None
+        if workbench is not None:
+            if session_id:
+                cand = workbench.sessions.get(native_session_key(session_id))
+                if cand is not None and _is_owned_loaded(cand):
+                    linked = cand
+            else:
+                cand = workbench.session_for_bot(bot_id)
+                if cand is not None and _is_owned_loaded(cand):
+                    linked = cand
+
+        if linked is not None and not linked.is_primary_local and workbench is not None:
+            # A turn can start between the plugin's busy check and this point: a loaded secondary is then preserved
+            # exactly as the primary is, instead of being cancelled and deleted under the reader.
+            live_tasks = (linked.run_task, linked.side_task, linked.command_task)
+            if linked.is_working or any(task is not None and not task.done() for task in live_tasks):
+                self._sync_right_panel(reset_override=True)
+                self._invalidate_workbench()
+                return "Bot session is busy; finish or cancel its turn to delete it"
+            sid = linked.session_id or session_id
+            ws = linked.workspace.expanduser().resolve()
+            was_active = workbench.active_session_key == linked.key
+            self._pending_delete_keys.add(linked.key)
+            # Switch away BEFORE awaiting cleanup/delete so no submission can race into the dying session or primary.
+            if was_active and self._primary_session_key is not None:
+                if (primary := workbench.sessions.get(self._primary_session_key)) is not None:
+                    self._switch_active_view(primary)
+            delete_error: str | None = None
+            try:
+                removed = workbench.remove_session(linked.key, hide_only=False)
+                workbench.hidden_keys.discard(linked.key)
+                workbench.pinned_session_keys.discard(linked.key)
+                if removed is not None:
+                    await self._cleanup_removed_session(removed)
+                if sid:
+                    owned_on_disk = await asyncio.to_thread(
+                        verify_bot_session_ownership, ws, sid, bot_id, root=root_path
+                    )
+                    if owned_on_disk:
+                        try:
+                            await self._delete_native_session_on_disk(
+                                sid, ws, suppress_missing=True, expected_bot_id=bot_id
+                            )
+                        except (ConfigurationError, SessionBusyError, SessionLockedError, OSError) as error:
+                            delete_error = describe_error(error)
+                if delete_error is None:
+                    self._deleted_session_keys.add(linked.key)
+                elif removed is not None:
+                    # Keep the still-on-disk session visible as unloaded so the user can retry deleting it later.
+                    removed.status = "unloaded"
+                    removed.driver = None
+                    workbench.add_session(removed)
+            finally:
+                self._pending_delete_keys.discard(linked.key)
+            self._save_workbench()
+            self._sync_right_panel(reset_override=True)
+            self._invalidate_workbench()
+            return delete_error
+
+        primary_ws = self.client.workspace.expanduser().resolve()
+        primary_matches_id = session_id is None or self.client.session.id == session_id
+        if (
+            primary_matches_id
+            and getattr(self.client.session, "mode", None) == MODE_BOT
+            and getattr(self.client.session, "bot_id", None) == bot_id
+            and (expected_ws is None or primary_ws == expected_ws)
+        ):
+            old_sid = self.client.session.id
+            if self._primary_is_busy():
+                self._sync_right_panel(reset_override=True)
+                self._invalidate_workbench()
+                return "Bot session is busy; finish or cancel its turn to delete it"
+            was_primary_visible = self._visible_is_primary()
+            before_act_seq = self._workbench_activate_seq
+            before_epoch = getattr(self.client, "_session_epoch", 0)
+            deleted_switched = False
+            delete_error = None
+            try:
+                await self.client.sessions.delete(old_sid, expected_bot_id=bot_id)
+                deleted_switched = True
+            except SessionNotFoundError:
+                deleted_switched = False
+            except (ConfigurationError, SessionBusyError, SessionLockedError, OSError) as error:
+                delete_error = describe_error(error)
+            if delete_error is None:
+                self._deleted_session_keys.add(native_session_key(old_sid))
+                # Only reset primary if no concurrent user action already switched primary during the await,
+                # and never yank focus back to primary if the user switched views while deletion awaited.
+                after_epoch = getattr(self.client, "_session_epoch", 0)
+                still_target = self.client.session.id == old_sid or (
+                    deleted_switched and after_epoch == before_epoch + 1
+                )
+                if still_target:
+                    keep_focus = was_primary_visible and self._workbench_activate_seq == before_act_seq
+                    await self._reset_primary_to_new_session(
+                        switch_to_primary=keep_focus,
+                        start_new_session=not deleted_switched,
+                        discard_old_state=True,
+                    )
+            else:
+                self._sync_right_panel(reset_override=True)
+                self._invalidate_workbench()
+            return delete_error
+
+        # Disk-only Bot session not loaded in workbench: verify strict ownership atomically under session locks.
+        if session_id and expected_ws is not None:
+            owned = await asyncio.to_thread(
+                verify_bot_session_ownership, expected_ws, session_id, bot_id, root=root_path
+            )
+            if not owned:
+                return None
+            try:
+                await self._delete_native_session_on_disk(
+                    session_id, expected_ws, suppress_missing=True, expected_bot_id=bot_id
+                )
+                self._deleted_session_keys.add(native_session_key(session_id))
+            except (ConfigurationError, SessionBusyError, SessionLockedError, OSError) as error:
+                return describe_error(error)
+        return None
+
+    async def _delete_native_session_on_disk(
+        self,
+        session_id: str,
+        workspace: Path,
+        *,
+        suppress_missing: bool = False,
+        expected_bot_id: str | None = None,
+    ) -> None:
+        from zettcode.sdk.errors import SessionLockedError, SessionNotFoundError
+
+        from ..agent.worker_pool import StdioServerError
+
+        worker = self._worker_pool.get(workspace) if self._worker_pool is not None else None
+        if worker is not None and worker.usable and expected_bot_id is None:
+            try:
+                ok = await worker.delete_session(session_id)
+                if not ok and not suppress_missing:
+                    raise SessionNotFoundError(f"Unknown session: {session_id}")
+                return
+            except StdioServerError as error:
+                if error.status == 404 or error.code == "not_found":
+                    if suppress_missing:
+                        return
+                    raise SessionNotFoundError(str(error)) from error
+                if error.status in (409, 423) or error.code in ("busy", "locked", "session_busy", "session_locked"):
+                    raise SessionLockedError(str(error)) from error
+                if error.code != "transport":
+                    raise OSError(str(error)) from error
+                # Only fall back to direct store delete when the worker transport itself is down.
+        try:
+            if expected_bot_id is not None:
+                await self.client.sessions.delete(session_id, workspace=workspace, expected_bot_id=expected_bot_id)
+            else:
+                await self.client.sessions.delete(session_id, workspace=workspace)
+        except SessionNotFoundError:
+            if not suppress_missing:
+                raise
+
+    async def _reset_primary_to_new_session(
+        self,
+        *,
+        switch_to_primary: bool = True,
+        start_new_session: bool = True,
+        discard_old_state: bool = True,
+    ) -> None:
+        """Start (or adopt) a fresh general primary session and reset primary transcript, side answer, and queue state.
+
+        When the primary session is currently hidden behind an active secondary session, never mutate visible shell
+        globals (``_session_title``, ``_usage``, ``_follow_ups``, ``_steering``, composer) that belong to the secondary.
+        """
+        stop_side = getattr(self, "_stop_primary_side_answer", None)
+        if callable(stop_side):
+            await stop_side()
+        title_task = getattr(self, "_title_task", None)
+        if title_task is not None and not title_task.done():
+            title_task.cancel()
+        if start_new_session:
+            self.client.sessions.new()
+        self._primary_transcript.clear()
+        self._primary_transcript.welcome(WELCOME)
+        primary_visible = self._visible_is_primary()
+        if primary_visible:
+            self._session_title = self.client.session.title
+            self._usage = self.client.usage
+            self._follow_ups.clear()
+            self._follow_up_selected = None
+            self._follow_ups_held = False
+            self._editing_slot = None
+            self._steering.clear()
+            self._steering_meta.clear()
+            self._steering_sent = 0
+            sync_fu = getattr(self, "_sync_follow_ups", None)
+            if callable(sync_fu):
+                sync_fu()
+            steering_widget = getattr(self, "steering", None)
+            if steering_widget is not None and hasattr(steering_widget, "set_messages"):
+                steering_widget.set_messages(())
+            if discard_old_state and hasattr(self.composer, "clear"):
+                self.composer.clear()
+            if hasattr(self.composer, "_hits"):
+                self.composer._hits = None
+            self.view.scroll_end()
+            self.view.clear_selection()
+            self._sync_primary_workbench(discard_old_state=discard_old_state)
+        else:
+            if (primary := self._primary_session_state()) is not None:
+                primary.follow_ups.clear()
+                primary.follow_up_selected = None
+                primary.follow_ups_held = False
+                primary.editing_slot = None
+                primary.steering.clear()
+                primary.steering_meta.clear()
+                primary.steering_sent = 0
+                primary.follow_tail = True
+                primary.scroll_top = 0
+            # Update only the hidden primary state without clobbering visible secondary globals.
+            self._sync_primary_workbench(
+                title=self.client.session.title,
+                usage=self.client.usage,
+                discard_old_state=discard_old_state,
+            )
+        visible_changed = primary_visible
+        if (
+            switch_to_primary
+            and self._workbench is not None
+            and self._primary_session_key is not None
+            and not self._visible_is_primary()
+            and (primary := self._workbench.sessions.get(self._primary_session_key)) is not None
+        ):
+            self._switch_active_view(primary)
+            visible_changed = True
+        if primary_visible or switch_to_primary:
+            self._sync_lock()
+            self._refresh_tasks()
+        self._save_workbench()
+        # The reader's close override is reset only when the visible conversation becomes the new primary: a
+        # secondary that stays on screen keeps the right panel as its reader left it.
+        self._sync_right_panel(reset_override=visible_changed)
+        self._invalidate_workbench()
 
     def set_on_activate_bot(self, callback: Callable[[str], None] | None) -> None:
         """Register or clear the handler invoked when clicking a Bot row that has no active session yet."""
@@ -1173,11 +1552,17 @@ class WorkbenchMixin(ShellState):
             session_key: str | None = None
             if session_id:
                 cand_key = native_session_key(session_id)
-                if cand_key in workbench.sessions:
+                cand = workbench.sessions.get(cand_key)
+                if cand is not None and workbench._is_owned_by_bot(cand, bot_id, workspace):
                     session_key = cand_key
             if session_key is None:
                 existing = workbench.bots.get(bot_id)
-                if existing is not None and existing.session_key in workbench.sessions:
+                if (
+                    existing is not None
+                    and existing.session_key is not None
+                    and (prev := workbench.sessions.get(existing.session_key)) is not None
+                    and workbench._is_owned_by_bot(prev, bot_id, workspace)
+                ):
                     session_key = existing.session_key
             status: SessionStatus = "working" if running_tasks > 0 else "idle"
             if pinned:
@@ -1202,6 +1587,23 @@ class WorkbenchMixin(ShellState):
                 workbench.remove_bot(stale_id)
         self._invalidate_workbench()
 
+    async def _ensure_secondary_bot_mode(self, session: TuiSessionState, bot_id: str) -> None:
+        """Re-apply ``mode="bot"`` and ``bot_id`` on a secondary session, its driver, and its worker after load."""
+        from zettcode.session_mode import MODE_BOT
+
+        from ..agent.session_driver import NativeServerDriver
+
+        session.mode = MODE_BOT
+        session.bot_id = bot_id
+        if isinstance(session.driver, NativeServerDriver):
+            session.driver.mode = MODE_BOT
+            session.driver.bot_id = bot_id
+        if session.session_id and self._worker_pool is not None:
+            worker = self._worker_pool.get(session.workspace)
+            if worker is not None and worker.usable:
+                with contextlib.suppress(Exception):
+                    await worker.set_session_mode(session.session_id, MODE_BOT, bot_id=bot_id)
+
     async def open_bot_session(
         self,
         bot_id: str,
@@ -1211,19 +1613,73 @@ class WorkbenchMixin(ShellState):
         session_id: str | None = None,
     ) -> str:
         """Open or create the persistent ``mode="bot"`` conversation for ``bot_id`` in its workspace."""
-        from zettcode.sdk.errors import SessionBusyError, SessionNotFoundError
-        from zettcode.session_mode import MODE_BOT
+        from zettcode.sdk.errors import ConfigurationError, SessionBusyError, SessionNotFoundError
+        from zettcode.session_mode import MODE_BOT, MODE_GENERAL
 
         from ..agent.workbench import TuiSessionState, native_session_key
 
         workbench = self._ensure_workbench()
-        linked = workbench.session_for_bot(bot_id)
-        if linked is not None:
-            await self._workbench_activate(linked.key)
-            return linked.session_id or linked.key
-
         primary_ws = self.client.workspace.expanduser().resolve()
         target_ws = workspace.expanduser().resolve() if workspace is not None else primary_ws
+
+        linked = workbench.session_for_bot(bot_id)
+        if linked is not None:
+            linked_ws = linked.workspace.expanduser().resolve()
+            if linked_ws == target_ws:
+                linked.mode = MODE_BOT
+                linked.bot_id = bot_id
+                if linked.is_primary_local:
+                    if self.client.session.mode != MODE_BOT or self.client.session.bot_id != bot_id:
+                        self.client.session.set_mode(MODE_BOT, bot_id=bot_id)
+                elif linked.session_id and self._worker_pool is not None:
+                    worker = self._worker_pool.get(target_ws)
+                    if worker is not None and worker.usable:
+                        with contextlib.suppress(Exception):
+                            await worker.set_session_mode(linked.session_id, MODE_BOT, bot_id=bot_id)
+                if linked.status == "error" and not linked.load_not_found:
+                    linked.status = "unloaded"
+                    if linked.load_task is not None and linked.load_task.done():
+                        linked.load_task = None
+                await self._workbench_activate(linked.key)
+                if not linked.is_primary_local and linked.status == "error" and linked.load_not_found:
+                    # Linked session no longer exists on disk: discard stale entry and fall through to create fresh.
+                    workbench.remove_session(linked.key, hide_only=False)
+                    if bot_id in workbench.bots:
+                        workbench.bots[bot_id].session_key = None
+                    if session_id == linked.session_id:
+                        session_id = None
+                else:
+                    if not linked.is_primary_local and linked.key in workbench.sessions and linked.status != "error":
+                        # Re-assert Bot mode after `_load_unloaded_session` so stale disk metadata cannot revert it.
+                        await self._ensure_secondary_bot_mode(linked, bot_id)
+                    elif not linked.is_primary_local and linked.status == "error" and not linked.load_not_found:
+                        self._sync_right_panel(reset_override=True)
+                        self._invalidate_workbench()
+                        raise ConfigurationError(
+                            f"Could not load Bot session {linked.session_id or linked.key}; please retry"
+                        )
+                    self._sync_right_panel(reset_override=True)
+                    self._invalidate_workbench()
+                    return linked.session_id or linked.key
+            # Bot workspace changed via `/bot edit --workspace`: detach old-workspace session & reset its stale Bot link.
+            linked.mode = MODE_GENERAL
+            linked.bot_id = None
+            driver = cast(Any, linked.driver)
+            if driver is not None and hasattr(driver, "mode"):
+                # A secondary driver that has not opened yet would otherwise re-assert the old Bot on its first prompt.
+                driver.mode = MODE_GENERAL
+                driver.bot_id = None
+                driver._synced_settings = None
+            if linked.is_primary_local:
+                with contextlib.suppress(Exception):
+                    self.client.session.set_mode(MODE_GENERAL, bot_id=None)
+            elif linked.session_id and self._worker_pool is not None:
+                old_worker = self._worker_pool.get(linked_ws)
+                if old_worker is not None and old_worker.usable:
+                    with contextlib.suppress(Exception):
+                        await old_worker.set_session_mode(linked.session_id, MODE_GENERAL, bot_id=None)
+            if bot_id in workbench.bots:
+                workbench.bots[bot_id].session_key = None
 
         if target_ws != primary_ws:
             entry = workbench.ensure_workspace(target_ws, added_at=time())
@@ -1231,22 +1687,64 @@ class WorkbenchMixin(ShellState):
             if session_id:
                 cand_key = native_session_key(session_id)
                 existing = workbench.sessions.get(cand_key)
-                if existing is not None and existing.workspace == target_ws:
-                    existing.mode = MODE_BOT
-                    existing.bot_id = bot_id
-                    if bot_id in workbench.bots:
-                        workbench.bots[bot_id].session_key = existing.key
-                    await self._workbench_activate(existing.key)
+                if existing is None or existing.workspace.expanduser().resolve() != target_ws:
+                    # Register as unloaded so `_workbench_activate` actually loads persisted conversation history.
+                    existing = TuiSessionState(
+                        key=cand_key,
+                        workspace=target_ws,
+                        session_id=session_id,
+                        runtime_kind="native",
+                        mode=MODE_BOT,
+                        bot_id=bot_id,
+                        model=entry.default_model or (self.model.name if self.model is not None else None),
+                        title=name or bot_id,
+                        transcript=self._new_secondary_transcript(),
+                        status="unloaded",
+                        last_activity_at=time(),
+                    )
+                    workbench.add_session(existing)
+                existing.mode = MODE_BOT
+                existing.bot_id = bot_id
+                if bot_id in workbench.bots:
+                    workbench.bots[bot_id].session_key = existing.key
+                # Ensure the worker/server session also records mode="bot" so `_sync_secondary_lock` keeps it.
+                if (
+                    self._worker_pool is not None
+                    and (worker := self._worker_pool.get(target_ws)) is not None
+                    and worker.usable
+                ):
+                    with contextlib.suppress(Exception):
+                        await worker.set_session_mode(session_id, MODE_BOT, bot_id=bot_id)
+                if existing.status == "error" and not existing.load_not_found:
+                    # Reset transient load error back to unloaded so re-opening retries loading from disk.
+                    existing.status = "unloaded"
+                    if existing.load_task is not None and existing.load_task.done():
+                        existing.load_task = None
+                await self._workbench_activate(existing.key)
+                if existing.key in workbench.sessions and existing.status != "error":
+                    await self._ensure_secondary_bot_mode(existing, bot_id)
+                    self._sync_right_panel(reset_override=True)
+                    self._invalidate_workbench()
                     return existing.session_id or existing.key
+                if existing.key in workbench.sessions and existing.status == "error" and not existing.load_not_found:
+                    # Preserve transient I/O or worker errors as retryable instead of discarding disk history.
+                    self._sync_right_panel(reset_override=True)
+                    self._invalidate_workbench()
+                    raise ConfigurationError(f"Could not load Bot session {session_id}; please retry")
+                # Stale/missing session on disk: discard and fall through to creating a fresh Bot session.
+                workbench.remove_session(existing.key, hide_only=False)
+                if bot_id in workbench.bots:
+                    workbench.bots[bot_id].session_key = None
+
             self._workbench_draft_seq += 1
-            key = native_session_key(session_id) if session_id else f"draft:bot:{bot_id}:{self._workbench_draft_seq}"
+            key = f"draft:bot:{bot_id}:{self._workbench_draft_seq}"
             transcript = self._new_secondary_transcript()
             transcript.welcome(WELCOME)
             model = entry.default_model or (self.model.name if self.model is not None else None)
             session = TuiSessionState(
                 key=key,
                 workspace=target_ws,
-                session_id=session_id,
+                session_id=None,
                 runtime_kind="native",
                 mode=MODE_BOT,
                 bot_id=bot_id,
@@ -1267,9 +1765,13 @@ class WorkbenchMixin(ShellState):
             self._invalidate_workbench()
             return session.session_id or session.key
 
-        # Bot targets the primary workspace: refuse switching the primary client while a model turn is in progress.
-        if getattr(self.client, "busy", False):
+        # Bot targets the primary workspace: refuse switching the primary client while a turn or side question runs.
+        if self._primary_is_busy():
             raise SessionBusyError("Cannot switch to a Bot session while a turn is in progress")
+
+        stop_side = getattr(self, "_stop_primary_side_answer", None)
+        if callable(stop_side):
+            await stop_side()
 
         # Leave any active external foreground session so the primary Bot session is never bound to it.
         if self._foreground_choice is not None:
@@ -1288,7 +1790,9 @@ class WorkbenchMixin(ShellState):
             except (SessionNotFoundError, FileNotFoundError, LookupError):
                 resumed = False
             if resumed:
-                if self._visible_is_primary():
+                if self.client.session.id == session_id:
+                    # The resumed session is the primary one — shown, or hidden behind a secondary that stays on
+                    # screen: it is the primary that becomes the Bot's, never the unrelated secondary.
                     self.client.session.set_mode(MODE_BOT, bot_id=bot_id)
                     self._sync_primary_workbench()
                     if bot_id in workbench.bots and self._primary_session_key is not None:
@@ -1297,35 +1801,29 @@ class WorkbenchMixin(ShellState):
                     self._invalidate_workbench()
                     return self.client.session.id
                 active = workbench.active_session()
-                if active is not None:
-                    active.mode = MODE_BOT
-                    active.bot_id = bot_id
+                if active is not None and active.session_id == session_id:
+                    await self._ensure_secondary_bot_mode(active, bot_id)
                     if bot_id in workbench.bots:
                         workbench.bots[bot_id].session_key = active.key
                     self._sync_right_panel(reset_override=True)
                     self._invalidate_workbench()
                     return active.session_id or active.key
 
-        self.agent.new_session(mode=MODE_BOT, bot_id=bot_id)
+        self.client.sessions.new(mode=MODE_BOT, bot_id=bot_id)
         if name:
             with contextlib.suppress(Exception):
                 await self.client.session.rename(name)
-        self._primary_transcript.clear()
-        self._primary_transcript.welcome(WELCOME)
-        self._session_title = name or self.client.session.title
-        self._usage = self.client.usage
-        self._sync_primary_workbench()
+        await self._reset_primary_to_new_session(switch_to_primary=True, start_new_session=False)
+        if name:
+            self._session_title = name
         if (
             self._primary_session_key is not None
             and (primary_state := workbench.sessions.get(self._primary_session_key)) is not None
         ):
             primary_state.title = name or primary_state.title
-            if not self._visible_is_primary():
-                self._switch_active_view(primary_state)
             if bot_id in workbench.bots:
                 workbench.bots[bot_id].session_key = self._primary_session_key
-        self._sync_lock()
-        self._refresh_tasks()
+        self._save_workbench()
         self._sync_right_panel(reset_override=True)
         self._invalidate_workbench()
         return self.client.session.id
@@ -1377,9 +1875,11 @@ class WorkbenchMixin(ShellState):
     def _workbench_activate_bot(self, bot_id: str) -> None:
         workbench = self._ensure_workbench()
         linked = workbench.session_for_bot(bot_id)
-        if linked is not None:
+        if linked is not None and not (linked.status == "error" and linked.load_not_found):
             self._request_activate(linked.key)
             return
+        # A linked session whose file is gone goes through `open_bot_session`, which discards the stale entry and
+        # starts a fresh conversation instead of showing the same "not found" transcript again.
         if self._on_activate_bot_callback is not None:
             self._on_activate_bot_callback(bot_id)
             return
@@ -1460,6 +1960,8 @@ class WorkbenchMixin(ShellState):
         from ..agent.workbench import TuiSessionState
 
         for item in items:
+            if item.key in self._deleted_session_keys:
+                continue
             if item.has_more_on_disk:
                 workbench.ensure_workspace(item.workspace).has_more_on_disk = True
             existing = workbench.sessions.get(item.key)
@@ -1595,7 +2097,9 @@ class WorkbenchMixin(ShellState):
         self._sidebar_visible = False
         self._clear_sidebar_pointer_ui()
         self.app.request_layout()
-        self.app.focus(self.composer)
+        # Focus goes back to the composer only when the right panel does not hold it: a reader typing there keeps typing.
+        if not self._right_panel_focused():
+            self.app.focus(self.composer)
         self.app.invalidate()
 
     def _workbench_toggle_collapse(self, workspace: Path) -> None:
@@ -1648,6 +2152,9 @@ class WorkbenchMixin(ShellState):
             if entry is not None:
                 entry.has_more_on_disk = more
             for item in items:
+                if item.key in self._deleted_session_keys:
+                    # A scan that was already running must not bring back a session deleted in the meantime.
+                    continue
                 existing = workbench.sessions.get(item.key)
                 if existing is not None:
                     self._seed_from_discovered(existing, item)
@@ -1904,23 +2411,46 @@ class WorkbenchMixin(ShellState):
 
     async def _workbench_activate(self, session_key: str) -> None:
         workbench = self._ensure_workbench()
+        if session_key in self._pending_delete_keys:
+            return
         target = workbench.sessions.get(session_key)
         if target is None:
             return
         self._workbench_activate_seq += 1
         seq = self._workbench_activate_seq
+        if (
+            target.status == "error"
+            and not target.load_not_found
+            and target.session_id is not None
+            and not target.is_primary_local
+        ):
+            target.status = "unloaded"
+            if target.load_task is not None and target.load_task.done():
+                target.load_task = None
         if target.status == "unloaded":
             task = target.load_task
             if task is None or task.done():
                 task = asyncio.create_task(self._load_unloaded_session(target))
                 target.load_task = task
-            await task
+            # Wait without adopting the load's cancellation: a detach or delete cancels the load, and this
+            # activation then ends quietly instead of raising CancelledError in whoever started it.
+            try:
+                await asyncio.wait({task})
+            except asyncio.CancelledError:
+                task.cancel()
+                raise
+            if task.cancelled():
+                return
         elif not target.is_primary_local and target.runtime_kind == "native":
             try:
                 await self._sync_secondary_lock(target)
             except Exception as error:  # noqa: BLE001 - surface worker error cleanly inside session
                 self.flash(f"Could not inspect session lock: {describe_error(error)}", level="error")
-        if seq != self._workbench_activate_seq or workbench.sessions.get(session_key) is not target:
+        if (
+            seq != self._workbench_activate_seq
+            or session_key in self._pending_delete_keys
+            or workbench.sessions.get(session_key) is not target
+        ):
             return
         self._switch_active_view(target)
         if self.app.screens.top is self.app.screens.base:
@@ -2024,6 +2554,11 @@ class WorkbenchMixin(ShellState):
         if session.session_id is None:
             session.status = "idle"
             return
+        if session.key in self._pending_delete_keys or (
+            self._workbench is not None and self._workbench.sessions.get(session.key) is not session
+        ):
+            # Detached or deleted before the load began: leave it unloaded rather than reopening it behind the user.
+            return
         try:
             if session.runtime_kind == "external" and session.harness_id is not None:
                 from zettcode.sdk.external_session import ForegroundSession
@@ -2097,9 +2632,13 @@ class WorkbenchMixin(ShellState):
                 session.driver = self._build_native_driver(session)
                 await self._sync_secondary_lock(session)
             session.status = "idle"
+            session.load_not_found = False
             if self._workbench is not None and self._workbench.active_session_key == session.key:
                 self._sync_right_panel()
         except Exception as error:  # noqa: BLE001 - surface load error cleanly inside session
+            from zettcode.sdk.errors import SessionNotFoundError
+
+            session.load_not_found = isinstance(error, (SessionNotFoundError, FileNotFoundError, LookupError))
             session.transcript = self._new_secondary_transcript()
             session.transcript.error(f"Could not load session: {describe_error(error)}")
             session.status = "error"
@@ -2314,6 +2853,8 @@ class WorkbenchMixin(ShellState):
             ),
             model=session.model,
             effort=session.effort,
+            mode=session.mode,
+            bot_id=session.bot_id,
         )
 
     def _build_external_driver(self, session: TuiSessionState, fg=None):
@@ -2338,7 +2879,15 @@ class WorkbenchMixin(ShellState):
         if workbench is None:
             return None
         session = workbench.active_session()
-        if session is None or session.is_primary_local:
+        if session is None:
+            if self._pending_delete_keys:
+                self.flash("Session is being deleted; please wait", level="info")
+                return False
+            return None
+        if session.key in self._pending_delete_keys:
+            self.flash("Session is being deleted; please wait", level="info")
+            return False
+        if session.is_primary_local:
             return None
 
         is_cmd = self._is_command(value) if command is None else command
@@ -2469,7 +3018,7 @@ class WorkbenchMixin(ShellState):
 
     def _schedule_secondary_title(self, session: TuiSessionState, question: str | None = None) -> None:
         """Start (or retry) automatic naming for a secondary native session."""
-        if session.runtime_kind != "native":
+        if session.runtime_kind != "native" or self._session_is_closing(session):
             return
         session.auto_title_pending = True
         if question and not session.auto_title_question:
@@ -2612,6 +3161,12 @@ class WorkbenchMixin(ShellState):
             session.transcript.error(f"Unknown command: {name}. Try /help.")
             self.app.request_layout()
             return True
+        if not command.matches_mode(session.mode or MODE_GENERAL):
+            # The lookup above is not filtered by mode, so a Bot-only command would otherwise run in a general session.
+            allowed = "/".join(command.modes)
+            session.transcript.error(f"{command.name} is only available in {allowed} sessions.")
+            self.app.request_layout()
+            return False
 
         busy = session.is_working or session.is_attention
         try:
@@ -3681,6 +4236,7 @@ class WorkbenchMixin(ShellState):
         return False
 
     def _workbench_close_session(self, session_key: str) -> None:
+        """Detach (deactivate & release the OS session lock) without hiding or deleting the session."""
         workbench = self._workbench
         if workbench is None:
             return
@@ -3688,61 +4244,404 @@ class WorkbenchMixin(ShellState):
         if session is None:
             return
         if session.is_primary_local:
-            self.flash("Cannot close the primary session", level="info")
+            if self._primary_is_busy():
+                self.flash("Wait for the active turn to finish or cancel it before detaching", level="info")
+                return
+            asyncio.ensure_future(self._release_primary_session(session_key))
             return
         if session.is_working or session.is_attention:
-            dialog = Dialog(
-                Text(f"Cancel active run and close {session.title!r}?"),
-                title="Close active session",
+            dialog = ConfirmDialog(
+                f"Cancel active run and release lock on {session.title!r}?",
+                title="Detach active session",
+                tone="warning",
                 actions=[
-                    DialogAction("Cancel run & close", lambda: self._confirm_close_session(session_key)),
-                    DialogAction("Keep", self.close_page),
+                    ConfirmAction(
+                        "Cancel run & detach", lambda: self._confirm_close_session(session_key), tone="danger"
+                    ),
+                    ConfirmAction("Keep", self.close_page),
                 ],
                 on_cancel=self.close_page,
             )
-            self.app.push_screen(Screen(dialog, name=PAGE_SCREEN, modal=True))
+            self.app.push_screen(Screen(centered(dialog, scrim=True), name=PAGE_SCREEN, modal=True))
             return
+        if session.session_id is None:
+            # An unsaved draft with unsent text is the reader's work: confirm before it disappears.
+            is_active = workbench.active_session_key == session_key
+            draft = self.composer.text if is_active else session.draft
+            follow_ups = self._follow_ups if is_active else session.follow_ups
+            steering = self._steering if is_active else session.steering
+            if draft.strip() or follow_ups or steering or session.queued_commands:
+                dialog = ConfirmDialog(
+                    f"Discard unsaved draft {session.title!r} and its unsent text?",
+                    title="Discard draft",
+                    tone="warning",
+                    actions=[
+                        ConfirmAction("Discard", lambda: self._confirm_close_session(session_key), tone="danger"),
+                        ConfirmAction("Keep", self.close_page),
+                    ],
+                    on_cancel=self.close_page,
+                )
+                self.app.push_screen(Screen(centered(dialog, scrim=True), name=PAGE_SCREEN, modal=True))
+                return
         self._finish_close_session(session_key)
 
     def _confirm_close_session(self, session_key: str) -> None:
         self.close_page()
         self._finish_close_session(session_key)
 
-    def _finish_close_session(self, session_key: str) -> None:
+    async def _release_primary_session(self, session_key: str) -> None:
+        """Release the primary session's OS lock by moving primary to a fresh session while keeping the old row visible."""
+        from ..agent.workbench import TuiSessionState
+
         workbench = self._workbench
         if workbench is None:
             return
+        session = workbench.sessions.get(session_key)
+        if session is None or not session.is_primary_local:
+            return
+        if self._primary_is_busy():
+            self.flash("Wait for the active turn to finish or cancel it before detaching", level="info")
+            return
+        old_sid = session.session_id
+        old_ws = session.workspace.expanduser().resolve()
+        old_title = session.title
+        old_mode = session.mode
+        old_bot_id = session.bot_id
+        old_kind = session.runtime_kind
+        old_harness = session.harness_id
+        old_model = session.model
+        old_effort = session.effort
+        old_pinned = session.pinned
+        old_activity = session.last_activity_at
+        # A detach releases the lock; it must not throw away what the reader typed or queued. The reset below
+        # discards the primary's unsent state, so carry it over to the detached row.
+        if self._visible_is_primary():
+            old_draft = self.composer.text
+            old_draft_images = dict(self.composer.images)
+            old_draft_pastes = dict(self.composer.pastes)
+            old_follow_ups = list(self._follow_ups)
+            old_follow_up_selected = self._follow_up_selected
+            old_follow_ups_held = self._follow_ups_held
+            old_editing_slot = self._editing_slot
+            old_steering = list(self._steering)
+            old_steering_meta = list(self._steering_meta)
+            old_steering_sent = self._steering_sent
+        else:
+            old_draft = session.draft
+            old_draft_images = dict(session.draft_images)
+            old_draft_pastes = dict(session.draft_pastes)
+            old_follow_ups = list(session.follow_ups)
+            old_follow_up_selected = session.follow_up_selected
+            old_follow_ups_held = session.follow_ups_held
+            old_editing_slot = session.editing_slot
+            old_steering = list(session.steering)
+            old_steering_meta = list(session.steering_meta)
+            old_steering_sent = session.steering_sent
+
+        if old_kind == "external" and self._foreground_choice is not None:
+            leave_fg = getattr(self, "_leave_foreground", None)
+            if callable(leave_fg):
+                leave_fg()
+            else:
+                self._foreground_choice = None
+                self._foreground_session = None
+            await self._reset_primary_to_new_session(
+                switch_to_primary=self._visible_is_primary(), start_new_session=True, discard_old_state=True
+            )
+        else:
+            persistence = getattr(getattr(getattr(self.client, "_agent", None), "runtime", None), "persistence", None)
+            has_data = False
+            if old_sid and persistence is not None:
+                with contextlib.suppress(ValueError, OSError):
+                    folder = persistence.session_dir(old_sid)
+                    has_data = folder.is_dir() and any(entry.name != "session.lock" for entry in folder.iterdir())
+            if not has_data:
+                self.flash("Session is already idle with no saved history to detach", level="info")
+                return
+            await self._reset_primary_to_new_session(
+                switch_to_primary=self._visible_is_primary(), start_new_session=True, discard_old_state=True
+            )
+
+        # Keep the detached saved session visible in the sidebar as an unloaded (unlocked) entry.
+        if old_sid and session_key not in workbench.sessions:
+            detached = TuiSessionState(
+                key=session_key,
+                workspace=old_ws,
+                session_id=old_sid,
+                runtime_kind=old_kind,
+                harness_id=old_harness,
+                mode=old_mode,
+                bot_id=old_bot_id,
+                model=old_model,
+                effort=old_effort,
+                title=old_title,
+                transcript=self._new_secondary_transcript(),
+                status="unloaded",
+                last_activity_at=old_activity,
+                pinned=old_pinned,
+                is_primary_local=False,
+                draft=old_draft,
+                draft_images=old_draft_images,
+                draft_pastes=old_draft_pastes,
+                follow_ups=old_follow_ups,
+                follow_up_selected=old_follow_up_selected,
+                follow_ups_held=old_follow_ups_held,
+                editing_slot=old_editing_slot,
+                steering=old_steering,
+                steering_meta=old_steering_meta,
+                steering_sent=old_steering_sent,
+            )
+            workbench.add_session(detached)
+            if old_pinned:
+                workbench.pinned_session_keys.add(detached.key)
+            if old_bot_id and old_bot_id in workbench.bots:
+                workbench.bots[old_bot_id].session_key = detached.key
+        self._save_workbench()
+        self._sync_right_panel()
+        self._invalidate_workbench()
+        self.flash(f"Detached {old_title!r} (lock released)", level="info")
+
+    def _finish_close_session(self, session_key: str) -> None:
+        workbench = self._workbench
+        if workbench is None or session_key in self._pending_delete_keys:
+            return
+        session = workbench.sessions.get(session_key)
+        if session is None:
+            return
         was_active = workbench.active_session_key == session_key
-        removed = workbench.remove_session(session_key, hide_only=True)
-        if removed is not None:
-
-            async def _cleanup() -> None:
-                for task in (
-                    removed.side_task,
-                    removed.command_task,
-                    removed.run_task,
-                    removed.title_task,
-                    removed.external_history_task,
-                ):
-                    if task is not None and not task.done():
-                        task.cancel()
-                        with contextlib.suppress(asyncio.CancelledError, asyncio.TimeoutError):
-                            await asyncio.wait_for(task, timeout=1.5)
-                if removed.driver is not None:
-                    with contextlib.suppress(Exception):
-                        await asyncio.wait_for(removed.driver.close(), timeout=2.0)
-                elif removed.runtime_kind == "native" and removed.session_id and self._worker_pool is not None:
-                    worker = self._worker_pool.get(removed.workspace.expanduser().resolve())
-                    if worker is not None:
-                        with contextlib.suppress(Exception):
-                            await asyncio.wait_for(worker.close_session(removed.session_id), timeout=2.0)
-
-            asyncio.ensure_future(_cleanup())
+        if session.session_id is None:
+            # Unsaved draft with nothing on disk: remove it cleanly.
+            removed = workbench.remove_session(session_key, hide_only=False)
+            if removed is not None:
+                asyncio.ensure_future(self._cleanup_removed_session(removed))
+        else:
+            # Persisted session: reserve before switching/detaching so clicks or submits cannot hit a closing driver.
+            self._pending_delete_keys.add(session_key)
+            if was_active and self._primary_session_key is not None:
+                if (primary := workbench.sessions.get(self._primary_session_key)) is not None:
+                    self._switch_active_view(primary)
+            asyncio.ensure_future(self._detach_secondary_session(session))
+            self._save_workbench()
+            self._invalidate_workbench()
+            self.flash(f"Detached {session.title!r} (lock released)", level="info")
+            return
         if was_active and self._primary_session_key is not None:
             if (primary := workbench.sessions.get(self._primary_session_key)) is not None:
                 self._switch_active_view(primary)
         self._save_workbench()
         self._invalidate_workbench()
+
+    async def _detach_secondary_session(self, session: TuiSessionState) -> None:
+        """Stop active tasks on a secondary session, close its driver/slot to release the OS lock, and mark unloaded."""
+        # A detach voids any activation still waiting on this session, exactly as a delete does.
+        self._workbench_activate_seq += 1
+        try:
+            await self._cleanup_removed_session(session)
+            session.driver = None
+            session.status = "unloaded"
+            session.locked = False
+            session.pending_approval = None
+            session.pending_question = None
+            session.unread = False
+        finally:
+            self._pending_delete_keys.discard(session.key)
+        self._sync_right_panel()
+        self._invalidate_workbench()
+
+    async def _cleanup_removed_session(self, removed: TuiSessionState) -> None:
+        current = asyncio.current_task()
+        # Cancelling a run can finish through the driver's own callback and spawn the next queued item, so sweep
+        # again until nothing new is running: a task created behind the sweep would outlive the session.
+        for _ in range(3):
+            pending = [
+                task
+                for task in (
+                    removed.load_task,
+                    removed.side_task,
+                    removed.command_task,
+                    removed.run_task,
+                    removed.title_task,
+                    removed.external_history_task,
+                )
+                if task is not None and not task.done() and task is not current
+            ]
+            if not pending:
+                break
+            for task in pending:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError, asyncio.TimeoutError):
+                    await asyncio.wait_for(task, timeout=1.5)
+        # A load that was still running would otherwise finish after the detach and reopen the session.
+        removed.load_task = None
+        if removed.driver is not None:
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(removed.driver.close(), timeout=2.0)
+        elif removed.runtime_kind == "native" and removed.session_id and self._worker_pool is not None:
+            worker = self._worker_pool.get(removed.workspace.expanduser().resolve())
+            if worker is not None:
+                with contextlib.suppress(Exception):
+                    await asyncio.wait_for(worker.close_session(removed.session_id), timeout=2.0)
+
+    def _workbench_delete_session(self, session_key: str) -> None:
+        workbench = self._workbench
+        if workbench is None:
+            return
+        session = workbench.sessions.get(session_key)
+        if session is None:
+            return
+        if session.is_primary_local and self._primary_is_busy():
+            self.flash("Wait for the active turn to finish or cancel it before deleting", level="info")
+            return
+        if session.locked or (session.is_primary_local and getattr(self.client.session, "locked", False)):
+            self.flash("This session is open in another ZettCode process and cannot be deleted", level="error")
+            return
+        prompt = (
+            f"Cancel active run and permanently delete {session.title!r}?"
+            if (session.is_working or session.is_attention)
+            else f"Permanently delete session {session.title!r} and its saved history?"
+        )
+        dialog = ConfirmDialog(
+            prompt,
+            title="Delete session",
+            tone="danger",
+            actions=[
+                ConfirmAction("Delete", lambda: self._confirm_delete_session(session_key), tone="danger"),
+                ConfirmAction("Cancel", self.close_page),
+            ],
+            on_cancel=self.close_page,
+        )
+        self.app.push_screen(Screen(centered(dialog, scrim=True), name=PAGE_SCREEN, modal=True))
+
+    def _confirm_delete_session(self, session_key: str) -> None:
+        self.close_page()
+        asyncio.ensure_future(self._finish_delete_session(session_key))
+
+    async def _finish_delete_session(self, session_key: str) -> None:
+        from zettcode.sdk.errors import SessionBusyError, SessionLockedError, SessionNotFoundError
+        from zettcode.sdk.external_session import delete_foreground_session
+
+        workbench = self._workbench
+        if workbench is None or session_key in self._pending_delete_keys:
+            return
+        session = workbench.sessions.get(session_key)
+        if session is None:
+            return
+        title = session.title
+        sid = session.session_id
+        ws = session.workspace.expanduser().resolve()
+        runtime_kind = session.runtime_kind
+
+        if session.is_primary_local:
+            if self._primary_is_busy():
+                self.flash("Wait for the active turn to finish or cancel it before deleting", level="info")
+                return
+            self._pending_delete_keys.add(session_key)
+            expected_fg = self._foreground_choice
+            expected_epoch = getattr(self.client, "_session_epoch", 0)
+            was_primary_visible = self._visible_is_primary()
+            before_act_seq = self._workbench_activate_seq
+            try:
+                if runtime_kind == "external" and expected_fg is not None:
+                    # Verify & delete external foreground journal first so lock/IO errors leave primary untouched.
+                    if sid:
+                        with contextlib.suppress(SessionNotFoundError):
+                            await asyncio.to_thread(delete_foreground_session, ws, sid)
+                    # Only clear foreground & reset if the user didn't switch sessions while deletion awaited.
+                    if self._foreground_choice is expected_fg and getattr(self._foreground_session, "id", None) == sid:
+                        leave_fg = getattr(self, "_leave_foreground", None)
+                        if callable(leave_fg):
+                            leave_fg()
+                        else:
+                            self._foreground_choice = None
+                            self._foreground_session = None
+                        keep_focus = was_primary_visible and self._workbench_activate_seq == before_act_seq
+                        await self._reset_primary_to_new_session(switch_to_primary=keep_focus, discard_old_state=True)
+                else:
+                    # Stop side question before deleting; `sessions.delete` validates & rolls back on failure.
+                    stop_side = getattr(self, "_stop_primary_side_answer", None)
+                    if callable(stop_side):
+                        await stop_side()
+                    deleted_switched = False
+                    if sid:
+                        try:
+                            await self.client.sessions.delete(sid)
+                            deleted_switched = True
+                        except SessionNotFoundError:
+                            deleted_switched = False
+                    after_epoch = getattr(self.client, "_session_epoch", 0)
+                    still_target = self._foreground_choice is None and (
+                        self.client.session.id == sid or (deleted_switched and after_epoch == expected_epoch + 1)
+                    )
+                    if still_target:
+                        keep_focus = was_primary_visible and self._workbench_activate_seq == before_act_seq
+                        await self._reset_primary_to_new_session(
+                            switch_to_primary=keep_focus,
+                            start_new_session=(self.client.session.id == sid),
+                            discard_old_state=True,
+                        )
+            except (SessionBusyError, SessionLockedError, OSError) as error:
+                self.flash(f"Could not delete session: {describe_error(error)}", level="error")
+                return
+            finally:
+                self._pending_delete_keys.discard(session_key)
+            self._deleted_session_keys.add(session_key)
+            if session_key != self._primary_session_key:
+                workbench.sessions.pop(session_key, None)
+            workbench.hidden_keys.discard(session_key)
+            workbench.pinned_session_keys.discard(session_key)
+            if sid and self._on_session_deleted_callback is not None:
+                with contextlib.suppress(Exception):
+                    self._on_session_deleted_callback(sid, ws)
+            self._save_workbench()
+            self._invalidate_workbench()
+            self.flash(f"Deleted session {title!r}", level="info")
+            return
+
+        if session.locked:
+            self.flash("This session is open in another ZettCode process and cannot be deleted", level="error")
+            return
+        self._pending_delete_keys.add(session_key)
+        # If the user is currently viewing the session being deleted, switch to primary BEFORE awaiting cleanup/delete
+        # so they cannot submit into a closing session and won't be yanked back if they switch to a third session.
+        if workbench.active_session_key == session_key and self._primary_session_key is not None:
+            if (primary := workbench.sessions.get(self._primary_session_key)) is not None:
+                self._switch_active_view(primary)
+        try:
+            await self._cleanup_removed_session(session)
+            session.driver = None
+            if sid:
+                try:
+                    if runtime_kind == "external":
+                        with contextlib.suppress(SessionNotFoundError):
+                            await asyncio.to_thread(delete_foreground_session, ws, sid)
+                    else:
+                        await self._delete_native_session_on_disk(sid, ws, suppress_missing=True)
+                except (SessionBusyError, SessionLockedError, OSError) as error:
+                    # Reset cleanly to unloaded so re-activating rebuilds a fresh driver instead of hitting a closed one.
+                    session.status = "unloaded"
+                    session.pending_approval = None
+                    session.pending_question = None
+                    self._invalidate_workbench()
+                    self.flash(f"Could not delete session: {describe_error(error)}", level="error")
+                    return
+        finally:
+            self._pending_delete_keys.discard(session_key)
+
+        still_active = workbench.active_session_key == session_key
+        self._deleted_session_keys.add(session_key)
+        workbench.remove_session(session_key, hide_only=False)
+        workbench.hidden_keys.discard(session_key)
+        workbench.pinned_session_keys.discard(session_key)
+        if sid and self._on_session_deleted_callback is not None:
+            with contextlib.suppress(Exception):
+                self._on_session_deleted_callback(sid, ws)
+        if still_active and self._primary_session_key is not None:
+            if (primary := workbench.sessions.get(self._primary_session_key)) is not None:
+                self._switch_active_view(primary)
+        self._save_workbench()
+        self._sync_right_panel()
+        self._invalidate_workbench()
+        self.flash(f"Deleted session {title!r}", level="info")
 
     def _ordered_visible_sessions(self) -> list[TuiSessionState]:
         workbench = self._ensure_workbench()
@@ -3857,13 +4756,17 @@ class WorkbenchMixin(ShellState):
             self.close_page()
             self.app.exit()
 
-        dialog = Dialog(
-            Text(f"{bg_or_multi} active session(s) running. Cancel them and exit?"),
+        dialog = ConfirmDialog(
+            f"{bg_or_multi} active session(s) running.\nCancel them and exit?",
             title="Exit ZettCode",
-            actions=[DialogAction("Cancel runs & exit", _proceed), DialogAction("Stay", self.close_page)],
+            tone="warning",
+            actions=[
+                ConfirmAction("Cancel runs & exit", _proceed, tone="danger"),
+                ConfirmAction("Stay", self.close_page),
+            ],
             on_cancel=self.close_page,
         )
-        self.app.push_screen(Screen(dialog, name=PAGE_SCREEN, modal=True))
+        self.app.push_screen(Screen(centered(dialog, scrim=True), name=PAGE_SCREEN, modal=True))
         return True
 
     def _workbench_badge(self) -> TextLine:
@@ -4097,6 +5000,9 @@ class WorkbenchMixin(ShellState):
             self._workbench.rebind_session_id(session_key, session_id)
         if sess is not None and sess.runtime_kind == "native":
             self._ensure_inbox_watch(sess.workspace)
+            if sess.bot_id and self._on_bot_session_bound_callback is not None:
+                with contextlib.suppress(Exception):
+                    self._on_bot_session_bound_callback(sess.bot_id, session_id)
         self._invalidate_workbench()
 
     def _on_driver_status(self, session_key: str, status: str) -> None:
@@ -4215,9 +5121,19 @@ class WorkbenchMixin(ShellState):
         if session.key == workbench.active_session_key:
             self.app.invalidate()
 
+    def _session_is_closing(self, session: TuiSessionState) -> bool:
+        """Return whether ``session`` is being detached or deleted, has left the workbench, or is already unloaded."""
+        workbench = self._workbench
+        if workbench is None or workbench.sessions.get(session.key) is not session:
+            return True
+        return session.key in self._pending_delete_keys or session.status == "unloaded"
+
     def _on_driver_finished(self, session_key: str, completed: bool, outcome: str, turn: TurnContext | None) -> None:
         workbench = self._workbench
         if workbench is None or (session := workbench.sessions.get(session_key)) is None:
+            return
+        if self._session_is_closing(session):
+            # A detach or delete cancelled this turn: its late finish must not revive the session or drain its queues.
             return
         session.status = "idle"
         session.turn_started_at = None
@@ -4244,6 +5160,9 @@ class WorkbenchMixin(ShellState):
 
     def _drain_secondary_after_work(self, session: TuiSessionState) -> None:
         """Start the next queued command, follow-up, or broker message after ``session`` settles."""
+        if self._session_is_closing(session):
+            # Closing a session cancels its run; that cancellation must not start the next queued item.
+            return
         if session.command_task is not None and not session.command_task.done():
             return
         is_active = self._workbench is not None and self._workbench.active_session_key == session.key
@@ -4280,6 +5199,10 @@ class WorkbenchMixin(ShellState):
         for cleanup in cleanups:
             with contextlib.suppress(Exception):
                 cleanup()
+        async_cleanups, self._workbench_async_cleanups = self._workbench_async_cleanups, []
+        for async_cleanup in async_cleanups:
+            with contextlib.suppress(Exception):
+                await async_cleanup()
         self._teardown_right_panel(clear_override=True)
         task, self._workbench_discovery_task = self._workbench_discovery_task, None
         if task is not None and not task.done():

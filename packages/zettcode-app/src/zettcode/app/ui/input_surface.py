@@ -9,6 +9,7 @@ from dataclasses import dataclass
 from zettcode.harness import HarnessCommand, HarnessInputCatalog, HarnessMention
 from zettcode.mention import MentionProvider, MentionRegistry
 from zettcode.plugin_api.commands import Command, CommandContext, CommandResult
+from zettcode.session_mode import MODE_GENERAL
 from zettcode.tui import CompletionItem
 
 #: Cross-harness session commands always owned by ZettCode, never forwarded to an external harness.
@@ -65,6 +66,8 @@ def _subcommand_completions(
     command: Command,
     prefix: str,
     adjuster: SubcommandAdjuster | None,
+    *,
+    mode: str = MODE_GENERAL,
 ) -> tuple[CompletionItem, ...]:
     items = tuple(
         CompletionItem(
@@ -74,7 +77,7 @@ def _subcommand_completions(
             current=option.current,
         )
         for option in command.options()
-        if option.name.startswith(prefix)
+        if option.matches_mode(mode) and option.name.startswith(prefix)
     )
     if adjuster is None:
         return items
@@ -131,18 +134,32 @@ class NativeInputSurface(InputSurface):
         mentions: Callable[[], MentionRegistry | None],
         *,
         subcommand_items: SubcommandAdjuster | None = None,
+        session_mode: Callable[[], str] | None = None,
     ) -> None:
         self._commands = commands
         self._mentions = mentions
         self._subcommand_items = subcommand_items
+        self._session_mode = session_mode
+
+    def _current_mode(self) -> str:
+        if self._session_mode is None:
+            return MODE_GENERAL
+        return self._session_mode() or MODE_GENERAL
+
+    def _visible_commands(self) -> tuple[Command, ...]:
+        mode = self._current_mode()
+        return tuple(command for command in self._commands() if command.matches_mode(mode))
 
     def _lookup(self, name: str) -> Command | None:
+        return next((command for command in self._visible_commands() if command.name == name), None)
+
+    def _lookup_any(self, name: str) -> Command | None:
         return next((command for command in self._commands() if command.name == name), None)
 
     def slash_items(self, prefix: str) -> tuple[CompletionItem, ...]:
         return tuple(
             CompletionItem(command.name, description=command.description, type=command.type)
-            for command in self._commands()
+            for command in self._visible_commands()
             if command.name.startswith(prefix)
         )
 
@@ -150,7 +167,7 @@ class NativeInputSurface(InputSurface):
         command = self._lookup(command_name)
         if command is None:
             return ()
-        return _subcommand_completions(command, prefix, self._subcommand_items)
+        return _subcommand_completions(command, prefix, self._subcommand_items, mode=self._current_mode())
 
     def mention_items(self, query: str) -> tuple[CompletionItem, ...]:
         registry = self._mentions()
@@ -169,7 +186,7 @@ class NativeInputSurface(InputSurface):
         return registry is not None and registry.expand_token(token) is not None
 
     def help_commands(self) -> tuple[Command, ...]:
-        return tuple(self._commands())
+        return self._visible_commands()
 
     def route_submit(self, value: str) -> SubmitRoute:
         if value.startswith("/"):
@@ -177,6 +194,13 @@ class NativeInputSurface(InputSurface):
             command = self._lookup(name)
             if command is not None:
                 return HostCommandRoute(command, argument)
+            restricted = self._lookup_any(name)
+            if restricted is not None:
+                allowed = "/".join(restricted.modes)
+                return BlockedCommandRoute(
+                    restricted.name,
+                    f"{restricted.name} is only available in {allowed} sessions.",
+                )
         return PromptRoute(value, expand_host_mentions=True)
 
 

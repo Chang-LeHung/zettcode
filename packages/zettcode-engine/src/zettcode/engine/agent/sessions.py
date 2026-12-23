@@ -8,7 +8,7 @@ the rest of the shell does.
 
 from __future__ import annotations
 
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -108,6 +108,25 @@ class SessionsMixin(ContextMixin):
         """Switch future turns to a session."""
         self.runtime.use_session(session_id)
 
+    def delete_session(
+        self,
+        session_id: str,
+        *,
+        verify: Callable[[], None] | None = None,
+    ) -> bool:
+        """Permanently delete a stored session directory when no process holds its lock.
+
+        Raises:
+            ValueError: ``session_id`` is blank, unsafe, currently active on this agent, or rejected by ``verify``.
+            SessionLocked: Another process holds the session open.
+        """
+        target = session_id.strip()
+        if not target:
+            raise ValueError("Session ID cannot be empty")
+        if target == self.session_id:
+            raise ValueError("Cannot delete the currently active session; start or switch to another session first")
+        return self.runtime.persistence.delete_session(target, verify=verify)
+
     def fork_session(self) -> str:
         """Copy this conversation's context into a new session, and return its id.
 
@@ -157,9 +176,31 @@ class SessionsMixin(ContextMixin):
         The cheap half, and the one that changes state; everything it does is assignment.
         """
         session_id, session = stored.session_id, stored.session
+        persistence = self.runtime.persistence
+        session_path_fn = getattr(persistence, "session_path", None)
+        previous_id = self.session_id
+        self.use_session(session_id)
+        if callable(session_path_fn):
+            path = session_path_fn(session_id)
+            valid = path.is_file()
+            if valid:
+                # Re-verify header identity after taking the session lock so a deleted/replaced snapshot cannot install.
+                # Only the header is read: a full parse of a session that changed since it was loaded would run here,
+                # on the event loop that called this assignment-only half.
+                try:
+                    header_fn = getattr(persistence, "read_header", None)
+                    if callable(header_fn):
+                        live_header = header_fn(session_id)
+                    else:
+                        live_header = persistence.read(session_id).header
+                    valid = live_header is not None and live_header.session_id == session_id
+                except (OSError, ValueError):
+                    valid = False
+            if not valid:
+                self.use_session(previous_id)
+                raise ValueError(f"Unknown session: {session_id}")
         self.runtime.usage.seed(session_id, stored.usage)
         self.runtime.usage.seed_cache_hit_rate(session_id, stored.cache_hit_rate)
-        self.use_session(session_id)
         # Pick up where the session left off: the model it last used, when this configuration
         # still has it. A session that never recorded one, or whose model is gone, keeps whatever
         # is selected now — the shell says so in the second case.

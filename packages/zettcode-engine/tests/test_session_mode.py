@@ -17,9 +17,10 @@ from zettcode.engine.agent import ZettCodeAgent
 from zettcode.engine.core import ZettCodeEngine
 from zettcode.engine.dialogue.side import SideQuestions
 from zettcode.engine.extensions.compaction import OnDemandCompaction
+from zettcode.engine.extensions.context import ContextExtension
 from zettcode.engine.extensions.usage import UsageExtension
 from zettcode.engine.plugins import Plugin, PluginContext, load_plugins
-from zettcode.engine.plugins.services import COMPACTION, SIDES, USAGE
+from zettcode.engine.plugins.services import COMPACTION, CONTEXT, SIDES, USAGE
 from zettcode.engine.storage import SessionLocked, SessionStore
 from zettcode.engine.storage.metadata import SessionMetadata
 from zettcode.session_mode import (
@@ -88,7 +89,7 @@ def test_bot_role_validation_and_plugin_loader_registration(tmp_path: Path) -> N
         system_prompt="Delegate implementation work to worktree daemons.",
     )
     assert role.default_worker_permission == "full"
-    assert role.default_max_concurrency == 3
+    assert role.default_max_concurrency == 5
 
     with pytest.raises(ValueError, match="Invalid BotRole name"):
         BotRole(name="Bad Name", title="Bad", description="", system_prompt="")
@@ -164,6 +165,7 @@ class _MinimalRuntimePlugin(Plugin[PluginContext]):
 
     def activate(self, ctx: PluginContext) -> None:
         ctx.agent.provide(COMPACTION, OnDemandCompaction(None))
+        ctx.agent.provide(CONTEXT, ContextExtension())
         ctx.agent.provide(USAGE, UsageExtension())
         ctx.agent.provide(SIDES, SideQuestions())
 
@@ -241,6 +243,43 @@ def test_engine_session_mode_lifecycle_and_lock_check(tmp_path: Path) -> None:
         assert not runtime.persistence.session_dir("orphan-check").exists()
     finally:
         runtime.persistence.set_mode = orig_set_mode  # type: ignore[method-assign]
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+async def test_install_session_checks_the_live_header_without_reparsing(tmp_path: Path, monkeypatch, replaced):
+    agent = ZettCodeAgent.preview(
+        _config(tmp_path),
+        load=lambda cfg, shared: load_plugins(cfg, builtins=(_MinimalRuntimePlugin,), shared=shared, entry_points=()),
+    )
+    try:
+        store = agent.runtime.persistence
+        previous_id = agent.session_id
+        session_id = "stored"
+        await store.append(session_id, "req", UserMessage(content="first"))
+        stored = agent.load_session(session_id)
+        # Another store instance writes a new message without updating the first store's parse cache.
+        writer = SessionStore(store.root, store.workspace)
+        await writer.append(session_id, "req", UserMessage(content="second"))
+        if replaced:
+            path = store.session_path(session_id)
+            header, tail = path.read_bytes().split(b"\n", 1)
+            record = json.loads(header)
+            record["session_id"] = "different"
+            path.write_bytes(json.dumps(record).encode("utf-8") + b"\n" + tail)
+
+        def no_full_read(_session_id):
+            pytest.fail("install_session must not read the whole conversation")
+
+        monkeypatch.setattr(store, "read", no_full_read)
+        if replaced:
+            with pytest.raises(ValueError, match="Unknown session: stored"):
+                agent.install_session(stored)
+            assert agent.session_id == previous_id
+        else:
+            agent.install_session(stored)
+            assert agent.session_id == session_id
+    finally:
+        await agent.aclose()
 
 
 def test_store_set_mode_checks_write_failure_on_fresh_session_and_preserves_concurrent_metadata(

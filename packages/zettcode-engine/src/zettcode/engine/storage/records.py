@@ -109,6 +109,7 @@ class SessionLine(BaseModel):
     session_id: str
     parent_session_id: str | None = None
     agent_name: str | None = None
+    is_fork: bool = False
     created_at: datetime
 
 

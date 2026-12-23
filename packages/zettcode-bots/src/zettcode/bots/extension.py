@@ -11,6 +11,7 @@ In ``mode="general"`` sessions or coding subagents, both hooks are zero-overhead
 
 from __future__ import annotations
 
+import asyncio
 import json
 from collections.abc import Callable
 from typing import Any
@@ -99,13 +100,15 @@ class BotOrchestratorExtension(AgentExtension):
         bot = coordinator.registry.find(bot_id) if bot_id else None
         role_name = bot.role if bot is not None else session_bot_role(context)
         role = self._resolve_role(role_name)
+        effective_role_slug = role_name or role.name
+        display_title = role.title if effective_role_slug == role.name else effective_role_slug
 
-        lines: list[str] = [f"# Bot Mode ({role.title})", ""]
+        lines: list[str] = [f"# Bot Mode ({display_title})", ""]
         if bot is not None:
             lines.extend(
                 [
                     f"- Bot: **{bot.name}** (`{bot.bot_id}`)",
-                    f"- Role: `{role.name}`",
+                    f"- Role: `{effective_role_slug}`",
                     f"- Target workspace: `{bot.workspace}`",
                     f"- Worker permission: `{bot.worker_permission}` | Max concurrency: `{bot.max_concurrency}`",
                     "",
@@ -141,7 +144,7 @@ class BotOrchestratorExtension(AgentExtension):
         """Inject Bot role and live task-queue instructions when running in ``mode="bot"``."""
         if not is_bot_mode(context) or self._is_subagent(context):
             return
-        prompt = self._build_system_prompt(context)
+        prompt = await asyncio.to_thread(self._build_system_prompt, context)
         instructions = [m for m in context.state.messages if isinstance(m, SystemMessage)]
         context.add_message(SystemMessage(content=prompt), index=len(instructions))
 
@@ -232,8 +235,8 @@ class BotOrchestratorExtension(AgentExtension):
                             {"error": f"Invalid status {status!r}; expected {sorted(VALID_TASK_STATUSES)}"}
                         )
                     filter_status = cleaned
-                tasks = coordinator.list_tasks(resolved, status=filter_status)  # type: ignore[arg-type]
-                counts = coordinator.counts(resolved)
+                tasks = await asyncio.to_thread(coordinator.list_tasks, resolved, status=filter_status)  # type: ignore[arg-type]
+                counts = await asyncio.to_thread(coordinator.counts, resolved)
                 return json.dumps(
                     {
                         "bot_id": resolved,
@@ -270,7 +273,7 @@ class BotOrchestratorExtension(AgentExtension):
             try:
                 resolved = self._require_bot_id(bot_id)
                 coordinator = coordinator_provider()
-                task = coordinator.get_task(resolved, task_id)
+                task = await asyncio.to_thread(coordinator.get_task, resolved, task_id)
                 return json.dumps(_format_task_detail(task), indent=2)
             except (ZettCodeError, ValueError) as error:
                 return json.dumps({"error": str(error)})
@@ -296,6 +299,8 @@ class BotOrchestratorExtension(AgentExtension):
                 reason: Short cancellation reason recorded in the task ledger.
                 cleanup_worktree: When True, also removes the task's git worktree directory.
             """
+            from zettcode.sdk.bot_runner import TaskCancelWorktreeError
+
             try:
                 resolved = self._require_bot_id(bot_id)
                 coordinator = coordinator_provider()
@@ -306,6 +311,11 @@ class BotOrchestratorExtension(AgentExtension):
                     cleanup_worktree=cleanup_worktree,
                 )
                 return json.dumps(_format_task_brief(task), indent=2)
+            except TaskCancelWorktreeError as error:
+                payload = _format_task_brief(error.task)
+                payload["warning"] = str(error)
+                payload["worktree_error"] = str(error.worktree_error)
+                return json.dumps(payload, indent=2)
             except (ZettCodeError, ValueError) as error:
                 return json.dumps({"error": str(error)})
 

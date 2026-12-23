@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import asyncio
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
@@ -32,10 +34,12 @@ from zettcode.tui import (
     MouseAction,
     MouseEvent,
     Size,
+    Slot,
     Style,
     Text,
     TextArea,
     TextEvent,
+    VBox,
     Widget,
     event_key,
 )
@@ -118,6 +122,14 @@ class _RecordingProvider(RightPanelProvider):
 
 def _install_right_panels(app, providers: tuple[RightPanelProvider, ...]) -> None:
     app.agent.runtime.plugins = replace(app.agent.runtime.plugins, right_panels=providers)
+
+
+async def _wait_until(predicate: Callable[[], bool]) -> None:
+    async def poll() -> None:
+        while not predicate():
+            await asyncio.sleep(0.01)
+
+    await asyncio.wait_for(poll(), timeout=5)
 
 
 def test_resolve_sidebar_widths_preserves_main_pane_and_collapses_narrow():
@@ -266,9 +278,9 @@ def test_left_sidebar_renders_collapsible_bots_and_workspaces_sections(tmp_path:
     snap = h.render()
     text = snap.text
 
-    assert "▾ BOTS" in text
+    assert "▾ ◈ BOTS" in text
     assert "Planner" in text and "2⚡" in text and "1…" in text
-    assert "▾ WORKSPACES" in text
+    assert "▾ ◫ WORKSPACES" in text
     assert "Fix bug" in text
     assert wb.sort_frozen is False  # Focused on a Bot row — never freezes workspace sort order.
 
@@ -284,7 +296,7 @@ def test_left_sidebar_renders_collapsible_bots_and_workspaces_sections(tmp_path:
     h.press("left")
     assert wb.bots_section_collapsed is True
     collapsed_text = h.render().text
-    assert "▸ BOTS" in collapsed_text and "1⚡" in collapsed_text
+    assert "▸ ◈ BOTS" in collapsed_text and "1⚡" in collapsed_text
     assert "Planner" not in collapsed_text
 
     # Clicking '+' on the BOTS section header invokes on_new_bot; clicking '+' on WORKSPACES invokes on_add_workspace.
@@ -460,6 +472,48 @@ async def test_right_panel_focus_isolation_divider_drag_narrow_collapse_and_comm
     await app._stop_workbench()
 
 
+def test_right_panel_click_focuses_the_clicked_widget_instead_of_the_first():
+    first = _InteractivePanelWidget("First")
+    second = _InteractivePanelWidget("Second")
+    body = VBox([Slot(first, size=4), Slot(second, size=4)])
+    panel = RightSidebarContainer("Inspector", body, on_close=lambda: None, on_leave=lambda: None)
+    harness = Harness(panel, width=32, height=12)
+    harness.render()
+    harness.focus(first)
+
+    assert harness.dispatch(MouseEvent(x=second.rect.x + 1, y=second.rect.y, action=MouseAction.DOWN, button=0))
+    assert harness.focused_widget() is second
+    harness.press("down")
+    assert second.keys == ["down"]
+    assert first.keys == []
+
+
+async def test_hiding_left_sidebar_does_not_take_focus_from_right_panel(tmp_path: Path, monkeypatch):
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(140, 30)
+    provider = _RecordingProvider(modes=(MODE_GENERAL,))
+    _install_right_panels(app, (provider,))
+    try:
+        app._toggle_sidebar()
+        app._sync_right_panel()
+        app._focus_right_panel()
+        assert app._sidebar_shown_now()
+        focused = provider.last_widget
+        assert focused is not None
+        assert app.app.focused_widget() is focused
+
+        app._toggle_sidebar()
+
+        assert not app._sidebar_shown_now()
+        assert app.app.focused_widget() is focused
+        app.app.dispatch(KeyEvent(key="down"))
+        assert focused.keys == ["down"]
+    finally:
+        await app._stop_workbench()
+
+
 async def test_right_panel_fault_isolation_and_shutdown_unmount(tmp_path: Path, monkeypatch):
     monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
 
@@ -564,8 +618,6 @@ async def test_right_panel_request_refresh_reentrancy_and_build_failure_suppress
             del widget
             if self.ctx is not None:
                 self.ctx.request_refresh()
-
-    import asyncio
 
     app = build_app()
     app._workspaces_file = tmp_path / "workspaces.json"
@@ -716,14 +768,32 @@ async def test_right_panel_ctrl_x_shift_r_ctrl_d_hover_body_click_and_modal_esca
     assert app.app.screens.top is unrelated
     app.close_page()
 
-    # Focusable non-text panel widget supports '[' / ']' resizing via bubble_event.
+    # Focusable non-text panel widget supports '[' (move divider left = widen) / ']' (move divider right = narrow).
     interactive = _RecordingProvider(name="interactive", title="Interactive", modes=(MODE_GENERAL,), auto_open=True)
     _install_right_panels(app, (interactive,))
     app._sync_right_panel(reset_override=True)
     app._focus_right_panel()
     before_w = app._right_panel_width
-    app.app.dispatch(TextEvent(text="]"))
+    app.app.dispatch(TextEvent(text="["))
     assert app._right_panel_width == before_w + 2
+    app.app.dispatch(TextEvent(text="]"))
+    assert app._right_panel_width == before_w
+
+    # Focusing right panel shows distinct accent bar & tinted header fill vs unfocused (without noisy text badges).
+    focused_canvas = app.app.render()
+    assert app._right_panel_container is not None
+    r_rect = app._right_panel_container.rect
+    focused_header = "".join(focused_canvas.cells[r_rect.y][r_rect.x + dx].character for dx in range(r_rect.width))
+    focused_bg = focused_canvas.cells[r_rect.y][r_rect.x + 2].style.background
+    assert focused_header.startswith("▌◈")
+    assert "FOCUS" not in focused_header
+    app._focus_composer()
+    unfocused_canvas = app.app.render()
+    r_rect = app._right_panel_container.rect
+    unfocused_header = "".join(unfocused_canvas.cells[r_rect.y][r_rect.x + dx].character for dx in range(r_rect.width))
+    unfocused_bg = unfocused_canvas.cells[r_rect.y][r_rect.x + 2].style.background
+    assert not unfocused_header.startswith("▌")
+    assert focused_bg != unfocused_bg
 
     # Tight dual-sidebar terminal: sequential adjustments of left then right never jump unexpectedly,
     # and wide-screen preferences are restored once the terminal widens enough.
@@ -869,3 +939,678 @@ def test_bot_fork_deduplication_unified_live_flags_and_bot_a_key(tmp_path: Path)
     assert "b1" not in loaded.pinned_bot_ids
     loaded.upsert_bot(BotEntry(bot_id="b1", name="Planner", workspace=repo, pinned=False))
     assert loaded.bots["b1"].pinned is False
+
+
+def test_sidebar_delete_and_edit_shortcuts_and_focused_bot_session_footers(tmp_path: Path):
+    repo = (tmp_path / "repo").resolve()
+    repo.mkdir()
+    wb = WorkbenchState(repo, now=10.0)
+    gen = TuiSessionState("native:gen-1", repo, session_id="gen-1", title="Fix bug", last_activity_at=10.0)
+    wb.add_session(gen)
+    wb.upsert_bot(BotEntry(bot_id="b1", name="Planner", workspace=repo, running_tasks=1, pending_tasks=2))
+
+    events: list[tuple[str, str]] = []
+    sidebar = WorkspaceSidebar(
+        wb,
+        on_activate=lambda _k: None,
+        on_new_session=lambda _ws: None,
+        on_toggle_collapse=lambda _ws: None,
+        on_toggle_show_all=lambda _ws: None,
+        on_toggle_pin_workspace=lambda _ws: None,
+        on_toggle_pin_session=lambda _k: None,
+        on_close_session=lambda _k: None,
+        on_delete_session=lambda key: events.append(("delete_session", key)),
+        on_add_workspace=lambda: None,
+        on_leave=lambda: None,
+        on_new_bot=lambda: events.append(("new_bot", "")),
+        on_edit_bot=lambda bid: events.append(("edit_bot", bid)),
+        on_delete_bot=lambda bid: events.append(("delete_bot", bid)),
+    )
+
+    h = Harness(sidebar, width=28, height=16)
+    h.focus(sidebar)
+
+    # Select Bot row: footer clearly displays Bot shortcuts (edit, pin, del, Enter, new) at 28 cols.
+    sidebar._selected = ("bot", repo, "b1")
+    bot_frame = h.text()
+    assert "e edit" in bot_frame and "p pin" in bot_frame and "d del" in bot_frame and "n new" in bot_frame
+
+    h.press("e")
+    h.press("d")
+    h.press("delete")
+    assert events == [("edit_bot", "b1"), ("delete_bot", "b1"), ("delete_bot", "b1")]
+
+    # Select Session row: at wider sidebar widths footer includes `d del`, and `d`/`Backspace` trigger on_delete_session.
+    events.clear()
+    h_wide = Harness(sidebar, width=36, height=16)
+    h_wide.focus(sidebar)
+    sidebar._selected = ("session", repo, "native:gen-1")
+    sess_frame = h_wide.text()
+    assert "c fold" in sess_frame and "i rename" in sess_frame and "d del" in sess_frame
+    h_wide.press("d")
+    h_wide.press("backspace")
+    assert events == [("delete_session", "native:gen-1"), ("delete_session", "native:gen-1")]
+
+
+async def test_workbench_delete_session_dialog_deletes_secondary_and_primary_sessions(tmp_path: Path):
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 28)
+    app.app.mount()
+    wb = app._ensure_workbench()
+    ws = app.client.workspace.expanduser().resolve()
+
+    deleted_calls: list[tuple[str, Path | None]] = []
+
+    async def fake_delete(session_id: str, *, workspace: Path | None = None) -> None:
+        deleted_calls.append((session_id, workspace))
+
+    app.client.sessions.delete = fake_delete  # type: ignore[method-assign]
+
+    # Add a secondary native session to the workbench and delete it via the confirmation dialog.
+    sec_sid = "sec-del-1"
+    sec_key = native_session_key(sec_sid)
+    sec = TuiSessionState(
+        sec_key,
+        ws,
+        session_id=sec_sid,
+        title="Old task",
+        status="idle",
+        last_activity_at=10.0,
+    )
+    wb.add_session(sec)
+
+    app._workbench_delete_session(sec_key)
+    assert app.app.screens.top.name == "page"
+    # Default button on destructive dialog is Cancel; move left to Delete before confirming.
+    app.app.dispatch(KeyEvent(key="left"))
+    app.app.dispatch(KeyEvent(key="enter"))
+    await _wait_until(lambda: sec_key not in wb.sessions)
+    assert sec_key not in wb.sessions
+    assert deleted_calls == [(sec_sid, ws)]
+
+    # Trigger delete dialog for primary session: switches to a fresh session and deletes the old session id.
+    deleted_calls.clear()
+    primary_key = app._primary_session_key
+    assert primary_key is not None
+    old_primary_sid = app.client.session.id
+
+    app._workbench_delete_session(primary_key)
+    assert app.app.screens.top.name == "page"
+    app.app.dispatch(KeyEvent(key="left"))
+    app.app.dispatch(KeyEvent(key="enter"))
+    await _wait_until(lambda: primary_key not in wb.sessions)
+    assert app.client.session.id != old_primary_sid
+    assert deleted_calls == [(old_primary_sid, None)]
+
+    # Secondary delete failure (e.g. SessionLockedError) resets session cleanly to unloaded with driver=None.
+    from zettcode.sdk.errors import SessionLockedError
+
+    async def fail_locked(_sid: str, *, workspace: Path | None = None) -> None:
+        del workspace
+        raise SessionLockedError("open elsewhere")
+
+    app.client.sessions.delete = fail_locked  # type: ignore[method-assign]
+    sec2 = TuiSessionState(
+        native_session_key("sec-locked-2"),
+        ws,
+        session_id="sec-locked-2",
+        title="Busy task",
+        status="working",
+        last_activity_at=12.0,
+    )
+    wb.add_session(sec2)
+    await app._finish_delete_session(sec2.key)
+    assert sec2.key in wb.sessions
+    assert sec2.driver is None
+    assert sec2.status == "unloaded"
+
+    # Locked session is refused upfront before opening a delete confirmation dialog.
+    sec2.locked = True
+    app._workbench_delete_session(sec2.key)
+    assert app.app.screens.top.name != "page"
+
+    # Primary session with a running side question is refused upfront before opening a delete dialog.
+    side_fut: asyncio.Task[None] = asyncio.create_task(asyncio.sleep(10))
+    app._side_task = side_fut
+    try:
+        app._workbench_delete_session(app._primary_session_key or "")
+        assert app.app.screens.top.name != "page"
+    finally:
+        side_fut.cancel()
+        try:
+            await side_fut
+        except asyncio.CancelledError:
+            pass
+        app._side_task = None
+
+    await app._stop_workbench()
+
+
+async def test_cold_boot_with_bots_still_discovers_workspace_sessions_when_loop_starts(tmp_path: Path, monkeypatch):
+    """If sync_bot_entries builds WorkbenchState before an asyncio loop runs, opening the sidebar still scans disk."""
+    from zettcode.app.agent.workbench import DiscoveredSession
+
+    ws = (tmp_path / "other-project").resolve()
+    ws.mkdir()
+    discovered_calls: list[bool] = []
+
+    def fake_discover(*, store: Path | None = None) -> list[DiscoveredSession]:
+        del store
+        discovered_calls.append(True)
+        return [
+            DiscoveredSession(
+                key="native:saved-99",
+                workspace=ws,
+                runtime_kind="native",
+                session_id="saved-99",
+                harness_id=None,
+                model=None,
+                effort=None,
+                title="Saved conversation",
+                updated_at=50.0,
+            )
+        ]
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", fake_discover)
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(130, 30)
+    app.app.mount()
+
+    # Simulate __init__ calling sync_bot_entries BEFORE any running event loop exists.
+    real_get_loop = asyncio.get_running_loop
+    monkeypatch.setattr(asyncio, "get_running_loop", lambda: (_ for _ in ()).throw(RuntimeError("no loop")))
+    app.sync_bot_entries([("b1", "Planner", ws, "orchestrator", None, 0, 0, False)])
+    assert app._workbench is not None
+    assert app._workbench.discovered is False
+    assert discovered_calls == []
+
+    # Once the event loop is running and the sidebar opens (or start_background runs), disk sessions are discovered!
+    monkeypatch.setattr(asyncio, "get_running_loop", real_get_loop)
+    app._toggle_sidebar()
+    assert app._workbench_discovery_task is not None
+    await asyncio.wait_for(app._workbench_discovery_task, 5)
+    assert app._workbench.discovered is True
+    assert "native:saved-99" in app._workbench.sessions
+    await app._stop_workbench()
+
+
+async def test_round6_bot_ownership_hidden_primary_reset_and_active_delete_races(tmp_path: Path):
+    """Verify P1 #1/#2/#8/#9 and P2 #14: ownership verification, error propagation, await races, hidden-primary reset."""
+    from zettcode.bots.editor import BotEditorPage
+    from zettcode.sdk.errors import SessionLockedError
+
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(130, 30)
+    app.app.mount()
+    wb = app._ensure_workbench()
+    ws = app.client.workspace.expanduser().resolve()
+
+    # 1. P1 #1: leave_deleted_bot_session MUST NOT delete an unrelated general session even if passed its session_id.
+    deleted_ids: list[str] = []
+
+    async def spy_delete(session_id: str, *, workspace: Path | None = None) -> None:
+        del workspace
+        deleted_ids.append(session_id)
+
+    app.client.sessions.delete = spy_delete  # type: ignore[method-assign]
+    gen_sid = "general-innocent-1"
+    gen = TuiSessionState(
+        native_session_key(gen_sid),
+        ws,
+        session_id=gen_sid,
+        title="Innocent General",
+        mode="general",
+        bot_id=None,
+        status="idle",
+        last_activity_at=10.0,
+    )
+    wb.add_session(gen)
+    wb.upsert_bot(BotEntry(bot_id="b-spoof", name="Spoof", workspace=ws, session_key=gen.key))
+    # Ownership check in session_for_bot refuses the general session!
+    assert wb.session_for_bot("b-spoof") is None
+    err = await app.leave_deleted_bot_session("b-spoof", session_id=gen_sid, workspace=ws)
+    assert err is None
+    assert gen.key in wb.sessions
+    assert deleted_ids == []
+
+    # 2. P1 #8: Deleting an active secondary switches away BEFORE awaiting delete, and user switching to a 3rd session
+    # during the await is NOT yanked back to primary when delete finishes.
+    gate = asyncio.Event()
+    started_del = asyncio.Event()
+
+    async def gated_delete(session_id: str, *, workspace: Path | None = None) -> None:
+        del session_id, workspace
+        started_del.set()
+        await gate.wait()
+
+    app.client.sessions.delete = gated_delete  # type: ignore[method-assign]
+    sec_a = TuiSessionState(native_session_key("sec-a"), ws, session_id="sec-a", title="Sec A", status="idle")
+    sec_c = TuiSessionState(native_session_key("sec-c"), ws, session_id="sec-c", title="Sec C", status="idle")
+    wb.add_session(sec_a)
+    wb.add_session(sec_c)
+    app._switch_active_view(sec_a)
+    assert wb.active_session_key == sec_a.key
+
+    del_task = asyncio.create_task(app._finish_delete_session(sec_a.key))
+    await started_del.wait()
+    # Already switched away from sec_a before delete finished!
+    assert wb.active_session_key != sec_a.key
+    # User switches to sec_c while sec_a is still deleting on disk.
+    app._switch_active_view(sec_c)
+    assert wb.active_session_key == sec_c.key
+    gate.set()
+    await del_task
+    assert sec_a.key not in wb.sessions
+    assert wb.active_session_key == sec_c.key
+
+    # 3. P1 #9: Resetting a hidden primary while viewing sec_c MUST NOT clobber sec_c's title/usage, and must discard
+    # old primary's pinned/draft state.
+    app._session_title = "Sec C Custom Title"
+    sec_c.title = "Sec C Custom Title"
+    primary_before = app._primary_session_state()
+    assert primary_before is not None
+    primary_before.pinned = True
+    primary_before.draft = "stale draft"
+    await app._reset_primary_to_new_session(switch_to_primary=False, start_new_session=True, discard_old_state=True)
+    assert wb.active_session_key == sec_c.key
+    assert app._session_title == "Sec C Custom Title"
+    primary_after = app._primary_session_state()
+    assert primary_after is not None
+    assert primary_after.pinned is False
+    assert primary_after.draft == ""
+
+    # 4. P1 #2: leave_deleted_bot_session surfaces SessionLockedError instead of silently swallowing it.
+    app.client.session.set_mode("bot", bot_id="b-locked")
+
+    async def fail_locked(
+        _sid: str,
+        *,
+        workspace: Path | None = None,
+        expected_bot_id: str | None = None,
+    ) -> None:
+        del workspace, expected_bot_id
+        raise SessionLockedError("locked elsewhere")
+
+    app.client.sessions.delete = fail_locked  # type: ignore[method-assign]
+    err_locked = await app.leave_deleted_bot_session("b-locked", workspace=ws)
+    assert err_locked is not None
+    assert "locked" in err_locked.lower()
+
+    # 4b. P2 #10: Stale discovery snapshot cannot resurrect a deleted session key (tombstone check).
+    from zettcode.app.agent.workbench import DiscoveredSession
+
+    assert sec_a.key in app._deleted_session_keys
+    app._merge_discovered_sessions(
+        [
+            DiscoveredSession(
+                key=sec_a.key,
+                workspace=ws,
+                runtime_kind="native",
+                session_id="sec-a",
+                harness_id=None,
+                model=None,
+                effort=None,
+                title="Zombie Sec A",
+                updated_at=99.0,
+            )
+        ]
+    )
+    assert sec_a.key not in wb.sessions
+
+    # 5. P2 #14: Narrow BotEditorPage still gives custom role row 6 a non-zero editable rect.
+    editor = BotEditorPage(default_workspace=ws, on_submit=lambda _d: None, on_cancel=lambda: None)
+    editor._role_idx = len(editor._roles) - 1  # Custom
+    h_narrow = Harness(editor, width=32, height=16)
+    h_narrow.render()
+    assert 6 in editor._row_rects
+    assert editor._row_rects[6].width >= 4
+
+    # 6. `x` detach on a saved secondary session releases its slot/lock while keeping it visible & unloaded in sidebar.
+    sec_d = TuiSessionState(
+        native_session_key("sec-detach-1"), ws, session_id="sec-detach-1", title="Detach Me", status="idle"
+    )
+    wb.add_session(sec_d)
+    app._switch_active_view(sec_d)
+    app._workbench_close_session(sec_d.key)
+    await _wait_until(lambda: sec_d.status == "unloaded")
+    assert sec_d.key in wb.sessions
+    assert sec_d.key not in wb.hidden_keys
+    assert sec_d.status == "unloaded"
+    assert sec_d.driver is None
+    assert wb.active_session_key == app._primary_session_key
+
+    await app._stop_workbench()
+
+
+async def test_partial_bot_delete_keeps_the_sidebar_row_until_retry(tmp_path: Path, monkeypatch):
+    from zettcode.bots.tui_plugin import BotsTuiPlugin, _sync_host_bots
+    from zettcode.sdk.bot_runner import BotCoordinator
+    from zettcode.sdk.bot_tasks import BotTaskStore
+    from zettcode.sdk.bots import BotRegistry
+    from zettcode.sdk.errors import ConfigurationError
+    from zettcode.sdk.worktrees import WorktreeManager
+
+    workspace = tmp_path / "repo"
+    workspace.mkdir()
+    registry = BotRegistry(tmp_path / "bots.json")
+    coordinator = BotCoordinator(
+        registry=registry,
+        tasks=BotTaskStore(tmp_path / "bot-tasks"),
+        worktrees=WorktreeManager(tmp_path / "worktrees"),
+        list_workers=lambda: [],
+    )
+    bot = coordinator.create_bot("RetryBot", workspace, bot_id="retry-bot")
+    plugin = BotsTuiPlugin(coordinator_provider=lambda: coordinator)
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+
+    async def fail_after_marking_deleting(bot_id: str, *, cleanup_worktrees: bool = False) -> None:
+        registry.mark_deleting(bot_id)
+        raise ConfigurationError("worker is still stopping")
+
+    try:
+        await _sync_host_bots(app, coordinator)
+        workbench = app._ensure_workbench()
+        assert workbench.bots[bot.bot_id].name == "RetryBot"
+
+        with monkeypatch.context() as patch:
+            patch.setattr(coordinator, "delete_bot", fail_after_marking_deleting)
+            await plugin._run_delete_bot(app, bot.bot_id)
+        assert workbench.bots[bot.bot_id].name == "RetryBot (deleting)"
+        assert "worker is still stopping" in app._flash_text()
+
+        await plugin._run_delete_bot(app, bot.bot_id)
+        assert bot.bot_id not in workbench.bots
+        assert "Deleted Bot 'RetryBot'" in app._flash_text()
+    finally:
+        await app._stop_workbench()
+        await coordinator.aclose()
+
+
+async def test_round8_tui_submit_blocks_mode_restricted_commands_and_filters_daemon_worktrees(
+    tmp_path: Path, monkeypatch
+):
+    """Round 8 regressions:
+    1. `app.submit("/tasks" / "/dispatch" / "/cancel")` in a general session is blocked (never sent to model).
+    2. `discover_disk_sessions` excludes daemon sessions (`is_daemon=True`, Bot task ledger daemons) and managed Bot worktrees.
+    3. Cold-start `open_bot_session` on an unloaded linked session re-applies `mode="bot"`/`bot_id` after load.
+    """
+    from zett_agent.messages import UserMessage
+
+    from zettcode.app.agent.workbench import (
+        BotEntry,
+        TuiSessionState,
+        discover_disk_sessions,
+        native_session_key,
+    )
+    from zettcode.engine.storage.store import SessionPersistenceMixin
+    from zettcode.plugin_api.commands import Command, CommandResult
+    from zettcode.sdk.bot_runner import BotCoordinator
+    from zettcode.sdk.bot_tasks import BotTaskStore
+    from zettcode.sdk.bots import BotRegistry
+    from zettcode.sdk.worktrees import WorktreeManager
+
+    isolated_prefs = tmp_path / "workspaces.json"
+    monkeypatch.setattr("zettcode.app.agent.workbench.DEFAULT_WORKSPACES_FILE", isolated_prefs)
+
+    reg = BotRegistry(tmp_path / "bots.json")
+    tasks = BotTaskStore(tmp_path / "bot-tasks")
+    coord = BotCoordinator(
+        registry=reg,
+        tasks=tasks,
+        worktrees=WorktreeManager(tmp_path / "worktrees"),
+        dispatch_prompt=lambda *_a: asyncio.sleep(0),
+    )
+    app = build_app()
+    app._workspaces_file = isolated_prefs
+    monkeypatch.setattr(app, "_warm_workspace_worker", lambda _workspace: None)
+    # Register Bot-scoped commands directly on the shell to test real `app.submit` mode blocking.
+    app._commands = (
+        *app._commands,
+        *(
+            Command(
+                name=cmd_name,
+                description="bot only",
+                handler=lambda _ctx: CommandResult(notification="ran"),
+                type="plugin",
+                modes=(MODE_BOT,),
+            )
+            for cmd_name in ("/tasks", "/dispatch", "/cancel")
+        ),
+    )
+
+    flashed: list[tuple[str, str]] = []
+    orig_flash = app.flash
+
+    def spy_flash(msg: str, *, level: str = "info") -> None:
+        flashed.append((msg, level))
+        orig_flash(msg, level=level)
+
+    app.flash = spy_flash  # type: ignore[method-assign]
+    sent_prompts: list[str] = []
+    app._run_prompt = lambda text, *_a, **_kw: sent_prompts.append(text)  # type: ignore[method-assign]
+
+    # 1. General session: /tasks, /dispatch, /cancel MUST be blocked and NEVER sent to the model.
+    assert app._active_session_mode() == MODE_GENERAL
+    for restricted in ("/tasks", "/dispatch Fix bug :: details", "/cancel t-1"):
+        flashed.clear()
+        assert app.submit(restricted) is False
+        assert flashed and flashed[-1][1] == "error" and "only available in bot sessions" in flashed[-1][0]
+    assert sent_prompts == []
+
+    # 2. Daemon sessions (`is_daemon=True` or referenced in Bot task ledger) and managed Bot worktrees are filtered out.
+    store_root = tmp_path / "disc-store"
+    reg_root = tmp_path / "reg-root"
+    reg_root.mkdir()
+    disc_ws = (tmp_path / "disc-ws").resolve()
+    disc_ws.mkdir()
+    worktrees_root = tmp_path / "disc-worktrees"
+    wt_dir = worktrees_root / "alpha" / "t1"
+    wt_dir.mkdir(parents=True)
+
+    main_store = SessionPersistenceMixin(workspace=disc_ws, root=store_root)
+    await main_store.append("interactive-1", "r1", UserMessage(content="hi"))
+    main_store.set_model("interactive-1", "gpt-5")
+    fork_id = main_store.fork("interactive-1")
+    # Round 11 #3 & Round 12 #5: An untitled, model-less `/fork` MUST remain visible (`is_fork=True`) even if its
+    # `session.json` metadata is deleted and repaired purely from `data.jsonl` header!
+    await main_store.append("interactive-nomodel", "r1", UserMessage(content="draft msg"))
+    bare_fork_id = main_store.fork("interactive-nomodel")
+    repaired_fork_id = main_store.fork("interactive-nomodel")
+    (main_store.session_dir(repaired_fork_id) / "session.json").unlink(missing_ok=True)
+    # Trigger header-only metadata repair and confirm `is_fork=True` survives!
+    repaired_meta = main_store._metadata(repaired_fork_id)
+    assert repaired_meta is not None and repaired_meta.is_fork is True
+    await main_store.append(
+        "subagent-explore-1",
+        "r1",
+        UserMessage(content="explore"),
+        parent_session_id="interactive-1",
+        agent_name="explore",
+    )
+    # Legacy subagent written before `agent_name` was stamped: has `parent_session_id` but no title/model/effort.
+    await main_store.append(
+        "legacy-subagent-1",
+        "r1",
+        UserMessage(content="legacy explore"),
+        parent_session_id="interactive-1",
+    )
+    await main_store.append("daemon-flagged", "r1", UserMessage(content="work"))
+    main_store.mark_daemon("daemon-flagged")
+    await main_store.append("daemon-ledger", "r1", UserMessage(content="task"))
+    ledger_tasks = BotTaskStore(tmp_path / "disc-bot-tasks")
+    ledger_tasks.enqueue("alpha", "T", "P", task_id="t1")
+    ledger_tasks.mark_running("alpha", "t1", worktree_path=wt_dir, branch="b1", daemon_session_id="daemon-ledger")
+
+    wt_store = SessionPersistenceMixin(workspace=wt_dir, root=store_root)
+    await wt_store.append("wt-daemon-1", "r1", UserMessage(content="wt"))
+
+    discovered = discover_disk_sessions(
+        store=store_root, registry_root=reg_root, bot_tasks_dir=ledger_tasks.tasks_dir, worktrees_root=worktrees_root
+    )
+    discovered_ids = {item.session_id for item in discovered}
+    discovered_ws = {item.workspace for item in discovered}
+    assert "interactive-1" in discovered_ids
+    assert fork_id in discovered_ids
+    assert bare_fork_id in discovered_ids
+    assert repaired_fork_id in discovered_ids
+    assert "subagent-explore-1" not in discovered_ids
+    assert "legacy-subagent-1" not in discovered_ids
+    assert "daemon-flagged" not in discovered_ids
+    assert "daemon-ledger" not in discovered_ids
+    assert "wt-daemon-1" not in discovered_ids
+    assert wt_dir.resolve() not in discovered_ws
+
+    # Cold-start `open_bot_session` on an unloaded linked session whose disk metadata is general keeps mode="bot".
+    wb = app._ensure_workbench()
+    ws2 = (tmp_path / "ws2").resolve()
+    ws2.mkdir()
+    ws2_store = SessionPersistenceMixin(workspace=ws2, root=app._workbench_store())
+    await ws2_store.append("cold-bot-sess", "r1", UserMessage(content="previous"))
+    cold_bot = coord.create_bot("ColdBot", ws2, bot_id="cold-bot")
+    cold_sess = TuiSessionState(
+        native_session_key("cold-bot-sess"),
+        ws2,
+        session_id="cold-bot-sess",
+        mode=MODE_BOT,
+        bot_id=cold_bot.bot_id,
+        title="ColdBot",
+        status="unloaded",
+    )
+    wb.add_session(cold_sess)
+    wb.upsert_bot(BotEntry(bot_id=cold_bot.bot_id, name="ColdBot", workspace=ws2, session_key=cold_sess.key))
+
+    async def fake_sync_lock(_sess: TuiSessionState) -> None:
+        return None
+
+    app._sync_secondary_lock = fake_sync_lock  # type: ignore[method-assign]
+    await app.open_bot_session(cold_bot.bot_id, workspace=ws2, name="ColdBot", session_id="cold-bot-sess")
+    assert cold_sess.mode == MODE_BOT
+    assert cold_sess.bot_id == cold_bot.bot_id
+    assert getattr(cold_sess.driver, "mode", None) == MODE_BOT
+    assert getattr(cold_sess.driver, "bot_id", None) == cold_bot.bot_id
+
+    # 5. Round 9 #2: Secondary external session blocks mode-restricted Bot commands too.
+    ext_sess = TuiSessionState(
+        "ext:codex:ext-1",
+        ws2,
+        session_id="ext-1",
+        runtime_kind="external",
+        harness_id="codex",
+        model="gpt-5",
+        mode=MODE_GENERAL,
+        title="Codex ext",
+        status="idle",
+    )
+    wb.add_session(ext_sess)
+    wb.active_session_key = ext_sess.key
+    for restricted in ("/tasks", "/dispatch Fix :: details", "/cancel t-1"):
+        flashed.clear()
+        assert app.submit(restricted) is False
+        assert flashed and flashed[-1][1] == "error" and "only available in bot sessions" in flashed[-1][0]
+
+    # 6. Round 9 #3: `open_bot_session` primary-workspace resume landing on a secondary session updates its driver mode.
+    app.client.workspace = disc_ws
+    primary_ws = disc_ws
+    sec_on_primary = TuiSessionState(
+        native_session_key("resumed-sec"),
+        primary_ws,
+        session_id="resumed-sec",
+        mode=MODE_GENERAL,
+        bot_id=None,
+        title="Resumed",
+        status="idle",
+    )
+    sec_on_primary.driver = app._build_native_driver(sec_on_primary)
+    assert getattr(sec_on_primary.driver, "mode", None) == MODE_GENERAL
+    wb.add_session(sec_on_primary)
+    bot_primary = coord.create_bot("PrimBot", primary_ws, bot_id="prim-bot")
+    wb.upsert_bot(BotEntry(bot_id=bot_primary.bot_id, name="PrimBot", workspace=primary_ws))
+
+    async def fake_resume(sid: str, **_kw: object) -> None:
+        assert sid == "resumed-sec"
+        wb.active_session_key = sec_on_primary.key
+
+    app.resume_session = fake_resume  # type: ignore[method-assign]
+    await app.open_bot_session(bot_primary.bot_id, workspace=primary_ws, name="PrimBot", session_id="resumed-sec")
+    assert sec_on_primary.mode == MODE_BOT
+    assert sec_on_primary.bot_id == bot_primary.bot_id
+    assert getattr(sec_on_primary.driver, "mode", None) == MODE_BOT
+    assert getattr(sec_on_primary.driver, "bot_id", None) == bot_primary.bot_id
+
+    # 7. Round 9 #5 & Round 10 #3: Transient load error keeps session retryable AND a second open actually retries!
+    import pytest
+
+    from zettcode.sdk.errors import ConfigurationError
+
+    ws3 = (tmp_path / "ws3").resolve()
+    ws3.mkdir()
+    ws3_store = SessionPersistenceMixin(workspace=ws3, root=app._workbench_store())
+    await ws3_store.append("trans-sess", "r1", UserMessage(content="recoverable"))
+    transient_bot = coord.create_bot("TransientBot", ws3, bot_id="trans-bot")
+    wb.upsert_bot(BotEntry(bot_id=transient_bot.bot_id, name="TransientBot", workspace=ws3))
+    trans_key = native_session_key("trans-sess")
+
+    load_attempts = 0
+    orig_load_unloaded = app._load_unloaded_session
+
+    async def flaky_load_unloaded(sess: TuiSessionState) -> None:
+        nonlocal load_attempts
+        load_attempts += 1
+        if load_attempts == 1:
+            sess.status = "error"
+            sess.load_not_found = False
+            return
+        await orig_load_unloaded(sess)
+
+    app._load_unloaded_session = flaky_load_unloaded  # type: ignore[method-assign]
+    try:
+        with pytest.raises(ConfigurationError, match="please retry"):
+            await app.open_bot_session(
+                transient_bot.bot_id, workspace=ws3, name="TransientBot", session_id="trans-sess"
+            )
+        assert trans_key in wb.sessions
+        assert wb.sessions[trans_key].status == "error"
+        assert load_attempts == 1
+
+        # Second open resets `status="error"` back to `"unloaded"` and retries loading successfully!
+        opened_id = await app.open_bot_session(
+            transient_bot.bot_id, workspace=ws3, name="TransientBot", session_id="trans-sess"
+        )
+        assert opened_id == "trans-sess"
+        assert load_attempts == 2
+        assert wb.sessions[trans_key].status == "idle"
+        assert wb.sessions[trans_key].mode == MODE_BOT
+        assert wb.sessions[trans_key].bot_id == transient_bot.bot_id
+    finally:
+        app._load_unloaded_session = orig_load_unloaded  # type: ignore[method-assign]
+
+    # 8. Round 11 #4: `open_bot_session` on a linked secondary session with `load_not_found=True` clears stale link
+    #    and falls through to create a fresh Bot draft rather than returning the missing session id.
+    missing_bot = coord.create_bot("MissingBot", ws3, bot_id="missing-bot")
+    missing_sess = TuiSessionState(
+        native_session_key("gone-sess"),
+        ws3,
+        session_id="gone-sess",
+        mode=MODE_BOT,
+        bot_id=missing_bot.bot_id,
+        title="MissingBot",
+        status="error",
+        load_not_found=True,
+    )
+    wb.add_session(missing_sess)
+    wb.upsert_bot(BotEntry(bot_id=missing_bot.bot_id, name="MissingBot", workspace=ws3, session_key=missing_sess.key))
+
+    recovered_key = await app.open_bot_session(
+        missing_bot.bot_id, workspace=ws3, name="MissingBot", session_id="gone-sess"
+    )
+    assert recovered_key.startswith("draft:bot:missing-bot:")
+    assert missing_sess.key not in wb.sessions
+    assert wb.bots[missing_bot.bot_id].session_key == recovered_key
+
+    await app._stop_workbench()
+    await coord.aclose()

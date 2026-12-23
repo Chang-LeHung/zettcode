@@ -155,7 +155,7 @@ class BotRole:
     description: str
     system_prompt: str
     default_worker_permission: str = "full"
-    default_max_concurrency: int = 3
+    default_max_concurrency: int = 5
 
     def __post_init__(self) -> None:
         if not isinstance(self.name, str) or not _ROLE_NAME_PATTERN.fullmatch(self.name):

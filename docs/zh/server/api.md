@@ -16,9 +16,10 @@ title: HTTP API 参考
 | --- | --- | --- |
 | `invalid` | 400 / 422 | 设置里的名字不存在;请求体校验失败;命令含有 shell 特殊字符。 |
 | `unauthorized` | 401 | token 缺失或不对。 |
-| `not_found` | 404 | 没有这个会话。 |
-| `busy` | 409 | 有一轮运行正在进行,而这个操作需要这个会话。 |
+| `not_found` | 404 | 没有这个会话、插件命令、Bot 或 Bot 任务。 |
+| `busy` | 409 | 有一轮运行正在进行，或会话正被其他操作占用。 |
 | `locked` | 409 | 另一个进程占着这个会话。 |
+| `worktree_error` | 409 | Git worktree 操作失败。 |
 | `nothing_to_do` | 409 | 没有可继续的中断请求。 |
 | `no_model` | 409 | 还没有配置模型,没有可用来运行 prompt 的代理。用 `POST /models` 加一个。 |
 | `timeout` | 504 | 运行的截止时间到了。 |
@@ -46,8 +47,8 @@ title: HTTP API 参考
 | `PATCH` | `/settings` | `{"model"?, "effort"?, "permission"?, "harness"?, "compact_percent"?}` | 更改后与 `GET /settings` 相同;至少给一个字段。`permission` 是 `deny`、`ask`、`safe` 或 `full`(`auto` 是 `full` 的旧名,会按 `full` 返回);`harness` 从下一次 prompt 起开启或关闭 just-in-time 工具 harness。`compact_percent` 大于 0、至多 100,从下一次请求起生效并写入配置文件;文件写不进去时,返回里带 `"unsaved": "<原因>"`,改动只在本次运行有效。有 run 在进行时,移动 `compact_percent` 会返回 `409`,其他字段不会。 |
 | `GET` | `/plugins` | — | `{"loaded": [...], "failures": [...], "entries": [{"name","origin","required","enabled","failure","setting","switchable","why"}], "triggers": [{"name","scope","state","detail"}]}`：名字、失败原因，以及面板会展示的每一条——其中也包括开关动不了的行（程序离不开的、配置文件攥着的、`[plugins] enabled = false` 下的所有插件），`switchable` 和 `why` 说的就是这些。`origin` 是插件的 entry-point 名字，开关就用它写；`enabled` 说的是**下次启动**是否做它的活；`required` 表示程序离不开它；`setting` 是决定该插件的配置键（`"skills.enabled"`），由 `[plugins] disable` 管的为空。每个插件都会列出，不管有没有加载。`triggers` 是已加载插件注册的每个触发器现在在哪儿，运行时启动之后才有：`scope` 是 `process` 或 `machine`，`state` 是 `pending`、`standby`、`running`、`skipped`、`finished`、`failed` 或 `stopped`，`detail` 说明 `standby`、`skipped` 和 `failed` 的原因——其他状态为空。 |
 | `PUT` | `/plugins/{name}` | `{"enabled": true\|false}` | 这个插件，按列表现在显示的样子。运行中的服务器不会加载或卸载任何东西：开关在进程启动时读一次，想立刻生效就重启服务器。装进来的插件记在插件开关文件里，编译进程序的写进服务器的配置文件；本机没有的名字会被拒绝（`400 invalid`）。 |
-| `GET` | `/commands` | — | `{"commands": [{"name", "summary", "when_busy", "subcommands"}]}` |
-| `POST` | `/commands/{name}` | `{"argument"}` | `{"message", "notification", "prompt", "shown"}` —— 如果有 `prompt`，客户端用它发下一个 `POST /prompts`，`shown` 作为对话里显示的那一行 |
+| `GET` | `/commands` | — | `{"commands": [{"name", "summary", "when_busy", "subcommands", "needs_more"}]}`。可选的 `session_id` 查询参数按指定会话的模式筛选命令和子命令，会话已打开或已保存都可以。不传则用当前会话；目标会话的模式读不到时，按 `general` 筛选。`subcommands` 是命令接受的第一个词；`needs_more` 中的词被菜单选中时只会填入输入框，等补齐后再运行。 |
+| `POST` | `/commands/{name}` | `{"argument"?, "session_id"?}` | `{"message", "notification", "prompt", "shown", "markdown", "cache"}`。如果有 `prompt`，客户端用它发下一个 `POST /prompts`，用 `shown` 作为对话里显示的那一行，`cache` 作为缓存模式；`markdown` 在独立视图展示。目标会话优先取请求体里的 `session_id`，其次取查询参数，最后用当前会话。命令仅适用于其他模式时返回 `400 invalid`；有运行在进行时，`when_busy="refuse"` 的命令返回 `409 busy`。 |
 | `GET` | `/mentions?query=&limit=50` | — | `{"mentions": [{"token","kind","name","description"}]}`:`@` 能指向的文件、skills 和插件资源。 |
 | `POST` | `/doctor` | `{"timeout"?: 30}` | `{"checks": [{"model","model_id","ok","seconds","detail","input_tokens","output_tokens"}]}`:对每个配置的模型各问一个短问题。 |
 
@@ -84,10 +85,12 @@ curl -X PATCH http://127.0.0.1:3290/settings \
 
 | 方法 | 路径 | 请求体 | 返回 |
 | --- | --- | --- | --- |
-| `GET` | `/sessions?limit=20` | — | `{"sessions": [{"id","title","created_at","updated_at","current","running"}]}`,最近活动的在前。`running` 为 true 表示该会话里正有运行在跑(当前会话,或被放到一边的会话)。 |
-| `POST` | `/sessions` | `{"title"?}` | 201,新会话,并成为当前会话。 |
-| `GET` | `/sessions/current` | — | `{"id","title","locked","usage"}` |
-| `POST` | `/sessions/{id}/open` | — | 打开的会话,成为当前会话;不存在时 404。 |
+| `GET` | `/sessions?limit=20` | — | `{"sessions": [{"id","title","created_at","updated_at","current","running","mode","bot_id"}]}`，最近活跃的在前。`running` 为 true 表示该会话里有运行在进行，无论它是当前会话还是已切到后台。 |
+| `POST` | `/sessions` | `{"title"?, "pin"?, "mode"?, "bot_id"?}` | 201，返回新会话，结构与列表中的条目相同。新会话成为当前会话，原会话中的运行继续。`pin` 默认 false，`mode` 默认 `general`。 |
+| `GET` | `/sessions/current` | — | `{"id","title","locked","usage","mode","bot_id"}`（`CurrentSessionOut`）。 |
+| `POST` | `/sessions/{id}/open` | `{"pin"?}`（可省略） | 已打开的会话（`CurrentSessionOut`），成为当前会话；不存在时返回 404。原会话中的运行继续；打开有运行在进行的会话时，连同该运行一起切回。设置 `pin` 后，持有期间即使会话空闲且已切到后台，也保留其槽位。 |
+| `DELETE` | `/sessions/{id}` | — | 200 `{"deleted": true}`。永久删除服务器工作区中已保存的原生会话。如果删除的是当前会话，服务器先切换到一个新会话。会话不存在时返回 `404 not_found`，使用中返回 `409 busy`，被另一个进程占用时返回 `409 locked`。 |
+| `POST` | `/sessions/{id}/mode` | `{"mode", "bot_id"?}` | 200，返回保存模式后的 `CurrentSessionOut`（普通会话为 `general`，Bot 会话为 `bot`）。不传 `bot_id` 会清除它。会话不存在时返回 `404 not_found`，被另一个进程占用时返回 `409 locked`。模式或 Bot ID 的值无效时返回 `400 invalid`，请求体校验失败时返回 `422 invalid`。 |
 | `POST` | `/sessions/current/rename` | `{"title"}` | 重命名后的会话。 |
 | `POST` | `/sessions/current/name` | — | 让模型给对话命名,返回新名字。 |
 | `POST` | `/sessions/current/fork` | — | 新会话,延续这个对话的上下文。 |
@@ -112,6 +115,40 @@ curl -X PATCH http://127.0.0.1:3290/settings \
 ```
 
 `cache_share` 在没有输入、或 provider 没报告缓存读取时为 `null`；`cache_reported` 区分这两种情况，后者为 `false`。客户端若自己用计数相除，应在它为 `false` 时停下，像终端那样干脆不显示这一项。
+
+## Bots
+
+还没配置模型时，也可以访问 Bot 注册表和任务账本。角色模板来自已加载的插件，因此服务器就绪前，`/bot-roles` 返回空列表。
+
+| 方法 | 路径 | 请求体 | 返回 |
+| --- | --- | --- | --- |
+| `GET` | `/bot-roles` | — | 200 `{"roles": [{"name","title","description","default_worker_permission","default_max_concurrency"}]}`。 |
+| `GET` | `/bots` | — | 200 `{"bots": [BotOut, ...]}`，包含尚未完成删除的 Bot。 |
+| `POST` | `/bots` | `{"name", "workspace"?, "bot_id"?, "role"?, "session_id"?, "worker_permission"?, "max_concurrency"?, "model"?, "effort"?, "custom_prompt"?, "base_branch"?, "pinned"?}` | 201 `BotOut`。`workspace` 默认为服务器工作区，`role` 默认为 `orchestrator`，`worker_permission` 默认为 `full`，`max_concurrency` 默认为 5（允许 1–32），`custom_prompt` 默认为空字符串，`pinned` 默认为 false。不传 `bot_id` 时根据 `name` 生成；创建时要绑定 `session_id`，就必须显式提供 `bot_id`。 |
+| `GET` | `/bots/{bot_id}` | — | 200 `BotOut`，即使 `deleting` 为 true 也能读取。 |
+| `PATCH` | `/bots/{bot_id}` | `POST /bots` 接受的字段（除 `bot_id` 外），均可省略 | 200 `BotOut`。未传的字段保持不变；显式传入 `null` 可清除 `session_id`、`model`、`effort` 或 `base_branch`。更换工作区时，如果没有显式绑定会话，则清除旧的绑定。 |
+| `DELETE` | `/bots/{bot_id}` | — | 200，返回已移除的 `BotOut`，其中任务计数取自删除前。停止其 worker，移除任务账本和注册记录。若还要删除任务 worktree，设置查询参数 `cleanup_worktrees=true`（默认 false）。 |
+| `GET` | `/bots/{bot_id}/tasks` | — | 200 `{"bot_id", "counts", "tasks": [BotTaskOut, ...]}`。可选的 `status` 查询参数只筛选 `tasks`，不影响 `counts`。 |
+| `POST` | `/bots/{bot_id}/tasks` | `{"title", "prompt", "task_id"?, "depends_on"?, "branch"?, "base_ref"?, "permission"?, "model"?, "effort"?, "auto_start"?}` | 201 `BotTaskOut`。`depends_on` 是任务 ID 列表，默认空列表；`auto_start` 默认为 true，要求协调器启动满足条件的任务。返回的任务不一定已经开始运行。 |
+| `GET` | `/bots/{bot_id}/tasks/{task_id}` | — | 200 `BotTaskOut`。 |
+| `POST` | `/bots/{bot_id}/tasks/{task_id}/cancel` | `{"reason"?, "cleanup_worktree"?}`（可省略） | 200 `BotTaskOut`。取消待执行或正在运行的任务，必要时先停止其 daemon；已结束的任务原样返回。`reason` 默认为 `Cancelled by user`，`cleanup_worktree` 默认为 false。若任务已取消但清理 worktree 失败，仍返回已取消的任务，`warning` 中带有原因。 |
+
+`BotOut` 包含 `bot_id`、`name`、`workspace`（路径字符串）、`role`、`session_id`、`worker_permission`、
+`max_concurrency`、`model`、`effort`、`custom_prompt`、`base_branch`、`pinned`、`deleting`、`created_at`、
+`updated_at` 和 `counts`。`session_id`、`model`、`effort`、`base_branch` 可以是 `null`。`counts` 中的
+`running`、`pending`、`completed`、`failed`、`cancelled` 和 `total` 均为整数。
+
+`BotTaskOut` 包含 `task_id`、`bot_id`、`title`、`prompt`、`status`、`depends_on`、`branch`、`base_ref`、
+`worktree_path`、`daemon_session_id`、`permission`、`model`、`effort`、`summary`、`output_excerpt`、`error`、
+`warning`、`created_at`、`started_at`、`finished_at` 和 `updated_at`。`status` 为 `pending`、`running`、
+`completed`、`failed` 或 `cancelled`，`depends_on` 是字符串数组。`branch`、`base_ref`、`worktree_path`、
+`daemon_session_id`、`permission`、`model`、`effort`、`warning`、`started_at`、`finished_at` 可以是 `null`。
+Bot 和任务的时间字段均为 Unix 时间戳（秒）。权限为 `deny`、`ask`、`safe` 或 `full`；请求体也接受 `auto`，等同于 `full`。
+
+Bot 或任务不存在时返回 `404 not_found`。请求校验失败时返回 `422 invalid`；操作被拒绝时返回 `400 invalid`，
+例如任务依赖无效，或绑定会话的模式、所属 Bot ID 或工作区不匹配。如果 Bot 删除已经开始却未能完成（例如 worker 无法停止），
+接口返回 `400 invalid`，`GET /bots` 和 `GET /bots/{bot_id}` 仍能看到 `deleting: true` 的记录。此时编辑和任务端点都把该 Bot
+视为不可用，返回 `404 not_found`。再次发送 `DELETE` 可继续完成删除。
 
 ## 运行
 

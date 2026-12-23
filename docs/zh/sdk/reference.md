@@ -10,7 +10,7 @@ SDK 的每一个公开名字，按模块分组。签名取自已发布的包；�
 
 | 模块 | 内容 |
 | --- | --- |
-| [`zettcode.sdk`](#zettcode-sdk) | `Client`、`Session`、`RunStream`、`prompt`、`prompt_sync`、`RunResult`、`Usage`、`Image`、`PlainCommand` 与普通命令的两种返回值、常用事件和处理函数、三个错误 |
+| [`zettcode.sdk`](#zettcode-sdk) | `Client`、`Session`、`RunStream`、`prompt`、`prompt_sync`、`RunResult`、`Usage`、`Image`、`PlainCommand` 及其返回值、常用事件和处理函数、Bot 注册表与任务类型、worktree 管理及常用错误 |
 | [`zettcode.sdk.client`](#zettcode-sdk-client) | `Client`、`Sessions`、`PluginReport`、`prompt`、`prompt_sync` |
 | [`zettcode.sdk.session`](#zettcode-sdk-session) | `Session`、`RunStream` |
 | [`zettcode.sdk.events`](#zettcode-sdk-events) | 所有事件、`AnyEvent` |
@@ -19,7 +19,11 @@ SDK 的每一个公开名字，按模块分组。签名取自已发布的包；�
 | [`zettcode.sdk.external_history`](#zettcode-sdk-external-history) | `HistoryPage`、`HistoryEvent` |
 | [`zettcode.sdk.handlers`](#zettcode-sdk-handlers) | 审批规则与处理函数类型 |
 | [`zettcode.sdk.models`](#zettcode-sdk-models) | `list_models`、`available_models`、`add_model`、`update_model`、`remove_model` |
-| [`zettcode.sdk.errors`](#zettcode-sdk-errors) | 所有错误 |
+| [`zettcode.sdk.bots`](#zettcode-sdk-bots) | `BotRecord`、`BotRegistry`、注册表辅助函数 |
+| [`zettcode.sdk.bot_tasks`](#zettcode-sdk-bot-tasks) | `BotTask`、`BotTaskCounts`、`BotTaskStore`、`TaskStatus` |
+| [`zettcode.sdk.worktrees`](#zettcode-sdk-worktrees) | `WorktreeInfo`、`WorktreeManager`、`sanitize_branch_name` |
+| [`zettcode.sdk.bot_runner`](#zettcode-sdk-bot-runner) | `BotCoordinator`、协调器辅助函数、worker 对话记录、`TaskCancelWorktreeError` |
+| [`zettcode.sdk.errors`](#zettcode-sdk-errors) | SDK 错误，`TaskCancelWorktreeError` 除外（在 `bot_runner` 中） |
 
 ## zettcode.sdk
 
@@ -27,6 +31,7 @@ SDK 的每一个公开名字，按模块分组。签名取自已发布的包；�
 
 ```python
 from zettcode.sdk import (
+    CacheMode,
     Client,
     Session,
     RunStream,
@@ -57,6 +62,17 @@ from zettcode.sdk import (
     list_models,
     update_model,
     remove_model,
+    BotCoordinator,
+    BotRecord,
+    BotRegistry,
+    BotTask,
+    BotTaskCounts,
+    BotTaskStore,
+    WorktreeInfo,
+    WorktreeManager,
+    BotNotFoundError,
+    BotTaskNotFoundError,
+    WorktreeError,
     ZettCodeError,
     ConfigurationError,
     RunError,
@@ -149,6 +165,7 @@ class Client:
 | `harness` | `bool` | just-in-time harness 是否开启。 |
 | `usage` | `Usage` | 当前会话已花的用量。 |
 | `plugins` | `PluginReport` | 已加载的插件、开关能碰到的每一个（`entries`），以及失败的。 |
+| `bot_roles` | `tuple[BotRole, ...]` | 已加载插件注册的 Bot 角色模板。`BotRole` 定义在 `zettcode.session_mode`。 |
 | `deliver(prompt, *, mode="steer", images=(), mentions=False, instructions=None, origin="event")` | `str` | 把一个不是来自读者的消息交给这个会话——别的会话、定时器、webhook。`"steer"` 直接进入正在运行的请求；`"followup"`（或空闲时到达的消息）成为下一轮。返回 `"steered"`、`"queued"` 或 `"started"`。 |
 | `self_compaction` | `bool` | 模型是否可以自己压缩这个会话。 |
 | `self_compaction_choice` | `bool \| None` | 这个会话自己的选择，`None` 表示跟随配置。 |
@@ -199,13 +216,22 @@ class Client:
 | 方法 | 返回 | 作用 |
 | --- | --- | --- |
 | `await list(*, limit=20)` | `list[SessionInfo]` | 已保存的会话，最近活跃的在前。 |
-| `new()` | `Session` | 开始一段空对话并设为当前。 |
+| `new(*, mode="general", bot_id=None)` | `Session` | 按指定模式开始一段空对话并设为当前。 |
+| `await delete(session_id, *, workspace=None, expected_bot_id=None)` | `None` | 永久删除已保存的原生会话。工作区选择与归属检查见下文。 |
 | `await open(session_id)` | `Session` | 继续一段已保存的对话并设为当前。 |
 | `await latest()` | `Session \| None` | 继续最近活跃的那段。 |
 | `await read_history(source, *, before=None)` | `NativeHistory \| HistoryPage` | 读取[本地会话历史](./sessions#读取历史)，不打开会话。 |
 | `await read(session_id)` | `StoredSession` | 读取一段已保存的对话但不把它设为当前：`open` 里昂贵的那一半，可以在 run 进行时调用。 |
 | `read_blocking(session_id)` | `StoredSession` | 同上，在调用线程里执行，给已经在工作线程里的代码用。 |
 | `install(stored)` | `Session` | 把 `StoredSession` 设为当前：`open` 里便宜的那一半。run 进行中抛 `SessionBusyError`。 |
+
+调用 `delete` 时，不传 `workspace` 或传入空白字符串，使用 client 自己的工作区。传入其他工作区（字符串或 `Path`）时，
+会在同一存储根目录下选择该工作区的会话，不切换 client 的对话。若删除的是当前会话，则先切换到一个新会话。
+传入 `expected_bot_id` 时，删除目录前会在会话生命周期锁内检查：目标必须仍是 `bot` 模式，且归属于指定的 Bot。
+
+会话 ID 不存在或无效时抛 `SessionNotFoundError`；当前会话有运行在进行时抛 `SessionBusyError`；另一个进程占用会话时抛
+`SessionLockedError`；模式或归属不匹配时抛 `ConfigurationError`；client 已关闭时抛 `ClientClosedError`。
+非空白的 `expected_bot_id` 若无效，则抛 `ValueError`。
 
 `StoredSession(id, title, model, usage, records)`：`records` 是解析后的文件，给自己绘制对话的前端用；它的类型属于 engine，请不要依赖它的结构。
 
@@ -266,6 +292,11 @@ def remove_model(name, *, path=None) -> tuple[ModelInfo, ...]: ...
 | `tasks()` | `tuple[TaskInfo, ...]` | 模型为这段会话维护的计划；`TaskInfo(status, content)`，`status` 为 `pending`、`in_progress` 或 `completed`。 |
 | `path` | `Path` | 对话保存的文件。 |
 | `current` | `bool` | 下一次 run 是否无需切换就用它。 |
+| `mode` | `str` | 会话的运行模式（默认为 `general`，Bot 会话为 `bot`）。 |
+| `bot_id` | `str \| None` | 归属的 Bot ID，未指定时为 `None`。 |
+
+`set_mode(mode, *, bot_id=None, remember=True)` 返回规范化后的模式，默认保存模式及其归属。
+`remember=False` 只修改内存里的当前会话。会话被锁定时抛 `SessionLockedError`，值无效时抛 `ValueError`。
 
 #### 运行
 
@@ -447,7 +478,8 @@ SDK 分页保留对话角色和旁路消息；终端 `/rewind` 对每批结果�
 
 ### `SessionInfo`
 
-`id`、`title: str or None`、`created_at: datetime`、`updated_at: datetime`。
+`id`、`title: str or None`、`created_at: datetime`、`updated_at: datetime`、`model`、`context_tokens`、
+`context_window`、`cache_hit_rate`、`session_cache`、`mode: str = "general"` 和 `bot_id: str or None = None`。
 
 ### `Message` 和 `ToolCallInfo`
 
@@ -527,18 +559,76 @@ SDK 分页保留对话角色和旁路消息；终端 `/rewind` 对每批结果�
 | `QuestionHandler` | `Callable[[QuestionAsked], str \| None \| Awaitable[str \| None]]` |
 | `SHELL_META` | 会让命令无法匹配前缀规则的字符。 |
 
-## zettcode.sdk.bots、bot_tasks、worktrees 与 bot_runner
+## zettcode.sdk.bots
 
-| 类 | 含义 |
+`BotRecord` 包含 `bot_id`、`name`、`workspace`（`Path`）、`role`、`session_id`、`worker_permission`、`max_concurrency`、
+`model`、`effort`、`custom_prompt`、`base_branch`、`pinned`、`deleting`、`generation`、`created_at` 和 `updated_at`。
+注册表在创建时设置 `generation`，使相同 ID 下重新创建的 Bot 仍有独立的身份。时间字段为 Unix 时间戳（秒）。
+角色默认为 `orchestrator`，worker 权限默认为 `full`，最大并发数默认为 5。
+
+`BotRegistry(path=None, *, clock=None)` 将记录保存在 JSON 文件中（默认 `~/.zettcode/bots.json`）。`list`、`find` 和 `get`
+默认跳过 `deleting` 记录，传入 `include_deleting=True` 才会包含。记录不可用时，`find` 返回 `None`，`get` 抛出
+`BotNotFoundError`。`delete(bot_id, *, include_deleting=True, expected_generation=None)` 只移除注册记录，可拒绝来自旧
+`generation` 的删除请求。要完整清理 Bot，请用 `BotCoordinator.delete_bot`。
+
+模块级函数 `list_bots(*, path=None)`、`get_bot(bot_id, *, path=None)`、`create_bot(name, workspace, *, path=None, ...)`、
+`update_bot(bot_id, *, path=None, **fields)` 和 `delete_bot(bot_id, *, path=None)` 对应注册表操作。`create_bot` 接受记录中
+从 `bot_id` 到 `pinned` 的配置字段。`verify_bot_session_ownership(workspace, session_id, bot_id, *, root=None)` 检查保存的
+模式与归属；`detach_bot_session_metadata(workspace, session_id, bot_id, *, root=None, strict=False)` 则在会话锁内把归属
+匹配的会话重置为 `general`，不删除历史。`strict=True` 时，锁被占用或写入失败会抛 `ConfigurationError`。
+
+## zettcode.sdk.bot_tasks {#zettcode-sdk-bot-tasks}
+
+`BotTask` 记录 `task_id`、`bot_id`、`title`、`prompt`、`status`、`depends_on`（ID 元组）、`branch`、`base_ref`、
+`worktree_path`（`Path` 或 `None`）、`daemon_session_id`、`permission`、`model`、`effort`、`summary`、`output_excerpt`、
+`error`、`bot_generation`、`claim_token`、`claim_expires_at`、`coordinator_session_id`、`worker_name`、`dispatched`、
+`created_at`、`started_at`、`finished_at` 和 `updated_at`。`TaskStatus` 为 `pending`、`running`、`completed`、`failed`
+或 `cancelled`；后面三种状态的 `is_terminal` 为 true。`BotTaskCounts` 包含每种状态的整数计数，另有 `total`（全部状态之和）
+和 `finished`（已结束的状态之和）两个属性。
+
+`BotTaskStore(tasks_dir=None, *, clock=None)` 按 Bot 持久化任务账本、校验任务依赖，并按并发上限认领可运行的任务。
+`refresh_claim(bot_id, task_id, *, claim_token, lease_seconds=60.0)` 为令牌仍匹配、尚未绑定 worker 的认领续期，
+返回更新后的 `BotTask`；不再满足续期条件时返回 `None`。
+`mark_cancelled(bot_id, task_id, *, reason="Cancelled by user", expected_daemon_session_id=None,
+expected_bot_generation=None, require_unattached=False)` 返回更新后的任务，已结束则原样返回。如果仍未结束但校验不通过，
+返回 `None`；`require_unattached=True` 会在读取任务后已有 daemon 绑定时拒绝取消。
+
+## zettcode.sdk.worktrees
+
+`WorktreeInfo(path, branch, base_ref, repo_root, head_commit="", branch_created=False)` 中的 `path` 和 `repo_root` 为
+`Path`；`branch_created` 表示创建 worktree 时是新建分支，还是复用已有分支。
+`WorktreeManager(root=None)` 管理 Git worktree。`await create(bot_id, task_id, workspace, *, branch=None,
+base_ref=None, generation="", attempt="")` 返回 `WorktreeInfo`；`generation` 和 `attempt` 将目录和默认分支限定在
+一次启动内。`await remove(workspace, worktree_path, *, force=True, delete_branch=None)` 移除 worktree，如果指定了分支，
+也会删除该分支。`list_worktrees(workspace)` 和 `status_summary(worktree_path)` 都是异步方法。
+`sanitize_branch_name(raw)` 规范化分支名；规范化后没有可用字符时抛 `WorktreeError`。
+
+## zettcode.sdk.bot_runner {#zettcode-sdk-bot-runner}
+
+`BotCoordinator` 负责修改 Bot、排队、启动 worker、取消任务，以及通过 broker 发送任务完成消息。
+`list_bots(*, include_deleting=False)` 可以包含尚未完成清理的记录。
+`await delete_bot(bot_id, *, cleanup_worktrees=False)` 先停止 worker，按需移除 worktree，然后移除任务账本和 Bot 记录。
+如果开始清理后失败，记录保留为 `deleting=True`，可重试删除。
+
+`await cancel_task(bot_id, task_id, *, reason="Cancelled by user", cleanup_worktree=False)` 返回 `BotTask`。
+如果无法停止 worker，会抛 `ConfigurationError`，不取消任务；如果任务已取消但无法移除 worktree，会抛
+`TaskCancelWorktreeError`（继承 `ConfigurationError`），其中 `task` 为已取消的任务，`worktree_error` 为原始异常。
+
+`is_known_active_worker(sender_session_id)` 只查询当前协调器在内存里跟踪的 worker。
+`is_active_worker(sender_session_id)` 还可以从持久化任务账本刷新。
+
+| 辅助函数 | 结果 |
 | --- | --- |
-| `BotRecord` | 已注册 Bot 的持久化定义（`bot_id`、`name`、`workspace`、`role`、`session_id`、`worker_permission`、`max_concurrency`、`model`、`effort`、`custom_prompt`、`base_branch`、`pinned`）。 |
-| `BotRegistry` | 线程安全的 JSON Bot 注册表（默认 `~/.zettcode/bots.json`）。 |
-| `BotTask` | Bot 任务账本中的单个 worktree 任务（`pending`、`running`、`completed`、`failed`、`cancelled`），记录依赖、分支/worktree、摘要与输出片段。 |
-| `BotTaskCounts` | 任务状态计数汇总（`running`、`pending`、`completed`、`failed`、`cancelled`、`total`）。 |
-| `BotTaskStore` | 按 Bot 持久化的 JSON 任务账本，负责 DAG 依赖校验与并发调度。 |
-| `WorktreeInfo` | 单个受管 git worktree 的元数据（`path`、`branch`、`base_ref`、`repo_root`、`head_commit`）。 |
-| `WorktreeManager` | 异步 git worktree 管理器（`create`、`remove`、`list_worktrees`、`status_summary`）。 |
-| `BotCoordinator` | 协调 Bot CRUD、任务排队、worktree daemon 派发、取消与 broker 完成唤醒。 |
+| `get_default_coordinator()` | 当前上下文指定的协调器；没有则使用按需创建的进程级 `BotCoordinator`。 |
+| `set_default_coordinator(coordinator)` / `reset_default_coordinator()` | 替换并返回新的进程级协调器，或将它清除；两者均不会关闭原来的实例。 |
+| `use_bot_coordinator(coordinator)` | 临时指定上下文内协调器的上下文管理器；传入 `None` 时，该代码块使用进程级默认实例。 |
+| `format_worker_prompt(bot, task, worktree)` | 生成初始任务说明字符串。 |
+| `format_completion_wakeup(bot, task, *, started_next=(), counts=None, git_summary="")` | 生成任务完成消息字符串。 |
+| `read_worker_transcript(task, *, max_messages=60, log_lines=120, store_root=None)` | 尽可能从本地读取状态、最近保存的消息和日志末尾，返回 `WorkerTranscript`。 |
+
+`WorkerTranscript(daemon_session_id, daemon_status=None, messages=(), log_tail="")` 的 `messages` 是
+`WorkerMessage(role, text, tool_calls=(), tool_name="", is_error=False)` 的元组。尚未绑定 daemon 的任务没有 daemon ID；
+日志或对话数据缺失时，对应字段为空。
 
 ## zettcode.sdk.errors
 

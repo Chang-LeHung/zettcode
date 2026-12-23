@@ -121,13 +121,14 @@ def bot_out(bot: BotRecord, counts: BotTaskCounts) -> BotOut:
         custom_prompt=bot.custom_prompt,
         base_branch=bot.base_branch,
         pinned=bot.pinned,
+        deleting=bot.deleting,
         created_at=bot.created_at,
         updated_at=bot.updated_at,
         counts=bot_counts_out(counts),
     )
 
 
-def bot_task_out(task: BotTask) -> BotTaskOut:
+def bot_task_out(task: BotTask, *, warning: str | None = None) -> BotTaskOut:
     """Return one Bot task as JSON."""
     perm: PermissionName | None = (
         cast(PermissionName, task.permission) if task.permission in ("deny", "ask", "safe", "full") else None
@@ -149,6 +150,7 @@ def bot_task_out(task: BotTask) -> BotTaskOut:
         summary=task.summary,
         output_excerpt=task.output_excerpt,
         error=task.error,
+        warning=warning,
         created_at=task.created_at,
         started_at=task.started_at,
         finished_at=task.finished_at,

@@ -439,6 +439,13 @@ export class Sessions {
     return this.client.request<CurrentSession>(`/sessions/${encodeURIComponent(sessionId)}/open`, { method: "POST" });
   }
 
+  /** Permanently delete a stored session from disk after releasing its idle slot. */
+  async delete(sessionId: string): Promise<void> {
+    await this.client.request<{ deleted: boolean }>(`/sessions/${encodeURIComponent(sessionId)}`, {
+      method: "DELETE",
+    });
+  }
+
   /** Continue the conversation that was active most recently, or `null` when the workspace has none. */
   async latest(): Promise<CurrentSession | null> {
     const [newest] = await this.list({ limit: 1 });

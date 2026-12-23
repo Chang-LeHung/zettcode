@@ -1,7 +1,6 @@
 """Process-shared :class:`~zettcode.sdk.bot_runner.BotCoordinator` accessor for the Bot plugins.
 
-Delegates directly to :func:`zettcode.sdk.bot_runner.get_default_coordinator` so the TUI plugin, agent extension,
-plain ``/bot`` command, and ``zettcode-server`` Runner always operate on the exact same coordinator instance.
+Delegates to the SDK's coordinator provider. A custom host may scope an override while constructing its Bot plugins.
 """
 
 from __future__ import annotations
@@ -21,7 +20,7 @@ __all__ = [
 
 
 def get_bot_coordinator() -> BotCoordinator:
-    """Return the shared in-process :class:`BotCoordinator`."""
+    """Return the host's override or the shared in-process :class:`BotCoordinator`."""
     return get_default_coordinator()
 
 

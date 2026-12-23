@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import shlex
 from pathlib import Path
 
 from zettcode.engine.plugins.commands import PlainCommandContext, TextCommandResult
 from zettcode.engine.plugins.context import PluginContext
 from zettcode.engine.plugins.plugin import Plugin
-from zettcode.sdk.bot_runner import BotCoordinator
+from zettcode.plugin_api.subcommand import Subcommand
+from zettcode.sdk.bot_runner import BotCoordinator, TaskCancelWorktreeError
 from zettcode.sdk.errors import ZettCodeError
-from zettcode.session_mode import BotRole
+from zettcode.session_mode import MODE_BOT, BotRole
 
 from .extension import BotOrchestratorExtension
 from .roles import BUILTIN_BOT_ROLES
@@ -25,6 +27,25 @@ __all__ = [
 ]
 
 
+BOT_TASK_SUBCOMMANDS = (
+    Subcommand("tasks", "show Running / Pending / Completed / Failed / Cancelled tasks", modes=(MODE_BOT,)),
+    Subcommand(
+        "dispatch",
+        "manually dispatch a worktree task: /bot dispatch <title> :: <prompt>",
+        needs_more=True,
+        modes=(MODE_BOT,),
+    ),
+    Subcommand("cancel", "cancel a running or pending task: /bot cancel <task_id>", needs_more=True, modes=(MODE_BOT,)),
+)
+
+
+def bot_subcommand_mode_error(name: str, mode: str) -> str | None:
+    for command in BOT_TASK_SUBCOMMANDS:
+        if command.name == name and not command.matches_mode(mode):
+            return f"/bot {name} is only available in {'/'.join(command.modes)} sessions."
+    return None
+
+
 def render_bots_markdown(coordinator: BotCoordinator) -> str:
     """Format registered Bots and their live task counts as Markdown."""
     bots = coordinator.list_bots()
@@ -34,10 +55,16 @@ def render_bots_markdown(coordinator: BotCoordinator) -> str:
     for bot in bots:
         counts = coordinator.counts(bot.bot_id)
         pin = "★ " if bot.pinned else ""
+        extra_counts = []
+        if counts.failed:
+            extra_counts.append(f"{counts.failed} failed")
+        if counts.cancelled:
+            extra_counts.append(f"{counts.cancelled} cancelled")
+        extra_str = (", " + ", ".join(extra_counts)) if extra_counts else ""
         lines.append(
             f"- {pin}**{bot.name}** (`{bot.bot_id}`) — role `{bot.role}`, workspace `{bot.workspace}`, "
             f"perm `{bot.worker_permission}`, concurrency `{bot.max_concurrency}` "
-            f"({counts.running} running, {counts.pending} pending, {counts.completed} completed)"
+            f"({counts.running} running, {counts.pending} pending, {counts.completed} completed{extra_str})"
         )
     return "\n".join(lines)
 
@@ -59,7 +86,9 @@ def render_tasks_markdown(coordinator: BotCoordinator, bot_id: str) -> str:
     for heading, statuses in (
         ("Running", ("running",)),
         ("Pending", ("pending",)),
-        ("Completed", ("completed", "failed", "cancelled")),
+        ("Completed", ("completed",)),
+        ("Failed", ("failed",)),
+        ("Cancelled", ("cancelled",)),
     ):
         group = [t for t in tasks if t.status in statuses]
         if not group:
@@ -76,6 +105,9 @@ def render_tasks_markdown(coordinator: BotCoordinator, bot_id: str) -> str:
 
 def parse_bot_command_args(raw: str) -> tuple[str, list[str], dict[str, str]]:
     """Split ``/bot <subcommand> [positionals...] [--key value ...]`` cleanly.
+
+    For ``dispatch``, option parsing stops at ``::`` (as well as ``--`` for all subcommands) so flags inside the
+    task prompt (e.g. ``pytest --cov`` or ``git diff --stat``) are preserved verbatim.
 
     Raises:
         ValueError: When a ``--key`` option is missing its value.
@@ -95,6 +127,12 @@ def parse_bot_command_args(raw: str) -> tuple[str, list[str], dict[str, str]]:
         if tok == "--":
             positionals.extend(tokens[idx + 1 :])
             break
+        if sub == "dispatch" and tok == "::":
+            positionals.extend(tokens[idx:])
+            break
+        if sub == "dispatch" and "::" in tok and not tok.startswith("--"):
+            positionals.extend(tokens[idx:])
+            break
         if tok.startswith("--") and len(tok) > 2:
             key = tok[2:].replace("-", "_")
             if "=" in key:
@@ -103,7 +141,7 @@ def parse_bot_command_args(raw: str) -> tuple[str, list[str], dict[str, str]]:
                     raise ValueError(f"Invalid option: {tok!r}")
                 options[opt_k] = opt_v
                 idx += 1
-            elif idx + 1 < len(tokens) and not tokens[idx + 1].startswith("--"):
+            elif idx + 1 < len(tokens) and tokens[idx + 1] != "::" and not tokens[idx + 1].startswith("--"):
                 options[key] = tokens[idx + 1]
                 idx += 2
             else:
@@ -137,6 +175,8 @@ class BotsAgentPlugin(Plugin[PluginContext]):
     description = "Bot role templates and mode-gated worktree task orchestration tools"
 
     def activate(self, ctx: PluginContext) -> None:
+        # Hosts may supply their own coordinator during plugin construction.
+        self._coordinator = get_bot_coordinator()
         for role in BUILTIN_BOT_ROLES:
             ctx.agent.register_bot_role(role)
 
@@ -147,34 +187,67 @@ class BotsAgentPlugin(Plugin[PluginContext]):
                 roles_by_name[item.name] = item
             return roles_by_name.get(name)
 
-        ctx.agent.register_extension(BotOrchestratorExtension(role_lookup=_lookup_role))
+        ctx.agent.register_extension(
+            BotOrchestratorExtension(coordinator_provider=lambda: self._coordinator, role_lookup=_lookup_role)
+        )
 
-        # Only register the plain fallback `/bot` command when no TUI plugin registry is present;
-        # in the terminal, `BotsTuiPlugin` owns `/bot` with interactive modals and sidebar syncing.
+        # Only register the plain fallback `/bot` and Bot-scoped commands when no TUI plugin registry is present;
+        # in the terminal, `BotsTuiPlugin` owns them with interactive modals and sidebar syncing.
         if getattr(ctx, "tui", None) is None:
             ctx.commands.register(
                 "/bot",
-                "manage Bots and worktree tasks: /bot [list|new|edit|tasks|cancel|delete]",
+                "manage Bots: /bot [list|new|edit|delete]",
                 self._plain_bot_command,
                 when_busy="now",
             )
+            ctx.commands.register_bot_command(
+                "/tasks",
+                "show Running / Pending / Completed / Failed / Cancelled tasks for a Bot",
+                self._plain_tasks_shortcut,
+                when_busy="now",
+            )
+            ctx.commands.register_bot_command(
+                "/cancel",
+                "cancel a running or pending task: /cancel <bot_id> <task_id>",
+                self._plain_cancel_shortcut,
+                when_busy="now",
+            )
+
+    async def _plain_tasks_shortcut(self, context: PlainCommandContext) -> TextCommandResult:
+        arg = f"tasks {context.argument}".strip()
+        return await self._plain_bot_command(
+            PlainCommandContext(
+                argument=arg, level=context.level, host=context.host, mode=context.mode, bot_id=context.bot_id
+            )
+        )
+
+    async def _plain_cancel_shortcut(self, context: PlainCommandContext) -> TextCommandResult:
+        arg = f"cancel {context.argument}".strip()
+        return await self._plain_bot_command(
+            PlainCommandContext(
+                argument=arg, level=context.level, host=context.host, mode=context.mode, bot_id=context.bot_id
+            )
+        )
 
     async def _plain_bot_command(self, context: PlainCommandContext) -> TextCommandResult:
-        coordinator = get_bot_coordinator()
-        sub, pos, opts = parse_bot_command_args(context.argument)
+        coordinator = self._coordinator
         workspace = context.host.workspace if context.host is not None else Path.cwd()
         try:
+            sub, pos, opts = parse_bot_command_args(context.argument)
+            if mode_error := bot_subcommand_mode_error(sub, context.mode):
+                return TextCommandResult(notification=mode_error)
             if sub in ("list", "ls"):
-                return TextCommandResult(message=render_bots_markdown(coordinator))
+                return TextCommandResult(message=await asyncio.to_thread(render_bots_markdown, coordinator))
             if sub == "new":
                 name = opts.get("name") or " ".join(pos).strip()
                 if not name:
                     return TextCommandResult(
-                        notification="Usage: /bot new <name> [--role orchestrator] [--permission full] [--concurrency 3]"
+                        notification="Usage: /bot new <name> [--role orchestrator] [--permission full] [--concurrency 5]"
                     )
                 ws = Path(opts["workspace"]).expanduser() if "workspace" in opts else workspace
-                conc = int(opts["concurrency"]) if "concurrency" in opts else 3
-                created = coordinator.create_bot(
+                conc = int(opts["concurrency"]) if "concurrency" in opts else 5
+                created = await asyncio.to_thread(
+                    coordinator.create_bot,
                     name,
                     ws,
                     bot_id=opts.get("id") or opts.get("bot_id"),
@@ -190,15 +263,35 @@ class BotsAgentPlugin(Plugin[PluginContext]):
                     f"max concurrency `{created.max_concurrency}`)."
                 )
             if sub == "tasks":
-                bot_id = pos[0] if pos else opts.get("bot_id", "")
+                bot_id = pos[0] if pos else (opts.get("bot_id") or context.bot_id or "")
                 if not bot_id:
                     return TextCommandResult(notification="Usage: /bot tasks <bot_id>")
-                return TextCommandResult(message=render_tasks_markdown(coordinator, bot_id))
+                return TextCommandResult(message=await asyncio.to_thread(render_tasks_markdown, coordinator, bot_id))
             if sub == "cancel":
-                if len(pos) < 2:
-                    return TextCommandResult(notification="Usage: /bot cancel <bot_id> <task_id>")
-                task = await coordinator.cancel_task(pos[0], pos[1])
-                return TextCommandResult(message=f"Cancelled task `{task.task_id}` ({task.title}).")
+                if len(pos) >= 2:
+                    bot_id, task_id = pos[0], pos[1]
+                elif len(pos) == 1 and (opts.get("bot_id") or context.bot_id):
+                    bot_id, task_id = (opts.get("bot_id") or context.bot_id or ""), pos[0]
+                else:
+                    return TextCommandResult(notification="Usage: /bot cancel [bot_id] <task_id>")
+                try:
+                    task = await coordinator.cancel_task(bot_id, task_id)
+                except TaskCancelWorktreeError as error:
+                    return TextCommandResult(
+                        message=(
+                            f"Cancelled task `{error.task.task_id}` ({error.task.title}), "
+                            f"but worktree cleanup failed: {error.worktree_error}"
+                        )
+                    )
+                if task.status == "cancelled":
+                    return TextCommandResult(message=f"Cancelled task `{task.task_id}` ({task.title}).")
+                if task.is_terminal:
+                    return TextCommandResult(
+                        message=f"Task `{task.task_id}` ({task.title}) already finished with status `{task.status}`."
+                    )
+                return TextCommandResult(
+                    message=f"Task `{task.task_id}` ({task.title}) could not be cancelled (status `{task.status}`)."
+                )
             if sub == "delete":
                 if not pos:
                     return TextCommandResult(notification="Usage: /bot delete <bot_id>")
@@ -207,5 +300,5 @@ class BotsAgentPlugin(Plugin[PluginContext]):
             return TextCommandResult(
                 notification="Subcommands: /bot [list | new <name> | tasks <bot_id> | cancel <bot_id> <task_id> | delete <bot_id>]"
             )
-        except (ZettCodeError, ValueError) as error:
+        except (ZettCodeError, OSError, ValueError) as error:
             return TextCommandResult(notification=str(error))

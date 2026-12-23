@@ -60,13 +60,38 @@ class TuiGroup(ABC):
         when_busy: Any = "refuse",
         subcommands: Any = (),
         background: bool = False,
+        modes: Any = (),
     ) -> Any:
         """Add a command that may open a page, ask the shell to act, or wait for a request to end.
 
         ``handler`` is called with a :class:`~zettcode.plugin_api.CommandContext` and returns a
         :class:`~zettcode.plugin_api.CommandResult`. A command whose whole answer is text belongs on
-        ``ctx.commands`` instead, where a process without a screen can run it too.
+        ``ctx.commands`` instead, where a process without a screen can run it too. Pass ``modes=("bot",)``
+        (or use :meth:`register_bot_command`) to restrict visibility and execution to specific session modes.
         """
+
+    def register_bot_command(
+        self,
+        name: str,
+        description: str,
+        handler: Any,
+        *,
+        when_busy: Any = "refuse",
+        subcommands: Any = (),
+        background: bool = False,
+    ) -> Any:
+        """Register a slash command visible and executable only inside ``mode="bot"`` sessions."""
+        from zettcode.session_mode import MODE_BOT
+
+        return self.register_command(
+            name,
+            description,
+            handler,
+            when_busy=when_busy,
+            subcommands=subcommands,
+            background=background,
+            modes=(MODE_BOT,),
+        )
 
     def register_help(self, command: str, text: str) -> None:
         """Stage a usage note for the help service to receive when this activation is accepted."""

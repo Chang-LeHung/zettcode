@@ -21,7 +21,7 @@ from zettcode.paths import DEFAULT_BOT_TASKS_DIR
 from zettcode.session_mode import normalize_bot_id
 
 from .bots import VALID_BOT_WORKER_PERMISSIONS
-from .errors import BotTaskNotFoundError, ConfigurationError
+from .errors import BotNotFoundError, BotTaskNotFoundError, ConfigurationError
 
 __all__ = [
     "TERMINAL_TASK_STATUSES",
@@ -93,6 +93,12 @@ class BotTask:
     summary: str = ""
     output_excerpt: str = ""
     error: str = ""
+    bot_generation: str = ""
+    claim_token: str | None = None
+    claim_expires_at: float | None = None
+    coordinator_session_id: str | None = None
+    worker_name: str | None = None
+    dispatched: bool = False
     created_at: float = 0.0
     started_at: float | None = None
     finished_at: float | None = None
@@ -120,6 +126,12 @@ class BotTask:
             "summary": self.summary,
             "output_excerpt": self.output_excerpt,
             "error": self.error,
+            "bot_generation": self.bot_generation,
+            "claim_token": self.claim_token,
+            "claim_expires_at": self.claim_expires_at,
+            "coordinator_session_id": self.coordinator_session_id,
+            "worker_name": self.worker_name,
+            "dispatched": self.dispatched,
             "created_at": self.created_at,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
@@ -158,6 +170,8 @@ class BotTask:
         raw_summary = data.get("summary")
         raw_excerpt = data.get("output_excerpt")
         raw_error = data.get("error")
+        raw_gen = data.get("bot_generation")
+        claim_exp = data.get("claim_expires_at")
         return cls(
             task_id=task_id,
             bot_id=bot_id,
@@ -175,6 +189,14 @@ class BotTask:
             summary=raw_summary if isinstance(raw_summary, str) else "",
             output_excerpt=raw_excerpt if isinstance(raw_excerpt, str) else "",
             error=raw_error if isinstance(raw_error, str) else "",
+            bot_generation=raw_gen.strip() if isinstance(raw_gen, str) else "",
+            claim_token=_optional_str(data.get("claim_token")),
+            claim_expires_at=float(claim_exp) if isinstance(claim_exp, (int, float)) else None,
+            coordinator_session_id=_optional_str(data.get("coordinator_session_id")),
+            worker_name=_optional_str(data.get("worker_name")),
+            dispatched=bool(data.get("dispatched", False))
+            if "dispatched" in data
+            else bool(_optional_str(data.get("daemon_session_id"))),
             created_at=float(created) if isinstance(created, (int, float)) else 0.0,
             started_at=float(started) if isinstance(started, (int, float)) else None,
             finished_at=float(finished) if isinstance(finished, (int, float)) else None,
@@ -213,8 +235,16 @@ class BotTaskStore:
     def tasks_dir(self) -> Path:
         return (self._dir if self._dir is not None else DEFAULT_BOT_TASKS_DIR).expanduser().resolve()
 
+    @staticmethod
+    def _normalize_bot(bot_id: str) -> str | None:
+        """Return the normalized Bot id, or ``None`` when blank; a malformed id can never name a ledger."""
+        try:
+            return normalize_bot_id(bot_id)
+        except ValueError as error:
+            raise BotNotFoundError(f"Unknown bot: {bot_id!r}") from error
+
     def _ledger_path(self, bot_id: str) -> Path:
-        norm = normalize_bot_id(bot_id)
+        norm = self._normalize_bot(bot_id)
         if not norm:
             raise ConfigurationError(f"Invalid bot id: {bot_id!r}")
         base = self.tasks_dir
@@ -230,11 +260,12 @@ class BotTaskStore:
         ledger = self._ledger_path(bot_id)
         flock = SingletonLock(ledger.with_name(f".{ledger.name}.lock"))
         acquired = flock.acquire(wait=5.0)
+        if not acquired:
+            raise OSError(f"Timed out waiting for lock on {ledger}")
         try:
             yield
         finally:
-            if acquired:
-                flock.release()
+            flock.release()
 
     @staticmethod
     def _backup_corrupt(path: Path) -> None:
@@ -244,24 +275,24 @@ class BotTaskStore:
             with contextlib.suppress(OSError):
                 os.replace(path, backup)
 
-    def _load(self, bot_id: str) -> dict[str, BotTask]:
+    def _load_meta_bundle(self, bot_id: str) -> tuple[dict[str, BotTask], list[str], str]:
         path = self._ledger_path(bot_id)
         if not path.is_file():
-            return {}
+            return {}, [], ""
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, UnicodeDecodeError):
             self._backup_corrupt(path)
-            return {}
+            return {}, [], ""
         except OSError:
-            return {}
+            return {}, [], ""
         if not isinstance(raw, dict):
             self._backup_corrupt(path)
-            return {}
+            return {}, [], ""
         items = raw.get("tasks")
         if not isinstance(items, list):
             self._backup_corrupt(path)
-            return {}
+            return {}, [], ""
         tasks: dict[str, BotTask] = {}
         for item in items:
             if not isinstance(item, dict):
@@ -269,16 +300,112 @@ class BotTaskStore:
             task = BotTask.from_dict(item, fallback_bot_id=bot_id)
             if task is not None:
                 tasks[task.task_id] = task
-        return tasks
+        raw_wakeups = raw.get("pending_wakeups")
+        wakeups = [w for w in raw_wakeups if isinstance(w, str) and w] if isinstance(raw_wakeups, list) else []
+        raw_gen = raw.get("bot_generation")
+        ledger_gen = raw_gen.strip() if isinstance(raw_gen, str) else ""
+        if not ledger_gen:
+            for t in tasks.values():
+                if t.bot_generation:
+                    ledger_gen = t.bot_generation
+                    break
+        return tasks, wakeups, ledger_gen
 
-    def _save(self, bot_id: str, tasks: dict[str, BotTask]) -> None:
+    def _load_bundle(self, bot_id: str) -> tuple[dict[str, BotTask], list[str]]:
+        tasks, wakeups, _ = self._load_meta_bundle(bot_id)
+        return tasks, wakeups
+
+    def _load(self, bot_id: str) -> dict[str, BotTask]:
+        return self._load_meta_bundle(bot_id)[0]
+
+    def _save(
+        self,
+        bot_id: str,
+        tasks: dict[str, BotTask],
+        *,
+        pending_wakeups: list[str] | None = None,
+        bot_generation: str | None = None,
+    ) -> None:
+        if pending_wakeups is None or bot_generation is None:
+            _, existing_wakeups, existing_gen = self._load_meta_bundle(bot_id)
+            if pending_wakeups is None:
+                pending_wakeups = existing_wakeups
+            if bot_generation is None:
+                bot_generation = existing_gen
+        if not bot_generation:
+            for t in tasks.values():
+                if t.bot_generation:
+                    bot_generation = t.bot_generation
+                    break
         ordered = sorted(tasks.values(), key=lambda t: (t.created_at, t.task_id))
-        payload = {
+        payload: dict[str, Any] = {
             "version": _SCHEMA_VERSION,
             "bot_id": bot_id,
+            "bot_generation": bot_generation,
             "tasks": [task.to_dict() for task in ordered],
         }
+        if pending_wakeups:
+            payload["pending_wakeups"] = list(pending_wakeups[-20:])
         _atomic_write_json(self._ledger_path(bot_id), payload)
+
+    def add_pending_wakeup(self, bot_id: str, text: str) -> None:
+        """Persist an undelivered completion wakeup so restarts can replay it once the Bot session reconnects."""
+        norm_bot = self._normalize_bot(bot_id)
+        if not norm_bot or not text:
+            return
+        with self._lock, self._file_lock(norm_bot):
+            tasks, wakeups = self._load_bundle(norm_bot)
+            wakeups.append(text)
+            if len(wakeups) > 20:
+                del wakeups[:-20]
+            self._save(norm_bot, tasks, pending_wakeups=wakeups)
+
+    def peek_pending_wakeups(self, bot_id: str) -> list[str]:
+        """Return persisted undelivered wakeups for ``bot_id`` without clearing them."""
+        norm_bot = self._normalize_bot(bot_id)
+        if not norm_bot:
+            return []
+        with self._lock:
+            return list(self._load_bundle(norm_bot)[1])
+
+    def pop_pending_wakeups(self, bot_id: str) -> list[str]:
+        """Atomically take and clear persisted pending wakeups for ``bot_id``."""
+        norm_bot = self._normalize_bot(bot_id)
+        if not norm_bot:
+            return []
+        with self._lock, self._file_lock(norm_bot):
+            tasks, wakeups = self._load_bundle(norm_bot)
+            if not wakeups:
+                return []
+            self._save(norm_bot, tasks, pending_wakeups=[])
+            return wakeups
+
+    def ack_pending_wakeup(self, bot_id: str, text: str) -> bool:
+        """Remove one delivered wakeup matching ``text`` from ``bot_id``'s persisted queue."""
+        norm_bot = self._normalize_bot(bot_id)
+        if not norm_bot or not text:
+            return False
+        with self._lock, self._file_lock(norm_bot):
+            tasks, wakeups = self._load_bundle(norm_bot)
+            try:
+                idx = wakeups.index(text)
+            except ValueError:
+                return False
+            del wakeups[idx]
+            self._save(norm_bot, tasks, pending_wakeups=wakeups)
+            return True
+
+    def restore_pending_wakeups(self, bot_id: str, remaining: Sequence[str]) -> None:
+        """Prepend undelivered wakeups back to the front of ``bot_id``'s persisted queue."""
+        norm_bot = self._normalize_bot(bot_id)
+        if not norm_bot or not remaining:
+            return
+        with self._lock, self._file_lock(norm_bot):
+            tasks, current = self._load_bundle(norm_bot)
+            merged = [*remaining, *current]
+            if len(merged) > 20:
+                merged = merged[-20:]
+            self._save(norm_bot, tasks, pending_wakeups=merged)
 
     def list_tasks(self, bot_id: str, *, status: TaskStatus | None = None) -> list[BotTask]:
         """Return tasks for ``bot_id`` ordered by creation time, optionally filtered by ``status``."""
@@ -386,9 +513,11 @@ class BotTaskStore:
         permission: str | None = None,
         model: str | None = None,
         effort: str | None = None,
+        bot_generation: str = "",
+        verify_bot: Callable[[], None] | None = None,
     ) -> BotTask:
         """Add a new ``pending`` task to ``bot_id``'s ledger after validating dependencies."""
-        norm_bot = normalize_bot_id(bot_id)
+        norm_bot = self._normalize_bot(bot_id)
         if not norm_bot:
             raise ConfigurationError(f"Invalid bot id: {bot_id!r}")
         cleaned_title = title.strip()
@@ -412,7 +541,9 @@ class BotTaskStore:
 
         now = float(self._clock())
         with self._lock, self._file_lock(norm_bot):
-            tasks = self._load(norm_bot)
+            if verify_bot is not None:
+                verify_bot()
+            tasks, wakeups = self._load_bundle(norm_bot)
             if task_id is not None:
                 resolved_id = task_id.strip()
                 if not _TASK_ID_PATTERN.fullmatch(resolved_id):
@@ -449,11 +580,12 @@ class BotTaskStore:
                 permission=norm_perm,
                 model=_optional_str(model),
                 effort=_optional_str(effort),
+                bot_generation=bot_generation,
                 created_at=now,
                 updated_at=now,
             )
             tasks[resolved_id] = task
-            self._save(norm_bot, tasks)
+            self._save(norm_bot, tasks, pending_wakeups=wakeups, bot_generation=bot_generation or None)
             return task
 
     def next_runnable(self, bot_id: str, *, max_concurrency: int) -> list[BotTask]:
@@ -512,6 +644,220 @@ class BotTaskStore:
                 self._save(bot_id, tasks)
         return newly_failed
 
+    def claim_next_runnable(
+        self,
+        bot_id: str,
+        *,
+        max_concurrency: int,
+        lease_seconds: float = 60.0,
+        verify_bot: Callable[[], None] | None = None,
+    ) -> list[BotTask]:
+        """Atomically claim runnable ``pending`` tasks under the ledger lock with a launch lease token.
+
+        Claimed tasks transition immediately to ``running`` with ``daemon_session_id=None``, a unique ``claim_token``,
+        and ``claim_expires_at`` so parallel ``reconcile()`` passes do not treat actively launching tasks as dead,
+        while :meth:`attach_running` validates ownership via CAS and :meth:`release_claim` rolls back on cancellation.
+        """
+        now = float(self._clock())
+        norm_bot = self._normalize_bot(bot_id) or bot_id.strip()
+        with self._lock, self._file_lock(bot_id):
+            if verify_bot is not None:
+                verify_bot()
+            tasks, wakeups = self._load_bundle(bot_id)
+            running_count = sum(1 for t in tasks.values() if t.status == "running")
+            slots = max(0, max_concurrency - running_count)
+            if slots == 0:
+                return []
+            ordered = sorted(tasks.values(), key=lambda t: (t.created_at, t.task_id))
+            claimed: list[BotTask] = []
+            for task in ordered:
+                if task.status != "pending":
+                    continue
+                if all(
+                    (dep := tasks.get(dep_id)) is not None and dep.status == "completed" for dep_id in task.depends_on
+                ):
+                    token = uuid.uuid4().hex
+                    updated = replace(
+                        task,
+                        status="running",
+                        claim_token=token,
+                        claim_expires_at=now + max(5.0, lease_seconds),
+                        worker_name=f"bot-{norm_bot}-{task.task_id}-{token[:8]}",
+                        dispatched=False,
+                        started_at=task.started_at or now,
+                        updated_at=now,
+                    )
+                    tasks[task.task_id] = updated
+                    claimed.append(updated)
+                    if len(claimed) >= slots:
+                        break
+            if claimed:
+                self._save(bot_id, tasks, pending_wakeups=wakeups)
+            return claimed
+
+    def refresh_claim(
+        self,
+        bot_id: str,
+        task_id: str,
+        *,
+        claim_token: str,
+        lease_seconds: float = 60.0,
+    ) -> BotTask | None:
+        """Extend the lease of an unattached launch claim; ``None`` when the claim is no longer this caller's.
+
+        A batch of claims shares one expiry, so a launch that starts late would find its lease already run out.
+        The launcher renews it as the launch begins; a claim another process has since replaced, or a worker has
+        attached to, is refused rather than renewed.
+        """
+        now = float(self._clock())
+        with self._lock, self._file_lock(bot_id):
+            tasks, wakeups = self._load_bundle(bot_id)
+            existing = tasks.get(task_id)
+            if (
+                existing is None
+                or existing.status != "running"
+                or existing.daemon_session_id is not None
+                or existing.claim_token != claim_token
+            ):
+                return None
+            updated = replace(existing, claim_expires_at=now + max(5.0, lease_seconds), updated_at=now)
+            tasks[task_id] = updated
+            self._save(bot_id, tasks, pending_wakeups=wakeups)
+            return updated
+
+    def attach_running(
+        self,
+        bot_id: str,
+        task_id: str,
+        *,
+        claim_token: str,
+        worktree_path: Path,
+        branch: str,
+        daemon_session_id: str,
+        coordinator_session_id: str | None = None,
+        dispatch_lease_seconds: float = 30.0,
+        verify_bot: Callable[[], None] | None = None,
+    ) -> BotTask | None:
+        """Compare-and-swap attach of a spawned worker to a claimed task; returns ``None`` if claim/Bot is stale."""
+        now = float(self._clock())
+        with self._lock, self._file_lock(bot_id):
+            if verify_bot is not None:
+                try:
+                    verify_bot()
+                except Exception:  # noqa: BLE001 - Bot deleted/deleting or generation changed
+                    return None
+            tasks, wakeups = self._load_bundle(bot_id)
+            existing = tasks.get(task_id)
+            if (
+                existing is None
+                or existing.status != "running"
+                or existing.daemon_session_id is not None
+                or existing.claim_token != claim_token
+                or (existing.claim_expires_at is not None and existing.claim_expires_at < now)
+            ):
+                return None
+            updated = replace(
+                existing,
+                status="running",
+                worktree_path=worktree_path.expanduser().resolve(),
+                branch=branch,
+                daemon_session_id=daemon_session_id,
+                coordinator_session_id=coordinator_session_id,
+                claim_token=claim_token,
+                claim_expires_at=now + max(5.0, dispatch_lease_seconds),
+                dispatched=False,
+                started_at=existing.started_at or now,
+                updated_at=now,
+            )
+            tasks[task_id] = updated
+            self._save(bot_id, tasks, pending_wakeups=wakeups)
+            return updated
+
+    def confirm_dispatched(
+        self,
+        bot_id: str,
+        task_id: str,
+        *,
+        daemon_session_id: str,
+        coordinator_session_id: str | None = None,
+        expected_bot_generation: str | None = None,
+    ) -> BotTask | None:
+        """CAS-confirm that the initial prompt was dispatched; never resurrects terminal or replaced tasks."""
+        now = float(self._clock())
+        with self._lock, self._file_lock(bot_id):
+            tasks, wakeups = self._load_bundle(bot_id)
+            existing = tasks.get(task_id)
+            if (
+                existing is None
+                or existing.status != "running"
+                or existing.daemon_session_id != daemon_session_id
+                or (
+                    expected_bot_generation
+                    and existing.bot_generation
+                    and existing.bot_generation != expected_bot_generation
+                )
+            ):
+                return None
+            updated = replace(
+                existing,
+                coordinator_session_id=(
+                    coordinator_session_id if coordinator_session_id is not None else existing.coordinator_session_id
+                ),
+                claim_token=None,
+                claim_expires_at=None,
+                dispatched=True,
+                updated_at=now,
+            )
+            tasks[task_id] = updated
+            self._save(bot_id, tasks, pending_wakeups=wakeups)
+            return updated
+
+    def release_claim(
+        self,
+        bot_id: str,
+        task_id: str,
+        *,
+        claim_token: str,
+        error: str | None = None,
+    ) -> BotTask | None:
+        """Roll back an unattached launch claim to ``pending`` (cancellation) or ``failed`` (launch error)."""
+        now = float(self._clock())
+        with self._lock, self._file_lock(bot_id):
+            tasks, wakeups = self._load_bundle(bot_id)
+            existing = tasks.get(task_id)
+            if (
+                existing is None
+                or existing.status != "running"
+                or existing.daemon_session_id is not None
+                or existing.claim_token != claim_token
+            ):
+                return None
+            if error is None:
+                updated = replace(
+                    existing,
+                    status="pending",
+                    claim_token=None,
+                    claim_expires_at=None,
+                    worker_name=None,
+                    dispatched=False,
+                    started_at=None,
+                    updated_at=now,
+                )
+            else:
+                updated = replace(
+                    existing,
+                    status="failed",
+                    error=_trim_text(error, _MAX_SUMMARY_CHARS),
+                    claim_token=None,
+                    claim_expires_at=None,
+                    dispatched=False,
+                    finished_at=now,
+                    updated_at=now,
+                )
+            tasks[task_id] = updated
+            self._save(bot_id, tasks, pending_wakeups=wakeups)
+            return updated
+
     def mark_running(
         self,
         bot_id: str,
@@ -520,25 +866,32 @@ class BotTaskStore:
         worktree_path: Path,
         branch: str,
         daemon_session_id: str,
+        coordinator_session_id: str | None = None,
     ) -> BotTask:
-        """Transition a ``pending`` task into ``running`` with its worktree and daemon session ID."""
+        """Transition a non-terminal task into ``running`` with its worktree and daemon session ID."""
         now = float(self._clock())
         with self._lock, self._file_lock(bot_id):
-            tasks = self._load(bot_id)
+            tasks, wakeups = self._load_bundle(bot_id)
             existing = tasks.get(task_id)
             if existing is None:
                 raise BotTaskNotFoundError(f"Unknown task {task_id!r} for bot {bot_id!r}")
+            if existing.is_terminal:
+                raise ConfigurationError(f"Cannot transition terminal task {task_id!r} ({existing.status}) to running")
             updated = replace(
                 existing,
                 status="running",
                 worktree_path=worktree_path.expanduser().resolve(),
                 branch=branch,
                 daemon_session_id=daemon_session_id,
+                coordinator_session_id=coordinator_session_id,
+                claim_token=None,
+                claim_expires_at=None,
+                dispatched=True,
                 started_at=existing.started_at or now,
                 updated_at=now,
             )
             tasks[task_id] = updated
-            self._save(bot_id, tasks)
+            self._save(bot_id, tasks, pending_wakeups=wakeups)
             return updated
 
     def mark_completed(
@@ -548,20 +901,37 @@ class BotTaskStore:
         *,
         summary: str,
         output_excerpt: str = "",
-    ) -> BotTask:
-        """Mark a task ``completed`` with a concise summary and optional output tail."""
+        expected_daemon_session_id: str | None = None,
+        expected_bot_generation: str | None = None,
+        require_running: bool = False,
+    ) -> BotTask | None:
+        """Mark a task ``completed`` with optional CAS guards; returns ``None`` when CAS fails."""
         now = float(self._clock())
         with self._lock, self._file_lock(bot_id):
             tasks = self._load(bot_id)
             existing = tasks.get(task_id)
             if existing is None:
+                if require_running or expected_daemon_session_id is not None or expected_bot_generation is not None:
+                    return None
                 raise BotTaskNotFoundError(f"Unknown task {task_id!r} for bot {bot_id!r}")
+            if require_running and existing.status != "running":
+                return None
+            if expected_daemon_session_id is not None and existing.daemon_session_id != expected_daemon_session_id:
+                return None
+            if (
+                expected_bot_generation
+                and existing.bot_generation
+                and existing.bot_generation != expected_bot_generation
+            ):
+                return None
             updated = replace(
                 existing,
                 status="completed",
                 summary=_trim_text(summary, _MAX_SUMMARY_CHARS),
                 output_excerpt=_trim_text(output_excerpt or summary, _MAX_EXCERPT_CHARS),
                 error="",
+                claim_token=None,
+                claim_expires_at=None,
                 finished_at=now,
                 updated_at=now,
             )
@@ -576,14 +946,37 @@ class BotTaskStore:
         *,
         error: str,
         output_excerpt: str = "",
-    ) -> BotTask:
-        """Mark a task ``failed`` with an error message and optional output tail."""
+        expected_daemon_session_id: str | None = None,
+        expected_claim_token: str | None = None,
+        expected_bot_generation: str | None = None,
+        require_running: bool = False,
+    ) -> BotTask | None:
+        """Mark a task ``failed`` with optional CAS guards; returns ``None`` when CAS fails."""
         now = float(self._clock())
         with self._lock, self._file_lock(bot_id):
             tasks = self._load(bot_id)
             existing = tasks.get(task_id)
             if existing is None:
+                if (
+                    require_running
+                    or expected_daemon_session_id is not None
+                    or expected_claim_token is not None
+                    or expected_bot_generation is not None
+                ):
+                    return None
                 raise BotTaskNotFoundError(f"Unknown task {task_id!r} for bot {bot_id!r}")
+            if require_running and existing.status != "running":
+                return None
+            if expected_daemon_session_id is not None and existing.daemon_session_id != expected_daemon_session_id:
+                return None
+            if expected_claim_token is not None and existing.claim_token != expected_claim_token:
+                return None
+            if (
+                expected_bot_generation
+                and existing.bot_generation
+                and existing.bot_generation != expected_bot_generation
+            ):
+                return None
             updated = replace(
                 existing,
                 status="failed",
@@ -591,6 +984,8 @@ class BotTaskStore:
                 output_excerpt=_trim_text(output_excerpt, _MAX_EXCERPT_CHARS)
                 if output_excerpt
                 else existing.output_excerpt,
+                claim_token=None,
+                claim_expires_at=None,
                 finished_at=now,
                 updated_at=now,
             )
@@ -604,8 +999,17 @@ class BotTaskStore:
         task_id: str,
         *,
         reason: str = "Cancelled by user",
-    ) -> BotTask:
-        """Mark a task ``cancelled``."""
+        expected_daemon_session_id: str | None = None,
+        expected_bot_generation: str | None = None,
+        require_unattached: bool = False,
+    ) -> BotTask | None:
+        """Mark a non-terminal task ``cancelled`` with optional CAS guards.
+
+        Returns the existing task unchanged if it is already terminal, or ``None`` when a CAS guard did not match
+        a still-active task so callers never mistake a stale running task for an already-finished one.
+        ``require_unattached`` is for a caller that saw no worker: it refuses the task once a worker has attached
+        since, so a cancellation never lands on a daemon nobody stopped.
+        """
         now = float(self._clock())
         with self._lock, self._file_lock(bot_id):
             tasks = self._load(bot_id)
@@ -614,10 +1018,22 @@ class BotTaskStore:
                 raise BotTaskNotFoundError(f"Unknown task {task_id!r} for bot {bot_id!r}")
             if existing.is_terminal:
                 return existing
+            if expected_daemon_session_id is not None and existing.daemon_session_id != expected_daemon_session_id:
+                return None
+            if require_unattached and existing.daemon_session_id is not None:
+                return None
+            if (
+                expected_bot_generation
+                and existing.bot_generation
+                and existing.bot_generation != expected_bot_generation
+            ):
+                return None
             updated = replace(
                 existing,
                 status="cancelled",
                 error=_trim_text(reason, _MAX_SUMMARY_CHARS),
+                claim_token=None,
+                claim_expires_at=None,
                 finished_at=now,
                 updated_at=now,
             )
@@ -625,9 +1041,20 @@ class BotTaskStore:
             self._save(bot_id, tasks)
             return updated
 
-    def delete_bot_tasks(self, bot_id: str) -> None:
-        """Delete the entire task ledger file for ``bot_id`` if present."""
+    def delete_bot_tasks(self, bot_id: str, *, expected_generation: str | None = None) -> bool:
+        """Delete the task ledger file for ``bot_id`` if present and matching ``expected_generation``."""
         with self._lock, self._file_lock(bot_id):
             path = self._ledger_path(bot_id)
-            with contextlib.suppress(OSError):
+            if not path.exists():
+                return False
+            if expected_generation is not None:
+                tasks, _, ledger_gen = self._load_meta_bundle(bot_id)
+                if ledger_gen and ledger_gen != expected_generation:
+                    return False
+                if any(t.bot_generation and t.bot_generation != expected_generation for t in tasks.values()):
+                    return False
+            try:
                 path.unlink()
+                return True
+            except FileNotFoundError:
+                return False

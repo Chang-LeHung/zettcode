@@ -79,7 +79,7 @@ DEFAULT_BOTS_FILE = Path.home() / ".zettcode" / "bots.json"
 #: Durable per-Bot task ledgers (one JSON file per Bot holding pending, running, completed, failed, and cancelled tasks).
 DEFAULT_BOT_TASKS_DIR = Path.home() / ".zettcode" / "bot-tasks"
 
-#: Managed git worktrees created by Bot task orchestration (``<root>/<bot_id>/<task_id>``).
+#: Managed git worktrees created by Bot task orchestration (``<root>/<bot_id>/<task_id>-<generation>-<attempt>``).
 DEFAULT_BOT_WORKTREES_DIR = Path.home() / ".zettcode" / "worktrees"
 
 

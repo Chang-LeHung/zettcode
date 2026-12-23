@@ -28,12 +28,13 @@ plugin concern.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import json
 import os
 import stat
 import threading
 from collections import Counter
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from logging import getLogger
@@ -65,7 +66,7 @@ from ..dialogue.side import ORIGIN, READER, SIDE, WATCHED, is_ephemeral_side_run
 from .index_io import BINARY_READ_FLAGS, file_stamp, same_open_file
 from .layout import claim_workspace, find_workspace, open_workspace
 from .ledger import GlobalLedger, GlobalLedgerReader, Ledger, LedgerReader, SessionStats
-from .locks import prune_empty
+from .locks import delete_session_locked, prune_empty
 from .metadata import (
     MAX_MODEL,
     MAX_TITLE,
@@ -293,6 +294,14 @@ class SessionPersistenceMixin:
         """
         return self._header(session_id) is not None
 
+    def read_header(self, session_id: str) -> SessionLine | None:
+        """Return a session's header, read from the first line of its file and nothing more.
+
+        The identity check made after taking the session lock wants this, not :meth:`read`: a session that changed
+        since it was loaded would otherwise be parsed in full, on the thread of whoever asked the cheap question.
+        """
+        return self._header(session_id)
+
     def _header(self, session_id: str) -> SessionLine | None:
         """Return a session's header, read from the first line of its file and nothing more."""
         try:
@@ -352,6 +361,29 @@ class SessionPersistenceMixin:
             if not keep_session:
                 self._sessions.pop(session_id, None)
             self._readings.pop(session_id, None)
+
+    def delete_session(self, session_id: str, *, verify: Callable[[], None] | None = None) -> bool:
+        """Permanently remove one stored session folder and clear its cached parse state.
+
+        Returns:
+            ``True`` if the session folder existed and was removed, ``False`` if it was already absent.
+
+        Raises:
+            ValueError: ``session_id`` is unsafe, resolves to a symlink, or is rejected by ``verify``.
+            SessionLocked: Another process holds the session open.
+        """
+        folder = self.session_dir(session_id)
+
+        def clear_indexes() -> None:
+            with contextlib.suppress(OSError):
+                (self.workspace_dir / ".usage" / f"{session_id}.json").unlink(missing_ok=True)
+            with self._cache_lock:
+                self._sessions.pop(session_id, None)
+                self._readings.pop(session_id, None)
+                self._listing_headers.pop(session_id, None)
+                self._session_cache_gaps.discard(session_id)
+
+        return delete_session_locked(folder, on_removed=clear_indexes, verify=verify)
 
     def _read_from(self, path: Path, known: _Reading | None) -> tuple[Session, _Reading]:
         """Parse a session file, taking only what was appended since ``known`` when that is safe.
@@ -733,6 +765,22 @@ class SessionPersistenceMixin:
         ):
             raise OSError("could not write the session title to its metadata")
 
+    def mark_daemon(self, session_id: str) -> None:
+        """Persist ``is_daemon=True`` on ``session_id`` so interactive sidebar discovery never surfaces daemon runs."""
+        metadata = self._metadata(session_id)
+        if metadata is None:
+            created_at = self._write_header(self.read(session_id), session_id, None, None)
+            if created_at is not None:
+                metadata = self._begin_metadata(session_id, created_at)
+        if metadata is None or (
+            not metadata.is_daemon
+            and not write_session_metadata(
+                self._metadata_file(session_id),
+                metadata.model_copy(update={"is_daemon": True}),
+            )
+        ):
+            raise OSError("could not mark session as a daemon session")
+
     def index_daemon_parent(self, session_id: str, parent_session_id: str) -> None:
         """Preserve the daemon's explicit attachment after its process record is removed.
 
@@ -745,10 +793,10 @@ class SessionPersistenceMixin:
             if created_at is not None:
                 metadata = self._begin_metadata(session_id, created_at)
         if metadata is None or (
-            metadata.daemon_parent_session_id != parent_session_id
+            (metadata.daemon_parent_session_id != parent_session_id or not metadata.is_daemon)
             and not write_session_metadata(
                 self._metadata_file(session_id),
-                metadata.model_copy(update={"daemon_parent_session_id": parent_session_id}),
+                metadata.model_copy(update={"daemon_parent_session_id": parent_session_id, "is_daemon": True}),
             )
         ):
             raise OSError("could not index the daemon's parent session")
@@ -784,7 +832,7 @@ class SessionPersistenceMixin:
         if checkpoint is None and not tail:
             raise ValueError("Nothing to fork yet: this session has no messages")
         new_id = new_uuid7()
-        created_at = self._write_header(self.read(new_id), new_id, session_id, None)
+        created_at = self._write_header(self.read(new_id), new_id, session_id, None, is_fork=True)
         if created_at is not None:
             title = self.session_title(session_id)
             carried = (
@@ -804,6 +852,7 @@ class SessionPersistenceMixin:
                 effort=self.session_effort(session_id),
                 mode=self.session_mode(session_id),
                 bot_id=self.session_bot_id(session_id),
+                is_fork=True,
             )
         parent: str | None = None
         if checkpoint is not None:
@@ -1253,6 +1302,7 @@ class SessionPersistenceMixin:
         parent_session_id: str | None = None,
         mode: str = MODE_GENERAL,
         bot_id: str | None = None,
+        is_fork: bool = False,
     ) -> SessionMetadata:
         """Write the metadata of a session that has just been created, and return it."""
         metadata = SessionMetadata(
@@ -1265,6 +1315,7 @@ class SessionPersistenceMixin:
             permission=permission,
             effort=effort,
             parent_session_id=parent_session_id,
+            is_fork=is_fork,
             mode=mode,
             bot_id=bot_id,
             session_cache=SessionCache(from_start=True),
@@ -1317,6 +1368,7 @@ class SessionPersistenceMixin:
             updated_at=old.updated_at if old is not None else header.created_at,
             title=old.title if old is not None else None,
             parent_session_id=header.parent_session_id,
+            is_fork=header.is_fork,
         )
 
     def _listing_header(self, session_id: str, budget: _ListingBudget) -> SessionLine | None:
@@ -1392,6 +1444,8 @@ class SessionPersistenceMixin:
         session_id: str,
         request_parent: str | None,
         agent_name: str | None,
+        *,
+        is_fork: bool = False,
     ) -> datetime | None:
         """Create the session line, rejecting a parent that changed after creation.
 
@@ -1418,6 +1472,7 @@ class SessionPersistenceMixin:
                 session_id=session_id,
                 parent_session_id=request_parent,
                 agent_name=agent_name,
+                is_fork=is_fork,
                 created_at=created_at,
             ),
         )
@@ -1445,7 +1500,18 @@ class SessionStore(SessionPersistenceMixin, AgentExtension, SessionStoreService,
         self, root: str | Path | None = None, workspace: str | Path | None = None, *, move: bool = True
     ) -> None:
         self._requests: WeakKeyDictionary[AgentRunContext, _Request] = WeakKeyDictionary()
+        self._agent_names: dict[str, str] = {}
         super().__init__(root, workspace, move=move)
+
+    def bind_agent_name(self, session_id: str, agent_name: str) -> None:
+        """Associate a child subagent profile name with ``session_id`` so its header records ``agent_name``."""
+        cleaned = agent_name.strip()
+        if cleaned and len(cleaned) <= MAX_AGENT_NAME:
+            self._agent_names[session_id] = cleaned
+
+    def unbind_agent_name(self, session_id: str) -> None:
+        """Forget a binding made by :meth:`bind_agent_name` for a child that never ran."""
+        self._agent_names.pop(session_id, None)
 
     async def ledger(self) -> Ledger:
         """Return the workspace ledger, read off the event loop."""
@@ -1509,12 +1575,14 @@ class SessionStore(SessionPersistenceMixin, AgentExtension, SessionStoreService,
                     message = replace(message, include_in_messages=False)
                 node_id: str | None = None
                 if message.persist:
+                    sid = cast(str, context.config.session_id)
                     node_id = await self.append(
-                        cast(str, context.config.session_id),
+                        sid,
                         request.request_id,
                         message,
                         timing,
                         parent_session_id=context.state.parent_session_id,
+                        agent_name=self._agent_names.get(sid),
                         metadata=context.metadata,
                         # A side question's lines are tagged as well as flagged:
                         # the tag is what a replay or an export reads, since the
@@ -1533,9 +1601,11 @@ class SessionStore(SessionPersistenceMixin, AgentExtension, SessionStoreService,
                 await self._write_checkpoint(context, request, event)
 
     def _finish_request(self, context: AgentRunContext) -> None:
+        sid = cast(str, context.config.session_id)
+        self._agent_names.pop(sid, None)
         if self._requests.pop(context, None) is None:
             return
-        self._flush_session_cache_gap(cast(str, context.config.session_id))
+        self._flush_session_cache_gap(sid)
 
     async def on_success(self, context: AgentRunContext, result: AssistantMessage) -> None:
         """Release the bookkeeping; messages were appended as they arrived."""

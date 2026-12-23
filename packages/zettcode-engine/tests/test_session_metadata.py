@@ -1177,3 +1177,39 @@ async def test_a_level_that_cannot_be_written_is_an_error_rather_than_a_silent_n
     with pytest.raises(OSError):
         store.set_effort("s1", "high", default="medium")
     assert store.session_effort("s1") is None, "and nothing half-written is read back"
+
+
+async def test_session_store_bind_agent_name_stamps_subagent_header(tmp_path: Path):
+    """Child subagent sessions bound with `bind_agent_name` record `agent_name` in their header."""
+    from types import SimpleNamespace
+
+    from zett_agent.extensions.events import MessageAppendedEvent, MessageTiming
+
+    class _FakeCtx:
+        def __init__(self) -> None:
+            self.config = SimpleNamespace(session_id="child-explore", request_id="req-1")
+            self.state = SimpleNamespace(parent_session_id="parent-1", messages=[])
+            self.metadata: dict[str, object] = {}
+            self.tags: dict[str, object] = {}
+
+        def replace_messages(self, *_a: object, **_kw: object) -> None:
+            return None
+
+    store = _store(tmp_path)
+    store.bind_agent_name("child-explore", "explore")
+    ctx = _FakeCtx()
+    await store.on_state(ctx)  # type: ignore[arg-type]
+    await store.on_event(
+        ctx,  # type: ignore[arg-type]
+        MessageAppendedEvent(
+            message=UserMessage(content="find files"),
+            timing=MessageTiming.instant(),
+        ),
+    )
+    await store.on_success(ctx, AssistantMessage(content="done"))  # type: ignore[arg-type]
+
+    stored = store.read("child-explore")
+    assert stored.header is not None
+    assert stored.header.parent_session_id == "parent-1"
+    assert stored.header.agent_name == "explore"
+    assert "child-explore" not in store._agent_names

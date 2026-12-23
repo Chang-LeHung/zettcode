@@ -22,7 +22,7 @@ from zettcode.tui import (
     Widget,
     event_key,
 )
-from zettcode.tui.render import display_width, truncate
+from zettcode.tui.render import blend, display_width, truncate
 
 
 def _first_focusable(widget: Widget) -> Widget | None:
@@ -154,6 +154,20 @@ class RightSidebarContainer(Widget):
         """Return the inner focusable widget if the plugin provides one, else this container."""
         return _first_focusable(self._body) or self
 
+    def _click_focus_target(self, event: MouseEvent) -> Widget:
+        """Prefer the clicked widget or its nearest focusable ancestor over the panel default."""
+        node = self._body
+        if not node.rect.contains(event.x, event.y):
+            return self.focus_target()
+        ancestor = None
+        while True:
+            if node.focusable:
+                ancestor = node
+            child = next((child for child in reversed(node.children) if child.rect.contains(event.x, event.y)), None)
+            if child is None:
+                return ancestor or _first_focusable(node) or self.focus_target()
+            node = child
+
     def contains_widget(self, target: Widget | None) -> bool:
         """Return whether ``target`` lives inside this right sidebar."""
         return _contains_widget(self, target)
@@ -185,6 +199,9 @@ class RightSidebarContainer(Widget):
 
     def clear_hover(self, host: Host) -> None:
         """Reset hover highlight and pointer shape when the pointer leaves the right sidebar."""
+        body_clear = getattr(self._body, "clear_hover", None)
+        if callable(body_clear):
+            body_clear(host)
         if self._pointer is not None or self._pointer_cursor_active:
             self._pointer = None
             self._clear_pointer_cursor(host)
@@ -192,6 +209,9 @@ class RightSidebarContainer(Widget):
 
     def clear_interaction_state(self) -> None:
         """Reset pointer and hover state when the right sidebar hides or collapses by resize."""
+        body_clear = getattr(self._body, "clear_hover", None)
+        if callable(body_clear) and self.app is not None:
+            body_clear(self.app)
         self._pointer = None
         self._close_hitbox = None
         self._clear_pointer_cursor()
@@ -236,7 +256,8 @@ class RightSidebarContainer(Widget):
         theme = self.theme
         x = self.rect.x
         width = self.rect.width
-        fill = theme.surface_alt
+        focused_inside = self.app is not None and self.contains_widget(self.app.focused_widget())
+        fill = blend(theme.surface_alt, theme.accent, 0.24) if focused_inside else theme.surface_alt
         canvas.fill(x, y, width, 1, Style(background=fill))
 
         right_end = x + width
@@ -252,9 +273,11 @@ class RightSidebarContainer(Widget):
                     Span(
                         close_label,
                         Style(
-                            foreground=theme.accent_bright if hovered else theme.subtle,
+                            foreground=theme.accent_bright
+                            if hovered
+                            else (theme.text if focused_inside else theme.subtle),
                             background=fill,
-                            bold=hovered,
+                            bold=hovered or focused_inside,
                         ),
                     ),
                 ),
@@ -264,25 +287,26 @@ class RightSidebarContainer(Widget):
             right_end = close_x
 
         left_budget = max(1, right_end - x)
-        lead = " ◈ "
-        lead_w = display_width(lead)
+        if focused_inside:
+            lead_spans: tuple[Span, ...] = (
+                Span("▌", Style(foreground=theme.accent_bright, background=fill, bold=True)),
+                Span("◈ ", Style(foreground=theme.accent_bright, background=fill, bold=True)),
+            )
+            lead_w = 3
+            title_fg = theme.text
+        else:
+            lead_spans = (Span(" ◈ ", Style(foreground=theme.tools.subagent, background=fill, bold=True)),)
+            lead_w = 3
+            title_fg = blend(theme.subtle, theme.text, 0.65)
         title_budget = max(0, left_budget - lead_w)
-        focused_inside = self.app is not None and self.contains_widget(self.app.focused_widget())
         canvas.draw_spans(
             x,
             y,
             (
-                Span(
-                    lead,
-                    Style(
-                        foreground=theme.accent_bright if focused_inside else theme.accent,
-                        background=fill,
-                        bold=True,
-                    ),
-                ),
+                *lead_spans,
                 Span(
                     truncate(self._title, title_budget, ellipsis=ELLIPSIS),
-                    Style(foreground=theme.text, background=fill, bold=True),
+                    Style(foreground=title_fg, background=fill, bold=True),
                 ),
             ),
             max_width=left_budget,
@@ -329,7 +353,7 @@ class RightSidebarContainer(Widget):
     def bubble_event(self, event: AnyEvent, host: Host) -> bool:
         if isinstance(event, MouseEvent) and event.action is MouseAction.DOWN and event.button in (0, 1):
             if self.rect.contains(event.x, event.y):
-                host.focus(self.focus_target())
+                host.focus(self._click_focus_target(event))
                 host.invalidate()
                 return True
         if isinstance(event, (KeyEvent, TextEvent)):
@@ -341,10 +365,11 @@ class RightSidebarContainer(Widget):
         if key == "escape":
             self._on_leave()
             return True
-        if key == "[" and self._on_resize is not None:
-            self._on_resize(-2)
-            return True
-        if key == "]" and self._on_resize is not None:
+        # Right sidebar sits on the right edge: '[' moves its divider LEFT (widening it), ']' moves it RIGHT (narrowing it).
+        if key in ("[", "【") and self._on_resize is not None:
             self._on_resize(2)
+            return True
+        if key in ("]", "】") and self._on_resize is not None:
+            self._on_resize(-2)
             return True
         return False

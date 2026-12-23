@@ -646,6 +646,7 @@ def test_ctrl_o_keybinding_toggles_tool_display_in_shell(tmp_path: Path):
 
     shell = object.__new__(ZettCodeApp)
     shell._transcript = Transcript()
+    shell._primary_transcript = shell._transcript
     shell._transcript.start_tool("c1", "bash", {"command": "echo hi", "description": "Say hi"})
     shell._transcript.complete_tool("c1", "hi", wait=False)
     shell.app = MagicMock()
@@ -669,6 +670,16 @@ def test_ctrl_o_keybinding_toggles_tool_display_in_shell(tmp_path: Path):
     assert shell.transcript.presenters.tool_display is ToolDisplayMode.DETAILED
     assert flashes[-1] == "Tools expanded — Ctrl+O to fold"
     assert host.invalidated == 2
+
+    # A secondary session's transcript is the visible one: folding its tools moves the primary's display too.
+    primary = shell._transcript
+    secondary = Transcript()
+    secondary_before = secondary.presenters.tool_display
+    shell._primary_transcript = primary
+    shell._transcript = secondary
+    assert KeysMixin._toggle_tool_display(shell, KeyEvent(key="ctrl_o"), host) is True  # type: ignore[arg-type]
+    assert secondary.presenters.tool_display is not secondary_before
+    assert primary.presenters.tool_display is secondary.presenters.tool_display
 
 
 def test_shell_restate_tool_normalizes_blank_and_removed_fields():

@@ -14,9 +14,9 @@
 ZettCode 是一个能自己编写工具、也能和其他智能体协作的终端编码智能体。**JIT harness** 把重复步骤做成可复用的工具，减少模型来回调用的次数，也不必把中间输出都塞进上下文。**智能体团队（agent teams）**把交互会话和[后台智能体](https://chang-lehung.github.io/zettcode/zh/guide/multi-agent/daemons)（daemon）组织起来：可以把任务交给一个后台智能体，也可以在[群聊](https://chang-lehung.github.io/zettcode/zh/guide/multi-agent/messaging)里协调多个。即使关掉终端，后台智能体也能继续运行。
 
 <p align="center">
-  <img src="docs/public/terminal.svg" width="1100" alt="ZettCode 打开工作区侧边栏并展示 ultra 推理档位动画的会话，包含读取文件、修改代码和运行测试" />
+  <img src="docs/public/terminal.svg" width="1100" alt="ZettCode 左侧展示 Bots 与工作区侧边栏、右侧展示 Bot Tasks 任务面板，并在顶部循环播放 ultra 推理档位动画的会话" />
 </p>
-<p align="center"><sub>示例对话由 ZettCode 的终端组件渲染，打开工作区侧边栏，顶部循环播放 ultra 推理档位动画，企鹅也会动起来。</sub></p>
+<p align="center"><sub>示例对话由 ZettCode 的终端组件渲染，左侧展示 Bots 与工作区侧边栏，右侧展示 Bot Tasks 工作树任务面板，顶部循环播放 ultra 推理档位动画，企鹅也会动起来。</sub></p>
 
 ## 快速开始
 
