@@ -9,8 +9,9 @@ import os
 import stat
 import tempfile
 import time
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
@@ -118,9 +119,35 @@ def resolve_sidebar_widths(
     return left, right
 
 
+#: Memoized workspace resolutions keyed by the raw path text. ``normalize_workspace`` is called
+#: hundreds of times per frame (the sidebar resolves the same keys for every workspace row), and
+#: ``Path.resolve`` is a realpath walk with an lstat per path component. A workspace root does not
+#: move while the process runs, so the mapping is process-lifetime state; a key starting with ``~``
+#: (expanduser reads ``$HOME``) or a relative path (resolve reads the current directory) is not cached.
+_NORMALIZED_WORKSPACES: dict[str, Path] = {}
+_NORMALIZED_WORKSPACES_LIMIT = 4096
+
+
 def normalize_workspace(workspace: Path | str) -> Path:
-    """Return the normalized absolute path for a workspace key."""
-    return Path(workspace).expanduser().resolve()
+    """Return the normalized absolute path for a workspace key.
+
+    Resolutions are memoized by the raw path text: the filesystem is assumed not to change the
+    meaning of a workspace path while the process runs (a symlinked workspace retargeted mid-run is
+    not observed). Expansion of ``~`` and of a relative path are not memoized because they read the
+    environment and the current directory.
+    """
+    key = str(workspace)
+    cacheable = not key.startswith("~") and os.path.isabs(key)
+    if cacheable:
+        cached = _NORMALIZED_WORKSPACES.get(key)
+        if cached is not None:
+            return cached
+    resolved = Path(workspace).expanduser().resolve()
+    if cacheable:
+        if len(_NORMALIZED_WORKSPACES) >= _NORMALIZED_WORKSPACES_LIMIT:
+            _NORMALIZED_WORKSPACES.clear()
+        _NORMALIZED_WORKSPACES[key] = resolved
+    return resolved
 
 
 def native_session_key(session_id: str) -> str:
@@ -131,6 +158,43 @@ def native_session_key(session_id: str) -> str:
 def external_session_key(harness_id: str, session_id: str) -> str:
     """Return the canonical workbench key for an external harness session."""
     return f"ext:{harness_id}:{session_id}"
+
+
+#: Fields of :class:`TuiSessionState` whose write can change a sidebar row, the workspace ordering or
+#: a status rollup. Writes to any other field (drafts, follow-ups, driver handles) never bump the
+#: workbench revision, so typing into a draft leaves the sidebar's cached rows untouched.
+_SESSION_ROW_FIELDS = frozenset(
+    {
+        "key",
+        "workspace",
+        "runtime_kind",
+        "session_id",
+        "harness_id",
+        "mode",
+        "bot_id",
+        "title",
+        "transcript",
+        "usage",
+        "status",
+        "unread",
+        "sticky_tier2",
+        "pinned",
+        "attention_since",
+        "turn_started_at",
+        "last_activity_at",
+        "has_messages",
+        "conversation_bytes",
+        "external_events",
+        "locked",
+    }
+)
+
+
+def _notify_row_change(holder: object) -> None:
+    """Tell the workbench a session, workspace or bot entry changed, when one is attached."""
+    listener = holder.__dict__.get("_on_row_change")
+    if listener is not None:
+        listener()
 
 
 @dataclass
@@ -147,6 +211,11 @@ class BotEntry:
     pending_tasks: int = 0
     pinned: bool = False
 
+    def __setattr__(self, name: str, value: object) -> None:
+        object.__setattr__(self, name, value)
+        if not name.startswith("_"):
+            _notify_row_change(self)
+
 
 @dataclass
 class WorkspaceEntry:
@@ -161,6 +230,11 @@ class WorkspaceEntry:
     show_all_history: bool = False
     history_limit: int = TIER4_DISPLAY_CAP
     has_more_on_disk: bool = False
+
+    def __setattr__(self, name: str, value: object) -> None:
+        object.__setattr__(self, name, value)
+        if not name.startswith("_"):
+            _notify_row_change(self)
 
     @property
     def label(self) -> str:
@@ -250,6 +324,11 @@ class TuiSessionState:
     compact_requests: dict[str, int] = field(default_factory=dict)
     compact_seq: int = 0
 
+    def __setattr__(self, name: str, value: object) -> None:
+        object.__setattr__(self, name, value)
+        if name in _SESSION_ROW_FIELDS:
+            _notify_row_change(self)
+
     @property
     def is_attention(self) -> bool:
         return self.status in ("waiting_approval", "waiting_question")
@@ -323,14 +402,25 @@ _CONVERSATION_KINDS = frozenset({EntryKind.USER, EntryKind.ANSWER, EntryKind.TOO
 
 
 def has_conversation_entries(transcript: Transcript) -> bool:
-    """Return whether ``transcript`` contains evidence of a conversation."""
+    """Return whether ``transcript`` contains evidence of a conversation.
+
+    The verdict is remembered on the transcript against its ``version``. A score pass reads the
+    conversation of every session in the workbench, and re-scanning a long conversation (or every
+    welcome-banner draft) for every pass was the bulk of a sidebar frame; the version moves whenever
+    anything in the list changes, so a cached answer cannot outlive the entry that decided it.
+    """
+    if transcript._conversation_version == transcript.version:
+        return transcript._conversation_entries
     from zettcode.plugin_api.entries import ThinkingEntry
     from zettcode.presenters.text import COMPACTING_LABEL
 
-    return any(
+    value = any(
         entry.kind in _CONVERSATION_KINDS or (isinstance(entry, ThinkingEntry) and entry.title != COMPACTING_LABEL)
         for entry in transcript.entries
     )
+    transcript._conversation_version = transcript.version
+    transcript._conversation_entries = value
+    return value
 
 
 def _is_scored_session(session: TuiSessionState) -> bool:
@@ -352,6 +442,34 @@ def _is_scored_session(session: TuiSessionState) -> bool:
     return False
 
 
+def _activity_score(scored: Iterable[TuiSessionState], current: float) -> float:
+    """Return the decayed, size-weighted score of already-eligible sessions at ``current``."""
+    contributions: list[float] = []
+    for session in scored:
+        age = max(0.0, current - session.last_activity_at)
+        weight = 1.0 + _size_tier(session.conversation_bytes) / 2.0
+        contributions.append(weight * _decay_factor(age))
+    raw = math.fsum(contributions)
+    return raw if raw >= WORKSPACE_SCORE_FLOOR else 0.0
+
+
+def _scored_sessions(sessions: Iterable[TuiSessionState]) -> list[TuiSessionState]:
+    """Return the sessions in ``sessions`` that count as real conversation activity, tested once each."""
+    return [session for session in sessions if _is_scored_session(session)]
+
+
+def _session_rollup(sessions: Iterable[TuiSessionState]) -> tuple[int, int, int]:
+    """Return ``(attention_count, working_count, unread_count)`` for ``sessions`` in one pass."""
+    attention = 0
+    working = 0
+    unread = 0
+    for session in sessions:
+        attention += int(session.is_attention)
+        working += int(session.is_working)
+        unread += int(session.unread)
+    return attention, working, unread
+
+
 def workspace_activity_score(sessions: Iterable[TuiSessionState], *, now: float | None = None) -> float:
     """Return the exponentially decayed, size-weighted activity score for a workspace's sessions.
 
@@ -365,16 +483,7 @@ def workspace_activity_score(sessions: Iterable[TuiSessionState], *, now: float 
     cutoff. A raw total below ``WORKSPACE_SCORE_FLOOR`` collapses to zero so fully cold
     workspaces order by last use / added_at rather than arbitrarily old history.
     """
-    current = _activity_now(now)
-    contributions: list[float] = []
-    for session in sessions:
-        if not _is_scored_session(session):
-            continue
-        age = max(0.0, current - session.last_activity_at)
-        weight = 1.0 + _size_tier(session.conversation_bytes) / 2.0
-        contributions.append(weight * _decay_factor(age))
-    raw = math.fsum(contributions)
-    return raw if raw >= WORKSPACE_SCORE_FLOOR else 0.0
+    return _activity_score(_scored_sessions(sessions), _activity_now(now))
 
 
 def session_sort_key(session: TuiSessionState) -> tuple[int, float, str]:
@@ -389,10 +498,12 @@ def session_sort_key(session: TuiSessionState) -> tuple[int, float, str]:
 
 def workspace_sort_key(
     workspace: WorkspaceEntry,
-    sessions: list[TuiSessionState],
+    sessions: Sequence[TuiSessionState],
     *,
     now: float | None = None,
     reference: float | None = None,
+    scored: Sequence[TuiSessionState] | None = None,
+    score: float | None = None,
 ) -> tuple[int, float, float, float, str]:
     """Return the deterministic sort key for a workspace.
 
@@ -404,24 +515,26 @@ def workspace_sort_key(
     (clamped to ``now``). A cold workspace (score 0) orders by the newer of ``added_at`` and its
     newest eligible activity of any age, so fully cold workspaces keep last-used order while a
     newly added empty workspace still leads older cold history.
+
+    ``scored`` may carry the already-filtered eligible sessions of a single pass, and ``score`` the
+    already-computed score at ``now``, so neither the eligibility check (and any transcript read
+    behind it) nor the decay sum is repeated per workspace.
     """
     current = _activity_now(now)
-    actual_score = workspace_activity_score(sessions, now=current)
+    eligible = _scored_sessions(sessions) if scored is None else scored
+    actual_score = _activity_score(eligible, current) if score is None else score
     if actual_score <= 0:
-        score = 0.0
+        resolved = 0.0
     elif reference is None:
-        score = actual_score
+        resolved = actual_score
     else:
-        score = workspace_activity_score(sessions, now=min(_activity_now(reference), current))
+        resolved = _activity_score(eligible, min(_activity_now(reference), current))
     added = workspace.added_at if math.isfinite(workspace.added_at) else 0.0
-    latest = max(
-        (min(session.last_activity_at, current) for session in sessions if _is_scored_session(session)),
-        default=0.0,
-    )
+    latest = max((min(session.last_activity_at, current) for session in eligible), default=0.0)
     order_at = latest if actual_score > 0 else max(added, latest)
     return (
         0 if workspace.pinned else 1,
-        -score,
+        -resolved,
         -order_at,
         -added,
         str(workspace.path),
@@ -443,6 +556,10 @@ class SortAnchor:
 
 
 _T = TypeVar("_T")
+_K = TypeVar("_K")
+_V = TypeVar("_V")
+
+_MISSING = object()
 
 
 def _anchored_position(items: list[_T], matches: Callable[[_T], bool], index: int) -> list[_T]:
@@ -455,6 +572,196 @@ def _anchored_position(items: list[_T], matches: Callable[[_T], bool], index: in
     return rest
 
 
+def _same_session_key(session: TuiSessionState, key: str) -> bool:
+    """Return whether ``session`` is the row named by ``key`` (paired with ``partial`` for anchoring)."""
+    return session.key == key
+
+
+class _RevisionSet:
+    """A string set that bumps its workbench revision whenever its contents change."""
+
+    def __init__(self, on_change: Callable[[], None]) -> None:
+        self._items: set[str] = set()
+        self._on_change = on_change
+
+    def _bump(self) -> None:
+        self._on_change()
+
+    def __contains__(self, item: object) -> bool:
+        return item in self._items
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._items)
+
+    def __len__(self) -> int:
+        return len(self._items)
+
+    def add(self, item: str) -> None:
+        if item not in self._items:
+            self._items.add(item)
+            self._bump()
+
+    def discard(self, item: str) -> None:
+        if item in self._items:
+            self._items.discard(item)
+            self._bump()
+
+    def update(self, items: Iterable[str]) -> None:
+        before = len(self._items)
+        self._items.update(items)
+        if len(self._items) != before:
+            self._bump()
+
+    def clear(self) -> None:
+        if self._items:
+            self._items.clear()
+            self._bump()
+
+    def __or__(self, other: Iterable[str]) -> set[str]:
+        return self._items | set(other)
+
+    def __sub__(self, other: Iterable[str]) -> set[str]:
+        return self._items - set(other)
+
+
+class _RevisionDict(dict[_K, _V]):
+    """A dict that bumps its workbench revision on every in-place change (insert, delete, clear, update)."""
+
+    def __init__(self, on_change: Callable[[], None]) -> None:
+        super().__init__()
+        self._on_change = on_change
+
+    def _bump(self) -> None:
+        self._on_change()
+
+    def __setitem__(self, key: _K, value: _V) -> None:
+        super().__setitem__(key, value)
+        self._bump()
+
+    def __delitem__(self, key: _K) -> None:
+        super().__delitem__(key)
+        self._bump()
+
+    def pop(self, key: _K, default: Any = _MISSING) -> Any:
+        if key in self:
+            value = super().pop(key)
+            self._bump()
+            return value
+        if default is _MISSING:
+            raise KeyError(key)
+        return default
+
+    def popitem(self) -> Any:
+        item = super().popitem()
+        self._bump()
+        return item
+
+    def clear(self) -> None:
+        if self:
+            super().clear()
+            self._bump()
+
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        if args or kwargs:
+            super().update(*args, **kwargs)
+            self._bump()
+
+    def setdefault(self, key: _K, default: Any = None) -> Any:
+        if key in self:
+            return self[key]
+        self[key] = default
+        return default
+
+
+class _SessionMap(dict[str, TuiSessionState]):
+    """The workbench's ``sessions`` mapping, keeping the workspace index and revision in step.
+
+    Every write through this mapping re-files the session under its normalized workspace, so
+    :meth:`WorkbenchState.sessions_in` never scans every session and a replacement session written
+    directly (the primary-state rebuild) cannot leave the index pointing at the old object.
+    """
+
+    def __init__(self, workbench: WorkbenchState) -> None:
+        super().__init__()
+        self._workbench = workbench
+
+    def __setitem__(self, key: str, session: TuiSessionState) -> None:
+        old = self.get(key)
+        if old is not None:
+            self._workbench._unfile_session(old)
+        session.workspace = normalize_workspace(session.workspace)
+        super().__setitem__(key, session)
+        object.__setattr__(session, "_on_row_change", self._workbench._bump)
+        self._workbench._file_session(session)
+        self._workbench._bump()
+
+    def __delitem__(self, key: str) -> None:
+        session = self[key]
+        super().__delitem__(key)
+        self._workbench._unfile_session(session)
+        self._workbench._bump()
+
+    def pop(self, key: str, default: Any = _MISSING) -> Any:
+        if key in self:
+            session = self[key]
+            super().__delitem__(key)
+            self._workbench._unfile_session(session)
+            self._workbench._bump()
+            return session
+        if default is _MISSING:
+            raise KeyError(key)
+        return default
+
+    def clear(self) -> None:
+        if self:
+            for session in self.values():
+                self._workbench._unfile_session(session)
+            super().clear()
+            self._workbench._bump()
+
+    def update(self, *args: Any, **kwargs: Any) -> None:
+        for key, session in dict(*args, **kwargs).items():
+            self[key] = session
+
+
+@dataclass(frozen=True, slots=True)
+class WorkspaceRows:
+    """One workspace's rows and live rollups for a single sidebar pass."""
+
+    path: Path
+    entry: WorkspaceEntry
+    sessions: tuple[TuiSessionState, ...]
+    visible: tuple[TuiSessionState, ...]
+    hidden: int
+    can_collapse: bool
+    score: float
+    summary: tuple[int, int, int]
+
+
+@dataclass(frozen=True, slots=True)
+class WorkbenchRows:
+    """Everything one sidebar render pass reads, computed in a single pass over the workbench.
+
+    ``WorkspaceSidebar`` caches this keyed on :attr:`WorkbenchState.revision`: a frame that only
+    scrolls, hovers or moves the selection reuses it, while any mutation of a session, workspace,
+    bot or the sort anchor bumps the revision and rebuilds it on the next render.
+    """
+
+    revision: int
+    workspaces: tuple[WorkspaceRows, ...]
+    labels: dict[Path, str]
+    scores: dict[Path, float]
+    summaries: dict[Path, tuple[int, int, int]]
+    counts: dict[Path, int]
+    bots: tuple[BotEntry, ...]
+    bot_sessions: dict[str, TuiSessionState]
+    bots_summary: tuple[int, int, int]
+    workspaces_summary: tuple[int, int, int]
+    global_summary: tuple[int, int, int]
+    #: Whether any painted row shows a working spinner (a bot row or a visible session row).
+    spinning: bool
+
+
 class WorkbenchState:
     """In-memory multi-workspace, multi-session state with anti-jitter ordering."""
 
@@ -465,30 +772,152 @@ class WorkbenchState:
         now: float = 0.0,
         clock: Callable[[], float] | None = None,
     ) -> None:
-        self.workspaces: dict[Path, WorkspaceEntry] = {}
-        self.bots: dict[str, BotEntry] = {}
-        self.sessions: dict[str, TuiSessionState] = {}
-        self.hidden_keys: set[str] = set()
-        self.pinned_session_keys: set[str] = set()
-        self.pinned_bot_ids: set[str] = set()
-        self.active_session_key: str | None = None
+        self._clock: Callable[[], float] = time.time if clock is None else clock
+        #: Monotone counter bumped by every mutation that can change rows, ordering, scores or rollups.
+        self._revision = 0
+        self._cache_revision = -1
+        self._sessions_by_workspace: dict[Path, dict[str, TuiSessionState]] = {}
+        self._sessions_in_cache: dict[Path, tuple[TuiSessionState, ...]] = {}
+        self._bot_sessions_cache: dict[str, TuiSessionState] | None = None
+        self._owned_bot_keys_cache: set[str] | None = None
+        self._workspace_summary_cache: dict[Path, tuple[int, int, int]] = {}
+        self._workspaces_summary_cache: tuple[int, int, int] | None = None
+        self._bots_summary_cache: tuple[int, int, int] | None = None
+        self._global_summary_cache: tuple[int, int, int] | None = None
+        self._workspaces: _RevisionDict[Path, WorkspaceEntry] = _RevisionDict(self._bump)
+        self._bots: _RevisionDict[str, BotEntry] = _RevisionDict(self._bump)
+        self._sessions: _SessionMap = _SessionMap(self)
+        self._hidden_keys: _RevisionSet = _RevisionSet(self._bump)
+        self._pinned_session_keys: _RevisionSet = _RevisionSet(self._bump)
+        self._pinned_bot_ids: _RevisionSet = _RevisionSet(self._bump)
+        self._active_session_key: str | None = None
+        self._bots_section_collapsed = False
+        self._workspaces_section_collapsed = False
+        #: True while the background disk scan is in flight; an anchor requested then is not applied to the
+        #: empty pre-scan scores — ``finish_discovery`` re-anchors the held row once the real scores are in.
+        self._discovery_pending = False
         self.sidebar_visible: bool = False
         self.sidebar_width: int = DEFAULT_SIDEBAR_WIDTH
         self.right_panel_width: int = DEFAULT_RIGHT_PANEL_WIDTH
-        self.bots_section_collapsed: bool = False
-        self.workspaces_section_collapsed: bool = False
         #: True once the one-shot startup disk scan has settled — merged or failed; a settled scan is not retried.
         self.discovered: bool = False
-        #: True while the background disk scan is in flight; an anchor requested then is not applied to the
-        #: empty pre-scan scores — ``finish_discovery`` re-anchors the held row once the real scores are in.
-        self.discovery_pending: bool = False
-        self._clock: Callable[[], float] = time.time if clock is None else clock
         self._sort_anchor: SortAnchor | None = None
         self.ensure_workspace(primary_workspace, added_at=now)
+
+    # -- mutation tracking ---------------------------------------------------
+    @property
+    def revision(self) -> int:
+        """A counter bumped by every mutation that can change the sidebar's rows, order, scores or rollups."""
+        return self._revision
+
+    def _bump(self) -> None:
+        """Record a row-relevant mutation; the next sidebar pass rebuilds its cached row model."""
+        self._revision += 1
+
+    def touch(self) -> None:
+        """Mark cached sidebar rows stale after a change the state's own hooks cannot observe."""
+        self._bump()
+
+    def _file_session(self, session: TuiSessionState) -> None:
+        """Put ``session`` in the workspace index under its normalized workspace."""
+        bucket = self._sessions_by_workspace.get(session.workspace)
+        if bucket is None:
+            bucket = self._sessions_by_workspace[session.workspace] = {}
+        bucket[session.key] = session
+
+    def _unfile_session(self, session: TuiSessionState) -> None:
+        """Take ``session`` out of the workspace index."""
+        bucket = self._sessions_by_workspace.get(session.workspace)
+        if bucket is None:
+            return
+        bucket.pop(session.key, None)
+        if not bucket:
+            del self._sessions_by_workspace[session.workspace]
+
+    def _start_pass(self) -> None:
+        """Drop the per-revision lazy caches when the workbench changed since they were filled."""
+        if self._cache_revision == self._revision:
+            return
+        self._cache_revision = self._revision
+        self._sessions_in_cache.clear()
+        self._bot_sessions_cache = None
+        self._owned_bot_keys_cache = None
+        self._workspace_summary_cache.clear()
+        self._workspaces_summary_cache = None
+        self._bots_summary_cache = None
+        self._global_summary_cache = None
+
+    @property
+    def workspaces(self) -> dict[Path, WorkspaceEntry]:
+        return self._workspaces
+
+    @property
+    def bots(self) -> dict[str, BotEntry]:
+        return self._bots
+
+    @property
+    def sessions(self) -> dict[str, TuiSessionState]:
+        return self._sessions
+
+    @property
+    def hidden_keys(self) -> _RevisionSet:
+        return self._hidden_keys
+
+    @property
+    def pinned_session_keys(self) -> _RevisionSet:
+        return self._pinned_session_keys
+
+    @property
+    def pinned_bot_ids(self) -> _RevisionSet:
+        return self._pinned_bot_ids
+
+    @property
+    def active_session_key(self) -> str | None:
+        return self._active_session_key
+
+    @active_session_key.setter
+    def active_session_key(self, value: str | None) -> None:
+        if value != self._active_session_key:
+            self._active_session_key = value
+            self._bump()
+
+    @property
+    def bots_section_collapsed(self) -> bool:
+        return self._bots_section_collapsed
+
+    @bots_section_collapsed.setter
+    def bots_section_collapsed(self, value: bool) -> None:
+        value = bool(value)
+        if value != self._bots_section_collapsed:
+            self._bots_section_collapsed = value
+            self._bump()
+
+    @property
+    def workspaces_section_collapsed(self) -> bool:
+        return self._workspaces_section_collapsed
+
+    @workspaces_section_collapsed.setter
+    def workspaces_section_collapsed(self, value: bool) -> None:
+        value = bool(value)
+        if value != self._workspaces_section_collapsed:
+            self._workspaces_section_collapsed = value
+            self._bump()
+
+    @property
+    def discovery_pending(self) -> bool:
+        return self._discovery_pending
+
+    @discovery_pending.setter
+    def discovery_pending(self, value: bool) -> None:
+        value = bool(value)
+        if value != self._discovery_pending:
+            self._discovery_pending = value
+            self._bump()
 
     def upsert_bot(self, entry: BotEntry) -> BotEntry:
         """Register or update a first-class Bot entry shown under the ``BOTS`` section."""
         entry.workspace = normalize_workspace(entry.workspace)
+        object.__setattr__(entry, "_on_row_change", self._bump)
         if entry.bot_id in self.pinned_bot_ids:
             entry.pinned = True
         elif entry.pinned:
@@ -512,14 +941,20 @@ class WorkbenchState:
     def _is_owned_by_bot(session: TuiSessionState, bot_id: str, workspace: Path | None = None) -> bool:
         if session.runtime_kind != "native" or session.mode != MODE_BOT or session.bot_id != bot_id:
             return False
-        if workspace is not None and session.workspace.expanduser().resolve() != workspace.expanduser().resolve():
+        if workspace is not None and normalize_workspace(session.workspace) != normalize_workspace(workspace):
             return False
         return True
 
     def bot_sessions(self) -> dict[str, TuiSessionState]:
-        """Map each registered ``bot_id`` to its single owned visible session in O(B + S)."""
+        """Map each registered ``bot_id`` to its single owned visible session in O(B + S), cached per revision."""
         if not self.bots:
             return {}
+        self._start_pass()
+        if self._bot_sessions_cache is None:
+            self._bot_sessions_cache = self._compute_bot_sessions()
+        return self._bot_sessions_cache
+
+    def _compute_bot_sessions(self) -> dict[str, TuiSessionState]:
         resolved: dict[str, TuiSessionState] = {}
         unresolved: set[str] = set()
         for bot_id, entry in self.bots.items():
@@ -595,15 +1030,22 @@ class WorkbenchState:
         *,
         bot_sessions: Mapping[str, TuiSessionState] | None = None,
     ) -> tuple[int, int, int]:
-        """Return ``(attention_count, working_count, unread_count)`` across registered Bots."""
+        """Return ``(attention_count, working_count, unread_count)`` across registered Bots, cached per revision."""
         if not self.bots:
             return 0, 0, 0
-        resolved = self.bot_sessions() if bot_sessions is None else bot_sessions
+        if bot_sessions is None:
+            self._start_pass()
+            if self._bots_summary_cache is None:
+                self._bots_summary_cache = self._bots_summary(self.bot_sessions())
+            return self._bots_summary_cache
+        return self._bots_summary(bot_sessions)
+
+    def _bots_summary(self, bot_sessions: Mapping[str, TuiSessionState]) -> tuple[int, int, int]:
         attention = 0
         working = 0
         unread = 0
         for bot_id, entry in self.bots.items():
-            bot_attn, bot_work, bot_unread = self._bot_entry_live_flags(entry, resolved.get(bot_id))
+            bot_attn, bot_work, bot_unread = self._bot_entry_live_flags(entry, bot_sessions.get(bot_id))
             attention += int(bot_attn)
             working += int(bot_work)
             unread += int(bot_unread)
@@ -643,6 +1085,7 @@ class WorkbenchState:
             default_model=default_model,
             show_all_history=show_all_history,
         )
+        object.__setattr__(entry, "_on_row_change", self._bump)
         self.workspaces[norm] = entry
         return entry
 
@@ -749,16 +1192,21 @@ class WorkbenchState:
             else:
                 session_key = None
         order = self.ordered_workspaces()
-        self._sort_anchor = SortAnchor(
+        anchor = SortAnchor(
             workspace=norm,
             session_key=session_key,
             workspace_index=order.index(norm),
             session_index=session_index,
         )
+        if anchor != self._sort_anchor:
+            self._sort_anchor = anchor
+            self._bump()
 
     def clear_sort_anchor(self) -> None:
         """Release the held row so the whole sidebar sorts live again."""
-        self._sort_anchor = None
+        if self._sort_anchor is not None:
+            self._sort_anchor = None
+            self._bump()
 
     def _active_anchor(self) -> SortAnchor | None:
         """Return the anchor in force; none while startup discovery still decides the scores."""
@@ -768,6 +1216,7 @@ class WorkbenchState:
         if anchor.workspace not in self.workspaces:
             # The anchored workspace was dropped; do not let the stale anchor revive if it is added back.
             self._sort_anchor = None
+            self._bump()
             return None
         return anchor
 
@@ -776,49 +1225,90 @@ class WorkbenchState:
         anchor = self._sort_anchor
         self.discovery_pending = False
         self.discovered = True
-        self._sort_anchor = None
+        if self._sort_anchor is not None:
+            self._sort_anchor = None
+            self._bump()
         if anchor is not None:
             self.set_sort_anchor(anchor.workspace, anchor.session_key)
 
     def _owned_bot_session_keys(self) -> set[str]:
-        """Return the session keys currently shown as primary rows inside the ``BOTS`` section."""
-        return {session.key for session in self.bot_sessions().values()}
+        """Return the session keys currently shown as primary rows inside the ``BOTS`` section, cached per revision."""
+        self._start_pass()
+        if self._owned_bot_keys_cache is None:
+            self._owned_bot_keys_cache = {session.key for session in self.bot_sessions().values()}
+        return self._owned_bot_keys_cache
+
+    def _workspace_sessions(self, norm: Path) -> tuple[TuiSessionState, ...]:
+        """Return the visible sessions filed under normalized ``norm``, cached per revision."""
+        self._start_pass()
+        cached = self._sessions_in_cache.get(norm)
+        if cached is None:
+            bucket = self._sessions_by_workspace.get(norm)
+            if not bucket:
+                cached = ()
+            else:
+                owned_bot_keys = self._owned_bot_session_keys()
+                hidden = self.hidden_keys
+                cached = tuple(
+                    session for key, session in bucket.items() if key not in hidden and key not in owned_bot_keys
+                )
+            self._sessions_in_cache[norm] = cached
+        return cached
 
     def sessions_in(self, workspace: Path) -> list[TuiSessionState]:
-        norm = normalize_workspace(workspace)
-        owned_bot_keys = self._owned_bot_session_keys()
-        return [
-            s
-            for s in self.sessions.values()
-            if s.workspace == norm and s.key not in self.hidden_keys and s.key not in owned_bot_keys
-        ]
+        """Return the visible sessions of ``workspace`` in registration order, from the workspace index."""
+        return list(self._workspace_sessions(normalize_workspace(workspace)))
 
     def workspace_score(self, workspace: Path, *, now: float | None = None) -> float:
         """Return the current decayed, size-weighted activity score for ``workspace``."""
         norm = normalize_workspace(workspace)
         moment = self._clock() if now is None else now
-        return workspace_activity_score(self.sessions_in(norm), now=moment)
+        return _activity_score(_scored_sessions(self._workspace_sessions(norm)), _activity_now(moment))
+
+    def _prepared_workspaces(
+        self,
+        current: float,
+    ) -> tuple[
+        list[Path],
+        dict[Path, tuple[TuiSessionState, ...]],
+        dict[Path, list[TuiSessionState]],
+        float,
+    ]:
+        """Collect every workspace's session list, eligible subset and the shared ordering reference once.
+
+        The eligible (scored) subset is computed one session at a time here, so neither the sort key
+        nor the per-workspace score repeats the eligibility check (or the transcript read behind
+        it) for every workspace in a nested loop.
+        """
+        paths = list(self.workspaces.keys())
+        sessions_by_workspace: dict[Path, tuple[TuiSessionState, ...]] = {}
+        scored_by_workspace: dict[Path, list[TuiSessionState]] = {}
+        reference: float | None = None
+        for path in paths:
+            sessions = self._workspace_sessions(path)
+            scored = _scored_sessions(sessions)
+            sessions_by_workspace[path] = sessions
+            scored_by_workspace[path] = scored
+            for session in scored:
+                activity = min(session.last_activity_at, current)
+                if reference is None or activity > reference:
+                    reference = activity
+        return paths, sessions_by_workspace, scored_by_workspace, current if reference is None else reference
 
     def ordered_workspaces(self, *, now: float | None = None) -> list[Path]:
         """Return workspaces sorted by pinned + activity score + recency, holding an anchored row in place."""
         moment = self._clock() if now is None else now
         current = _activity_now(moment)
-        reference = max(
-            (
-                min(session.last_activity_at, current)
-                for path in self.workspaces
-                for session in self.sessions_in(path)
-                if _is_scored_session(session)
-            ),
-            default=current,
-        )
+        self._start_pass()
+        paths, sessions_by_workspace, scored_by_workspace, reference = self._prepared_workspaces(current)
         live = sorted(
-            self.workspaces.keys(),
+            paths,
             key=lambda path: workspace_sort_key(
                 self.workspaces[path],
-                self.sessions_in(path),
+                sessions_by_workspace[path],
                 now=current,
                 reference=reference,
+                scored=scored_by_workspace[path],
             ),
         )
         anchor = self._active_anchor()
@@ -826,46 +1316,77 @@ class WorkbenchState:
             return live
         return _anchored_position(live, lambda path: path == anchor.workspace, anchor.workspace_index)
 
-    def ordered_sessions(self, workspace: Path) -> list[TuiSessionState]:
+    def ordered_sessions(
+        self,
+        workspace: Path,
+        *,
+        sessions: Sequence[TuiSessionState] | None = None,
+    ) -> list[TuiSessionState]:
         """Return sessions in ``workspace`` sorted pinned-first then by ``last_activity_at`` descending."""
-        norm = normalize_workspace(workspace)
-        return sorted(self.sessions_in(norm), key=session_sort_key)
+        items = self._workspace_sessions(normalize_workspace(workspace)) if sessions is None else sessions
+        return sorted(items, key=session_sort_key)
 
-    def visible_sessions(self, workspace: Path, *, cap: int = TIER4_DISPLAY_CAP) -> tuple[list[TuiSessionState], int]:
+    def _visible_slice(
+        self,
+        ordered: Sequence[TuiSessionState],
+        entry: WorkspaceEntry | None,
+        *,
+        cap: int,
+        session_anchor: str | None,
+    ) -> tuple[list[TuiSessionState], int]:
+        """Enforce the paginated Tier 4 display limit on already-ordered sessions."""
+        if entry is not None and entry.show_all_history:
+            return list(ordered), 0
+        limit = max(cap, entry.history_limit) if entry is not None else cap
+        active_key = self.active_session_key
+        visible: list[TuiSessionState] = []
+        tier4_seen = 0
+        hidden = 0
+        for session in ordered:
+            if session_priority_tier(session) < 4 or session.key == active_key or session.key == session_anchor:
+                visible.append(session)
+            elif tier4_seen < limit:
+                visible.append(session)
+                tier4_seen += 1
+            else:
+                hidden += 1
+        return visible, hidden
+
+    def visible_sessions(
+        self,
+        workspace: Path,
+        *,
+        cap: int = TIER4_DISPLAY_CAP,
+        ordered: Sequence[TuiSessionState] | None = None,
+    ) -> tuple[list[TuiSessionState], int]:
         """Return ``(visible, hidden_tier4_count)`` enforcing the paginated Tier 4 display limit.
 
         A session row anchored in this workspace is held at its visible position while the other sessions
-        keep sorting live around it.
+        keep sorting live around it. ``ordered`` may carry the already-sorted sessions of one pass.
         """
         norm = normalize_workspace(workspace)
         entry = self.workspaces.get(norm)
-        ordered = self.ordered_sessions(norm)
+        session_list = self.ordered_sessions(norm) if ordered is None else ordered
         anchor = self._active_anchor()
         session_anchor = anchor.session_key if anchor is not None and anchor.workspace == norm else None
-        if entry is not None and entry.show_all_history:
-            visible, hidden = ordered, 0
-        else:
-            limit = max(cap, entry.history_limit) if entry is not None else cap
-            visible = []
-            tier4_seen = 0
-            hidden = 0
-            for session in ordered:
-                if (
-                    session_priority_tier(session) < 4
-                    or session.key == self.active_session_key
-                    or session.key == session_anchor
-                ):
-                    visible.append(session)
-                elif tier4_seen < limit:
-                    visible.append(session)
-                    tier4_seen += 1
-                else:
-                    hidden += 1
+        visible, hidden = self._visible_slice(session_list, entry, cap=cap, session_anchor=session_anchor)
         if anchor is not None and session_anchor is not None:
             visible = _anchored_position(visible, lambda session: session.key == session_anchor, anchor.session_index)
         return visible, hidden
 
-    def can_collapse_history(self, workspace: Path, *, cap: int = TIER4_DISPLAY_CAP) -> bool:
+    def _can_collapse(self, sessions: Iterable[TuiSessionState], *, cap: int) -> bool:
+        """Return whether the sessions of an already-resolved workspace have more Tier 4 rows than ``cap``."""
+        active_key = self.active_session_key
+        tier4_total = sum(1 for s in sessions if session_priority_tier(s) >= 4 and s.key != active_key)
+        return tier4_total > cap
+
+    def can_collapse_history(
+        self,
+        workspace: Path,
+        *,
+        cap: int = TIER4_DISPLAY_CAP,
+        sessions: Sequence[TuiSessionState] | None = None,
+    ) -> bool:
         """Return whether ``workspace`` has expanded beyond its initial history page."""
         norm = normalize_workspace(workspace)
         entry = self.workspaces.get(norm)
@@ -873,10 +1394,8 @@ class WorkbenchState:
             return False
         if not entry.show_all_history and entry.history_limit <= cap:
             return False
-        tier4_total = sum(
-            1 for s in self.sessions_in(norm) if session_priority_tier(s) >= 4 and s.key != self.active_session_key
-        )
-        return tier4_total > cap
+        items = self._workspace_sessions(norm) if sessions is None else sessions
+        return self._can_collapse(items, cap=cap)
 
     def expand_workspace_history(self, workspace: Path, *, step: int = HISTORY_PAGE_STEP) -> int:
         """Reveal up to ``step`` more Tier 4 sessions for ``workspace`` and return the new limit."""
@@ -890,12 +1409,34 @@ class WorkbenchState:
         entry.show_all_history = False
         entry.history_limit = cap
 
-    def workspace_summary(self, workspace: Path) -> tuple[int, int, int]:
-        """Return ``(attention_count, working_count, unread_count)`` for ``workspace``."""
-        items = self.sessions_in(workspace)
-        attention = sum(1 for s in items if s.is_attention)
-        working = sum(1 for s in items if s.is_working)
-        unread = sum(1 for s in items if s.unread)
+    def workspace_summary(
+        self,
+        workspace: Path,
+        *,
+        sessions: Sequence[TuiSessionState] | None = None,
+    ) -> tuple[int, int, int]:
+        """Return ``(attention_count, working_count, unread_count)`` for ``workspace``, cached per revision."""
+        norm = normalize_workspace(workspace)
+        if sessions is not None:
+            return _session_rollup(sessions)
+        self._start_pass()
+        cached = self._workspace_summary_cache.get(norm)
+        if cached is None:
+            cached = _session_rollup(self._workspace_sessions(norm))
+            self._workspace_summary_cache[norm] = cached
+        return cached
+
+    def _workspaces_rollup(self, excluded: set[str]) -> tuple[int, int, int]:
+        hidden = self.hidden_keys
+        attention = 0
+        working = 0
+        unread = 0
+        for session in self.sessions.values():
+            if session.key in hidden or session.key in excluded:
+                continue
+            attention += int(session.is_attention)
+            working += int(session.is_working)
+            unread += int(session.unread)
         return attention, working, unread
 
     def workspaces_summary(
@@ -903,21 +1444,129 @@ class WorkbenchState:
         *,
         owned_bot_keys: set[str] | None = None,
     ) -> tuple[int, int, int]:
-        """Return ``(attention_count, working_count, unread_count)`` across workspace sessions."""
-        excluded = self._owned_bot_session_keys() if owned_bot_keys is None else owned_bot_keys
-        items = [s for s in self.sessions.values() if s.key not in self.hidden_keys and s.key not in excluded]
-        attention = sum(1 for s in items if s.is_attention)
-        working = sum(1 for s in items if s.is_working)
-        unread = sum(1 for s in items if s.unread)
-        return attention, working, unread
+        """Return ``(attention_count, working_count, unread_count)`` across workspace sessions, cached per revision."""
+        if owned_bot_keys is None:
+            self._start_pass()
+            if self._workspaces_summary_cache is None:
+                self._workspaces_summary_cache = self._workspaces_rollup(self._owned_bot_session_keys())
+            return self._workspaces_summary_cache
+        return self._workspaces_rollup(owned_bot_keys)
 
     def global_summary(self) -> tuple[int, int, int]:
-        """Return ``(attention_count, working_count, unread_count)`` across all workspaces and Bots."""
-        bot_sessions = self.bot_sessions()
+        """Return ``(attention_count, working_count, unread_count)`` across all workspaces and Bots, cached per revision."""
+        self._start_pass()
+        if self._global_summary_cache is None:
+            bot_sessions = self.bot_sessions()
+            owned_bot_keys = {session.key for session in bot_sessions.values()}
+            ws_attn, ws_work, ws_unread = self._workspaces_rollup(owned_bot_keys)
+            bot_attn, bot_work, bot_unread = self._bots_summary(bot_sessions)
+            self._global_summary_cache = ws_attn + bot_attn, ws_work + bot_work, ws_unread + bot_unread
+        return self._global_summary_cache
+
+    def sidebar_rows(self, *, now: float | None = None, cap: int = TIER4_DISPLAY_CAP) -> WorkbenchRows:
+        """Compute every sidebar row input and live rollup in one pass over the workbench.
+
+        Each workspace's session list, eligible scoring subset, sort key, visible slice, score and
+        rollup is computed once here instead of per nested call. ``WorkspaceSidebar`` caches the
+        result against :attr:`revision`, so a frame that only scrolls, hovers or moves the
+        selection pays nothing beyond the cache check.
+        """
+        current = _activity_now(self._clock() if now is None else now)
+        self._start_pass()
+        paths, sessions_by_workspace, scored_by_workspace, reference = self._prepared_workspaces(current)
+        scores: dict[Path, float] = {path: _activity_score(scored_by_workspace[path], current) for path in paths}
+        keys = {
+            path: workspace_sort_key(
+                self.workspaces[path],
+                sessions_by_workspace[path],
+                now=current,
+                reference=reference,
+                scored=scored_by_workspace[path],
+                score=scores[path],
+            )
+            for path in paths
+        }
+        ordered_paths = sorted(paths, key=lambda path: keys[path])
+        anchor = self._active_anchor()
+        if anchor is not None:
+            ordered_paths = _anchored_position(
+                ordered_paths, lambda path: path == anchor.workspace, anchor.workspace_index
+            )
+        revision = self._revision
+        rows: list[WorkspaceRows] = []
+        summaries: dict[Path, tuple[int, int, int]] = {}
+        counts: dict[Path, int] = {}
+        for path in ordered_paths:
+            entry = self.workspaces[path]
+            sessions = sessions_by_workspace[path]
+            ordered = sorted(sessions, key=session_sort_key)
+            session_anchor = anchor.session_key if anchor is not None and anchor.workspace == path else None
+            visible, hidden = self._visible_slice(ordered, entry, cap=cap, session_anchor=session_anchor)
+            if anchor is not None and session_anchor is not None:
+                visible = _anchored_position(
+                    visible, partial(_same_session_key, key=session_anchor), anchor.session_index
+                )
+            can_collapse = (
+                False
+                if not entry.show_all_history and entry.history_limit <= cap
+                else self._can_collapse(sessions, cap=cap)
+            )
+            summary = _session_rollup(sessions)
+            rows.append(
+                WorkspaceRows(
+                    path=path,
+                    entry=entry,
+                    sessions=sessions,
+                    visible=tuple(visible),
+                    hidden=hidden,
+                    can_collapse=can_collapse,
+                    score=scores[path],
+                    summary=summary,
+                )
+            )
+            summaries[path] = summary
+            counts[path] = len(sessions)
+        bots = tuple(self.ordered_bots())
+        bot_sessions = dict(self.bot_sessions())
+        spinning = False
+        if not self.workspaces_section_collapsed:
+            for row in rows:
+                if not row.entry.collapsed and any(session.is_working for session in row.visible):
+                    spinning = True
+                    break
+        if not spinning and not self.bots_section_collapsed:
+            for bot in bots:
+                if self._bot_entry_live_flags(bot, bot_sessions.get(bot.bot_id))[1]:
+                    spinning = True
+                    break
         owned_bot_keys = {session.key for session in bot_sessions.values()}
-        ws_attn, ws_work, ws_unread = self.workspaces_summary(owned_bot_keys=owned_bot_keys)
-        bot_attn, bot_work, bot_unread = self.bots_summary(bot_sessions=bot_sessions)
-        return ws_attn + bot_attn, ws_work + bot_work, ws_unread + bot_unread
+        workspaces_summary = self._workspaces_rollup(owned_bot_keys)
+        bots_summary = self._bots_summary(bot_sessions)
+        global_summary = (
+            workspaces_summary[0] + bots_summary[0],
+            workspaces_summary[1] + bots_summary[1],
+            workspaces_summary[2] + bots_summary[2],
+        )
+        # Keep the per-revision caches filled from the same pass so a rollup read from the header or a
+        # status widget agrees with this model without recomputing it.
+        self._workspaces_summary_cache = workspaces_summary
+        self._bots_summary_cache = bots_summary
+        self._global_summary_cache = global_summary
+        self._workspace_summary_cache.update(summaries)
+        return WorkbenchRows(
+            revision=revision,
+            workspaces=tuple(rows),
+            labels=self.workspace_labels(),
+            scores=scores,
+            summaries=summaries,
+            counts=counts,
+            bots=bots,
+            bot_sessions=bot_sessions,
+            bots_summary=bots_summary,
+            workspaces_summary=workspaces_summary,
+            global_summary=global_summary,
+            spinning=spinning,
+        )
 
     def next_attention_or_unread(self) -> TuiSessionState | None:
         """Return the highest-priority session waiting on user action (FIFO), or newest unread."""

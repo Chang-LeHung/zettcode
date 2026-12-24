@@ -6,10 +6,12 @@ from pathlib import Path
 
 import pytest
 
+from zettcode.app import Transcript
 from zettcode.app.agent.workbench import (
     TIER4_DISPLAY_CAP,
     WORKSPACE_HALF_LIFE_DAYS,
     WORKSPACE_SCORE_FLOOR,
+    BotEntry,
     TuiSessionState,
     WorkbenchState,
     discover_disk_sessions,
@@ -18,11 +20,13 @@ from zettcode.app.agent.workbench import (
     load_workbench_prefs,
     native_session_bytes,
     native_session_key,
+    normalize_workspace,
     save_workbench_prefs,
     workspace_activity_score,
 )
 from zettcode.engine.storage.store import SessionStore
 from zettcode.sdk.external_session import ForegroundSession
+from zettcode.session_mode import MODE_BOT
 
 
 def test_sessions_sort_by_last_activity_with_pinned_first_and_status_never_reorders(tmp_path: Path):
@@ -1161,3 +1165,248 @@ async def test_load_native_session_snapshot_restores_usage_and_cache_hit(tmp_pat
     assert snap.usage.context_tokens == 10_000
     assert snap.usage.cache_hit_rate == 0.8
     assert snap.conversation_bytes == session_store.session_path("sess-cache").stat().st_size
+
+
+def _assert_workspace_index_matches_scan(wb: WorkbenchState) -> None:
+    """``sessions_in`` must equal a filtered scan over every session, whatever mutations came before."""
+    owned = {session.key for session in wb.bot_sessions().values()}
+    for workspace in [*wb.workspaces, Path("/tmp/not-a-workspace")]:
+        norm = normalize_workspace(workspace)
+        expected = [
+            session
+            for session in wb.sessions.values()
+            if session.workspace == norm and session.key not in wb.hidden_keys and session.key not in owned
+        ]
+        assert wb.sessions_in(workspace) == expected
+    indexed = {session.key: session for bucket in wb._sessions_by_workspace.values() for session in bucket.values()}
+    assert indexed == {key: wb.sessions[key] for key in indexed}
+
+
+def test_sessions_in_index_matches_a_filtered_scan_after_every_mutation(tmp_path: Path):
+    repo_a = (tmp_path / "a").resolve()
+    repo_b = (tmp_path / "b").resolve()
+    wb = WorkbenchState(repo_a, now=1.0)
+    wb.ensure_workspace(repo_b, added_at=2.0)
+    _assert_workspace_index_matches_scan(wb)
+
+    wb.add_session(TuiSessionState("s1", repo_a, title="one", last_activity_at=10.0))
+    wb.add_session(TuiSessionState("s2", repo_a, title="two", last_activity_at=20.0))
+    wb.add_session(TuiSessionState("s3", repo_b, title="three", last_activity_at=30.0))
+    _assert_workspace_index_matches_scan(wb)
+
+    # Status, unread, pin and title writes never move a session between workspace buckets.
+    wb.sessions["s1"].status = "working"
+    wb.sessions["s2"].unread = True
+    wb.sessions["s3"].pinned = True
+    _assert_workspace_index_matches_scan(wb)
+
+    # Hiding and showing through the workbench methods and through the set itself.
+    wb.remove_session("s2", hide_only=True)
+    _assert_workspace_index_matches_scan(wb)
+    wb.hidden_keys.add("s1")
+    _assert_workspace_index_matches_scan(wb)
+    wb.hidden_keys.discard("s1")
+    _assert_workspace_index_matches_scan(wb)
+
+    # A draft rekeyed to its bound session id keeps its place in the workspace index.
+    wb.add_session(TuiSessionState("draft:1", repo_b, title="draft", last_activity_at=40.0))
+    _assert_workspace_index_matches_scan(wb)
+    wb.rekey_session("draft:1", "native:bound", session_id="bound")
+    _assert_workspace_index_matches_scan(wb)
+
+    # A bot owns its bot-mode session out of the workspace list and gives it back when removed.
+    wb.upsert_bot(BotEntry(bot_id="b1", name="Bot One", workspace=repo_b))
+    wb.add_session(
+        TuiSessionState("native:bot1", repo_b, mode=MODE_BOT, bot_id="b1", session_id="bot1", last_activity_at=50.0)
+    )
+    _assert_workspace_index_matches_scan(wb)
+    wb.remove_bot("b1")
+    _assert_workspace_index_matches_scan(wb)
+
+    # Replacing a session under the same key with another workspace re-files it; so does a pop.
+    wb.sessions["s3"] = TuiSessionState("s3", repo_a, title="moved", last_activity_at=60.0)
+    _assert_workspace_index_matches_scan(wb)
+    del wb.sessions["s3"]
+    _assert_workspace_index_matches_scan(wb)
+    wb.sessions.pop("s1", None)
+    _assert_workspace_index_matches_scan(wb)
+
+    # Re-adding an existing key after a workspace change files it under the new workspace.
+    wb.add_session(TuiSessionState("native:bound", repo_a, title="re-added", last_activity_at=70.0))
+    _assert_workspace_index_matches_scan(wb)
+    assert [s.key for s in wb.sessions_in(repo_b)] == ["native:bot1"]
+    assert [s.key for s in wb.sessions_in(repo_a)] == ["native:bound"]
+
+
+def test_normalize_workspace_memoizes_resolution_by_raw_path(tmp_path: Path, monkeypatch):
+    raw = str(tmp_path / "memoized-workspace")
+    other = str(tmp_path / "other-workspace")
+    resolves: list[str] = []
+    real_resolve = Path.resolve
+
+    def counting_resolve(self: Path, *args: object, **kwargs: object) -> Path:
+        resolves.append(str(self))
+        return real_resolve(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(Path, "resolve", counting_resolve)
+    first = normalize_workspace(raw)
+    second = normalize_workspace(raw)
+    third = normalize_workspace(Path(raw))
+    assert first == second == third
+    assert resolves.count(raw) == 1
+
+    # A new key still resolves once, then comes back from the memo.
+    normalize_workspace(other)
+    normalize_workspace(other)
+    assert resolves.count(other) == 1
+
+
+def test_normalize_workspace_expands_tilde_against_the_current_home_each_time(tmp_path: Path, monkeypatch):
+    home_a = tmp_path / "home-a"
+    home_b = tmp_path / "home-b"
+    home_a.mkdir()
+    home_b.mkdir()
+
+    monkeypatch.setenv("HOME", str(home_a))
+    monkeypatch.setenv("USERPROFILE", str(home_a))
+    first = normalize_workspace("~/zettcode-workspace")
+
+    monkeypatch.setenv("HOME", str(home_b))
+    monkeypatch.setenv("USERPROFILE", str(home_b))
+    second = normalize_workspace("~/zettcode-workspace")
+
+    assert first == (home_a / "zettcode-workspace").resolve()
+    assert second == (home_b / "zettcode-workspace").resolve()
+    assert first != second
+
+
+def test_scoring_visits_each_session_once_per_pass(tmp_path: Path, monkeypatch):
+    from zettcode.app.agent import workbench as workbench_module
+
+    repo_a = (tmp_path / "a").resolve()
+    repo_b = (tmp_path / "b").resolve()
+    wb = WorkbenchState(repo_a, now=1.0, clock=lambda: 1_000.0)
+    wb.ensure_workspace(repo_b, added_at=2.0)
+    for idx in range(4):
+        wb.add_session(TuiSessionState(f"a{idx}", repo_a, title=f"a{idx}", last_activity_at=1_000.0 - idx))
+        wb.add_session(TuiSessionState(f"b{idx}", repo_b, title=f"b{idx}", last_activity_at=900.0 - idx))
+
+    conversation_reads: list[int] = []
+    real_has_conversation = workbench_module.has_conversation_entries
+
+    def counting_has_conversation(transcript: Transcript) -> bool:
+        conversation_reads.append(id(transcript))
+        return real_has_conversation(transcript)
+
+    scored_checks: list[str] = []
+    real_is_scored = workbench_module._is_scored_session
+
+    def counting_is_scored(session: TuiSessionState) -> bool:
+        scored_checks.append(session.key)
+        return real_is_scored(session)
+
+    monkeypatch.setattr(workbench_module, "has_conversation_entries", counting_has_conversation)
+    monkeypatch.setattr(workbench_module, "_is_scored_session", counting_is_scored)
+
+    model = wb.sidebar_rows()
+    assert len(model.workspaces) == 2
+    # One eligibility test per session for the whole pass, and the transcript conversation check
+    # reached at most once per session — never per workspace sort key, score or visible slice.
+    assert sorted(scored_checks) == sorted(session.key for session in wb.sessions.values())
+    assert len(conversation_reads) == len(wb.sessions)
+    assert len(set(conversation_reads)) == len(wb.sessions)
+
+    scored_checks.clear()
+    conversation_reads.clear()
+    wb.ordered_workspaces()
+    assert sorted(scored_checks) == sorted(session.key for session in wb.sessions.values())
+    assert len(conversation_reads) == len(wb.sessions)
+
+
+def test_has_conversation_entries_is_cached_against_the_transcript_version():
+    from zettcode.app.agent.workbench import has_conversation_entries
+
+    class _CountingEntries(list):
+        iterations = 0
+
+        def __iter__(self):
+            self.iterations += 1
+            return super().__iter__()
+
+    transcript = Transcript(clock=lambda: 0.0)
+    transcript.welcome("Welcome to ZettCode")
+    transcript.entries = _CountingEntries(transcript.entries)
+    counting = transcript.entries
+    assert isinstance(counting, _CountingEntries)
+
+    assert has_conversation_entries(transcript) is False
+    scans = counting.iterations
+    assert scans == 1
+    assert has_conversation_entries(transcript) is False
+    assert counting.iterations == scans
+
+    # A transcript change moves its version, so the next read rescans and sees the new entry.
+    transcript.user_message("hello")
+    counting.iterations = 0
+    assert has_conversation_entries(transcript) is True
+    assert counting.iterations == 1
+    assert has_conversation_entries(transcript) is True
+    assert counting.iterations == 1
+
+
+def test_sidebar_rows_matches_the_individual_queries(tmp_path: Path) -> None:
+    now = 1_700_000_000.0
+    repo_a = (tmp_path / "alpha").resolve()
+    repo_b = (tmp_path / "beta").resolve()
+    repo_c = (tmp_path / "gamma").resolve()
+    wb = WorkbenchState(repo_a, now=now - 1_000.0, clock=lambda: now)
+    wb.ensure_workspace(repo_b, pinned=True, added_at=now - 5_000.0)
+    wb.ensure_workspace(repo_c, added_at=now - 9_000.0)
+    wb.workspaces[repo_c].show_all_history = True
+    for idx in range(8):
+        wb.add_session(
+            TuiSessionState(
+                f"a{idx}",
+                repo_a,
+                title=f"A {idx}",
+                status="working" if idx == 0 else "idle",
+                unread=idx == 1,
+                pinned=idx == 2,
+                last_activity_at=now - idx * 1_000.0,
+                conversation_bytes=idx * 70_000,
+            )
+        )
+    for idx in range(3):
+        wb.add_session(
+            TuiSessionState(
+                f"b{idx}",
+                repo_b,
+                title=f"B {idx}",
+                status="waiting_approval" if idx == 0 else "idle",
+                last_activity_at=now - 50_000.0 - idx,
+            )
+        )
+    wb.add_session(TuiSessionState("c0", repo_c, title="C 0", last_activity_at=now - 400_000.0))
+    wb.activate_session("a1")
+    wb.set_sort_anchor(repo_b, "b0")
+    wb.upsert_bot(BotEntry(bot_id="b1", name="Bot", workspace=repo_b, running_tasks=1))
+    wb.upsert_bot(BotEntry(bot_id="b2", name="Alpha Bot", workspace=repo_a, status="waiting_approval"))
+
+    model = wb.sidebar_rows(now=now)
+    assert [row.path for row in model.workspaces] == wb.ordered_workspaces(now=now)
+    for row in model.workspaces:
+        visible, hidden = wb.visible_sessions(row.path)
+        assert list(row.visible) == visible and row.hidden == hidden
+        assert row.can_collapse == wb.can_collapse_history(row.path)
+        assert row.score == pytest.approx(wb.workspace_score(row.path, now=now))
+        assert row.summary == wb.workspace_summary(row.path)
+        assert model.summaries[row.path] == row.summary
+        assert model.scores[row.path] == row.score
+        assert model.counts[row.path] == len(wb.sessions_in(row.path))
+    assert model.labels == wb.workspace_labels()
+    assert list(model.bots) == wb.ordered_bots()
+    assert model.bot_sessions == wb.bot_sessions()
+    assert model.bots_summary == wb.bots_summary()
+    assert model.workspaces_summary == wb.workspaces_summary()
+    assert model.global_summary == wb.global_summary()
+    assert model.spinning is True

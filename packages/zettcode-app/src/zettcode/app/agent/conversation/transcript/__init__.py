@@ -78,6 +78,9 @@ class Transcript(OneOffMixin, FoldMixin, StreamMixin, EntryLog, CommandTranscrip
         #: Where the tips under the waiting row come from; ``None`` shows none.
         self.tip_deck: TipDeck | None = None
         self._picture_drawn = None
+        #: Cached answer of ``workbench.has_conversation_entries`` and the ``version`` it read.
+        self._conversation_version: int | None = None
+        self._conversation_entries = False
 
     @property
     def has_foldable_tools(self) -> bool:

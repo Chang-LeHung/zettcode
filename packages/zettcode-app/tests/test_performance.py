@@ -2,13 +2,15 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from time import perf_counter
 
 from zettcode.app import Transcript, TranscriptSource
 from zettcode.plugin_api.entries import WaitEntry
 from zettcode.presenters.presenters import DEFAULT_PRESENTERS
 from zettcode.presenters.pulse import ANIMATION_SECONDS
-from zettcode.tui import DARK
+from zettcode.tui import DARK, LIGHT, Canvas, KeyEvent, TextEvent
+from zettcode.tui.testing import Harness
 from zettcode.tui.widgets import markdown as markdown_module
 
 
@@ -207,3 +209,365 @@ def test_a_trim_rebuilds_the_view_aligned_with_the_remaining_entries():
     assert "line 0" not in rendered
     assert "line 99" in rendered
     assert source.entry_at(0, 40) is transcript.entries[0]
+
+
+def _make_sidebar(workbench):
+    from zettcode.app.ui.widgets.workspace_sidebar import WorkspaceSidebar
+
+    return WorkspaceSidebar(
+        workbench,
+        on_activate=lambda _key: None,
+        on_new_session=lambda _ws: None,
+        on_toggle_collapse=lambda _ws: None,
+        on_toggle_show_all=lambda _ws: None,
+        on_toggle_pin_workspace=lambda _ws: None,
+        on_toggle_pin_session=lambda _key: None,
+        on_close_session=lambda _key: None,
+        on_add_workspace=lambda: None,
+        on_leave=lambda: None,
+        on_collapse_history=lambda _ws: None,
+        on_collapse_all=lambda: None,
+        on_resize=lambda _delta: None,
+    )
+
+
+def _sidebar_fixture(tmp_path: Path, *, workspaces: int = 2, per_workspace: int = 3, working: bool = False):
+    from zettcode.app.agent.workbench import TuiSessionState, WorkbenchState
+
+    paths: list[Path] = []
+    for index in range(workspaces):
+        path = (tmp_path / f"workspace-{index}").resolve()
+        path.mkdir()
+        paths.append(path)
+    workbench = WorkbenchState(paths[0], now=1_000.0, clock=lambda: 1_000.0)
+    for index, path in enumerate(paths):
+        workbench.ensure_workspace(path, added_at=900.0 - index)
+        for slot in range(per_workspace):
+            workbench.add_session(
+                TuiSessionState(
+                    f"s{index}-{slot}",
+                    path,
+                    title=f"Session {index}/{slot}",
+                    status="working" if working and index == 0 and slot == 0 else "idle",
+                    last_activity_at=990.0 - index * 10.0 - slot,
+                )
+            )
+    sidebar = _make_sidebar(workbench)
+    harness = Harness(sidebar, width=28, height=40)
+    harness.render()
+    return workbench, sidebar, harness, paths
+
+
+def test_sidebar_render_reuses_its_row_model_until_a_mutation_moves_the_revision(tmp_path: Path, monkeypatch):
+    from zettcode.app.agent.workbench import BotEntry, TuiSessionState
+
+    wb, sidebar, _harness, paths = _sidebar_fixture(tmp_path)
+    model_builds: list[int] = []
+    row_builds: list[int] = []
+    real_model = wb.sidebar_rows
+    real_rows = sidebar._build_rows_from
+
+    def build_model(**kwargs):
+        model_builds.append(1)
+        return real_model(**kwargs)
+
+    def build_rows(model):
+        row_builds.append(1)
+        return real_rows(model)
+
+    monkeypatch.setattr(wb, "sidebar_rows", build_model)
+    monkeypatch.setattr(sidebar, "_build_rows_from", build_rows)
+
+    def render() -> None:
+        sidebar.render(Canvas(28, 40))
+
+    for _ in range(4):
+        render()
+    # The fixture's first render built the model and rows; these frames reuse both.
+    assert (len(model_builds), len(row_builds)) == (0, 0)
+
+    # Scrolling the list and moving the highlight are view state: the cached rows stay.
+    sidebar._follow_selection = False
+    sidebar._scroll_top = 3
+    sidebar._selected = ("workspace", paths[0], None)
+    for _ in range(4):
+        render()
+    assert (len(model_builds), len(row_builds)) == (0, 0)
+    sidebar._scroll_top = 0
+    sidebar._follow_selection = True
+
+    def expect_rebuild() -> None:
+        before = (len(model_builds), len(row_builds))
+        render()
+        assert (len(model_builds), len(row_builds)) == (before[0] + 1, before[1] + 1)
+
+    wb.sessions["s0-0"].title = "Renamed"
+    expect_rebuild()
+    assert any(row.session_key == "s0-0" for row in sidebar.build_rows() if row.kind == "session")
+    wb.sessions["s0-1"].status = "waiting_approval"
+    expect_rebuild()
+    wb.sessions["s0-1"].unread = True
+    expect_rebuild()
+    wb.sessions["s0-1"].pinned = True
+    expect_rebuild()
+    wb.sessions["s0-1"].last_activity_at = 1_234.0
+    expect_rebuild()
+    wb.workspaces[paths[0]].collapsed = True
+    expect_rebuild()
+    wb.workspaces[paths[0]].collapsed = False
+    expect_rebuild()
+    wb.workspaces[paths[0]].pinned = True
+    expect_rebuild()
+    wb.ensure_workspace(paths[0], show_all_history=True)
+    expect_rebuild()
+    wb.expand_workspace_history(paths[0])
+    expect_rebuild()
+    wb.add_session(TuiSessionState("s-new", paths[1], title="Fresh", last_activity_at=1_000.0))
+    expect_rebuild()
+    assert "s-new" in {row.session_key for row in sidebar.build_rows() if row.kind == "session"}
+    wb.remove_session("s-new", hide_only=True)
+    expect_rebuild()
+    assert "s-new" not in {row.session_key for row in sidebar.build_rows() if row.kind == "session"}
+    wb.rekey_session("s0-0", "native:renamed", session_id="renamed")
+    expect_rebuild()
+    wb.upsert_bot(BotEntry(bot_id="b1", name="Bot One", workspace=paths[1]))
+    expect_rebuild()
+    assert any(row.kind == "bot" and row.session_key == "b1" for row in sidebar.build_rows())
+    wb.remove_bot("b1")
+    expect_rebuild()
+    assert not any(row.kind == "bot" for row in sidebar.build_rows())
+    wb.bots_section_collapsed = True
+    expect_rebuild()
+    wb.workspaces_section_collapsed = True
+    expect_rebuild()
+    wb.workspaces_section_collapsed = False
+    expect_rebuild()
+    wb.set_sort_anchor(paths[1])
+    expect_rebuild()
+    wb.clear_sort_anchor()
+    expect_rebuild()
+    wb.hidden_keys.add("s1-2")
+    expect_rebuild()
+    session_keys = {row.session_key for row in sidebar.build_rows() if row.kind == "session"}
+    assert "native:renamed" in session_keys and "s1-2" not in session_keys
+
+
+def test_sidebar_unhandled_keys_return_before_building_rows(tmp_path: Path, monkeypatch):
+    _wb, sidebar, harness, _paths = _sidebar_fixture(tmp_path)
+    harness.focus(sidebar)
+    builds: list[int] = []
+    real_build_rows = sidebar.build_rows
+
+    def counting_build_rows():
+        builds.append(1)
+        return real_build_rows()
+
+    monkeypatch.setattr(sidebar, "build_rows", counting_build_rows)
+    selected_before = sidebar._selected
+    for event in (
+        KeyEvent(key="page_down"),
+        KeyEvent(key="page_up"),
+        KeyEvent(key="home"),
+        KeyEvent(key="end"),
+        TextEvent(text="ab"),
+    ):
+        assert harness.dispatch(event) is False
+    assert builds == []
+    assert sidebar._selected == selected_before
+
+    # The keys the sidebar owns still act, and build the rows they need.
+    assert harness.dispatch(KeyEvent(key="down")) is True
+    assert len(builds) >= 1
+    assert sidebar._selected != selected_before
+
+
+def test_sidebar_spinner_only_ticks_when_a_painted_row_spins(tmp_path: Path, monkeypatch):
+    wb, sidebar, _harness, paths = _sidebar_fixture(tmp_path, working=True)
+    builds: list[int] = []
+    real_model = wb.sidebar_rows
+
+    def build_model(**kwargs):
+        builds.append(1)
+        return real_model(**kwargs)
+
+    monkeypatch.setattr(wb, "sidebar_rows", build_model)
+    sidebar._last_spinner_at = 0.0
+    assert sidebar.advance_spinner() is True
+
+    # The throttle is checked before the workbench is read: a mutation inside the interval still
+    # returns without rebuilding the row model.
+    wb.sessions["s0-0"].title = "Changed while spinning"
+    builds.clear()
+    assert sidebar.advance_spinner() is False
+    assert builds == []
+
+    # A working session whose workspace is collapsed is not painted: no spinner frame is asked for.
+    wb.workspaces[paths[0]].collapsed = True
+    sidebar._last_spinner_at = 0.0
+    builds.clear()
+    assert sidebar.advance_spinner() is False
+    assert len(builds) == 1
+    assert sidebar._rows_model().spinning is False
+
+    # Expanded again, the spinner is painted and the tick advances the frame.
+    wb.workspaces[paths[0]].collapsed = False
+    sidebar._last_spinner_at = 0.0
+    assert sidebar.advance_spinner() is True
+
+    # An unmounted/hidden sidebar has an empty rect and never asks to paint.
+    hidden = _make_sidebar(wb)
+    hidden._last_spinner_at = 0.0
+    builds.clear()
+    assert hidden.advance_spinner() is False
+    assert builds == []
+
+
+def _transcript_fixture() -> Transcript:
+    transcript = Transcript(clock=lambda: 0.0)
+    for index in range(12):
+        transcript.user_message(f"Question {index}: " + "word " * 6)
+        transcript.append_answer(
+            f"Answer {index}.\n\n- first point\n- second point with **bold** text\n\n" + "prose " * 12
+        )
+        transcript.notice(f"Notice {index}")
+    return transcript
+
+
+def _all_lines(source: TranscriptSource, width: int) -> list[str]:
+    return [source.line(index, width).text for index in range(source.count(width))]
+
+
+def test_toggling_transcript_width_reuses_the_previous_width_layout(monkeypatch):
+    calls = spy_on_entries(monkeypatch)
+    transcript = _transcript_fixture()
+    source = TranscriptSource(transcript, theme=DARK)
+    source.count(140)
+    assert calls
+    lines_140 = _all_lines(source, 140)
+
+    calls.clear()
+    source.count(108)
+    assert calls, "the first layout at the new width is built"
+    lines_108 = _all_lines(source, 108)
+
+    calls.clear()
+    assert _all_lines(source, 140) == lines_140
+    assert calls == [], "toggling back restores the cached 140-column layout without re-rendering"
+    calls.clear()
+    assert _all_lines(source, 108) == lines_108
+    assert calls == [], "toggling forward restores the cached 108-column layout without re-rendering"
+
+    # A fresh source at either width agrees, so the cached layouts are not stale copies.
+    assert lines_140 == _all_lines(TranscriptSource(transcript, theme=DARK), 140)
+    assert lines_108 == _all_lines(TranscriptSource(transcript, theme=DARK), 108)
+
+
+def test_transcript_edits_invalidate_every_cached_width(monkeypatch):
+    calls = spy_on_entries(monkeypatch)
+    transcript = _transcript_fixture()
+    source = TranscriptSource(transcript, theme=DARK)
+    source.count(140)
+    source.count(108)
+    calls.clear()
+
+    transcript.notice("brand new notice")
+    lines_108 = _all_lines(source, 108)
+    assert any("brand new notice" in line for line in lines_108)
+    assert calls, "the current width rebuilds from the changed entry on"
+
+    calls.clear()
+    lines_140 = _all_lines(source, 140)
+    assert any("brand new notice" in line for line in lines_140)
+    assert calls, "the other width's cached layout is stale after an edit and is not restored"
+    assert lines_140 == _all_lines(TranscriptSource(transcript, theme=DARK), 140)
+    assert lines_108 == _all_lines(TranscriptSource(transcript, theme=DARK), 108)
+
+
+def test_a_theme_change_does_not_restore_a_cached_width_layout(monkeypatch):
+    calls = spy_on_entries(monkeypatch)
+    transcript = _transcript_fixture()
+    source = TranscriptSource(transcript, theme=DARK)
+    source.count(140)
+    source.count(108)
+    source.theme = LIGHT
+    calls.clear()
+    _all_lines(source, 140)
+    assert calls, "a layout rendered with another palette is not restored"
+
+
+def test_a_scrolling_frame_over_a_many_session_sidebar_stays_bounded(tmp_path: Path, monkeypatch):
+    """A 29-workspace / 348-session sidebar, the shape the scroll profiling measured.
+
+    The frames that only scroll the list must reuse the row model, and a frame must stay far
+    below the 16 ms 60 FPS budget the uncached O(W*S) pass blew through (7-9 ms measured then).
+    """
+    from zettcode.app.agent.workbench import TuiSessionState, WorkbenchState
+
+    paths: list[Path] = []
+    for index in range(29):
+        path = (tmp_path / f"workspace-{index:02d}").resolve()
+        path.mkdir()
+        paths.append(path)
+    wb = WorkbenchState(paths[0], now=1_000.0, clock=lambda: 1_000.0)
+    for index, path in enumerate(paths):
+        wb.ensure_workspace(path, added_at=900.0 - index)
+        for slot in range(12):
+            session_id = f"s{index:02d}-{slot:02d}"
+            wb.add_session(
+                TuiSessionState(
+                    f"native:{session_id}",
+                    path,
+                    session_id=session_id,
+                    title=f"Session {index}/{slot}",
+                    status="unloaded",
+                    last_activity_at=1_000.0 - index * 10.0 - slot,
+                    conversation_bytes=30 * 1024,
+                )
+            )
+    sidebar = _make_sidebar(wb)
+    harness = Harness(sidebar, width=28, height=40)
+    harness.render()
+    builds: list[int] = []
+    real_model = wb.sidebar_rows
+    monkeypatch.setattr(wb, "sidebar_rows", lambda **kwargs: (builds.append(1), real_model(**kwargs))[1])
+
+    start = perf_counter()
+    for _ in range(60):
+        sidebar.render(Canvas(28, 40))
+    elapsed = perf_counter() - start
+
+    assert builds == [], "scrolling frames reuse the row model instead of rebuilding it"
+    assert elapsed < 0.35, f"60 sidebar frames over 348 sessions took {elapsed:.3f}s"
+
+
+def test_one_sidebar_pass_reads_each_workspace_once_and_resolves_no_paths(tmp_path: Path, monkeypatch):
+    """A rebuilding sidebar frame resolves no path and scans no workspace list more than once."""
+    wb, sidebar, _harness, _paths = _sidebar_fixture(tmp_path, workspaces=3, per_workspace=5)
+    resolve_calls: list[str] = []
+    real_resolve = Path.resolve
+
+    def counting_resolve(self: Path, *args: object, **kwargs: object) -> Path:
+        resolve_calls.append(str(self))
+        return real_resolve(self, *args, **kwargs)  # type: ignore[arg-type]
+
+    workspace_reads: list[Path] = []
+    real_sessions = wb._workspace_sessions
+
+    def counting_sessions(norm: Path):
+        workspace_reads.append(norm)
+        return real_sessions(norm)
+
+    builds: list[int] = []
+    real_model = wb.sidebar_rows
+    monkeypatch.setattr(Path, "resolve", counting_resolve)
+    monkeypatch.setattr(wb, "_workspace_sessions", counting_sessions)
+    monkeypatch.setattr(wb, "sidebar_rows", lambda **kwargs: (builds.append(1), real_model(**kwargs))[1])
+
+    # A mutation forces exactly one new row-model pass; that pass reads each workspace list once.
+    wb.sessions["s0-0"].title = "One pass"
+    for _ in range(3):
+        sidebar.render(Canvas(28, 40))
+
+    assert builds == [1]
+    assert sorted(workspace_reads) == sorted(wb.workspaces)
+    assert resolve_calls == [], "a sidebar frame resolves no workspace path"
