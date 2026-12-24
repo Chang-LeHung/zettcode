@@ -216,11 +216,7 @@ class MessagingMixin(ShellState):
         )
 
     def _peers_changed(self) -> None:
-        """Repaint: the completion menu and the styling of an ``@name`` read the current list.
-
-        The roster also arrives when the connection comes up or goes down, and startup hooks run before the
-        first connection exists, so this is where a hosted Bot's waiting work is resumed.
-        """
+        """Repaint: the completion menu and the styling of an ``@name`` read the current list."""
         self._sync_messaging_connection()
         self.app.invalidate()
 

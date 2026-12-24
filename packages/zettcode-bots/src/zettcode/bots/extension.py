@@ -14,6 +14,7 @@ from __future__ import annotations
 import asyncio
 import json
 from collections.abc import Callable
+from pathlib import Path
 from typing import Any
 
 from zett_agent.agent import AgentRunContext
@@ -54,6 +55,22 @@ def _format_task_brief(task: BotTask) -> dict[str, Any]:
     return task_brief(task)
 
 
+def _transcript_store_root(task: BotTask, coordinator: BotCoordinator) -> Path | None:
+    """Return the store root holding the worker's transcript: the coordinator override, else the configured store."""
+    if coordinator.store_root is not None:
+        return coordinator.store_root
+    bot = coordinator.registry.find(task.bot_id)
+    workspace = bot.workspace if bot is not None else task.worktree_path
+    if workspace is None:
+        return None
+    try:
+        from zettcode.config import load_config
+
+        return load_config(workspace, require_models=False).store
+    except Exception:  # noqa: BLE001 - task inspection still returns the stored record when configuration is invalid
+        return None
+
+
 def _format_task_detail(task: BotTask, coordinator: BotCoordinator) -> dict[str, Any]:
     payload = _format_task_brief(task)
     payload["prompt"] = task.prompt
@@ -62,7 +79,7 @@ def _format_task_detail(task: BotTask, coordinator: BotCoordinator) -> dict[str,
     transcript = None
     if task.daemon_session_id:
         try:
-            transcript = read_worker_transcript(task, store_root=coordinator.store_root)
+            transcript = read_worker_transcript(task, store_root=_transcript_store_root(task, coordinator))
         except Exception:  # noqa: BLE001 - task inspection must still return the record when the transcript is gone
             transcript = None
     if payload["daemon_status"] is None and transcript is not None:
@@ -141,7 +158,7 @@ class BotOrchestratorExtension(AgentExtension):
             lines.extend(["", "## Bot-Specific Instructions", bot.custom_prompt.strip()])
 
         if bot is not None:
-            tasks = coordinator.list_tasks(bot.bot_id)
+            tasks = coordinator.tasks.list_tasks(bot.bot_id)
             lines.extend(
                 [
                     "",

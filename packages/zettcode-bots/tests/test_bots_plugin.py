@@ -536,6 +536,15 @@ async def test_bot_tasks_panel_cancels_deletes_and_refreshes_without_reconcile(t
         worktree_path=tmp_path / "wt1",
         daemon_session_id="daemon-1",
     )
+    done = coordinator.tasks.create_task(
+        bot.bot_id,
+        "Finished task",
+        "Already done",
+        task_id="t0",
+        branch="bot/rel/t0",
+        daemon_session_id="daemon-done",
+    )
+    coordinator.tasks.update_task(bot.bot_id, done.task_id, status="completed", note="All checks pass")
 
     notes: list[str] = []
     modals: list[Widget] = []
@@ -545,6 +554,15 @@ async def test_bot_tasks_panel_cancels_deletes_and_refreshes_without_reconcile(t
     h = Harness(widget, width=40, height=16)
     h.focus(widget)
     assert await _eventually(lambda: "Build wheel" in h.text())
+
+    # x does nothing for a completed task: only a running task can be cancelled from the panel.
+    widget._selected_task_id = done.task_id
+    assert await _eventually(lambda: "Finished task" in h.text())
+    h.press("x")
+    assert coordinator.get_task("rel", done.task_id).status == "completed"
+    assert stopped == []
+    widget._selected_task_id = task.task_id
+    h.text()
 
     # x stops the selected task's worker and marks it cancelled.
     h.press("x")
@@ -558,9 +576,15 @@ async def test_bot_tasks_panel_cancels_deletes_and_refreshes_without_reconcile(t
     assert task.task_id in {t.task_id for t in coordinator.list_tasks(bot.bot_id)}
     assert any("Press d again" in note for note in notes)
     h.press("d")
-    assert await _eventually(lambda: coordinator.list_tasks(bot.bot_id) == [])
+    assert await _eventually(lambda: [t.task_id for t in coordinator.list_tasks(bot.bot_id)] == [done.task_id])
     assert any("Deleted task t1" in note for note in notes)
     assert "Build wheel" not in h.text()
+    # Selection falls back to the remaining task; delete it too so the quiet empty summary shows.
+    assert await _eventually(lambda: "Finished task" in h.text())
+    h.press("d")
+    h.press("d")
+    assert await _eventually(lambda: coordinator.list_tasks(bot.bot_id) == [])
+    assert "Finished task" not in h.text()
     # No tasks left: the quiet summary says so and nothing crashes.
     assert await _eventually(lambda: "No tasks yet" in h.text())
 
@@ -568,6 +592,52 @@ async def test_bot_tasks_panel_cancels_deletes_and_refreshes_without_reconcile(t
     widget._refresh_snapshot()
     await _eventually(lambda: not widget._loading)
     assert "No tasks yet" in h.text()
+    panel.on_unmount(widget)
+
+
+async def test_bot_tasks_panel_wheel_scrolls_and_reveals_the_selected_row_before_acting(tmp_path: Path):
+    coordinator, stopped = _make_coordinator(tmp_path)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    bot = coordinator.create_bot("Release", repo, bot_id="rel")
+    for index in range(12):
+        coordinator.tasks.create_task(
+            bot.bot_id,
+            f"Task {index:02d}",
+            "Prompt",
+            task_id=f"t{index:02d}",
+            daemon_session_id=f"d{index:02d}",
+        )
+
+    panel = BotTasksPanel(coordinator_provider=lambda: coordinator)
+    widget = panel.build(_context(repo, bot.bot_id))
+    harness = Harness(widget, width=40, height=12)
+    harness.focus(widget)
+    assert await _eventually(lambda: "Task 11" in harness.text())
+    assert "Task 07" not in harness.text()
+
+    # The wheel scrolls the list independently of the selected (newest) task.
+    for _ in range(3):
+        harness.app.dispatch(MouseEvent(x=4, y=4, action=MouseAction.SCROLL_DOWN, button=0))
+        harness.app.render()
+    assert widget._scroll > 0
+    scrolled = harness.text()
+    assert "Task 11" not in scrolled
+    assert any(f"Task {index:02d}" in scrolled for index in range(0, 6))
+
+    # The first row action after wheel scrolling reveals the still-selected task instead of acting on it blindly.
+    assert widget._selected_task_id == "t11"
+    harness.press("x")
+    assert stopped == []
+    assert coordinator.get_task("rel", "t11").status == "running"
+    revealed = harness.text()
+    assert "Task 11" in revealed
+    assert widget._follow_selection is True
+
+    # With the selected row visible again, x cancels it and stops its worker.
+    harness.press("x")
+    assert await _eventually(lambda: coordinator.get_task("rel", "t11").status == "cancelled")
+    assert stopped == ["d11"]
     panel.on_unmount(widget)
 
 
@@ -728,6 +798,25 @@ def test_bot_task_detail_widget_actions_confirm_delete_cancel_and_refresh():
     harness3.press("x")
     assert cancelled == []
 
+    # Completed and failed tasks are terminal too: x never rewrites their recorded outcome.
+    cancelled.clear()
+    for terminal_status in ("completed", "failed"):
+        terminal_task = BotTask(
+            task_id="t3", bot_id="rel", title="Finished", prompt="p", status=terminal_status, daemon_session_id="d"
+        )
+        terminal_detail = BotTaskDetailWidget(
+            terminal_task,
+            on_close=lambda: None,
+            on_cancel_task=cancelled.append,
+            transcript_loader=loader,
+            daemon_loader=lambda _task: None,
+        )
+        terminal_harness = Harness(terminal_detail, width=64, height=20)
+        terminal_harness.focus(terminal_detail)
+        terminal_harness.press("x")
+        assert cancelled == []
+        assert "x stop" not in terminal_harness.text()
+
 
 async def test_round9_detail_async_custom_store_and_error_retry(tmp_path: Path, monkeypatch):
     """Async BotTaskDetailWidget reads a custom session store off-thread and renders the worker transcript."""
@@ -825,6 +914,62 @@ async def test_bot_task_detail_async_failing_loader_retries_only_on_r():
     assert load_calls == 2
     detail.on_unmount()
     assert detail._load_task is None
+
+
+async def test_bot_task_detail_reload_failure_reports_the_error_in_both_tabs():
+    task = BotTask(task_id="t1", bot_id="rel", title="Build", prompt="p", status="running", daemon_session_id="d1")
+    calls = 0
+
+    def loader(_task: BotTask) -> WorkerTranscript:
+        nonlocal calls
+        calls += 1
+        if calls == 1:
+            return WorkerTranscript(
+                daemon_session_id="d1",
+                daemon_status="idle",
+                messages=(WorkerMessage(role="assistant", text="First reply"),),
+                log_tail="first log line",
+            )
+        if calls == 2:
+            raise OSError("disk unreachable")
+        return WorkerTranscript(
+            daemon_session_id="d1",
+            daemon_status="idle",
+            messages=(WorkerMessage(role="assistant", text="Recovered reply"),),
+            log_tail="recovered log line",
+        )
+
+    detail = BotTaskDetailWidget(
+        task,
+        on_close=lambda: None,
+        transcript_loader=loader,
+        daemon_loader=lambda _task: None,
+    )
+    assert detail._load_task is not None
+    await asyncio.wait_for(detail._load_task, 5.0)
+    harness = Harness(detail, width=80, height=30)
+    assert "First reply" in harness.text()
+
+    # A failed refresh must say so instead of silently showing stale data (or a blank log tab).
+    harness.press("r")
+    assert detail._load_task is not None
+    await asyncio.wait_for(detail._load_task, 5.0)
+    failed_overview = harness.text()
+    assert "disk unreachable" in failed_overview and "Press r to retry" in failed_overview
+    assert "First reply" not in failed_overview
+    harness.press("2")
+    failed_log = harness.text()
+    assert "Could not load daemon log" in failed_log and "disk unreachable" in failed_log
+    assert "first log line" not in failed_log
+
+    # Retrying after the failure clears the error and shows the fresh transcript and log.
+    harness.press("r")
+    assert detail._load_task is not None
+    await asyncio.wait_for(detail._load_task, 5.0)
+    assert "recovered log line" in harness.text()
+    harness.press("1")
+    assert "Recovered reply" in harness.text()
+    detail.on_unmount()
 
 
 def test_bot_editor_page_validation_cycling_and_submit(tmp_path: Path):
@@ -1384,6 +1529,35 @@ def test_bot_tools_presenter_renders_table_and_cards_and_registers_via_plugin():
     assert "Daemon: idle" in rendered_detail and "1200/200000 ctx" in rendered_detail
     assert "Note: Tests pass" in rendered_detail
     assert "Reply: Pagination implemented; tests pass." in rendered_detail
+
+    # A partial live daemon renders a missing counter as "?", and wrapped card lines align under their label.
+    partial_entry = ToolEntry(
+        id=31,
+        call_id="c31",
+        tool=BOT_GET_TASK_TOOL,
+        title="bot_get_task",
+        text=json.dumps(
+            {
+                "task_id": "t-002",
+                "title": "Partial",
+                "status": "running",
+                "daemon_session_id": "daemon-2",
+                "daemon_status": "working",
+                "context_tokens": None,
+                "context_window": 200000,
+                "note": "x" * 70 + " SECOND",
+            }
+        ),
+        status=EntryStatus.COMPLETED,
+    )
+    rendered_partial = [line.text for line in presenter.lines(partial_entry, 88, DARK, 0)]
+    partial_text = "\n".join(rendered_partial)
+    assert "?/200000 ctx" in partial_text
+    assert "None/" not in partial_text
+    note_line = next(line for line in rendered_partial if "Note: " in line)
+    continuation = rendered_partial[rendered_partial.index(note_line) + 1]
+    assert continuation.endswith("      SECOND")
+    assert continuation.index("SECOND") == note_line.index("Note: ") + len("Note: ")
 
     update_entry = ToolEntry(
         id=4,

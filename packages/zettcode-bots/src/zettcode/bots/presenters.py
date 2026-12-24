@@ -470,8 +470,12 @@ class BotToolsPresenter(Presenter[ToolEntry]):
             daemon_bits.append(str(payload["daemon_status"]))
         if payload.get("daemon_pid"):
             daemon_bits.append(f"pid {payload['daemon_pid']}")
-        if payload.get("context_tokens") is not None or payload.get("context_window") is not None:
-            daemon_bits.append(f"{payload.get('context_tokens', '?')}/{payload.get('context_window', '?')} ctx")
+        context_tokens = payload.get("context_tokens")
+        context_window = payload.get("context_window")
+        if context_tokens is not None or context_window is not None:
+            tokens_text = "?" if context_tokens is None else context_tokens
+            window_text = "?" if context_window is None else context_window
+            daemon_bits.append(f"{tokens_text}/{window_text} ctx")
         if payload.get("requests") is not None:
             daemon_bits.append(f"{payload['requests']} calls")
         if daemon_bits:
@@ -479,15 +483,15 @@ class BotToolsPresenter(Presenter[ToolEntry]):
         note = str(payload.get("note") or "").strip()
         if note:
             for i, line in enumerate(wrap_words(note, max(16, room - 8))[: (6 if expanded else 2)]):
-                rows_spec.append(("Note" if i == 0 else "     ", line, theme.text))
+                rows_spec.append(("Note" if i == 0 else "    ", line, theme.text))
         prompt = str(payload.get("prompt") or "").strip()
         if prompt:
             for i, line in enumerate(wrap_words(prompt, max(16, room - 10))[: (8 if expanded else 2)]):
-                rows_spec.append(("Prompt" if i == 0 else "       ", line, theme.subtle))
+                rows_spec.append(("Prompt" if i == 0 else "      ", line, theme.subtle))
         reply = str(payload.get("last_reply") or "").strip()
         if reply:
             for i, line in enumerate(wrap_words(reply, max(16, room - 10))[: (8 if expanded else 3)]):
-                rows_spec.append(("Reply" if i == 0 else "      ", line, theme.text))
+                rows_spec.append(("Reply" if i == 0 else "     ", line, theme.text))
         if payload.get("error"):
             for i, line in enumerate(wrap_words(str(payload["error"]), max(16, room - 8))[: (6 if expanded else 2)]):
                 rows_spec.append(("Error" if i == 0 else "     ", line, theme.error))
