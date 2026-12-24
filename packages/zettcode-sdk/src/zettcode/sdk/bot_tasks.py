@@ -5,8 +5,8 @@ coordinator creates its worktree, spawns the worker daemon, and sends the brief;
 its ``status`` and ``note`` through :meth:`BotTaskStore.update_task`. There is no queue, scheduler, lease, dependency
 graph, or result file in the ledger: the Bot decides what to do next from the records it reads.
 
-The on-disk format is versioned. A ledger written by an older release (no version marker, or a version below 2) is
-discarded on read rather than migrated, and the next write stores the current format.
+The on-disk format is versioned. A ledger whose version is not 2 (no version marker, an older version, or a newer
+release's format) is discarded on read rather than migrated, and the next write stores the current format.
 """
 
 from __future__ import annotations
@@ -239,7 +239,7 @@ class BotTaskStore:
             self._backup_corrupt(path)
             return {}
         if raw.get("version") != _SCHEMA_VERSION:
-            # A ledger written by an older release is incompatible: discard its records rather than migrate them.
+            # A ledger from any other release is incompatible: discard its records rather than migrate them.
             return {}
         items = raw.get("tasks")
         if not isinstance(items, dict):

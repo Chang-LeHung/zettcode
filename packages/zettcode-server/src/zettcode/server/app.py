@@ -1243,7 +1243,7 @@ def create_app(
 
     @protected.delete("/bots/{bot_id}", response_model=BotOut, tags=["bots"])
     async def delete_bot(bot_id: str, runner: RunnerDep, cleanup_worktrees: bool = False) -> BotOut:
-        """Stop the Bot's workers, remove its ledger and worktrees, and delete it from the registry."""
+        """Stop the Bot's workers, optionally remove its worktrees, remove its ledger, and delete it from the registry."""
         coordinator = runner.bots
         tasks = await asyncio.to_thread(coordinator.tasks.list_tasks, bot_id)
         deleted = await coordinator.delete_bot(bot_id, cleanup_worktrees=cleanup_worktrees)

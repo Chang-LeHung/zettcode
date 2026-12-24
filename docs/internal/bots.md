@@ -41,10 +41,10 @@ Each Bot owns one JSON ledger of the worktree tasks it has dispatched: `~/.zettc
 serialized by a file lock beside the ledger, and an unreadable ledger is preserved as
 `<bot_id>.json.corrupt.<stamp>` before being replaced.
 
-The on-disk schema is versioned (`"version": 2`, tasks keyed by task id). A ledger with no version marker or a
-version below 2 belongs to an older release and is **discarded on read**, not migrated: the store returns an empty
-task list and the next write stores the current format. Records whose `task_id` key, `bot_id`, or shape do not
-match are dropped on load.
+The on-disk schema is versioned (`"version": 2`, tasks keyed by task id). A ledger whose `version` is not 2 (no
+version marker, an older version, or a newer release's format) is **discarded on read**, not migrated: the store
+returns an empty task list and the next write stores the current format. Records whose `task_id` key, `bot_id`, or
+shape do not match are dropped on load.
 
 `BotTask` is a frozen record with these fields:
 
@@ -113,18 +113,19 @@ That host, not a coordinator identity, is where a task is dispatched from and wh
 ## Bot-managed status and note
 
 Execution and judgement are the Bot's own: the program writes `running` when it creates the record, and `status` and
-`note` change only through `BotTaskStore.update_task` (called by `BotCoordinator.update_task`, `cancel_task` and the
-`bot_update_task` tool). Invalid statuses (anything outside `running`/`completed`/`failed`/`cancelled`) and missing
-tasks are refused before any write. Every successful update moves `updated_at` and notifies change listeners; the
-worker daemon is never touched by an update. `bot_update_task(status=None, note=None)` leaves a field unchanged when
-it is omitted; `note=""` clears the note.
+`note` change only through `BotTaskStore.update_task` (reached from `BotCoordinator.update_task` — the
+`bot_update_task` tool and `PATCH /bots/{bot_id}/tasks/{task_id}` — and from `cancel_task`). Invalid statuses
+(anything outside `running`/`completed`/`failed`/`cancelled`) and missing tasks are refused before any write. Every
+successful update moves `updated_at`; the coordinator's update and cancel notify change listeners, and the worker
+daemon is never touched by a status/note update. `bot_update_task(status=None, note=None)` leaves a field unchanged
+when it is omitted; `note=""` clears the note.
 
 ## Cancellation, deletion, and teardown
 
 - `BotCoordinator.cancel_task(bot_id, task_id, *, cleanup_worktree=False)` stops the recorded worker daemon (a missing
-  daemon is ignored; any other stop failure propagates and leaves the task running so the caller can retry), marks the
-  record `cancelled`, and, when asked, removes the worktree. A failed worktree removal is logged and never blocks the
-  cancellation (`cleanup_worktree` defaults to false, and the branch is kept).
+  daemon is ignored; any other stop failure propagates and leaves the record unchanged so the caller can retry), marks
+  the record `cancelled`, and, when asked, removes the worktree. A failed worktree removal is logged and never blocks
+  the cancellation (`cleanup_worktree` defaults to false, and the branch is kept).
 - `BotCoordinator.delete_task(bot_id, task_id, *, remove_worktree=False)` stops the worker best-effort (any failure is
   logged), optionally removes the worktree best-effort, and deletes the record. The deleted `BotTask` is returned.
 - `BotCoordinator.delete_bot(bot_id, *, cleanup_worktrees=False)` marks the Bot `deleting=True`, then stops every
@@ -154,9 +155,10 @@ it is omitted; `note=""` clears the note.
   the Bot, `←`/`→` (or `h`/`l`) fold or expand sections (`→`/`l` on a task opens details). Detail keys:
   `Tab`/`←`/`→` (or `h`/`l`) switch tabs (`1` overview, `2`/`o`/`L` log), `s` open the worker, `x`/`c` stop a
   running task, `d` twice to delete, `r` refresh, `Esc` close. There is no review verdict control.
-- **Commands.** `/bot [list | new | edit | open | tasks | dispatch | cancel | delete]`; `/tasks`, `/dispatch`, and
-  `/cancel` are the mode-gated shortcuts for bot sessions (the TUI registers all three; a headless host registers
-  `/tasks` and `/cancel`). The sidebar's `BOTS` section creates and edits Bot records.
+- **Commands.** `/bot [list | new | tasks | dispatch | cancel | delete]` on any host, with the terminal's interactive
+  `/bot` adding `edit` and `open`; `/tasks`, `/dispatch`, and `/cancel` are the mode-gated shortcuts for bot sessions
+  (the TUI registers all three; a headless host registers `/tasks` and `/cancel`). The sidebar's `BOTS` section
+  creates and edits Bot records.
 
 ## Server API
 

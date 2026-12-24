@@ -606,8 +606,9 @@ or write failures raise `ConfigurationError`.
 ## zettcode.sdk.bot_tasks {#zettcode-sdk-bot-tasks}
 
 Each Bot owns one JSON ledger of the worktree tasks it has dispatched (`~/.zettcode/bot-tasks/<bot_id>.json` by
-default). The ledger is versioned (`"version": 2`); a ledger from an older release (no version marker or a version
-below 2) is discarded on read rather than migrated, and the next write stores the current format.
+default). The ledger is versioned (`"version": 2`); a ledger whose version is not 2 (no version marker, an older
+version, or a newer release's format) is discarded on read rather than migrated, and the next write stores the current
+format.
 
 `BotTask` records `task_id`, `bot_id`, `title`, `prompt`, `status`, `note`, `branch`, `base_ref`,
 `worktree_path` (`Path` or `None`), `daemon_session_id`, `permission`, `model`, `effort`, `created_at`, and

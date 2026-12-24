@@ -132,7 +132,7 @@ curl -X PATCH http://127.0.0.1:3290/settings \
 | `GET` | `/bots/{bot_id}/tasks` | — | 200 `{"bot_id", "counts", "tasks": [BotTaskOut, ...]}`。可选的 `status` 查询参数只筛选 `tasks`，不影响 `counts`；`counts` 由该 Bot 的任务记录汇总（`running`、`completed`、`failed`、`cancelled`、`total`）。 |
 | `POST` | `/bots/{bot_id}/tasks` | `{"title", "prompt", "branch"?, "base_ref"?, "permission"?, "model"?, "effort"?}` | 201 `BotTaskOut`，状态为 `running`。通过本服务器中已打开的 Bot 会话派发：分配 task id、创建 worktree 与 worker daemon、记录任务并发送执行说明。空标题或空提示词返回 `422 invalid`，只有空白的标题或提示词返回 `400 invalid`；Bot 没有会话或会话没有在这里打开返回 `404 unreachable`；无法创建 Git worktree 返回 `409 worktree_error`。 |
 | `GET` | `/bots/{bot_id}/tasks/{task_id}` | — | 200 `BotTaskOut`。 |
-| `PATCH` | `/bots/{bot_id}/tasks/{task_id}` | `{"status"?, "note"?}`（至少一个） | 200 `BotTaskOut`，由 Bot 记录自己的结果。`status` 为 `running`、`completed`、`failed` 或 `cancelled`；`note` 是字符串（`""` 清空）。显式 `null`、未知字段或四种状态以外的值返回 `422 invalid`；空请求体返回 `400 invalid`。 |
+| `PATCH` | `/bots/{bot_id}/tasks/{task_id}` | `{"status"?, "note"?}`（至少一个） | 200 `BotTaskOut`，由 Bot 记录自己的结果。`status` 为 `running`、`completed`、`failed` 或 `cancelled`；`note` 是字符串（`""` 清空）。显式 `null`、未知字段或四种状态以外的值返回 `422 invalid`；空 JSON 对象（`{}`）返回 `400 invalid`。 |
 | `DELETE` | `/bots/{bot_id}/tasks/{task_id}` | — | 200，返回被移除的 `BotTaskOut`。尽力停止其 worker 并删除记录；设置查询参数 `remove_worktree=true` 可同时移除 worktree（默认 false）。 |
 | `POST` | `/bots/{bot_id}/tasks/{task_id}/cancel` | `{"cleanup_worktree"?}`（可省略） | 200 `BotTaskOut`，状态为 `cancelled`。停止其 worker daemon（daemon 不存在会忽略；其他停止失败会返回错误——daemon 无法停止时 `400 invalid`，其余 `500 internal`——任务保持不变），把任务标为已取消；`cleanup_worktree` 为 true 时移除 worktree（默认 false），移除失败只记日志，不在响应中报告。 |
 
@@ -149,10 +149,10 @@ curl -X PATCH http://127.0.0.1:3290/settings \
 
 Bot 或任务不存在时返回 `404 not_found`。请求校验失败时返回 `422 invalid`；操作被拒绝时返回 `400 invalid`，
 例如只有空白的标题或提示词、绑定会话的模式、所属 Bot ID 或工作区不匹配，或任务更新没有提供任何字段。非法任务状态、
-显式 `null`、必填字段为空以及未知请求体字段都会在 schema 校验阶段返回 `422 invalid`。派发要求 Bot 会话在本服务器中
-打开，否则返回 `404 unreachable`。如果 Bot 删除已经开始却未能完成（例如无法移除任务账本），
-接口返回 `400 invalid`，`GET /bots` 和 `GET /bots/{bot_id}` 仍能看到 `deleting: true` 的记录。此时编辑和任务端点都把该 Bot
-视为不可用，返回 `404 not_found`。再次发送 `DELETE` 可继续完成删除。
+任务更新中的显式 `null`、必填字段为空以及未知请求体字段都会在 schema 校验阶段返回 `422 invalid`。派发要求 Bot 会话在本服务器中
+打开，否则返回 `404 unreachable`。如果 Bot 删除已经开始却未能完成，`GET /bots` 和 `GET /bots/{bot_id}` 仍能看到 `deleting: true`
+的记录：移除任务账本失败返回 `400 invalid`，注册表失败返回 `500 internal`。此时编辑和任务端点都把该 Bot 视为不可用，返回
+`404 not_found`。再次发送 `DELETE` 可继续完成删除。
 
 ## 运行
 
