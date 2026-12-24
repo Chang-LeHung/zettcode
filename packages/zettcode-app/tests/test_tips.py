@@ -263,7 +263,7 @@ def test_complete_shipped_declarations_include_all_41_hints_and_default_off_memo
 def test_the_tips_name_the_jump_between_the_messages_addressed_to_the_session():
     """The shortcut exists; a reader who never opens /help should still hear of it."""
     assert any(
-        "\u2191/\u2193" in tip and "message you sent" in tip and "another session sent you" in tip
+        "\u2191/\u2193" in tip and "messages you sent" in tip and "another session or external sender" in tip
         for tip in _plugin_tips()
     )
 

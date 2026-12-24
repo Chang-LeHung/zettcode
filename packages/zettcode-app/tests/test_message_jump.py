@@ -5,7 +5,8 @@ from __future__ import annotations
 from test_zettcode_app import _harness, build_app
 
 from zettcode.messaging.relayed import Relayed
-from zettcode.plugin_api.entries import EntryKind, RelayEntry, TextEntry
+from zettcode.plugin_api.entries import EntryKind, MessageEntry, RelayEntry, TextEntry
+from zettcode.wire import VIA_EXTERNAL
 
 BOB = "02b20c86-bbbb-7000-8000-000000000002"
 
@@ -83,10 +84,27 @@ def test_the_view_knows_where_each_incoming_message_from_another_session_begins_
             assert any(text in row for row in block_rows(app, start, 3))
 
 
+def test_a_message_from_an_external_sender_is_a_jump_target_too():
+    app, harness = conversation(1)
+    app.transcript.relayed_message(
+        Relayed(sender_id="ci-bot", sender="ci-bot", text="the build failed", via=VIA_EXTERNAL)
+    )
+    app.transcript.append_answer("looking into it")
+    harness.render()
+
+    found = starts(app)
+    assert len(found) == 2
+    entry = entry_at(app, found[1])
+    assert isinstance(entry, RelayEntry) and entry.external and not entry.outgoing and entry.text == "the build failed"
+    assert "\u2190 external source ci-bot" in block_rows(app, found[1])[2]
+
+
 def test_outgoing_messages_and_side_questions_are_not_jump_targets():
     app, harness = conversation(1)
     app.transcript.sent_message("bob", "on my way", "queued")
     app.transcript.append_answer("sent answer")
+    app.transcript.start_tool("m1", "send_message", {"to": "bob", "message": "tool sent note"})
+    app.transcript.complete_tool("m1", "Delivered to bob")
     app.transcript.relayed_message(relayed("incoming note"))
     app.transcript.append_answer("incoming answer")
     app.transcript.user_message("an aside", side=True)
@@ -99,6 +117,10 @@ def test_outgoing_messages_and_side_questions_are_not_jump_targets():
     assert len(found) == 2
     assert isinstance(targets[0], TextEntry) and targets[0].text == "question 0"
     assert isinstance(targets[1], RelayEntry) and not targets[1].outgoing and targets[1].text == "incoming note"
+    assert any(
+        isinstance(entry, MessageEntry) and entry.tool == "send_message" and entry.message == "tool sent note"
+        for entry in app.transcript.entries
+    ), "the running terminal records an outgoing send_message as a tool entry"
     all_rows = [
         app.view.source.line(index, app.view.line_width).text
         for index in range(app.view.source.count(app.view.line_width))
@@ -150,6 +172,17 @@ def test_alt_up_and_alt_down_walk_messages_another_session_sent():
     harness.render()
     assert view.top == found[2]
     assert any("first from bob" in row for row in block_rows(app, view.top))
+
+    view.scroll_end()
+    harness.render()
+    harness.press("ctrl_up")
+    harness.render()
+    assert view.top == found[-1]
+    assert any("second from bob" in row for row in block_rows(app, view.top))
+
+    harness.press("ctrl_down")
+    harness.render()
+    assert view.follow_tail
 
 
 def test_alt_up_goes_to_the_message_before_the_top_of_the_view_and_again_to_the_one_before_that():

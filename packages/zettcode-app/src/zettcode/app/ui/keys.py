@@ -156,11 +156,11 @@ class KeysMixin(ShellState):
         self.app.keymap.bind("page_up", "scroll_up")
         self.app.keymap.bind("page_down", "scroll_down")
         # Alt (Option) and Ctrl with Up and Down walk through the messages addressed to this session (ones the reader
-        # sent and ones another session sent them): the previous one goes to the top of the view, and past the last
-        # one the view returns to the newest line. They are the follow-up list's keys too, and the list wins them
-        # while it has something in it (bound above, with a predicate), so a reader with follow-ups queued keeps
-        # what they had and everyone else gets the jump. Capture priority, or the composer would read Up and Down as
-        # history.
+        # sent and ones another session or an external sender sent it): the previous one goes to the top of the
+        # view, and past the last one the view returns to the newest line. They are the follow-up list's keys too,
+        # and the list wins them while it has something in it (bound above, with a predicate), so a reader with
+        # follow-ups queued keeps what they had and everyone else gets the jump. Capture priority, or the composer
+        # would read Up and Down as history.
         for key, direction in MESSAGE_JUMP_KEYS.items():
             command = "previous_message" if direction < 0 else "next_message"
             self.app.keymap.bind(key, command, priority="capture", when=self._messages_can_be_walked)

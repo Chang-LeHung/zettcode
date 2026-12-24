@@ -40,7 +40,7 @@
 | <kbd>Ctrl</kbd>+<kbd>O</kbd> | 折叠或展开对话中的工具调用输出。 |
 | <kbd>Ctrl</kbd>+<kbd>V</kbd> | 粘贴剪贴板图片（插入 `[image #N]`）。文本粘贴请使用终端默认快捷键。 |
 | <kbd>Page Up</kbd> / <kbd>Page Down</kbd> | 滚动对话区并保持输入框焦点。 |
-| <kbd>Alt</kbd>+<kbd>↑</kbd> / <kbd>Alt</kbd>+<kbd>↓</kbd>（或 <kbd>Ctrl</kbd>+<kbd>↑</kbd> / <kbd>Ctrl</kbd>+<kbd>↓</kbd>） | 跳转到上一条/下一条用户消息；存在排队 follow-up 时改为浏览该列表。 |
+| <kbd>Alt</kbd>+<kbd>↑</kbd> / <kbd>Alt</kbd>+<kbd>↓</kbd>（或 <kbd>Ctrl</kbd>+<kbd>↑</kbd> / <kbd>Ctrl</kbd>+<kbd>↓</kbd>） | 跳转到上一条/下一条发给本会话的消息（你发出的，或其他会话、外部发送者发来的）；存在排队 follow-up 时改为浏览该列表。 |
 | <kbd>Esc</kbd> | 回到底部、关闭面板/菜单、取消高亮 follow-up，或停止运行中的请求。 |
 
 ### 请求运行期间

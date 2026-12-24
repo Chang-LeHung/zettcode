@@ -119,7 +119,7 @@ Open `/hub` in the terminal and press `Tab` to switch across **Graph**, **Sessio
 | `/` | Filter rows in the active tab (`Esc` clears search before closing `/hub`). |
 | `r` | Refresh snapshot. |
 
-`Enter`, `t`, `s`, and `d` are refused if another daemon record on the machine shares the same session ID; `i` and `h` remain available. Inside history view, jump between user messages with `Alt+↑` / `Alt+↓` (or `Ctrl+↑` / `Ctrl+↓`), drag or press `Ctrl+C` to copy, and press `Esc` to return.
+`Enter`, `t`, `s`, and `d` are refused if another daemon record on the machine shares the same session ID; `i` and `h` remain available. Inside history view, jump between messages addressed to the session with `Alt+↑` / `Alt+↓` (or `Ctrl+↑` / `Ctrl+↓`), drag or press `Ctrl+C` to copy, and press `Esc` to return.
 
 ### Metrics columns
 
