@@ -25,8 +25,8 @@ message graph through the SDK, the sessions stored for this workspace, and the d
   session id, reads one small index file, and never repairs it, opens a transcript, or writes. It only fills a value
   the daemon did not report, and takes CTX as the count and window of one known model — a saved snapshot, not what
   the process is working with now. CACHE uses the separate selected-branch report or bounded transcript recovery.
-* **Subagents**: the Daemons table and keys, limited to records whose explicit parent is the reader's session.
-  Stopped subagents stay listed; sharing a workspace or exchanging messages does not make a daemon a subagent.
+* **Subdaemons**: the Daemons table and keys, limited to records whose explicit parent is the reader's session.
+  Stopped subdaemons stay listed; sharing a workspace or exchanging messages does not make a daemon a subdaemon.
 * **History**: the sessions of this workspace that are only stored, with no process and no daemon record. ``Enter``
   starts a daemon on one, resuming its session.
 
@@ -77,6 +77,7 @@ from zettcode.daemon import HARNESS_AGY
 from zettcode.plugin_api.commands import CommandContext, CommandHost, CommandResult
 from zettcode.plugin_api.plugin import TuiPlugin
 from zettcode.presenters.statusline import context_size
+from zettcode.presenters.text import compact_tokens
 from zettcode.sdk.harnesses import external_harness_title
 from zettcode.sdk.history import HistorySource
 from zettcode.sdk.saved_usage import full_session_id
@@ -108,10 +109,10 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
 __all__ = ["HubCommand", "HubData", "HubPage"]
 
 #: The tabs, in navigation order, and the tabs where a row is a daemon record.
-TABS = ("Graph", "Sessions", "Daemons", "Subagents", "History")
-GRAPH, SESSIONS, DAEMONS, SUBAGENTS, HISTORY = range(len(TABS))
-CHILDREN = SUBAGENTS
-DAEMON_TABS = (DAEMONS, SUBAGENTS)
+TABS = ("Graph", "Sessions", "Daemons", "Subdaemons", "History")
+GRAPH, SESSIONS, DAEMONS, SUBDAEMONS, HISTORY = range(len(TABS))
+CHILDREN = SUBDAEMONS
+DAEMON_TABS = (DAEMONS, SUBDAEMONS)
 START_TABS = (*DAEMON_TABS, HISTORY)
 
 #: What a daemon's status says when its process is gone, or when nothing says it is running.
@@ -182,7 +183,9 @@ class Daemon:
     column writes beside the model — the level its process last reported, not a request waiting to be applied and not a
     configuration default, so a record that never reported one is shown by its model name alone. ``activity`` is when
     the daemon's record was last written, or for an ``offline`` row when its conversation last changed; the tab is
-    sorted by it, newest first.
+    sorted by it, newest first. ``input_tokens``, ``output_tokens``, ``output_rate`` and ``requests`` are the record's
+    last reported usage; a stored session has none of them, and an older record may lack them too, so the detail page
+    shows ``—`` for what is missing rather than inventing a reading.
     """
 
     session_id: str
@@ -213,6 +216,10 @@ class Daemon:
     requested_model: str = ""
     requested_effort: str = ""
     requested_error: str = ""
+    input_tokens: int | None = None
+    output_tokens: int | None = None
+    output_rate: float | None = None
+    requests: int | None = None
 
 
 class _ResumeOptions(TypedDict, total=False):
@@ -923,6 +930,28 @@ _TABLES: tuple[Callable[[HubData], Table], ...] = (
 )
 
 
+def _tokens_text(sent: int | None, made: int | None) -> str:
+    """Say the tokens a daemon sent and generated, showing only the side the record knows."""
+    parts = []
+    if sent is not None:
+        parts.append(f"{compact_tokens(sent)} in")
+    if made is not None:
+        parts.append(f"{compact_tokens(made)} out")
+    return " \u00b7 ".join(parts) if parts else NEVER
+
+
+def _speed_text(rate: float | None) -> str:
+    """Say the daemon's output rate the way the status line does; below one token a second it says nothing."""
+    if rate is None or rate < 1:
+        return NEVER
+    return f"{rate:.1f} tok/s" if rate < 10 else f"{rate:.0f} tok/s"
+
+
+def _requests_text(requests: int | None) -> str:
+    """Say how many model calls the daemon has made, or the missing-value mark before it reported any."""
+    return f"{requests:,}" if requests is not None else NEVER
+
+
 _DETAIL_GROUPS = (
     (
         "Identity",
@@ -950,6 +979,11 @@ _DETAIL_GROUPS = (
             ("AUTO_COMPACT", "Auto-compact at"),
             ("CACHE", "Cache"),
             ("CACHE_COVERAGE", "Cache coverage"),
+            # Only a daemon record carries token totals, speed and call count; a session and a stored conversation
+            # have no such line, and a record written before these fields were kept shows the missing-value mark.
+            ("TOKENS", "Tokens"),
+            ("SPEED", "Speed"),
+            ("REQUESTS", "Model calls"),
         ),
     ),
 )
@@ -1116,7 +1150,7 @@ class HubPage(ListPage):
             TabItem("Graph"),
             TabItem("Sessions", len(self.data.peers)),
             TabItem("Daemons", len(self.data.daemons)),
-            TabItem("Subagents", children),
+            TabItem("Subdaemons", children),
             TabItem("History", len(self.data.stored)),
         )
 
@@ -1855,6 +1889,11 @@ class HubPage(ListPage):
             pending = _pending_change(daemon)
             if pending:
                 fields["PENDING"] = pending
+            # Only a daemon record carries usage: a stored conversation has no report to show, and the details
+            # leave these lines out rather than guessing numbers for it.
+            fields["TOKENS"] = _tokens_text(daemon.input_tokens, daemon.output_tokens)
+            fields["SPEED"] = _speed_text(daemon.output_rate)
+            fields["REQUESTS"] = _requests_text(daemon.requests)
         self.app.push_screen(Screen(_row_details_page(TABS[self.tab], fields), name=PAGE_SCREEN, modal=True))
 
     def _find_graph_target(self, key: str) -> tuple[int, Daemon | Peer, str | tuple[str, str, str]] | None:
@@ -1927,6 +1966,9 @@ class HubPage(ListPage):
                     pending = _pending_change(record)
                     if pending:
                         fields["PENDING"] = pending
+                    fields["TOKENS"] = _tokens_text(record.input_tokens, record.output_tokens)
+                    fields["SPEED"] = _speed_text(record.output_rate)
+                    fields["REQUESTS"] = _requests_text(record.requests)
             else:
                 state = hub_graph.state_of(record.status, record.kind)
                 fields = {
@@ -1982,7 +2024,7 @@ class HubPage(ListPage):
         self._external_history = HistoryView(source.harness, label, self._repaint, read)
 
     def _ask_to_delete(self) -> None:
-        """``d`` on Daemons or Subagents: ask, and delete on the second press of the same row.
+        """``d`` on Daemons or Subdaemons: ask, and delete on the second press of the same row.
 
         Deleting removes the record and the conversation, which cannot be brought back, so one key press only asks. A
         daemon whose process is running is not asked about: it is stopped first. The confirmation is kept by the row,
@@ -2081,7 +2123,7 @@ class HubPage(ListPage):
         return True
 
     def _chosen(self) -> None:
-        """Enter on Daemons, Subagents or History starts what is under the mark when nothing is running it: a daemon
+        """Enter on Daemons, Subdaemons or History starts what is under the mark when nothing is running it: a daemon
         whose process is gone, or a stored session.
 
         It says so on the page either way: that it is starting, or why nothing was started.
@@ -2535,6 +2577,10 @@ class HubCommand(TuiPlugin):
                 harness=getattr(info, "harness", HARNESS_ZETTCODE),
                 context_tokens=getattr(info, "context_tokens", None),
                 context_window=getattr(info, "context_window", None),
+                input_tokens=getattr(info, "input_tokens", None),
+                output_tokens=getattr(info, "output_tokens", None),
+                output_rate=getattr(info, "output_rate", None),
+                requests=getattr(info, "requests", None),
                 # Keep the daemon's own snapshot even if its session is later reopened elsewhere.
                 branch_cache=getattr(info, "branch_cache", None),
                 session_cache=getattr(info, "session_cache", None),

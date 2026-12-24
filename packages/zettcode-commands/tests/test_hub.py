@@ -17,6 +17,7 @@ from zettcode.commands.hub import (
     HISTORY,
     NEVER,
     SESSIONS,
+    SUBDAEMONS,
     TABLE_TITLE_WIDTH,
     TABS,
     Daemon,
@@ -62,8 +63,9 @@ def _key(name: str) -> object:
 
 
 def test_the_tabs_are_named_once_and_the_constants_agree_with_them():
-    assert TABS == ("Graph", "Sessions", "Daemons", "Subagents", "History")
+    assert TABS == ("Graph", "Sessions", "Daemons", "Subdaemons", "History")
     assert (GRAPH, SESSIONS, DAEMONS, CHILDREN, HISTORY) == (0, 1, 2, 3, 4)
+    assert CHILDREN == SUBDAEMONS
     assert page().tab == GRAPH
 
 
@@ -2712,7 +2714,7 @@ def test_marked_row_details_wrap_full_fields_and_return_to_the_same_row(tab):
 
     drive.resize(23, 10)  # the labels stack above the values on a narrower terminal
     seen = set(drive.text().splitlines())
-    for _ in range(65):
+    for _ in range(80):
         drive.press("down")
         seen.update(drive.text().splitlines())
     assert {"  Activity", "  Model & usage", "  Cache", "  0.00%", "  Session ID", "  marked"} <= seen
@@ -2893,6 +2895,144 @@ def test_session_and_history_row_details_have_no_permission_line(tab):
     drive.resize(23, 24)  # nor does a stacked label appear where the terminal is narrow
     assert "Permission" not in (line.strip() for line in drive.text().splitlines())
     assert "safe" not in drive.text()
+
+
+@pytest.mark.parametrize("tab", [DAEMONS, CHILDREN])
+def test_daemon_row_details_show_tokens_speed_and_model_calls(tab):
+    from zettcode.tui.testing import Harness
+
+    daemon = Daemon(
+        "marked",
+        "builder",
+        "working",
+        workspace="/work",
+        title="t",
+        parent_session_id="me",
+        input_tokens=12_300,
+        output_tokens=4_500,
+        output_rate=62.0,
+        requests=7,
+    )
+    opened = HubPage(data(daemons=(daemon,), me_id="me"), on_close=lambda: None)
+    opened._show(tab)
+    drive = Harness(opened, width=80, height=50)
+
+    assert drive.write("i")
+    rows = [line.split() for line in drive.text().splitlines()]
+    assert ["Tokens", "12.3k", "in", "\u00b7", "4.5k", "out"] in rows
+    assert ["Speed", "62", "tok/s"] in rows
+    assert ["Model", "calls", "7"] in rows
+
+
+@pytest.mark.parametrize("tab", [DAEMONS, CHILDREN])
+def test_daemon_row_details_mark_unreported_usage_without_guessing(tab):
+    from zettcode.tui.testing import Harness
+
+    daemon = Daemon("marked", "builder", "idle", workspace="/work", title="t", parent_session_id="me")
+    opened = HubPage(data(daemons=(daemon,), me_id="me"), on_close=lambda: None)
+    opened._show(tab)
+    drive = Harness(opened, width=80, height=50)
+
+    assert drive.write("i")
+    rows = [line.split() for line in drive.text().splitlines()]
+    assert ["Tokens", NEVER] in rows
+    assert ["Speed", NEVER] in rows
+    assert ["Model", "calls", NEVER] in rows
+
+
+@pytest.mark.parametrize("tab", [DAEMONS, CHILDREN])
+@pytest.mark.parametrize(
+    ("sent", "made", "shown"),
+    [(1_200, None, "1.2k in"), (None, 4_500, "4.5k out"), (0, 0, "0 in \u00b7 0 out")],
+)
+def test_daemon_row_details_show_only_the_token_sides_that_were_reported(tab, sent, made, shown):
+    from zettcode.tui.testing import Harness
+
+    daemon = Daemon("marked", "builder", "idle", parent_session_id="me", input_tokens=sent, output_tokens=made)
+    opened = HubPage(data(daemons=(daemon,), me_id="me"), on_close=lambda: None)
+    opened._show(tab)
+    drive = Harness(opened, width=80, height=50)
+
+    assert drive.write("i")
+    rows = [line.split() for line in drive.text().splitlines()]
+    tokens_row = next(row for row in rows if row[:1] == ["Tokens"])
+    assert tokens_row[1:] == shown.split()
+
+
+@pytest.mark.parametrize("tab", [DAEMONS, CHILDREN])
+@pytest.mark.parametrize(("rate", "shown"), [(None, NEVER), (0.5, NEVER), (4.25, "4.2 tok/s"), (12.6, "13 tok/s")])
+def test_daemon_row_details_show_a_measured_speed_the_way_the_status_line_does(tab, rate, shown):
+    from zettcode.tui.testing import Harness
+
+    daemon = Daemon("marked", "builder", "idle", parent_session_id="me", output_rate=rate)
+    opened = HubPage(data(daemons=(daemon,), me_id="me"), on_close=lambda: None)
+    opened._show(tab)
+    drive = Harness(opened, width=80, height=50)
+
+    assert drive.write("i")
+    rows = [line.split() for line in drive.text().splitlines()]
+    assert ["Speed", *shown.split()] in rows
+
+
+@pytest.mark.parametrize("tab", [SESSIONS, HISTORY])
+def test_session_and_history_row_details_have_no_usage_lines(tab):
+    """The broker and stored history report no token totals, speed or call count, so neither tab grows a line."""
+    from zettcode.tui.testing import Harness
+
+    peer = Peer("marked", "t", "idle", "/work", session_id="marked", model="m")
+    stored = Daemon("marked", "old", "offline", model="m", workspace="/work", title="t", input_tokens=10, requests=2)
+    opened = HubPage(data(peers=(peer,), stored=(stored,)), on_close=lambda: None)
+    opened._show(tab)
+    drive = Harness(opened, width=80, height=24)
+
+    assert drive.write("i")
+    rows = [line.split() for line in drive.text().splitlines()]
+    assert not any(row[:1] in (["Tokens"], ["Speed"]) for row in rows)
+    assert not any(row[:2] == ["Model", "calls"] for row in rows)
+
+
+def test_graph_node_details_show_daemon_usage_and_leave_stored_rows_without_it():
+    from zettcode.tui.testing import Harness
+
+    daemon = Daemon(
+        "d-1",
+        "reviewer",
+        "working",
+        workspace="/work",
+        title="Review PR",
+        input_tokens=12_300,
+        output_tokens=4_500,
+        output_rate=62.0,
+        requests=7,
+    )
+    stored = Daemon(
+        "s-old", "archived", "offline", workspace="/work", title="Old run", input_tokens=120, output_tokens=45
+    )
+    opened = HubPage(
+        data(
+            peers=(),
+            daemons=(daemon,),
+            stored=(stored,),
+            nodes=(Node("d-1", "reviewer", "working"), Node("s-old", "archived", "offline")),
+        ),
+        on_close=lambda: None,
+    )
+    drive = Harness(opened, width=90, height=50)
+    drive.render()
+    opened.selected = "d-1"
+    assert drive.write("i")
+    details = drive.text()
+    assert "12.3k in \u00b7 4.5k out" in details
+    assert "62 tok/s" in details
+    assert "Model calls" in details and "7" in details
+    assert drive.press("escape")
+
+    opened.selected = "s-old"
+    assert drive.write("i")
+    stored_details = drive.text()
+    assert "Tokens" not in stored_details and "Speed" not in stored_details
+    assert "Model calls" not in stored_details
+    assert "120" not in stored_details
 
 
 @pytest.mark.parametrize("window", [None, 0, -1, 64_000, 32_000])

@@ -6,7 +6,7 @@ import asyncio
 
 import pytest
 
-from zettcode.commands.hub import DAEMONS, GRAPH, HISTORY, SUBAGENTS, Daemon, HubData, HubPage
+from zettcode.commands.hub import DAEMONS, GRAPH, HISTORY, SUBDAEMONS, Daemon, HubData, HubPage
 from zettcode.commands.hub_edit import DaemonEditPage, DaemonEditTarget, DaemonPatch, ModelChoice
 from zettcode.daemon import HARNESS_AGY
 from zettcode.tui import Canvas, KeyEvent, MouseAction, MouseEvent, Rect, TextEvent, Theme
@@ -212,7 +212,7 @@ def test_hub_page_e_key_triggers_edit_and_respects_guards() -> None:
     assert page.capture_event(KeyEvent(key="e"), None) is True
     assert edited == [daemon]
 
-    page._show(SUBAGENTS)
+    page._show(SUBDAEMONS)
     assert page.capture_event(KeyEvent(key="e"), None) is True
     assert len(edited) == 2
 

@@ -729,7 +729,7 @@ class Daemon:
             self.stopping.set()
             self.record.end_beat()
             raise
-        sent, made, context, cache_rate, session_cache, branch_cache = self._spend()
+        sent, made, context, cache_rate, session_cache, branch_cache, rate, calls = self._spend()
         window, threshold = self._context_limits()
         state = State(
             session_id=self.client.session.id,
@@ -747,6 +747,8 @@ class Daemon:
             parent_session_id=self.options.parent_session_id,
             input_tokens=sent,
             output_tokens=made,
+            output_rate=rate,
+            requests=calls,
             context_tokens=context,
             context_window=window,
             compaction_max_tokens=threshold,
@@ -820,17 +822,28 @@ class Daemon:
 
     def _spend(
         self,
-    ) -> tuple[int | None, int | None, int | None, float | None, SessionCache | None, BranchCache | None]:
-        """Return token totals, the context level, and the three separately scoped cache observations."""
+    ) -> tuple[
+        int | None,
+        int | None,
+        int | None,
+        float | None,
+        SessionCache | None,
+        BranchCache | None,
+        float | None,
+        int | None,
+    ]:
+        """Return token totals, context, cache observations, the output rate and the model call count."""
         try:
             usage = self.client.usage
             context = self.client.measured_context_tokens
             cache_rate = getattr(self.client, "last_cache_hit_rate", None)
             session_cache = getattr(self.client, "session_cache", None)
             branch_cache = getattr(self.client, "branch_cache", None)
+            rate = getattr(usage, "output_rate", None)
+            calls = getattr(usage, "requests", None)
         except Exception:  # noqa: BLE001 - counters are a nicety beside the status a reader needs
-            return None, None, None, None, None, None
-        return usage.input_tokens, usage.output_tokens, context, cache_rate, session_cache, branch_cache
+            return None, None, None, None, None, None, None, None
+        return usage.input_tokens, usage.output_tokens, context, cache_rate, session_cache, branch_cache, rate, calls
 
     def _context_limits(self) -> tuple[int | None, int | None]:
         """Read the active window and live policy, not the model's configured threshold."""
@@ -880,8 +893,8 @@ class Daemon:
         current = State.load(self.record.folder)
         if current is None or not self._owns(current):
             return
-        sent, made, context, cache_rate, session_cache, branch_cache = self._spend()
-        if all(value is None for value in (sent, made, context, cache_rate, session_cache, branch_cache)):
+        sent, made, context, cache_rate, session_cache, branch_cache, rate, calls = self._spend()
+        if all(value is None for value in (sent, made, context, cache_rate, session_cache, branch_cache, rate, calls)):
             # The client could not say what it spent; writing Nones over real numbers would make `list` lose them.
             return
         window, threshold = self._context_limits()
@@ -896,7 +909,9 @@ class Daemon:
             current.cache_hit_rate,
             current.session_cache,
             current.branch_cache,
-        ) == (sent, made, context, window, threshold, cache_rate, session_cache, branch_cache):
+            current.output_rate,
+            current.requests,
+        ) == (sent, made, context, window, threshold, cache_rate, session_cache, branch_cache, rate, calls):
             return
         try:
             self.record.change(
@@ -904,6 +919,8 @@ class Daemon:
                     self._owned(fresh),
                     input_tokens=sent,
                     output_tokens=made,
+                    output_rate=rate,
+                    requests=calls,
                     context_tokens=context,
                     context_window=window,
                     compaction_max_tokens=threshold,

@@ -416,6 +416,35 @@ def test_a_state_round_trips_and_names_the_folder_it_is_in(tmp_path):
     assert (folder / "state.json").read_text(encoding="utf-8").startswith("{")
 
 
+def test_measured_speed_and_model_calls_round_trip_and_invalid_values_are_not_believed(tmp_path):
+    state = replace(state_for(tmp_path), output_rate=62.5, requests=7)
+    state.save(tmp_path)
+    assert State.load(tmp_path) == state
+
+    path = tmp_path / "state.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert (data["output_rate"], data["requests"]) == (62.5, 7)
+    for legacy in ({}, {"output_rate": None, "requests": None}):
+        written = {key: value for key, value in data.items() if key not in ("output_rate", "requests")}
+        path.write_text(json.dumps({**written, **legacy}), encoding="utf-8")
+        loaded = State.load(tmp_path)
+        assert loaded is not None and loaded.output_rate is None and loaded.requests is None
+
+    for recorded in (
+        {"output_rate": -1.0},
+        {"output_rate": True},
+        {"output_rate": "fast"},
+        {"output_rate": float("inf")},
+        {"output_rate": float("nan")},
+        {"requests": -1},
+        {"requests": True},
+        {"requests": 7.5},
+        {"requests": "7"},
+    ):
+        path.write_text(json.dumps({**data, **recorded}), encoding="utf-8")
+        assert State.load(tmp_path) is None, f"should refuse {recorded}"
+
+
 def test_state_without_a_harness_is_legacy_zettcode(tmp_path):
     data = asdict(state_for(tmp_path))
     del data["harness"]
@@ -2740,12 +2769,48 @@ def test_an_unchanged_connection_is_not_written_again(home, monkeypatch):
     asyncio.run(daemon._note_connection())
 
 
+def test_a_mark_writes_the_measured_speed_and_model_call_count(home):
+    from types import SimpleNamespace
+
+    from zettcode.daemon.run import Daemon
+    from zettcode.sdk.types import Usage
+
+    usage = Usage(input_tokens=12_300, output_tokens=4_500, seconds=90.0, requests=7)
+    client = SimpleNamespace(
+        session=SimpleNamespace(id="01a1", title=None),
+        model=SimpleNamespace(name="fake", context_window=200_000),
+        effort=None,
+        usage=usage,
+        measured_context_tokens=usage.context_tokens,
+        _export_daemon_state=lambda: {},
+    )
+    daemon = Daemon(client, Options(workspace=home, token="t"))
+
+    asyncio.run(daemon.mark("starting"))
+    asyncio.run(daemon.mark("idle"))
+
+    state = daemon.record.state
+    assert state is not None and state.status == "idle"
+    assert (state.input_tokens, state.output_tokens) == (12_300, 4_500)
+    assert state.output_rate == 50.0 and state.requests == 7
+
+
 def test_counters_are_refreshed_while_a_turn_runs(home):
     daemon, client = _daemon_with(home, [])
     daemon.record.save(replace(state_for(home), status="working", name="reviewer", requested_model="v2"))
     daemon.inbox = Inbox(lambda waiting: None)
     daemon.inbox.offer(message())
-    client.usage = type("Usage", (), {"input_tokens": 12_000, "output_tokens": 400, "context_tokens": 34_000})()
+    client.usage = type(
+        "Usage",
+        (),
+        {
+            "input_tokens": 12_000,
+            "output_tokens": 400,
+            "context_tokens": 34_000,
+            "output_rate": 50.0,
+            "requests": 7,
+        },
+    )()
     client.last_cache_hit_rate = 0.0
     client.session_cache = SessionCache(50, 100, 1, 1, True)
 
@@ -2754,6 +2819,7 @@ def test_counters_are_refreshed_while_a_turn_runs(home):
     assert daemon.record.state is not None
     assert (daemon.record.state.input_tokens, daemon.record.state.output_tokens) == (12_000, 400)
     assert daemon.record.state.context_tokens == 34_000
+    assert (daemon.record.state.output_rate, daemon.record.state.requests) == (50.0, 7)
     assert daemon.record.state.cache_hit_rate == 0.0
     assert daemon.record.state.session_cache == client.session_cache
     assert daemon.record.state.status == "working", "the status is the turn's to end, not the counter's"
@@ -2771,7 +2837,7 @@ def test_counters_that_cannot_be_read_do_not_erase_the_record(home, monkeypatch)
     daemon.record.save(replace(state_for(home), **stored))
     daemon.inbox = Inbox(lambda waiting: None)
     daemon.inbox.offer(message())
-    monkeypatch.setattr(daemon, "_spend", lambda: (None, None, None, None, None, None))
+    monkeypatch.setattr(daemon, "_spend", lambda: (None, None, None, None, None, None, None, None))
 
     def must_not_write(*args: object, **options: object) -> None:
         raise AssertionError("counters that could not be read rewrote the record")

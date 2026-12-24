@@ -31,7 +31,7 @@
 zettcode daemon stop <id>
 ```
 
-Watch worker status in `/hub` (**Daemons** or **Subagents**) or inspect traffic in the [Web gateway](/guide/multi-agent/gateway#the-graph).
+Watch worker status in `/hub` (**Daemons** or **Subdaemons**) or inspect traffic in the [Web gateway](/guide/multi-agent/gateway#the-graph).
 
 ## Coordination patterns and limits
 
