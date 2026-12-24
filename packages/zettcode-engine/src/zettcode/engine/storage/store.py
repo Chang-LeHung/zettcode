@@ -36,7 +36,7 @@ import threading
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, replace
-from datetime import datetime
+from datetime import datetime, timezone
 from logging import getLogger
 from pathlib import Path
 from typing import BinaryIO, cast
@@ -111,6 +111,19 @@ _ANCHOR = 64
 _LISTING_HEADER_BYTES = 64 * 1024
 _LISTING_HEADER_PROBES = 256
 _LISTING_METADATA_BYTES = 4 * 1024 * 1024
+
+#: A read-only listing opens only rows whose file timestamps could still reach the page it returns. The margin covers
+#: the sub-microsecond rounding between a file's nanosecond timestamp and the datetime a row reports.
+_LISTING_BOUND_MARGIN_NS = 1_000_000
+_EPOCH = datetime(1970, 1, 1, tzinfo=timezone.utc)
+
+
+def _epoch_ns(value: datetime) -> int:
+    """Return an aware datetime as exact integer nanoseconds since the epoch, for comparing with file stamps."""
+    if value.tzinfo is None or value.utcoffset() is None:
+        value = value.replace(tzinfo=timezone.utc)
+    delta = value - _EPOCH
+    return (delta.days * 86_400 + delta.seconds) * 1_000_000_000 + delta.microseconds * 1000
 
 
 @dataclass(slots=True)
@@ -1263,20 +1276,116 @@ class SessionPersistenceMixin:
         return await asyncio.to_thread(self._workspace_ledger().stats, tuple(session_ids))
 
     def _listing(self, limit: int, offset: int, *, repair: bool) -> SessionListing[SessionInfo]:
-        """Read every session's row and return one page of them, newest activity first."""
+        """Return one page of session rows, newest activity first.
+
+        With ``repair=False``, only the rows whose file timestamps can still reach the page are opened; the rest are
+        left unread, so a store with many sessions does not cost one metadata read per session for a short page.
+        """
+        if not repair:
+            return self._readonly_listing(limit, offset)
         rows: list[SessionInfo] = []
-        budget = _ListingBudget(_LISTING_HEADER_PROBES)
-        ids = self.session_ids()
-        ordered = ids if repair else sorted(ids, key=self._listing_activity, reverse=True)
-        for session_id in ordered:
-            metadata = self._metadata(session_id) if repair else self._readonly_metadata(session_id, budget)
+        for session_id in self.session_ids():
+            metadata = self._metadata(session_id)
             if metadata is not None:
-                row = info_of(metadata, self.session_path(session_id))
-                if row.session_cache is not None and session_id in self._session_cache_gaps:
-                    row = replace(row, session_cache=replace(row.session_cache, from_start=False))
-                rows.append(row)
+                rows.append(self._listing_row(metadata, session_id))
         rows.sort(key=lambda info: (info.updated_at, info.session_id), reverse=True)
+        return SessionListing(rows[offset : offset + limit])
+
+    def _readonly_listing(self, limit: int, offset: int) -> SessionListing[SessionInfo]:
+        """Return one page of existing rows without opening metadata for sessions that cannot reach it.
+
+        ``info_of`` reports the later of the metadata's ``updated_at`` and the conversation's modification time.
+        The stored time was written before the metadata file was last written, so ``max(conversation mtime,
+        metadata file mtime)`` is an upper bound on a session's row time; an unindexed session's legacy row time is
+        bounded by the conversation and the old workspace log instead. Walking sessions by that bound, and reading
+        a session only while its bound can still reach the page, returns the same rows in the same order as reading
+        every row; ties still read on because the session id breaks them.
+        """
+        budget = _ListingBudget(_LISTING_HEADER_PROBES)
+        try:
+            with os.scandir(self.workspace_dir) as entries:
+                names = sorted(entry.name for entry in entries if entry.is_dir())
+        except OSError:
+            names = []
+        if not names:
+            return SessionListing([], legacy_limited=False)
+        try:
+            legacy_mtime = self.legacy_metadata_path.stat().st_mtime_ns
+        except OSError:
+            legacy_mtime = 0
+        candidates: list[tuple[int, str, bool, int | None, tuple[int, int, int, int, int] | None]] = []
+        for name in names:
+            if not SAFE_SESSION_ID.match(name) or ".." in name:
+                continue
+            path = self.session_path(name)
+            try:
+                conversation = path.stat()
+                conversation_mtime: int | None = conversation.st_mtime_ns
+                conversation_stamp: tuple[int, int, int, int, int] | None = file_stamp(conversation)
+            except OSError:
+                if not os.path.lexists(path):
+                    continue
+                conversation_mtime, conversation_stamp = None, None
+            try:
+                metadata_mtime = self._metadata_file(name).stat().st_mtime_ns
+                indexed = True
+            except OSError:
+                metadata_mtime, indexed = 0, False
+            bound = max(conversation_mtime or 0, metadata_mtime if indexed else legacy_mtime)
+            candidates.append((bound + _LISTING_BOUND_MARGIN_NS, name, indexed, conversation_mtime, conversation_stamp))
+        candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        take = offset + limit
+        rows: list[SessionInfo] = []
+        threshold: tuple[int, str] | None = None
+        consumed = len(candidates)
+        for index, (bound, session_id, _, conversation_mtime, _) in enumerate(candidates):
+            if threshold is not None and (bound, session_id) < threshold:
+                consumed = index
+                break
+            metadata = self._readonly_metadata(session_id, budget)
+            if metadata is not None:
+                rows.append(
+                    self._listing_row(metadata, session_id, conversation_mtime_ns=conversation_mtime, statted=True)
+                )
+                if len(rows) >= take:
+                    rows.sort(key=lambda info: (info.updated_at, info.session_id), reverse=True)
+                    rows = rows[:take]
+                    last = rows[-1]
+                    threshold = (_epoch_ns(last.updated_at), last.session_id)
+        # The full read would have reached the unindexed sessions left after the page was decided, consuming whatever
+        # header probes were left; say so when that would have run out, as it would have then.
+        if not budget.limited:
+            probes = 0
+            with self._cache_lock:
+                for _, session_id, indexed, _, stamp in candidates[consumed:]:
+                    if indexed:
+                        continue
+                    cached = self._listing_headers.get(session_id)
+                    if cached is None or stamp is None or cached[0] != stamp:
+                        probes += 1
+            if probes > budget.headers:
+                budget.limited = True
         return SessionListing(rows[offset : offset + limit], legacy_limited=budget.limited)
+
+    def _listing_row(
+        self,
+        metadata: SessionMetadata,
+        session_id: str,
+        *,
+        conversation_mtime_ns: int | None = None,
+        statted: bool = False,
+    ) -> SessionInfo:
+        if statted:
+            row = (
+                info_of(metadata, None)
+                if conversation_mtime_ns is None
+                else info_of(metadata, None, conversation_mtime_ns=conversation_mtime_ns)
+            )
+        else:
+            row = info_of(metadata, self.session_path(session_id))
+        if row.session_cache is not None and session_id in self._session_cache_gaps:
+            row = replace(row, session_cache=replace(row.session_cache, from_start=False))
+        return row
 
     def _listing_activity(self, session_id: str) -> int:
         try:

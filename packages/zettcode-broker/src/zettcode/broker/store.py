@@ -370,9 +370,16 @@ class Store:
         """Return every one-to-one message a session sent or received."""
         return self._page("kind = 'session' AND (from_id = ? OR to_id = ?)", (session_id, session_id), limit, before)
 
-    def recent(self, *, limit: int = 50) -> list[dict[str, Any]]:
-        """Return the newest messages of any kind, oldest first."""
-        return self._page("1", (), limit, None)
+    def recent(self, *, limit: int = 50, brief: bool = False) -> list[dict[str, Any]]:
+        """Return the newest messages of any kind, oldest first.
+
+        With ``brief``, the message body and delivery details are left out of each row: a graph of who talked to
+        whom keeps the id, time, sender, target and recipients and not the transcript it would have to serialize.
+        """
+        entries = self._page("1", (), limit, None)
+        if not brief:
+            return entries
+        return [{key: entry[key] for key in ("id", "ts", "from", "to", "recipients")} for entry in entries]
 
     def before(self, before: int, limit: int) -> list[dict[str, Any]]:
         """Return the newest ``limit`` messages with an id below ``before``, oldest first."""

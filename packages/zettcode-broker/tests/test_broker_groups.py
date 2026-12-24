@@ -302,6 +302,20 @@ async def test_the_timeline_returns_a_window_of_the_past_oldest_first(trio):
     assert graph["edges"][0]["count"] == 4 and len(graph["recent"]) == 4
 
 
+async def test_a_brief_graph_leaves_the_message_text_out_of_recent(trio):
+    hub, a, *_ = trio
+    await hub.send(a.session.key, {"to": "bravo", "text": "the whole message", "via": "user"})
+
+    full = hub.graph(window=1)
+    brief = hub.graph(window=1, brief=True)
+
+    assert full["recent"][0]["text"] == "the whole message"
+    assert brief["recent"][0] == {key: full["recent"][0][key] for key in ("id", "ts", "from", "to", "recipients")}
+    assert "text" not in brief["recent"][0] and "via" not in brief["recent"][0]
+    whole = hub.graph(brief=True)
+    assert whole["recent"][0] == brief["recent"][0]
+
+
 async def test_a_store_that_fails_loses_the_record_not_the_message(trio):
     hub, a, *_ = trio
 

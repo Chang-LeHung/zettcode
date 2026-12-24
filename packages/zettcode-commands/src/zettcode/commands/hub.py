@@ -56,6 +56,7 @@ import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from dataclasses import dataclass
+from functools import lru_cache, partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict
 
@@ -125,9 +126,13 @@ OFFLINE = "offline"
 #: What ``Enter`` can start: a daemon whose process is gone, and a stored session with no daemon.
 STARTABLE = (*GONE, OFFLINE)
 
-#: How many of the newest stored sessions are looked at. The store reads every session's file to answer however many
-#: are asked for, so the cost is the same at any limit; the limit only bounds how long the table is.
+#: How many of the newest stored sessions are shown. The read-only listing opens only rows whose file stamps can
+#: reach the page (one more is asked for, so the table can say when older sessions were left out), so the limit
+#: bounds both how long the table is and how much metadata the store opens.
 OFFLINE_LIMIT = 200
+
+#: What a stored row's CACHE detail says before the History tab has asked for its selected-branch counters.
+HISTORY_CACHE_PENDING = "Saved branch cache is read when the History tab opens"
 
 #: Cap the number of additional metadata reads per refresh, even when the machine has many old daemon records.
 SAVED_USAGE_LIMIT = 200
@@ -258,6 +263,9 @@ class HubData:
     offline_cut: bool = False
     #: Whether the read-only discovery budget skipped any unindexed transcripts.
     offline_legacy_limited: bool = False
+    #: Whether ``stored`` rows carry the selected-branch counters read for this reading. History asks for them when
+    #: its tab is first shown; a later refresh while another tab is in front keeps what was read.
+    history_cached: bool = False
     #: The reading's own clock, in seconds since the epoch: every LAST cell is an age counted from it, so the ages
     #: are those of the moment the page was read and not of the moment a row happened to be drawn.
     now: float = 0.0
@@ -349,6 +357,10 @@ class _TableView:
     room: int
     widths: tuple[int, ...]
     items: Sequence[ListItem]
+
+
+#: The nodes, links and routed size a laid-out picture belongs to.
+_PictureKey = tuple[tuple[Node, ...], tuple[Link, ...], int, int]
 
 
 #: The space between two columns of a table.
@@ -1019,6 +1031,7 @@ class HubPage(ListPage):
         on_delete: Callable[[str], None] | None = None,
         on_edit: Callable[[Daemon], None] | None = None,
         on_refresh: Callable[[], None] | None = None,
+        on_history: Callable[[], None] | None = None,
         history_workspace: str = "",
         read_history: HistoryReader | None = None,
     ) -> None:
@@ -1048,11 +1061,19 @@ class HubPage(ListPage):
         #: is what deletes. Any other key forgets it.
         self._delete_asked: tuple[str, str] | None = None
         self.on_refresh = on_refresh
+        #: Called once, when the History tab is first shown, to read the stored rows' branch counters after the first
+        #: paint instead of holding the Graph tab's opening on them.
+        self.on_history = on_history
+        #: Whether the History tab has been shown and asked for its rows' branch counters.
+        self.history_requested = False
         self._history_workspace = history_workspace
         self._read_history = read_history
         self._external_history: HistoryView | None = None
         self._picture = Picture()
-        self._picture_key: tuple[object, ...] | None = None
+        self._picture_key: _PictureKey | None = None
+        #: A layout running on a worker thread for the graph tab, with the key it was started for.
+        self._layout_task: asyncio.Task[Picture] | None = None
+        self._layout_task_key: _PictureKey | None = None
         #: The table of the tab in front: its titles are drawn over the list, its widths line them up with the cells.
         self.table = _TABLES[GRAPH](data)
         self._table_view: _TableView | None = None
@@ -1079,18 +1100,34 @@ class HubPage(ListPage):
         def tick() -> None:
             if self.closed:
                 return
-            self._hold_mark()
-            self.data = dataclasses.replace(self.data, now=time.time())
-            self._show(self.tab)
+            fresh = dataclasses.replace(self.data, now=time.time())
+            if self._tick_changed(fresh):
+                self._hold_mark()
+                self.data = fresh
+                self._show(self.tab)
+            else:
+                self.data = fresh
             self._timer = loop.call_later(1, tick)
 
         self._timer = loop.call_later(1, tick)
+
+    def _tick_changed(self, fresh: HubData) -> bool:
+        """Return whether moving the clock to ``fresh.now`` would change what the tab in front shows."""
+        if self.tab == GRAPH:
+            return False
+        whole = _TABLES[self.tab](fresh)
+        room = max(0, self.list.rect.width - self.list.MARKER_WIDTH)
+        table = whole.filtered(self.queries[self.tab], name_width=whole.name_layout(room)[0] if room else None)
+        return table.cells != self.table.cells or table.widths != self.table.widths or table.states != self.table.states
 
     def on_unmount(self) -> None:
         """Stop the page's clock when it leaves the screen."""
         timer = getattr(self, "_timer", None)
         if timer is not None:
             timer.cancel()
+        layout = getattr(self, "_layout_task", None)
+        if layout is not None and not layout.done():
+            layout.cancel()
         self.closed = True
         if self._external_history is not None:
             self._external_history.close()
@@ -1513,16 +1550,76 @@ class HubPage(ListPage):
                 return text
         return ""
 
-    def _picture_for(self, width: int, height: int) -> Picture:
-        """Return the laid-out graph for this size, laid out again only when the data or the size changed."""
+    def _picture_for(self, width: int, height: int) -> Picture | None:
+        """Return the laid-out graph for this size, or ``None`` while it is being laid out off the UI loop.
+
+        A picture already laid out for the same nodes, links and size is reused, so opening the page again or a
+        refresh that changes nothing routes nothing. A new picture is laid out on a worker thread when the page is
+        mounted on a running loop, so the first frame is drawn as a placeholder instead of waiting for the routing;
+        without a running loop (the screenshot renderer, a synchronous test) it is laid out on the spot.
+        """
         key = (self.data.nodes, self.data.links, width, height)
-        if key != self._picture_key:
-            self._picture = hub_graph.layout(self.data.nodes, self.data.links, width, height)
-            self._picture_key = key
-            if self.selected is not None and all(node.key != self.selected for node in self._picture.nodes):
-                self.selected = None
-                self.footer = self._footer()  # it says "esc deselect" only while something is selected
+        if key == self._picture_key:
+            return self._picture
+        cached = hub_graph.cached_layout(self.data.nodes, self.data.links, width, height)
+        if cached is not None:
+            self._adopt_picture(key, cached)
+            return self._picture
+        if self._defer_layout():
+            self._start_layout(key, width, height)
+            return None
+        picture = hub_graph.layout(self.data.nodes, self.data.links, width, height)
+        self._adopt_picture(key, picture)
         return self._picture
+
+    def _adopt_picture(self, key: _PictureKey, picture: Picture) -> None:
+        """Make ``picture`` the one drawn for ``key``, keeping the selection only while its node is still there."""
+        self._picture = picture
+        self._picture_key = key
+        if self.selected is not None and all(node.key != self.selected for node in picture.nodes):
+            self.selected = None
+            self.footer = self._footer()  # it says "esc deselect" only while something is selected
+
+    def _defer_layout(self) -> bool:
+        """Return whether a new picture can be laid out off the loop the page is drawn on."""
+        if self.closed or self.app is None:
+            return False
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return False
+        return True
+
+    def _start_layout(self, key: _PictureKey, width: int, height: int) -> None:
+        """Lay out ``width`` by ``height`` on a worker thread, once per pending key."""
+        if self._layout_task is not None and not self._layout_task.done() and self._layout_task_key == key:
+            return
+        if self._layout_task is not None and not self._layout_task.done():
+            self._layout_task.cancel()
+        loop = asyncio.get_running_loop()
+        nodes, links = self.data.nodes, self.data.links
+        self._layout_task_key = key
+        task = loop.create_task(asyncio.to_thread(hub_graph.layout, nodes, links, width, height))
+        self._layout_task = task
+        task.add_done_callback(partial(self._layout_done, key))
+
+    def _layout_done(self, key: _PictureKey, task: asyncio.Task[Picture]) -> None:
+        """Take the picture a worker thread laid out, or drop it when the page or its graph has moved on."""
+        if self._layout_task is task:
+            self._layout_task = None
+            self._layout_task_key = None
+        if self.closed or task.cancelled():
+            return
+        error = task.exception()
+        if error is not None:
+            self._repaint()
+            return
+        picture = task.result()
+        if (self.data.nodes, self.data.links) != (key[0], key[1]):
+            self._repaint()
+            return
+        self._adopt_picture((self.data.nodes, self.data.links, key[2], key[3]), picture)
+        self._repaint()
 
     def _forget_picture(self) -> None:
         """Drop the picture and the selection when nothing is drawn, so no key moves a node that is not there.
@@ -1556,6 +1653,7 @@ class HubPage(ListPage):
             canvas.draw_text(left, self.rect.y + 3, data.note, notice, max_width=room)
         picture = Picture()
         offset = (0, 0)
+        pending = False
         if not data.nodes:
             said = "no session has talked to another yet" if data.graph_ok else "the message graph cannot be read"
         elif height < MIN_GRAPH_HEIGHT or room < MIN_GRAPH_WIDTH:
@@ -1565,20 +1663,31 @@ class HubPage(ListPage):
             # Routing costs more the bigger the area and stops improving past a point, so a big screen is routed in
             # a bounded rectangle and that is drawn in the middle of it.
             wide, high = min(room, MAX_ROUTED_WIDTH), min(height, MAX_ROUTED_HEIGHT)
-            picture = self._picture_for(wide, high)
+            laid = self._picture_for(wide, high)
+            if laid is None:
+                pending = True
+            else:
+                picture = laid
             offset = ((room - wide) // 2, (height - high) // 2)
-        if not picture.nodes:
+        if not pending and not picture.nodes:
             self._forget_picture()
         if data.nodes:
-            line = hub_graph.summary(data.nodes, data.links, picture, self.selected, total=data.total_nodes)
+            line = hub_graph.summary(
+                data.nodes, data.links, picture, None if pending else self.selected, total=data.total_nodes
+            )
             canvas.draw_text(left, self.rect.y + 2, truncate(line, room), hint, max_width=room)
-        if said:
+        if pending:
+            if height > 0:
+                laid_out = "laying out the graph\u2026"
+                column = self.rect.x + max(2, (self.rect.width - display_width(laid_out)) // 2)
+                canvas.draw_text(column, top + height // 2, laid_out, hint, max_width=room)
+        elif said:
             if height > 0:
                 column = self.rect.x + max(2, (self.rect.width - display_width(said)) // 2)
                 canvas.draw_text(column, top + height // 2, said, hint, max_width=room)
         else:
             hub_graph.paint(canvas, theme, left + offset[0], top + offset[1], picture, self.selected)
-        if self.rect.height >= LEGEND_FROM and picture.nodes:
+        if not pending and self.rect.height >= LEGEND_FROM and picture.nodes:
             x = left
             for group in hub_graph.legend(theme):
                 wide = sum(display_width(text) for text, _ in group)
@@ -1601,6 +1710,12 @@ class HubPage(ListPage):
         """
         if (bool(data.read_at), data.read_at or data.now) < self._reading_at:
             return False
+        if not data.history_cached and self.data.history_cached:
+            data = dataclasses.replace(
+                data,
+                stored=_kept_history_cache(data.stored, self.data.stored),
+                history_cached=True,
+            )
         self._reading_at = (bool(data.read_at), data.read_at or data.now)
         self._hold_mark()
         self.data = dataclasses.replace(data, now=max(data.now, self.data.now))
@@ -1608,6 +1723,21 @@ class HubPage(ListPage):
         self._show(self.tab)
         self._repaint()
         return True
+
+    def apply_history_cache(self, history: Mapping[str, BranchCache]) -> None:
+        """Put the selected-branch counters read after the History tab was first shown on its rows."""
+        if self.closed:
+            return
+        self.data = dataclasses.replace(
+            self.data,
+            stored=_history_cache_rows(self.data.stored, history),
+            history_cached=True,
+        )
+        if self.tab == HISTORY:
+            self._hold_mark()
+            self._show(HISTORY)
+        else:
+            self._repaint()
 
     def _hold_mark(self) -> None:
         """Remember what the mark on the tab in front is on: the row's id, and its place as the fallback."""
@@ -1651,6 +1781,10 @@ class HubPage(ListPage):
         if tab != self.tab:
             self.searching = False
         self.tab = tab
+        if tab == HISTORY and not self.history_requested:
+            self.history_requested = True
+            if self.on_history is not None:
+                self.on_history()
         whole = _TABLES[tab](self.data)
         self.total = sum(1 for item in whole.items if not item.disabled)
         room = max(0, self.list.rect.width - self.list.MARKER_WIDTH)
@@ -2186,12 +2320,30 @@ class HubCommand(TuiPlugin):
             on_restart=lambda session_id: self._start(self._restart(page, client, session_id), page),
             on_delete=lambda session_id: self._start(self._delete(page, client, session_id), page),
             on_edit=lambda daemon: self._start(self._edit(page, client, daemon), page),
+            on_history=lambda: self._start(self._history(page, client), page),
             history_workspace=str(client.workspace) if getattr(client, "workspace", None) else "",
             read_history=read_history,
         )
         self._page = page
         self._start(self._follow(page, client), page)
         return CommandResult(widget=page)
+
+    async def _reading(self, page: HubPage, client: object) -> HubData:
+        """Read the page again; History's branch counters are read only while its tab is in front."""
+        data = await self._read(client)
+        if page.tab == HISTORY and page.history_requested:
+            history = await _history_caches(client, data.stored)
+            if history is not None:
+                data = dataclasses.replace(data, stored=_history_cache_rows(data.stored, history), history_cached=True)
+        return data
+
+    async def _history(self, page: HubPage, client: object) -> None:
+        """Read the History tab's selected-branch counters the first time its tab is shown."""
+        if page.closed:
+            return
+        history = await _history_caches(client, page.data.stored)
+        if not page.closed:
+            page.apply_history_cache(history or {})
 
     async def _follow(self, page: HubPage, client: object) -> None:
         """Refresh live state while open; do not clear a pending forced-stop warning."""
@@ -2201,7 +2353,7 @@ class HubCommand(TuiPlugin):
             if page.closed:
                 return
             try:
-                data = await self._read(client)
+                data = await self._reading(page, client)
             except Exception as error:  # noqa: BLE001 - a temporary read failure must not stop following
                 if not page.closed and (not page.data.note or page.data.note == failure_note):
                     failure_note = f"refresh failed: {error}"
@@ -2254,7 +2406,7 @@ class HubCommand(TuiPlugin):
         forgets which working daemons were warned, so a second ``s`` that is meant to force a stop follows the first.
         """
         self._forced.clear()
-        page.set_data(await self._read(client))
+        page.set_data(await self._reading(page, client))
 
     async def _stop(self, page: HubPage, client: object, session_id: str) -> None:
         """Stop one daemon, keeping its record, then show what that changed.
@@ -2501,12 +2653,14 @@ class HubCommand(TuiPlugin):
             self._starting.discard(session_id)
         page.note(note)
 
-    async def _read(self, client: object) -> HubData:
+    async def _read(self, client: object, *, history: bool = False) -> HubData:
         """Read the broker's roster and graph, the daemon records, running or not, and the stored
         sessions of this workspace that nothing accounts for (the History tab).
 
         The stored sessions also name a session the graph has a line to that is no longer in the roster; the Sessions
-        tab lists what is running and nothing else, and the Daemons tab records and nothing else.
+        tab lists what is running and nothing else, and the Daemons tab records and nothing else. A reading for the
+        Graph tab does not read the stored conversations' branch counters: ``history=True`` asks for those, which the
+        page does when its History tab is first shown, so opening the page does not parse the store's conversations.
         """
         from zettcode.sdk.daemons import list_daemons
 
@@ -2718,7 +2872,7 @@ class HubCommand(TuiPlugin):
             for info in listed
             if info.id not in accounted
         )
-        offline, daemons = await _with_branch_cache(client, offline, daemons, daemon_targets)
+        offline, daemons = await _with_branch_cache(client, offline, daemons, daemon_targets, history=history)
         lap("build")
         return HubData(
             peers=peers,
@@ -2734,6 +2888,7 @@ class HubCommand(TuiPlugin):
             me_id=me,
             offline_cut=cut,
             offline_legacy_limited=legacy_limited,
+            history_cached=history,
             now=now,
             read_at=read_at,
             began=clock,
@@ -2809,22 +2964,21 @@ async def _with_saved_usage(client: object, daemons: tuple[Daemon, ...]) -> tupl
     return tuple(rows)
 
 
-async def _with_branch_cache(
-    client: object,
-    offline: tuple[Daemon, ...],
-    daemons: tuple[Daemon, ...],
-    targets: Sequence[tuple[str, str]],
-) -> tuple[tuple[Daemon, ...], tuple[Daemon, ...]]:
-    history: dict[str, BranchCache] = {}
-    saved: dict[tuple[str, str], BranchCache] = {}
-    if offline or targets:
-        try:
-            history, saved = await client.sessions.saved_branch_cache(  # type: ignore[attr-defined]
-                tuple(row.session_id for row in offline), targets
-            )
-        except Exception:  # noqa: BLE001 - an optional local reading must not blank the Hub
-            pass
-    offline = tuple(
+async def _history_caches(client: object, rows: Sequence[Daemon]) -> dict[str, BranchCache] | None:
+    """Return the stored rows' selected-branch counters, or ``None`` when the optional reading fails."""
+    ids = tuple(row.session_id for row in rows)
+    if not ids:
+        return {}
+    try:
+        history, _ = await client.sessions.saved_branch_cache(ids, ())  # type: ignore[attr-defined]
+    except Exception:  # noqa: BLE001 - an optional local reading must not blank the Hub
+        return None
+    return history
+
+
+def _history_cache_rows(rows: tuple[Daemon, ...], history: Mapping[str, BranchCache]) -> tuple[Daemon, ...]:
+    """Put selected-branch counters read for the History tab on the stored rows they belong to."""
+    return tuple(
         dataclasses.replace(
             row,
             branch_cache=history.get(row.session_id),
@@ -2834,8 +2988,45 @@ async def _with_branch_cache(
                 else "No recoverable selected-branch cache counters in this refresh"
             ),
         )
-        for row in offline
+        for row in rows
     )
+
+
+def _kept_history_cache(rows: tuple[Daemon, ...], previous: tuple[Daemon, ...]) -> tuple[Daemon, ...]:
+    """Keep the stored rows' branch counters when a reading did not ask History for them again."""
+    cached = {row.session_id: row for row in previous}
+    return tuple(
+        dataclasses.replace(row, branch_cache=old.branch_cache, cache_note=old.cache_note)
+        if (old := cached.get(row.session_id)) is not None
+        else row
+        for row in rows
+    )
+
+
+async def _with_branch_cache(
+    client: object,
+    offline: tuple[Daemon, ...],
+    daemons: tuple[Daemon, ...],
+    targets: Sequence[tuple[str, str]],
+    *,
+    history: bool = True,
+) -> tuple[tuple[Daemon, ...], tuple[Daemon, ...]]:
+    stored: dict[str, BranchCache] = {}
+    saved: dict[tuple[str, str], BranchCache] = {}
+    history_ids = tuple(row.session_id for row in offline) if history else ()
+    if history_ids or targets:
+        try:
+            stored, saved = await client.sessions.saved_branch_cache(  # type: ignore[attr-defined]
+                history_ids, targets
+            )
+        except Exception:  # noqa: BLE001 - an optional local reading must not blank the Hub
+            pass
+    if history:
+        offline = _history_cache_rows(offline, stored)
+    else:
+        offline = tuple(
+            dataclasses.replace(row, branch_cache=None, cache_note=HISTORY_CACHE_PENDING) for row in offline
+        )
     daemons = tuple(
         dataclasses.replace(row, cache_note="Daemon's last reported branch snapshot")
         if row.branch_cache is not None
@@ -2876,7 +3067,7 @@ async def _recent_graph(client: object, me: str) -> tuple[dict[str, Any], set[st
     """
     size = hub_graph.WINDOW_STEP
     while True:
-        graph: dict[str, Any] = await client.traffic_graph(window=size)  # type: ignore[attr-defined]
+        graph: dict[str, Any] = await client.traffic_graph(window=size, brief=True)  # type: ignore[attr-defined]
         report = graph.get("window")
         if not isinstance(report, Mapping):
             # No word on the stretch: a broker too old to know it sent the whole history, and the picture is every
@@ -2932,8 +3123,9 @@ def _tail(text: str, width: int) -> str:
     return "\u2026" + "".join(reversed(kept))
 
 
+@lru_cache(maxsize=1024)
 def _is_in(workspace: str, here: Path) -> bool:
-    """Return whether a daemon's workspace is the reader's."""
+    """Return whether a daemon's workspace is the reader's, remembered by its pair of paths for one reading."""
     try:
         return bool(workspace) and Path(workspace).expanduser().resolve() == here
     except (OSError, RuntimeError):

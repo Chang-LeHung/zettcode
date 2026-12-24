@@ -48,6 +48,8 @@ async def test_a_group_is_made_written_to_and_read_back_over_http(tmp_path: Path
 
         graph = (await http(run.port, "GET", "/graph")).json()
         assert [g["name"] for g in graph["groups"]] == ["team"] and graph["recent"][0]["to"]["name"] == "team"
+        brief = (await http(run.port, "GET", "/graph?brief=1&window=1")).json()
+        assert brief["recent"][0]["to"]["name"] == "team" and "text" not in brief["recent"][0]
 
         window = (await http(run.port, "GET", "/timeline?since=0&until=99999999999")).json()
         assert [m["text"] for m in window["messages"]] == ["hello all"] and window["span"] is not None

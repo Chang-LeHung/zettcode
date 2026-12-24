@@ -161,6 +161,32 @@ def test_many_working_sessions_take_half_the_seats_and_leave_the_traffic_in_the_
     assert "80 messages lately" in line, "and only the messages between the boxes it holds"
 
 
+def test_a_second_layout_of_the_same_nodes_links_and_size_reuses_the_picture(monkeypatch):
+    nodes, links = crowd(10, hub="2", me="2")
+    graph.clear_layout_cache()
+    calls: list[int] = []
+    original = graph._layout
+
+    def counted(*args: object) -> object:
+        calls.append(1)
+        return original(*args)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(graph, "_layout", counted)
+    try:
+        first = graph.layout(nodes, links, 110, 32)
+        second = graph.layout(nodes, links, 110, 32)
+        assert second is first
+        assert len(calls) == 1
+        assert graph.cached_layout(nodes, links, 110, 32) is first
+        assert graph.cached_layout(nodes, links, 110, 33) is None
+
+        changed = tuple(graph.Link(link.a, link.b, link.count + 1, link.total) for link in links)
+        graph.layout(nodes, changed, 110, 32)
+        assert len(calls) == 2, "a changed link count is a different picture"
+    finally:
+        graph.clear_layout_cache()
+
+
 # (20, 5) and (40, 10) are not here: `layout` draws nothing or one box in them, and the loops below would pass over an
 # empty list. `test_a_window_too_small...` in test_hub.py and `test_two_wide_boxes_in_the_narrowest_area...` cover them.
 @pytest.mark.parametrize("size", [(76, 17), (56, 13), (110, 32), (200, 50)])

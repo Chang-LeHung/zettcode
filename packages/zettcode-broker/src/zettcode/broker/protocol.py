@@ -25,7 +25,8 @@ HTTP, for anyone who holds the token — a session, a script, a hook, ``curl``::
                        last took part in a one-to-one message, so a list that dates its rows is not dated by a slice.
                        "last" is one-to-one only: a session that has only ever spoken in a group is not in it, as it
                        was not in `edges` before. Both are what a page needs to widen its picture of the recent past
-                       and to say how much of the whole it shows)
+                       and to say how much of the whole it shows. `brief=1` leaves the message body and delivery
+                       details out of `recent`, keeping the routing fields a graph of who talked to whom needs)
     GET  /older        ?before=<message id>&limit=  ->  {"messages", "more"}   the stored messages before one
     GET  /timeline     ?since=&until=&limit=  ->  {"messages", "truncated", "span", "now"}   stored messages, to replay on
                        screen (at most MAX_WINDOW; "truncated" says the stretch held more and its start is missing)

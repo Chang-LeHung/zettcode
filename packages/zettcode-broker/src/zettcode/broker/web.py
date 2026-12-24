@@ -166,7 +166,8 @@ class Web:
                 raise Refused("invalid", "window is a count of messages") from None
             if window < 0:
                 raise Refused("invalid", "window is a count of messages")
-            return self.hub.graph(window)
+            brief = asked.query_params.get("brief") in ("1", "true")
+            return self.hub.graph(window, brief=brief)
 
         return await self._guarded(request, work)
 

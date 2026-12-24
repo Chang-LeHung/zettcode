@@ -877,6 +877,56 @@ async def test_read_only_listing_caps_legacy_header_and_metadata_reads(tmp_path:
     assert {row.title for row in await store.list_sessions()} == {None, "old title a", "old title b"}
 
 
+async def test_a_read_only_listing_opens_only_the_rows_that_can_reach_the_page(tmp_path: Path, monkeypatch):
+    store = _store(tmp_path)
+    for index in range(40):
+        session_id = f"s{index:02d}"
+        await store.append(session_id, "r", UserMessage(content="hello"))
+        _age(store, session_id, FUTURE + timedelta(days=index // 2))
+    # A copy whose conversation is older than its saved metadata: the row time is the saved one, and the metadata
+    # file's own mtime (which is when the saved time was written) is its upper bound.
+    await store.append("saved-newer", "r", UserMessage(content="hello"))
+    metadata_path = _file(store, "saved-newer")
+    saved = read_session_metadata(metadata_path, "saved-newer")
+    assert saved is not None
+    saved_when = FUTURE + timedelta(days=200)
+    assert write_session_metadata(metadata_path, saved.model_copy(update={"updated_at": saved_when}))
+    stamp = saved_when.timestamp() + 100
+    os.utime(metadata_path, (stamp, stamp))
+    _age(store, "saved-newer", LONG_AGO)
+
+    original_read = store._readonly_metadata
+    opened: list[str] = []
+
+    def spy(session_id: str, budget) -> object:
+        opened.append(session_id)
+        return original_read(session_id, budget)
+
+    monkeypatch.setattr(store, "_readonly_metadata", spy)
+    limited = await store.list_sessions(limit=5, repair=False)
+    reads = list(opened)
+
+    budget = store_module._ListingBudget(store_module._LISTING_HEADER_PROBES)
+    rows = []
+    for session_id in store.session_ids():
+        metadata = original_read(session_id, budget)
+        if metadata is not None:
+            rows.append(metadata_module.info_of(metadata, store.session_path(session_id)))
+    rows.sort(key=lambda info: (info.updated_at, info.session_id), reverse=True)
+
+    assert [(row.session_id, row.updated_at) for row in limited] == [
+        (row.session_id, row.updated_at) for row in rows[:5]
+    ], "the bounded read selects and orders the same rows as reading every metadata file"
+    assert [row.session_id for row in limited][:3] == ["saved-newer", "s39", "s38"], "saved time wins, ties by id"
+    assert len(reads) <= 6, "only the rows that could reach the page are opened"
+    assert len(reads) < len(list(store.session_ids())) // 2
+
+    opened.clear()
+    paged = await store.list_sessions(limit=5, offset=3, repair=False)
+    assert [row.session_id for row in paged] == [row.session_id for row in rows[3:8]]
+    assert len(opened) <= 10
+
+
 async def test_the_listing_runs_off_the_event_loop(tmp_path: Path, monkeypatch):
     """It reads a file per session — a fifth of a second for five thousand — and is awaited from the
     interface, so it must not hold the loop while it does."""
