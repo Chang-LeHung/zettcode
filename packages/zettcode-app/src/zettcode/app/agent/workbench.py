@@ -1404,12 +1404,12 @@ def _bot_task_daemon_ids(tasks_dir: Path) -> set[str]:
             with contextlib.suppress(OSError, ValueError):
                 raw = json.loads(ledger.read_text(encoding="utf-8"))
                 tasks = raw.get("tasks") if isinstance(raw, dict) else None
-                if isinstance(tasks, list):
-                    for item in tasks:
-                        if isinstance(item, dict):
-                            sid = item.get("daemon_session_id")
-                            if isinstance(sid, str) and sid.strip():
-                                ids.add(sid.strip())
+                items = tasks.values() if isinstance(tasks, dict) else tasks if isinstance(tasks, list) else ()
+                for item in items:
+                    if isinstance(item, dict):
+                        sid = item.get("daemon_session_id")
+                        if isinstance(sid, str) and sid.strip():
+                            ids.add(sid.strip())
     return ids
 
 

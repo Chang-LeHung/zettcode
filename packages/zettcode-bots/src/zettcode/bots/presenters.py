@@ -31,9 +31,11 @@ from zettcode.tui.render import blend, display_width, layout_rich_lines, truncat
 
 from .extension import (
     BOT_CANCEL_TASK_TOOL,
+    BOT_DELETE_TASK_TOOL,
     BOT_DISPATCH_TASK_TOOL,
     BOT_GET_TASK_TOOL,
     BOT_LIST_TASKS_TOOL,
+    BOT_UPDATE_TASK_TOOL,
 )
 
 __all__ = ["BotToolsPresenter"]
@@ -43,7 +45,9 @@ _BOT_TOOL_NAMES = frozenset(
         BOT_DISPATCH_TASK_TOOL,
         BOT_LIST_TASKS_TOOL,
         BOT_GET_TASK_TOOL,
+        BOT_UPDATE_TASK_TOOL,
         BOT_CANCEL_TASK_TOOL,
+        BOT_DELETE_TASK_TOOL,
     }
 )
 
@@ -76,8 +80,6 @@ def _status_badge(status: str, theme: Theme) -> tuple[str, str]:
     norm = status.lower()
     if norm == "running":
         return f"{icons.task_running} running", theme.accent_bright
-    if norm == "pending":
-        return f"{icons.task_pending} pending", theme.warning
     if norm == "completed":
         return f"{icons.task_completed} done", theme.addition
     if norm == "failed":
@@ -182,8 +184,12 @@ class BotToolsPresenter(Presenter[ToolEntry]):
                     rows.extend(self._dispatch_card_rows(payload, width, theme, muted))
                 elif tool_name == BOT_GET_TASK_TOOL:
                     rows.extend(self._detail_card_rows(payload, width, theme, muted, expanded=entry.expanded))
+                elif tool_name == BOT_UPDATE_TASK_TOOL:
+                    rows.extend(self._detail_card_rows(payload, width, theme, muted, expanded=entry.expanded))
                 elif tool_name == BOT_CANCEL_TASK_TOOL:
                     rows.extend(self._cancel_card_rows(payload, width, theme, muted))
+                elif tool_name == BOT_DELETE_TASK_TOOL:
+                    rows.extend(self._delete_card_rows(payload, width, theme, muted))
             elif entry.text:
                 rows.extend(self._fallback_rows(entry.text, width, theme, muted))
 
@@ -201,43 +207,6 @@ class BotToolsPresenter(Presenter[ToolEntry]):
         extras: list[Span] = []
         if tool_name == BOT_LIST_TASKS_TOOL:
             bot_id = str(payload.get("bot_id", "")) if isinstance(payload, dict) else ""
-            counts = (
-                payload.get("counts") if isinstance(payload, dict) and isinstance(payload.get("counts"), dict) else None
-            )
-            if counts is not None and not is_failed:
-                icons = current_icons()
-                run_n = int(counts.get("running", 0))
-                pend_n = int(counts.get("pending", 0))
-                done_n = int(counts.get("completed", 0))
-                fail_n = int(counts.get("failed", 0))
-                cancel_n = int(counts.get("cancelled", 0))
-                extras.append(Span("  ", Style()))
-                extras.append(
-                    Span(
-                        f"{icons.task_running}{run_n}",
-                        Style(foreground=theme.accent_bright if run_n else theme.muted, bold=run_n > 0),
-                    )
-                )
-                extras.append(Span(" ", Style()))
-                extras.append(
-                    Span(
-                        f"{icons.task_pending}{pend_n}",
-                        Style(foreground=theme.warning if pend_n else theme.muted, bold=pend_n > 0),
-                    )
-                )
-                extras.append(Span(" ", Style()))
-                extras.append(
-                    Span(
-                        f"{icons.task_completed}{done_n}",
-                        Style(foreground=theme.addition if done_n else theme.muted, bold=done_n > 0),
-                    )
-                )
-                if fail_n:
-                    extras.append(Span(" ", Style()))
-                    extras.append(Span(f"{icons.task_failed}{fail_n}", Style(foreground=theme.error, bold=True)))
-                if cancel_n:
-                    extras.append(Span(" ", Style()))
-                    extras.append(Span(f"{icons.task_cancelled}{cancel_n}", Style(foreground=theme.muted, bold=False)))
             return "Bot Tasks", bot_id, extras
 
         if tool_name == BOT_DISPATCH_TASK_TOOL:
@@ -292,6 +261,30 @@ class BotToolsPresenter(Presenter[ToolEntry]):
                 )
             return "Cancel Task", subject, extras
 
+        if tool_name == BOT_UPDATE_TASK_TOOL:
+            tid = str(payload.get("task_id", "")) if isinstance(payload, dict) else ""
+            title = str(payload.get("title", "")) if isinstance(payload, dict) else ""
+            status = str(payload.get("status", "")) if isinstance(payload, dict) else ""
+            subject = f"{tid} · {title}" if tid and title else (tid or title)
+            if status and not is_failed:
+                badge_txt, badge_fg = _status_badge(status, theme)
+                extras.extend(
+                    [
+                        Span("  ", Style()),
+                        Span(
+                            f" {badge_txt} ",
+                            Style(foreground=badge_fg, background=blend(theme.surface_alt, badge_fg, 0.20), bold=True),
+                        ),
+                    ]
+                )
+            return "Update Task", subject, extras
+
+        if tool_name == BOT_DELETE_TASK_TOOL:
+            tid = str(payload.get("task_id", "")) if isinstance(payload, dict) else ""
+            title = str(payload.get("title", "")) if isinstance(payload, dict) else ""
+            subject = f"{tid} · {title}" if tid and title else (tid or title)
+            return "Delete Task", subject, extras
+
         return entry.title, "", extras
 
     @staticmethod
@@ -317,7 +310,7 @@ class BotToolsPresenter(Presenter[ToolEntry]):
         tasks = [item for item in raw_tasks if isinstance(item, dict)] if isinstance(raw_tasks, list) else []
         if not tasks:
             return [
-                TextLine((Span(_tree_lead(0, 1), muted), Span("No tasks in queue.", Style(foreground=theme.muted))))
+                TextLine((Span(_tree_lead(0, 1), muted), Span("No tasks recorded.", Style(foreground=theme.muted))))
             ]
 
         limit = _EXPANDED_TABLE_ROWS if expanded else _PREVIEW_TABLE_ROWS
@@ -327,12 +320,10 @@ class BotToolsPresenter(Presenter[ToolEntry]):
         avail = max(32, width - CONTENT_INDENT * 2 - 2)
         id_w = min(10, max(6, max(display_width(str(t.get("task_id", ""))) for t in shown)))
         status_w = 10
-        show_deps = avail >= 66
         show_branch = avail >= 52
-        deps_w = 10 if show_deps else 0
         branch_w = 12 if show_branch else 0
-        gaps = 2 * (2 + int(show_branch) + int(show_deps))
-        title_w = max(10, avail - id_w - status_w - branch_w - deps_w - gaps)
+        gaps = 2 * (2 + int(show_branch))
+        title_w = max(10, avail - id_w - status_w - branch_w - gaps)
 
         hdr_style = Style(foreground=theme.subtle, bold=True)
         rule_style = Style(foreground=theme.border)
@@ -350,9 +341,6 @@ class BotToolsPresenter(Presenter[ToolEntry]):
         if show_branch:
             header_spans.extend([sep, Span(_pad_cell("BRANCH", branch_w), hdr_style)])
             rule_parts.append("─" * branch_w)
-        if show_deps:
-            header_spans.extend([sep, Span(_pad_cell("DEPS", deps_w), hdr_style)])
-            rule_parts.append("─" * deps_w)
 
         lines: list[TextLine] = [
             TextLine(tuple(header_spans)),
@@ -367,8 +355,6 @@ class BotToolsPresenter(Presenter[ToolEntry]):
             title = str(task.get("title", ""))
             branch_raw = str(task.get("branch") or "")
             branch = branch_raw.rsplit("/", 1)[-1] if branch_raw else "-"
-            deps_list = task.get("depends_on")
-            deps = ",".join(str(d) for d in deps_list) if isinstance(deps_list, list) and deps_list else "-"
             badge_txt, badge_fg = _status_badge(status, theme)
             is_last = idx == len(shown) - 1 and omitted == 0
             lead = (" " * CONTENT_INDENT) + ("└ " if is_last else "│ ")
@@ -398,13 +384,6 @@ class BotToolsPresenter(Presenter[ToolEntry]):
                         ),
                     ]
                 )
-            if show_deps:
-                row_spans.extend(
-                    [
-                        sep,
-                        Span(_pad_cell(deps, deps_w), Style(foreground=theme.warning if deps != "-" else theme.muted)),
-                    ]
-                )
             lines.append(TextLine(tuple(row_spans)))
 
         if omitted:
@@ -423,7 +402,6 @@ class BotToolsPresenter(Presenter[ToolEntry]):
         branch = str(payload.get("branch") or "")
         daemon = str(payload.get("daemon_session_id") or "")
         wt = str(payload.get("worktree_path") or "")
-        deps = payload.get("depends_on")
         meta_bits: list[str] = []
         if tid:
             meta_bits.append(f"id: {tid}")
@@ -433,12 +411,22 @@ class BotToolsPresenter(Presenter[ToolEntry]):
             meta_bits.append(f"worker: {daemon}")
         if meta_bits:
             items.append(("Task", "  ·  ".join(meta_bits), theme.tools.subagent))
-        if isinstance(deps, list) and deps:
-            items.append(("Depends", ", ".join(str(d) for d in deps), theme.warning))
+        model_bits = " · ".join(part for part in (payload.get("model"), payload.get("effort")) if part)
+        if model_bits:
+            items.append(("Model", model_bits, theme.tools.subagent))
         if wt:
             items.append(("Worktree", wt, theme.tools.read))
         if payload.get("error"):
             items.append(("Error", str(payload["error"]), theme.error))
+        return BotToolsPresenter._card_rows(items, room, theme, muted)
+
+    @staticmethod
+    def _card_rows(
+        items: list[tuple[str, str, str]],
+        room: int,
+        theme: Theme,
+        muted: Style,
+    ) -> list[TextLine]:
         lines: list[TextLine] = []
         for idx, (label, val, fg) in enumerate(items):
             lead = _tree_lead(idx, len(items))
@@ -470,24 +458,39 @@ class BotToolsPresenter(Presenter[ToolEntry]):
             meta_bits.append(f"branch: {payload['branch']}")
         if payload.get("daemon_session_id"):
             meta_bits.append(f"worker: {payload['daemon_session_id']}")
+        model_bits = " · ".join(part for part in (payload.get("model"), payload.get("effort")) if part)
+        if model_bits:
+            meta_bits.append(f"model: {model_bits}")
         if meta_bits:
             rows_spec.append(("Meta", "  ·  ".join(meta_bits), theme.tools.subagent))
         if payload.get("worktree_path"):
             rows_spec.append(("Worktree", str(payload["worktree_path"]), theme.tools.read))
-        deps = payload.get("depends_on")
-        if isinstance(deps, list) and deps:
-            rows_spec.append(("Depends", ", ".join(str(d) for d in deps), theme.warning))
-        if payload.get("summary"):
-            for i, line in enumerate(wrap_words(str(payload["summary"]), max(16, room - 10))[: (8 if expanded else 3)]):
-                rows_spec.append(("Summary" if i == 0 else "       ", line, theme.text))
+        daemon_bits: list[str] = []
+        if payload.get("daemon_status"):
+            daemon_bits.append(str(payload["daemon_status"]))
+        if payload.get("daemon_pid"):
+            daemon_bits.append(f"pid {payload['daemon_pid']}")
+        if payload.get("context_tokens") is not None or payload.get("context_window") is not None:
+            daemon_bits.append(f"{payload.get('context_tokens', '?')}/{payload.get('context_window', '?')} ctx")
+        if payload.get("requests") is not None:
+            daemon_bits.append(f"{payload['requests']} calls")
+        if daemon_bits:
+            rows_spec.append(("Daemon", "  ·  ".join(daemon_bits), theme.accent_bright))
+        note = str(payload.get("note") or "").strip()
+        if note:
+            for i, line in enumerate(wrap_words(note, max(16, room - 8))[: (6 if expanded else 2)]):
+                rows_spec.append(("Note" if i == 0 else "     ", line, theme.text))
+        prompt = str(payload.get("prompt") or "").strip()
+        if prompt:
+            for i, line in enumerate(wrap_words(prompt, max(16, room - 10))[: (8 if expanded else 2)]):
+                rows_spec.append(("Prompt" if i == 0 else "       ", line, theme.subtle))
+        reply = str(payload.get("last_reply") or "").strip()
+        if reply:
+            for i, line in enumerate(wrap_words(reply, max(16, room - 10))[: (8 if expanded else 3)]):
+                rows_spec.append(("Reply" if i == 0 else "      ", line, theme.text))
         if payload.get("error"):
             for i, line in enumerate(wrap_words(str(payload["error"]), max(16, room - 8))[: (6 if expanded else 2)]):
                 rows_spec.append(("Error" if i == 0 else "     ", line, theme.error))
-        if expanded and payload.get("output_excerpt"):
-            excerpt = str(payload["output_excerpt"]).strip()
-            if excerpt != str(payload.get("summary") or "").strip():
-                for i, line in enumerate(excerpt.splitlines()[:10]):
-                    rows_spec.append(("Output" if i == 0 else "      ", line, theme.subtle))
         lines: list[TextLine] = []
         for idx, (label, val, fg) in enumerate(rows_spec):
             lead = _tree_lead(idx, len(rows_spec))
@@ -507,38 +510,25 @@ class BotToolsPresenter(Presenter[ToolEntry]):
     def _cancel_card_rows(payload: dict[str, Any], width: int, theme: Theme, muted: Style) -> list[TextLine]:
         room = max(20, width - CONTENT_INDENT * 2 - 2)
         status = str(payload.get("status") or "cancelled")
-        if status != "cancelled":
-            detail = str(payload.get("summary") or payload.get("error") or f"Already finished ({status})")
-            return [
-                TextLine(
-                    (
-                        Span(_tree_lead(0, 1), muted),
-                        Span("Status: ", Style(foreground=theme.subtle)),
-                        Span(
-                            truncate(f"Already {status} — {detail}", max(8, room - 8), ellipsis=ELLIPSIS),
-                            Style(foreground=theme.subtle),
-                        ),
-                    )
-                )
-            ]
-        reason = str(payload.get("error") or "Cancelled")
-        warning = str(payload.get("warning") or payload.get("worktree_error") or "").strip()
-        items: list[tuple[str, str, str]] = [("Reason: ", reason, theme.warning)]
-        if warning:
-            items.append(("Warning: ", warning, theme.error))
-        return [
-            TextLine(
-                (
-                    Span(_tree_lead(i, len(items)), muted),
-                    Span(lbl, Style(foreground=theme.subtle)),
-                    Span(
-                        truncate(val, max(8, room - display_width(lbl)), ellipsis=ELLIPSIS),
-                        Style(foreground=fg),
-                    ),
-                )
-            )
-            for i, (lbl, val, fg) in enumerate(items)
+        items: list[tuple[str, str, str]] = [
+            ("Status", status, theme.addition if status == "cancelled" else theme.warning)
         ]
+        note = str(payload.get("note") or "").strip()
+        if note:
+            items.append(("Note", note, theme.text))
+        return BotToolsPresenter._card_rows(items, room, theme, muted)
+
+    @staticmethod
+    def _delete_card_rows(payload: dict[str, Any], width: int, theme: Theme, muted: Style) -> list[TextLine]:
+        room = max(20, width - CONTENT_INDENT * 2 - 2)
+        tid = str(payload.get("task_id", ""))
+        title = str(payload.get("title", ""))
+        subject = f"{tid} · {title}" if tid and title else (tid or title)
+        items: list[tuple[str, str, str]] = [("Deleted", subject or "task", theme.addition)]
+        branch = str(payload.get("branch") or "")
+        if branch:
+            items.append(("Branch", branch, theme.tools.subagent))
+        return BotToolsPresenter._card_rows(items, room, theme, muted)
 
     @staticmethod
     def _fallback_rows(text: str, width: int, theme: Theme, muted: Style) -> list[TextLine]:

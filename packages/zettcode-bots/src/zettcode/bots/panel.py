@@ -1,23 +1,20 @@
-"""Interactive right-sidebar ``BotTasksPanel`` showing Running / Pending / Completed worktree tasks."""
+"""Interactive right-sidebar ``BotTasksPanel`` showing a Bot's stored worktree tasks and live worker details."""
 
 from __future__ import annotations
 
 import asyncio
+import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
 from zettcode.plugin_api.right_panel import RightPanelContext, RightPanelProvider
-from zettcode.sdk.bot_runner import (
-    BotCoordinator,
-    TaskCancelWorktreeError,
-    WorkerTranscript,
-    read_worker_transcript,
-)
-from zettcode.sdk.bot_tasks import BotTask, BotTaskCounts
+from zettcode.sdk.bot_runner import BotCoordinator, WorkerTranscript, read_worker_transcript
+from zettcode.sdk.bot_tasks import BotTask
 from zettcode.sdk.bots import BotRecord
 from zettcode.sdk.errors import ZettCodeError
+from zettcode.sdk.types import DaemonInfo
 from zettcode.session_mode import MODE_BOT
 from zettcode.tui import (
     ELLIPSIS,
@@ -36,9 +33,10 @@ from zettcode.tui import (
     Widget,
     event_key,
 )
-from zettcode.tui.render import blend, display_width, truncate
+from zettcode.tui.render import blend, display_width, truncate, wrap_words
 
 from .runtime import get_bot_coordinator
+from .task_info import find_daemon, latest_assistant_reply
 
 __all__ = [
     "BotTaskDetailWidget",
@@ -62,13 +60,21 @@ def _permission_color(theme: Theme, permission: str) -> str:
 def _status_color(theme: Theme, status: str) -> str:
     if status == "running":
         return theme.accent_bright
-    if status == "pending":
-        return theme.warning
     if status == "completed":
         return theme.addition
     if status == "failed":
         return theme.error
     return theme.muted
+
+
+def _status_tone(status: str) -> str:
+    if status == "running":
+        return "accent"
+    if status == "completed":
+        return "addition"
+    if status == "failed":
+        return "error"
+    return "muted"
 
 
 def _compact_shortcut_key(key: str) -> str:
@@ -153,15 +159,26 @@ def _paint_key_hints(
     canvas.draw_spans(x, y, tuple(spans), max_width=max(1, width - 1 if width >= 4 else width))
 
 
-_SectionId = Literal["running", "pending", "completed", "failed", "cancelled"]
+_SectionId = Literal["running", "completed", "failed", "cancelled"]
+_SECTION_ORDER: tuple[_SectionId, ...] = ("running", "completed", "failed", "cancelled")
+_SECTION_TITLES: dict[_SectionId, str] = {
+    "running": "RUNNING",
+    "completed": "COMPLETED",
+    "failed": "FAILED",
+    "cancelled": "CANCELLED",
+}
 
 
 @dataclass(frozen=True, slots=True)
 class _TaskRow:
     kind: Literal["section", "task", "empty"]
-    label: str
+    label: str = ""
     section: _SectionId | None = None
     task: BotTask | None = None
+
+    @property
+    def height(self) -> int:
+        return 2 if self.kind == "task" else 1
 
 
 @dataclass(frozen=True, slots=True)
@@ -172,12 +189,21 @@ class _DetailLine:
     tone: str = "text"
 
 
+@dataclass(frozen=True, slots=True)
+class _RenderLine:
+    kind: Literal["blank", "kv", "heading", "body"]
+    label: str = ""
+    text: str = ""
+    tone: str = "text"
+    bold: bool = False
+
+
 DetailTab = Literal["overview", "log"]
 _DETAIL_TABS: tuple[DetailTab, ...] = ("overview", "log")
 
 
 class BotTaskDetailWidget(Widget):
-    """Scrollable task inspector showing Overview and Daemon Log."""
+    """Scrollable task inspector showing Overview (record, live daemon, prompt, last reply) and Daemon Log."""
 
     def __init__(
         self,
@@ -185,9 +211,11 @@ class BotTaskDetailWidget(Widget):
         *,
         on_close: Callable[[], None],
         on_cancel_task: Callable[[BotTask], None] | None = None,
+        on_delete_task: Callable[[BotTask], None] | None = None,
         on_open_worker: Callable[[BotTask], None] | None = None,
         initial_tab: DetailTab = "overview",
         transcript_loader: Callable[[BotTask], WorkerTranscript] | None = None,
+        daemon_loader: Callable[[BotTask], DaemonInfo | None] | None = None,
         task_reloader: Callable[[], BotTask | None] | None = None,
         store_root: Path | None = None,
     ) -> None:
@@ -195,24 +223,27 @@ class BotTaskDetailWidget(Widget):
         self._task = task
         self._on_close = on_close
         self._on_cancel_task = on_cancel_task
+        self._on_delete_task = on_delete_task
         self._on_open_worker = on_open_worker
         self._tab: DetailTab = initial_tab if initial_tab in _DETAIL_TABS else "overview"
         self._store_root = store_root
         self._transcript_loader = transcript_loader or (
             lambda item: read_worker_transcript(item, store_root=self._store_root)
         )
+        self._daemon_loader = daemon_loader or (lambda item: find_daemon(item.daemon_session_id))
         self._task_reloader = task_reloader
         self._transcript: WorkerTranscript | None = None
+        self._daemon: DaemonInfo | None = None
         self._loading = False
         self._load_error: str | None = None
         self._load_gen = 0
         self._load_task: asyncio.Task[None] | None = None
         self._scroll = 0
+        self._confirm_delete = False
         self._tab_hitboxes: list[tuple[int, int, int, DetailTab]] = []
         self._overview_lines = self._build_overview_lines(task)
         self._log_lines: list[_DetailLine] = []
-        if self._tab == "log":
-            self._ensure_transcript_loaded()
+        self._ensure_transcript_loaded()
 
     @property
     def focusable(self) -> bool:
@@ -222,25 +253,47 @@ class BotTaskDetailWidget(Widget):
     def active_tab(self) -> DetailTab:
         return self._tab
 
-    def _apply_transcript(self, task: BotTask, transcript: WorkerTranscript) -> None:
+    @staticmethod
+    def _format_timestamp(value: float) -> str:
+        if value <= 0:
+            return "—"
+        return time.strftime("%Y-%m-%d %H:%M", time.localtime(value))
+
+    def _apply_transcript(self, task: BotTask, transcript: WorkerTranscript, daemon: DaemonInfo | None) -> None:
         self._task = task
         self._transcript = transcript
+        self._daemon = daemon
         self._loading = False
         self._load_error = None
-        self._overview_lines = self._build_overview_lines(task, daemon_status=transcript.daemon_status)
+        self._rebuild_overview()
         self._log_lines = self._build_log_lines(task, transcript)
 
-    def _load_transcript_sync(self, *, reload_task: bool = False) -> tuple[BotTask, WorkerTranscript]:
+    def _rebuild_overview(self) -> None:
+        self._overview_lines = self._build_overview_lines(
+            self._task,
+            daemon=self._daemon,
+            transcript=self._transcript,
+            loading=self._loading,
+            load_error=self._load_error,
+        )
+
+    def _load_transcript_sync(
+        self, *, reload_task: bool = False
+    ) -> tuple[BotTask, WorkerTranscript, DaemonInfo | None]:
         task = self._task
         if reload_task and self._task_reloader is not None:
             latest = self._task_reloader()
             if latest is not None:
                 task = latest
         transcript = self._transcript_loader(task)
-        return task, transcript
+        try:
+            daemon = self._daemon_loader(task)
+        except Exception:  # noqa: BLE001 - live daemon state is optional; the stored record still renders
+            daemon = None
+        return task, transcript, daemon
 
     def _ensure_transcript_loaded(self, *, reload_task: bool = False) -> None:
-        """Load worker transcript off the event loop when running asynchronously, or synchronously in sync tests."""
+        """Load the worker transcript off the event loop when running asynchronously, or synchronously in sync tests."""
         if reload_task:
             self._load_error = None
         elif self._load_error is not None:
@@ -249,34 +302,39 @@ class BotTaskDetailWidget(Widget):
             loop = asyncio.get_running_loop()
         except RuntimeError:
             try:
-                task, transcript = self._load_transcript_sync(reload_task=reload_task)
+                task, transcript, daemon = self._load_transcript_sync(reload_task=reload_task)
             except Exception as error:  # noqa: BLE001 - record load failure instead of retrying on every render
                 self._loading = False
                 self._load_error = str(error) or type(error).__name__
+                self._rebuild_overview()
+                self._log_lines = []
                 return
-            self._apply_transcript(task, transcript)
+            self._apply_transcript(task, transcript, daemon)
             return
         if self._loading and not reload_task:
             return
         if self._load_task is not None and not self._load_task.done():
             self._load_task.cancel()
         self._loading = True
+        self._rebuild_overview()
         self._load_gen += 1
         gen = self._load_gen
 
         async def _run() -> None:
             try:
-                task, transcript = await asyncio.to_thread(self._load_transcript_sync, reload_task=reload_task)
+                task, transcript, daemon = await asyncio.to_thread(self._load_transcript_sync, reload_task=reload_task)
             except asyncio.CancelledError:
                 return
             except Exception as error:  # noqa: BLE001 - stop automatic retries; user can press r to retry
                 if gen == self._load_gen:
                     self._loading = False
                     self._load_error = str(error) or type(error).__name__
+                    self._rebuild_overview()
+                    self._log_lines = []
                     self.invalidate()
                 return
             if gen == self._load_gen:
-                self._apply_transcript(task, transcript)
+                self._apply_transcript(task, transcript, daemon)
                 self.invalidate()
 
         self._load_task = loop.create_task(_run())
@@ -291,11 +349,8 @@ class BotTaskDetailWidget(Widget):
     def on_unmount(self) -> None:
         self._cancel_load()
 
-    def _load_transcript(self) -> None:
-        task, transcript = self._load_transcript_sync(reload_task=False)
-        self._apply_transcript(task, transcript)
-
     def _refresh(self) -> None:
+        self._confirm_delete = False
         self._ensure_transcript_loaded(reload_task=True)
         self.invalidate()
 
@@ -307,9 +362,9 @@ class BotTaskDetailWidget(Widget):
             self._ensure_transcript_loaded()
         self.invalidate()
 
-    def _active_lines(self) -> list[_DetailLine]:
+    def _semantic_lines(self) -> list[_DetailLine]:
         if self._tab == "log":
-            if self._load_error is not None:
+            if self._load_error is not None and self._transcript is None:
                 return [
                     _DetailLine(
                         "body",
@@ -318,69 +373,96 @@ class BotTaskDetailWidget(Widget):
                     )
                 ]
             if self._transcript is None:
-                self._ensure_transcript_loaded()
-                if self._load_error is not None:
-                    return [
-                        _DetailLine(
-                            "body",
-                            value=f"Could not load daemon log: {self._load_error}. Press r to retry.",
-                            tone="error",
-                        )
-                    ]
-                if self._transcript is None:
-                    return [_DetailLine("body", value="Loading daemon log…", tone="muted")]
+                return [_DetailLine("body", value="Loading daemon log…", tone="muted")]
             return self._log_lines
         return self._overview_lines
 
     @staticmethod
-    def _build_overview_lines(task: BotTask, *, daemon_status: str | None = None) -> list[_DetailLine]:
+    def _build_overview_lines(
+        task: BotTask,
+        *,
+        daemon: DaemonInfo | None = None,
+        transcript: WorkerTranscript | None = None,
+        loading: bool = False,
+        load_error: str | None = None,
+    ) -> list[_DetailLine]:
         """Build structured semantic display lines for the Overview tab."""
         lines: list[_DetailLine] = [
             _DetailLine("kv", "Title", task.title, "text"),
-            _DetailLine("kv", "Bot", task.bot_id, "subagent"),
+            _DetailLine("kv", "Status", task.status, _status_tone(task.status)),
         ]
+        if task.note.strip():
+            lines.append(_DetailLine("blank"))
+            lines.append(_DetailLine("heading", "Note", tone="warning"))
+            for raw in task.note.strip().splitlines() or ("",):
+                lines.append(_DetailLine("body", value=raw, tone="text"))
+        model_bits = " · ".join(part for part in (task.model, task.effort) if part)
+        lines.append(_DetailLine("kv", "Model", model_bits or "(default)", "subagent" if model_bits else "muted"))
         if task.branch:
             lines.append(_DetailLine("kv", "Branch", task.branch, "subagent"))
         if task.worktree_path is not None:
             lines.append(_DetailLine("kv", "Worktree", str(task.worktree_path), "read"))
         if task.daemon_session_id:
-            suffix = f" ({daemon_status})" if daemon_status else ""
-            lines.append(_DetailLine("kv", "Daemon", f"{task.daemon_session_id}{suffix}", "message"))
-        if task.depends_on:
-            lines.append(_DetailLine("kv", "Depends on", ", ".join(task.depends_on), "warning"))
-        if task.review_status is not None or task.status == "completed":
-            review = task.review_status or "pending"
-            if review == "accepted":
-                review_tone = "addition"
-            elif review == "needs_changes":
-                review_tone = "error"
-            else:
-                review_tone = "warning"
-            lines.append(_DetailLine("kv", "Review", review, review_tone))
-        if task.review_note:
-            lines.append(_DetailLine("blank"))
-            lines.append(_DetailLine("heading", "Review Note", tone="warning"))
-            for line in task.review_note.splitlines():
-                lines.append(_DetailLine("body", value=line, tone="text"))
+            lines.append(_DetailLine("kv", "Daemon", task.daemon_session_id, "message"))
+            fallback_status = transcript.daemon_status if transcript is not None else None
+            lines.extend(BotTaskDetailWidget._daemon_lines(daemon, fallback_status))
+        lines.append(_DetailLine("kv", "Created", BotTaskDetailWidget._format_timestamp(task.created_at), "subtle"))
+        lines.append(_DetailLine("kv", "Updated", BotTaskDetailWidget._format_timestamp(task.updated_at), "subtle"))
         lines.append(_DetailLine("blank"))
         lines.append(_DetailLine("heading", "Prompt", tone="accent"))
-        for line in task.prompt.splitlines() or ("(empty)",):
-            lines.append(_DetailLine("body", value=line, tone="text"))
-        if task.summary:
-            lines.append(_DetailLine("blank"))
-            lines.append(_DetailLine("heading", "Summary", tone="addition"))
-            for line in task.summary.splitlines():
-                lines.append(_DetailLine("body", value=line, tone="text"))
-        if task.error:
-            lines.append(_DetailLine("blank"))
-            lines.append(_DetailLine("heading", "Error / Reason", tone="error"))
-            for line in task.error.splitlines():
-                lines.append(_DetailLine("body", value=line, tone="error"))
-        if task.output_excerpt and task.output_excerpt.strip() != task.summary.strip():
-            lines.append(_DetailLine("blank"))
-            lines.append(_DetailLine("heading", "Daemon Output", tone="search"))
-            for line in task.output_excerpt.splitlines():
-                lines.append(_DetailLine("body", value=line, tone="subtle"))
+        for raw in task.prompt.splitlines() or ("",):
+            lines.append(_DetailLine("body", value=raw, tone="text"))
+        lines.append(_DetailLine("blank"))
+        lines.append(_DetailLine("heading", "Last reply", tone="addition"))
+        if loading and transcript is None:
+            lines.append(_DetailLine("body", value="Loading worker reply…", tone="muted"))
+        elif load_error is not None and transcript is None:
+            lines.append(
+                _DetailLine(
+                    "body",
+                    value=f"Could not load worker transcript: {load_error}. Press r to retry.",
+                    tone="error",
+                )
+            )
+        else:
+            reply = latest_assistant_reply(transcript)
+            if reply:
+                for raw in reply.splitlines() or ("",):
+                    lines.append(_DetailLine("body", value=raw, tone="text"))
+            else:
+                lines.append(_DetailLine("body", value="No reply yet.", tone="muted"))
+        return lines
+
+    @staticmethod
+    def _daemon_lines(daemon: DaemonInfo | None, fallback_status: str | None) -> list[_DetailLine]:
+        lines: list[_DetailLine] = []
+        if daemon is None:
+            status = fallback_status or "not running"
+            lines.append(_DetailLine("kv", "Worker", status, _status_tone(status)))
+            return lines
+        state_bits = [daemon.status]
+        if daemon.pid:
+            state_bits.append(f"pid {daemon.pid}")
+        if daemon.model:
+            state_bits.append(daemon.model)
+        if daemon.effort:
+            state_bits.append(daemon.effort)
+        lines.append(_DetailLine("kv", "Worker", " · ".join(state_bits), _status_tone(daemon.status)))
+        usage: list[str] = []
+        if daemon.context_tokens is not None or daemon.context_window is not None:
+            context_tokens = daemon.context_tokens if daemon.context_tokens is not None else "?"
+            context_window = daemon.context_window if daemon.context_window is not None else "?"
+            usage.append(f"{context_tokens}/{context_window} ctx")
+        if daemon.input_tokens is not None:
+            usage.append(f"{daemon.input_tokens} in")
+        if daemon.output_tokens is not None:
+            usage.append(f"{daemon.output_tokens} out")
+        if daemon.output_rate is not None:
+            usage.append(f"{daemon.output_rate:.1f} tok/s")
+        if daemon.requests is not None:
+            usage.append(f"{daemon.requests} calls")
+        if usage:
+            lines.append(_DetailLine("kv", "Usage", " · ".join(usage), "subtle"))
         return lines
 
     @staticmethod
@@ -388,7 +470,7 @@ class BotTaskDetailWidget(Widget):
         """Format live daemon stderr/stdout log tail for the Daemon Log tab."""
         lines: list[_DetailLine] = []
         if task.daemon_session_id:
-            status_text = transcript.daemon_status or ("exited" if task.is_terminal else "starting")
+            status_text = transcript.daemon_status or "not running"
             lines.append(_DetailLine("kv", "Daemon", f"{task.daemon_session_id}  [{status_text}]", "message"))
             lines.append(_DetailLine("blank"))
         if not transcript.log_tail.strip():
@@ -405,10 +487,61 @@ class BotTaskDetailWidget(Widget):
             lines.append(_DetailLine("body", value=raw, tone=tone))
         return lines
 
+    @staticmethod
+    def _layout_lines(lines: Sequence[_DetailLine], inner_w: int) -> list[_RenderLine]:
+        rendered: list[_RenderLine] = []
+        body_w = max(1, inner_w - 2)
+        for entry in lines:
+            if entry.kind == "blank":
+                rendered.append(_RenderLine("blank"))
+                continue
+            if entry.kind == "heading":
+                label = truncate(entry.label, max(1, inner_w - 2), ellipsis=ELLIPSIS)
+                rendered.append(_RenderLine("heading", label=label, tone=entry.tone, bold=True))
+                continue
+            if entry.kind == "kv":
+                label_text = f"{entry.label}: "
+                label_w = display_width(label_text)
+                budget = inner_w - label_w
+                value = entry.value if entry.value else "—"
+                if budget < 8:
+                    rendered.append(_RenderLine("kv", label=label_text, tone=entry.tone, bold=entry.label == "Title"))
+                    for piece in wrap_words(value, body_w):
+                        rendered.append(_RenderLine("body", text=piece, tone=entry.tone))
+                    continue
+                for index, piece in enumerate(wrap_words(value, budget)):
+                    if index == 0:
+                        rendered.append(
+                            _RenderLine(
+                                "kv",
+                                label=label_text,
+                                text=piece,
+                                tone=entry.tone,
+                                bold=entry.label == "Title",
+                            )
+                        )
+                    else:
+                        rendered.append(_RenderLine("kv", label=" " * label_w, text=piece, tone=entry.tone))
+                continue
+            for raw in entry.value.splitlines() or [""]:
+                if not raw.strip():
+                    rendered.append(_RenderLine("blank"))
+                    continue
+                for piece in wrap_words(raw, body_w):
+                    rendered.append(_RenderLine("body", text=piece, tone=entry.tone))
+        return rendered
+
+    def _rendered_lines(self, inner_w: int) -> list[_RenderLine]:
+        return self._layout_lines(self._semantic_lines(), inner_w)
+
+    def _inner_width(self) -> int:
+        width = self.rect.width if not self.rect.empty else 70
+        return max(1, width - 2)
+
     def measure(self, constraints: Constraints) -> Size:
         w = min(constraints.max_width or 88, 92)
-        active = self._active_lines()
-        h = min(constraints.max_height or 26, max(14, len(active) + 5))
+        rendered = self._rendered_lines(max(1, max(44, w) - 2))
+        h = min(constraints.max_height or 26, max(14, len(rendered) + 5))
         return constraints.constrain(Size(max(44, w), max(11, h)))
 
     def render(self, canvas: Canvas) -> None:
@@ -458,8 +591,10 @@ class BotTaskDetailWidget(Widget):
                 tx += pw + 1
 
         body_top = y + (2 if show_tabs else 1)
-        body_h = max(0, h - (3 if show_tabs else 2))
-        lines = self._active_lines()
+        footer_rows = 2 if h >= 10 else (1 if h >= 5 else 0)
+        body_h = max(0, h - (2 if show_tabs else 1) - footer_rows)
+        inner_w = max(1, w - 2)
+        lines = self._rendered_lines(inner_w)
         max_scroll = max(0, len(lines) - body_h)
         self._scroll = max(0, min(self._scroll, max_scroll))
         tone_colors = {
@@ -475,7 +610,6 @@ class BotTaskDetailWidget(Widget):
             "muted": theme.muted,
             "text": theme.text,
         }
-        inner_w = max(1, w - 2)
         for offset in range(body_h):
             idx = self._scroll + offset
             if idx >= len(lines):
@@ -486,17 +620,15 @@ class BotTaskDetailWidget(Widget):
                 continue
             fg = tone_colors.get(entry.tone, theme.text)
             if entry.kind == "kv":
-                label_text = f"{entry.label}: "
-                label_w = display_width(label_text)
-                val_budget = max(1, inner_w - label_w)
+                text_budget = max(1, inner_w - display_width(entry.label))
                 canvas.draw_spans(
                     x + 1,
                     ry,
                     (
-                        Span(label_text, Style(foreground=theme.subtle, background=theme.surface)),
+                        Span(entry.label, Style(foreground=theme.subtle, background=theme.surface, bold=entry.bold)),
                         Span(
-                            truncate(entry.value, val_budget, ellipsis=ELLIPSIS),
-                            Style(foreground=fg, background=theme.surface, bold=entry.label == "Title"),
+                            truncate(entry.text, text_budget, ellipsis=ELLIPSIS) if entry.text else "",
+                            Style(foreground=fg, background=theme.surface, bold=entry.bold),
                         ),
                     ),
                     max_width=inner_w,
@@ -518,46 +650,70 @@ class BotTaskDetailWidget(Widget):
                 canvas.draw_text(
                     x + 3,
                     ry,
-                    truncate(entry.value, max(1, inner_w - 2), ellipsis=ELLIPSIS),
+                    truncate(entry.text, max(1, inner_w - 2), ellipsis=ELLIPSIS),
                     Style(foreground=fg, background=theme.surface),
                     max_width=max(1, inner_w - 2),
                 )
 
-        footer_y = self.rect.bottom - 1
-        if footer_y > body_top - 1:
-            can_cancel = not self._task.is_terminal and self._on_cancel_task is not None
-            hints: list[_HintSpec] = [
+        if footer_rows:
+            footer_y = self.rect.bottom - footer_rows
+            navigation: list[_HintSpec] = [
                 ("Tab/←→", "tab", None),
                 ("↑↓", "scroll", None),
                 ("r", "refresh", None),
             ]
-            if can_cancel:
-                hints.append(("c", "cancel", "error"))
-            hints.append(("Esc", "close", None))
-            _paint_key_hints(
-                canvas,
-                x,
-                footer_y,
-                w,
-                theme,
-                hints,
-                background=theme.surface_alt,
-                focused=True,
-            )
+            actions: list[_HintSpec] = []
+            if self._task.daemon_session_id and self._on_open_worker is not None:
+                actions.append(("s", "worker", None))
+            if self._task.status != "cancelled" and self._on_cancel_task is not None:
+                actions.append(("x", "stop", "error"))
+            if self._on_delete_task is not None:
+                actions.append(
+                    (
+                        "d",
+                        "confirm" if self._confirm_delete else "delete",
+                        "error" if self._confirm_delete else None,
+                    )
+                )
+            actions.append(("Esc", "close", None))
+            if footer_rows >= 2:
+                _paint_key_hints(canvas, x, footer_y, w, theme, navigation, background=theme.surface_alt, focused=True)
+                _paint_key_hints(canvas, x, footer_y + 1, w, theme, actions, background=theme.surface_alt, focused=True)
+            else:
+                _paint_key_hints(
+                    canvas,
+                    x,
+                    footer_y,
+                    w,
+                    theme,
+                    [*navigation, *actions],
+                    background=theme.surface_alt,
+                    focused=True,
+                )
+
+    def _max_scroll(self) -> int:
+        if self.rect.empty:
+            return 0
+        footer_rows = 2 if self.rect.height >= 10 else (1 if self.rect.height >= 5 else 0)
+        body_h = max(0, self.rect.height - (2 if self.rect.height >= 6 else 1) - footer_rows)
+        return max(0, len(self._rendered_lines(self._inner_width())) - body_h)
 
     def handle(self, event: AnyEvent, host: Host) -> bool:
         if isinstance(event, MouseEvent):
             if event.action is MouseAction.SCROLL_UP:
+                self._confirm_delete = False
                 self._scroll = max(0, self._scroll - 3)
                 host.invalidate()
                 return True
             if event.action is MouseAction.SCROLL_DOWN:
+                self._confirm_delete = False
                 self._scroll += 3
                 host.invalidate()
                 return True
             if event.action is MouseAction.DOWN and event.button in (0, 1):
                 for ty, x0, x1, tab_id in self._tab_hitboxes:
                     if event.y == ty and x0 <= event.x < x1:
+                        self._confirm_delete = False
                         self._set_tab(tab_id)
                         host.invalidate()
                         return True
@@ -565,6 +721,9 @@ class BotTaskDetailWidget(Widget):
 
         if isinstance(event, (KeyEvent, TextEvent)):
             key = event_key(event)
+            if self._confirm_delete and key != "d":
+                self._confirm_delete = False
+                host.invalidate()
             if key == "escape":
                 self._cancel_load()
                 self._on_close()
@@ -590,7 +749,7 @@ class BotTaskDetailWidget(Widget):
                 host.invalidate()
                 return True
             if key == "end":
-                self._scroll = max(0, len(self._active_lines()) - max(1, self.rect.height - 3))
+                self._scroll = self._max_scroll()
                 host.invalidate()
                 return True
             if key in ("tab", "right", "l"):
@@ -615,10 +774,20 @@ class BotTaskDetailWidget(Widget):
                 self._refresh()
                 host.invalidate()
                 return True
-            if key in ("c", "x") and not self._task.is_terminal and self._on_cancel_task is not None:
+            if key in ("x", "c") and self._task.status != "cancelled" and self._on_cancel_task is not None:
                 self._cancel_load()
                 self._on_cancel_task(self._task)
                 self._on_close()
+                return True
+            if key == "d" and self._on_delete_task is not None:
+                if self._confirm_delete:
+                    self._confirm_delete = False
+                    self._cancel_load()
+                    self._on_delete_task(self._task)
+                    self._on_close()
+                    return True
+                self._confirm_delete = True
+                host.invalidate()
                 return True
             if key == "s" and self._on_open_worker is not None and self._task.daemon_session_id:
                 self._on_open_worker(self._task)
@@ -644,6 +813,7 @@ class BotTasksWidget(Widget):
         self._store_root_provider = store_root_provider
         self._selected_task_id: str | None = None
         self._selected_section: _SectionId | None = None
+        self._pending_delete_id: str | None = None
         self._scroll = 0
         self._collapsed: set[str] = set()
         self._row_hitboxes: dict[int, _TaskRow] = {}
@@ -674,6 +844,7 @@ class BotTasksWidget(Widget):
         if changed:
             self._selected_task_id = None
             self._selected_section = None
+            self._pending_delete_id = None
             self._scroll = 0
             self._bot = None
             self._tasks = []
@@ -687,7 +858,9 @@ class BotTasksWidget(Widget):
 
     def _load_snapshot(self, bot_id: str | None) -> tuple[BotRecord | None, list[BotTask]]:
         bot = self._coordinator.registry.find(bot_id) if bot_id else None
-        return bot, self._coordinator.tasks.list_tasks(bot.bot_id) if bot else []
+        if bot is None:
+            return None, []
+        return bot, self._coordinator.list_tasks(bot.bot_id)
 
     def _refresh_snapshot(self) -> None:
         if self._unmounted:
@@ -699,7 +872,11 @@ class BotTasksWidget(Widget):
             loop = asyncio.get_running_loop()
         except RuntimeError:
             # A stand-alone widget can also be used without an event loop.
-            self._bot, self._tasks = self._load_snapshot(self._context.bot_id)
+            try:
+                self._bot, self._tasks = self._load_snapshot(self._context.bot_id)
+            except (ZettCodeError, OSError) as error:
+                self._bot, self._tasks = None, []
+                self._context.notify(f"Could not load Bot tasks: {error}")
             self._loading = self._refresh_requested = False
             return
 
@@ -747,60 +924,47 @@ class BotTasksWidget(Widget):
             self._unsubscribe()
             self._unsubscribe = None
         # Do not cancel in-flight coordinator mutations (e.g. cancel_task) on unmount so a stopped daemon
-        # never leaves its ledger entry stuck in 'running'. Clear references as tasks finish.
+        # never leaves its ledger entry stuck as running. Clear references as tasks finish.
         self._background_tasks.clear()
 
-    def _rows(self) -> tuple[list[_TaskRow], BotTaskCounts, int, str, str, str]:
+    def _rows(self) -> tuple[list[_TaskRow], dict[str, int], bool]:
         bot_id = self._context.bot_id
+        counts: dict[str, int] = {status: 0 for status in _SECTION_ORDER}
         if not bot_id:
-            return [_TaskRow("empty", "No Bot linked to this session")], BotTaskCounts(), 5, "", "", ""
+            return [_TaskRow("empty", label="No Bot linked to this session")], counts, False
         if self._loading:
-            return [_TaskRow("empty", "Loading Bot tasks…")], BotTaskCounts(), 5, "", "", ""
+            return [_TaskRow("empty", label="Loading Bot tasks…")], counts, False
         bot = self._bot
         if bot is None:
-            return [_TaskRow("empty", f"Bot '{bot_id}' not registered")], BotTaskCounts(), 5, "", "", ""
-        tasks = self._tasks
+            return [_TaskRow("empty", label=f"Bot '{bot_id}' not registered")], counts, False
+        groups: dict[str, list[BotTask]] = {status: [] for status in _SECTION_ORDER}
+        for task in self._tasks:
+            if task.status in groups:
+                groups[task.status].append(task)
+        counts = {status: len(groups[status]) for status in _SECTION_ORDER}
         rows: list[_TaskRow] = []
-
-        running = [t for t in tasks if t.status == "running"]
-        pending = [t for t in tasks if t.status == "pending"]
-        completed = [t for t in tasks if t.status == "completed"]
-        failed = [t for t in tasks if t.status == "failed"]
-        cancelled = [t for t in tasks if t.status == "cancelled"]
-        counts = BotTaskCounts(
-            running=len(running),
-            pending=len(pending),
-            completed=len(completed),
-            failed=len(failed),
-            cancelled=len(cancelled),
-        )
-
-        sections: list[tuple[_SectionId, str, list[BotTask]]] = [
-            ("running", f"RUNNING ({len(running)}/{bot.max_concurrency})", running),
-            ("pending", f"PENDING ({len(pending)})", pending),
-            ("completed", f"COMPLETED ({len(completed)})", list(reversed(completed))),
-        ]
-        if failed:
-            sections.append(("failed", f"FAILED ({len(failed)})", list(reversed(failed))))
-        if cancelled:
-            sections.append(("cancelled", f"CANCELLED ({len(cancelled)})", list(reversed(cancelled))))
-        for sec_id, heading, items in sections:
-            rows.append(_TaskRow("section", heading, section=sec_id))
-            if sec_id in self._collapsed:
-                continue
+        for status in _SECTION_ORDER:
+            items = groups[status]
             if not items:
-                rows.append(_TaskRow("empty", f"No {sec_id} tasks", section=sec_id))
                 continue
-            for task in items:
-                rows.append(_TaskRow("task", task.title, section=sec_id, task=task))
-        ws_label = bot.workspace.name or str(bot.workspace)
-        return rows, counts, bot.max_concurrency, bot.role, bot.worker_permission, ws_label
+            rows.append(_TaskRow("section", f"{_SECTION_TITLES[status]} ({len(items)})", section=status))
+            if status in self._collapsed:
+                continue
+            # The store returns tasks oldest first; the panel shows newest first inside every section.
+            for task in reversed(items):
+                rows.append(_TaskRow("task", task.title, section=status, task=task))
+        return rows, counts, True
+
+    @staticmethod
+    def _task_row_match(row: _TaskRow, other: _TaskRow) -> bool:
+        if row.kind != other.kind or row.section != other.section:
+            return False
+        if row.kind == "task":
+            return row.task is not None and other.task is not None and row.task.task_id == other.task.task_id
+        return row.label == other.label
 
     def _interactive_rows(self, rows: list[_TaskRow]) -> list[_TaskRow]:
         return [row for row in rows if row.kind in ("section", "task")]
-
-    def _selectable_tasks(self, rows: list[_TaskRow]) -> list[BotTask]:
-        return [row.task for row in rows if row.kind == "task" and row.task is not None]
 
     def _selected_row(self, rows: list[_TaskRow]) -> _TaskRow | None:
         interactive = self._interactive_rows(rows)
@@ -832,37 +996,24 @@ class BotTasksWidget(Widget):
         return sel.task if sel is not None and sel.kind == "task" else None
 
     def _schedule_cancel(self, task: BotTask) -> None:
-        if task.is_terminal or not self._context.bot_id:
+        if not self._context.bot_id or self._unmounted:
             return
         bot_id = self._context.bot_id
 
         async def _run() -> None:
             try:
-                result = await self._coordinator.cancel_task(
-                    bot_id, task.task_id, reason="Cancelled from Bot Tasks panel"
-                )
+                result = await self._coordinator.cancel_task(bot_id, task.task_id)
                 if not self._unmounted:
-                    if result.status == "cancelled":
-                        self._context.notify(f"Cancelled task {result.task_id}: {result.title}")
-                    elif result.is_terminal:
-                        self._context.notify(
-                            f"Task {result.task_id} already finished ({result.status}): {result.title}"
-                        )
-                    else:
-                        self._context.notify(
-                            f"Task {result.task_id} could not be cancelled (status: {result.status}): {result.title}"
-                        )
-            except TaskCancelWorktreeError as error:
+                    self._context.notify(f"Cancelled task {result.task_id}: {result.title}")
+            except (ZettCodeError, ValueError, OSError) as error:
                 if not self._unmounted:
-                    self._context.notify(
-                        f"Cancelled task {error.task.task_id}: {error.task.title} "
-                        f"(warning: worktree cleanup failed: {error.worktree_error})"
-                    )
-            except Exception as error:  # noqa: BLE001
+                    self._context.notify(f"Could not cancel {task.task_id}: {error}")
+            except Exception as error:  # noqa: BLE001 - an unexpected worker-stop failure still surfaces in the UI
                 if not self._unmounted:
                     self._context.notify(f"Could not cancel {task.task_id}: {error}")
             finally:
                 if not self._unmounted:
+                    self._refresh_snapshot()
                     self._context.request_refresh()
 
         try:
@@ -873,22 +1024,28 @@ class BotTasksWidget(Widget):
         self._background_tasks.add(bg)
         bg.add_done_callback(self._background_tasks.discard)
 
-    def _schedule_reconcile(self) -> None:
-        if not self._context.bot_id:
+    def _schedule_delete(self, task: BotTask) -> None:
+        if not self._context.bot_id or self._unmounted:
             return
         bot_id = self._context.bot_id
+        if self._selected_task_id == task.task_id:
+            self._selected_task_id = None
 
         async def _run() -> None:
             try:
-                dead = await self._coordinator.reconcile(bot_id)
-                if dead and not self._unmounted:
-                    self._context.notify(f"Marked {len(dead)} exited worker task(s) as failed")
-            except Exception as error:  # noqa: BLE001
+                result = await self._coordinator.delete_task(bot_id, task.task_id)
                 if not self._unmounted:
-                    self._context.notify(f"Refresh failed: {error}")
+                    self._context.notify(f"Deleted task {result.task_id}: {result.title}")
+            except (ZettCodeError, ValueError, OSError) as error:
+                if not self._unmounted:
+                    self._context.notify(f"Could not delete {task.task_id}: {error}")
+            except Exception as error:  # noqa: BLE001 - surface an unexpected delete failure in the UI
+                if not self._unmounted:
+                    self._context.notify(f"Could not delete {task.task_id}: {error}")
             finally:
                 if not self._unmounted:
                     self._refresh_snapshot()
+                    self._context.request_refresh()
 
         try:
             loop = asyncio.get_running_loop()
@@ -920,7 +1077,7 @@ class BotTasksWidget(Widget):
                 return None
             try:
                 return self._coordinator.get_task(bot_id, task.task_id)
-            except Exception:  # noqa: BLE001
+            except Exception:  # noqa: BLE001 - a task deleted while its detail is open simply stops reloading
                 return None
 
         store_root = self._coordinator.store_root
@@ -934,14 +1091,19 @@ class BotTasksWidget(Widget):
             root = store_root if store_root is not None else load_config(workspace, require_models=False).store
             return read_worker_transcript(item, store_root=root)
 
+        def _load_daemon(item: BotTask) -> DaemonInfo | None:
+            return find_daemon(item.daemon_session_id)
+
         detail = BotTaskDetailWidget(
             task,
             on_close=self._context.close_modal,
             on_cancel_task=self._schedule_cancel,
+            on_delete_task=self._schedule_delete,
             on_open_worker=self._open_worker,
             initial_tab=initial_tab,
             task_reloader=_reload_task,
             transcript_loader=_load_transcript,
+            daemon_loader=_load_daemon,
         )
         self._context.open_modal(detail)
 
@@ -960,95 +1122,32 @@ class BotTasksWidget(Widget):
         h = constraints.max_height if constraints.max_height is not None else 12
         return constraints.constrain(Size(w, h))
 
-    def _paint_summary(self, canvas: Canvas, x: int, y: int, w: int, counts: BotTaskCounts, max_conc: int) -> None:
-        theme = self.theme
-        icons = self.icons
-        bg = theme.surface
-        canvas.fill(x, y, w, 1, Style(background=bg))
-        pad = Style(background=bg)
-        gap = " " if w >= 28 else ""
-        spans: list[Span] = [Span(" ", pad)]
+    @staticmethod
+    def _summary_text(counts: dict[str, int]) -> str:
+        parts = [f"{counts.get(status, 0)} {status}" for status in _SECTION_ORDER if counts.get(status, 0)]
+        return " · ".join(parts) if parts else "No tasks yet"
 
-        run_fg = theme.accent_bright if counts.running > 0 else theme.muted
-        spans.append(
-            Span(f"{icons.task_running}{gap}", Style(foreground=run_fg, background=bg, bold=counts.running > 0))
-        )
-        spans.append(
-            Span(
-                f"{counts.running}/{max_conc}",
-                Style(foreground=run_fg, background=bg, bold=counts.running > 0),
-            )
-        )
-
-        pend_fg = theme.warning if counts.pending > 0 else theme.muted
-        spans.append(Span("  ", pad))
-        spans.append(
-            Span(f"{icons.task_pending}{gap}", Style(foreground=pend_fg, background=bg, bold=counts.pending > 0))
-        )
-        spans.append(Span(f"{counts.pending}", Style(foreground=pend_fg, background=bg, bold=counts.pending > 0)))
-
-        done_fg = theme.addition if counts.completed > 0 else theme.muted
-        spans.append(Span("  ", pad))
-        spans.append(
-            Span(f"{icons.task_completed}{gap}", Style(foreground=done_fg, background=bg, bold=counts.completed > 0))
-        )
-        spans.append(Span(f"{counts.completed}", Style(foreground=done_fg, background=bg, bold=counts.completed > 0)))
-
-        if counts.failed:
-            spans.append(Span("  ", pad))
-            spans.append(
-                Span(
-                    f"{icons.task_failed}{gap}{counts.failed}", Style(foreground=theme.error, background=bg, bold=True)
-                )
-            )
-        if counts.cancelled:
-            spans.append(Span("  ", pad))
-            spans.append(
-                Span(f"{icons.task_cancelled}{gap}{counts.cancelled}", Style(foreground=theme.muted, background=bg))
-            )
-
-        canvas.draw_spans(x, y, tuple(spans), max_width=w)
-
-    def _paint_bot_meta(
-        self, canvas: Canvas, x: int, y: int, w: int, role: str, permission: str, ws_label: str
+    def _paint_summary(
+        self, canvas: Canvas, x: int, y: int, w: int, counts: dict[str, int], *, available: bool
     ) -> None:
         theme = self.theme
-        icons = self.icons
-        bg = blend(theme.surface, theme.surface_alt, 0.35)
+        bg = theme.surface
         canvas.fill(x, y, w, 1, Style(background=bg))
-        perm_fg = _permission_color(theme, permission)
-        perm_bg = blend(bg, perm_fg, 0.16)
-        role_text = truncate(role, max(4, w - 12), ellipsis=ELLIPSIS)
-        role_icon = icons.role_icon(role)
-        left_spans = (
-            Span(f" {role_icon} ", Style(foreground=theme.tools.subagent, background=bg, bold=True)),
-            Span(role_text, Style(foreground=theme.tools.subagent, background=bg, bold=True)),
-            Span(" ", Style(background=bg)),
-            Span(f" {permission} ", Style(foreground=perm_fg, background=perm_bg, bold=True)),
+        if not available:
+            return
+        text = truncate(self._summary_text(counts), max(1, w - 1), ellipsis=ELLIPSIS)
+        canvas.draw_text(
+            x + 1,
+            y,
+            text,
+            Style(foreground=theme.muted, background=bg),
+            max_width=max(1, w - 1),
         )
-        left_w = sum(display_width(s.text) for s in left_spans)
-        canvas.draw_spans(x, y, left_spans, max_width=w)
-        if ws_label and left_w + 4 < w:
-            ws_budget = w - left_w - 4
-            ws_text = truncate(ws_label, max(1, ws_budget), ellipsis=ELLIPSIS)
-            ws_w = display_width(ws_text) + 2
-            wx = x + w - ws_w - 1
-            canvas.draw_spans(
-                wx,
-                y,
-                (
-                    Span(f"{icons.folder} ", Style(foreground=theme.subtle, background=bg)),
-                    Span(ws_text, Style(foreground=theme.muted, background=bg)),
-                ),
-                max_width=ws_w,
-            )
 
     def _section_accent(self, section: _SectionId | None) -> str:
         theme = self.theme
         if section == "running":
             return theme.accent_bright
-        if section == "pending":
-            return theme.warning
         if section == "completed":
             return theme.addition
         if section == "failed":
@@ -1088,20 +1187,26 @@ class BotTasksWidget(Widget):
             content_y = start_y
             content_rows = footer_rows
 
-        can_cancel = selected is not None and not selected.is_terminal
-        cancel_tone = "error" if can_cancel else "muted"
+        can_cancel = selected is not None and selected.status != "cancelled"
+        can_worker = (
+            selected is not None and selected.daemon_session_id is not None and self._context.open_session is not None
+        )
+        pending_delete = selected is not None and self._pending_delete_id == selected.task_id
+        stop_tone = "error" if can_cancel else "muted"
+        delete_tone = "error" if pending_delete else ("muted" if selected is None else None)
 
         if focused:
             if selected is not None:
                 top_hints: list[_HintSpec] = [
                     ("↑↓", "nav", None),
                     ("Enter", "view", None),
-                    ("c", "cancel", cancel_tone),
+                    ("x", "stop", stop_tone),
                 ]
-                if selected.daemon_session_id and self._context.open_session is not None:
+                if can_worker:
                     top_hints.append(("s", "worker", None))
                 bottom_hints: list[_HintSpec] = [
                     ("←→", "fold", None),
+                    ("d", "confirm" if pending_delete else "del", delete_tone),
                     ("r", "sync", None),
                 ]
             else:
@@ -1122,7 +1227,8 @@ class BotTasksWidget(Widget):
             ]
             bottom_hints = [
                 ("Enter", "view", None),
-                ("c", "cancel", cancel_tone),
+                ("x", "stop", stop_tone),
+                ("d", "confirm" if pending_delete else "del", delete_tone),
                 ("r", "sync", None),
             ]
 
@@ -1132,87 +1238,196 @@ class BotTasksWidget(Widget):
         else:
             _paint_key_hints(canvas, x, content_y, w, theme, top_hints, background=footer_bg, focused=focused)
 
+    @staticmethod
+    def _visible_scroll(rows: Sequence[_TaskRow], sel_idx: int, scroll: int, height: int) -> int:
+        scroll = max(0, min(scroll, max(0, len(rows) - 1)))
+        if sel_idx < scroll:
+            return sel_idx
+        used = sum(rows[i].height for i in range(scroll, sel_idx))
+        sel_h = rows[sel_idx].height
+        if used + sel_h <= height:
+            return scroll
+        remaining = height - sel_h
+        new_scroll = sel_idx
+        j = sel_idx - 1
+        while j >= 0 and remaining > 0:
+            if rows[j].height <= remaining:
+                remaining -= rows[j].height
+                new_scroll = j
+                j -= 1
+            else:
+                break
+        return new_scroll
+
+    def _paint_section_row(
+        self,
+        canvas: Canvas,
+        x: int,
+        ry: int,
+        w: int,
+        row: _TaskRow,
+        *,
+        focused: bool,
+        selected_row: _TaskRow | None,
+        hovered: bool,
+    ) -> None:
+        theme = self.theme
+        icons = self.icons
+        sec_fg = self._section_accent(row.section)
+        is_sec_focused = (
+            focused
+            and selected_row is not None
+            and selected_row.kind == "section"
+            and row.section == selected_row.section
+        )
+        if is_sec_focused:
+            bg = theme.selection
+        elif hovered:
+            bg = theme.surface_alt
+        else:
+            bg = blend(theme.surface, sec_fg, 0.10)
+        arrow = icons.chevron_right if row.section in self._collapsed else icons.chevron_down
+        canvas.fill(x, ry, w, 1, Style(background=bg))
+        lead_span = (
+            Span("▌", Style(foreground=theme.accent_bright, background=bg, bold=True))
+            if is_sec_focused
+            else Span(" ", Style(background=bg))
+        )
+        canvas.draw_spans(
+            x,
+            ry,
+            (
+                lead_span,
+                Span(
+                    f"{arrow} ",
+                    Style(foreground=theme.accent_bright if is_sec_focused else sec_fg, background=bg, bold=True),
+                ),
+                Span(
+                    truncate(row.label, max(1, w - 3), ellipsis=ELLIPSIS),
+                    Style(
+                        foreground=theme.text if (hovered or is_sec_focused) else sec_fg,
+                        background=bg,
+                        bold=True,
+                    ),
+                ),
+            ),
+            max_width=w,
+        )
+
+    def _paint_task_row(
+        self,
+        canvas: Canvas,
+        x: int,
+        ry: int,
+        w: int,
+        task: BotTask,
+        guide_fg: str,
+        *,
+        selected: bool,
+        hovered: bool,
+    ) -> None:
+        theme = self.theme
+        row_bg = theme.selection if selected else (theme.surface_alt if hovered else None)
+        if row_bg is not None:
+            canvas.fill(x, ry, w, 2, Style(background=row_bg))
+        glyph, glyph_fg = self._task_glyph(task)
+        lead_span = (
+            Span("▌ ", Style(foreground=theme.accent_bright, background=row_bg, bold=True))
+            if selected
+            else Span("│ ", Style(foreground=guide_fg, background=row_bg))
+        )
+        title_fg = (
+            theme.text
+            if (selected or hovered or task.status == "running")
+            else (theme.error if task.status == "failed" else theme.subtle)
+        )
+        canvas.draw_spans(
+            x,
+            ry,
+            (
+                lead_span,
+                Span(glyph, Style(foreground=glyph_fg, background=row_bg, bold=True)),
+                Span(" ", Style(background=row_bg)),
+                Span(
+                    truncate(task.title, max(1, w - 4), ellipsis=ELLIPSIS),
+                    Style(
+                        foreground=title_fg,
+                        background=row_bg,
+                        bold=selected or task.status == "running",
+                    ),
+                ),
+            ),
+            max_width=w,
+        )
+        meta_parts = [task.task_id]
+        if task.model:
+            meta_parts.append(task.model)
+        if task.effort:
+            meta_parts.append(task.effort)
+        meta = " · ".join(meta_parts)
+        canvas.draw_spans(
+            x,
+            ry + 1,
+            (
+                lead_span,
+                Span("  ", Style(background=row_bg)),
+                Span(
+                    truncate(meta, max(1, w - 4), ellipsis=ELLIPSIS),
+                    Style(foreground=theme.muted, background=row_bg),
+                ),
+            ),
+            max_width=w,
+        )
+
     def render(self, canvas: Canvas) -> None:
         self._row_hitboxes.clear()
         if self.rect.empty:
             return
         theme = self.theme
-        icons = self.icons
         x, y, w, h = self.rect.x, self.rect.y, self.rect.width, self.rect.height
-        rows, counts, max_conc, role, permission, ws_label = self._rows()
+        rows, counts, available = self._rows()
         sel_row = self._selected_row(rows)
         selected = sel_row.task if sel_row is not None and sel_row.kind == "task" else None
         focused = self.app is not None and self.app.focused_widget() is self
         guide_fg = blend(theme.border, theme.muted, 0.55)
 
-        # Row 0: Colored summary bar; Row 1 (when space allows): Bot role & permission strip
-        self._paint_summary(canvas, x, y, w, counts, max_conc)
+        self._paint_summary(canvas, x, y, w, counts, available=available)
         header_rows = 1
-        if role and h >= 11:
-            self._paint_bot_meta(canvas, x, y + 1, w, role, permission, ws_label)
-            header_rows = 2
-
         footer_rows = self._footer_rows(h)
         list_y = y + header_rows
         list_h = max(0, h - header_rows - footer_rows)
 
-        if sel_row is not None and list_h > 0:
-            sel_idx = next((i for i, r in enumerate(rows) if r == sel_row), 0)
-            if sel_idx < self._scroll:
-                self._scroll = sel_idx
-            elif sel_idx >= self._scroll + list_h:
-                self._scroll = sel_idx - list_h + 1
-        max_scroll = max(0, len(rows) - list_h)
-        self._scroll = max(0, min(self._scroll, max_scroll))
+        sel_idx = (
+            next((i for i, row in enumerate(rows) if self._task_row_match(row, sel_row)), None) if sel_row else None
+        )
+        if sel_idx is not None and list_h > 0:
+            self._scroll = self._visible_scroll(rows, sel_idx, self._scroll, list_h)
+        if rows:
+            self._scroll = max(0, min(self._scroll, len(rows) - 1))
+        else:
+            self._scroll = 0
 
-        for offset in range(list_h):
-            idx = self._scroll + offset
-            if idx >= len(rows):
-                break
+        pointer_inside = self._pointer is not None and self.rect.contains(self._pointer[0], self._pointer[1])
+        idx = self._scroll
+        ry = list_y
+        while idx < len(rows) and ry < list_y + list_h:
             row = rows[idx]
-            ry = list_y + offset
-            self._row_hitboxes[ry] = row
-            hovered = self._pointer is not None and self._pointer[1] == ry and x <= self._pointer[0] < x + w
-
+            row_h = row.height
+            if ry + row_h > list_y + list_h:
+                break
+            for offset in range(row_h):
+                self._row_hitboxes[ry + offset] = row
+            hovered = pointer_inside and self._pointer is not None and self._row_hitboxes.get(self._pointer[1]) == row
             if row.kind == "section":
-                sec_fg = self._section_accent(row.section)
-                is_sec_focused = (
-                    focused and sel_row is not None and sel_row.kind == "section" and row.section == sel_row.section
-                )
-                if is_sec_focused:
-                    bg = theme.selection
-                elif hovered:
-                    bg = theme.surface_alt
-                else:
-                    bg = blend(theme.surface, sec_fg, 0.10)
-                arrow = icons.chevron_right if row.section in self._collapsed else icons.chevron_down
-                canvas.fill(x, ry, w, 1, Style(background=bg))
-                lead_span = (
-                    Span("▌", Style(foreground=theme.accent_bright, background=bg, bold=True))
-                    if is_sec_focused
-                    else Span(" ", Style(background=bg))
-                )
-                canvas.draw_spans(
+                self._paint_section_row(
+                    canvas,
                     x,
                     ry,
-                    (
-                        lead_span,
-                        Span(
-                            f"{arrow} ",
-                            Style(
-                                foreground=theme.accent_bright if is_sec_focused else sec_fg, background=bg, bold=True
-                            ),
-                        ),
-                        Span(
-                            truncate(row.label, max(1, w - 3), ellipsis=ELLIPSIS),
-                            Style(
-                                foreground=theme.text if (hovered or is_sec_focused) else sec_fg,
-                                background=bg,
-                                bold=True,
-                            ),
-                        ),
-                    ),
-                    max_width=w,
+                    w,
+                    row,
+                    focused=focused,
+                    selected_row=sel_row,
+                    hovered=hovered,
                 )
             elif row.kind == "empty":
                 canvas.draw_spans(
@@ -1228,62 +1443,19 @@ class BotTasksWidget(Widget):
                     max_width=w,
                 )
             elif row.kind == "task" and row.task is not None:
-                task = row.task
-                is_sel = focused and selected is not None and task.task_id == selected.task_id
-                if is_sel:
-                    row_bg: str | None = theme.selection
-                elif hovered:
-                    row_bg = theme.surface_alt
-                else:
-                    row_bg = None
-                if row_bg is not None:
-                    canvas.fill(x, ry, w, 1, Style(background=row_bg))
-                glyph, g_fg = self._task_glyph(task)
-                badge = ""
-                badge_fg = theme.muted
-                if task.status == "pending" and task.depends_on:
-                    badge = f"↳{len(task.depends_on)}"
-                    badge_fg = theme.warning
-                elif task.branch:
-                    short_branch = task.branch.rsplit("/", 1)[-1]
-                    badge = f"{icons.branch} {short_branch[:9]}" if w >= 28 else short_branch[:10]
-                    badge_fg = theme.tools.subagent if task.status == "running" else theme.tools.search
-                badge_w = display_width(badge) + 1 if badge and w >= 22 else 0
-                lead_span = (
-                    Span("▌ ", Style(foreground=theme.accent_bright, background=row_bg, bold=True))
-                    if is_sel
-                    else Span("│ ", Style(foreground=guide_fg, background=row_bg))
-                )
-                title_budget = max(1, w - 5 - badge_w)
-                title_fg = (
-                    theme.text
-                    if (is_sel or task.status == "running" or hovered)
-                    else (theme.error if task.status == "failed" else theme.subtle)
-                )
-                canvas.draw_spans(
+                is_sel = focused and selected is not None and row.task.task_id == selected.task_id
+                self._paint_task_row(
+                    canvas,
                     x,
                     ry,
-                    (
-                        Span(" ", Style(background=row_bg)),
-                        lead_span,
-                        Span(glyph, Style(foreground=g_fg, background=row_bg, bold=True)),
-                        Span(" ", Style(background=row_bg)),
-                        Span(
-                            truncate(task.title, title_budget, ellipsis=ELLIPSIS),
-                            Style(foreground=title_fg, background=row_bg, bold=is_sel or task.status == "running"),
-                        ),
-                    ),
-                    max_width=max(1, w - badge_w),
+                    w,
+                    row.task,
+                    guide_fg,
+                    selected=is_sel,
+                    hovered=hovered,
                 )
-                if badge and badge_w > 0:
-                    bx = x + w - display_width(badge) - 1
-                    canvas.draw_text(
-                        bx,
-                        ry,
-                        badge,
-                        Style(foreground=badge_fg, background=row_bg),
-                        max_width=display_width(badge),
-                    )
+            idx += 1
+            ry += row_h
 
         if footer_rows:
             self._paint_footer(canvas, x, w, footer_rows, focused=focused, selected=selected)
@@ -1293,8 +1465,6 @@ class BotTasksWidget(Widget):
         icons = self.icons
         if task.status == "running":
             return icons.task_running, theme.accent_bright
-        if task.status == "pending":
-            return icons.task_pending, theme.warning
         if task.status == "completed":
             return icons.task_completed, theme.addition
         if task.status == "failed":
@@ -1316,10 +1486,12 @@ class BotTasksWidget(Widget):
     def handle(self, event: AnyEvent, host: Host) -> bool:
         if isinstance(event, MouseEvent):
             if event.action is MouseAction.SCROLL_UP:
+                self._pending_delete_id = None
                 self._scroll = max(0, self._scroll - 2)
                 host.invalidate()
                 return True
             if event.action is MouseAction.SCROLL_DOWN:
+                self._pending_delete_id = None
                 self._scroll += 2
                 host.invalidate()
                 return True
@@ -1333,6 +1505,7 @@ class BotTasksWidget(Widget):
                 row = self._row_hitboxes.get(event.y)
                 if row is not None:
                     if row.kind == "section" and row.section is not None:
+                        self._pending_delete_id = None
                         self._selected_task_id = None
                         self._selected_section = row.section
                         if row.section in self._collapsed:
@@ -1343,6 +1516,8 @@ class BotTasksWidget(Widget):
                         return True
                     if row.kind == "task" and row.task is not None:
                         was_selected = self._selected_task_id == row.task.task_id
+                        if self._pending_delete_id != row.task.task_id:
+                            self._pending_delete_id = None
                         self._selected_task_id = row.task.task_id
                         self._selected_section = None
                         host.invalidate()
@@ -1355,13 +1530,20 @@ class BotTasksWidget(Widget):
 
         if isinstance(event, (KeyEvent, TextEvent)):
             key = event_key(event)
-            rows, _, _, _, _, _ = self._rows()
+            if self._pending_delete_id is not None and key != "d":
+                self._pending_delete_id = None
+                host.invalidate()
+            rows, _, _ = self._rows()
             interactive = self._interactive_rows(rows)
             sel_row = self._selected_row(rows)
             selected = sel_row.task if sel_row is not None and sel_row.kind == "task" else None
 
             if key in ("down", "j") and interactive:
-                idx = next((i for i, r in enumerate(interactive) if r == sel_row), -1)
+                idx = (
+                    next((i for i, r in enumerate(interactive) if self._task_row_match(r, sel_row)), -1)
+                    if sel_row
+                    else -1
+                )
                 nxt = interactive[(idx + 1) % len(interactive)]
                 if nxt.kind == "task" and nxt.task is not None:
                     self._selected_task_id = nxt.task.task_id
@@ -1372,7 +1554,11 @@ class BotTasksWidget(Widget):
                 host.invalidate()
                 return True
             if key in ("up", "k") and interactive:
-                idx = next((i for i, r in enumerate(interactive) if r == sel_row), 0)
+                idx = (
+                    next((i for i, r in enumerate(interactive) if self._task_row_match(r, sel_row)), 0)
+                    if sel_row
+                    else 0
+                )
                 prev = interactive[(idx - 1) % len(interactive)]
                 if prev.kind == "task" and prev.task is not None:
                     self._selected_task_id = prev.task.task_id
@@ -1408,8 +1594,8 @@ class BotTasksWidget(Widget):
                 if selected is not None:
                     self._open_details(selected)
                     return True
-            if key in ("enter", "space") and sel_row is not None:
-                if sel_row.kind == "section" and sel_row.section is not None:
+            if key in ("enter", "space", "i") and sel_row is not None:
+                if sel_row.kind == "section" and sel_row.section is not None and key != "i":
                     sec = sel_row.section
                     if sec in self._collapsed:
                         self._collapsed.remove(sec)
@@ -1417,14 +1603,8 @@ class BotTasksWidget(Widget):
                         self._collapsed.add(sec)
                     host.invalidate()
                     return True
-                if selected is not None and key == "enter":
+                if selected is not None:
                     self._open_details(selected)
-                    return True
-                if selected is not None and key == "space" and sel_row.section is not None:
-                    self._collapsed.add(sel_row.section)
-                    self._selected_task_id = None
-                    self._selected_section = sel_row.section
-                    host.invalidate()
                     return True
             if key in ("o", "L") and selected is not None:
                 self._open_details(selected, initial_tab="log")
@@ -1432,15 +1612,31 @@ class BotTasksWidget(Widget):
             if key == "s" and selected is not None:
                 self._open_worker(selected)
                 return True
-            if key in ("c", "x"):
-                if selected is not None and not selected.is_terminal:
+            if key in ("x", "c") and selected is not None:
+                if selected.status != "cancelled":
                     self._schedule_cancel(selected)
+                return True
+            if key == "d" and selected is not None:
+                if self._pending_delete_id == selected.task_id:
+                    self._pending_delete_id = None
+                    self._schedule_delete(selected)
                     return True
+                self._pending_delete_id = selected.task_id
+                self._context.notify(f"Press d again to delete task {selected.task_id}")
+                host.invalidate()
+                return True
             if key == "e" and self._on_edit_bot is not None and self._context.bot_id:
                 self._on_edit_bot(self._context.bot_id)
                 return True
             if key == "r":
-                self._schedule_reconcile()
+                self._pending_delete_id = None
+                self._refresh_snapshot()
+                self._context.request_refresh()
+                host.invalidate()
+                return True
+            if key == "escape" and self._pending_delete_id is not None:
+                self._pending_delete_id = None
+                host.invalidate()
                 return True
         return False
 

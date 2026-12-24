@@ -409,16 +409,15 @@ def test_compatibility_shims_remain_importable_without_becoming_public_api():
     from zettcode.sdk import bot_runner as bot_runner_module
     from zettcode.sdk import bot_tasks as bot_tasks_module
     from zettcode.sdk.bot_runner import BOT_WAKEUP_SENDER_ID, TaskCancelWorktreeError
-    from zettcode.sdk.bot_tasks import VALID_REVIEW_STATUSES, BotTaskCounts
+    from zettcode.sdk.bot_tasks import BotTaskCounts
 
     assert BOT_WAKEUP_SENDER_ID == "bot-tasks"
-    assert VALID_REVIEW_STATUSES == frozenset({"accepted", "needs_changes"})
     assert BotTaskCounts().total == 0
     assert issubclass(TaskCancelWorktreeError, ConfigurationError)
     assert "BOT_WAKEUP_SENDER_ID" not in bot_runner_module.__all__
     assert "TaskCancelWorktreeError" not in bot_runner_module.__all__
-    assert "VALID_REVIEW_STATUSES" not in bot_tasks_module.__all__
     assert "BotTaskCounts" not in bot_tasks_module.__all__
+    assert not hasattr(bot_tasks_module, "VALID_REVIEW_STATUSES")
 
 
 def test_task_store_discards_old_format_ledgers_and_corrupt_files(tmp_path: Path):

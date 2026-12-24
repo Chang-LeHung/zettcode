@@ -5,13 +5,13 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 from zettcode.plugin_api import HOST_LINK, HostLink, PluginContext, TuiPlugin, bottom_panel
 from zettcode.plugin_api.commands import CommandContext, CommandHost, CommandResult, Subcommand
-from zettcode.sdk.bot_runner import BotCoordinator, TaskCancelWorktreeError
+from zettcode.sdk.bot_runner import BotCoordinator
 from zettcode.sdk.bots import BotRecord
 from zettcode.sdk.errors import ZettCodeError
 from zettcode.session_mode import MODE_GENERAL
@@ -35,12 +35,12 @@ logger = logging.getLogger("zettcode.bots.tui")
 __all__ = ["BotsTuiPlugin"]
 
 _SUBCOMMANDS = (
-    Subcommand("list", "list registered Bots and their live task counts"),
+    Subcommand("list", "list registered Bots and their task summaries"),
     Subcommand("new", "create a new Bot and open its orchestrator session", needs_more=False),
-    Subcommand("edit", "edit an existing Bot's role, permission, or concurrency"),
+    Subcommand("edit", "edit an existing Bot's role, permission, or advisory concurrency"),
     Subcommand("open", "switch to a Bot's persistent orchestrator session", needs_more=True),
     *BOT_TASK_SUBCOMMANDS,
-    Subcommand("delete", "stop running tasks and delete a Bot: /bot delete <bot_id>", needs_more=True),
+    Subcommand("delete", "stop workers and delete a Bot: /bot delete <bot_id>", needs_more=True),
 )
 
 
@@ -57,7 +57,8 @@ def _host_store_root(host: Any, workspace: Path) -> Path | None:
 def _bot_entries(coordinator: BotCoordinator) -> list[tuple[str, str, Path, str, str | None, int, int, bool]]:
     entries = []
     for bot in coordinator.list_bots(include_deleting=True):
-        counts = coordinator.counts(bot.bot_id)
+        tasks = coordinator.tasks.list_tasks(bot.bot_id)
+        running = sum(1 for task in tasks if task.status == "running")
         display_name = f"{bot.name} (deleting)" if bot.deleting else bot.name
         entries.append(
             (
@@ -66,8 +67,8 @@ def _bot_entries(coordinator: BotCoordinator) -> list[tuple[str, str, Path, str,
                 bot.workspace,
                 bot.role,
                 bot.session_id,
-                counts.running,
-                counts.pending,
+                running,
+                0,
                 bot.pinned,
             )
         )
@@ -85,16 +86,6 @@ def _active_bot_id(host: CommandHost | None) -> str | None:
         return None
     session = getattr(host.client, "session", None)
     return getattr(session, "bot_id", None)
-
-
-def _host_notifier(deliver: Callable[[str, str], bool]) -> Callable[[BotRecord, str], Awaitable[None]]:
-    """Return a wakeup notifier that hands text to one host's Bot conversation and fails when it is not ours."""
-
-    async def _notify(bot: BotRecord, text: str) -> None:
-        if not deliver(bot.bot_id, text):
-            raise RuntimeError("the Bot session did not take the wakeup")
-
-    return _notify
 
 
 class BotsTuiPlugin(TuiPlugin):
@@ -144,7 +135,7 @@ class BotsTuiPlugin(TuiPlugin):
         # Bot-session-only slash commands registered via the mode-scoped Bot command extension point.
         tui.register_bot_command(
             "tasks",
-            "show Running / Pending / Completed / Failed / Cancelled tasks for this Bot",
+            "show Running / Completed / Failed / Cancelled tasks for this Bot",
             self._handle_bot_tasks_shortcut,
             when_busy="now",
         )
@@ -156,7 +147,7 @@ class BotsTuiPlugin(TuiPlugin):
         )
         tui.register_bot_command(
             "cancel",
-            "cancel a running or pending task for this Bot: /cancel <task_id>",
+            "stop a task's worker and mark it cancelled for this Bot: /cancel <task_id>",
             self._handle_bot_cancel_shortcut,
             when_busy="now",
         )
@@ -171,35 +162,12 @@ class BotsTuiPlugin(TuiPlugin):
         host_tasks: set[asyncio.Task[object]] = set()
         self._host_buckets[host_key] = host_tasks
 
-        # Prime the in-memory worker map before this host starts accepting mail, so a reply from a worker that was
-        # already running before a restart is intercepted as worker traffic instead of entering the Bot's relay queue.
-        prime_task: asyncio.Task[object] | None = None
-
-        async def _prime_worker_cache() -> None:
-            with contextlib.suppress(OSError, ZettCodeError):
-                await asyncio.to_thread(coordinator.prime_worker_cache)
-
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            # The shell is built off the loop (the CLI builds it in a worker thread): prime that thread now rather
-            # than closing a coroutine, so the cache is ready before the first connection can accept mail.
-            with contextlib.suppress(OSError, ZettCodeError):
-                coordinator.prime_worker_cache()
-        else:
-            prime_task = asyncio.get_running_loop().create_task(_prime_worker_cache())
-            host_tasks.add(prime_task)
-            prime_task.add_done_callback(host_tasks.discard)
-        # Only a host that holds the Bot conversation in this process can dispatch its tasks or wake it up; a
-        # secondary session is hosted by its workspace's server process, which binds its own hooks.
+        # Only a host that holds the Bot conversation in this process can dispatch its tasks; a secondary session is
+        # hosted by its workspace's server process, which binds its own hooks.
         client_hook: Callable[[str], Any] | None = getattr(host, "bot_session_client", None)
-        wakeup_hook: Callable[[str, str], bool] | None = getattr(host, "deliver_bot_wakeup", None)
-        host_binds = client_hook is not None and wakeup_hook is not None
-        if client_hook is not None and wakeup_hook is not None:
-            coordinator.bind_host(
-                bot_client=lambda bot: client_hook(bot.bot_id),
-                notify_bot=_host_notifier(wakeup_hook),
-            )
+        host_binds = client_hook is not None
+        if client_hook is not None:
+            coordinator.bind_host(bot_client=lambda bot: client_hook(bot.bot_id))
         add_cleanup = getattr(host, "add_workbench_cleanup", None)
         add_async_cleanup = getattr(host, "add_workbench_async_cleanup", None)
         add_startup = getattr(host, "add_workbench_startup", None)
@@ -255,6 +223,8 @@ class BotsTuiPlugin(TuiPlugin):
 
             async def _async_teardown() -> None:
                 self._host_buckets.pop(host_key, None)
+                if host_binds:
+                    coordinator.bind_host()
                 if host_tasks:
                     _, pending = await asyncio.wait(tuple(host_tasks), timeout=5.0)
                     for task in pending:
@@ -273,17 +243,15 @@ class BotsTuiPlugin(TuiPlugin):
         if self._panel is not None:
             self._panel.set_on_edit_bot(lambda bot_id: self._open_edit_bot_modal(host, bot_id))
             self._panel.set_store_root_provider(lambda workspace: _host_store_root(host, workspace))
-            # Switching to a Bot session through the ordinary session list mounts the panel without opening the
-            # Bot; that is the moment to reconcile its ledger and start whatever waited for a host. Defer through
-            # the startup hook when the shell is still constructing so messaging is live before the reconcile runs.
 
-            def _resume_on_mount(bot_id: str) -> None:
-                if add_startup is not None:
-                    add_startup(lambda: self._resume_bot(bot_id, bucket=host_tasks))
-                else:
-                    self._resume_bot(bot_id, bucket=host_tasks)
+            def _sync_on_mount(_bot_id: str) -> None:
+                async def _sync() -> None:
+                    with contextlib.suppress(ZettCodeError, OSError):
+                        await _sync_host_bots(host, coordinator)
 
-            self._panel.set_on_mount(_resume_on_mount)
+                self._spawn_bg(_sync(), bucket=host_tasks)
+
+            self._panel.set_on_mount(_sync_on_mount)
 
         set_delete = getattr(host, "set_on_delete_bot", None)
         if set_delete is not None:
@@ -303,8 +271,7 @@ class BotsTuiPlugin(TuiPlugin):
                 async def _bind() -> None:
                     with contextlib.suppress(ZettCodeError, OSError):
                         await asyncio.to_thread(coordinator.update_bot, bot_id, session_id=session_id)
-                        await coordinator.reconcile(bot_id)
-                        await coordinator.deliver_pending_wakeups(bot_id)
+                        await _sync_host_bots(host, coordinator)
 
                 self._spawn_bg(_bind(), bucket=host_tasks)
 
@@ -333,79 +300,6 @@ class BotsTuiPlugin(TuiPlugin):
                 self._spawn_bg(_pin(), bucket=host_tasks)
 
             set_pin(_on_pin)
-
-        add_interceptor = getattr(host, "add_relay_interceptor", None)
-        if add_interceptor is not None:
-            unsub_relay = add_interceptor(lambda sid, txt: self._intercept_worker_message(sid, txt, bucket=host_tasks))
-            if add_cleanup is not None:
-                add_cleanup(unsub_relay)
-
-        # Schedule startup reconciliation after messaging starts for every hosted Bot that has work waiting:
-        # queued or running tasks, buffered wakeups, a finished task whose result file is still on disk, or a
-        # worker left to stop. The live listener repeats it when the broker connection comes up or reconnects.
-        def _launch_startup_reconcile() -> None:
-            if host_key not in self._host_buckets:
-                return
-
-            async def _startup_reconcile() -> None:
-                try:
-                    if prime_task is not None:
-                        await asyncio.gather(prime_task, return_exceptions=True)
-                    for bot in await asyncio.to_thread(coordinator.list_bots):
-                        if not coordinator.hosted(bot):
-                            continue
-                        if await asyncio.to_thread(coordinator.needs_reconcile, bot.bot_id):
-                            await coordinator.reconcile(bot.bot_id)
-                        await coordinator.deliver_pending_wakeups(bot.bot_id)
-                except Exception as error:  # noqa: BLE001
-                    logger.warning("bots_ui.startup_reconcile_failed", extra={"reason": str(error)})
-
-            self._spawn_bg(_startup_reconcile(), bucket=host_tasks)
-
-        if add_startup is not None:
-            add_startup(_launch_startup_reconcile)
-        else:
-            _launch_startup_reconcile()
-        if host_binds:
-            add_live = getattr(host, "add_messaging_live_listener", None)
-            if add_live is not None:
-                unsub_live = add_live(_launch_startup_reconcile)
-                if add_cleanup is not None:
-                    add_cleanup(unsub_live)
-
-    def _intercept_worker_message(
-        self,
-        sender_id: str,
-        text: str,
-        *,
-        bucket: set[asyncio.Task[object]] | None = None,
-    ) -> bool:
-        """Consume raw worktree daemon replies in O(1) before they enter the Bot's normal relay queue."""
-        coordinator = self._coordinator_provider()
-        if not coordinator.is_known_active_worker(sender_id):
-            return False
-
-        async def _run() -> None:
-            try:
-                await coordinator.handle_worker_message(sender_id, text)
-            except Exception as error:  # noqa: BLE001
-                logger.warning("bots_ui.worker_message_failed", extra={"sender_id": sender_id, "reason": str(error)})
-
-        self._spawn_bg(_run(), bucket=bucket)
-        return True
-
-    def _resume_bot(self, bot_id: str, *, bucket: set[asyncio.Task[object]] | None = None) -> None:
-        """Reconcile a Bot's ledger against its workers' results, start what waited, and deliver what waited for this host."""
-        coordinator = self._coordinator_provider()
-
-        async def _run() -> None:
-            try:
-                await coordinator.reconcile(bot_id)
-                await coordinator.deliver_pending_wakeups(bot_id)
-            except Exception as error:  # noqa: BLE001 - a resumed Bot must not take the shell down
-                logger.warning("bots_ui.resume_bot_failed", extra={"bot_id": bot_id, "reason": str(error)})
-
-        self._spawn_bg(_run(), bucket=bucket)
 
     def _schedule_open_bot(
         self,
@@ -436,7 +330,6 @@ class BotsTuiPlugin(TuiPlugin):
         if sid and sid != bot.session_id and not sid.startswith("draft:"):
             bot = await asyncio.to_thread(coordinator.update_bot, bot.bot_id, session_id=sid)
         await _sync_host_bots(host, coordinator)
-        self._resume_bot(bot.bot_id, bucket=self._bucket_for(host))
         return bot, True
 
     def _build_editor_widget(self, host: CommandHost, *, existing: BotRecord | None) -> BotEditorPage:
@@ -560,14 +453,8 @@ class BotsTuiPlugin(TuiPlugin):
         tasks = await asyncio.to_thread(coordinator.tasks.list_tasks, bot_id)
         has_worktrees = any(t.worktree_path is not None for t in tasks)
         running = sum(task.status == "running" for task in tasks)
-        pending = sum(task.status == "pending" for task in tasks)
-        active_parts: list[str] = []
         if running:
-            active_parts.append(f"{running} running")
-        if pending:
-            active_parts.append(f"{pending} pending")
-        if active_parts:
-            prompt = f"Delete Bot '{bot.name}', its session,\nand cancel {' and '.join(active_parts)} task(s)?"
+            prompt = f"Delete Bot '{bot.name}', its session,\nand stop {running} running task(s)?"
         else:
             prompt = f"Delete Bot '{bot.name}', its session,\nand its task history?"
 
@@ -747,13 +634,15 @@ class BotsTuiPlugin(TuiPlugin):
                 title, prompt = parse_dispatch_args(pos)
                 if not title or not prompt:
                     return CommandResult(notification="Usage: /bot dispatch [--bot-id <id>] <title> :: <prompt>")
-                task = await coordinator.submit_task(
+                task = await coordinator.dispatch_task(
                     bot_id,
                     title,
                     prompt,
                     branch=opts.get("branch"),
                     base_ref=opts.get("base_branch") or opts.get("base_ref"),
                     permission=opts.get("permission"),
+                    model=opts.get("model"),
+                    effort=opts.get("effort"),
                 )
                 if host is not None:
                     await _sync_host_bots(host, coordinator)
@@ -769,28 +658,15 @@ class BotsTuiPlugin(TuiPlugin):
                     bot_id, task_id = active_id, pos[0]
                 else:
                     return CommandResult(notification="Usage: /bot cancel [bot_id] <task_id>")
-                try:
-                    task = await coordinator.cancel_task(bot_id, task_id)
-                except TaskCancelWorktreeError as error:
-                    if host is not None:
-                        await _sync_host_bots(host, coordinator)
-                    return CommandResult(
-                        notification=(
-                            f"Cancelled task {error.task.task_id}: {error.task.title} "
-                            f"(warning: worktree cleanup failed: {error.worktree_error})"
-                        )
-                    )
+                cleanup = opts.get("cleanup_worktree", opts.get("cleanup_worktrees", "")).lower() in (
+                    "1",
+                    "true",
+                    "yes",
+                )
+                task = await coordinator.cancel_task(bot_id, task_id, cleanup_worktree=cleanup)
                 if host is not None:
                     await _sync_host_bots(host, coordinator)
-                if task.status == "cancelled":
-                    return CommandResult(notification=f"Cancelled task {task.task_id}: {task.title}")
-                if task.is_terminal:
-                    return CommandResult(
-                        notification=f"Task {task.task_id} already finished ({task.status}): {task.title}"
-                    )
-                return CommandResult(
-                    notification=f"Task {task.task_id} could not be cancelled (status: {task.status}): {task.title}"
-                )
+                return CommandResult(notification=f"Cancelled task {task.task_id}: {task.title}")
 
             if sub == "delete":
                 bot_id = pos[0] if pos else (opts.get("bot_id") or _active_bot_id(host) or "")
