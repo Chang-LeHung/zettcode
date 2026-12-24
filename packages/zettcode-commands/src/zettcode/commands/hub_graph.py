@@ -32,8 +32,10 @@ from __future__ import annotations
 
 import heapq
 import math
+from collections import OrderedDict
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import dataclass, field
+from threading import Lock
 from typing import Any, Literal
 
 from zettcode.tui import Canvas, Theme
@@ -50,6 +52,8 @@ __all__ = [
     "Picture",
     "State",
     "build",
+    "cached_layout",
+    "clear_layout_cache",
     "colours",
     "glyph",
     "layout",
@@ -516,14 +520,60 @@ def _origin(link: Link, nodes: Mapping[str, Node], total: Mapping[str, int]) -> 
     return a.key if total.get(a.key, 0) >= total.get(b.key, 0) else b.key
 
 
+#: How many laid-out pictures are kept: enough for the sizes a page moves between and a refresh or two of the same
+#: graph, bounded so a long session does not retain every picture it has drawn.
+PICTURE_CACHE_SIZE = 16
+_LayoutKey = tuple[tuple[Node, ...], tuple[Link, ...], int, int]
+_PICTURES: OrderedDict[_LayoutKey, Picture] = OrderedDict()
+_PICTURES_LOCK = Lock()
+
+
+def _layout_key(nodes: Sequence[Node], links: Sequence[Link], width: int, height: int) -> _LayoutKey:
+    return (tuple(nodes), tuple(links), width, height)
+
+
+def cached_layout(nodes: Sequence[Node], links: Sequence[Link], width: int, height: int) -> Picture | None:
+    """Return the picture already laid out for these nodes, links and size, or ``None`` without routing anything."""
+    key = _layout_key(nodes, links, width, height)
+    with _PICTURES_LOCK:
+        picture = _PICTURES.get(key)
+        if picture is not None:
+            _PICTURES.move_to_end(key)
+        return picture
+
+
+def clear_layout_cache() -> None:
+    """Forget every cached picture, for a caller that wants the next layout measured without the cache."""
+    with _PICTURES_LOCK:
+        _PICTURES.clear()
+
+
 def layout(nodes: Sequence[Node], links: Sequence[Link], width: int, height: int) -> Picture:
     """Lay the graph out in a ``width`` by ``height`` rectangle.
 
     The busiest nodes are kept, as many as fit on one ellipse with a lane left between every two boxes (a count that
     does not fit by a row is dropped, and the next smaller is tried); the rest are counted in ``hidden_nodes``.
     Only the strongest :data:`MAX_LINKS` lines are routed, strongest first so the busy ones get the straightest paths;
-    those left out between two drawn nodes are counted in ``undrawn``.
+    those left out between two drawn nodes are counted in ``undrawn``. A picture laid out before for the same nodes,
+    links and size is returned as it was, so opening the page again or repainting an unchanged graph routes nothing.
     """
+    key = _layout_key(nodes, links, width, height)
+    with _PICTURES_LOCK:
+        picture = _PICTURES.get(key)
+        if picture is not None:
+            _PICTURES.move_to_end(key)
+            return picture
+    picture = _layout(nodes, links, width, height)
+    with _PICTURES_LOCK:
+        _PICTURES[key] = picture
+        _PICTURES.move_to_end(key)
+        if len(_PICTURES) > PICTURE_CACHE_SIZE:
+            _PICTURES.popitem(last=False)
+    return picture
+
+
+def _layout(nodes: Sequence[Node], links: Sequence[Link], width: int, height: int) -> Picture:
+    """Route one picture; :func:`layout` is the cached entry point."""
     if not nodes or width <= 0 or height <= 0:
         return Picture(hidden_nodes=len(nodes))
     ranked = rank(nodes, links)

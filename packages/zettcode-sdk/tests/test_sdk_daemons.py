@@ -282,6 +282,54 @@ def test_a_daemon_with_no_state_is_still_listed_by_the_name_of_its_folder(folder
     assert found.session_id == "01odd" and found.status == "dead" and found.workspace == ""
 
 
+def test_a_warm_daemon_listing_reuses_parsed_states_and_unchanged_folders(folders, monkeypatch):
+    project = folders / "project"
+    project.mkdir()
+    record(project, "01a", started_at=1.0, name="old")
+
+    parsed: list[str] = []
+    original = State._load_uncached.__func__
+
+    def parse(cls, folder):
+        parsed.append(folder.name)
+        return original(cls, folder)
+
+    monkeypatch.setattr(State, "_load_uncached", classmethod(parse))
+    walked: list[Path] = []
+    original_iterdir = Path.iterdir
+
+    def iterdir(self: Path):
+        walked.append(self)
+        return original_iterdir(self)
+
+    monkeypatch.setattr(Path, "iterdir", iterdir)
+    first = daemons.list_daemons()
+    scans = len(walked)
+    assert parsed == ["01a"] and first[0].name == "old"
+
+    second = daemons.list_daemons()
+    assert second == first
+    assert parsed == ["01a"], "a warm listing did not re-read the state JSON"
+    assert len(walked) == scans, "nor walk unchanged workspace folders again"
+
+    entry = Registry().record(project, "01a")
+    assert entry.state is not None
+    entry.save(dataclasses.replace(entry.state, name="new"))
+    changed = daemons.list_daemons()
+    assert changed[0].name == "new" and parsed == ["01a", "01a"], "a changed state file is read again"
+
+    entry.end_beat()
+    dead = daemons.list_daemons()
+    assert dead[0].status == "dead" and parsed == ["01a", "01a"], "liveness is still checked from the heartbeat"
+    entry.beat()
+    assert daemons.list_daemons()[0].status == "idle"
+
+    record(project, "01b", started_at=2.0)
+    assert {item.session_id for item in daemons.list_daemons()} == {"01a", "01b"}
+    Registry().record(project, "01b").remove()
+    assert {item.session_id for item in daemons.list_daemons()} == {"01a"}
+
+
 def test_the_levels_the_sdk_offers_are_the_daemons_own():
     """The SDK and the daemon spell the same native shell levels."""
     from zettcode.daemon import PERMISSIONS

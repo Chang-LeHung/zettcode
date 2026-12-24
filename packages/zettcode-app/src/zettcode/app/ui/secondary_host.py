@@ -701,9 +701,9 @@ class _RemoteClient:
         """Return the read-only broker roster snapshot."""
         return self._shell.client.peers()
 
-    async def traffic_graph(self, window: int = 0) -> dict[str, Any]:
+    async def traffic_graph(self, window: int = 0, *, brief: bool = False) -> dict[str, Any]:
         """Return the read-only broker traffic graph."""
-        return await self._shell.client.traffic_graph(window=window)
+        return await self._shell.client.traffic_graph(window=window, brief=brief)
 
     async def session_stats(self, ids: list[str] | tuple[str, ...] | None = None) -> list[SessionStatsInfo]:
         if not (self._shell._background_started or self._shell._worker_pool is not None):

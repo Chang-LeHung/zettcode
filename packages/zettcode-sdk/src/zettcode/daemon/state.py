@@ -23,9 +23,11 @@ import math
 import os
 import shutil
 import time
+from collections import OrderedDict
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
+from threading import Lock
 from typing import TYPE_CHECKING, Literal
 
 from zettcode.filelock import SingletonLock
@@ -225,8 +227,31 @@ class State:
         """Return the state recorded in ``folder``, or ``None`` when there is none to believe.
 
         A file that does not parse, or that names another protocol, is no answer: the folder is then reported by its
-        name alone, which is enough to kill it and see it is not one of ours.
+        name alone, which is enough to kill it and see it is not one of ours. A state file whose stamp has not changed
+        is answered from the listing cache, so a folder read twice is parsed once.
         """
+        path = folder / STATE_FILE
+        try:
+            info = path.stat()
+        except OSError:
+            return None
+        stamp = (info.st_mtime_ns, info.st_size, info.st_ino, info.st_ctime_ns)
+        with _STATE_CACHE_LOCK:
+            cached = _STATE_CACHE.get(path)
+            if cached is not None and cached[0] == stamp:
+                _STATE_CACHE.move_to_end(path)
+                return cached[1]
+        state = cls._load_uncached(folder)
+        with _STATE_CACHE_LOCK:
+            _STATE_CACHE[path] = (stamp, state)
+            _STATE_CACHE.move_to_end(path)
+            if len(_STATE_CACHE) > _STATE_CACHE_SIZE:
+                _STATE_CACHE.popitem(last=False)
+        return state
+
+    @classmethod
+    def _load_uncached(cls, folder: Path) -> State | None:
+        """Read and validate the state file itself, without consulting the listing cache."""
         from zettcode.engine.plugins.children import decode_json, validate_child_state
 
         try:
@@ -337,6 +362,20 @@ class State:
                     temporary.unlink(missing_ok=True)
                     raise
                 time.sleep(0.01 * (attempt + 1))
+
+
+#: Listing caches: a parsed state keyed by its file stamp, a directory's children keyed by the directory's own stamp,
+#: and whether a daemon folder still holds any record file keyed by the folder's stamp. Stamps make a warm listing
+#: avoid re-reading state JSONs and workspace folders while a new, removed or changed one is still noticed at once.
+_STATE_CACHE: OrderedDict[Path, tuple[tuple[int, int, int, int], State | None]] = OrderedDict()
+_STATE_CACHE_LOCK = Lock()
+_STATE_CACHE_SIZE = 2048
+_FOLDERS_CACHE: OrderedDict[Path, tuple[tuple[int, int], tuple[Path, ...]]] = OrderedDict()
+_FOLDERS_CACHE_LOCK = Lock()
+_FOLDERS_CACHE_SIZE = 4096
+_PRESENT_CACHE: OrderedDict[Path, tuple[tuple[int, int], bool]] = OrderedDict()
+_PRESENT_CACHE_LOCK = Lock()
+_PRESENT_CACHE_SIZE = 2048
 
 
 class Record:
@@ -583,15 +622,8 @@ class Registry:
         found: list[Record] = []
         for workspace in self._folders(self.root):
             for folder in self._folders(workspace):
-                for name in (STATE_FILE, BEAT_FILE, LOG_FILE):
-                    try:
-                        (folder / name).stat()
-                    except FileNotFoundError:
-                        continue
-                    except OSError:
-                        pass  # Denied access is not proof of absence; keep the record for explicit recovery.
+                if _record_present(folder):
                     found.append(Record(folder))
-                    break
         return tuple(found)
 
     def find(self, session_id: str) -> Record | None:
@@ -600,11 +632,62 @@ class Registry:
 
     @staticmethod
     def _folders(path: Path) -> tuple[Path, ...]:
-        """Return the directories directly under ``path``, or nothing when it cannot be read."""
+        """Return the directories directly under ``path``, or nothing when it cannot be read.
+
+        The answer is kept while the directory's own stamp has not moved: a warm listing walks the root and its
+        workspaces without reading the same folder names from the filesystem again, and a folder added or removed
+        moves the stamp it is checked against.
+        """
         try:
-            return tuple(sorted(item for item in path.iterdir() if item.is_dir()))
+            info = path.stat()
         except OSError:
             return ()
+        stamp = (info.st_mtime_ns, info.st_ino)
+        with _FOLDERS_CACHE_LOCK:
+            cached = _FOLDERS_CACHE.get(path)
+            if cached is not None and cached[0] == stamp:
+                _FOLDERS_CACHE.move_to_end(path)
+                return cached[1]
+        try:
+            found = tuple(sorted(item for item in path.iterdir() if item.is_dir()))
+        except OSError:
+            found = ()
+        with _FOLDERS_CACHE_LOCK:
+            _FOLDERS_CACHE[path] = (stamp, found)
+            _FOLDERS_CACHE.move_to_end(path)
+            if len(_FOLDERS_CACHE) > _FOLDERS_CACHE_SIZE:
+                _FOLDERS_CACHE.popitem(last=False)
+        return found
+
+
+def _record_present(folder: Path) -> bool:
+    """Return whether a daemon folder still holds a state, heartbeat or log, cached by the folder's own stamp."""
+    try:
+        info = folder.stat()
+    except OSError:
+        return False
+    stamp = (info.st_mtime_ns, info.st_ino)
+    with _PRESENT_CACHE_LOCK:
+        cached = _PRESENT_CACHE.get(folder)
+        if cached is not None and cached[0] == stamp:
+            _PRESENT_CACHE.move_to_end(folder)
+            return cached[1]
+    present = False
+    for name in (STATE_FILE, BEAT_FILE, LOG_FILE):
+        try:
+            (folder / name).stat()
+        except FileNotFoundError:
+            continue
+        except OSError:
+            pass  # Denied access is not proof of absence; keep the record for explicit recovery.
+        present = True
+        break
+    with _PRESENT_CACHE_LOCK:
+        _PRESENT_CACHE[folder] = (stamp, present)
+        _PRESENT_CACHE.move_to_end(folder)
+        if len(_PRESENT_CACHE) > _PRESENT_CACHE_SIZE:
+            _PRESENT_CACHE.popitem(last=False)
+    return present
 
 
 def _default_root() -> Path:

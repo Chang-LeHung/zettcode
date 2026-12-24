@@ -759,6 +759,65 @@ def test_a_window_too_small_for_the_picture_forgets_the_selection_so_no_arrow_mo
     assert "esc deselect" not in opened.footer and "esc close" in opened.footer, "the footer says what Esc does now"
 
 
+def test_a_second_open_of_the_same_graph_reuses_the_laid_out_picture(monkeypatch):
+    from zettcode.commands import hub_graph
+
+    hub_graph.clear_layout_cache()
+    calls: list[int] = []
+    original = hub_graph._layout
+
+    def counted(*args: object) -> object:
+        calls.append(1)
+        return original(*args)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(hub_graph, "_layout", counted)
+    try:
+        first = _rendered(HubPage(_graph_data(), on_close=lambda: None), 110, 32)
+        second = _rendered(HubPage(_graph_data(), on_close=lambda: None), 110, 32)
+        assert second == first
+        assert len(calls) == 1, "the second page reused the picture for the same nodes, links and size"
+    finally:
+        hub_graph.clear_layout_cache()
+
+
+def test_a_running_loop_draws_the_first_frame_before_laying_the_graph_out(monkeypatch):
+    from zettcode.commands import hub_graph
+
+    reference = _rendered(HubPage(_graph_data(), on_close=lambda: None), 110, 32)
+    hub_graph.clear_layout_cache()
+    calls: list[int] = []
+    original = hub_graph._layout
+
+    def counted(*args: object) -> object:
+        calls.append(1)
+        return original(*args)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(hub_graph, "_layout", counted)
+
+    async def scenario() -> list[str]:
+        opened = HubPage(_graph_data(), on_close=lambda: None)
+        app = TuiApp(opened, width=110, height=32)
+        app.mount()
+        try:
+            first = _rendered(opened, 110, 32)
+            assert any("laying out the graph" in row for row in first)
+            assert calls == [], "the first frame did not wait for the A* routing"
+            task = opened._layout_task
+            assert task is not None
+            await task
+            await asyncio.sleep(0)
+            return _rendered(opened, 110, 32)
+        finally:
+            app.close()
+
+    try:
+        settled = asyncio.run(scenario())
+    finally:
+        hub_graph.clear_layout_cache()
+    assert settled == reference, "the picture drawn after the worker finished is the same one"
+    assert calls == [1], "the routing ran once, off the first frame"
+
+
 def test_the_empty_picture_says_whether_there_was_nothing_or_the_read_failed():
     assert "no session has talked" in "\n".join(_rendered(HubPage(HubData(), on_close=lambda: None), 80, 24))
     failed = HubData(graph_ok=False)
@@ -810,6 +869,8 @@ class _FakeClient:
         self.workspace = workspace
         #: The stretch of messages each reading asked the broker for, oldest request first: one call per widening.
         self.asked: list[int] = []
+        #: Whether each graph call was the brief routing-only form.
+        self.briefs: list[bool] = []
         # The broker's roster agrees with the client's cached peers unless one has just disconnected.
         self._graph = (
             graph
@@ -833,8 +894,9 @@ class _FakeClient:
             )()
         ]
 
-    async def traffic_graph(self, window: int = 0) -> dict[str, object]:
+    async def traffic_graph(self, window: int = 0, *, brief: bool = False) -> dict[str, object]:
         self.asked.append(window)
+        self.briefs.append(brief)
         if isinstance(self._graph, Exception):
             raise self._graph
         return self._graph
@@ -988,6 +1050,15 @@ def test_the_sessions_tab_is_the_roster_and_no_stored_session_is_added_to_it(tmp
 
     assert [peer.session_id for peer in reading.peers] == ["p-1"]
     assert not hasattr(reading, "offline")
+
+
+def test_the_graph_is_read_without_the_message_bodies(tmp_path, daemons_on_disk):
+    client = _FakeClient(tmp_path)
+
+    reading = _read(client)
+
+    assert client.briefs and all(client.briefs), "the Hub routes who talked to whom and never draws the message text"
+    assert reading.graph_ok
 
 
 def test_the_daemons_tab_lists_every_record_and_the_history_tab_the_stored_sessions_nothing_runs(
@@ -1252,7 +1323,7 @@ def test_the_picture_widens_its_stretch_of_messages_until_it_has_enough_sessions
     pages = {64: narrow, 128: wide}
     client = _FakeClient(tmp_path, narrow)
 
-    async def traffic_graph(window: int = 0) -> dict[str, object]:
+    async def traffic_graph(window: int = 0, *, brief: bool = False) -> dict[str, object]:
         client.asked.append(window)
         return pages[window]
 
@@ -1320,7 +1391,7 @@ def test_widening_stops_at_the_widest_stretch_one_picture_reads(tmp_path, daemon
 
     client = _FakeClient(tmp_path, page(hub_graph.WINDOW_STEP))
 
-    async def traffic_graph(window: int = 0) -> dict[str, object]:
+    async def traffic_graph(window: int = 0, *, brief: bool = False) -> dict[str, object]:
         client.asked.append(window)
         return page(window)
 
@@ -1722,6 +1793,72 @@ def test_a_slow_roster_is_blamed_on_the_roster_not_on_the_daemons(tmp_path, daem
 
     steps = dict(reading.steps)
     assert steps["peers"] >= 55 and steps["peers"] > steps["daemons"], steps
+
+
+def test_the_one_second_clock_skips_a_repaint_when_nothing_visible_changed(monkeypatch):
+    from zettcode.commands import hub as hub_module
+
+    opened = HubPage(
+        data(peers=(Peer("main", "t", "idle", "/w", activity=NOW - 30),), daemons=()),
+        on_close=lambda: None,
+    )
+    opened._show(SESSIONS)
+
+    class Loop:
+        def __init__(self) -> None:
+            self.callbacks: list = []
+
+        def call_later(self, delay: float, callback: object) -> object:
+            self.callbacks.append(callback)
+            return type("Timer", (), {"cancel": lambda self: None})()
+
+    loop = Loop()
+    monkeypatch.setattr(asyncio, "get_running_loop", lambda: loop)
+    opened.on_mount()
+    tick = loop.callbacks[0]
+    shown: list[int] = []
+    monkeypatch.setattr(opened, "_show", lambda tab: shown.append(tab))
+    now = NOW + 5
+    monkeypatch.setattr(hub_module.time, "time", lambda: now)
+
+    tick()
+    assert shown == [], "30 seconds ago is still just now five seconds later"
+    assert opened.data.now == NOW + 5
+    assert len(loop.callbacks) == 2, "the clock keeps ticking after a skipped frame"
+
+    now = NOW + 65
+    tick()
+    assert shown == [SESSIONS], "the LAST cell turns to 1m ago and the tab is shown again"
+
+    opened.tab = GRAPH
+    shown.clear()
+    now = NOW + 130
+    tick()
+    assert shown == [], "the graph tab has no cell that reads the clock"
+
+
+def test_workspace_matching_is_memoized_by_the_pair_of_paths(monkeypatch, tmp_path):
+    from zettcode.commands import hub as hub_module
+
+    here = tmp_path / "project"
+    here.mkdir()
+    resolved = here.resolve()
+    calls: list[Path] = []
+    original = Path.resolve
+
+    def resolve(self: Path, *args: object, **kwargs: object) -> Path:
+        calls.append(self)
+        return original(self, *args, **kwargs)
+
+    hub_module._is_in.cache_clear()
+    monkeypatch.setattr(Path, "resolve", resolve)
+    try:
+        assert hub_module._is_in(str(here), resolved)
+        assert hub_module._is_in(str(here), resolved)
+        assert len(calls) == 1, "the later passes of a reading reuse the resolved workspace"
+        assert not hub_module._is_in("", resolved)
+    finally:
+        hub_module._is_in.cache_clear()
 
 
 def test_the_tables_have_their_titles_centered_over_their_columns():
@@ -2271,17 +2408,24 @@ def test_hub_context_reads_the_roster_and_history_metadata(tmp_path, daemons_on_
             ]
 
         async def saved_branch_cache(self, history, daemons):
-            assert history == ("old", "older")
+            calls.append((tuple(history), tuple(daemons)))
+            if history:
+                assert tuple(history) == ("old", "older")
             assert (str(tmp_path), "run-1") not in daemons, "a native branch report wins even when it is a miss"
-            return {"old": BranchCache(100, 100, 1)}, {}
+            return ({"old": BranchCache(100, 100, 1)} if history else {}), {}
 
+    calls: list[tuple[tuple[str, ...], tuple[tuple[str, str], ...]]] = []
     client.sessions = Listed()
     daemons_on_disk[0].parent_session_id = "self-1"
     daemons_on_disk[0].cache_hit_rate = 0.99
     daemons_on_disk[0].branch_cache = BranchCache(0, 500, 1)
     daemons_on_disk[0].context_window = 100_000
     daemons_on_disk[0].compaction_max_tokens = 45_500
-    reading = _read(client)
+    graph_first = _read(client)
+    assert [history for history, _ in calls] == [()], "a Graph-first reading does not ask for stored conversations"
+    assert all(row.branch_cache is None for row in graph_first.stored)
+    reading = asyncio.run(HubCommand()._read(client, history=True))
+    assert calls[-1][0] == ("old", "older"), "the History reading asks for the stored rows' branch counters"
     live = hub._session_table(reading)
     history = hub._history_table(reading)
     assert [row.value for row in live.filtered("ONLINE-MODEL 16.0k").items] == ["online"]
@@ -2644,16 +2788,21 @@ async def test_legacy_branch_cache_matches_the_statusline_after_resume_and_rewin
     async with Client(config=config) as client:
         command = HubCommand()
         history = await command._read(client)
+        assert parsed == [], "opening on Graph does not parse the stored conversation's branch"
         started = []
         page = HubPage(history, on_close=lambda: None, on_start=started.append)
         page._show(HISTORY)
+        assert "50.00%" not in _rendered(page, 140, 12)[5], "the History row waits for its branch counters"
+        await command._history(page, client)
         assert "50.00%" in _rendered(page, 140, 12)[5]
+        assert parsed == [transcript]
         assert page._daemon().workspace == str(config.workspace)
         assert history.daemons[0].activity == foreign.updated_at
         page.capture_event(_key("enter"), None)
         assert not started and "another daemon record uses this session ID" in page.data.note
-        assert (await command._read(client)).stored[0].branch_cache == BranchCache(50, 100, 1)
-        assert parsed == [transcript]
+        refreshed = await command._reading(page, client)
+        assert refreshed.stored[0].branch_cache == BranchCache(50, 100, 1)
+        assert parsed == [transcript], "a refresh reuses the branch reader's parsed snapshot"
         assert transcript.read_bytes() == original and not metadata.exists()
 
         await client.sessions.open(session_id)
@@ -2675,6 +2824,67 @@ async def test_legacy_branch_cache_matches_the_statusline_after_resume_and_rewin
         await client.session.ask("side question with unreported cache")
         assert "cache" not in usage_parts(client.usage)
         assert hub._cache_cell(client.branch_cache) == NEVER
+
+
+def test_history_reads_the_stored_branch_counters_only_when_its_tab_is_first_shown(tmp_path, daemons_on_disk):
+    from zettcode.commands import hub
+
+    class RecordingSessions(_FakeSessions):
+        def __init__(self, ids: list[str]) -> None:
+            super().__init__(ids)
+            self.branch_calls: list[tuple[tuple[str, ...], tuple[tuple[str, str], ...]]] = []
+
+        async def saved_branch_cache(self, history, daemons):
+            self.branch_calls.append((tuple(history), tuple(daemons)))
+            return ({"old-9": BranchCache(75, 100, 1)} if history else {}), {}
+
+    client = _FakeClient(tmp_path)
+    sessions = RecordingSessions(["self-1", "p-1", "old-9", "run-1"])
+    client.sessions = sessions
+    command = HubCommand()
+
+    async def scenario() -> None:
+        reading = await command._read(client)
+        assert sessions.branch_calls and all(history == () for history, _ in sessions.branch_calls)
+        assert reading.stored and all(row.branch_cache is None for row in reading.stored)
+        pending: list = []
+        page = HubPage(
+            reading,
+            on_close=lambda: None,
+            on_history=lambda: pending.append(asyncio.ensure_future(command._history(page, client))),
+        )
+        for tab in (GRAPH, SESSIONS, DAEMONS, CHILDREN):
+            page._show(tab)
+            calls = len(sessions.branch_calls)
+            await command._reading(page, client)
+            assert all(history == () for history, _ in sessions.branch_calls[calls:]), TABS[tab]
+        assert not pending, "no non-History tab asks for the stored branch counters"
+
+        page._show(HISTORY)
+        assert len(pending) == 1
+        await pending[0]
+        assert sessions.branch_calls[-1] == (("old-9",), ())
+        stored = {row.session_id: row for row in page.data.stored}
+        assert stored["old-9"].branch_cache == BranchCache(75, 100, 1) and page.data.history_cached
+        table = hub._history_table(page.data)
+        assert table.cells[0][table.titles.index("CACHE") - 1] == "75.00%"
+
+        calls = len(sessions.branch_calls)
+        refreshed = await command._reading(page, client)
+        assert any(history == ("old-9",) for history, _ in sessions.branch_calls[calls:]), (
+            "a refresh while History is in front reads its counters"
+        )
+        assert refreshed.stored[0].branch_cache == BranchCache(75, 100, 1)
+
+        page._show(GRAPH)
+        calls = len(sessions.branch_calls)
+        graph_data = await command._reading(page, client)
+        assert all(history == () for history, _ in sessions.branch_calls[calls:])
+        assert page.set_data(graph_data)
+        kept = next(row for row in page.data.stored if row.session_id == "old-9")
+        assert kept.branch_cache == BranchCache(75, 100, 1), "leaving History keeps what it already showed"
+
+    asyncio.run(scenario())
 
 
 def test_history_fallback_ids_use_shortest_visible_unique_prefix_or_tail():

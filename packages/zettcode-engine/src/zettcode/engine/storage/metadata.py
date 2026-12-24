@@ -216,19 +216,31 @@ class SessionListing(list[_Row]):
         self.legacy_limited = legacy_limited
 
 
-def info_of(metadata: SessionMetadata, conversation: Path | None = None) -> SessionInfo:
+def info_of(
+    metadata: SessionMetadata,
+    conversation: Path | None = None,
+    *,
+    conversation_mtime_ns: int | None = None,
+) -> SessionInfo:
     """Return the list row a session's metadata makes, with its real last-activity time.
 
     Args:
         metadata: The session's own file.
         conversation: The conversation file, whose modification time is when the session last
             changed; ``None`` leaves the stored time as it is.
+        conversation_mtime_ns: The conversation file's already-read modification time, for a
+            caller that statted it; ``None`` reads ``conversation``.
     """
+    updated = (
+        effective_updated_at(metadata, conversation)
+        if conversation_mtime_ns is None
+        else _effective_updated_at_ns(metadata, conversation_mtime_ns)
+    )
     return SessionInfo(
         metadata.session_id,
         metadata.title,
         metadata.created_at,
-        effective_updated_at(metadata, conversation),
+        updated,
         metadata.model,
         metadata.context_tokens,
         metadata.context_window,
@@ -263,7 +275,17 @@ def effective_updated_at(metadata: SessionMetadata, conversation: Path | None) -
     if conversation is None:
         return _aware_saved_time(saved)
     try:
-        modified = datetime.fromtimestamp(conversation.stat().st_mtime_ns / 1e9, tz=timezone.utc)
+        modified_ns = conversation.stat().st_mtime_ns
+    except (OSError, OverflowError, ValueError):
+        return _aware_saved_time(saved)
+    return _effective_updated_at_ns(metadata, modified_ns)
+
+
+def _effective_updated_at_ns(metadata: SessionMetadata, modified_ns: int) -> datetime:
+    """Return the later of the saved time and a conversation modification time in nanoseconds."""
+    saved = metadata.updated_at
+    try:
+        modified = datetime.fromtimestamp(modified_ns / 1e9, tz=timezone.utc)
     except (OSError, OverflowError, ValueError):
         return _aware_saved_time(saved)
     try:

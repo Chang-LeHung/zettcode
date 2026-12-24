@@ -1028,7 +1028,7 @@ class Client:
         if messenger is not None:
             messenger.client.observe(callback)
 
-    async def traffic_graph(self, window: int = 0) -> dict[str, Any]:
+    async def traffic_graph(self, window: int = 0, *, brief: bool = False) -> dict[str, Any]:
         """Return the broker's picture: ``sessions``, ``groups``, ``edges`` (messages per pair) and ``recent``.
 
         With ``window``, only the newest that many one-to-one messages are counted: an edge's ``count`` is what the
@@ -1037,13 +1037,15 @@ class Client:
         sessions this broker has recorded one for) — and ``last``, a map from a session id to when it last took part
         in a one-to-one message. A page that draws the recent past widens its stretch with ``more`` until it holds
         enough sessions to fill its picture, instead of ranking every session ever seen, and dates its list rows by
-        ``last`` rather than by the stretch. :mod:`zettcode.broker.protocol` is the shape itself.
+        ``last`` rather than by the stretch. With ``brief``, ``recent`` leaves out the message text and delivery
+        details, keeping the routing fields a graph of who talked to whom needs. :mod:`zettcode.broker.protocol` is
+        the shape itself.
 
         Raises:
             ConfigurationError: This client did not join the sessions.
             SendError: The broker is not reachable.
         """
-        return await self._traffic("graph", window)
+        return await self._traffic("graph", window, brief)
 
     async def traffic_older(self, before: int, limit: int = 50, group: str = "") -> dict[str, Any]:
         """Return the stored messages before the one with id ``before``, oldest first, and whether ``more`` remain.
@@ -1070,7 +1072,8 @@ class Client:
         try:
             client = messenger.client
             if what == "graph":
-                return await client.graph(*args)
+                window, brief = args
+                return await client.graph(window, brief=brief) if brief else await client.graph(window)
             return await (client.older(*args) if what == "older" else client.timeline(*args))
         except BrokerSendError as error:
             raise SendError(error.reason, str(error)) from error

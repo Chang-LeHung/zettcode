@@ -891,6 +891,27 @@ async def test_the_graph_can_be_asked_for_a_stretch_of_the_newest_messages(tmp_p
     assert asked == [0, 128], "no window is the whole history, and a window reaches the broker as it was asked"
 
 
+async def test_a_brief_graph_reaches_the_broker_with_the_brief_flag(tmp_path):
+    asked: list[tuple[int, bool]] = []
+
+    class Wire:
+        async def graph(self, window: int = 0, *, brief: bool = False):
+            asked.append((window, brief))
+            return {"sessions": [], "groups": [], "edges": [], "recent": [], "window": {"asked": window, "more": False}}
+
+    class Messenger:
+        client = Wire()
+
+        async def close(self):
+            """Leaving the client closes the line; this one holds nothing."""
+
+    async with client_for(tmp_path) as client:
+        client._messenger = Messenger()  # type: ignore[assignment]
+        await client.traffic_graph(window=64, brief=True)
+
+    assert asked == [(64, True)]
+
+
 def test_a_stream_line_of_the_broker_is_read_in_one_place():
     from zettcode.sdk.types import StreamEvent
 
