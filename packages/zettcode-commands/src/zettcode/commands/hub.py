@@ -290,20 +290,15 @@ class Table:
     name_width: int = 4
     #: Minimum CTX width without the optional compaction hint; zero for tables without a hint.
     ctx_usage_width: int = 0
-    #: Required MODEL width, including the reasoning level a daemon record reports beside its model; zero for tables
-    #: without one. Other columns hide or scroll before this level is dropped.
-    model_width: int = 0
     #: Daemon or History rows, kept in display order even when two workspaces use the same UUID.
     daemon_rows: tuple[Daemon | None, ...] = ()
 
     @property
     def minimum_widths(self) -> tuple[int, ...]:
-        """The widths the columns need without the optional CTX compaction hint."""
+        """The widths the columns need without the optional CTX hint; MODEL keeps any reported level in its width."""
         widths = list(self.widths)
         if self.ctx_usage_width:
             widths[self.titles.index("CTX") - 1] = self.ctx_usage_width
-        if self.model_width:
-            widths[self.titles.index("MODEL") - 1] = self.model_width
         return tuple(widths)
 
     def fits(self, room: int, *, hints: bool) -> bool:
@@ -708,7 +703,8 @@ _COMPACTION_HINT = " · compact at "
 #: mark: that column is the daemon's own tally or nothing, and the saved index never fills it.
 SAVED_MARK = "*"
 #: What joins a daemon's model to the reasoning level its record reports, in the MODEL cell and what it is found by.
-#: The joined cell is the MODEL column's required width, so other columns hide or scroll before the level drops.
+#: The joined cell is the MODEL column's required width: an on-screen MODEL keeps it whole, and a window too narrow
+#: for every column scrolls columns instead of clipping the level.
 _EFFORT_MARK = " · "
 # Reserve all three numeric slots when a threshold is present, even before the first measured request.
 _CTX_USAGE_WIDTH = len("100.0% (999.9k)")
@@ -770,10 +766,11 @@ def _model_parts(cell: str) -> tuple[str, str, str]:
 def _fitted_model(cell: str, budget: int) -> str:
     """Fit a MODEL cell into ``budget`` columns, dropping the level whole only when the whole cell cannot fit.
 
-    The level is part of the MODEL column's required width, so a visible column keeps it beside the model name and
-    the other columns move out of the window instead. A level is never shortened, because a cut ``hig`` would read as
-    another level; only a clipped budget too narrow for the model and level together leaves the name, which the
-    caller cuts if even that does not fit.
+    The level is part of the MODEL column's required width, so a MODEL column on screen has room for the whole cell
+    and keeps it beside the model name; a window too narrow for every column scrolls columns, possibly MODEL itself,
+    rather than clipping the level. A level is never shortened, because a cut ``hig`` would read as another level;
+    only a clipped budget too narrow for the model and level together leaves the name, which the caller cuts if even
+    that does not fit.
     """
     model, mark, _ = _model_parts(cell)
     return model if mark and display_width(cell) > budget else cell
@@ -846,7 +843,8 @@ def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Tab
         )
         model = daemon.model or (NEVER if notice else "no model")
         # The reasoning level the record reports, beside the model it belongs to: a stored session has no record and
-        # so no level, and no model at all leaves the hint off rather than writing a level next to "no model".
+        # so no level, and no model at all leaves the hint off rather than writing a level next to "no model". The
+        # joined cell is the MODEL column's required width, so a visible column keeps it whole.
         effort = "" if notice or not daemon.model else daemon.effort
         context = context_cell(index)
         cache = _cache_cell(_row_cache(daemon))
@@ -893,13 +891,6 @@ def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Tab
         marked_width = usage_width + int(any(daemon.saved_context for daemon in items))
         minimum = marked_width if any(head for head, _, _ in contexts) else len("CTX")
         table = dataclasses.replace(table, ctx_usage_width=minimum)
-    model_index = titles.index("MODEL") - 1
-    if any(_model_parts(cells[model_index])[1] for cells in table.cells if cells):
-        # The level a daemon record reports is part of the MODEL column's required width, never a spare-room hint:
-        # a window too narrow for every column hides or scrolls other columns rather than dropping the level, and
-        # only a clipped single-column budget drops it whole (see `_fitted_model`).
-        table = dataclasses.replace(table, model_width=table.widths[model_index])
-
     if notice and data.offline_cut and not data.offline_legacy_limited:
         # A row of words, not a session: it cannot be marked or acted on, and no search keeps it.
         cut = ListItem(None, "\u2026", f"only the newest {OFFLINE_LIMIT} stored sessions were looked at", disabled=True)
