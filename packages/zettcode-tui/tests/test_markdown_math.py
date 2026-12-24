@@ -395,3 +395,93 @@ def test_streaming_inline_math_renders_only_after_its_delimiter_arrives():
     assert document.lines(80)[0].text == r"A $\alpha^2"
     document.append("$.")
     assert document.lines(80)[0].text == "A α²."
+
+
+_DISPLAY_FORMULAS_WITH_DOTS_AND_TOP = [
+    (
+        r"t \in \mathbb R \longleftarrow [\sin(1000t\cdot f_1),\dots,\sin(1000t\cdot f_{32}),"
+        r" \cos(1000t\cdot f_1),\dots,\cos(1000t\cdot f_{32})]",
+        "t ∈ ℝ ⟵",
+    ),
+    (
+        r"\text{freq}_i = \exp\left(-\ln(10000)\cdot \frac{i}{31}\right),\quad i=0,\dots,31",
+        "freqᵢ = exp",
+    ),
+    (r"1,\ 0.74,\ 0.55,\ \dots,\ 0.0001", "1, 0.74, 0.55, …, 0.0001"),
+    (
+        r"\text{Attention}(Q,K,V) = \text{softmax}\left(\frac{QK^\top}{\sqrt{d_k}}\right)V",
+        "Attention(Q,K,V) = softmax",
+    ),
+]
+
+
+@pytest.mark.parametrize(("body", "fragment"), _DISPLAY_FORMULAS_WITH_DOTS_AND_TOP)
+def test_display_formulas_with_dots_and_transpose_render_rows(body, fragment):
+    rows = render_formula(body, width=120)
+
+    assert rows is not None
+    assert any(fragment in row for row in rows)
+    assert all("\\" not in row for row in rows)
+
+
+@pytest.mark.parametrize(("body", "fragment"), _DISPLAY_FORMULAS_WITH_DOTS_AND_TOP)
+def test_fenced_display_formulas_do_not_emit_delimiters_or_raw_latex(body, fragment):
+    rows = _lines(f"$$\n{body}\n$$")
+
+    assert any(fragment in row for row in rows)
+    assert all("$$" not in row for row in rows)
+    assert all("\\" not in row for row in rows)
+    assert all(r"\dots" not in row and r"\top" not in row for row in rows)
+
+
+def test_compact_and_inline_math_render_dots_and_transpose():
+    assert _lines(r"$$a,\dots,z$$") == ["a,…,z"]
+    assert _lines(r"$a,\dots,z$") == ["a,…,z"]
+    assert _lines(r"$$QK^\top$$") == ["  ⊤", "QK"]
+    assert _lines(r"$QK^\top$") == ["QK^{⊤}"]
+    assert _lines(r"$$QK^\top$$", width=2) == _lines(r"$QK^\top$", width=2)
+
+
+@pytest.mark.parametrize(
+    ("command", "symbol"),
+    [
+        (r"\dots", "…"),
+        (r"\dotsb", "…"),
+        (r"\dotsc", "…"),
+        (r"\dotsm", "…"),
+        (r"\dotso", "…"),
+        (r"\top", "⊤"),
+        (r"\bot", "⊥"),
+        (r"\circ", "∘"),
+        (r"\star", "⋆"),
+        (r"\ast", "∗"),
+        (r"\dagger", "†"),
+        (r"\ddagger", "‡"),
+        (r"\wedge", "∧"),
+        (r"\vee", "∨"),
+        (r"\land", "∧"),
+        (r"\lor", "∨"),
+        (r"\neg", "¬"),
+        (r"\lnot", "¬"),
+        (r"\setminus", "∖"),
+        (r"\triangle", "△"),
+        (r"\vert", "|"),
+        (r"\Vert", "‖"),
+        (r"\bmod", "mod"),
+        (r"\therefore", "∴"),
+        (r"\because", "∵"),
+        (r"\leftrightarrow", "↔"),
+        (r"\gets", "←"),
+        (r"\langle", "⟨"),
+        (r"\rangle", "⟩"),
+        (r"\lfloor", "⌊"),
+        (r"\rfloor", "⌋"),
+        (r"\lceil", "⌈"),
+        (r"\rceil", "⌉"),
+        (r"\cong", "≅"),
+        (r"\gg", "≫"),
+        (r"\ll", "≪"),
+    ],
+)
+def test_standard_symbol_commands_are_supported(command, symbol):
+    assert _lines(f"$$a {command} b$$", width=120) == [f"a {symbol} b"]
