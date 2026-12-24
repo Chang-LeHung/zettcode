@@ -270,6 +270,8 @@ def test_task_store_creates_lists_gets_updates_and_deletes_records(tmp_path: Pat
     with pytest.raises(ConfigurationError):
         store.create_task("bot-1", "Bad", "Bad id", task_id="../escape")
     with pytest.raises(ConfigurationError):
+        store.create_task("bot-1", "Bad", "Bad id", task_id=123)  # type: ignore[arg-type]
+    with pytest.raises(ConfigurationError):
         store.create_task("bot-1", " ", "No title")
     with pytest.raises(ConfigurationError):
         store.create_task("bot-1", "No prompt", "  ")
@@ -380,6 +382,43 @@ def test_task_record_roundtrip_statuses_and_malformed_records():
     )
     assert parsed is not None and parsed.status == "running" and parsed.note == ""
     assert not hasattr(parsed, "depends_on")
+
+    # Wrong field types degrade to safe defaults instead of rejecting the whole record.
+    tolerant = BotTask.from_dict(
+        {
+            "bot_id": "bot-1",
+            "task_id": "t2",
+            "title": "T",
+            "prompt": "P",
+            "branch": 5,
+            "note": ["old"],
+            "worktree_path": 12,
+            "daemon_session_id": {"id": "d"},
+            "model": "",
+            "created_at": "yesterday",
+            "updated_at": True,
+        }
+    )
+    assert tolerant is not None
+    assert tolerant.branch == "" and tolerant.note == "" and tolerant.worktree_path is None
+    assert tolerant.daemon_session_id is None and tolerant.model is None
+    assert tolerant.created_at == 0.0 and tolerant.updated_at == 0.0
+
+
+def test_compatibility_shims_remain_importable_without_becoming_public_api():
+    from zettcode.sdk import bot_runner as bot_runner_module
+    from zettcode.sdk import bot_tasks as bot_tasks_module
+    from zettcode.sdk.bot_runner import BOT_WAKEUP_SENDER_ID, TaskCancelWorktreeError
+    from zettcode.sdk.bot_tasks import VALID_REVIEW_STATUSES, BotTaskCounts
+
+    assert BOT_WAKEUP_SENDER_ID == "bot-tasks"
+    assert VALID_REVIEW_STATUSES == frozenset({"accepted", "needs_changes"})
+    assert BotTaskCounts().total == 0
+    assert issubclass(TaskCancelWorktreeError, ConfigurationError)
+    assert "BOT_WAKEUP_SENDER_ID" not in bot_runner_module.__all__
+    assert "TaskCancelWorktreeError" not in bot_runner_module.__all__
+    assert "VALID_REVIEW_STATUSES" not in bot_tasks_module.__all__
+    assert "BotTaskCounts" not in bot_tasks_module.__all__
 
 
 def test_task_store_discards_old_format_ledgers_and_corrupt_files(tmp_path: Path):
@@ -775,6 +814,144 @@ async def test_dispatch_task_spawn_failure_cleans_up_worktree_and_writes_no_reco
     assert "existing-feat" in branches.stdout, "a pre-existing branch is never deleted by cleanup"
 
 
+async def test_dispatch_task_failure_removes_a_branch_it_created(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    registry = BotRegistry(tmp_path / "bots.json")
+    tasks = BotTaskStore(tmp_path / "tasks")
+    worktrees = WorktreeManager(tmp_path / "wt")
+    bot = registry.create("BranchBot", repo, bot_id="branchbot", session_id="bot-sess")
+    client = _FakeClient("bot-sess")
+    created_paths: list[Path] = []
+
+    async def failing_spawn(workspace: Path, **_kwargs: Any) -> DaemonInfo:
+        created_paths.append(workspace)
+        raise RuntimeError("spawn exploded")
+
+    async def fake_stop(session_id: str, *, force: bool = True, keep: bool = False) -> str:
+        del session_id, force, keep
+        raise AssertionError("nothing was spawned to stop")
+
+    coordinator = BotCoordinator(
+        registry=registry,
+        tasks=tasks,
+        worktrees=worktrees,
+        spawn_worker=failing_spawn,
+        stop_worker=fake_stop,
+        bot_client=lambda _record: client,
+    )
+    before = subprocess.run(["git", "branch", "--list"], cwd=repo, capture_output=True, text=True).stdout
+    with pytest.raises(ConfigurationError):
+        await coordinator.dispatch_task(bot.bot_id, "Will fail", "Trigger launch failure")
+    after = subprocess.run(["git", "branch", "--list"], cwd=repo, capture_output=True, text=True).stdout
+    assert after == before, "the branch created for the failed dispatch is removed"
+    assert len(created_paths) == 1 and not created_paths[0].exists()
+    assert tasks.list_tasks(bot.bot_id) == []
+
+
+@pytest.mark.parametrize(("title", "prompt"), [("   ", "Do work"), ("Title", "  ")])
+async def test_dispatch_task_validates_title_and_prompt_before_creating_anything(
+    tmp_path: Path, title: str, prompt: str
+):
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    registry = BotRegistry(tmp_path / "bots.json")
+    tasks = BotTaskStore(tmp_path / "tasks")
+    worktrees = WorktreeManager(tmp_path / "wt")
+    bot = registry.create("Validate", repo, bot_id="validate", session_id="bot-sess")
+    client = _FakeClient("bot-sess")
+    spawned: list[Path] = []
+
+    async def fake_spawn(workspace: Path, **_kwargs: Any) -> DaemonInfo:
+        spawned.append(workspace)
+        return DaemonInfo(session_id="d-should-not", workspace=str(workspace), status="working")
+
+    async def fake_stop(session_id: str, *, force: bool = True, keep: bool = False) -> str:
+        del session_id, force, keep
+        raise AssertionError("nothing was spawned to stop")
+
+    coordinator = BotCoordinator(
+        registry=registry,
+        tasks=tasks,
+        worktrees=worktrees,
+        spawn_worker=fake_spawn,
+        stop_worker=fake_stop,
+        bot_client=lambda _record: client,
+    )
+    with pytest.raises(ConfigurationError, match="must not be empty"):
+        await coordinator.dispatch_task(bot.bot_id, title, prompt)
+    assert spawned == [] and client.sent == []
+    assert tasks.list_tasks(bot.bot_id) == []
+    assert not worktrees.root.exists(), "validation fails before any worktree directory is made"
+
+
+async def test_dispatch_task_worktree_failure_leaves_no_daemon_record_or_branch(tmp_path: Path):
+    plain = tmp_path / "not-a-repo"
+    plain.mkdir()
+    registry = BotRegistry(tmp_path / "bots.json")
+    tasks = BotTaskStore(tmp_path / "tasks")
+    worktrees = WorktreeManager(tmp_path / "wt")
+    bot = registry.create("NoGit", plain, bot_id="nogit", session_id="bot-sess")
+    client = _FakeClient("bot-sess")
+    spawned: list[Path] = []
+
+    async def fake_spawn(workspace: Path, **_kwargs: Any) -> DaemonInfo:
+        spawned.append(workspace)
+        return DaemonInfo(session_id="d-no", workspace=str(workspace), status="working")
+
+    async def fake_stop(session_id: str, *, force: bool = True, keep: bool = False) -> str:
+        del session_id, force, keep
+        raise AssertionError("nothing was spawned to stop")
+
+    coordinator = BotCoordinator(
+        registry=registry,
+        tasks=tasks,
+        worktrees=worktrees,
+        spawn_worker=fake_spawn,
+        stop_worker=fake_stop,
+        bot_client=lambda _record: client,
+    )
+    with pytest.raises(WorktreeError):
+        await coordinator.dispatch_task(bot.bot_id, "No repo", "Should fail before launch")
+    assert spawned == [] and client.sent == []
+    assert tasks.list_tasks(bot.bot_id) == []
+    assert not (worktrees.root / bot.bot_id).exists()
+
+
+async def test_dispatch_task_git_worktree_failure_leaves_no_worktree_or_branch(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    registry = BotRegistry(tmp_path / "bots.json")
+    tasks = BotTaskStore(tmp_path / "tasks")
+    worktrees = WorktreeManager(tmp_path / "wt")
+    bot = registry.create("BadBase", repo, bot_id="badbase", session_id="bot-sess")
+    client = _FakeClient("bot-sess")
+
+    async def fake_spawn(workspace: Path, **_kwargs: Any) -> DaemonInfo:
+        raise AssertionError("no worker is spawned when the worktree fails")
+
+    async def fake_stop(session_id: str, *, force: bool = True, keep: bool = False) -> str:
+        del session_id, force, keep
+        raise AssertionError("nothing was spawned to stop")
+
+    coordinator = BotCoordinator(
+        registry=registry,
+        tasks=tasks,
+        worktrees=worktrees,
+        spawn_worker=fake_spawn,
+        stop_worker=fake_stop,
+        bot_client=lambda _record: client,
+    )
+    before = subprocess.run(["git", "branch", "--list"], cwd=repo, capture_output=True, text=True).stdout
+    with pytest.raises(WorktreeError):
+        await coordinator.dispatch_task(bot.bot_id, "Bad base", "Does not exist", base_ref="does-not-exist")
+    after = subprocess.run(["git", "branch", "--list"], cwd=repo, capture_output=True, text=True).stdout
+    assert after == before
+    assert tasks.list_tasks(bot.bot_id) == []
+    assert client.sent == []
+    assert not worktrees.root.exists(), "the failed worktree add leaves neither the worktree nor its empty parents"
+
+
 async def test_dispatch_task_direct_delivery_rejection_cleans_up_daemon_worktree_and_record(tmp_path: Path):
     repo = tmp_path / "repo"
     _init_git_repo(repo)
@@ -885,6 +1062,18 @@ async def test_update_task_updates_status_note_and_emits_change(tmp_path: Path):
     with pytest.raises(BotTaskNotFoundError):
         await coordinator.update_task(bot.bot_id, "missing", note="x")
     assert tasks.get_task(bot.bot_id, task.task_id) == updated
+
+    # Omitting note keeps it, an empty note clears it, and a missing Bot is refused like every other task method.
+    changes.clear()
+    kept = await coordinator.update_task(bot.bot_id, task.task_id)
+    assert kept.status == "completed" and kept.note == "tests pass"
+    assert changes == ["updater"]
+    cleared = await coordinator.update_task(bot.bot_id, task.task_id, note="")
+    assert cleared.status == "completed" and cleared.note == ""
+    assert tasks.get_task(bot.bot_id, task.task_id) == cleared
+    with pytest.raises(BotNotFoundError):
+        await coordinator.update_task("missing-bot", task.task_id, note="x")
+    assert changes == ["updater", "updater"], "a rejected update emits no change"
 
 
 async def test_cancel_task_stops_worker_marks_cancelled_and_cleans_worktree_best_effort(tmp_path: Path):
@@ -1173,6 +1362,28 @@ async def test_delete_bot_stops_workers_cleans_worktrees_ledger_session_and_regi
     assert tasks.list_tasks(failing.bot_id) == []
     assert wt4.path.is_dir()
 
+    # A Bot left marked deleting (an interrupted teardown or an older release) is still cleaned up by delete_bot.
+    stale = registry.create("Stale Delete", repo, bot_id="staledelete")
+    wt5 = await worktrees.create(stale.bot_id, "t1", repo)
+    tasks.create_task(
+        stale.bot_id,
+        "One",
+        "P1",
+        task_id="t1",
+        branch=wt5.branch,
+        worktree_path=wt5.path,
+        daemon_session_id="d-stale",
+    )
+    registry.mark_deleting(stale.bot_id)
+    assert registry.get(stale.bot_id, include_deleting=True).deleting is True
+    deleted_stale = await coordinator.delete_bot(stale.bot_id, cleanup_worktrees=True)
+    assert deleted_stale.bot_id == "staledelete"
+    assert changes[-1] == "staledelete"
+    assert stopped[-1] == ("d-stale", True, False)
+    assert not wt5.path.exists()
+    assert tasks.list_tasks(stale.bot_id) == []
+    assert registry.find(stale.bot_id, include_deleting=True) is None
+
 
 async def test_read_worker_transcript_reads_custom_store_conversation(tmp_path: Path):
     from zett_agent.messages import AssistantMessage, ToolCall, ToolMessage, UserMessage
@@ -1345,6 +1556,7 @@ async def test_a_base_ref_git_would_read_as_an_option_is_refused(tmp_path: Path)
     manager = WorktreeManager(root=tmp_path / "worktrees")
     with pytest.raises(WorktreeError, match="base ref"):
         await manager.create("bot-a", "t-1", repo, base_ref="--detach")
+    assert not (tmp_path / "worktrees").exists()
 
 
 async def test_a_leftover_directory_that_is_no_worktree_is_removed(tmp_path: Path):

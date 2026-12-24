@@ -34,7 +34,6 @@ if TYPE_CHECKING:
 
 __all__ = [
     "BotCoordinator",
-    "TaskCancelWorktreeError",
     "WorkerMessage",
     "WorkerTranscript",
     "format_worker_prompt",
@@ -287,6 +286,8 @@ def read_worker_transcript(
     )
 
 
+# TODO(refactor step 2): temporary import-compatibility shim for zettcode-bots and zettcode-server, which still
+# import this error; keep it out of ``__all__`` and remove it once callers stop importing it.
 class TaskCancelWorktreeError(ConfigurationError):
     """Raised when a task was cancelled successfully but removing its worktree failed.
 
@@ -483,7 +484,7 @@ class BotCoordinator:
         self._remember_loop()
         norm_id = self._bot_key(bot_id)
         async with self._lock_for(norm_id):
-            record = await asyncio.to_thread(self.registry.get, norm_id)
+            record = await asyncio.to_thread(self.registry.get, norm_id, include_deleting=True)
             tasks = await asyncio.to_thread(self.tasks.list_tasks, record.bot_id)
             for task in tasks:
                 if not task.daemon_session_id:
@@ -567,7 +568,7 @@ class BotCoordinator:
 
         The brief goes through the Bot session's own client, so the Bot session must be open in this process. Any
         failure after the worktree, daemon, or record was created cleans all three up best-effort and re-raises a
-        :class:`~zettcode.sdk.errors.ZettCodeError`.
+        :class:`~zettcode.sdk.errors.ZettCodeError`; cancellation and interpreter-level exits pass through unchanged.
         """
         self._remember_loop()
         norm_id = self._bot_key(bot_id)
@@ -585,6 +586,12 @@ class BotCoordinator:
                     f"Bot session {bot.session_id!r} is not open in this process; "
                     "open the Bot session before dispatching a task",
                 )
+            cleaned_title = title.strip() if isinstance(title, str) else ""
+            cleaned_prompt = prompt.strip() if isinstance(prompt, str) else ""
+            if not cleaned_title:
+                raise ConfigurationError("Task title must not be empty")
+            if not cleaned_prompt:
+                raise ConfigurationError("Task prompt must not be empty")
             task_id = await asyncio.to_thread(self.tasks.allocate_task_id, bot.bot_id)
             worktree: WorktreeInfo | None = None
             daemon: DaemonInfo | None = None
@@ -603,7 +610,7 @@ class BotCoordinator:
                 daemon = await self._spawn_worker(
                     worktree.path,
                     name=f"bot-{bot.bot_id}-{task_id}",
-                    title=f"{bot.name}: {title}",
+                    title=f"{bot.name}: {cleaned_title}",
                     permission=resolved_permission,
                     model=resolved_model,
                     effort=resolved_effort,
@@ -612,8 +619,8 @@ class BotCoordinator:
                 task = await asyncio.to_thread(
                     self.tasks.create_task,
                     bot.bot_id,
-                    title,
-                    prompt,
+                    cleaned_title,
+                    cleaned_prompt,
                     task_id=task_id,
                     branch=worktree.branch,
                     worktree_path=worktree.path,
@@ -634,17 +641,52 @@ class BotCoordinator:
                     )
             except BaseException as error:
                 if daemon is not None:
-                    with contextlib.suppress(Exception):
+                    try:
                         await self._stop_worker(daemon.session_id, force=True, keep=False)
+                    except Exception as cleanup_error:  # noqa: BLE001 - keep cleaning up the rest
+                        logger.warning(
+                            "bot_coordinator.dispatch_cleanup_worker_failed",
+                            extra={
+                                "bot_id": bot.bot_id,
+                                "task_id": task_id,
+                                "daemon": daemon.session_id,
+                                "reason": str(cleanup_error),
+                            },
+                        )
                 if worktree is not None:
-                    with contextlib.suppress(Exception):
-                        await self.worktrees.remove(bot.workspace, worktree.path, force=True)
+                    try:
+                        await self.worktrees.remove(
+                            bot.workspace,
+                            worktree.path,
+                            force=True,
+                            delete_branch=worktree.branch if worktree.branch_created else None,
+                        )
+                    except Exception as cleanup_error:  # noqa: BLE001 - keep cleaning up the rest
+                        logger.warning(
+                            "bot_coordinator.dispatch_cleanup_worktree_failed",
+                            extra={
+                                "bot_id": bot.bot_id,
+                                "task_id": task_id,
+                                "worktree": str(worktree.path),
+                                "reason": str(cleanup_error),
+                            },
+                        )
                 if task is not None:
-                    with contextlib.suppress(Exception):
+                    try:
                         await asyncio.to_thread(self.tasks.delete_task, bot.bot_id, task.task_id)
-                if isinstance(error, asyncio.CancelledError):
-                    raise
+                    except Exception as cleanup_error:  # noqa: BLE001 - keep the original failure
+                        logger.warning(
+                            "bot_coordinator.dispatch_cleanup_record_failed",
+                            extra={
+                                "bot_id": bot.bot_id,
+                                "task_id": task.task_id,
+                                "reason": str(cleanup_error),
+                            },
+                        )
                 if isinstance(error, ZettCodeError):
+                    raise
+                if not isinstance(error, Exception):
+                    # Cancellation and interpreter-level exits are never wrapped as a dispatch failure.
                     raise
                 raise ConfigurationError(
                     f"Failed to dispatch task '{task_id}' for Bot '{bot.bot_id}': {error}"
@@ -657,7 +699,10 @@ class BotCoordinator:
     ) -> BotTask:
         """Update a task's Bot-owned ``status`` and/or ``note`` and notify change listeners."""
         self._remember_loop()
-        updated = await asyncio.to_thread(self.tasks.update_task, bot_id, task_id, status=status, note=note)
+        norm_id = self._bot_key(bot_id)
+        async with self._lock_for(norm_id):
+            bot = await asyncio.to_thread(self.registry.get, norm_id)
+            updated = await asyncio.to_thread(self.tasks.update_task, bot.bot_id, task_id, status=status, note=note)
         self._emit_change(updated.bot_id)
         return updated
 
