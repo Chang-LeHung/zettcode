@@ -402,36 +402,71 @@ _DISPLAY_FORMULAS_WITH_DOTS_AND_TOP = [
         r"t \in \mathbb R \longleftarrow [\sin(1000t\cdot f_1),\dots,\sin(1000t\cdot f_{32}),"
         r" \cos(1000t\cdot f_1),\dots,\cos(1000t\cdot f_{32})]",
         "t ∈ ℝ ⟵",
+        "…",
     ),
     (
         r"\text{freq}_i = \exp\left(-\ln(10000)\cdot \frac{i}{31}\right),\quad i=0,\dots,31",
         "freqᵢ = exp",
+        "…",
     ),
-    (r"1,\ 0.74,\ 0.55,\ \dots,\ 0.0001", "1, 0.74, 0.55, …, 0.0001"),
+    (r"1,\ 0.74,\ 0.55,\ \dots,\ 0.0001", "1, 0.74, 0.55, …, 0.0001", "…"),
     (
         r"\text{Attention}(Q,K,V) = \text{softmax}\left(\frac{QK^\top}{\sqrt{d_k}}\right)V",
         "Attention(Q,K,V) = softmax",
+        "⊤",
     ),
 ]
 
 
-@pytest.mark.parametrize(("body", "fragment"), _DISPLAY_FORMULAS_WITH_DOTS_AND_TOP)
-def test_display_formulas_with_dots_and_transpose_render_rows(body, fragment):
+@pytest.mark.parametrize(("body", "fragment", "glyph"), _DISPLAY_FORMULAS_WITH_DOTS_AND_TOP)
+def test_display_formulas_with_dots_and_transpose_render_rows(body, fragment, glyph):
     rows = render_formula(body, width=120)
 
     assert rows is not None
-    assert any(fragment in row for row in rows)
+    rendered = "".join(rows)
+    assert fragment in rendered
+    assert glyph in rendered
     assert all("\\" not in row for row in rows)
 
 
-@pytest.mark.parametrize(("body", "fragment"), _DISPLAY_FORMULAS_WITH_DOTS_AND_TOP)
-def test_fenced_display_formulas_do_not_emit_delimiters_or_raw_latex(body, fragment):
+@pytest.mark.parametrize(("body", "fragment", "glyph"), _DISPLAY_FORMULAS_WITH_DOTS_AND_TOP)
+def test_fenced_display_formulas_do_not_emit_delimiters_or_raw_latex(body, fragment, glyph):
     rows = _lines(f"$$\n{body}\n$$")
 
-    assert any(fragment in row for row in rows)
+    rendered = "".join(rows)
+    assert fragment in rendered
+    assert glyph in rendered
     assert all("$$" not in row for row in rows)
     assert all("\\" not in row for row in rows)
-    assert all(r"\dots" not in row and r"\top" not in row for row in rows)
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (r"a\bmod n", "a mod n"),
+        (r"a \bmod n", "a mod n"),
+        (r"(a)\bmod n", "(a) mod n"),
+        (r"a\bmod n \pmod p", "a mod n (mod p)"),
+    ],
+)
+def test_bmod_renders_as_a_spaced_binary_operator(body, expected):
+    assert _lines(f"$${body}$$") == [expected]
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (r"\left\vert x \right\vert", "|x|"),
+        (r"\left\Vert x \right\Vert", "‖x‖"),
+        (r"\bigl\vert x \bigr\vert", "| x |"),
+        (r"\bigl\Vert x \bigr\Vert", "‖ x ‖"),
+    ],
+)
+def test_vert_and_vert_double_delimiters_render(body, expected):
+    rows = _lines(f"$${body}$$")
+
+    assert rows == [expected]
+    assert all("\\" not in row for row in rows)
 
 
 def test_compact_and_inline_math_render_dots_and_transpose():
@@ -446,9 +481,9 @@ def test_compact_and_inline_math_render_dots_and_transpose():
     ("command", "symbol"),
     [
         (r"\dots", "…"),
-        (r"\dotsb", "…"),
+        (r"\dotsb", "⋯"),
         (r"\dotsc", "…"),
-        (r"\dotsm", "…"),
+        (r"\dotsm", "⋯"),
         (r"\dotso", "…"),
         (r"\top", "⊤"),
         (r"\bot", "⊥"),

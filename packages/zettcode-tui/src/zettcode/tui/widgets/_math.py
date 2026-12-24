@@ -88,9 +88,9 @@ _SYMBOLS = {
     "vdots": "⋮",
     "ddots": "⋱",
     "dots": "…",
-    "dotsb": "…",
+    "dotsb": "⋯",
     "dotsc": "…",
-    "dotsm": "…",
+    "dotsm": "⋯",
     "dotso": "…",
     "vert": "|",
     "Vert": "‖",
@@ -132,7 +132,6 @@ _SYMBOLS = {
     "forall": "∀",
     "exists": "∃",
     "mid": "∣",
-    "bmod": "mod",
     "ldots": "…",
     "cdots": "⋯",
     ",": " ",
@@ -178,6 +177,8 @@ _DELIMITERS = {
     r"\rfloor": "⌋",
     r"\lceil": "⌈",
     r"\rceil": "⌉",
+    r"\vert": "|",
+    r"\Vert": "‖",
     r"\lvert": "|",
     r"\rvert": "|",
     r"\lVert": "‖",
@@ -358,7 +359,7 @@ class _Parser:
                 self.take()
                 parts.append(_literal(" "))
                 continue
-            if token == r"\pmod" and parts and parts[-1].inline == " ":
+            if token in (r"\pmod", r"\bmod") and parts and parts[-1].inline == " ":
                 parts.pop()
             if token.startswith("\\") and token[1:] in _FUNCTIONS and parts and parts[-1].inline in _FUNCTIONS:
                 parts.append(_literal(" "))
@@ -503,6 +504,9 @@ class _Parser:
             return _Part(f"({top.inline} choose {bottom.inline})", _join([left_box, _Box(rows, baseline), right_box]))
         if token == r"\pmod":
             return _literal(f" (mod {self.argument(depth).inline})")
+        if token == r"\bmod":
+            self.skip_space()
+            return _literal(" mod ")
         if token == r"\text":
             return _literal(self.text())
         if token == r"\begin":
