@@ -650,9 +650,9 @@ class NamedToolPresenter(ToolPresenter[T]):
         return self
 
 
-#: Where a successful one-to-one message is followed. Sessions lists every live broker peer; Subagents lists this
+#: Where a successful one-to-one message is followed. Sessions lists every live broker peer; Subdaemons lists this
 #: session's explicitly linked daemon records, where ``h`` opens the selected row's transcript.
-MESSAGE_FOLLOW_HINT = "Follow in /hub \u2192 Sessions or Subagents"
+MESSAGE_FOLLOW_HINT = "Follow in /hub \u2192 Sessions or Subdaemons"
 
 
 class SessionMessagePresenter(NamedToolPresenter[MessageEntry]):

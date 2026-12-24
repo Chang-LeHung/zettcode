@@ -53,7 +53,7 @@ zettcode daemon spawn --name builder --title "tool builder" --permission safe
 
 ### Parent links
 
-`--parent-session-id` records lineage for `/tree` and `/hub` (**Subagents** tab). The parent must be online only when the link is first recorded; resuming preserves the link even if the parent is offline. Parent links do not route messages or stop child daemons when the parent exits.
+`--parent-session-id` records lineage for `/tree` and `/hub` (**Subdaemons** tab). The parent must be online only when the link is first recorded; resuming preserves the link even if the parent is offline. Parent links do not route messages or stop child daemons when the parent exits.
 
 A native daemon's conversation is a standard stored session. After `zettcode daemon kill <id>`, resume it interactively with `zettcode resume <id>`.
 
@@ -103,7 +103,7 @@ A daemon processes one message at a time. While busy, up to 64 queued messages b
 
 ![The /hub Daemons tab showing context size, cache hit rate, and other details for three daemons](/screens/hub.svg)
 
-Open `/hub` in the terminal and press `Tab` to switch across **Graph**, **Sessions**, **Daemons**, **Subagents** (daemons linked to the current session via `--parent-session-id`), and **History**.
+Open `/hub` in the terminal and press `Tab` to switch across **Graph**, **Sessions**, **Daemons**, **Subdaemons** (daemons linked to the current session via `--parent-session-id`), and **History**.
 
 ### Table navigation and actions
 
@@ -123,7 +123,7 @@ Open `/hub` in the terminal and press `Tab` to switch across **Graph**, **Sessio
 
 ### Metrics columns
 
-- **`CTX`:** latest measured context tokens and percentage of the recorded model window. On **Daemons** and **Subagents**, `→ 80%` (or `— · compact at 80%` before the first call) marks the auto-compaction threshold. A `*` indicates a fallback reading from saved native session metadata when the daemon has not yet reported live context.
+- **`CTX`:** latest measured context tokens and percentage of the recorded model window. On **Daemons** and **Subdaemons**, `→ 80%` (or `— · compact at 80%` before the first call) marks the auto-compaction threshold. A `*` indicates a fallback reading from saved native session metadata when the daemon has not yet reported live context.
 - **`MODEL`:** recorded model name plus the last reported reasoning effort (e.g., `GPT-6.2-sol · high`).
 - **`CACHE`:** cache-read tokens divided by total input tokens across the selected conversation branch (including tool loops, excluding ephemeral `/btw` questions, compaction summaries and abandoned rewind branches). `0.00%` is a measured miss; `—` means no measured input or missing cache counters. External harnesses display vendor-reported counters only.
 

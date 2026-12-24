@@ -131,6 +131,8 @@ def _info(record: Record) -> DaemonInfo:
         work_started_at=state.work_started_at if record.status == "working" else None,
         input_tokens=state.input_tokens,
         output_tokens=state.output_tokens,
+        output_rate=state.output_rate,
+        requests=state.requests,
         context_tokens=state.context_tokens,
         context_window=state.context_window,
         requested_model=state.requested_model,

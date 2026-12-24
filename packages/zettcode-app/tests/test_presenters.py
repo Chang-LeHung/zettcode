@@ -858,7 +858,7 @@ def test_a_sent_message_is_folded_to_a_few_lines_and_expands_to_all_of_them():
     opened = _plain(render_entry(entry, 60, DARK, 0))
     assert "▾" in opened[1] and "line 29" in "".join(opened)
     assert not any("more rows" in row for row in opened)
-    assert "Follow in /hub \u2192 Sessions or Subagents" in "".join(opened)
+    assert "Follow in /hub \u2192 Sessions or Subdaemons" in "".join(opened)
 
     assert transcript.toggle(entry.id) is True
     assert _plain(render_entry(entry, 60, DARK, 0)) == folded
@@ -911,7 +911,7 @@ def test_a_delivered_message_says_to_follow_it_in_the_hub():
     lines = render_entry(entry, 160, DARK, 0)
 
     outcome = next(line for line in lines if line.text.strip().startswith("\u2192 Delivered to work"))
-    assert "Follow in /hub \u2192 Sessions or Subagents" in outcome.text
+    assert "Follow in /hub \u2192 Sessions or Subdaemons" in outcome.text
     hint = next(span for span in outcome.spans if "Follow in /hub" in span.text)
     assert hint.style.foreground == DARK.muted
 
@@ -923,7 +923,7 @@ def test_a_narrow_delivered_message_puts_the_hub_hint_on_its_own_row():
     rows = _plain(lines)
 
     assert max(display_width(row) for row in rows) <= 60
-    assert rows[-1].strip() == "Follow in /hub \u2192 Sessions or Subagents"
+    assert rows[-1].strip() == "Follow in /hub \u2192 Sessions or Subdaemons"
     assert lines[-1].spans[0].style.foreground == DARK.muted
     outcome = next(row for row in rows if row.strip().startswith("\u2192"))
     assert "Follow in /hub" not in outcome
@@ -990,7 +990,7 @@ def test_a_message_with_no_answer_yet_recorded_is_still_something_to_expand():
     assert entry.foldable and transcript.toggle(entry.id) is True
     rows = _plain(render_entry(entry, 60, DARK, 0))
     assert "sent but the tool said nothing" in "".join(rows)
-    assert rows[-1].strip() == "Follow in /hub \u2192 Sessions or Subagents"
+    assert rows[-1].strip() == "Follow in /hub \u2192 Sessions or Subdaemons"
 
 
 def test_an_enormous_message_is_kept_bounded_like_any_tool_output():

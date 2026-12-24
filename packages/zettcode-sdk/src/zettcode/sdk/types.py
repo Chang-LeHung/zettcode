@@ -570,6 +570,8 @@ class DaemonInfo:
         output_tokens: Everything the model has generated for it, or ``None``.
         context_tokens: How full its context was on the newest call, or ``None``.
         context_window: The window of the model it runs on, or ``None``.
+        output_rate: Generated tokens per second of generation time at its newest report, or ``None`` when unmeasured.
+        requests: How many model calls its session has made, or ``None`` when it has recorded none.
         requested_model: A model a reader asked for, not yet in force, or ``None``.
         requested_effort: A reasoning level a reader asked for, not yet in force, or ``None``.
         requested_error: Why the last requested model or level could not be put in force, or ``None``.
@@ -607,6 +609,8 @@ class DaemonInfo:
     session_cache: SessionCache | None = None
     branch_cache: BranchCache | None = None
     collaboration_mode: Literal["default", "plan"] = "default"
+    output_rate: float | None = None
+    requests: int | None = None
 
 
 @dataclass(frozen=True, slots=True)

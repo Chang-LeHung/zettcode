@@ -491,6 +491,9 @@ class ExternalDaemon:
                 effort=self.confirmed_effort,
                 input_tokens=self.usage.sent,
                 output_tokens=self.usage.made,
+                # External vendors report neither a generation speed nor a model-call count here.
+                output_rate=None,
+                requests=None,
                 context_tokens=self.usage.context,
                 context_window=self.usage.window,
                 session_cache=self.usage.cache,

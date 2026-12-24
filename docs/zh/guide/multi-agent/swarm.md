@@ -31,7 +31,7 @@
 zettcode daemon stop <id>
 ```
 
-在 `/hub`（**Daemons** 或 **Subagents** 页）监控 worker 状态，或在[网页网关](/zh/guide/multi-agent/gateway#the-graph)查看实时通信图。
+在 `/hub`（**Daemons** 或 **Subdaemons** 页）监控 worker 状态，或在[网页网关](/zh/guide/multi-agent/gateway#the-graph)查看实时通信图。
 
 ## 协作模式与边界
 

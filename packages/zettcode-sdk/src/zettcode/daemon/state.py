@@ -157,6 +157,9 @@ class State:
         output_tokens: Everything the model has generated for it, reasoning included.
         context_tokens: How full the context was on the newest call, or ``None`` before one was made.
         context_window: The window of the model it runs on, or ``None`` when it recorded no model.
+        output_rate: Generated tokens per second of generation time at the daemon's newest report, or ``None`` when
+            the runtime has not measured one.
+        requests: How many model calls the session has made, or ``None`` when the record reported none.
     """
 
     session_id: str
@@ -208,6 +211,10 @@ class State:
     session_cache: SessionCache | None = None
     branch_cache: BranchCache | None = None
     collaboration_mode: Literal["default", "plan"] = "default"
+    #: Native runtime's newest reported generation speed, in output tokens per second; absent in older records.
+    output_rate: float | None = None
+    #: Model calls the session has made, as the runtime reported them; absent in older records.
+    requests: int | None = None
 
     def same_owner(self, other: State) -> bool:
         """Check the identity of a daemon launch, not the status or fields it last wrote."""
@@ -290,6 +297,11 @@ class State:
                 value = getattr(state, key)
                 if value is not None and (type(value) is not int or value < 0):
                     return None
+            rate = state.output_rate
+            if rate is not None and (type(rate) not in (int, float) or not math.isfinite(rate) or rate < 0):
+                return None
+            if state.requests is not None and (type(state.requests) is not int or state.requests < 0):
+                return None
             for key in ("plugin_arguments", "plugin_state"):
                 value = getattr(state, key)
                 if value is not None:
@@ -298,7 +310,10 @@ class State:
             if state.harness != HARNESS_ZETTCODE or type(threshold) is not int or threshold <= 0:
                 threshold = None
             return replace(
-                state, cache_hit_rate=cache_hit_fraction(state.cache_hit_rate), compaction_max_tokens=threshold
+                state,
+                cache_hit_rate=cache_hit_fraction(state.cache_hit_rate),
+                compaction_max_tokens=threshold,
+                output_rate=float(rate) if rate is not None else None,
             )
         except (OSError, ValueError, TypeError, OverflowError, RecursionError):
             return None

@@ -250,6 +250,16 @@ def test_the_daemons_are_listed_newest_first_with_what_each_recorded_and_a_gone_
     assert found[1].status == "dead" and found[1].title == "Old one"
 
 
+def test_a_listed_daemon_carries_its_measured_speed_and_model_call_count(folders):
+    project = folders / "project"
+    project.mkdir()
+    record(project, "01rate", output_rate=62.5, requests=7)
+
+    (found,) = daemons.list_daemons()
+
+    assert found.output_rate == 62.5 and found.requests == 7
+
+
 def test_a_record_says_when_its_state_was_last_written(folders):
     """The hub orders its daemons by this, so it has to be the record's own last change and not when it started."""
     project = folders / "project"

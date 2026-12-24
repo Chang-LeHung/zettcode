@@ -53,7 +53,7 @@ zettcode daemon spawn --name builder --title "tool builder" --permission safe
 
 ### 父会话关联
 
-`--parent-session-id` 为 `/tree` 和 `/hub`（**Subagents** 页）记录父子关系。仅首次关联时要求父会话在线；后续恢复即使父会话离线也保留该关联。关联不负责消息路由，父会话退出也不会停止子 daemon。
+`--parent-session-id` 为 `/tree` 和 `/hub`（**Subdaemons** 页）记录父子关系。仅首次关联时要求父会话在线；后续恢复即使父会话离线也保留该关联。关联不负责消息路由，父会话退出也不会停止子 daemon。
 
 原生 daemon 的对话就是标准已存会话。执行 `zettcode daemon kill <id>` 后，可用 `zettcode resume <id>` 在终端手动接管。
 
@@ -103,7 +103,7 @@ daemon 一次处理一条消息。忙碌时最多 64 条消息合并为下一轮
 
 ![`/hub` 的 Daemons 页：展示三个 daemon 的上下文大小、缓存命中率与其他信息](/screens/hub.svg)
 
-在终端打开 `/hub`，按 `Tab` 在 **Graph**、**Sessions**、**Daemons**、**Subagents**（通过 `--parent-session-id` 关联到当前会话的 daemon）和 **History** 之间切换。
+在终端打开 `/hub`，按 `Tab` 在 **Graph**、**Sessions**、**Daemons**、**Subdaemons**（通过 `--parent-session-id` 关联到当前会话的 daemon）和 **History** 之间切换。
 
 ### 表格快捷键与操作
 
@@ -123,7 +123,7 @@ daemon 一次处理一条消息。忙碌时最多 64 条消息合并为下一轮
 
 ### 指标列说明
 
-- **`CTX`：** 最近一次测得的上下文 token 数及占模型窗口比例。在 **Daemons** 与 **Subagents** 页，`→ 80%`（首轮前显示 `— · compact at 80%`）表示自动压缩阈值。`*` 表示 daemon 尚未上报实时上下文时，回退读取的本地原生会话元数据。
+- **`CTX`：** 最近一次测得的上下文 token 数及占模型窗口比例。在 **Daemons** 与 **Subdaemons** 页，`→ 80%`（首轮前显示 `— · compact at 80%`）表示自动压缩阈值。`*` 表示 daemon 尚未上报实时上下文时，回退读取的本地原生会话元数据。
 - **`MODEL`：** 记录的模型名加上最近上报的推理档位（如 `GPT-6.2-sol · high`）。
 - **`CACHE`：** 当前选中分支的缓存读取 token 除以总输入 token（含工具循环，不含临时 `/btw` 旁问、压缩摘要与已回退分支）。`0.00%` 为实测未命中；`—` 表示无输入或缺少缓存计数。外部 harness 仅展示厂商上报值。
 
