@@ -49,7 +49,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:  # pragma: no cover - for type checkers and editors; at runtime the names load on first use
     from .bot_runner import BotCoordinator
-    from .bot_tasks import BotTask, BotTaskCounts, BotTaskStore
+    from .bot_tasks import BotTask, BotTaskStore
     from .bots import BotRecord, BotRegistry
     from .client import Client, prompt, prompt_sync
     from .errors import (
@@ -153,7 +153,6 @@ _EXPORTS: dict[str, str] = {
     "BotRecord": ".bots",
     "BotRegistry": ".bots",
     "BotTask": ".bot_tasks",
-    "BotTaskCounts": ".bot_tasks",
     "BotTaskStore": ".bot_tasks",
     "BotCoordinator": ".bot_runner",
     "WorktreeInfo": ".worktrees",
@@ -173,7 +172,6 @@ __all__ = [
     "BotRecord",
     "BotRegistry",
     "BotTask",
-    "BotTaskCounts",
     "BotTaskNotFoundError",
     "BotTaskStore",
     "CacheMode",
