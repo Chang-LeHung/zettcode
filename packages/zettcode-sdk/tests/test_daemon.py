@@ -2846,6 +2846,71 @@ def test_counters_that_cannot_be_read_do_not_erase_the_record(home, monkeypatch)
     daemon._refresh_counters()
 
 
+def _usage_with_rate(rate: float, requests: int) -> object:
+    return type(
+        "Usage",
+        (),
+        {
+            "input_tokens": 12_000,
+            "output_tokens": 400,
+            "context_tokens": 34_000,
+            "output_rate": rate,
+            "requests": requests,
+        },
+    )()
+
+
+def test_counters_rewrite_when_only_the_speed_or_call_count_moved(home):
+    daemon, client = _daemon_with(home, [])
+    daemon.record.save(
+        replace(
+            state_for(home),
+            status="working",
+            input_tokens=12_000,
+            output_tokens=400,
+            context_tokens=34_000,
+            context_window=200_000,
+            output_rate=10.0,
+            requests=1,
+        )
+    )
+    daemon.inbox = Inbox(lambda waiting: None)
+    daemon.inbox.offer(message())
+    client.usage = _usage_with_rate(50.0, 7)
+
+    daemon._refresh_counters()
+
+    state = daemon.record.state
+    assert state is not None
+    assert (state.output_rate, state.requests) == (50.0, 7)
+    assert (state.input_tokens, state.output_tokens, state.context_tokens) == (12_000, 400, 34_000)
+
+
+def test_counters_that_did_not_move_do_not_rewrite_the_record(home, monkeypatch):
+    daemon, client = _daemon_with(home, [])
+    daemon.record.save(
+        replace(
+            state_for(home),
+            status="working",
+            input_tokens=12_000,
+            output_tokens=400,
+            context_tokens=34_000,
+            context_window=200_000,
+            output_rate=50.0,
+            requests=7,
+        )
+    )
+    daemon.inbox = Inbox(lambda waiting: None)
+    daemon.inbox.offer(message())
+    client.usage = _usage_with_rate(50.0, 7)
+
+    def must_not_write(*args: object, **options: object) -> None:
+        raise AssertionError("unchanged counters rewrote the record")
+
+    monkeypatch.setattr("zettcode.daemon.state.Record.change", must_not_write)
+    daemon._refresh_counters()
+
+
 def test_the_beat_refreshes_counters_only_while_a_turn_runs(home, monkeypatch):
     daemon, client = _daemon_with(home, [])
     daemon.record.save(state_for(home))

@@ -849,6 +849,10 @@ def _daemon_info(
     started: float = NOW - 3600,
     wrote: float = 0.0,
     parent_session_id: str | None = None,
+    input_tokens: int | None = None,
+    output_tokens: int | None = None,
+    output_rate: float | None = None,
+    requests: int | None = None,
 ) -> object:
     """A record as `list_daemons` returns it: every field of `DaemonInfo` the page reads.
 
@@ -871,6 +875,10 @@ def _daemon_info(
             "started_at": started,
             "updated_at": wrote,
             "parent_session_id": parent_session_id,
+            "input_tokens": input_tokens,
+            "output_tokens": output_tokens,
+            "output_rate": output_rate,
+            "requests": requests,
         },
     )()
 
@@ -900,6 +908,37 @@ def test_children_reads_parent_links_from_the_daemon_listing(tmp_path, daemons_o
     opened._show(CHILDREN)
 
     assert [row.value for row in opened.list.items] == ["child-1"]
+
+
+def test_read_maps_daemon_usage_onto_the_hub_row(tmp_path, monkeypatch):
+    from zettcode.sdk import daemons
+    from zettcode.tui.testing import Harness
+
+    record = _daemon_info(
+        "run-1",
+        "idle",
+        str(tmp_path),
+        "runner",
+        input_tokens=12_300,
+        output_tokens=4_500,
+        output_rate=62.0,
+        requests=7,
+    )
+    monkeypatch.setattr(daemons, "list_daemons", lambda: [record])
+
+    reading = _read(_FakeClient(tmp_path))
+
+    daemon = reading.daemons[0]
+    assert (daemon.input_tokens, daemon.output_tokens) == (12_300, 4_500)
+    assert (daemon.output_rate, daemon.requests) == (62.0, 7)
+    opened = HubPage(reading, on_close=lambda: None)
+    opened._show(DAEMONS)
+    drive = Harness(opened, width=80, height=50)
+    assert drive.write("i")
+    rows = [line.split() for line in drive.text().splitlines()]
+    assert ["Tokens", "12.3k", "in", "\u00b7", "4.5k", "out"] in rows
+    assert ["Speed", "62", "tok/s"] in rows
+    assert ["Model", "calls", "7"] in rows
 
 
 def test_hub_labels_claude_in_the_roster_and_daemon_records(tmp_path, daemons_on_disk):
@@ -2941,6 +2980,21 @@ def test_daemon_row_details_mark_unreported_usage_without_guessing(tab):
 
 
 @pytest.mark.parametrize("tab", [DAEMONS, CHILDREN])
+def test_daemon_row_details_show_a_reported_zero_model_call_count(tab):
+    """A daemon that has made no model call reports 0; only an unreported count is the missing-value mark."""
+    from zettcode.tui.testing import Harness
+
+    daemon = Daemon("marked", "builder", "idle", parent_session_id="me", requests=0)
+    opened = HubPage(data(daemons=(daemon,), me_id="me"), on_close=lambda: None)
+    opened._show(tab)
+    drive = Harness(opened, width=80, height=50)
+
+    assert drive.write("i")
+    rows = [line.split() for line in drive.text().splitlines()]
+    assert ["Model", "calls", "0"] in rows
+
+
+@pytest.mark.parametrize("tab", [DAEMONS, CHILDREN])
 @pytest.mark.parametrize(
     ("sent", "made", "shown"),
     [(1_200, None, "1.2k in"), (None, 4_500, "4.5k out"), (0, 0, "0 in \u00b7 0 out")],
@@ -2961,7 +3015,7 @@ def test_daemon_row_details_show_only_the_token_sides_that_were_reported(tab, se
 
 @pytest.mark.parametrize("tab", [DAEMONS, CHILDREN])
 @pytest.mark.parametrize(("rate", "shown"), [(None, NEVER), (0.5, NEVER), (4.25, "4.2 tok/s"), (12.6, "13 tok/s")])
-def test_daemon_row_details_show_a_measured_speed_the_way_the_status_line_does(tab, rate, shown):
+def test_daemon_row_details_show_a_measured_speed_like_the_turn_stats_row(tab, rate, shown):
     from zettcode.tui.testing import Harness
 
     daemon = Daemon("marked", "builder", "idle", parent_session_id="me", output_rate=rate)
@@ -3021,18 +3075,17 @@ def test_graph_node_details_show_daemon_usage_and_leave_stored_rows_without_it()
     drive.render()
     opened.selected = "d-1"
     assert drive.write("i")
-    details = drive.text()
-    assert "12.3k in \u00b7 4.5k out" in details
-    assert "62 tok/s" in details
-    assert "Model calls" in details and "7" in details
+    rows = [line.split() for line in drive.text().splitlines()]
+    assert ["Tokens", "12.3k", "in", "\u00b7", "4.5k", "out"] in rows
+    assert ["Speed", "62", "tok/s"] in rows
+    assert ["Model", "calls", "7"] in rows
     assert drive.press("escape")
 
     opened.selected = "s-old"
     assert drive.write("i")
-    stored_details = drive.text()
-    assert "Tokens" not in stored_details and "Speed" not in stored_details
-    assert "Model calls" not in stored_details
-    assert "120" not in stored_details
+    stored_rows = [line.split() for line in drive.text().splitlines()]
+    assert not any(row[:1] in (["Tokens"], ["Speed"]) for row in stored_rows)
+    assert not any(row[:2] == ["Model", "calls"] for row in stored_rows)
 
 
 @pytest.mark.parametrize("window", [None, 0, -1, 64_000, 32_000])
