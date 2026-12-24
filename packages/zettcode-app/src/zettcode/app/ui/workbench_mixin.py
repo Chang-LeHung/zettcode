@@ -2054,6 +2054,10 @@ class WorkbenchMixin(ShellState):
         self._invalidate_workbench()
 
     def _invalidate_workbench(self) -> None:
+        if self._workbench is not None:
+            # Anything the shell changes by hand (a title, a status, a pin) is a row change too; the
+            # state's own hooks observe most writes, and this covers whatever they cannot see.
+            self._workbench.touch()
         if self._sidebar is not None:
             self._sidebar.invalidate()
         self.app.invalidate()

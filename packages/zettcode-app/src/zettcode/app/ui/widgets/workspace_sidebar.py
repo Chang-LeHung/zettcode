@@ -10,7 +10,13 @@ from pathlib import Path
 from time import monotonic, time
 from typing import Literal
 
-from zettcode.app.agent.workbench import HISTORY_PAGE_STEP, BotEntry, TuiSessionState, WorkbenchState
+from zettcode.app.agent.workbench import (
+    HISTORY_PAGE_STEP,
+    BotEntry,
+    TuiSessionState,
+    WorkbenchRows,
+    WorkbenchState,
+)
 from zettcode.session_mode import MODE_BOT
 from zettcode.tui import (
     ELLIPSIS,
@@ -72,6 +78,41 @@ _COMPACT_LABELS: dict[str, str] = {
     "next alert": "alert",
     "interrupt": "stop",
 }
+
+#: Every key name ``WorkspaceSidebar._handle_key`` can act on. Anything else (page up/down, home, end,
+#: unbound chords, paste-like text events) returns ``False`` before the row list is materialized, so the
+#: event bubbles to the shell's bindings without paying a sidebar row rebuild.
+_HANDLED_KEYS = frozenset(
+    {
+        "up",
+        "down",
+        "k",
+        "j",
+        "left",
+        "h",
+        "right",
+        "l",
+        "enter",
+        "i",
+        "p",
+        "x",
+        "d",
+        "delete",
+        "backspace",
+        "e",
+        "n",
+        "c",
+        "a",
+        "shift_c",
+        "[",
+        "【",
+        "]",
+        "】",
+        "escape",
+        "tab",
+        "backtab",
+    }
+)
 
 
 def _hint_key(value: str, default: str) -> str:
@@ -323,6 +364,10 @@ class WorkspaceSidebar(Widget):
         self._hint_drawn_frame: tuple[_FlowHint, int, int, bool] | None = None
         self._hint_urgent_active = False
         self._pointer_cursor_active = False
+        #: Row model cached against ``workbench.revision``; rebuilt only when a mutation moved it.
+        self._rows_model_cache: WorkbenchRows | None = None
+        #: Rows built from the cached model, together with the revision they belong to.
+        self._built_rows_cache: tuple[int, tuple[SidebarRow, ...]] | None = None
 
     @property
     def is_renaming(self) -> bool:
@@ -332,6 +377,7 @@ class WorkspaceSidebar(Widget):
     def set_on_new_bot(self, callback: Callable[[], None] | None) -> None:
         """Install or clear the callback invoked by the ``BOTS`` section's ``+`` / ``+ New bot`` affordance."""
         self._on_new_bot = callback
+        self._built_rows_cache = None
         self._request_repaint()
 
     def set_on_edit_bot(self, callback: Callable[[str], None] | None) -> None:
@@ -365,12 +411,19 @@ class WorkspaceSidebar(Widget):
         return True
 
     def advance_spinner(self) -> bool:
-        """Advance the working indicator frame when any session is actively working (throttled to ~8 Hz)."""
-        _, working, _ = self.workbench.global_summary()
-        if working <= 0:
+        """Advance the working indicator frame when a visible row spins (throttled to ~8 Hz).
+
+        The throttle is checked before anything is read from the workbench, and a sidebar with no
+        painted working row (hidden, collapsed section/workspace, idle) reports no change so the
+        frame loop can skip the repaint instead of redrawing the shell at 8 Hz for a spinner nobody
+        can see.
+        """
+        if self.rect.empty:
             return False
         now = monotonic()
         if now - self._last_spinner_at < 0.12:
+            return False
+        if not self._rows_model().spinning:
             return False
         self._last_spinner_at = now
         self._spinner_index = (self._spinner_index + 1) % len(SPINNER)
@@ -409,30 +462,50 @@ class WorkspaceSidebar(Widget):
         self._reset_hint_scroll()
         self._sync_freeze()
 
-    def build_rows(self) -> list[SidebarRow]:
-        """Materialize the VS Code-style collapsible ``BOTS`` and ``WORKSPACES`` tree rows."""
-        rows: list[SidebarRow] = []
-        rows.append(SidebarRow("section", session_key="bots"))
-        if not self.workbench.bots_section_collapsed:
-            for bot in self.workbench.ordered_bots():
-                rows.append(SidebarRow("bot", workspace=bot.workspace, session_key=bot.bot_id))
-            if not self.workbench.bots and self._on_new_bot is not None:
-                rows.append(SidebarRow("add_bot"))
+    def _rows_model(self) -> WorkbenchRows:
+        """Return the row model cached against the workbench revision, rebuilding it when a mutation moved it."""
+        model = self._rows_model_cache
+        revision = self.workbench.revision
+        if model is None or model.revision != revision:
+            model = self.workbench.sidebar_rows(now=self._clock())
+            self._rows_model_cache = model
+        return model
 
+    def _build_rows_from(self, model: WorkbenchRows) -> list[SidebarRow]:
+        """Materialize the tree rows from one already-computed :class:`WorkbenchRows` model."""
+        rows: list[SidebarRow] = [SidebarRow("section", session_key="bots")]
+        if not self.workbench.bots_section_collapsed:
+            for bot in model.bots:
+                rows.append(SidebarRow("bot", workspace=bot.workspace, session_key=bot.bot_id))
+            if not model.bots and self._on_new_bot is not None:
+                rows.append(SidebarRow("add_bot"))
         rows.append(SidebarRow("section", session_key="workspaces"))
         if not self.workbench.workspaces_section_collapsed:
-            for ws_path in self.workbench.ordered_workspaces():
-                entry = self.workbench.workspaces[ws_path]
-                rows.append(SidebarRow("workspace", workspace=ws_path))
-                if not entry.collapsed:
-                    visible, hidden = self.workbench.visible_sessions(ws_path)
-                    for session in visible:
-                        rows.append(SidebarRow("session", workspace=ws_path, session_key=session.key))
-                    if hidden > 0 or entry.has_more_on_disk:
-                        rows.append(SidebarRow("more", workspace=ws_path, hidden_count=hidden))
-                    if self.workbench.can_collapse_history(ws_path):
-                        rows.append(SidebarRow("less", workspace=ws_path))
+            for ws_rows in model.workspaces:
+                rows.append(SidebarRow("workspace", workspace=ws_rows.path))
+                if not ws_rows.entry.collapsed:
+                    for session in ws_rows.visible:
+                        rows.append(SidebarRow("session", workspace=ws_rows.path, session_key=session.key))
+                    if ws_rows.hidden > 0 or ws_rows.entry.has_more_on_disk:
+                        rows.append(SidebarRow("more", workspace=ws_rows.path, hidden_count=ws_rows.hidden))
+                    if ws_rows.can_collapse:
+                        rows.append(SidebarRow("less", workspace=ws_rows.path))
             rows.append(SidebarRow("add"))
+        return rows
+
+    def build_rows(self) -> list[SidebarRow]:
+        """Materialize the VS Code-style collapsible ``BOTS`` and ``WORKSPACES`` tree rows.
+
+        Rows are derived from the revision-keyed row model and cached as well: a frame that only
+        scrolls, hovers or moves the selection reuses them, while any row-relevant mutation (session,
+        workspace, bot, pin, collapse, anchor) bumps the revision and rebuilds them next call.
+        """
+        model = self._rows_model()
+        cached = self._built_rows_cache
+        if cached is not None and cached[0] == model.revision:
+            return list(cached[1])
+        rows = self._build_rows_from(model)
+        self._built_rows_cache = (model.revision, tuple(rows))
         return rows
 
     def _is_bot_row_active(
@@ -606,8 +679,9 @@ class WorkspaceSidebar(Widget):
             self._release_hint_animation()
             return
         theme = self.theme
+        model = self._rows_model()
         rows = self.build_rows()
-        bot_sessions = self.workbench.bot_sessions()
+        bot_sessions = model.bot_sessions
         height = self.rect.height
         header_rows = self._header_rows(height)
         footer_rows = self._footer_rows(height)
@@ -615,7 +689,7 @@ class WorkspaceSidebar(Widget):
         list_height = max(0, height - header_rows - footer_rows)
 
         if header_rows:
-            self._paint_header(canvas, self.rect.y)
+            self._paint_header(canvas, self.rect.y, model)
 
         selected_row: SidebarRow | None = None
         if rows:
@@ -632,9 +706,13 @@ class WorkspaceSidebar(Widget):
             show_scrollbar = len(rows) > list_height and self.rect.width >= 18
             self._scrollbar_visible = show_scrollbar
             row_width = max(1, self.rect.width - (_SCROLLBAR_COLS if show_scrollbar else 0))
-            labels = self.workbench.workspace_labels()
+            labels = model.labels
+            scores = model.scores
             now = self._clock()
-            scores = {ws: self.workbench.workspace_score(ws, now=now) for ws in self.workbench.workspaces}
+            # Constant for every row of this frame; blending per row parsed the palette on each one.
+            guide_fg = blend(theme.border, theme.muted, 0.55)
+            sel_sub = blend(theme.subtle, theme.text, 0.65)
+            section_bg = blend(theme.surface, theme.surface_alt, 0.45)
 
             for offset in range(list_height):
                 row_idx = self._scroll_top + offset
@@ -652,7 +730,7 @@ class WorkspaceSidebar(Widget):
                 if is_selected:
                     bg: str | None = theme.selection
                 elif row.kind == "section":
-                    bg = theme.surface_alt if is_hovered else blend(theme.surface, theme.surface_alt, 0.45)
+                    bg = theme.surface_alt if is_hovered else section_bg
                 elif row.kind == "workspace":
                     bg = theme.surface_alt if is_hovered else theme.surface
                 elif is_active or is_hovered:
@@ -673,6 +751,9 @@ class WorkspaceSidebar(Widget):
                     active=is_active,
                     selected=is_selected,
                     bot_sessions=bot_sessions,
+                    model=model,
+                    guide_fg=guide_fg,
+                    sel_sub=sel_sub,
                 )
 
             if show_scrollbar:
@@ -686,7 +767,7 @@ class WorkspaceSidebar(Widget):
     def _pointer_in(self, y: int, x_start: int, x_end: int) -> bool:
         return self._pointer is not None and self._pointer[1] == y and x_start <= self._pointer[0] < x_end
 
-    def _paint_header(self, canvas: Canvas, y: int) -> None:
+    def _paint_header(self, canvas: Canvas, y: int, model: WorkbenchRows | None = None) -> None:
         theme = self.theme
         icons = self.icons
         x = self.rect.x
@@ -720,7 +801,7 @@ class WorkspaceSidebar(Widget):
             self._fold_all_hitbox = (y, fold_x, fold_x + fold_w)
             right_end = fold_x
 
-        attn, work, unread = self.workbench.global_summary()
+        attn, work, unread = model.global_summary if model is not None else self.workbench.global_summary()
         summary = _rollup_spans(attn, work, unread, theme, bg=fill, icons=icons)
         summary_w = sum(display_width(span.text) for span in summary)
         avail = right_end - x
@@ -2003,12 +2084,15 @@ class WorkspaceSidebar(Widget):
         active: bool,
         selected: bool,
         bot_sessions: Mapping[str, TuiSessionState] | None = None,
+        model: WorkbenchRows | None = None,
+        guide_fg: str | None = None,
+        sel_sub: str | None = None,
     ) -> None:
         theme = self.theme
         icons = self.icons
         x = self.rect.x
-        guide_fg = blend(theme.border, theme.muted, 0.55)
-        sel_sub = blend(theme.subtle, theme.text, 0.65)
+        guide_fg = blend(theme.border, theme.muted, 0.55) if guide_fg is None else guide_fg
+        sel_sub = blend(theme.subtle, theme.text, 0.65) if sel_sub is None else sel_sub
 
         if row.kind == "section" and row.session_key in ("bots", "workspaces"):
             section_id: Literal["bots", "workspaces"] = "bots" if row.session_key == "bots" else "workspaces"
@@ -2049,10 +2133,14 @@ class WorkspaceSidebar(Widget):
                 right_end = plus_x
 
             attn, work, unread = (
-                self.workbench.bots_summary(bot_sessions=bot_sessions)
-                if section_id == "bots"
-                else self.workbench.workspaces_summary(
-                    owned_bot_keys={s.key for s in bot_sessions.values()} if bot_sessions is not None else None
+                (model.bots_summary if section_id == "bots" else model.workspaces_summary)
+                if model is not None
+                else (
+                    self.workbench.bots_summary(bot_sessions=bot_sessions)
+                    if section_id == "bots"
+                    else self.workbench.workspaces_summary(
+                        owned_bot_keys={s.key for s in bot_sessions.values()} if bot_sessions is not None else None
+                    )
                 )
             )
             sec_icon = (
@@ -2134,7 +2222,11 @@ class WorkspaceSidebar(Widget):
             entry = self.workbench.workspaces[row.workspace]
             arrow = icons.chevron_right if entry.collapsed else icons.chevron_down
             folder_icon = icons.folder if entry.collapsed else icons.folder_open
-            attn, work, unread = self.workbench.workspace_summary(row.workspace)
+            attn, work, unread = (
+                model.summaries.get(row.workspace, (0, 0, 0))
+                if model is not None
+                else self.workbench.workspace_summary(row.workspace)
+            )
             score = scores.get(row.workspace, 0)
             plus = " + "
             plus_w = display_width(plus)
@@ -2179,7 +2271,11 @@ class WorkspaceSidebar(Widget):
                     canvas.draw_spans(rx, y, rollup, max_width=rollup_w)
                     right_end = rx - 1
             else:
-                count = len(self.workbench.sessions_in(row.workspace))
+                count = (
+                    model.counts.get(row.workspace, 0)
+                    if model is not None
+                    else len(self.workbench.sessions_in(row.workspace))
+                )
                 if count > 0:
                     count_text = str(count)
                     count_w = display_width(count_text)
@@ -2730,13 +2826,17 @@ class WorkspaceSidebar(Widget):
         return False
 
     def _handle_key(self, event: KeyEvent | TextEvent, host: Host) -> bool:
+        key = event_key(event)
+        if key not in _HANDLED_KEYS:
+            # Unhandled keys bubble (PageUp/PageDown scroll the transcript through the shell's
+            # bindings); returning before ``build_rows`` keeps that dispatch off the row path.
+            return False
         rows = self.build_rows()
         if not rows:
             return False
         idx = self._selected_index(rows)
         row = rows[idx]
         _, list_height = self._list_bounds()
-        key = event_key(event)
         if (
             key in ("enter", "i", "p", "x", "d", "delete", "backspace", "e", "n", "c", "left", "h", "right", "l")
             and list_height > 0

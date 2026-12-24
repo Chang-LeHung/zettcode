@@ -52,6 +52,28 @@ MESSAGE_JUMP_KEYS = {"alt_up": -1, "ctrl_up": -1, "alt_down": 1, "ctrl_down": 1}
 MESSAGE_JUMP_HINT = "Alt/Ctrl+↑/↓ jump"
 
 
+@dataclass(slots=True)
+class _WidthLayout:
+    """One complete block layout of a transcript at a width, kept for a width toggle.
+
+    Toggling a sidebar changes the transcript width and therefore rewraps every block; keeping the
+    outgoing width's layout lets the toggle back restore it instead of rebuilding a long
+    conversation twice. Only layouts whose version, theme, icons and presenters still match the
+    transcript are ever restored.
+    """
+
+    width: int
+    version: int
+    theme: Theme
+    icons: IconSet
+    presenters: Presenters
+    starts: list[int]
+    blocks: list[LineSource]
+    items: list[Entry | ToolGroup]
+    count: int
+    entry_count: int
+
+
 class TranscriptSource(LineSource):
     """LineSource over the transcript: every entry's block, stacked, rendered at most once.
 
@@ -59,6 +81,9 @@ class TranscriptSource(LineSource):
     them into the single line source the scrolling view reads, remembering where each
     one starts so a line index finds its entry without walking the list.
     """
+
+    #: How many alternate-width layouts are kept so a sidebar toggle rewraps back from the cache.
+    _CACHED_WIDTHS = 2
 
     def __init__(self, transcript: Transcript, *, theme: Theme, frame: Callable[[], int] = lambda: 0) -> None:
         """Serve ``transcript`` as lines, caching blocks per width and version.
@@ -83,6 +108,7 @@ class TranscriptSource(LineSource):
         self._items: list[Entry | ToolGroup] = []
         self._count = 0
         self._entry_count = 0
+        self._width_layouts: dict[int, _WidthLayout] = {}
 
     def count(self, width: int) -> int:
         """Return how many terminal lines the transcript occupies at ``width``."""
@@ -153,6 +179,37 @@ class TranscriptSource(LineSource):
         """
         return min(max(0, bisect_right(self._starts, index) - 1), len(self._blocks) - 1)
 
+    def _stash_layout(self, icons: IconSet) -> None:
+        """Keep the current layout under its width when it still matches the transcript.
+
+        Called just before the current layout is replaced by a rebuild or another width's restored
+        layout, so a width toggle can come back to it without rewrapping every block again.
+        """
+        theme = self._theme
+        if (
+            self._width <= 0
+            or self._version != self.transcript.version
+            or theme is None
+            or theme != self.theme
+            or self._icons is not icons
+            or self._presenters is not self.transcript.presenters
+        ):
+            return
+        self._width_layouts[self._width] = _WidthLayout(
+            width=self._width,
+            version=self._version,
+            theme=theme,
+            icons=icons,
+            presenters=self._presenters,
+            starts=self._starts,
+            blocks=self._blocks,
+            items=self._items,
+            count=self._count,
+            entry_count=self._entry_count,
+        )
+        while len(self._width_layouts) > self._CACHED_WIDTHS:
+            self._width_layouts.pop(next(iter(self._width_layouts)))
+
     def _sync(self, width: int) -> None:
         """Rebuild the block boundaries when the width or the transcript changed.
 
@@ -160,6 +217,10 @@ class TranscriptSource(LineSource):
         answer dirties a single index, so a token lands in O(1) work instead of
         re-walking every entry ever written; a width, theme, icon, or presenter
         change still rebuilds the whole list because it invalidates every block.
+
+        A pure width change (opening or closing a sidebar) restores the layout this width had
+        before when it is still current — same transcript version, theme, icons and presenters —
+        so toggling the sidebar does not rewrap a long conversation twice.
         """
         icons = current_icons()
         if (
@@ -174,12 +235,40 @@ class TranscriptSource(LineSource):
         compact = self.transcript.presenters.tool_display is ToolDisplayMode.COMPACT
         if self._presenters is not self.transcript.presenters:
             self._detailed_presenters = self.transcript.presenters.with_tool_display(ToolDisplayMode.DETAILED)
+        version = self.transcript.version
+        theme = self.theme
+        presenters = self.transcript.presenters
+        for cached_width, cached in list(self._width_layouts.items()):
+            if not (
+                cached.version == version
+                and cached.theme == theme
+                and cached.icons is icons
+                and cached.presenters is presenters
+            ):
+                del self._width_layouts[cached_width]
+        restore = self._width_layouts.pop(width, None) if width != self._width else None
+        if restore is not None:
+            self._stash_layout(icons)
+            self._starts = restore.starts
+            self._blocks = restore.blocks
+            self._items = restore.items
+            self._count = restore.count
+            self._entry_count = restore.entry_count
+            self._width = width
+            self._version = restore.version
+            self._theme = restore.theme
+            self._icons = icons
+            self._presenters = restore.presenters
+            # The restored layout already reflects every entry change up to its version.
+            self.transcript.take_dirty()
+            return
+        self._stash_layout(icons)
         rebuild_all = (
             compact
             or width != self._width
-            or self._theme != self.theme
+            or self._theme != theme
             or self._icons is not icons
-            or self._presenters is not self.transcript.presenters
+            or self._presenters is not presenters
         )
         dirty = None if rebuild_all else self.transcript.take_dirty()
         if compact:
@@ -187,10 +276,10 @@ class TranscriptSource(LineSource):
             self.transcript.take_dirty()
         start = 0 if dirty is None else min(dirty, self._entry_count, len(entries))
         self._width = width
-        self._version = self.transcript.version
-        self._theme = self.theme
+        self._version = version
+        self._theme = theme
         self._icons = icons
-        self._presenters = self.transcript.presenters
+        self._presenters = presenters
         frame = self.frame()
         if compact:
             self._sync_compact(entries, width, frame)

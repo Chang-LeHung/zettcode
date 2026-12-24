@@ -5897,3 +5897,39 @@ async def test_startup_discovery_uses_the_configured_store(tmp_path: Path, monke
     assert seen and seen[0].get("store") == configured_store
     assert primary.conversation_bytes == configured_size
     await app._stop_workbench()
+
+
+def test_page_up_and_down_still_scroll_the_transcript_with_the_sidebar_focused(tmp_path: Path, monkeypatch):
+    """PageUp/PageDown belong to the shell's scroll bindings, not the sidebar, and must bubble to them.
+
+    The sidebar returns before building rows for the keys it does not own, so the dispatch stays
+    cheap while the transcript still scrolls a page per key press.
+    """
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    app.app.mount()
+    for index in range(80):
+        app.transcript.notice(f"transcript line {index}")
+    app._toggle_sidebar()
+    sidebar = app._sidebar
+    assert sidebar is not None
+    app.app.focus(sidebar)
+    assert app.app.focused_widget() is sidebar
+    app.app.render()
+    start_top = app.view.top
+    assert app.view.follow_tail is True
+
+    builds: list[int] = []
+    real_build_rows = sidebar.build_rows
+    monkeypatch.setattr(sidebar, "build_rows", lambda: (builds.append(1), real_build_rows())[1])
+
+    assert app.app.dispatch(KeyEvent(key="page_up")) is True
+    assert app.view.top < start_top
+    assert builds == []
+    assert app.app.focused_widget() is sidebar
+
+    assert app.app.dispatch(KeyEvent(key="page_down")) is True
+    assert builds == []
+    app.app.close()
