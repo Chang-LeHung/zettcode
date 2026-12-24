@@ -370,10 +370,10 @@ class State:
 _STATE_CACHE: OrderedDict[Path, tuple[tuple[int, int, int, int], State | None]] = OrderedDict()
 _STATE_CACHE_LOCK = Lock()
 _STATE_CACHE_SIZE = 2048
-_FOLDERS_CACHE: OrderedDict[Path, tuple[tuple[int, int], tuple[Path, ...]]] = OrderedDict()
+_FOLDERS_CACHE: OrderedDict[Path, tuple[tuple[int, int, int], tuple[Path, ...]]] = OrderedDict()
 _FOLDERS_CACHE_LOCK = Lock()
 _FOLDERS_CACHE_SIZE = 4096
-_PRESENT_CACHE: OrderedDict[Path, tuple[tuple[int, int], bool]] = OrderedDict()
+_PRESENT_CACHE: OrderedDict[Path, tuple[tuple[int, int, int], bool]] = OrderedDict()
 _PRESENT_CACHE_LOCK = Lock()
 _PRESENT_CACHE_SIZE = 2048
 
@@ -642,7 +642,7 @@ class Registry:
             info = path.stat()
         except OSError:
             return ()
-        stamp = (info.st_mtime_ns, info.st_ino)
+        stamp = (info.st_mtime_ns, info.st_ctime_ns, info.st_ino)
         with _FOLDERS_CACHE_LOCK:
             cached = _FOLDERS_CACHE.get(path)
             if cached is not None and cached[0] == stamp:
@@ -666,7 +666,7 @@ def _record_present(folder: Path) -> bool:
         info = folder.stat()
     except OSError:
         return False
-    stamp = (info.st_mtime_ns, info.st_ino)
+    stamp = (info.st_mtime_ns, info.st_ctime_ns, info.st_ino)
     with _PRESENT_CACHE_LOCK:
         cached = _PRESENT_CACHE.get(folder)
         if cached is not None and cached[0] == stamp:

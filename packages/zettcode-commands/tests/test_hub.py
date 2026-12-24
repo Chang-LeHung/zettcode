@@ -818,6 +818,60 @@ def test_a_running_loop_draws_the_first_frame_before_laying_the_graph_out(monkey
     assert calls == [1], "the routing ran once, off the first frame"
 
 
+def test_a_worker_layout_for_an_old_size_does_not_replace_the_newer_cached_picture(monkeypatch):
+    import threading
+
+    from zettcode.commands import hub as hub_module
+    from zettcode.commands import hub_graph
+
+    hub_graph.clear_layout_cache()
+    full = _graph_data()
+    nodes, links = full.nodes, full.links
+    width, height = 110, 32
+    wide = min(width - 4, hub_module.MAX_ROUTED_WIDTH)
+    high = min(height - hub_module.TOP_ROWS - hub_module.BOTTOM_ROWS, hub_module.MAX_ROUTED_HEIGHT)
+    narrow = min(width - 10 - 4, hub_module.MAX_ROUTED_WIDTH)
+    cached = hub_graph.layout(nodes, links, narrow, high)
+    started, release = threading.Event(), threading.Event()
+    original = hub_graph._layout
+
+    def blocked(*args: object) -> object:
+        if args[2] == wide:
+            started.set()
+            release.wait(10)
+        return original(*args)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(hub_graph, "_layout", blocked)
+
+    async def scenario() -> None:
+        opened = HubPage(full, on_close=lambda: None)
+        app = TuiApp(opened, width=width, height=height)
+        app.mount()
+        try:
+            first = _rendered(opened, width, height)
+            assert any("laying out the graph" in row for row in first)
+            assert await asyncio.to_thread(started.wait, 5), "the first layout started"
+            task = opened._layout_task
+            assert task is not None
+            _rendered(opened, width - 10, height)
+            assert opened._picture_key == (nodes, links, narrow, high) and opened._picture is cached
+            release.set()
+            await task
+            await asyncio.sleep(0)
+            assert opened._picture_key == (nodes, links, narrow, high), (
+                "the worker for the old size was dropped instead of replacing the newer picture"
+            )
+        finally:
+            release.set()
+            app.close()
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        release.set()
+        hub_graph.clear_layout_cache()
+
+
 def test_the_empty_picture_says_whether_there_was_nothing_or_the_read_failed():
     assert "no session has talked" in "\n".join(_rendered(HubPage(HubData(), on_close=lambda: None), 80, 24))
     failed = HubData(graph_ok=False)
@@ -2883,6 +2937,87 @@ def test_history_reads_the_stored_branch_counters_only_when_its_tab_is_first_sho
         assert page.set_data(graph_data)
         kept = next(row for row in page.data.stored if row.session_id == "old-9")
         assert kept.branch_cache == BranchCache(75, 100, 1), "leaving History keeps what it already showed"
+
+    asyncio.run(scenario())
+
+
+def test_a_late_history_read_does_not_replace_a_newer_reading(tmp_path):
+    class SlowSessions(_FakeSessions):
+        def __init__(self, ids: list[str]) -> None:
+            super().__init__(ids)
+            self.entered = asyncio.Event()
+            self.gate = asyncio.Event()
+
+        async def saved_branch_cache(self, history, daemons):
+            if history:
+                self.entered.set()
+                await self.gate.wait()
+                return {"old-9": BranchCache(1, 100, 1)}, {}
+            return {}, {}
+
+    client = _FakeClient(tmp_path)
+    sessions = SlowSessions(["self-1", "p-1", "old-9", "run-1"])
+    client.sessions = sessions
+    command = HubCommand()
+
+    async def scenario() -> None:
+        reading = await command._read(client)
+        page = HubPage(reading, on_close=lambda: None)
+        page._show(HISTORY)
+        task = asyncio.ensure_future(command._history(page, client))
+        await sessions.entered.wait()
+        newer = dataclasses.replace(
+            reading,
+            read_at=reading.read_at + 1,
+            history_cached=True,
+            stored=tuple(
+                dataclasses.replace(
+                    row,
+                    branch_cache=BranchCache(75, 100, 1) if row.session_id == "old-9" else row.branch_cache,
+                    cache_note="Saved selected conversation branch" if row.session_id == "old-9" else row.cache_note,
+                )
+                for row in reading.stored
+            ),
+        )
+        assert page.set_data(newer)
+        sessions.gate.set()
+        await task
+        row = next(row for row in page.data.stored if row.session_id == "old-9")
+        assert row.branch_cache == BranchCache(75, 100, 1) and page.data.history_cached
+
+    asyncio.run(scenario())
+
+
+def test_a_history_read_survives_the_one_second_clock_ticking(tmp_path):
+    class SlowSessions(_FakeSessions):
+        def __init__(self, ids: list[str]) -> None:
+            super().__init__(ids)
+            self.entered = asyncio.Event()
+            self.gate = asyncio.Event()
+
+        async def saved_branch_cache(self, history, daemons):
+            if history:
+                self.entered.set()
+                await self.gate.wait()
+                return {"old-9": BranchCache(75, 100, 1)}, {}
+            return {}, {}
+
+    client = _FakeClient(tmp_path)
+    sessions = SlowSessions(["self-1", "p-1", "old-9", "run-1"])
+    client.sessions = sessions
+    command = HubCommand()
+
+    async def scenario() -> None:
+        reading = await command._read(client)
+        page = HubPage(reading, on_close=lambda: None)
+        page._show(HISTORY)
+        task = asyncio.ensure_future(command._history(page, client))
+        await sessions.entered.wait()
+        page.data = dataclasses.replace(page.data, now=page.data.now + 1)
+        sessions.gate.set()
+        await task
+        stored = {row.session_id: row for row in page.data.stored}
+        assert page.data.history_cached and stored["old-9"].branch_cache == BranchCache(75, 100, 1)
 
     asyncio.run(scenario())
 

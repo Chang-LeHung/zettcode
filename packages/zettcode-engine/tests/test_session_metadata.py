@@ -927,6 +927,28 @@ async def test_a_read_only_listing_opens_only_the_rows_that_can_reach_the_page(t
     assert len(opened) <= 10
 
 
+async def test_a_read_only_listing_orders_a_short_page_by_activity_not_by_file_stamp(tmp_path: Path):
+    store = _store(tmp_path)
+    await store.append("a", "r", UserMessage(content="hello"))
+    await store.append("b", "r", UserMessage(content="hello"))
+    _age(store, "a", LONG_AGO)
+    _age(store, "b", LONG_AGO)
+    for session_id, when in (("a", RECENTLY), ("b", RECENTLY + timedelta(days=1))):
+        path = _file(store, session_id)
+        metadata = read_session_metadata(path, session_id)
+        assert metadata is not None
+        assert write_session_metadata(path, metadata.model_copy(update={"updated_at": when}))
+    # a's metadata file is newer (its file stamp sorts first), while b is the more recently active row.
+    for session_id, stamp in (("a", RECENTLY + timedelta(days=3)), ("b", RECENTLY + timedelta(days=2))):
+        seconds = stamp.timestamp()
+        os.utime(_file(store, session_id), (seconds, seconds))
+
+    listed = await store.list_sessions(limit=10, repair=False)
+    assert [info.session_id for info in listed] == ["b", "a"]
+    offset = await store.list_sessions(limit=10, offset=1, repair=False)
+    assert [info.session_id for info in offset] == ["a"]
+
+
 async def test_the_listing_runs_off_the_event_loop(tmp_path: Path, monkeypatch):
     """It reads a file per session — a fifth of a second for five thousand — and is awaited from the
     interface, so it must not hold the loop while it does."""

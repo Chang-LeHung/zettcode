@@ -51,6 +51,7 @@ from __future__ import annotations
 
 import asyncio
 import dataclasses
+import logging
 import math
 import time
 from collections import Counter
@@ -1074,6 +1075,10 @@ class HubPage(ListPage):
         #: A layout running on a worker thread for the graph tab, with the key it was started for.
         self._layout_task: asyncio.Task[Picture] | None = None
         self._layout_task_key: _PictureKey | None = None
+        #: The graph key the last draw asked for, so a worker that finishes for an old size or graph is dropped.
+        self._picture_wanted: _PictureKey | None = None
+        #: How many accepted readings the page has taken, so a late History read does not overwrite a newer one.
+        self._reading_version = 0
         #: The table of the tab in front: its titles are drawn over the list, its widths line them up with the cells.
         self.table = _TABLES[GRAPH](data)
         self._table_view: _TableView | None = None
@@ -1101,8 +1106,8 @@ class HubPage(ListPage):
             if self.closed:
                 return
             fresh = dataclasses.replace(self.data, now=time.time())
+            self._hold_mark()
             if self._tick_changed(fresh):
-                self._hold_mark()
                 self.data = fresh
                 self._show(self.tab)
             else:
@@ -1559,6 +1564,7 @@ class HubPage(ListPage):
         without a running loop (the screenshot renderer, a synchronous test) it is laid out on the spot.
         """
         key = (self.data.nodes, self.data.links, width, height)
+        self._picture_wanted = key
         if key == self._picture_key:
             return self._picture
         cached = hub_graph.cached_layout(self.data.nodes, self.data.links, width, height)
@@ -1605,20 +1611,25 @@ class HubPage(ListPage):
 
     def _layout_done(self, key: _PictureKey, task: asyncio.Task[Picture]) -> None:
         """Take the picture a worker thread laid out, or drop it when the page or its graph has moved on."""
-        if self._layout_task is task:
+        current = self._layout_task is task
+        if current:
             self._layout_task = None
             self._layout_task_key = None
-        if self.closed or task.cancelled():
+        if task.cancelled():
             return
         error = task.exception()
         if error is not None:
-            self._repaint()
+            logging.getLogger("zettcode.terminal").warning("hub graph layout failed", exc_info=error)
             return
+        if self.closed or not current:
+            return  # the page is gone, or a newer layout superseded this one and cached its own result
         picture = task.result()
+        if key != self._picture_wanted:
+            return
         if (self.data.nodes, self.data.links) != (key[0], key[1]):
             self._repaint()
             return
-        self._adopt_picture((self.data.nodes, self.data.links, key[2], key[3]), picture)
+        self._adopt_picture(key, picture)
         self._repaint()
 
     def _forget_picture(self) -> None:
@@ -1717,6 +1728,7 @@ class HubPage(ListPage):
                 history_cached=True,
             )
         self._reading_at = (bool(data.read_at), data.read_at or data.now)
+        self._reading_version += 1
         self._hold_mark()
         self.data = dataclasses.replace(data, now=max(data.now, self.data.now))
         self.subtitle = self.data.note or None
@@ -2341,8 +2353,14 @@ class HubCommand(TuiPlugin):
         """Read the History tab's selected-branch counters the first time its tab is shown."""
         if page.closed:
             return
+        version = page._reading_version
+        ids = {row.session_id for row in page.data.stored}
         history = await _history_caches(client, page.data.stored)
-        if not page.closed:
+        if page.closed:
+            return
+        if page._reading_version == version or (
+            not page.data.history_cached and {row.session_id for row in page.data.stored} == ids
+        ):
             page.apply_history_cache(history or {})
 
     async def _follow(self, page: HubPage, client: object) -> None:
