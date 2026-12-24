@@ -578,6 +578,16 @@ def test_bind_host_and_hosted_track_the_bot_session(tmp_path: Path):
     coordinator.bind_host(bot_client=lambda _record: _FakeClient("different"))
     assert not coordinator.hosted(bot)
 
+    # A stale or closed client whose session cannot be read is treated as no host rather than raising.
+    class _StaleClient:
+        @property
+        def session(self) -> object:
+            raise RuntimeError("client is closed")
+
+    coordinator.bind_host(bot_client=lambda _record: _StaleClient())
+    assert coordinator.hosted(bot) is False
+    assert coordinator._hosting_client(bot) is None
+
 
 async def test_dispatch_task_creates_worktree_spawns_worker_records_task_and_sends_brief(tmp_path: Path):
     repo = tmp_path / "repo"

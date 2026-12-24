@@ -333,13 +333,19 @@ class BotTaskDetailWidget(Widget):
                     self._load_error = str(error) or type(error).__name__
                     self._rebuild_overview()
                     self._log_lines = []
-                    self.invalidate()
+                    self._request_repaint()
                 return
             if gen == self._load_gen:
                 self._apply_transcript(task, transcript, daemon)
-                self.invalidate()
+                self._request_repaint()
 
         self._load_task = loop.create_task(_run())
+
+    def _request_repaint(self) -> None:
+        """Mark the detail for paint and wake the mounted app, so a background load shows when it finishes."""
+        self.invalidate()
+        if self.app is not None:
+            self.app.invalidate()
 
     def _cancel_load(self) -> None:
         self._load_gen += 1
@@ -354,7 +360,7 @@ class BotTaskDetailWidget(Widget):
     def _refresh(self) -> None:
         self._confirm_delete = False
         self._ensure_transcript_loaded(reload_task=True)
-        self.invalidate()
+        self._request_repaint()
 
     def _set_tab(self, tab: DetailTab) -> None:
         if tab != self._tab:
@@ -362,7 +368,7 @@ class BotTaskDetailWidget(Widget):
             self._scroll = 0
         if tab == "log" and self._transcript is None and self._load_error is None:
             self._ensure_transcript_loaded()
-        self.invalidate()
+        self._request_repaint()
 
     def _semantic_lines(self) -> list[_DetailLine]:
         if self._tab == "log":

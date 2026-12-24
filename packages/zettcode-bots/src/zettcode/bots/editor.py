@@ -171,6 +171,9 @@ class BotEditorPage(Widget):
         """Display an inline validation or persistence error without closing the modal."""
         self._error = message
         self.invalidate()
+        if self.app is not None:
+            # A persistence error arrives from a background submit, so wake the frame loop to show it.
+            self.app.invalidate()
 
     def layout(self, rect: Rect) -> None:
         super().layout(rect)

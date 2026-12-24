@@ -1935,6 +1935,26 @@ def test_workspace_matching_relative_paths_follow_the_working_directory(monkeypa
         hub_module._is_in.cache_clear()
 
 
+def test_workspace_matching_expands_tilde_against_the_current_home(monkeypatch, tmp_path):
+    from zettcode.commands import hub as hub_module
+
+    home_a = tmp_path / "home-a"
+    home_b = tmp_path / "home-b"
+    (home_a / "project").mkdir(parents=True)
+    (home_b / "project").mkdir(parents=True)
+    resolved_a = (home_a / "project").resolve()
+    hub_module._is_in.cache_clear()
+    try:
+        monkeypatch.setenv("HOME", str(home_a))
+        monkeypatch.setenv("USERPROFILE", str(home_a))
+        assert hub_module._is_in("~/project", resolved_a)
+        monkeypatch.setenv("HOME", str(home_b))
+        monkeypatch.setenv("USERPROFILE", str(home_b))
+        assert not hub_module._is_in("~/project", resolved_a)
+    finally:
+        hub_module._is_in.cache_clear()
+
+
 def test_the_tables_have_their_titles_centered_over_their_columns():
     opened = HubPage(
         data(

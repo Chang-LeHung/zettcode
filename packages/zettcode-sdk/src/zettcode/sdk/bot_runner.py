@@ -327,13 +327,14 @@ class BotCoordinator:
             return None
         try:
             client = self._bot_client(bot)
+            session_id = None if client is None else client.session.id
         except Exception as error:  # noqa: BLE001 - a stale or closed client is not a host
             logger.warning(
                 "bot_coordinator.bot_client_failed",
                 extra={"bot_id": bot.bot_id, "reason": str(error)},
             )
             return None
-        if client is None or client.session.id != bot.session_id:
+        if session_id != bot.session_id:
             return None
         return client
 
