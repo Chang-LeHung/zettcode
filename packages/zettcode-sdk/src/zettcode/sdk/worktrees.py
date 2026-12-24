@@ -196,7 +196,6 @@ class WorktreeManager:
         target = self._task_dir(bot_id, task_id, generation=generation, attempt=attempt)
         if target.exists():
             raise WorktreeError(f"Worktree path already exists: {target}")
-        target.parent.mkdir(parents=True, exist_ok=True)
 
         resolved_branch = (
             sanitize_branch_name(branch) if branch else sanitize_branch_name(f"bot/{bot_id}/{target.name}")
@@ -207,11 +206,15 @@ class WorktreeManager:
             # worktree be created in some other mode than the one the task recorded.
             raise WorktreeError(f"Invalid base ref: {base_ref!r}")
 
-        branch_created = False
-        if await self._branch_exists(repo, resolved_branch):
+        branch_exists = await self._branch_exists(repo, resolved_branch)
+        parent_existed = target.parent.exists()
+        root_existed = self.root.exists()
+        target.parent.mkdir(parents=True, exist_ok=True)
+
+        branch_created = not branch_exists
+        if branch_exists:
             code, _out, stderr = await _run_git(repo, "worktree", "add", str(target), resolved_branch)
         else:
-            branch_created = True
             code, _out, stderr = await _run_git(
                 repo,
                 "worktree",
@@ -222,6 +225,18 @@ class WorktreeManager:
                 resolved_base,
             )
         if code != 0:
+            # A failed add must not leave the directory (or the parents this call created) behind. A directory that
+            # is another process's registered worktree (a concurrent create of the same path) is left untouched.
+            if target.exists():
+                with contextlib.suppress(Exception):
+                    if not await self._is_registered(repo, target):
+                        _remove_directory(target)
+            if not parent_existed:
+                with contextlib.suppress(OSError):
+                    target.parent.rmdir()
+            if not root_existed:
+                with contextlib.suppress(OSError):
+                    self.root.rmdir()
             raise WorktreeError(f"git worktree add failed for {resolved_branch}: {stderr or 'unknown error'}")
 
         code_head, head_sha, _ = await _run_git(target, "rev-parse", "HEAD")

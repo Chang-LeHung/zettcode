@@ -356,7 +356,7 @@ class BotTaskStore:
         with self._lock, self._file_lock(norm_bot):
             tasks = self._load(norm_bot)
             if task_id is not None:
-                resolved_id = task_id.strip()
+                resolved_id = task_id.strip() if isinstance(task_id, str) else ""
                 if not _TASK_ID_PATTERN.fullmatch(resolved_id):
                     raise ConfigurationError(f"Invalid task id {task_id!r}")
                 if resolved_id in tasks:
