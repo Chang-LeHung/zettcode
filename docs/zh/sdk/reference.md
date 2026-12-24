@@ -584,12 +584,13 @@ SDK 分页保留对话角色和旁路消息；终端 `/rewind` 对每批结果�
 `BotTask` 记录 `task_id`、`bot_id`、`title`、`prompt`、`status`、`note`、`branch`、`base_ref`、
 `worktree_path`（`Path` 或 `None`）、`daemon_session_id`、`permission`、`model`、`effort`、`created_at` 和
 `updated_at`。`TaskStatus` 为 `running`、`completed`、`failed` 或 `cancelled`（`VALID_TASK_STATUSES`）。记录只在派发时创建
-一次，状态为 `running`；之后只有 `status` 和 `note` 会变化，且只有 Bot 能改。账本里没有队列、依赖图、结果文件或验收状态。
+一次，状态为 `running`；之后只有 `status` 和 `note` 会变化，只能经 `update_task` 或 `cancel_task`（显式取消）修改，绝不会由
+worker 回信自动修改。账本里没有队列、依赖图、结果文件或验收状态。
 
 `BotTaskStore(tasks_dir=None, *, clock=None)` 在文件锁保护下持久化每个 Bot 的账本；无法读取的账本会先在旁边备份再替换。
 `allocate_task_id(bot_id)` 返回新的 `t-<8 位十六进制>` id。
 `create_task(bot_id, title, prompt, *, task_id=None, branch="", worktree_path=None, daemon_session_id=None,
-model=None, effort=None, permission=None, base_ref=None)` 创建并保存 `running` 记录（空白标题或提示词、非法 id 与重复 id 抛
+model=None, effort=None, permission=None, base_ref=None)` 创建并保存 `running` 记录（空白标题或提示词、非法任务 id 与重复 id 抛
 `ConfigurationError`）。`list_tasks(bot_id)` 按 `created_at`、再按 `task_id` 排序返回任务；`get_task(bot_id, task_id)` 在不存在时
 抛 `BotTaskNotFoundError`。`update_task(bot_id, task_id, *, status=None, note=None)` 只修改 Bot 拥有的字段，按四种已存状态校验，
 移动 `updated_at`，状态非法抛 `ConfigurationError`，任务不存在抛 `BotTaskNotFoundError`。`delete_task(bot_id, task_id)` 返回被删除
@@ -613,14 +614,16 @@ base_ref=None, generation="", attempt="")` 返回 `WorktreeInfo`；`generation` 
 对账、唤醒、验收或结果文件处理。
 
 `list_bots(*, include_deleting=False)` 可以包含尚未完成清理的记录。`get_bot`、`create_bot` 和 `update_bot` 对应注册表辅助函数；
-新记录校验通过后，`update_bot` 会把旧工作区的会话元数据重置。`await delete_bot(bot_id, *, cleanup_worktrees=False)` 停止记录的
-worker、按需移除 worktree、删除账本、重置会话元数据并删除 Bot 记录；如果清理中途失败，记录保持 `deleting=True`，可重试删除。
+新记录校验通过后，`update_bot` 会把旧工作区的会话元数据重置。`await delete_bot(bot_id, *, cleanup_worktrees=False)` 先把记录标为
+`deleting=True`，再尽力停止记录的 worker、按需尽力移除 worktree，删除账本、重置会话元数据并删除 Bot 记录；如果清理中途失败，
+记录保持 `deleting=True`，可重试删除。
 `unbind_session(workspace, session_id)` 清除绑定到已删除会话的 Bot。
 
 `list_tasks(bot_id)` 与 `get_task(bot_id, task_id)` 读取 Bot 账本。`await dispatch_task(bot_id, title, prompt, *, branch=None,
 base_ref=None, permission=None, model=None, effort=None)` 要求 Bot 有 `session_id` 且本进程托管该会话，否则在创建任何东西之前抛
 `SendError`（`reason == "offline"`）。它分配 task id、创建 worktree、在其中启动 worker daemon（父会话为 Bot 会话）、保存
-`running` 记录，并以 `Client.send(..., direct=True, mode="followup")` 发送任务说明。派发失败会尽力清理 daemon、worktree 和记录；
+`running` 记录，并以 `Client.send(..., direct=True, mode="followup")` 发送任务说明。显式 `permission` 会像 Bot 自身的设置一样
+规范化（`auto` 等同于 `full`）。派发失败会尽力清理 daemon、worktree 和记录；
 `SendError` 的 `reason == "rejected"` 表示 worker 没有接受这次直接提示。`await update_task(bot_id, task_id, *, status=None,
 note=None)` 更新 Bot 拥有的字段并通知变更监听者。`await cancel_task(bot_id, task_id, *, cleanup_worktree=False)` 停止 worker
 （daemon 不存在会忽略；其他停止失败会在改状态前抛出）、把任务标为 `cancelled`，并按需移除 worktree（移除失败会记日志，取消仍然成立）。

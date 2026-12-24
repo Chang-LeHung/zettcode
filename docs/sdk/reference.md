@@ -612,14 +612,15 @@ below 2) is discarded on read rather than migrated, and the next write stores th
 `BotTask` records `task_id`, `bot_id`, `title`, `prompt`, `status`, `note`, `branch`, `base_ref`,
 `worktree_path` (`Path` or `None`), `daemon_session_id`, `permission`, `model`, `effort`, `created_at`, and
 `updated_at`. `TaskStatus` is `running`, `completed`, `failed`, or `cancelled` (`VALID_TASK_STATUSES`). The record is
-created once by dispatch with status `running`; afterwards only `status` and `note` change, and only the Bot changes
-them. There is no queue, dependency graph, result file, or review state.
+created once by dispatch with status `running`; afterwards only `status` and `note` change, through `update_task` or
+`cancel_task` (an explicit cancel), never automatically from a worker reply. There is no queue, dependency graph,
+result file, or review state.
 
 `BotTaskStore(tasks_dir=None, *, clock=None)` persists the per-Bot ledgers under file locks and backs up an unreadable
 ledger beside itself before replacing it. `allocate_task_id(bot_id)` returns a fresh `t-<8 hex chars>` id.
 `create_task(bot_id, title, prompt, *, task_id=None, branch="", worktree_path=None, daemon_session_id=None,
 model=None, effort=None, permission=None, base_ref=None)` creates and persists a `running` record (blank titles or
-prompts, malformed ids and duplicate ids raise `ConfigurationError`). `list_tasks(bot_id)` returns tasks ordered by
+prompts, malformed task ids and duplicate ids raise `ConfigurationError`). `list_tasks(bot_id)` returns tasks ordered by
 `created_at` then `task_id`; `get_task(bot_id, task_id)` raises `BotTaskNotFoundError` when absent.
 `update_task(bot_id, task_id, *, status=None, note=None)` changes only the Bot-owned fields, validates the status
 against the four stored values, moves `updated_at`, and raises `ConfigurationError` for an invalid status or
@@ -647,17 +648,18 @@ coordinator.
 
 `list_bots(*, include_deleting=False)` can include records left in teardown. `get_bot`, `create_bot`, and
 `update_bot` mirror the registry helpers; `update_bot` detaches a previous workspace's session metadata after the new
-record validates. `await delete_bot(bot_id, *, cleanup_worktrees=False)` stops recorded workers, optionally removes
-worktrees, removes the ledger, detaches the session, and deletes the Bot record; if teardown fails after it starts,
-the record stays `deleting=True` and deletion can be retried. `unbind_session(workspace, session_id)` clears any Bot
-bound to a session that was deleted.
+record validates. `await delete_bot(bot_id, *, cleanup_worktrees=False)` marks the record `deleting=True` first, then
+stops recorded workers and optionally removes worktrees (both best-effort), removes the ledger, detaches the session,
+and deletes the Bot record; if teardown fails after it starts, the record stays `deleting=True` and deletion can be
+retried. `unbind_session(workspace, session_id)` clears any Bot bound to a session that was deleted.
 
 `list_tasks(bot_id)` and `get_task(bot_id, task_id)` read the Bot's ledger. `await dispatch_task(bot_id, title,
 prompt, *, branch=None, base_ref=None, permission=None, model=None, effort=None)` requires the Bot to have a
 `session_id` that this process hosts; otherwise it raises `SendError` with `reason == "offline"` before creating
 anything. It allocates a task id, creates the worktree, spawns a worker daemon in it (parent: the Bot session),
-persists the `running` record, and sends the brief with `Client.send(..., direct=True, mode="followup")`. A failed
-dispatch cleans up the daemon, worktree, and record best-effort; `SendError` with `reason == "rejected"` means the
+persists the `running` record, and sends the brief with `Client.send(..., direct=True, mode="followup")`. A
+`permission` override is normalized like the Bot's own setting (`auto` means `full`). A failed dispatch cleans up the
+daemon, worktree, and record best-effort; `SendError` with `reason == "rejected"` means the
 worker did not accept the direct prompt. `await update_task(bot_id, task_id, *, status=None, note=None)` updates the
 Bot-owned fields and notifies change listeners. `await cancel_task(bot_id, task_id, *, cleanup_worktree=False)` stops
 the worker (a missing daemon is ignored; any other stop failure propagates before the status changes), marks the task

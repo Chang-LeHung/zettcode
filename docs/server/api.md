@@ -17,7 +17,7 @@ Every endpoint answers JSON unless it says otherwise, and every failure uses the
 | `invalid` | 400 / 422 | A setting names something that does not exist; a body fails validation; a command holds a shell character. |
 | `unauthorized` | 401 | The token is missing or wrong. |
 | `not_found` | 404 | No such session, plugin command, Bot, or Bot task. |
-| `unreachable` | 404 | Nobody could take a message: an unknown session target or a Bot session that is not open in this server. |
+| `unreachable` | 404 | Nobody could take a message: an unknown session target, a Bot session that is not open in this server, or a worker that did not take its dispatch brief. |
 | `busy` | 409 | A run is in progress or the session is otherwise in use. |
 | `locked` | 409 | Another process has the session open. |
 | `worktree_error` | 409 | A Git worktree operation failed. |
@@ -139,13 +139,13 @@ so `/bot-roles` returns an empty list until the server is ready.
 | `POST` | `/bots` | `{"name", "workspace"?, "bot_id"?, "role"?, "session_id"?, "worker_permission"?, "max_concurrency"?, "model"?, "effort"?, "custom_prompt"?, "base_branch"?, "pinned"?}` | 201 `BotOut`. The workspace defaults to the server's workspace, `role` to `orchestrator`, `worker_permission` to `full`, `max_concurrency` to 5 (allowed range 1–32), `custom_prompt` to an empty string, and `pinned` to false. Omit `bot_id` to generate one from `name`; binding a `session_id` at creation requires an explicit `bot_id`. |
 | `GET` | `/bots/{bot_id}` | — | 200 `BotOut`, even when `deleting` is true. |
 | `PATCH` | `/bots/{bot_id}` | Any field from `POST /bots` except `bot_id`, all optional | 200 `BotOut`. Omitted fields are unchanged; explicit `null` clears `session_id`, `model`, `effort` or `base_branch`. Changing workspace without explicitly binding a session clears the previous binding. |
-| `DELETE` | `/bots/{bot_id}` | — | 200 `BotOut` for the removed Bot, with task counts taken before deletion. Stops its workers, removes its task ledger, and removes its registry entry. Set query parameter `cleanup_worktrees=true` to remove task worktrees as well (default false). |
+| `DELETE` | `/bots/{bot_id}` | — | 200 `BotOut` for the removed Bot, with task counts taken before deletion. Marks it `deleting`, stops its workers (best-effort), removes its task ledger, and removes its registry entry; set query parameter `cleanup_worktrees=true` to remove task worktrees as well (default false; a failed worktree removal is logged and does not block deletion). |
 | `GET` | `/bots/{bot_id}/tasks` | — | 200 `{"bot_id", "counts", "tasks": [BotTaskOut, ...]}`. The optional `status` query parameter filters `tasks` but not `counts`; `counts` is summed from the Bot's task records (`running`, `completed`, `failed`, `cancelled`, `total`). |
-| `POST` | `/bots/{bot_id}/tasks` | `{"title", "prompt", "branch"?, "base_ref"?, "permission"?, "model"?, "effort"?}` | 201 `BotTaskOut` with status `running`. Dispatches through the Bot's open session in this server: allocates the task id, creates the worktree and a worker daemon, records the task, and sends the execution brief. `404 unreachable` when the Bot has no session or its session is not open here, `400 invalid` for a blank title or prompt, and `409 worktree_error` when the Git worktree cannot be created. |
+| `POST` | `/bots/{bot_id}/tasks` | `{"title", "prompt", "branch"?, "base_ref"?, "permission"?, "model"?, "effort"?}` | 201 `BotTaskOut` with status `running`. Dispatches through the Bot's open session in this server: allocates the task id, creates the worktree and a worker daemon, records the task, and sends the execution brief. An empty title or prompt is `422 invalid`, a whitespace-only title or prompt is `400 invalid`, a Bot with no session or whose session is not open here is `404 unreachable`, and a worktree that cannot be created is `409 worktree_error`. |
 | `GET` | `/bots/{bot_id}/tasks/{task_id}` | — | 200 `BotTaskOut`. |
-| `PATCH` | `/bots/{bot_id}/tasks/{task_id}` | `{"status"?, "note"?}` (at least one) | 200 `BotTaskOut` after the Bot records its own outcome. `status` is `running`, `completed`, `failed`, or `cancelled`; `note` is a string (`""` clears it). Explicit `null` and an empty body are refused. |
+| `PATCH` | `/bots/{bot_id}/tasks/{task_id}` | `{"status"?, "note"?}` (at least one) | 200 `BotTaskOut` after the Bot records its own outcome. `status` is `running`, `completed`, `failed`, or `cancelled`; `note` is a string (`""` clears it). Explicit `null`, an unknown field name, or a value outside the four statuses are `422 invalid`; an empty body is `400 invalid`. |
 | `DELETE` | `/bots/{bot_id}/tasks/{task_id}` | — | 200 `BotTaskOut` for the removed task. Stops its worker best-effort and deletes the record; set query parameter `remove_worktree=true` to remove the worktree too (default false). |
-| `POST` | `/bots/{bot_id}/tasks/{task_id}/cancel` | `{"cleanup_worktree"?}` (optional) | 200 `BotTaskOut` with status `cancelled`. Stops its worker daemon (a missing daemon is ignored; another stop failure is `500 internal` and leaves the record unchanged), marks the task cancelled, and removes the worktree when `cleanup_worktree` is true (default false); a failed removal is logged, not reported in the response. |
+| `POST` | `/bots/{bot_id}/tasks/{task_id}/cancel` | `{"cleanup_worktree"?}` (optional) | 200 `BotTaskOut` with status `cancelled`. Stops its worker daemon (a missing daemon is ignored; another stop failure returns an error — `400 invalid` for a daemon that cannot be stopped, `500 internal` otherwise — and leaves the record unchanged), marks the task cancelled, and removes the worktree when `cleanup_worktree` is true (default false); a failed removal is logged, not reported in the response. |
 
 `BotOut` has `bot_id`, `name`, `workspace` (a path string), `role`, `session_id`, `worker_permission`,
 `max_concurrency`, `model`, `effort`, `custom_prompt`, `base_branch`, `pinned`, `deleting`, `created_at`,
@@ -159,11 +159,13 @@ fields `running`, `completed`, `failed`, `cancelled`, and `total`.
 `ask`, `safe`, or `full`; request bodies also accept `auto` as an alias for `full`.
 
 An unknown Bot or task is `404 not_found`. Request validation failures are `422 invalid`; rejected operations, such as
-an invalid task status, a session binding that does not match the Bot's ID, mode and workspace, or a task update with
-no field, are `400 invalid`. Dispatch requires the Bot's session to be open in this server; otherwise it is
-`404 unreachable`. If Bot deletion starts but cannot finish (for example, a worker cannot be stopped), it returns
-`400 invalid` and the Bot remains visible to `GET /bots` and `GET /bots/{bot_id}` with `deleting: true`. While in
-this state, edits and task routes treat the Bot as unavailable (`404 not_found`). Retry `DELETE` to finish.
+a whitespace-only title or prompt, a session binding that does not match the Bot's ID, mode and workspace, or a task
+update with no field, are `400 invalid`. An invalid task status, an explicit `null`, an empty required field, and an
+unknown body field fail schema validation with `422 invalid`. Dispatch requires the Bot's session to be open in this
+server; otherwise it is `404 unreachable`. If Bot deletion starts but cannot finish (for example, its task ledger
+cannot be removed), it returns `400 invalid` and the Bot remains visible to `GET /bots` and `GET /bots/{bot_id}` with
+`deleting: true`. While in this state, edits and task routes treat the Bot as unavailable (`404 not_found`). Retry
+`DELETE` to finish.
 
 ## Running
 

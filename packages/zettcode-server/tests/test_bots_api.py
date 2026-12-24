@@ -130,6 +130,19 @@ async def test_bot_roles_bots_crud_and_task_lifecycle(tmp_path: Path):
         assert patched.status_code == 200
         assert patched.json()["pinned"] is True
         assert patched.json()["max_concurrency"] == 1
+        # Explicit null on non-nullable fields is a validation error, a missing workspace is refused, and unknown
+        # Bots and tasks are 404s on every route that names one.
+        assert (await http.patch("/bots/planner", json={"name": None})).status_code == 422
+        assert (await http.patch("/bots/planner", json={"workspace": None})).status_code == 422
+        assert (
+            await http.post("/bots", json={"name": "BadWS", "workspace": str(tmp_path / "missing-dir")})
+        ).status_code == 400
+        assert (await http.get("/bots/unknown")).status_code == 404
+        assert (await http.delete("/bots/unknown")).status_code == 404
+        assert (await http.get("/bots/planner/tasks/unknown")).status_code == 404
+        assert (await http.patch("/bots/planner/tasks/unknown", json={"note": "x"})).status_code == 404
+        assert (await http.delete("/bots/planner/tasks/unknown")).status_code == 404
+        assert (await http.post("/bots/planner/tasks/unknown/cancel")).status_code == 404
 
         # Dispatch: the coordinator creates the worktree, the worker daemon, and the record, then sends the brief
         # from the Bot's own hosted session as a direct prompt.
@@ -158,10 +171,14 @@ async def test_bot_roles_bots_crud_and_task_lifecycle(tmp_path: Path):
         assert f"Task ID: {task1['task_id']}" in client.sent[-1][1]
         assert "Add endpoints" in client.sent[-1][1]
 
-        t2 = await http.post("/bots/planner/tasks", json={"title": "Write docs", "prompt": "Document endpoints"})
+        t2 = await http.post(
+            "/bots/planner/tasks",
+            json={"title": "Write docs", "prompt": "Document endpoints", "permission": "auto"},
+        )
         assert t2.status_code == 201
         task2 = t2.json()
         assert task2["status"] == "running"
+        assert task2["permission"] == "full", "auto is the old alias for full on task dispatch too"
         assert task2["branch"] == f"bot/planner/{task2['task_id']}"
         assert task2["daemon_session_id"] == "daemon-2"
 
@@ -261,8 +278,13 @@ async def test_bot_roles_bots_crud_and_task_lifecycle(tmp_path: Path):
         assert rows[0]["counts"]["total"] == 2
         assert (await http.get("/bots/planner")).status_code == 200
         assert (await http.get("/bots/planner/tasks")).status_code == 404
+        assert (await http.patch("/bots/planner", json={"name": "Nope"})).status_code == 404
+        assert (
+            await http.post("/bots/planner/tasks", json={"title": "No", "prompt": "No dispatch while deleting"})
+        ).status_code == 404
         deleted = await http.delete("/bots/planner", params={"cleanup_worktrees": True})
         assert deleted.status_code == 200
+        assert deleted.json()["deleting"] is True
         assert deleted.json()["counts"]["total"] == 2
         assert not Path(task1["worktree_path"]).exists()
         assert (await http.get("/bots")).json()["bots"] == []
