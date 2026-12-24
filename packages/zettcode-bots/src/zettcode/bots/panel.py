@@ -68,11 +68,11 @@ def _status_color(theme: Theme, status: str) -> str:
 
 
 def _status_tone(status: str) -> str:
-    if status == "running":
+    if status in ("running", "working"):
         return "accent"
     if status == "completed":
         return "addition"
-    if status == "failed":
+    if status in ("failed", "dead"):
         return "error"
     return "muted"
 
@@ -167,6 +167,8 @@ _SECTION_TITLES: dict[_SectionId, str] = {
     "failed": "FAILED",
     "cancelled": "CANCELLED",
 }
+#: Row action keys; when wheel scrolling left the selected row out of view, the first such key reveals it first.
+_REVEAL_KEYS = frozenset({"enter", "space", "i", "o", "L", "s", "x", "c", "d", "left", "h", "right", "l"})
 
 
 @dataclass(frozen=True, slots=True)
@@ -364,7 +366,7 @@ class BotTaskDetailWidget(Widget):
 
     def _semantic_lines(self) -> list[_DetailLine]:
         if self._tab == "log":
-            if self._load_error is not None and self._transcript is None:
+            if self._load_error is not None:
                 return [
                     _DetailLine(
                         "body",
@@ -416,7 +418,7 @@ class BotTaskDetailWidget(Widget):
         lines.append(_DetailLine("heading", "Last reply", tone="addition"))
         if loading and transcript is None:
             lines.append(_DetailLine("body", value="Loading worker reply…", tone="muted"))
-        elif load_error is not None and transcript is None:
+        elif load_error is not None:
             lines.append(
                 _DetailLine(
                     "body",
@@ -665,7 +667,7 @@ class BotTaskDetailWidget(Widget):
             actions: list[_HintSpec] = []
             if self._task.daemon_session_id and self._on_open_worker is not None:
                 actions.append(("s", "worker", None))
-            if self._task.status != "cancelled" and self._on_cancel_task is not None:
+            if self._task.status == "running" and self._on_cancel_task is not None:
                 actions.append(("x", "stop", "error"))
             if self._on_delete_task is not None:
                 actions.append(
@@ -774,7 +776,7 @@ class BotTaskDetailWidget(Widget):
                 self._refresh()
                 host.invalidate()
                 return True
-            if key in ("x", "c") and self._task.status != "cancelled" and self._on_cancel_task is not None:
+            if key in ("x", "c") and self._task.status == "running" and self._on_cancel_task is not None:
                 self._cancel_load()
                 self._on_cancel_task(self._task)
                 self._on_close()
@@ -815,6 +817,7 @@ class BotTasksWidget(Widget):
         self._selected_section: _SectionId | None = None
         self._pending_delete_id: str | None = None
         self._scroll = 0
+        self._follow_selection = True
         self._collapsed: set[str] = set()
         self._row_hitboxes: dict[int, _TaskRow] = {}
         self._pointer: tuple[int, int] | None = None
@@ -846,6 +849,8 @@ class BotTasksWidget(Widget):
             self._selected_section = None
             self._pending_delete_id = None
             self._scroll = 0
+            self._follow_selection = True
+            self._collapsed.clear()
             self._bot = None
             self._tasks = []
             self._loading = True
@@ -1187,7 +1192,7 @@ class BotTasksWidget(Widget):
             content_y = start_y
             content_rows = footer_rows
 
-        can_cancel = selected is not None and selected.status != "cancelled"
+        can_cancel = selected is not None and selected.status == "running"
         can_worker = (
             selected is not None and selected.daemon_session_id is not None and self._context.open_session is not None
         )
@@ -1258,6 +1263,28 @@ class BotTasksWidget(Widget):
             else:
                 break
         return new_scroll
+
+    @staticmethod
+    def _max_scroll(rows: Sequence[_TaskRow], height: int) -> int:
+        """Return the largest first-row index whose suffix still fills ``height`` cells."""
+        if height <= 0 or not rows:
+            return 0
+        used = 0
+        for index in range(len(rows) - 1, -1, -1):
+            used += rows[index].height
+            if used >= height:
+                return index
+        return 0
+
+    def _list_height(self) -> int:
+        if self.rect.empty:
+            return 0
+        return max(0, self.rect.height - 1 - self._footer_rows(self.rect.height))
+
+    def _row_index(self, rows: Sequence[_TaskRow], row: _TaskRow | None) -> int | None:
+        if row is None:
+            return None
+        return next((index for index, item in enumerate(rows) if self._task_row_match(item, row)), None)
 
     def _paint_section_row(
         self,
@@ -1397,15 +1424,10 @@ class BotTasksWidget(Widget):
         list_y = y + header_rows
         list_h = max(0, h - header_rows - footer_rows)
 
-        sel_idx = (
-            next((i for i, row in enumerate(rows) if self._task_row_match(row, sel_row)), None) if sel_row else None
-        )
-        if sel_idx is not None and list_h > 0:
+        sel_idx = self._row_index(rows, sel_row)
+        if sel_idx is not None and list_h > 0 and self._follow_selection:
             self._scroll = self._visible_scroll(rows, sel_idx, self._scroll, list_h)
-        if rows:
-            self._scroll = max(0, min(self._scroll, len(rows) - 1))
-        else:
-            self._scroll = 0
+        self._scroll = max(0, min(self._scroll, self._max_scroll(rows, list_h)))
 
         pointer_inside = self._pointer is not None and self.rect.contains(self._pointer[0], self._pointer[1])
         idx = self._scroll
@@ -1487,11 +1509,13 @@ class BotTasksWidget(Widget):
         if isinstance(event, MouseEvent):
             if event.action is MouseAction.SCROLL_UP:
                 self._pending_delete_id = None
+                self._follow_selection = False
                 self._scroll = max(0, self._scroll - 2)
                 host.invalidate()
                 return True
             if event.action is MouseAction.SCROLL_DOWN:
                 self._pending_delete_id = None
+                self._follow_selection = False
                 self._scroll += 2
                 host.invalidate()
                 return True
@@ -1508,6 +1532,7 @@ class BotTasksWidget(Widget):
                         self._pending_delete_id = None
                         self._selected_task_id = None
                         self._selected_section = row.section
+                        self._follow_selection = True
                         if row.section in self._collapsed:
                             self._collapsed.remove(row.section)
                         else:
@@ -1520,6 +1545,7 @@ class BotTasksWidget(Widget):
                             self._pending_delete_id = None
                         self._selected_task_id = row.task.task_id
                         self._selected_section = None
+                        self._follow_selection = True
                         host.invalidate()
                         if was_selected:
                             self._open_details(row.task)
@@ -1538,6 +1564,19 @@ class BotTasksWidget(Widget):
             sel_row = self._selected_row(rows)
             selected = sel_row.task if sel_row is not None and sel_row.kind == "task" else None
 
+            if key in _REVEAL_KEYS and sel_row is not None:
+                sel_idx = self._row_index(rows, sel_row)
+                list_h = self._list_height()
+                if sel_idx is not None and list_h > 0:
+                    self._scroll = min(self._scroll, self._max_scroll(rows, list_h))
+                    target = self._visible_scroll(rows, sel_idx, self._scroll, list_h)
+                    if target != self._scroll:
+                        # The first row action after scrolling reveals its target rather than acting blindly.
+                        self._scroll = target
+                        self._follow_selection = True
+                        host.invalidate()
+                        return True
+
             if key in ("down", "j") and interactive:
                 idx = (
                     next((i for i, r in enumerate(interactive) if self._task_row_match(r, sel_row)), -1)
@@ -1551,6 +1590,7 @@ class BotTasksWidget(Widget):
                 else:
                     self._selected_task_id = None
                     self._selected_section = nxt.section
+                self._follow_selection = True
                 host.invalidate()
                 return True
             if key in ("up", "k") and interactive:
@@ -1566,6 +1606,7 @@ class BotTasksWidget(Widget):
                 else:
                     self._selected_task_id = None
                     self._selected_section = prev.section
+                self._follow_selection = True
                 host.invalidate()
                 return True
             if key in ("left", "h") and sel_row is not None:
@@ -1574,6 +1615,7 @@ class BotTasksWidget(Widget):
                     self._collapsed.add(sec)
                     self._selected_task_id = None
                     self._selected_section = sec
+                    self._follow_selection = True
                     host.invalidate()
                 return True
             if key in ("right", "l") and sel_row is not None:
@@ -1589,6 +1631,7 @@ class BotTasksWidget(Widget):
                         if first_in_sec is not None:
                             self._selected_task_id = first_in_sec.task_id
                             self._selected_section = None
+                    self._follow_selection = True
                     host.invalidate()
                     return True
                 if selected is not None:
@@ -1613,7 +1656,7 @@ class BotTasksWidget(Widget):
                 self._open_worker(selected)
                 return True
             if key in ("x", "c") and selected is not None:
-                if selected.status != "cancelled":
+                if selected.status == "running":
                     self._schedule_cancel(selected)
                 return True
             if key == "d" and selected is not None:

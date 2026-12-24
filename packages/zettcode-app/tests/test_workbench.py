@@ -1000,6 +1000,22 @@ async def test_discover_keeps_default_bot_roots_when_daemon_registry_is_overridd
     assert discover_workspace_sessions(worktree, store=store, registry_root=registry_root) == ([], False)
 
 
+def test_bot_task_daemon_ids_reads_v2_and_legacy_list_ledgers(tmp_path: Path):
+    import json
+
+    from zettcode.app.agent.workbench import _bot_task_daemon_ids
+    from zettcode.sdk.bot_tasks import BotTaskStore
+
+    tasks_dir = tmp_path / "bot-tasks"
+    store = BotTaskStore(tasks_dir)
+    store.create_task("planner", "Task", "Prompt", task_id="t1", daemon_session_id="daemon-v2")
+    (tasks_dir / "legacy.json").write_text(
+        json.dumps({"tasks": [{"task_id": "old", "daemon_session_id": " daemon-legacy "}, {"bad": 1}]}),
+        encoding="utf-8",
+    )
+    assert _bot_task_daemon_ids(tasks_dir) == {"daemon-v2", "daemon-legacy"}
+
+
 async def test_discover_uses_effective_updated_at_and_sorts_latest_session_first(tmp_path: Path, monkeypatch):
     import os
     from time import time

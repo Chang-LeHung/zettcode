@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -94,7 +95,7 @@ async def test_list_tool_returns_store_order_and_filters_by_stored_status(tmp_pa
 
 
 async def test_update_tool_validates_and_records_status_and_note(tmp_path: Path):
-    coordinator, _client, _stopped = _bot_with_client(tmp_path)
+    coordinator, _client, stopped = _bot_with_client(tmp_path)
     changes: list[str] = []
     coordinator.subscribe(changes.append)
     ext = BotOrchestratorExtension(coordinator_provider=lambda: coordinator)
@@ -128,6 +129,7 @@ async def test_update_tool_validates_and_records_status_and_note(tmp_path: Path)
 
     missing = json.loads(await update_tool.handler(task_id="t-missing", status="completed"))
     assert "Unknown task" in missing["error"]
+    assert stopped == [], "updating status and note must not stop or touch the worker daemon"
 
     with pytest.raises(ConfigurationError, match="Invalid task status"):
         BotTaskStore(tmp_path / "tasks").update_task("planner", task_id, status="pending")
@@ -221,6 +223,64 @@ async def test_get_tool_reports_live_daemon_state_and_bounded_last_reply(tmp_pat
     assert offline["requests"] is None
     # The transcript still supplies the worker's reply even when the daemon record is gone.
     assert offline["last_reply"] == "Final reply with findings"
+
+    # An unreadable daemon registry degrades to null live fields instead of failing inspection.
+    def broken_list_daemons() -> list[DaemonInfo]:
+        raise RuntimeError("daemon registry unreadable")
+
+    monkeypatch.setattr("zettcode.sdk.daemons.list_daemons", broken_list_daemons)
+    unreadable = json.loads(await get_tool.handler(task_id=task_id))
+    assert unreadable["daemon_status"] is None
+    assert unreadable["daemon_pid"] is None
+    assert unreadable["last_reply"] == "Final reply with findings"
+
+
+async def test_get_tool_reads_the_configured_store_when_the_coordinator_has_no_store_root(tmp_path: Path, monkeypatch):
+    custom_store = tmp_path / "custom-store"
+    monkeypatch.setattr(
+        "zettcode.config.load_config",
+        lambda workspace, **kwargs: SimpleNamespace(store=custom_store),
+    )
+    live: dict[str, DaemonInfo] = {}
+
+    async def spawn(workspace: Path, **kwargs: Any) -> DaemonInfo:
+        sid = f"daemon-{len(live) + 1}"
+        info = DaemonInfo(session_id=sid, workspace=str(workspace), status="idle", permission="full")
+        live[sid] = info
+        return info
+
+    async def stop(sid: str, *, force: bool = True, keep: bool = False) -> str:
+        del force, keep
+        live.pop(sid, None)
+        return "stopped"
+
+    coordinator = BotCoordinator(
+        registry=BotRegistry(tmp_path / "bots.json"),
+        tasks=BotTaskStore(tmp_path / "tasks"),
+        worktrees=WorktreeManager(tmp_path / "worktrees"),
+        spawn_worker=spawn,
+        stop_worker=stop,
+        list_workers=lambda: list(live.values()),
+    )
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    coordinator.create_bot("Planner", repo, bot_id="planner", session_id="sess-planner")
+    _bind_client(coordinator, "planner", "sess-planner")
+    ext = BotOrchestratorExtension(coordinator_provider=lambda: coordinator)
+
+    task = json.loads(await ext._dispatch_tool("planner").handler(title="Build", prompt="Build it"))
+    record = coordinator.get_task("planner", task["task_id"])
+    assert record.worktree_path is not None and record.daemon_session_id is not None
+
+    from zett_agent.messages import AssistantMessage
+
+    from zettcode.engine.storage.store import SessionPersistenceMixin
+
+    persistence = SessionPersistenceMixin(workspace=record.worktree_path, root=custom_store, move=False)
+    await persistence.append(record.daemon_session_id, "r1", AssistantMessage(content="Reply from custom store"))
+
+    detail = json.loads(await ext._get_tool("planner").handler(task_id=task["task_id"]))
+    assert detail["last_reply"] == "Reply from custom store"
 
 
 def test_latest_assistant_reply_skips_empty_messages_and_is_bounded():
