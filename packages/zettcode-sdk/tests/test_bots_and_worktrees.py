@@ -405,19 +405,16 @@ def test_task_record_roundtrip_statuses_and_malformed_records():
     assert tolerant.created_at == 0.0 and tolerant.updated_at == 0.0
 
 
-def test_compatibility_shims_remain_importable_without_becoming_public_api():
+def test_removed_bot_task_shims_stay_absent():
     from zettcode.sdk import bot_runner as bot_runner_module
     from zettcode.sdk import bot_tasks as bot_tasks_module
-    from zettcode.sdk.bot_runner import BOT_WAKEUP_SENDER_ID, TaskCancelWorktreeError
-    from zettcode.sdk.bot_tasks import BotTaskCounts
 
-    assert BOT_WAKEUP_SENDER_ID == "bot-tasks"
-    assert BotTaskCounts().total == 0
-    assert issubclass(TaskCancelWorktreeError, ConfigurationError)
-    assert "BOT_WAKEUP_SENDER_ID" not in bot_runner_module.__all__
-    assert "TaskCancelWorktreeError" not in bot_runner_module.__all__
-    assert "BotTaskCounts" not in bot_tasks_module.__all__
-    assert not hasattr(bot_tasks_module, "VALID_REVIEW_STATUSES")
+    for name in ("BOT_WAKEUP_SENDER_ID", "TaskCancelWorktreeError"):
+        assert not hasattr(bot_runner_module, name)
+        assert name not in bot_runner_module.__all__
+    for name in ("BotTaskCounts", "VALID_REVIEW_STATUSES"):
+        assert not hasattr(bot_tasks_module, name)
+        assert name not in bot_tasks_module.__all__
 
 
 def test_task_store_discards_old_format_ledgers_and_corrupt_files(tmp_path: Path):

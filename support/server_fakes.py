@@ -379,6 +379,8 @@ class FakeClient:
         self.asked: list[str] = []
         self.relayed: list[Any] = []
         self.sent: list[tuple[str, str, str]] = []
+        #: The ``direct`` flag each entry of :attr:`sent` was delivered with, in the same order.
+        self.sent_direct: list[bool] = []
         self.approvals: list[Any] = []
         self.prompt_options: list[dict[str, object]] = []
         self.self_choice: bool | None = None
@@ -533,14 +535,18 @@ class FakeClient:
         run.on_approval = options.get("on_approval")
         return run
 
-    async def send(self, to: str, text: str, *, mode: str = "steer") -> Any:
+    async def send(
+        self, to: str, text: str, *, direct: bool = False, mode: str = "steer", images: Sequence[Any] = ()
+    ) -> Any:
         from zettcode.sdk.errors import SendError
         from zettcode.sdk.types import Delivered
 
+        del images
         self.sent.append((to, text, mode))
+        self.sent_direct.append(direct)
         if to == "nobody":
             raise SendError("not_found", "no session is called @nobody")
-        return Delivered(to, "started")
+        return Delivered(to, "started", direct=direct)
 
     def relay(self, message: object, **options: object) -> FakeRun:
         self.relayed.append(message)

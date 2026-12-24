@@ -138,7 +138,10 @@ goes back to the inbox when the run ends (`_recover_steered`) rather than being 
 running them at once is what lets the editor draw the turn: the server keeps what arrives (`GET /messages` lists it,
 oldest first, at most 16) and the extension answers each with `POST /messages/{id}`, which streams the turn in the
 same frames as `/prompts`. The model reads the message framed with who sent it, and the sender hears back only if
-the model calls `send_message`; the answer is this chat's own.
+the model calls `send_message`; the answer is this chat's own. A Bot's worktree worker is an ordinary sender here: its
+reply arrives as one of these messages, the server never consumes it as a worker result, and the Bot conversation
+answers it (or reads it) like any other incoming message. The server binds no wakeup or reconcile hook for a Bot; the
+coordinator it creates only gets the `bot_client` host hook so dispatch can send through an open Bot slot.
 
 Sending is the other direction. An `@name` in a draft is resolved by the SDK when the prompt is run, exactly as in
 the terminal: the model reads `session "name"` and the instructions for reaching it, and sends with its tool. The

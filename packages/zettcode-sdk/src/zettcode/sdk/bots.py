@@ -611,7 +611,7 @@ class BotRegistry:
             return updated
 
     def mark_deleting(self, bot_id: str) -> BotRecord:
-        """Persist ``deleting=True`` atomically so no process can enqueue or launch work while deleting."""
+        """Persist ``deleting=True`` atomically so no process can dispatch or launch work while deleting."""
         with self._lock, self._file_lock():
             records = self._load_map()
             try:

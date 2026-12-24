@@ -1049,7 +1049,6 @@ class BotTaskCountsOut(BaseModel):
     """Task status counts for one Bot."""
 
     running: int = 0
-    pending: int = 0
     completed: int = 0
     failed: int = 0
     cancelled: int = 0
@@ -1141,8 +1140,7 @@ class BotUpdate(BaseModel):
         return value
 
 
-BotTaskStatusName = Literal["pending", "running", "completed", "failed", "cancelled"]
-BotTaskReviewStatusName = Literal["accepted", "needs_changes"]
+BotTaskStatusName = Literal["running", "completed", "failed", "cancelled"]
 
 
 class BotTaskOut(BaseModel):
@@ -1152,24 +1150,16 @@ class BotTaskOut(BaseModel):
     bot_id: str
     title: str
     prompt: str
-    status: BotTaskStatusName = "pending"
-    depends_on: list[str] = Field(default_factory=list)
-    branch: str | None = None
+    status: BotTaskStatusName = "running"
+    note: str = ""
+    branch: str = ""
     base_ref: str | None = None
     worktree_path: str | None = None
     daemon_session_id: str | None = None
     permission: PermissionName | None = None
     model: str | None = None
     effort: str | None = None
-    summary: str = ""
-    output_excerpt: str = ""
-    error: str = ""
-    review_status: BotTaskReviewStatusName | None = None
-    review_note: str = ""
-    warning: str | None = None
     created_at: float = 0.0
-    started_at: float | None = None
-    finished_at: float | None = None
     updated_at: float = 0.0
 
 
@@ -1182,26 +1172,38 @@ class BotTasksOut(BaseModel):
 
 
 class BotTaskCreate(BaseModel):
-    """Enqueue and optionally auto-start a worktree task for a Bot."""
+    """Dispatch a new worktree task for a Bot."""
 
     model_config = ConfigDict(extra="forbid")
 
     title: str = Field(min_length=1)
     prompt: str = Field(min_length=1)
-    task_id: str | None = None
-    depends_on: list[str] = Field(default_factory=list)
     branch: str | None = None
     base_ref: str | None = None
     permission: PermissionInput | None = None
     model: str | None = None
     effort: str | None = None
-    auto_start: bool = True
 
 
-class BotTaskCancelIn(BaseModel):
-    """Optional cancellation reason and worktree cleanup flag."""
+class BotTaskUpdate(BaseModel):
+    """Update the Bot-managed status and/or note of one task."""
 
     model_config = ConfigDict(extra="forbid")
 
-    reason: str = "Cancelled by user"
+    status: BotTaskStatusName | None = None
+    note: str | None = None
+
+    @field_validator("status", "note", mode="before")
+    @classmethod
+    def _reject_explicit_null(cls, value: object) -> object:
+        if value is None:
+            raise ValueError("Field cannot be null")
+        return value
+
+
+class BotTaskCancelIn(BaseModel):
+    """Optional worktree cleanup flag when cancelling a task."""
+
+    model_config = ConfigDict(extra="forbid")
+
     cleanup_worktree: bool = False

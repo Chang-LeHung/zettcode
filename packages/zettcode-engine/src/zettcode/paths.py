@@ -76,11 +76,8 @@ DEFAULT_COMMAND_HISTORY = Path.home() / ".zettcode" / "command_history"
 #: Durable registry of first-class Bots (name, workspace, role, worker permission, concurrency).
 DEFAULT_BOTS_FILE = Path.home() / ".zettcode" / "bots.json"
 
-#: Durable per-Bot task ledgers (one JSON file per Bot holding pending, running, completed, failed, and cancelled tasks).
+#: Durable per-Bot task ledgers (one JSON file per Bot holding running, completed, failed and cancelled task records).
 DEFAULT_BOT_TASKS_DIR = Path.home() / ".zettcode" / "bot-tasks"
-
-#: Per-launch execution results written by worktree workers before they reply, so a returning Bot can reconcile.
-DEFAULT_BOT_RESULTS_DIR = Path.home() / ".zettcode" / "bot-results"
 
 #: Managed git worktrees created by Bot task orchestration (``<root>/<bot_id>/<task_id>-<generation>-<attempt>``).
 DEFAULT_BOT_WORKTREES_DIR = Path.home() / ".zettcode" / "worktrees"

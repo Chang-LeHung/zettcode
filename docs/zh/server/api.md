@@ -17,6 +17,7 @@ title: HTTP API 参考
 | `invalid` | 400 / 422 | 设置里的名字不存在;请求体校验失败;命令含有 shell 特殊字符。 |
 | `unauthorized` | 401 | token 缺失或不对。 |
 | `not_found` | 404 | 没有这个会话、插件命令、Bot 或 Bot 任务。 |
+| `unreachable` | 404 | 没有人能收下消息：目标是未知会话，或 Bot 会话没有在本服务器中打开。 |
 | `busy` | 409 | 有一轮运行正在进行，或会话正被其他操作占用。 |
 | `locked` | 409 | 另一个进程占着这个会话。 |
 | `worktree_error` | 409 | Git worktree 操作失败。 |
@@ -128,25 +129,27 @@ curl -X PATCH http://127.0.0.1:3290/settings \
 | `GET` | `/bots/{bot_id}` | — | 200 `BotOut`，即使 `deleting` 为 true 也能读取。 |
 | `PATCH` | `/bots/{bot_id}` | `POST /bots` 接受的字段（除 `bot_id` 外），均可省略 | 200 `BotOut`。未传的字段保持不变；显式传入 `null` 可清除 `session_id`、`model`、`effort` 或 `base_branch`。更换工作区时，如果没有显式绑定会话，则清除旧的绑定。 |
 | `DELETE` | `/bots/{bot_id}` | — | 200，返回已移除的 `BotOut`，其中任务计数取自删除前。停止其 worker，移除任务账本和注册记录。若还要删除任务 worktree，设置查询参数 `cleanup_worktrees=true`（默认 false）。 |
-| `GET` | `/bots/{bot_id}/tasks` | — | 200 `{"bot_id", "counts", "tasks": [BotTaskOut, ...]}`。可选的 `status` 查询参数只筛选 `tasks`，不影响 `counts`。 |
-| `POST` | `/bots/{bot_id}/tasks` | `{"title", "prompt", "task_id"?, "depends_on"?, "branch"?, "base_ref"?, "permission"?, "model"?, "effort"?, "auto_start"?}` | 201 `BotTaskOut`。`depends_on` 是任务 ID 列表，默认空列表；`auto_start` 默认为 true，要求协调器启动满足条件的任务。返回的任务不一定已经开始运行。 |
+| `GET` | `/bots/{bot_id}/tasks` | — | 200 `{"bot_id", "counts", "tasks": [BotTaskOut, ...]}`。可选的 `status` 查询参数只筛选 `tasks`，不影响 `counts`；`counts` 由该 Bot 的任务记录汇总（`running`、`completed`、`failed`、`cancelled`、`total`）。 |
+| `POST` | `/bots/{bot_id}/tasks` | `{"title", "prompt", "branch"?, "base_ref"?, "permission"?, "model"?, "effort"?}` | 201 `BotTaskOut`，状态为 `running`。通过本服务器中已打开的 Bot 会话派发：分配 task id、创建 worktree 与 worker daemon、记录任务并发送执行说明。Bot 没有会话或会话没有在这里打开时返回 `404 unreachable`；标题或提示词为空白返回 `400 invalid`；无法创建 Git worktree 返回 `409 worktree_error`。 |
 | `GET` | `/bots/{bot_id}/tasks/{task_id}` | — | 200 `BotTaskOut`。 |
-| `POST` | `/bots/{bot_id}/tasks/{task_id}/cancel` | `{"reason"?, "cleanup_worktree"?}`（可省略） | 200 `BotTaskOut`。取消待执行或正在运行的任务，必要时先停止其 daemon；已结束的任务原样返回。`reason` 默认为 `Cancelled by user`，`cleanup_worktree` 默认为 false。若任务已取消但清理 worktree 失败，仍返回已取消的任务，`warning` 中带有原因。 |
+| `PATCH` | `/bots/{bot_id}/tasks/{task_id}` | `{"status"?, "note"?}`（至少一个） | 200 `BotTaskOut`，由 Bot 记录自己的结果。`status` 为 `running`、`completed`、`failed` 或 `cancelled`；`note` 是字符串（`""` 清空）。显式 `null` 与空请求体都会被拒绝。 |
+| `DELETE` | `/bots/{bot_id}/tasks/{task_id}` | — | 200，返回被移除的 `BotTaskOut`。尽力停止其 worker 并删除记录；设置查询参数 `remove_worktree=true` 可同时移除 worktree（默认 false）。 |
+| `POST` | `/bots/{bot_id}/tasks/{task_id}/cancel` | `{"cleanup_worktree"?}`（可省略） | 200 `BotTaskOut`，状态为 `cancelled`。停止其 worker daemon（daemon 不存在会忽略；其他停止失败返回 `500 internal`，任务保持不变），把任务标为已取消；`cleanup_worktree` 为 true 时移除 worktree（默认 false），移除失败只记日志，不在响应中报告。 |
 
 `BotOut` 包含 `bot_id`、`name`、`workspace`（路径字符串）、`role`、`session_id`、`worker_permission`、
 `max_concurrency`、`model`、`effort`、`custom_prompt`、`base_branch`、`pinned`、`deleting`、`created_at`、
 `updated_at` 和 `counts`。`session_id`、`model`、`effort`、`base_branch` 可以是 `null`。`counts` 中的
-`running`、`pending`、`completed`、`failed`、`cancelled` 和 `total` 均为整数。
+`running`、`completed`、`failed`、`cancelled` 和 `total` 均为整数。
 
-`BotTaskOut` 包含 `task_id`、`bot_id`、`title`、`prompt`、`status`、`depends_on`、`branch`、`base_ref`、
-`worktree_path`、`daemon_session_id`、`permission`、`model`、`effort`、`summary`、`output_excerpt`、`error`、
-`warning`、`created_at`、`started_at`、`finished_at` 和 `updated_at`。`status` 为 `pending`、`running`、
-`completed`、`failed` 或 `cancelled`，`depends_on` 是字符串数组。`branch`、`base_ref`、`worktree_path`、
-`daemon_session_id`、`permission`、`model`、`effort`、`warning`、`started_at`、`finished_at` 可以是 `null`。
-Bot 和任务的时间字段均为 Unix 时间戳（秒）。权限为 `deny`、`ask`、`safe` 或 `full`；请求体也接受 `auto`，等同于 `full`。
+`BotTaskOut` 包含 `task_id`、`bot_id`、`title`、`prompt`、`status`、`note`、`branch`、`base_ref`、
+`worktree_path`、`daemon_session_id`、`permission`、`model`、`effort`、`created_at` 和 `updated_at`。`status` 为
+`running`、`completed`、`failed` 或 `cancelled`。`base_ref`、`worktree_path`、`daemon_session_id`、`permission`、`model` 和
+`effort` 可以是 `null`；`branch` 和 `note` 是字符串。Bot 和任务的时间字段均为 Unix 时间戳（秒）。权限为 `deny`、`ask`、
+`safe` 或 `full`；请求体也接受 `auto`，等同于 `full`。
 
 Bot 或任务不存在时返回 `404 not_found`。请求校验失败时返回 `422 invalid`；操作被拒绝时返回 `400 invalid`，
-例如任务依赖无效，或绑定会话的模式、所属 Bot ID 或工作区不匹配。如果 Bot 删除已经开始却未能完成（例如 worker 无法停止），
+例如任务状态非法、绑定会话的模式、所属 Bot ID 或工作区不匹配，或任务更新没有提供任何字段。派发要求 Bot 会话在本服务器中
+打开，否则返回 `404 unreachable`。如果 Bot 删除已经开始却未能完成（例如 worker 无法停止），
 接口返回 `400 invalid`，`GET /bots` 和 `GET /bots/{bot_id}` 仍能看到 `deleting: true` 的记录。此时编辑和任务端点都把该 Bot
 视为不可用，返回 `404 not_found`。再次发送 `DELETE` 可继续完成删除。
 
