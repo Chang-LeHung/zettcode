@@ -19,7 +19,6 @@ from zettcode.plugin_api.right_panel import RightPanelContext, RightPanelProvide
 from zettcode.plugin_api.state import Activity, TurnContext
 from zettcode.presenters.text import terminal_safe
 from zettcode.prompt import PromptPart, carries_image, mention_parts
-from zettcode.sdk.bot_runner import BOT_WAKEUP_SENDER_ID
 from zettcode.sdk.events import ApprovalRequested, QuestionAsked
 from zettcode.sdk.types import Usage
 from zettcode.session_mode import MODE_GENERAL
@@ -1265,7 +1264,7 @@ class WorkbenchMixin(ShellState):
         """Return the client of the Bot's conversation when this shell holds it as its own primary session.
 
         A Bot conversation loaded as a secondary session runs in its workspace's server process, which hosts it
-        with its own coordinator; only the primary one is this shell's to dispatch from and to wake up.
+        with its own coordinator; only the primary one is this shell's to dispatch from.
         """
         if getattr(self, "_foreground_choice", None) is not None:
             # The visible conversation is an external foreground session; the native Bot session is not on screen
@@ -1289,24 +1288,6 @@ class WorkbenchMixin(ShellState):
         if registered is None or getattr(registered, "session_id", None) != getattr(session, "id", None):
             return None
         return self.client
-
-    def deliver_bot_wakeup(self, bot_id: str, text: str) -> bool:
-        """Hand a Bot task wakeup to the primary Bot conversation as a relayed message; ``False`` when it is not ours."""
-        from zettcode.messaging.relayed import Relayed
-        from zettcode.modes import MODE_FOLLOWUP
-        from zettcode.wire import VIA_AGENT
-
-        if self.bot_session_client(bot_id) is None:
-            return False
-        relayed = Relayed(
-            sender_id=BOT_WAKEUP_SENDER_ID,
-            sender="Bot Tasks",
-            text=text,
-            via=VIA_AGENT,
-            hops=1,
-            mode=MODE_FOLLOWUP,
-        )
-        return bool(self._relay_received(relayed).accepted)
 
     async def leave_deleted_bot_session(
         self,
@@ -1591,8 +1572,7 @@ class WorkbenchMixin(ShellState):
     def add_relay_interceptor(self, callback: Callable[[str, str], bool]) -> Callable[[], None]:
         """Register a non-blocking broker message interceptor checked before entering the session relay queue.
 
-        Return ``True`` when the message was consumed (e.g. a worktree daemon completion reply handled by
-        :class:`~zettcode.sdk.bot_runner.BotCoordinator`), suppressing duplicate turns in the Bot's conversation.
+        Return ``True`` when the message was consumed by the interceptor and should not enter the relay queue.
         """
         self._relay_interceptors.append(callback)
 

@@ -11,7 +11,7 @@ from zettcode.engine.plugins.commands import PlainCommandContext, TextCommandRes
 from zettcode.engine.plugins.context import PluginContext
 from zettcode.engine.plugins.plugin import Plugin
 from zettcode.plugin_api.subcommand import Subcommand
-from zettcode.sdk.bot_runner import BotCoordinator, TaskCancelWorktreeError
+from zettcode.sdk.bot_runner import BotCoordinator
 from zettcode.sdk.errors import ZettCodeError
 from zettcode.session_mode import MODE_BOT, BotRole
 
@@ -29,14 +29,19 @@ __all__ = [
 
 
 BOT_TASK_SUBCOMMANDS = (
-    Subcommand("tasks", "show Running / Pending / Completed / Failed / Cancelled tasks", modes=(MODE_BOT,)),
+    Subcommand("tasks", "show Running / Completed / Failed / Cancelled tasks", modes=(MODE_BOT,)),
     Subcommand(
         "dispatch",
         "manually dispatch a worktree task: /bot dispatch <title> :: <prompt>",
         needs_more=True,
         modes=(MODE_BOT,),
     ),
-    Subcommand("cancel", "cancel a running or pending task: /bot cancel <task_id>", needs_more=True, modes=(MODE_BOT,)),
+    Subcommand(
+        "cancel",
+        "stop a task's worker and mark it cancelled: /bot cancel <task_id>",
+        needs_more=True,
+        modes=(MODE_BOT,),
+    ),
 )
 
 
@@ -48,58 +53,57 @@ def bot_subcommand_mode_error(name: str, mode: str) -> str | None:
 
 
 def render_bots_markdown(coordinator: BotCoordinator) -> str:
-    """Format registered Bots and their live task counts as Markdown."""
+    """Format registered Bots and their stored task status rollup as Markdown."""
     bots = coordinator.list_bots()
     if not bots:
         return "No Bots registered yet. Create one with `/bot new <name>`."
     lines = ["### Bots", ""]
     for bot in bots:
-        counts = coordinator.counts(bot.bot_id)
+        tasks = coordinator.list_tasks(bot.bot_id)
+        counts = {status: sum(1 for task in tasks if task.status == status) for status in _BOT_TASK_STATUSES}
+        summary = ", ".join(f"{counts[status]} {status}" for status in _BOT_TASK_STATUSES if counts[status])
+        summary_text = f" — {summary}" if summary else ""
         pin = "★ " if bot.pinned else ""
-        extra_counts = []
-        if counts.failed:
-            extra_counts.append(f"{counts.failed} failed")
-        if counts.cancelled:
-            extra_counts.append(f"{counts.cancelled} cancelled")
-        extra_str = (", " + ", ".join(extra_counts)) if extra_counts else ""
         lines.append(
             f"- {pin}**{bot.name}** (`{bot.bot_id}`) — role `{bot.role}`, workspace `{bot.workspace}`, "
-            f"perm `{bot.worker_permission}`, concurrency `{bot.max_concurrency}` "
-            f"({counts.running} running, {counts.pending} pending, {counts.completed} completed{extra_str})"
+            f"perm `{bot.worker_permission}`, concurrency `{bot.max_concurrency}` (advisory){summary_text}"
         )
     return "\n".join(lines)
 
 
+_BOT_TASK_STATUSES = ("running", "completed", "failed", "cancelled")
+_BOT_TASK_HEADINGS = {
+    "running": "Running",
+    "completed": "Completed",
+    "failed": "Failed",
+    "cancelled": "Cancelled",
+}
+
+
 def render_tasks_markdown(coordinator: BotCoordinator, bot_id: str) -> str:
-    """Format Running / Pending / Completed tasks for one Bot as Markdown."""
+    """Format a Bot's worktree tasks grouped by stored status as Markdown."""
     bot = coordinator.get_bot(bot_id)
     tasks = coordinator.list_tasks(bot_id)
-    counts = coordinator.counts(bot_id)
-    lines = [
-        f"### Tasks for {bot.name} (`{bot.bot_id}`)",
-        f"Running: {counts.running}/{bot.max_concurrency} · Pending: {counts.pending} · "
-        f"Completed: {counts.completed} · Failed: {counts.failed} · Cancelled: {counts.cancelled}",
-        "",
-    ]
+    lines = [f"### Tasks for {bot.name} (`{bot.bot_id}`)", ""]
     if not tasks:
-        lines.append("_No tasks queued yet._")
+        lines.append("_No tasks yet._")
         return "\n".join(lines)
-    for heading, statuses in (
-        ("Running", ("running",)),
-        ("Pending", ("pending",)),
-        ("Completed", ("completed",)),
-        ("Failed", ("failed",)),
-        ("Cancelled", ("cancelled",)),
-    ):
-        group = [t for t in tasks if t.status in statuses]
+    for status in _BOT_TASK_STATUSES:
+        group = [task for task in tasks if task.status == status]
         if not group:
             continue
-        lines.append(f"**{heading}**")
+        lines.append(f"**{_BOT_TASK_HEADINGS[status]}**")
         for task in group:
-            branch = f" (`{task.branch}`)" if task.branch else ""
-            note = task.summary or task.error
-            suffix = f" — {note}" if note else ""
-            lines.append(f"- `{task.task_id}` [{task.status}] {task.title}{branch}{suffix}")
+            parts = [f"- `{task.task_id}` [{task.status}] {task.title}"]
+            model_bits = " · ".join(part for part in (task.model, task.effort) if part)
+            if model_bits:
+                parts.append(f" — {model_bits}")
+            if task.branch:
+                parts.append(f" — branch `{task.branch}`")
+            note = task.note.strip()
+            if note:
+                parts.append(" — " + " ".join(note.split()))
+            lines.append("".join(parts))
         lines.append("")
     return "\n".join(lines).rstrip()
 
@@ -208,13 +212,13 @@ class BotsAgentPlugin(Plugin[PluginContext]):
             )
             ctx.commands.register_bot_command(
                 "/tasks",
-                "show Running / Pending / Completed / Failed / Cancelled tasks for a Bot",
+                "show Running / Completed / Failed / Cancelled tasks for a Bot",
                 self._plain_tasks_shortcut,
                 when_busy="now",
             )
             ctx.commands.register_bot_command(
                 "/cancel",
-                "cancel a running or pending task: /cancel <bot_id> <task_id>",
+                "stop a task's worker and mark it cancelled: /cancel <bot_id> <task_id>",
                 self._plain_cancel_shortcut,
                 when_busy="now",
             )
@@ -273,6 +277,24 @@ class BotsAgentPlugin(Plugin[PluginContext]):
                 if not bot_id:
                     return TextCommandResult(notification="Usage: /bot tasks <bot_id>")
                 return TextCommandResult(message=await asyncio.to_thread(render_tasks_markdown, coordinator, bot_id))
+            if sub == "dispatch":
+                bot_id = opts.get("bot_id") or context.bot_id or ""
+                if not bot_id:
+                    return TextCommandResult(notification="Usage: /bot dispatch [--bot-id <id>] <title> :: <prompt>")
+                title, prompt = parse_dispatch_args(pos)
+                if not title or not prompt:
+                    return TextCommandResult(notification="Usage: /bot dispatch [--bot-id <id>] <title> :: <prompt>")
+                task = await coordinator.dispatch_task(
+                    bot_id,
+                    title,
+                    prompt,
+                    branch=opts.get("branch"),
+                    base_ref=opts.get("base_branch") or opts.get("base_ref"),
+                    permission=opts.get("permission"),
+                    model=opts.get("model"),
+                    effort=opts.get("effort"),
+                )
+                return TextCommandResult(message=f"Dispatched `{task.task_id}` [{task.status}]: {task.title}")
             if sub == "cancel":
                 if len(pos) >= 2:
                     bot_id, task_id = pos[0], pos[1]
@@ -280,31 +302,18 @@ class BotsAgentPlugin(Plugin[PluginContext]):
                     bot_id, task_id = (opts.get("bot_id") or context.bot_id or ""), pos[0]
                 else:
                     return TextCommandResult(notification="Usage: /bot cancel [bot_id] <task_id>")
-                try:
-                    task = await coordinator.cancel_task(bot_id, task_id)
-                except TaskCancelWorktreeError as error:
-                    return TextCommandResult(
-                        message=(
-                            f"Cancelled task `{error.task.task_id}` ({error.task.title}), "
-                            f"but worktree cleanup failed: {error.worktree_error}"
-                        )
-                    )
-                if task.status == "cancelled":
-                    return TextCommandResult(message=f"Cancelled task `{task.task_id}` ({task.title}).")
-                if task.is_terminal:
-                    return TextCommandResult(
-                        message=f"Task `{task.task_id}` ({task.title}) already finished with status `{task.status}`."
-                    )
-                return TextCommandResult(
-                    message=f"Task `{task.task_id}` ({task.title}) could not be cancelled (status `{task.status}`)."
-                )
+                task = await coordinator.cancel_task(bot_id, task_id)
+                return TextCommandResult(message=f"Cancelled task `{task.task_id}` ({task.title}).")
             if sub == "delete":
                 if not pos:
                     return TextCommandResult(notification="Usage: /bot delete <bot_id>")
                 deleted = await coordinator.delete_bot(pos[0])
                 return TextCommandResult(message=f"Deleted Bot **{deleted.name}** (`{deleted.bot_id}`).")
             return TextCommandResult(
-                notification="Subcommands: /bot [list | new <name> | tasks <bot_id> | cancel <bot_id> <task_id> | delete <bot_id>]"
+                notification=(
+                    "Subcommands: /bot [list | new <name> | tasks <bot_id> | dispatch <title> :: <prompt> | "
+                    "cancel <bot_id> <task_id> | delete <bot_id>]"
+                )
             )
         except (ZettCodeError, OSError, ValueError) as error:
             return TextCommandResult(notification=str(error))

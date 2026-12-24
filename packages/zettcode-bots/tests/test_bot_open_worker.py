@@ -5,10 +5,11 @@ from __future__ import annotations
 from dataclasses import replace
 from pathlib import Path
 
-from test_bots_plugin import _eventually, _init_git_repo, _make_coordinator
+from test_bots_plugin import _eventually, _make_coordinator
 
 from zettcode.bots import BotTaskDetailWidget, BotTasksPanel, BotTasksWidget
 from zettcode.plugin_api.right_panel import RightPanelContext
+from zettcode.sdk.bot_runner import WorkerTranscript
 from zettcode.sdk.bot_tasks import BotTask
 from zettcode.session_mode import MODE_BOT
 from zettcode.tui.testing import Harness
@@ -44,11 +45,18 @@ def _context(
 
 
 async def test_pressing_s_opens_the_running_tasks_worker_session(tmp_path: Path):
-    coordinator, _stopped, _wakeups = _make_coordinator(tmp_path)
+    coordinator, _stopped = _make_coordinator(tmp_path)
     repo = tmp_path / "repo"
-    _init_git_repo(repo)
-    bot = coordinator.create_bot("Release", repo, bot_id="rel", session_id="sess-rel", max_concurrency=1)
-    task = await coordinator.submit_task("rel", "Build wheel", "Build it", task_id="t1")
+    repo.mkdir()
+    bot = coordinator.create_bot("Release", repo, bot_id="rel", session_id="sess-rel")
+    task = coordinator.tasks.create_task(
+        bot.bot_id,
+        "Build wheel",
+        "Build it",
+        task_id="t1",
+        branch="bot/rel/t1",
+        daemon_session_id="daemon-1",
+    )
     assert task.daemon_session_id is not None
 
     opened: list[str] = []
@@ -69,12 +77,12 @@ async def test_pressing_s_opens_the_running_tasks_worker_session(tmp_path: Path)
 
 
 async def test_a_task_without_a_worker_says_so_instead_of_opening_anything(tmp_path: Path):
-    coordinator, _stopped, _wakeups = _make_coordinator(tmp_path)
+    coordinator, _stopped = _make_coordinator(tmp_path)
     repo = tmp_path / "repo"
-    _init_git_repo(repo)
-    bot = coordinator.create_bot("Queued", repo, bot_id="queued", session_id="sess-queued")
-    queued = await coordinator.submit_task("queued", "Later", "Do it later", task_id="t1", auto_start=False)
-    assert queued.daemon_session_id is None
+    repo.mkdir()
+    bot = coordinator.create_bot("Release", repo, bot_id="rel", session_id="sess-rel")
+    workerless = coordinator.tasks.create_task(bot.bot_id, "Later", "Do it later", task_id="t1", branch="bot/rel/t1")
+    assert workerless.daemon_session_id is None
 
     opened: list[str] = []
     notes: list[str] = []
@@ -95,14 +103,26 @@ def test_the_detail_widget_opens_its_worker_only_when_one_exists():
     running = BotTask(
         task_id="t1", bot_id="b", title="Build", prompt="p", status="running", daemon_session_id="daemon-9"
     )
-    detail = BotTaskDetailWidget(running, on_close=lambda: None, on_open_worker=opened.append)
+    detail = BotTaskDetailWidget(
+        running,
+        on_close=lambda: None,
+        on_open_worker=opened.append,
+        transcript_loader=lambda _task: WorkerTranscript(daemon_session_id="daemon-9"),
+        daemon_loader=lambda _task: None,
+    )
     harness = Harness(detail, width=64, height=18)
     harness.focus(detail)
     harness.press("s")
     assert opened == [running]
 
-    queued = replace(running, status="pending", daemon_session_id=None)
-    other = BotTaskDetailWidget(queued, on_close=lambda: None, on_open_worker=opened.append)
+    cancelled = replace(running, status="cancelled", daemon_session_id=None)
+    other = BotTaskDetailWidget(
+        cancelled,
+        on_close=lambda: None,
+        on_open_worker=opened.append,
+        transcript_loader=lambda _task: WorkerTranscript(daemon_session_id=None),
+        daemon_loader=lambda _task: None,
+    )
     other_harness = Harness(other, width=64, height=18)
     other_harness.focus(other)
     other_harness.press("s")
@@ -110,11 +130,18 @@ def test_the_detail_widget_opens_its_worker_only_when_one_exists():
 
 
 async def test_a_host_that_cannot_open_sessions_says_so_when_a_worker_exists(tmp_path: Path):
-    coordinator, _stopped, _wakeups = _make_coordinator(tmp_path)
+    coordinator, _stopped = _make_coordinator(tmp_path)
     repo = tmp_path / "repo"
-    _init_git_repo(repo)
+    repo.mkdir()
     bot = coordinator.create_bot("Release", repo, bot_id="rel", session_id="sess-rel")
-    task = await coordinator.submit_task("rel", "Build wheel", "Build it", task_id="t1")
+    task = coordinator.tasks.create_task(
+        bot.bot_id,
+        "Build wheel",
+        "Build it",
+        task_id="t1",
+        branch="bot/rel/t1",
+        daemon_session_id="daemon-1",
+    )
     assert task.daemon_session_id is not None
 
     opened: list[str] = []
@@ -132,11 +159,18 @@ async def test_a_host_that_cannot_open_sessions_says_so_when_a_worker_exists(tmp
 
 
 async def test_a_refused_worker_switch_keeps_the_detail_overlay_open(tmp_path: Path):
-    coordinator, _stopped, _wakeups = _make_coordinator(tmp_path)
+    coordinator, _stopped = _make_coordinator(tmp_path)
     repo = tmp_path / "repo"
-    _init_git_repo(repo)
+    repo.mkdir()
     bot = coordinator.create_bot("Release", repo, bot_id="rel", session_id="sess-rel")
-    task = await coordinator.submit_task("rel", "Build wheel", "Build it", task_id="t1")
+    task = coordinator.tasks.create_task(
+        bot.bot_id,
+        "Build wheel",
+        "Build it",
+        task_id="t1",
+        branch="bot/rel/t1",
+        daemon_session_id="daemon-1",
+    )
     assert task.daemon_session_id is not None
 
     opened: list[str] = []

@@ -1371,7 +1371,6 @@ async def test_round8_tui_submit_blocks_mode_restricted_commands_and_filters_dae
         registry=reg,
         tasks=tasks,
         worktrees=WorktreeManager(tmp_path / "worktrees"),
-        dispatch_prompt=lambda *_a: asyncio.sleep(0),
     )
     app = build_app()
     app._workspaces_file = isolated_prefs
@@ -1451,8 +1450,9 @@ async def test_round8_tui_submit_blocks_mode_restricted_commands_and_filters_dae
     main_store.mark_daemon("daemon-flagged")
     await main_store.append("daemon-ledger", "r1", UserMessage(content="task"))
     ledger_tasks = BotTaskStore(tmp_path / "disc-bot-tasks")
-    ledger_tasks.enqueue("alpha", "T", "P", task_id="t1")
-    ledger_tasks.mark_running("alpha", "t1", worktree_path=wt_dir, branch="b1", daemon_session_id="daemon-ledger")
+    ledger_tasks.create_task(
+        "alpha", "T", "P", task_id="t1", worktree_path=wt_dir, branch="b1", daemon_session_id="daemon-ledger"
+    )
 
     wt_store = SessionPersistenceMixin(workspace=wt_dir, root=store_root)
     await wt_store.append("wt-daemon-1", "r1", UserMessage(content="wt"))

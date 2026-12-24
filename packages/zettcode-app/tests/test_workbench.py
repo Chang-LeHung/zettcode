@@ -986,8 +986,9 @@ async def test_discover_keeps_default_bot_roots_when_daemon_registry_is_overridd
     await project_store.append("worker", "r2", UserMessage(content="work"))
     await SessionStore(store, worktree).append("worktree-session", "r3", UserMessage(content="worktree"))
     ledger = BotTaskStore(tasks_dir)
-    ledger.enqueue("planner", "Task", "Do it", task_id="task-1")
-    ledger.mark_running("planner", "task-1", worktree_path=worktree, branch="work", daemon_session_id="worker")
+    ledger.create_task(
+        "planner", "Task", "Do it", task_id="task-1", worktree_path=worktree, branch="work", daemon_session_id="worker"
+    )
 
     registry_root = Registry().root
     assert registry_root == daemon_root

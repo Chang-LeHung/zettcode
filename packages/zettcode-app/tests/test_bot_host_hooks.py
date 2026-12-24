@@ -1,8 +1,7 @@
-"""The shell hosts a Bot conversation only as its primary session: the dispatch client and wakeup delivery."""
+"""The shell hosts a Bot conversation only as its primary session: that is the client dispatch uses."""
 
 from __future__ import annotations
 
-import asyncio
 from types import SimpleNamespace
 
 from test_zettcode_app import build_app
@@ -46,7 +45,6 @@ def test_a_general_mode_session_with_a_stale_bot_id_is_not_the_host():
     _hosted(app)
     app.client.session.set_mode(MODE_GENERAL, bot_id="bot-1", remember=False)  # a link cleared without its id
     assert app.bot_session_client("bot-1") is None
-    assert app.deliver_bot_wakeup("bot-1", "wake") is False
 
 
 def test_a_hosted_bot_also_needs_the_messenger_registered_for_its_session():
@@ -71,14 +69,8 @@ def test_a_foreground_external_session_does_not_host_the_native_bot():
 
     app._foreground_choice = ForegroundChoice("agy", "Antigravity", "test", "Test")
     assert app.bot_session_client("bot-1") is None
-    assert app.deliver_bot_wakeup("bot-1", "wake") is False
 
 
-async def test_deliver_bot_wakeup_is_taken_only_by_the_bot_conversation():
+def test_the_shell_has_no_bot_wakeup_plumbing():
     app = build_app([])
-    _hosted(app)
-    app._start_inbox()  # the runtime's inbox starts its turn through this shell, as in a running shell
-    assert app.deliver_bot_wakeup("bot-1", "wake") is False
-    app.client.session.set_mode(MODE_BOT, bot_id="bot-1", remember=False)
-    assert app.deliver_bot_wakeup("bot-1", "[Bot Task COMPLETED] t1") is True
-    await asyncio.sleep(0)
+    assert not hasattr(app, "deliver_bot_wakeup")

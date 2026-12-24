@@ -1,10 +1,10 @@
 """Mode-gated :class:`AgentExtension` for Bot orchestrator sessions.
 
 When a session runs with ``AgentRunContext.metadata["mode"] == "bot"``, this extension:
-1. Injects the Bot's role instructions, workspace/concurrency context, and a live task queue snapshot into the
+1. Injects the Bot's role instructions, workspace/concurrency context, and a concise current-task list into the
    request's system messages (``on_state``).
-2. Dynamically registers worktree task orchestration tools (``bot_dispatch_task``, ``bot_list_tasks``,
-   ``bot_get_task``, ``bot_cancel_task``, ``bot_review_task``) on top of the normal coding tools (``on_tool``).
+2. Dynamically registers worktree task tools (``bot_dispatch_task``, ``bot_list_tasks``, ``bot_get_task``,
+   ``bot_update_task``, ``bot_cancel_task``, ``bot_delete_task``) on top of the normal coding tools (``on_tool``).
 
 In ``mode="general"`` sessions or coding subagents, both hooks are zero-overhead no-ops.
 """
@@ -21,60 +21,73 @@ from zett_agent.extensions.base import AgentExtension
 from zett_agent.messages import SystemMessage
 from zett_agent.tools.base import AgentTool, tool
 
-from zettcode.sdk.bot_runner import BotCoordinator
-from zettcode.sdk.bot_tasks import VALID_REVIEW_STATUSES, VALID_TASK_STATUSES, BotTask
+from zettcode.sdk.bot_runner import BotCoordinator, read_worker_transcript
+from zettcode.sdk.bot_tasks import VALID_TASK_STATUSES, BotTask
 from zettcode.sdk.errors import ZettCodeError
 from zettcode.session_mode import BotRole, is_bot_mode, session_bot_id, session_bot_role
 
 from .roles import ORCHESTRATOR_ROLE, find_builtin_role
 from .runtime import get_bot_coordinator
+from .task_info import daemon_fields, find_daemon, latest_assistant_reply, task_brief
 
 __all__ = [
     "BOT_CANCEL_TASK_TOOL",
+    "BOT_DELETE_TASK_TOOL",
     "BOT_DISPATCH_TASK_TOOL",
     "BOT_GET_TASK_TOOL",
     "BOT_LIST_TASKS_TOOL",
-    "BOT_REVIEW_TASK_TOOL",
+    "BOT_UPDATE_TASK_TOOL",
     "BotOrchestratorExtension",
 ]
 
 BOT_DISPATCH_TASK_TOOL = "bot_dispatch_task"
 BOT_LIST_TASKS_TOOL = "bot_list_tasks"
 BOT_GET_TASK_TOOL = "bot_get_task"
+BOT_UPDATE_TASK_TOOL = "bot_update_task"
 BOT_CANCEL_TASK_TOOL = "bot_cancel_task"
-BOT_REVIEW_TASK_TOOL = "bot_review_task"
+BOT_DELETE_TASK_TOOL = "bot_delete_task"
+
+_TOOL_ERRORS = (ZettCodeError, ValueError, OSError)
 
 
 def _format_task_brief(task: BotTask) -> dict[str, Any]:
-    return {
-        "task_id": task.task_id,
-        "title": task.title,
-        "status": task.status,
-        "depends_on": list(task.depends_on),
-        "branch": task.branch,
-        "worktree_path": str(task.worktree_path) if task.worktree_path is not None else None,
-        "daemon_session_id": task.daemon_session_id,
-        "model": task.model,
-        "effort": task.effort,
-        "summary": task.summary,
-        "error": task.error,
-        "review_status": task.review_status,
-        "review_note": task.review_note,
-    }
+    return task_brief(task)
 
 
-def _format_task_detail(task: BotTask) -> dict[str, Any]:
+def _format_task_detail(task: BotTask, coordinator: BotCoordinator) -> dict[str, Any]:
     payload = _format_task_brief(task)
     payload["prompt"] = task.prompt
-    payload["output_excerpt"] = task.output_excerpt
-    payload["created_at"] = task.created_at
-    payload["started_at"] = task.started_at
-    payload["finished_at"] = task.finished_at
+    daemon = find_daemon(task.daemon_session_id)
+    payload.update(daemon_fields(daemon))
+    transcript = None
+    if task.daemon_session_id:
+        try:
+            transcript = read_worker_transcript(task, store_root=coordinator.store_root)
+        except Exception:  # noqa: BLE001 - task inspection must still return the record when the transcript is gone
+            transcript = None
+    if payload["daemon_status"] is None and transcript is not None:
+        payload["daemon_status"] = transcript.daemon_status
+    payload["last_reply"] = latest_assistant_reply(transcript)
     return payload
 
 
+def _excerpt(text: str, limit: int = 120) -> str:
+    cleaned = " ".join(text.split())
+    if len(cleaned) <= limit:
+        return cleaned
+    return cleaned[: max(1, limit - 1)].rstrip() + "…"
+
+
+def _optional_arg(value: str | None) -> str | None:
+    """Treat a blank string override as absent so the Bot's or repository's default applies."""
+    if value is None:
+        return None
+    cleaned = value.strip()
+    return cleaned or None
+
+
 class BotOrchestratorExtension(AgentExtension):
-    """Mode-gated Bot role prompt injector and worktree task dispatch toolset."""
+    """Mode-gated Bot role prompt injector and worktree task toolset."""
 
     def __init__(
         self,
@@ -116,7 +129,7 @@ class BotOrchestratorExtension(AgentExtension):
                     f"- Bot: **{bot.name}** (`{bot.bot_id}`)",
                     f"- Role: `{effective_role_slug}`",
                     f"- Target workspace: `{bot.workspace}`",
-                    f"- Worker permission: `{bot.worker_permission}` | Max concurrency: `{bot.max_concurrency}`",
+                    f"- Worker permission: `{bot.worker_permission}` | Max concurrency (advisory): `{bot.max_concurrency}`",
                     "",
                 ]
             )
@@ -128,27 +141,30 @@ class BotOrchestratorExtension(AgentExtension):
             lines.extend(["", "## Bot-Specific Instructions", bot.custom_prompt.strip()])
 
         if bot is not None:
-            counts = coordinator.counts(bot.bot_id)
             tasks = coordinator.list_tasks(bot.bot_id)
             lines.extend(
                 [
                     "",
-                    "## Current Worktree Task Queue",
-                    f"Running: {counts.running}/{bot.max_concurrency} | Pending: {counts.pending} | "
-                    f"Completed: {counts.completed} | Failed: {counts.failed} | Cancelled: {counts.cancelled}",
+                    "## Current Worktree Tasks",
+                    f"Keep at most {bot.max_concurrency} worker daemons running at once — you enforce this; "
+                    "the program does not.",
                 ]
             )
-            recent = [t for t in tasks if t.status in ("running", "pending")] + [t for t in tasks if t.is_terminal][-5:]
-            for task in recent:
-                dep_note = f" (depends_on: {', '.join(task.depends_on)})" if task.depends_on else ""
-                branch_note = f" [{task.branch}]" if task.branch else ""
-                review_note = f" (review: {task.review_status})" if task.review_status else ""
-                lines.append(f"- `{task.task_id}` [{task.status}] {task.title}{branch_note}{dep_note}{review_note}")
+            recent = [t for t in tasks if t.status == "running"] + [t for t in tasks if t.status != "running"][-5:]
+            if recent:
+                for task in recent:
+                    model_bits = " · ".join(part for part in (task.model, task.effort) if part)
+                    meta = f" [{model_bits}]" if model_bits else ""
+                    branch = f" ({task.branch})" if task.branch else ""
+                    note = f" — {_excerpt(task.note)}" if task.note.strip() else ""
+                    lines.append(f"- `{task.task_id}` [{task.status}] {task.title}{meta}{branch}{note}")
+            else:
+                lines.append("- No tasks recorded yet.")
 
         return "\n".join(lines)
 
     async def on_state(self, context: AgentRunContext) -> None:
-        """Inject Bot role and live task-queue instructions when running in ``mode="bot"``."""
+        """Inject Bot role and current-task instructions when running in ``mode="bot"``."""
         if not is_bot_mode(context) or self._is_subagent(context):
             return
         prompt = await asyncio.to_thread(self._build_system_prompt, context)
@@ -156,15 +172,16 @@ class BotOrchestratorExtension(AgentExtension):
         context.add_message(SystemMessage(content=prompt), index=len(instructions))
 
     async def on_tool(self, context: AgentRunContext) -> None:
-        """Register worktree task orchestration tools when running in ``mode="bot"``."""
+        """Register worktree task tools when running in ``mode="bot"``."""
         if not is_bot_mode(context) or self._is_subagent(context):
             return
         bot_id = session_bot_id(context)
         context.register_tool(self._dispatch_tool(bot_id))
         context.register_tool(self._list_tool(bot_id))
         context.register_tool(self._get_tool(bot_id))
+        context.register_tool(self._update_tool(bot_id))
         context.register_tool(self._cancel_tool(bot_id))
-        context.register_tool(self._review_tool(bot_id))
+        context.register_tool(self._delete_tool(bot_id))
 
     def _require_bot_id(self, bot_id: str | None) -> str:
         if not bot_id:
@@ -180,14 +197,18 @@ class BotOrchestratorExtension(AgentExtension):
             name=BOT_DISPATCH_TASK_TOOL,
             guidelines=(
                 "Use to delegate a scoped implementation or verification task to an isolated git worktree daemon.",
-                "Pass depends_on with existing task IDs whenever a task relies on another task's changes.",
-                "Pass model or effort only when this task should override the Bot's configured model or reasoning effort.",
+                "The call creates the task record, git worktree, worker daemon, and execution brief; the worker's "
+                "final reply arrives as an ordinary message in this conversation when its turn ends, and the daemon "
+                "stays idle for follow-ups via send_message to its daemon_session_id.",
+                "Pass branch or base_ref to choose the worktree's branch and base, permission to override the worker's "
+                "shell permission, and model or effort to override the Bot's configured defaults.",
+                "Track the task with bot_list_tasks / bot_get_task and record its outcome yourself with "
+                "bot_update_task.",
             ),
         )
         async def bot_dispatch_task(
             title: str,
             prompt: str,
-            depends_on: list[str] | None = None,
             branch: str | None = None,
             base_ref: str | None = None,
             permission: str | None = None,
@@ -199,7 +220,6 @@ class BotOrchestratorExtension(AgentExtension):
             Args:
                 title: Short human-readable title shown in the Bot Tasks sidebar.
                 prompt: Complete instructions for the worktree daemon (context, files, checks to run).
-                depends_on: Optional list of existing task IDs that must complete before this task starts.
                 branch: Optional git branch name; defaults to ``bot/<bot_id>/<task_id>``.
                 base_ref: Optional git base ref/branch; defaults to the Bot's base_branch or repo HEAD.
                 permission: Optional worker shell permission override (``deny``, ``ask``, ``safe``, ``full``).
@@ -210,19 +230,18 @@ class BotOrchestratorExtension(AgentExtension):
             try:
                 resolved = self._require_bot_id(bot_id)
                 coordinator = coordinator_provider()
-                task = await coordinator.submit_task(
+                task = await coordinator.dispatch_task(
                     resolved,
                     title,
                     prompt,
-                    depends_on=depends_on or (),
-                    branch=branch,
-                    base_ref=base_ref,
-                    permission=permission,
-                    model=model,
-                    effort=effort,
+                    branch=_optional_arg(branch),
+                    base_ref=_optional_arg(base_ref),
+                    permission=_optional_arg(permission),
+                    model=_optional_arg(model),
+                    effort=_optional_arg(effort),
                 )
                 return json.dumps(_format_task_brief(task), indent=2)
-            except (ZettCodeError, ValueError) as error:
+            except _TOOL_ERRORS as error:
                 return json.dumps({"error": str(error)})
 
         return bot_dispatch_task
@@ -232,18 +251,23 @@ class BotOrchestratorExtension(AgentExtension):
 
         @tool(
             name=BOT_LIST_TASKS_TOOL,
-            guidelines=("Use to inspect current running, pending, completed, failed, and cancelled Bot tasks.",),
+            guidelines=(
+                "Use to list this Bot's worktree task records, optionally filtered by stored status "
+                "(running, completed, failed, or cancelled).",
+                "Tasks are returned in creation order, oldest first; use bot_get_task for live daemon state and the "
+                "worker's latest reply.",
+            ),
         )
         async def bot_list_tasks(status: str | None = None) -> str:
-            """List worktree tasks tracked for this Bot, optionally filtered by status.
+            """List worktree tasks tracked for this Bot, optionally filtered by stored status.
 
             Args:
-                status: Optional filter: ``pending``, ``running``, ``completed``, ``failed``, or ``cancelled``.
+                status: Optional filter: ``running``, ``completed``, ``failed``, or ``cancelled``.
             """
             try:
                 resolved = self._require_bot_id(bot_id)
                 coordinator = coordinator_provider()
-                filter_status = None
+                filter_status: str | None = None
                 if status is not None and status.strip():
                     cleaned = status.strip().lower()
                     if cleaned not in VALID_TASK_STATUSES:
@@ -251,24 +275,17 @@ class BotOrchestratorExtension(AgentExtension):
                             {"error": f"Invalid status {status!r}; expected {sorted(VALID_TASK_STATUSES)}"}
                         )
                     filter_status = cleaned
-                tasks = await asyncio.to_thread(coordinator.list_tasks, resolved, status=filter_status)  # type: ignore[arg-type]
-                counts = await asyncio.to_thread(coordinator.counts, resolved)
+                tasks = await asyncio.to_thread(coordinator.list_tasks, resolved)
+                if filter_status is not None:
+                    tasks = [task for task in tasks if task.status == filter_status]
                 return json.dumps(
                     {
                         "bot_id": resolved,
-                        "counts": {
-                            "running": counts.running,
-                            "pending": counts.pending,
-                            "completed": counts.completed,
-                            "failed": counts.failed,
-                            "cancelled": counts.cancelled,
-                            "total": counts.total,
-                        },
                         "tasks": [_format_task_brief(task) for task in tasks],
                     },
                     indent=2,
                 )
-            except (ZettCodeError, ValueError) as error:
+            except _TOOL_ERRORS as error:
                 return json.dumps({"error": str(error)})
 
         return bot_list_tasks
@@ -278,10 +295,14 @@ class BotOrchestratorExtension(AgentExtension):
 
         @tool(
             name=BOT_GET_TASK_TOOL,
-            guidelines=("Use to inspect full prompt, summary, error, branch, and daemon output excerpt for one task.",),
+            guidelines=(
+                "Use to inspect one task's stored fields, prompt, live worker daemon state (status, context, tokens, "
+                "speed, model calls), and the worker's latest assistant reply.",
+                "Live daemon fields and last_reply are null when the worker daemon or its transcript is unavailable.",
+            ),
         )
         async def bot_get_task(task_id: str) -> str:
-            """Inspect full details, summary, error, and daemon output excerpt for one Bot task.
+            """Inspect one Bot task's record, prompt, live daemon state, and latest worker reply.
 
             Args:
                 task_id: Task ID returned by ``bot_dispatch_task`` or ``bot_list_tasks``.
@@ -290,91 +311,97 @@ class BotOrchestratorExtension(AgentExtension):
                 resolved = self._require_bot_id(bot_id)
                 coordinator = coordinator_provider()
                 task = await asyncio.to_thread(coordinator.get_task, resolved, task_id)
-                return json.dumps(_format_task_detail(task), indent=2)
-            except (ZettCodeError, ValueError) as error:
+                detail = await asyncio.to_thread(_format_task_detail, task, coordinator)
+                return json.dumps(detail, indent=2)
+            except _TOOL_ERRORS as error:
                 return json.dumps({"error": str(error)})
 
         return bot_get_task
+
+    def _update_tool(self, bot_id: str | None) -> AgentTool:
+        coordinator_provider = self._coordinator_provider
+
+        @tool(
+            name=BOT_UPDATE_TASK_TOOL,
+            guidelines=(
+                "Use after reviewing a task's branch diff and tests yourself to record its outcome: status one of "
+                "running, completed, failed, or cancelled, and/or a concise note with evidence.",
+                "This is the only way a task's stored status or note changes after dispatch; the program never "
+                "transitions them automatically.",
+            ),
+        )
+        async def bot_update_task(task_id: str, status: str | None = None, note: str | None = None) -> str:
+            """Update one Bot task's stored status and/or note and return its full detail.
+
+            Args:
+                task_id: Task ID returned by ``bot_dispatch_task`` or ``bot_list_tasks``.
+                status: Optional new stored status: ``running``, ``completed``, ``failed``, or ``cancelled``.
+                note: Optional note (verdict, evidence, or follow-up instructions); pass an empty string to clear it.
+            """
+            if status is None and note is None:
+                return json.dumps({"error": "Pass at least one of status or note to update a task."})
+            try:
+                resolved = self._require_bot_id(bot_id)
+                coordinator = coordinator_provider()
+                updated = await coordinator.update_task(resolved, task_id, status=status, note=note)
+                detail = await asyncio.to_thread(_format_task_detail, updated, coordinator)
+                return json.dumps(detail, indent=2)
+            except _TOOL_ERRORS as error:
+                return json.dumps({"error": str(error)})
+
+        return bot_update_task
 
     def _cancel_tool(self, bot_id: str | None) -> AgentTool:
         coordinator_provider = self._coordinator_provider
 
         @tool(
             name=BOT_CANCEL_TASK_TOOL,
-            guidelines=("Use to stop a running or pending Bot worktree task that is no longer needed.",),
+            guidelines=(
+                "Use to stop a task's worker daemon and mark the task cancelled.",
+                "Pass cleanup_worktree=True only when the task's git worktree and uncommitted state are no longer "
+                "needed.",
+            ),
         )
-        async def bot_cancel_task(
-            task_id: str,
-            reason: str = "Cancelled by Bot orchestrator",
-            cleanup_worktree: bool = False,
-        ) -> str:
-            """Cancel a pending or running worktree task, stopping its daemon if running.
+        async def bot_cancel_task(task_id: str, cleanup_worktree: bool = False) -> str:
+            """Stop a task's worker daemon (if any), mark it cancelled, and optionally remove its worktree.
 
             Args:
                 task_id: Task ID to cancel.
-                reason: Short cancellation reason recorded in the task ledger.
                 cleanup_worktree: When True, also removes the task's git worktree directory.
             """
-            from zettcode.sdk.bot_runner import TaskCancelWorktreeError
-
             try:
                 resolved = self._require_bot_id(bot_id)
                 coordinator = coordinator_provider()
-                task = await coordinator.cancel_task(
-                    resolved,
-                    task_id,
-                    reason=reason,
-                    cleanup_worktree=cleanup_worktree,
-                )
+                task = await coordinator.cancel_task(resolved, task_id, cleanup_worktree=cleanup_worktree)
                 return json.dumps(_format_task_brief(task), indent=2)
-            except TaskCancelWorktreeError as error:
-                payload = _format_task_brief(error.task)
-                payload["warning"] = str(error)
-                payload["worktree_error"] = str(error.worktree_error)
-                return json.dumps(payload, indent=2)
-            except (ZettCodeError, ValueError) as error:
+            except _TOOL_ERRORS as error:
                 return json.dumps({"error": str(error)})
 
         return bot_cancel_task
 
-    def _review_tool(self, bot_id: str | None) -> AgentTool:
+    def _delete_tool(self, bot_id: str | None) -> AgentTool:
         coordinator_provider = self._coordinator_provider
 
         @tool(
-            name=BOT_REVIEW_TASK_TOOL,
+            name=BOT_DELETE_TASK_TOOL,
             guidelines=(
-                "Use after reviewing a completed worktree task to record accepted or needs_changes with a concise note.",
-                "Only this Bot's completed tasks can be reviewed; needs_changes should be followed by a fix task.",
+                "Use to remove a task record from this Bot's ledger; its worker daemon is stopped best-effort.",
+                "The task's git worktree is kept unless remove_worktree=True.",
             ),
         )
-        async def bot_review_task(task_id: str, review_status: str, review_note: str = "") -> str:
-            """Record the review verdict for one completed Bot task.
+        async def bot_delete_task(task_id: str, remove_worktree: bool = False) -> str:
+            """Stop a task's worker daemon best-effort, optionally remove its worktree, and delete its record.
 
             Args:
-                task_id: Completed task ID returned by ``bot_list_tasks`` or a completion wakeup.
-                review_status: ``accepted`` or ``needs_changes``.
-                review_note: Optional concise findings, verification evidence, or follow-up instructions.
+                task_id: Task ID to delete.
+                remove_worktree: When True, also removes the task's git worktree directory.
             """
             try:
                 resolved = self._require_bot_id(bot_id)
-                cleaned_status = review_status.strip().lower() if isinstance(review_status, str) else ""
-                if cleaned_status not in VALID_REVIEW_STATUSES:
-                    return json.dumps(
-                        {
-                            "error": (
-                                f"Invalid review_status {review_status!r}; expected {sorted(VALID_REVIEW_STATUSES)}"
-                            )
-                        }
-                    )
                 coordinator = coordinator_provider()
-                reviewed = await coordinator.review_task(
-                    resolved,
-                    task_id,
-                    review_status=cleaned_status,
-                    review_note=review_note,
-                )
-                return json.dumps(_format_task_detail(reviewed), indent=2)
-            except (ZettCodeError, ValueError) as error:
+                deleted = await coordinator.delete_task(resolved, task_id, remove_worktree=remove_worktree)
+                return json.dumps(_format_task_brief(deleted), indent=2)
+            except _TOOL_ERRORS as error:
                 return json.dumps({"error": str(error)})
 
-        return bot_review_task
+        return bot_delete_task

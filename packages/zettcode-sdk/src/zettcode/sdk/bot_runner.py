@@ -286,8 +286,8 @@ def read_worker_transcript(
     )
 
 
-# TODO(refactor step 2): temporary import-compatibility shim for zettcode-bots and zettcode-server, which still
-# import this error; keep it out of ``__all__`` and remove it once callers stop importing it.
+# TODO(refactor step 3): temporary import-compatibility shim for zettcode-server, which still imports this error; keep
+# it out of ``__all__`` and remove it once callers stop importing it.
 class TaskCancelWorktreeError(ConfigurationError):
     """Raised when a task was cancelled successfully but removing its worktree failed.
 

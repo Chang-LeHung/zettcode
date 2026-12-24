@@ -39,7 +39,7 @@ from zettcode.plugin_api.right_panel import RightPanelContext
 from zettcode.plugin_api.state import ShellContext
 from zettcode.presenters.brand import LOGO_PALETTE, LOGO_PIXELS
 from zettcode.presenters.rows import ShellRows
-from zettcode.sdk.bot_tasks import BotTask, BotTaskCounts
+from zettcode.sdk.bot_tasks import BotTask
 from zettcode.sdk.bots import BotRecord
 from zettcode.tui import DARK, HEADER, SEPARATOR, Canvas
 from zettcode.tui.render import display_width
@@ -119,19 +119,12 @@ class _PreviewBotCoordinator:
                     status="running",
                     branch="bot/release/page",
                     worktree_path=api,
-                    started_at=PREVIEW_CLOCK - 45,
+                    daemon_session_id="daemon-release-1",
+                    model="DeepSeek-V4.1-Flash",
+                    effort="high",
+                    permission="full",
                     created_at=PREVIEW_CLOCK - 120,
                     updated_at=PREVIEW_CLOCK - 10,
-                ),
-                BotTask(
-                    task_id="t-d4e5f6",
-                    bot_id="release-bot",
-                    title="Update OpenAPI schema",
-                    prompt="Regenerate OpenAPI spec for paginated /users.",
-                    status="pending",
-                    depends_on=("t-a1b2c3",),
-                    created_at=PREVIEW_CLOCK - 90,
-                    updated_at=PREVIEW_CLOCK - 90,
                 ),
                 BotTask(
                     task_id="t-90ab12",
@@ -139,12 +132,29 @@ class _PreviewBotCoordinator:
                     title="Audit query indexes",
                     prompt="Verify index coverage for /users ordering.",
                     status="completed",
+                    note="Composite index on users(created_at, id) verified.",
                     branch="bot/release/indexes",
-                    summary="Composite index on users(created_at, id) verified.",
+                    worktree_path=api,
+                    model="DeepSeek-V4.1-Flash",
+                    effort="medium",
+                    permission="full",
                     created_at=PREVIEW_CLOCK - 900,
-                    started_at=PREVIEW_CLOCK - 880,
-                    finished_at=PREVIEW_CLOCK - 600,
                     updated_at=PREVIEW_CLOCK - 600,
+                ),
+                BotTask(
+                    task_id="t-d4e5f6",
+                    bot_id="release-bot",
+                    title="Update OpenAPI schema",
+                    prompt="Regenerate OpenAPI spec for paginated /users.",
+                    status="failed",
+                    note="Schema check failed: missing 429 response.",
+                    branch="bot/release/schema",
+                    worktree_path=api,
+                    model="DeepSeek-V4.1-Flash",
+                    effort="low",
+                    permission="safe",
+                    created_at=PREVIEW_CLOCK - 300,
+                    updated_at=PREVIEW_CLOCK - 240,
                 ),
             ],
             "review-bot": [],
@@ -153,27 +163,15 @@ class _PreviewBotCoordinator:
         self.registry = self
         self.tasks = self
 
-    def find(self, bot_id: str) -> BotRecord | None:
+    def find(self, bot_id: str, *, include_deleting: bool = False) -> BotRecord | None:
+        del include_deleting
         return self._bots.get(bot_id)
 
     def get_bot(self, bot_id: str) -> BotRecord:
         return self._bots[bot_id]
 
-    def list_tasks(self, bot_id: str, *, status: str | None = None) -> list[BotTask]:
-        items = list(self._tasks.get(bot_id, ()))
-        if status is not None:
-            items = [t for t in items if t.status == status]
-        return items
-
-    def counts(self, bot_id: str) -> BotTaskCounts:
-        items = self._tasks.get(bot_id, ())
-        return BotTaskCounts(
-            running=sum(1 for t in items if t.status == "running"),
-            pending=sum(1 for t in items if t.status == "pending"),
-            completed=sum(1 for t in items if t.status == "completed"),
-            failed=sum(1 for t in items if t.status == "failed"),
-            cancelled=sum(1 for t in items if t.status == "cancelled"),
-        )
+    def list_tasks(self, bot_id: str) -> list[BotTask]:
+        return list(self._tasks.get(bot_id, ()))
 
     def subscribe(self, _listener: Callable[[str], None]) -> Callable[[], None]:
         return lambda: None
@@ -201,7 +199,7 @@ def seed_sidebar(app: ZettCodeApp) -> None:
             role="orchestrator",
             status="working",
             running_tasks=1,
-            pending_tasks=1,
+            pending_tasks=0,
             pinned=True,
         )
     )
