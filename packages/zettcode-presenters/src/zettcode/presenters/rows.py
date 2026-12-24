@@ -34,7 +34,8 @@ class ShellRows(TuiPlugin):
         "Ctrl-V attaches an image from the clipboard, for a model that takes images.",
         "Ctrl-O folds and expands tool call output across the conversation.",
         "Page Up scrolls the conversation, and Esc jumps back to the newest line.",
-        f"{OPTION.capitalize()}-\u2191/\u2193 (or Ctrl-\u2191/\u2193) jumps to the previous or next message you sent.",
+        f"{OPTION.capitalize()}-\u2191/\u2193 (or Ctrl-\u2191/\u2193) jumps to the previous or next message you sent"
+        " or another session sent you.",
         "Drag in the conversation to copy text. Hold Shift or Alt to use your terminal's own selection.",
         "/statusline chooses what the header and the status line show, and turns the pet on.",
         "zettcode resume <id> opens a stored session; zettcode update installs the newest release.",

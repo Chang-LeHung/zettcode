@@ -260,9 +260,12 @@ def test_complete_shipped_declarations_include_all_41_hints_and_default_off_memo
     assert Memory.default_enabled() is False and Memory.tips
 
 
-def test_the_tips_name_the_jump_between_what_the_reader_sent():
+def test_the_tips_name_the_jump_between_the_messages_addressed_to_the_session():
     """The shortcut exists; a reader who never opens /help should still hear of it."""
-    assert any("\u2191/\u2193" in tip and "message you sent" in tip for tip in _plugin_tips())
+    assert any(
+        "\u2191/\u2193" in tip and "message you sent" in tip and "another session sent you" in tip
+        for tip in _plugin_tips()
+    )
 
 
 def test_every_command_a_tip_names_is_one_the_shell_has():
