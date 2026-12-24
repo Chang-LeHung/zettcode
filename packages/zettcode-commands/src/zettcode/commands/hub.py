@@ -290,14 +290,15 @@ class Table:
     name_width: int = 4
     #: Minimum CTX width without the optional compaction hint; zero for tables without a hint.
     ctx_usage_width: int = 0
-    #: Minimum MODEL width without the optional effort beside the model name; zero for tables without one.
+    #: Required MODEL width, including the reasoning level a daemon record reports beside its model; zero for tables
+    #: without one. Other columns hide or scroll before this level is dropped.
     model_width: int = 0
     #: Daemon or History rows, kept in display order even when two workspaces use the same UUID.
     daemon_rows: tuple[Daemon | None, ...] = ()
 
     @property
     def minimum_widths(self) -> tuple[int, ...]:
-        """The widths the columns need without the optional hints (a threshold, a reasoning level)."""
+        """The widths the columns need without the optional CTX compaction hint."""
         widths = list(self.widths)
         if self.ctx_usage_width:
             widths[self.titles.index("CTX") - 1] = self.ctx_usage_width
@@ -306,7 +307,7 @@ class Table:
         return tuple(widths)
 
     def fits(self, room: int, *, hints: bool) -> bool:
-        """Return whether every column fits at its width with the optional hints, or at its minimum without them."""
+        """Return whether every column fits at its width with the optional CTX hint, or at its minimum without it."""
         widths = self.widths if hints else self.minimum_widths
         gaps = COLUMN_GAP * max(0, len(widths) - 1)
         return self.name_width + COLUMN_GAP + sum(widths) + gaps <= room
@@ -533,8 +534,9 @@ def _grown_into_spare(
 ) -> tuple[int, ...]:
     """Widen one column's optional hint into the window's spare room, never past its full width.
 
-    A hint can use the spare space of a window, but does not decide which columns fit: a window that fits the columns
-    without it keeps them all, and the hint is written only where a cell has room for it.
+    The CTX compaction threshold is an optional hint: it can use the spare space of a window, but does not decide
+    which columns fit, and is written only where a cell has room for it. MODEL's reported level is part of the
+    column's required width instead, so it is never grown into spare room.
     """
     index = table.titles.index(title) - 1
     if not first <= index < last or widths[index] >= table.widths[index]:
@@ -706,6 +708,7 @@ _COMPACTION_HINT = " · compact at "
 #: mark: that column is the daemon's own tally or nothing, and the saved index never fills it.
 SAVED_MARK = "*"
 #: What joins a daemon's model to the reasoning level its record reports, in the MODEL cell and what it is found by.
+#: The joined cell is the MODEL column's required width, so other columns hide or scroll before the level drops.
 _EFFORT_MARK = " · "
 # Reserve all three numeric slots when a threshold is present, even before the first measured request.
 _CTX_USAGE_WIDTH = len("100.0% (999.9k)")
@@ -757,18 +760,20 @@ def _fitted_context(cell: str, budget: int) -> str:
 def _model_parts(cell: str) -> tuple[str, str, str]:
     """Split a MODEL cell into its model, the mark that joins the reasoning level, and the level itself.
 
-    A cell with no level comes back whole, with two empty strings.
+    A cell with no level comes back whole, with two empty strings. The level is part of the column's required width;
+    :func:`_fitted_model` drops it only when a clipped budget cannot hold the whole cell.
     """
     model, mark, effort = cell.partition(_EFFORT_MARK)
     return (model, mark, effort) if mark else (cell, "", "")
 
 
 def _fitted_model(cell: str, budget: int) -> str:
-    """Fit a MODEL cell into ``budget`` columns, keeping the level whole or leaving it out.
+    """Fit a MODEL cell into ``budget`` columns, dropping the level whole only when the whole cell cannot fit.
 
-    A level is never shortened, because a cut ``hig`` would read as another level, and the model name is what says
-    which agent a row is: a narrow window drops the hint and keeps the name, which is then cut by the caller if even
-    that does not fit.
+    The level is part of the MODEL column's required width, so a visible column keeps it beside the model name and
+    the other columns move out of the window instead. A level is never shortened, because a cut ``hig`` would read as
+    another level; only a clipped budget too narrow for the model and level together leaves the name, which the
+    caller cuts if even that does not fit.
     """
     model, mark, _ = _model_parts(cell)
     return model if mark and display_width(cell) > budget else cell
@@ -890,16 +895,10 @@ def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Tab
         table = dataclasses.replace(table, ctx_usage_width=minimum)
     model_index = titles.index("MODEL") - 1
     if any(_model_parts(cells[model_index])[1] for cells in table.cells if cells):
-        # The level is a hint beside the model name: the column can be as narrow as the names alone — never narrower
-        # than its own title — and the hint is dropped whole when there is no room for it rather than costing the
-        # reader another column.
-        table = dataclasses.replace(
-            table,
-            model_width=max(
-                display_width(titles[model_index + 1]),
-                *(display_width(_model_parts(cells[model_index])[0]) for cells in table.cells if cells),
-            ),
-        )
+        # The level a daemon record reports is part of the MODEL column's required width, never a spare-room hint:
+        # a window too narrow for every column hides or scrolls other columns rather than dropping the level, and
+        # only a clipped single-column budget drops it whole (see `_fitted_model`).
+        table = dataclasses.replace(table, model_width=table.widths[model_index])
 
     if notice and data.offline_cut and not data.offline_legacy_limited:
         # A row of words, not a session: it cannot be marked or acted on, and no search keeps it.
@@ -1378,8 +1377,6 @@ class HubPage(ListPage):
                 last += 1
         if table.ctx_usage_width:
             widths = _grown_into_spare(widths, table, "CTX", first, last, detail)
-        if table.model_width:
-            widths = _grown_into_spare(widths, table, "MODEL", first, last, detail)
         if widths:
             items = self._project_rows(first, last, name, detail, _short_ids(table.fallback_ids, name), widths)
         view = _TableView(table, width, offset, first, last, name, detail, widths, items)
