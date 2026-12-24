@@ -233,21 +233,62 @@ def test_the_header_workbench_badge_uses_the_active_icon_set(tmp_path: Path):
 
 
 def test_flow_hint_glyphs_are_font_safe_and_keep_the_warning_and_nav_roles():
-    """Normal flow hints use a font-safe tip glyph; alerts keep the warning icon and nav keeps the chevron."""
+    """Normal flow hints use the set's tip glyph; alerts, interrupts, nav and commands keep their own glyphs."""
     from zettcode.app.ui.widgets.workspace_sidebar import _hint_glyph
     from zettcode.tui import NERD_ICONS, UNICODE_ICONS
     from zettcode.tui.render import display_width
 
+    nav_labels = ("switch", "new", "jump to message", "jump msg", "scroll", "prev/next", "nav")
     for icon_set in (NERD_ICONS, UNICODE_ICONS):
-        tip = _hint_glyph(("Ctrl+O", "fold tools"), "normal", icon_set)
-        assert tip == icon_set.hint_default
-        assert tip != "\uec10"
-        assert display_width(tip) == 1
+        for pair in (("Ctrl+O", "fold tools"), ("Ctrl+L", "redraw"), ("Ctrl+T", "thinking")):
+            tip = _hint_glyph(pair, "normal", icon_set)
+            assert tip == icon_set.hint_default
+            assert tip != "\uec10"
+            assert display_width(tip) == 1
+        for label in nav_labels:
+            assert _hint_glyph(("Ctrl+X k", label), "normal", icon_set) == icon_set.chevron_right
+        for pair in (("/keybinds", "rebind"), ("/help", "commands"), ("Ctrl+X", "menu")):
+            assert _hint_glyph(pair, "normal", icon_set) == "⌘"
         assert _hint_glyph(("Ctrl+X !", "next alert"), "alert", icon_set) == icon_set.attention
         assert _hint_glyph(("Ctrl+C/Esc", "interrupt"), "interrupt", icon_set) == "■"
-        assert _hint_glyph(("Ctrl+X k", "switch"), "normal", icon_set) == icon_set.chevron_right
-        assert _hint_glyph(("Ctrl+X n", "new"), "normal", icon_set) == icon_set.chevron_right
-    assert NERD_ICONS.hint_default == "\uf0eb"
+
+
+def test_sidebar_footer_renders_the_icon_sets_font_safe_hint_glyphs(tmp_path: Path):
+    """The unfocused flow row paints the set's tip and chevron glyphs and never the old nf-cod-sparkle glyph."""
+    from zettcode.tui import NERD_ICONS, UNICODE_ICONS
+
+    repo = (tmp_path / "repo").resolve()
+    now = [1_000.0]
+    wb = WorkbenchState(repo, clock=lambda: now[0])
+    sidebar = WorkspaceSidebar(
+        wb,
+        on_activate=lambda _key: None,
+        on_new_session=lambda _ws: None,
+        on_toggle_collapse=lambda _ws: None,
+        on_toggle_show_all=lambda _ws: None,
+        on_toggle_pin_workspace=lambda _ws: None,
+        on_toggle_pin_session=lambda _key: None,
+        on_close_session=lambda _key: None,
+        on_add_workspace=lambda: None,
+        on_leave=lambda: None,
+        shortcut_hints=lambda: ((), (("Ctrl+T", "thinking"), ("Ctrl+X k", "switch"))),
+        clock=lambda: now[0],
+    )
+    sidebar.set_keybind_hints(focus="(unbound)", toggle="(unbound)", chord="(unbound)")
+    harness = Harness(sidebar, width=36, height=10, clock=lambda: now[0])
+    harness.focus(None)
+
+    nerd_text = harness.render().text
+    assert f"{NERD_ICONS.hint_default} Ctrl+T thinking" in nerd_text
+    assert "\uec10" not in nerd_text
+    now[0] += _HINT_CYCLE_SECONDS
+    assert f"{NERD_ICONS.chevron_right} Ctrl+X k switch" in harness.render().text
+
+    harness.app.icons = UNICODE_ICONS
+    now[0] += _HINT_CYCLE_SECONDS
+    unicode_text = harness.render().text
+    assert f"{UNICODE_ICONS.hint_default} [ ] size" in unicode_text
+    assert "\uf0eb" not in unicode_text
 
 
 def test_sidebar_is_hidden_by_default_and_opens_with_alt_s_preserving_readline(tmp_path: Path, monkeypatch):

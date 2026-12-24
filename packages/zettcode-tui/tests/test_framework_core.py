@@ -265,7 +265,7 @@ def test_every_icon_in_every_icon_set_is_one_cell_wide_and_switchable():
 
 
 def test_every_nerd_icon_stays_in_a_range_mainstream_nerd_fonts_carry():
-    """A private-use glyph outside the mainstream Nerd Font blocks falls back to tofu on real terminals."""
+    """A private-use glyph past the ranges older Nerd Font builds carry falls back to tofu on real terminals."""
     from dataclasses import fields
 
     from zettcode.tui import NERD_ICONS, UNICODE_ICONS
@@ -279,10 +279,16 @@ def test_every_nerd_icon_stays_in_a_range_mainstream_nerd_fonts_carry():
         code = ord(glyph)
         if code >= 0xE000:  # the private use area is where Nerd Font glyphs live
             assert any(low <= code <= high for low, high in NERD_FONT_SAFE_RANGES), (
-                f"NERD_ICONS.{item.name}=U+{code:04X} is outside the Nerd Font ranges mainstream builds carry"
+                f"NERD_ICONS.{item.name}=U+{code:04X} is outside the ranges older Nerd Font builds carry"
             )
 
-    # nf-cod-sparkle (U+EC10) sat past the Codicons block most builds ship and rendered as [?] in the footer.
+    # Nerd Fonts 3.2.0 added codicons past U+EBEB (nf-cod-sparkle U+EC10 among them) and Font Awesome glyphs
+    # past U+F2E0; the guard must stay at the pre-3.2 ceiling so none of them can slip back in.
+    for later_addition in (0xEBEC, 0xEC10, 0xF2F2):
+        assert not any(low <= later_addition <= high for low, high in NERD_FONT_SAFE_RANGES), (
+            f"U+{later_addition:04X} only exists in Nerd Fonts 3.2.0+ and must stay outside NERD_FONT_SAFE_RANGES"
+        )
+    # nf-cod-sparkle (U+EC10) rendered as [?] in the footer; nf-fa-lightbulb (U+F0EB) exists since v2.3.3.
     assert NERD_ICONS.hint_default != "\uec10"
     assert NERD_ICONS.hint_default == "\uf0eb"
     # Both sets share the bold filled triangles so disclosure arrows stay crisp and font-safe.
