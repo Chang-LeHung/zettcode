@@ -143,7 +143,7 @@ so `/bot-roles` returns an empty list until the server is ready.
 | `GET` | `/bots/{bot_id}/tasks` | — | 200 `{"bot_id", "counts", "tasks": [BotTaskOut, ...]}`. The optional `status` query parameter filters `tasks` but not `counts`; `counts` is summed from the Bot's task records (`running`, `completed`, `failed`, `cancelled`, `total`). |
 | `POST` | `/bots/{bot_id}/tasks` | `{"title", "prompt", "branch"?, "base_ref"?, "permission"?, "model"?, "effort"?}` | 201 `BotTaskOut` with status `running`. Dispatches through the Bot's open session in this server: allocates the task id, creates the worktree and a worker daemon, records the task, and sends the execution brief. An empty title or prompt is `422 invalid`, a whitespace-only title or prompt is `400 invalid`, a Bot with no session or whose session is not open here is `404 unreachable`, and a worktree that cannot be created is `409 worktree_error`. |
 | `GET` | `/bots/{bot_id}/tasks/{task_id}` | — | 200 `BotTaskOut`. |
-| `PATCH` | `/bots/{bot_id}/tasks/{task_id}` | `{"status"?, "note"?}` (at least one) | 200 `BotTaskOut` after the Bot records its own outcome. `status` is `running`, `completed`, `failed`, or `cancelled`; `note` is a string (`""` clears it). Explicit `null`, an unknown field name, or a value outside the four statuses are `422 invalid`; an empty body is `400 invalid`. |
+| `PATCH` | `/bots/{bot_id}/tasks/{task_id}` | `{"status"?, "note"?}` (at least one) | 200 `BotTaskOut` after the Bot records its own outcome. `status` is `running`, `completed`, `failed`, or `cancelled`; `note` is a string (`""` clears it). Explicit `null`, an unknown field name, or a value outside the four statuses are `422 invalid`; an empty JSON object (`{}`) is `400 invalid`. |
 | `DELETE` | `/bots/{bot_id}/tasks/{task_id}` | — | 200 `BotTaskOut` for the removed task. Stops its worker best-effort and deletes the record; set query parameter `remove_worktree=true` to remove the worktree too (default false). |
 | `POST` | `/bots/{bot_id}/tasks/{task_id}/cancel` | `{"cleanup_worktree"?}` (optional) | 200 `BotTaskOut` with status `cancelled`. Stops its worker daemon (a missing daemon is ignored; another stop failure returns an error — `400 invalid` for a daemon that cannot be stopped, `500 internal` otherwise — and leaves the record unchanged), marks the task cancelled, and removes the worktree when `cleanup_worktree` is true (default false); a failed removal is logged, not reported in the response. |
 
@@ -160,12 +160,12 @@ fields `running`, `completed`, `failed`, `cancelled`, and `total`.
 
 An unknown Bot or task is `404 not_found`. Request validation failures are `422 invalid`; rejected operations, such as
 a whitespace-only title or prompt, a session binding that does not match the Bot's ID, mode and workspace, or a task
-update with no field, are `400 invalid`. An invalid task status, an explicit `null`, an empty required field, and an
-unknown body field fail schema validation with `422 invalid`. Dispatch requires the Bot's session to be open in this
-server; otherwise it is `404 unreachable`. If Bot deletion starts but cannot finish (for example, its task ledger
-cannot be removed), it returns `400 invalid` and the Bot remains visible to `GET /bots` and `GET /bots/{bot_id}` with
-`deleting: true`. While in this state, edits and task routes treat the Bot as unavailable (`404 not_found`). Retry
-`DELETE` to finish.
+update with no field, are `400 invalid`. An invalid task status, an explicit `null` in a task update, an empty
+required field, and an unknown body field fail schema validation with `422 invalid`. Dispatch requires the Bot's
+session to be open in this server; otherwise it is `404 unreachable`. A deletion that fails after it starts leaves the
+Bot visible to `GET /bots` and `GET /bots/{bot_id}` with `deleting: true`: a task-ledger removal failure is
+`400 invalid`, and a registry failure is `500 internal`. While in this state, edits and task routes treat the
+Bot as unavailable (`404 not_found`). Retry `DELETE` to finish.
 
 ## Running
 

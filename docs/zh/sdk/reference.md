@@ -579,7 +579,8 @@ SDK 分页保留对话角色和旁路消息；终端 `/rewind` 对每批结果�
 ## zettcode.sdk.bot_tasks {#zettcode-sdk-bot-tasks}
 
 每个 Bot 拥有一个 JSON 账本，记录它派发的 worktree 任务（默认 `~/.zettcode/bot-tasks/<bot_id>.json`）。账本带版本号
-（`"version": 2`）；来自旧版本的账本（没有版本标记或版本低于 2）在读取时直接丢弃而不迁移，下一次写入保存当前格式。
+（`"version": 2`）；版本不是 2 的账本（没有版本标记、旧版本，或更新版本写出的格式）在读取时直接丢弃而不迁移，下一次
+写入保存当前格式。
 
 `BotTask` 记录 `task_id`、`bot_id`、`title`、`prompt`、`status`、`note`、`branch`、`base_ref`、
 `worktree_path`（`Path` 或 `None`）、`daemon_session_id`、`permission`、`model`、`effort`、`created_at` 和
