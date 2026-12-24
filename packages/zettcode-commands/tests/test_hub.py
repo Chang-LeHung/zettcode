@@ -1915,6 +1915,26 @@ def test_workspace_matching_is_memoized_by_the_pair_of_paths(monkeypatch, tmp_pa
         hub_module._is_in.cache_clear()
 
 
+def test_workspace_matching_relative_paths_follow_the_working_directory(monkeypatch, tmp_path):
+    from zettcode.commands import hub as hub_module
+
+    one = tmp_path / "one"
+    two = tmp_path / "two"
+    one.mkdir()
+    two.mkdir()
+    resolved = one.resolve()
+    hub_module._is_in.cache_clear()
+    try:
+        monkeypatch.chdir(one)
+        assert hub_module._is_in(".", resolved)
+        monkeypatch.chdir(two)
+        assert not hub_module._is_in(".", resolved)
+        monkeypatch.chdir(one)
+        assert hub_module._is_in(".", resolved)
+    finally:
+        hub_module._is_in.cache_clear()
+
+
 def test_the_tables_have_their_titles_centered_over_their_columns():
     opened = HubPage(
         data(

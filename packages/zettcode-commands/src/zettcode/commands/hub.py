@@ -53,6 +53,7 @@ import asyncio
 import dataclasses
 import logging
 import math
+import os
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Mapping, Sequence
@@ -3142,12 +3143,33 @@ def _tail(text: str, width: int) -> str:
 
 
 @lru_cache(maxsize=1024)
-def _is_in(workspace: str, here: Path) -> bool:
-    """Return whether a daemon's workspace is the reader's, remembered by its pair of paths for one reading."""
+def _is_in_at(workspace: str, here: Path, cwd: str) -> bool:
+    """Return whether a daemon's workspace is the reader's, for one working directory."""
     try:
         return bool(workspace) and Path(workspace).expanduser().resolve() == here
     except (OSError, RuntimeError):
         return False
+
+
+def _is_in(workspace: str, here: Path) -> bool:
+    """Return whether a daemon's workspace is the reader's, remembered by its pair of paths (and cwd when relative)."""
+    if not workspace:
+        return False
+    try:
+        expanded = Path(workspace).expanduser()
+    except (OSError, RuntimeError):
+        return False
+    cwd = ""
+    if not expanded.is_absolute():
+        try:
+            cwd = os.getcwd()
+        except OSError:
+            cwd = ""
+    return _is_in_at(workspace, here, cwd)
+
+
+_is_in.cache_clear = _is_in_at.cache_clear  # type: ignore[attr-defined]
+_is_in.cache_info = _is_in_at.cache_info  # type: ignore[attr-defined]
 
 
 def _traffic(graph: Mapping[str, Any]) -> dict[str, float]:
