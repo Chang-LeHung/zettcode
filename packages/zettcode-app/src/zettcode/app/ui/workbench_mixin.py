@@ -40,6 +40,7 @@ from zettcode.tui import (
     TextLine,
     Widget,
     centered,
+    current_icons,
 )
 from zettcode.wording import UNTITLED_SESSION
 
@@ -4858,14 +4859,15 @@ class WorkbenchMixin(ShellState):
         if not (attn or work or unread) and len(self._workbench.sessions) <= 1:
             return TextLine(())
         theme = self.app.theme
+        icons = current_icons()
         spans: list[Span] = []
         parts: list[tuple[str, str]] = []
         if attn:
-            parts.append((f"{attn}!", theme.warning))
+            parts.append((f"{attn}{icons.attention}", theme.warning))
         if work:
-            parts.append((f"{work}⚡", theme.accent))
+            parts.append((f"{work}{icons.working}", theme.accent))
         if unread:
-            parts.append((f"{unread}●", theme.addition))
+            parts.append((f"{unread}{icons.session_unread}", theme.addition))
         chord = format_keybind(self._keybinds.get("workbench_chord", "ctrl_x"))
         focus_key = format_keybind(self._keybinds.get("toggle_sidebar_focus", "backtab"))
         toggle_key = format_keybind(self._keybinds.get("toggle_sidebar", "ctrl_backslash"))
