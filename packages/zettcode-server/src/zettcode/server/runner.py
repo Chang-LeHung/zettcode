@@ -29,13 +29,14 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
 
-from zettcode.modes import MODE_STEER
+from zettcode.modes import MODE_FOLLOWUP, MODE_STEER
+from zettcode.sdk.bot_runner import BOT_WAKEUP_SENDER_ID
 from zettcode.sdk.commands import PlainCommandHost
 from zettcode.sdk.errors import ConfigurationError, RunError, SessionBusyError
 from zettcode.sdk.events import AnyEvent, ApprovalRequested, QuestionAsked, Steered
 from zettcode.sdk.handlers import ApprovalHandler, approve_all, approve_commands, deny_all
 from zettcode.sdk.types import Receipt
-from zettcode.session_mode import MODE_GENERAL, normalize_bot_id, normalize_session_mode
+from zettcode.session_mode import MODE_BOT, MODE_GENERAL, normalize_bot_id, normalize_session_mode
 
 from .schemas import ApprovalPolicy, CommandOut, PendingOut, PromptRequest, ResumeRequest, SteerIn
 from .serialize import event_payload, result_out
@@ -43,6 +44,7 @@ from .serialize import event_payload, result_out
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.config import ZettCodeConfig
     from zettcode.sdk.bot_runner import BotCoordinator
+    from zettcode.sdk.bots import BotRecord
     from zettcode.sdk.client import Client, RunStream
     from zettcode.sdk.harness_library import HarnessLibrary
     from zettcode.sdk.session import Session
@@ -363,7 +365,8 @@ class Runner:
         self._closing = False
         #: The one harness library of this process, made when first asked for.
         self._harnesses: HarnessLibrary | None = None
-        #: The Bot coordinator serving `/bots` and `/bots/{bot_id}/tasks`.
+        #: The Bot coordinator serving `/bots` and `/bots/{bot_id}/tasks`. An injected one keeps its own host
+        #: hooks; the one this runner creates is bound to the conversations this server holds open.
         self._bots: BotCoordinator | None = bot_coordinator
         #: Background tasks spawned by broker worker message interception, drained on close.
         self._bot_bg_tasks: set[asyncio.Task[object]] = set()
@@ -584,6 +587,9 @@ class Runner:
         bot_id: str | None = None,
     ) -> Session:
         """Switch an idle slot to ``session_id`` (or a fresh session when ``None``), clearing mail only on success."""
+        # The conversation becomes reachable under its new identity inside this call, so the worker map has to be
+        # primed before it does.
+        await self._prime_workers()
         if session_id is None:
             session = (
                 slot.client.sessions.new()
@@ -594,6 +600,7 @@ class Runner:
             self._apply_session_settings(slot, session.id)
             slot.messages.clear()
             slot.steered.clear()
+            self._schedule_bot_resume(slot)
             return session
         if slot.session_id == session_id:
             was_locked = bool(slot.client.session.locked)
@@ -603,6 +610,7 @@ class Runner:
                     self._reconcile_session_settings(session_id, slot.client)
                     self._apply_session_settings(slot, session_id)
             slot.draft = False
+            self._schedule_bot_resume(slot)
             return slot.client.session
         session = await slot.client.sessions.open(session_id)
         if slot.client.session.id != session_id:
@@ -611,6 +619,7 @@ class Runner:
         self._adopt_session_settings(slot, session_id)
         slot.messages.clear()
         slot.steered.clear()
+        self._schedule_bot_resume(slot)
         return session
 
     def try_reserve_slot(self, slot: Slot) -> object:
@@ -638,6 +647,9 @@ class Runner:
                 found = self._slot_for(session_id)
                 if found is None:
                     fresh = await self._spawn(self.slot.client, stored=True)
+                    # The stored conversation becomes reachable under its own identity inside the open below, so
+                    # the worker map has to be primed before that happens.
+                    await self._prime_workers()
                     try:
                         await fresh.client.sessions.open(session_id)
                         if self._closing:
@@ -649,6 +661,8 @@ class Runner:
                         await fresh.client.aclose()
                         raise
                     self._aside.append(fresh)
+                    # No resume here: this slot is tidied as soon as the request completes, and a resume would
+                    # launch work through a host that is about to disappear.
                     slot = fresh
                 else:
                     slot = found
@@ -675,6 +689,9 @@ class Runner:
                 token = self.try_reserve_slot(existing)
                 return existing, token
             fresh = await self._spawn(self.slot.client, stored=True)
+            # The stored conversation becomes reachable under its own identity inside the open below, so the
+            # worker map has to be primed before that happens.
+            await self._prime_workers()
             try:
                 await fresh.client.sessions.open(session_id)
                 if self._closing:
@@ -687,6 +704,8 @@ class Runner:
                 await fresh.client.aclose()
                 raise
             self._aside.append(fresh)
+            # No resume here: this slot lives only as long as the run, and a resume would launch work through a
+            # host that is about to disappear.
             return fresh, token
 
     async def slot_for_run(self, session_id: str | None = None) -> Slot:
@@ -1288,6 +1307,7 @@ class Runner:
                     if not slot.client.session.locked:
                         self._reconcile_session_settings(session_id, slot.client)
                         self._apply_session_settings(slot, session_id)
+                self._schedule_bot_resume(slot)
                 if pin:
                     slot.pinned = True
                 return slot.client.session
@@ -1299,7 +1319,9 @@ class Runner:
                     if not aside.client.session.locked:
                         self._reconcile_session_settings(session_id, aside.client)
                         self._apply_session_settings(aside, session_id)
+                await self._prime_workers()
                 await self._make_current(aside)
+                self._schedule_bot_resume(aside)
                 if pin:
                     aside.pinned = True
                 return aside.client.session
@@ -1309,6 +1331,7 @@ class Runner:
                     slot.pinned = True
                 return session
             fresh = await self._spawn(slot.client, stored=True)
+            await self._prime_workers()
             try:
                 session = await fresh.client.sessions.open(session_id)
                 if self._closing:
@@ -1321,6 +1344,7 @@ class Runner:
                 await fresh.client.aclose()
                 raise
             await self._make_current(fresh)
+            self._schedule_bot_resume(fresh)
             if pin:
                 fresh.pinned = True
             return session
@@ -1339,6 +1363,9 @@ class Runner:
                     slot.pinned = True
                 return session
             fresh = await self._spawn(slot.client)
+            if normalized_mode != MODE_GENERAL or normalized_bot is not None:
+                # A Bot conversation is reachable as soon as it is in Bot mode, so prime before it is.
+                await self._prime_workers()
             try:
                 if self._closing:
                     raise SessionBusyError("Server is shutting down")
@@ -1349,9 +1376,22 @@ class Runner:
                 await fresh.client.aclose()
                 raise
             await self._make_current(fresh)
+            self._schedule_bot_resume(fresh)
             if pin:
                 fresh.pinned = True
             return fresh.client.session
+
+    async def set_session_mode(self, session_id: str, mode: str, *, bot_id: str | None = None) -> Session:
+        """Update a conversation's operating mode, reconciling it when it enters Bot mode."""
+        async with self.session_slot(session_id) as slot:
+            session = slot.client.session
+            await self._prime_workers()
+            session.set_mode(mode, bot_id=bot_id)
+            # Only a conversation this server keeps open is a host it can resume through; an aside slot opened
+            # for this request is tidied when the request ends.
+            if slot is self.slot:
+                self._schedule_bot_resume(slot)
+            return session
 
     async def pin_session(self, session_id: str) -> bool:
         """Keep ``session_id``'s slot open while a front end holds it, even when it is idle and aside."""
@@ -1648,8 +1688,99 @@ class Runner:
         if self._bots is None:
             from zettcode.sdk.bot_runner import get_default_coordinator
 
-            self._bots = get_default_coordinator()
+            self._bots = self._bind_bot_host(get_default_coordinator())
         return self._bots
+
+    def _bind_bot_host(self, coordinator: BotCoordinator) -> BotCoordinator:
+        """Let the coordinator dispatch through, and wake up, the Bot conversations this server holds open."""
+        coordinator.bind_host(
+            bot_client=lambda bot: self._bot_session_client(bot.session_id, bot.bot_id),
+            notify_bot=self._deliver_bot_wakeup,
+        )
+        return coordinator
+
+    def _bot_slot(self, session_id: str | None, bot_id: str | None) -> Slot | None:
+        """Return the open slot of the Bot's own conversation, or ``None`` when this server does not host it."""
+        if not session_id or not bot_id:
+            return None
+        slot = self._slot_for(session_id)
+        if slot is None or getattr(slot.client.session, "locked", False):
+            return None
+        if getattr(slot.client.session, "mode", None) != MODE_BOT:
+            return None
+        if getattr(slot.client.session, "bot_id", None) != bot_id:
+            return None
+        return slot
+
+    def _bot_session_client(self, session_id: str | None, bot_id: str | None) -> Client | None:
+        """Return the client of the Bot's own conversation when this server holds it open."""
+        slot = self._bot_slot(session_id, bot_id)
+        return None if slot is None else slot.client
+
+    async def _deliver_bot_wakeup(self, bot: BotRecord, text: str) -> None:
+        """Hand a Bot task wakeup to the Bot's conversation as a message from the task system."""
+        slot = self._bot_slot(bot.session_id, bot.bot_id)
+        if slot is None:
+            raise RuntimeError("the Bot session is not open in this server")
+        # Not a session id, so the worker-reply interception below never mistakes a wakeup for a worktree daemon.
+        from zettcode.sdk.types import IncomingMessage
+
+        message = IncomingMessage(
+            sender_id=BOT_WAKEUP_SENDER_ID,
+            sender="Bot Tasks",
+            text=text,
+            via="agent",
+            hops=1,
+            mode=MODE_FOLLOWUP,
+        )
+        if not self._received(slot, message).accepted:
+            raise RuntimeError("the Bot session did not take the wakeup")
+
+    @staticmethod
+    def _bot_id_of(session: object) -> str | None:
+        """Return the Bot id when ``session`` is an open Bot-mode conversation, else ``None``."""
+        if getattr(session, "mode", None) != MODE_BOT:
+            return None
+        bot_id = getattr(session, "bot_id", None)
+        return bot_id if isinstance(bot_id, str) and bot_id else None
+
+    async def _prime_workers(self) -> None:
+        """Load the ledger's running workers into this coordinator's memory, so a reply from a worker that was
+        already running is consumed as a worker reply and not held as chat mail.
+
+        Cheap and side-effect free: it launches nothing and delivers nothing, so it is safe before a conversation
+        becomes reachable or while its line to the broker is not up yet.
+        """
+        try:
+            await asyncio.to_thread(self.bots.prime_worker_cache)
+        except Exception as error:  # noqa: BLE001 - priming must never fail an open or a join
+            logging.getLogger(__name__).warning("runner.prime_workers_failed", extra={"reason": str(error)})
+
+    def _schedule_bot_resume(self, slot: Slot) -> None:
+        """Reconcile a Bot conversation that just became live in this server, if it is one."""
+        session = slot.client.session
+        if getattr(session, "locked", False):
+            return
+        bot_id = self._bot_id_of(session)
+        if bot_id is not None:
+            self._schedule_bot_id_resume(bot_id)
+
+    def _schedule_bot_id_resume(self, bot_id: str) -> None:
+        """Start a background resume of ``bot_id``, tracked so shutdown drains it."""
+        task: asyncio.Task[None] = asyncio.create_task(self._resume_bot(bot_id))
+        self._bot_bg_tasks.add(task)
+        task.add_done_callback(self._bot_bg_tasks.discard)
+
+    async def _resume_bot(self, bot_id: str) -> None:
+        """Reconcile a Bot's ledger against its workers' results, start what waited, and deliver what waited."""
+        coordinator = self.bots
+        try:
+            await coordinator.reconcile(bot_id)
+            await coordinator.deliver_pending_wakeups(bot_id)
+        except Exception as error:  # noqa: BLE001 - a resumed Bot must not take the server down
+            logging.getLogger(__name__).warning(
+                "runner.resume_bot_failed", extra={"bot_id": bot_id, "reason": str(error)}
+            )
 
     @property
     def harnesses(self) -> HarnessLibrary:
@@ -1766,7 +1897,17 @@ class Runner:
         """Become a session the others can address, so a message sent to this conversation arrives here."""
         if self._factory is not None:
             return  # a stand-in client has no line to the broker
+        bot_id = self._bot_id_of(slot.client.session)
+        if bot_id is not None:
+            # Only prime the worker map before mail is accepted: after a restart a worker's reply can arrive
+            # before any resume would have run, and must be consumed rather than held as chat mail. Reconciling
+            # here would launch tasks and deliver wakeups through a line that is not up yet.
+            await self._prime_workers()
         await slot.client.join_sessions(lambda message: self._received(slot, message))
+        if bot_id is not None:
+            # A Bot conversation that just came online reconciles its ledger, starts what waited for a host,
+            # and receives the wakeups that could not be delivered while it was away.
+            self._schedule_bot_id_resume(bot_id)
 
     def received(self, message: IncomingMessage) -> Receipt:
         """Take a message another session sent to the current conversation; see :meth:`_received`."""
@@ -1787,7 +1928,7 @@ class Runner:
             from zettcode.sdk.bot_runner import get_default_coordinator
 
             coordinator = get_default_coordinator()
-        # Worker replies target the coordinator's broker endpoint; consume legacy direct replies only
+        # A worktree worker answers the Bot session that dispatched it, so its reply arrives here; consume it
         # for workers already known in this process, without parsing ledgers to decide the sender's receipt.
         if coordinator.is_known_active_worker(message.sender_id):
 

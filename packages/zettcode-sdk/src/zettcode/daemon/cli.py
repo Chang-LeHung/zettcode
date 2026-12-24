@@ -334,6 +334,7 @@ def _build_parser(
     run.add_argument("--collaboration-mode", choices=COLLABORATION_MODES, default="default", help=argparse.SUPPRESS)
     run.add_argument("--system", default=None, help=argparse.SUPPRESS)
     run.add_argument("--parent-session-id", default=None, help=argparse.SUPPRESS)
+    run.add_argument("--result-file", default=None, help=argparse.SUPPRESS)
     if not with_plugins:
         return parser, ()
     from zettcode.engine.plugins.cli import add_options, load_cached_options
@@ -945,6 +946,7 @@ def _run(args: argparse.Namespace) -> int:
         compact_percent=args.compact,
         expected_stopped_token=args.expected_stopped_token,
         expected_permission_revision=args.expected_permission_revision,
+        result_file=args.result_file,
     )
     try:
         return asyncio.run(serve(options))

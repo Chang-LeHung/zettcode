@@ -1365,12 +1365,11 @@ async def test_leaving_before_the_warm_up_ends_does_not_wait_for_it(monkeypatch)
     assert never.cancelled()
 
 
-async def test_ctrl_d_is_refused_while_a_request_is_running():
-    """A turn in flight is left alone: that refusal is the point, not an oversight.
+async def test_ctrl_d_quits_while_a_request_is_running():
+    """A turn in flight does not hold the quit key back: leaving is the reader's call, from any focus.
 
-    Ctrl-D is bound to quit only when nothing is running and the draft is empty,
-    so muscle memory cannot end an answer mid-stream. The composer reads the key
-    as delete-forward on an empty draft, which is why nothing visible happens.
+    The key reaches the quit command whatever is running. It does not cancel the turn itself; stopping the shell
+    ends the turn rather than waiting for it, which is the same code path a closed terminal window takes.
     """
     events = [AgentEvent(AgentEventType.TEXT_DELTA, "s", delta="working on it")]
     app = build_app(events, block=True)
@@ -1381,10 +1380,14 @@ async def test_ctrl_d_is_refused_while_a_request_is_running():
     await asyncio.sleep(0)
     assert app.busy is True
 
+    exits: list[bool] = []
+    original_exit = app.app.exit
+    app.app.exit = lambda: exits.append(True)  # type: ignore[method-assign]
     harness.press("ctrl_d")
+    app.app.exit = original_exit  # type: ignore[method-assign]
 
-    assert app.app.running is True, "the request must not be interrupted by that key"
-    assert app.busy is True
+    assert exits == [True], "the quit key leaves even while a turn is in flight"
+    assert app.busy is True, "the key itself does not interrupt the request"
     # Stopping the shell has to end the turn rather than wait for it: a terminal
     # window closed under a streaming answer is the same code path.
     started = time.perf_counter()
@@ -10942,7 +10945,9 @@ async def test_status_shortcuts_rotate_without_continuous_frames_and_stop_on_clo
             assert app._status_left().text == left
 
         harness.write("draft")
+        # A draft no longer hides the exit hint: the quit key leaves from any focus, so the same ten hints rotate.
         for expected in (
+            "PgUp/PgDn scroll",
             "Ctrl+Shift+←/→ prev/next",
             "Ctrl+X k switch",
             "Ctrl+X n new",
@@ -10950,8 +10955,8 @@ async def test_status_shortcuts_rotate_without_continuous_frames_and_stop_on_clo
             "Ctrl+\\ toggle",
             "Ctrl+O fold tools",
             "Ctrl+L redraw",
+            "Ctrl+D exit",
             "jump to message",
-            "PgUp/PgDn scroll",
         ):
             next_hint(expected)
     finally:

@@ -34,7 +34,7 @@ The composer uses Readline bindings. Focus determines key ownership: inside a pa
 | Key | Action |
 | --- | --- |
 | <kbd>Ctrl</kbd>+<kbd>C</kbd> | Copy and clear selection; if none, stop running request; if idle, clear draft. |
-| <kbd>Ctrl</kbd>+<kbd>D</kbd> | Delete forward, or exit when composer is empty and idle. |
+| <kbd>Ctrl</kbd>+<kbd>D</kbd> | Exit ZettCode from wherever focus sits: the sidebar, the conversation, or the right panel; a text field in an open page keeps it for delete-forward. It asks first when background sessions are working. Rebind it with `/keybinds`. |
 | <kbd>Ctrl</kbd>+<kbd>L</kbd> | Redraw screen. |
 | <kbd>Ctrl</kbd>+<kbd>T</kbd> | Expand or collapse the newest thinking block. |
 | <kbd>Ctrl</kbd>+<kbd>O</kbd> | Fold or expand tool call output across the conversation. |

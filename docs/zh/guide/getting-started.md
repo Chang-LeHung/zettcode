@@ -80,7 +80,7 @@ zettcode
 
 - **命令审批**：运行 shell 命令前会弹出审批面板（`y` 放行一次、`p` 永久记住该命令、`s` 切到 `safe` 只读自动放行、`a` 全部放行、`Esc` 拒绝）。详见 [审批与安全沙箱](/zh/guide/terminal/approvals)。
 - **文件修改**：原生智能体会直接修改工作区文件，提交前可用 `git diff` 或 `/code-review` 审阅。
-- **退出**：在空输入框按 <kbd>Ctrl-D</kbd> 或输入 `/quit`。退出时会打印 `zettcode -r <id>` 方便下次继续。
+- **退出**：在左侧栏、对话区或右侧面板按 <kbd>Ctrl-D</kbd>，或输入 `/quit`；打开的页面里若焦点在文本输入框，<kbd>Ctrl-D</kbd> 仍用于向后删除。退出时会打印 `zettcode -r <id>` 方便下次继续。
 
 ## 下一步
 

@@ -527,6 +527,10 @@ class TuiApp(Host):
                 self.invalidate()
             return False
 
+        # A global binding wins over every widget: it is how a key such as quit leaves from any focus.
+        if self._run_binding(event, "global"):
+            return True
+
         target = self._target(event)
         if target is None:
             return False

@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -15,6 +17,33 @@ from zettcode.sdk.bots import BotRegistry
 from zettcode.sdk.errors import BotNotFoundError, BotTaskNotFoundError, ConfigurationError, WorktreeError
 from zettcode.sdk.types import DaemonInfo, IncomingMessage
 from zettcode.sdk.worktrees import WorktreeManager, sanitize_branch_name
+
+
+class _FakeSession:
+    def __init__(self, session_id: str) -> None:
+        self.id = session_id
+
+
+class _FakeClient:
+    """Minimal stand-in for a Client whose session hosts a Bot: only ``session.id`` and ``send``."""
+
+    def __init__(self, session_id: str) -> None:
+        self.session = _FakeSession(session_id)
+        self.sent: list[tuple[str, str, bool, str]] = []
+        self.direct = True
+
+    async def send(
+        self,
+        to: str,
+        text: str,
+        *,
+        direct: bool = False,
+        mode: str = "steer",
+        images: Any = (),
+    ) -> Any:
+        del images
+        self.sent.append((to, text, direct, mode))
+        return SimpleNamespace(direct=self.direct)
 
 
 def _init_git_repo(repo: Path) -> None:
@@ -291,11 +320,13 @@ async def test_bot_coordinator_orchestrates_concurrency_dependencies_wakeups_and
     assert t3.status == "pending"
     assert t4.status == "pending"
     assert len(spawned) == 2
-    assert "parent_session_id" not in spawned[0]
+    assert spawned[0]["parent_session_id"] == "bot-sess-1", "every worker is the Bot session's, whoever dispatches"
+    assert spawned[1]["parent_session_id"] == "bot-sess-1"
+    assert spawned[0]["result_file"] == t1.result_path
     assert spawned[0]["permission"] == "full"
     assert len(dispatched) == 2
 
-    # Completing t1 via broker message stops daemon-1, starts t3 (FIFO), and wakes up the Bot session!
+    # Completing t1 via its worker reply stops daemon-1, starts t3 (FIFO), and wakes up the Bot session!
     assert t1.worktree_path is not None
     (t1.worktree_path / "parser.py").write_text("fixed = True\n", encoding="utf-8")
     finished = await coordinator.on_broker_message(
@@ -350,6 +381,7 @@ async def test_bot_coordinator_launch_failure_notifies_and_preserves_existing_br
         tasks=tasks,
         worktrees=worktrees,
         spawn_worker=failing_spawn,
+        dispatch_prompt=lambda *_a: asyncio.sleep(0),
         on_change=changes.append,
     )
     bot = coordinator.create_bot("FailBot", repo, bot_id="failbot", max_concurrency=1)
@@ -662,16 +694,15 @@ async def test_round6_bot_lifecycle_claim_cancel_delete_and_session_delete_races
     assert tasks.get_task("planner", "ta").status == "pending"
     assert tasks.get_task("planner", "tb").status == "pending"
 
-    # 4. Cross-restart reconcile respects another healthy coordinator (P1 #3), and stops/fails confirmed dead ones (P1 #5).
+    # 4. Reconcile leaves a healthy running worker alone and stops/fails one that returned to idle.
     tasks.mark_running(
         "planner",
         "ta",
         worktree_path=tmp_path / "wt" / "planner" / "ta",
         branch="bot/planner/ta",
-        daemon_session_id="d-dead-coord",
-        coordinator_session_id="bot-coordinator-99999-dead00",
+        daemon_session_id="d-live-worker",
     )
-    live_workers = [DaemonInfo(session_id="d-dead-coord", workspace=str(repo), status="working")]
+    live_workers = [DaemonInfo(session_id="d-live-worker", workspace=str(repo), status="working")]
     coord._list_workers = lambda: list(live_workers)
 
     async def spawn_live(ws: Path, **_kw: Any) -> DaemonInfo:
@@ -680,18 +711,15 @@ async def test_round6_bot_lifecycle_claim_cancel_delete_and_session_delete_races
         return info
 
     coord._spawn_worker = spawn_live
-    # When the owning coordinator is confirmed live on the broker, reconcile MUST NOT kill its healthy worker!
-    coord._custom_check_coordinator_live = lambda _sid: asyncio.sleep(0, result=True)
     assert await coord.reconcile("planner") == []
     assert tasks.get_task("planner", "ta").status == "running"
-    # Once the owning coordinator is confirmed absent from the broker, reconcile stops and fails the orphaned worker.
-    coord._custom_check_coordinator_live = lambda _sid: asyncio.sleep(0, result=False)
+    live_workers[0] = DaemonInfo(session_id="d-live-worker", workspace=str(repo), status="idle")
     dead = await coord.reconcile("planner")
     assert [t.task_id for t in dead] == ["ta"]
-    assert "d-dead-coord" in stopped
+    assert "d-live-worker" in stopped
 
     # 5. Persisted wakeups survive coordinator restart (P2 #12).
-    await coord._notify_bot(recreated, "Persisted wakeup payload")
+    await coord._safe_notify(recreated, "Persisted wakeup payload")
     restarted = BotCoordinator(registry=registry, tasks=tasks, worktrees=worktrees)
     assert "Persisted wakeup payload" in await asyncio.to_thread(restarted.pending_wakeups, "planner")
 
@@ -909,8 +937,9 @@ async def test_round8_cancel_shield_confirm_dispatched_cas_and_custom_store_deta
         model: str | None = None,
         effort: str | None = None,
         parent_session_id: str | None = None,
+        result_file: str | None = None,
     ) -> DaemonInfo:
-        del wt_path, title, permission, model, effort, parent_session_id
+        del wt_path, title, permission, model, effort, parent_session_id, result_file
         sid = f"d-spawn-{len(spawned) + 1}"
         spawned.append(sid)
         return DaemonInfo(
@@ -1419,8 +1448,9 @@ async def test_a_recreated_bot_and_a_relaunch_never_inherit_an_earlier_launchs_w
         model: str | None = None,
         effort: str | None = None,
         parent_session_id: str | None = None,
+        result_file: str | None = None,
     ) -> DaemonInfo:
-        del title, permission, model, effort, parent_session_id
+        del title, permission, model, effort, parent_session_id, result_file
         spawned.append(wt_path)
         return DaemonInfo(session_id=f"d-{len(spawned)}", name=name, workspace=str(wt_path), status="working")
 
@@ -1953,3 +1983,791 @@ async def test_a_pre_attach_rollback_cleans_up_while_a_teardown_holds_the_fence(
     finally:
         blocker.release()
     assert not worktree.path.exists(), "a launch that never attached does not wait for the fence"
+
+
+def test_task_store_result_paths_stay_inside_results_dir(tmp_path: Path):
+    store = BotTaskStore(tmp_path / "tasks")
+    assert store.results_dir == (tmp_path / "bot-results").resolve()
+    explicit = BotTaskStore(tmp_path / "tasks", results_dir=tmp_path / "results")
+    assert explicit.results_dir == (tmp_path / "results").resolve()
+
+    path = store.result_path("bot-1", "t1", "token-1")
+    assert path.is_relative_to(store.results_dir)
+    with pytest.raises(ConfigurationError):
+        store.result_path("bot-1", "t1", "../escape")
+    with pytest.raises(ConfigurationError):
+        store.result_path("bot-1", "bad/task", "token-1")
+    with pytest.raises(BotNotFoundError):
+        store.result_path("bad id", "t1", "token-1")
+
+
+async def test_tasks_queue_while_unhosted_and_a_bound_client_dispatches_directly(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    registry = BotRegistry(tmp_path / "bots.json")
+    tasks = BotTaskStore(tmp_path / "tasks")
+    worktrees = WorktreeManager(tmp_path / "wt")
+
+    spawned: list[tuple[Path, dict[str, Any]]] = []
+    stopped: list[str] = []
+    live: dict[str, DaemonInfo] = {}
+
+    async def fake_spawn(workspace: Path, **kwargs: Any) -> DaemonInfo:
+        info = DaemonInfo(
+            session_id=f"d-{len(spawned) + 1}",
+            workspace=str(workspace),
+            status="working",
+            name=str(kwargs.get("name", "")),
+        )
+        spawned.append((workspace, kwargs))
+        live[info.session_id] = info
+        return info
+
+    async def fake_stop(sid: str, *, force: bool = True, keep: bool = False) -> str:
+        del force, keep
+        stopped.append(sid)
+        live.pop(sid, None)
+        return "stopped"
+
+    wakeups: list[tuple[str, str]] = []
+
+    async def notify(bot: Any, text: str) -> None:
+        wakeups.append((bot.bot_id, text))
+
+    coord = BotCoordinator(
+        registry=registry,
+        tasks=tasks,
+        worktrees=worktrees,
+        spawn_worker=fake_spawn,
+        stop_worker=fake_stop,
+        list_workers=lambda: list(live.values()),
+    )
+    bot = coord.create_bot("Hosted", repo, bot_id="hosted", session_id="bot-sess-1", max_concurrency=1)
+    queued = await coord.submit_task(bot.bot_id, "Queued", "Do the thing", task_id="t1")
+    assert queued.status == "pending", "nothing starts while the Bot session is not hosted"
+    assert spawned == []
+    assert await coord.schedule(bot.bot_id) == []
+
+    client = _FakeClient(bot.session_id or "")
+    coord.bind_host(bot_client=lambda record: client if record.bot_id == bot.bot_id else None, notify_bot=notify)
+    assert coord.hosted(bot)
+    started = await coord.schedule(bot.bot_id)
+    assert [t.task_id for t in started] == ["t1"]
+    running = tasks.get_task(bot.bot_id, "t1")
+    assert running.status == "running" and running.daemon_session_id == "d-1"
+    assert len(spawned) == 1
+    workspace, kwargs = spawned[0]
+    assert workspace == running.worktree_path
+    assert kwargs["parent_session_id"] == bot.session_id, "a client-hosted worker carries the Bot session as parent"
+    assert kwargs["result_file"] == running.result_path
+    result_path = Path(str(kwargs["result_file"]))
+    assert result_path.is_relative_to(tasks.results_dir)
+    assert len(client.sent) == 1
+    target, text, direct, mode = client.sent[0]
+    assert target == "d-1"
+    assert direct is True
+    assert mode == "followup"
+    assert "Do the thing" in text
+    assert wakeups == []
+
+    coord.bind_host()
+    assert not coord.hosted(bot), "binding no host clears the Bot client"
+    await coord.aclose()
+
+
+async def test_a_bot_that_stops_being_hosted_mid_launch_returns_the_task_to_pending(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    registry = BotRegistry(tmp_path / "bots.json")
+    tasks = BotTaskStore(tmp_path / "tasks")
+    worktrees = WorktreeManager(tmp_path / "wt")
+    bot = registry.create("Flapping", repo, bot_id="flap", session_id="bot-sess-2", max_concurrency=1)
+
+    available = [True]
+    unhost_on_spawn = [True]
+    client = _FakeClient(bot.session_id or "")
+    created: list[Path] = []
+    spawned: list[str] = []
+    stopped: list[str] = []
+    live: dict[str, DaemonInfo] = {}
+
+    async def fake_spawn(workspace: Path, **kwargs: Any) -> DaemonInfo:
+        del kwargs
+        created.append(workspace)
+        if unhost_on_spawn[0]:
+            available[0] = False
+            unhost_on_spawn[0] = False
+        info = DaemonInfo(session_id=f"d-{len(spawned) + 1}", workspace=str(workspace), status="working")
+        spawned.append(info.session_id)
+        live[info.session_id] = info
+        return info
+
+    async def fake_stop(sid: str, *, force: bool = True, keep: bool = False) -> str:
+        del force, keep
+        stopped.append(sid)
+        live.pop(sid, None)
+        return "stopped"
+
+    coord = BotCoordinator(
+        registry=registry,
+        tasks=tasks,
+        worktrees=worktrees,
+        spawn_worker=fake_spawn,
+        stop_worker=fake_stop,
+        list_workers=lambda: list(live.values()),
+        bot_client=lambda record: client if available[0] and record.bot_id == bot.bot_id else None,
+    )
+    task = await coord.submit_task(bot.bot_id, "Flappy", "Do it", task_id="t1")
+    assert task.status == "pending", "an unhosted launch returns the task to pending instead of failing it"
+    assert task.error == "" and task.claim_token is None and task.worktree_path is None
+    assert spawned == ["d-1"]
+    assert stopped == ["d-1"], "the spawned worker was stopped"
+    assert client.sent == []
+    assert created and not created[0].exists(), "the launch worktree was removed"
+
+    available[0] = True
+    started = await coord.schedule(bot.bot_id)
+    assert [t.task_id for t in started] == ["t1"]
+    assert tasks.get_task(bot.bot_id, "t1").status == "running"
+    assert len(client.sent) == 1 and client.sent[0][2] is True
+    await coord.aclose()
+
+
+async def test_the_default_notifier_buffers_wakeups_and_delivery_requires_a_notifier(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    registry = BotRegistry(tmp_path / "bots.json")
+    tasks = BotTaskStore(tmp_path / "tasks")
+    bot = registry.create("Buf", repo, bot_id="buf", session_id="bot-sess")
+    coord = BotCoordinator(registry=registry, tasks=tasks, worktrees=WorktreeManager(tmp_path / "wt"))
+
+    await coord._safe_notify(bot, "No notifier wakeup")
+    assert await asyncio.to_thread(coord.pending_wakeups, bot.bot_id) == ["No notifier wakeup"]
+    assert await coord.deliver_pending_wakeups(bot.bot_id) == 0
+    assert await asyncio.to_thread(coord.pending_wakeups, bot.bot_id) == ["No notifier wakeup"]
+
+    async def failing_notify(_bot: Any, _text: str) -> None:
+        raise RuntimeError("host unavailable")
+
+    coord.bind_host(notify_bot=failing_notify)
+    await coord._safe_notify(bot, "Failed notifier wakeup")
+    assert await asyncio.to_thread(coord.pending_wakeups, bot.bot_id) == [
+        "No notifier wakeup",
+        "Failed notifier wakeup",
+    ]
+
+    delivered: list[str] = []
+
+    async def good_notify(_bot: Any, text: str) -> None:
+        delivered.append(text)
+
+    coord.bind_host(notify_bot=good_notify)
+    assert await coord.deliver_pending_wakeups(bot.bot_id) == 2
+    assert delivered == ["No notifier wakeup", "Failed notifier wakeup"]
+    assert await asyncio.to_thread(coord.pending_wakeups, bot.bot_id) == []
+    await coord.aclose()
+
+
+@pytest.mark.parametrize("worker_state", ["idle", "dead"])
+@pytest.mark.parametrize("result_status", ["completed", "failed"])
+async def test_reconcile_applies_a_result_file_for_an_idle_or_dead_worker(
+    tmp_path: Path, worker_state: str, result_status: str
+):
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    registry = BotRegistry(tmp_path / "bots.json")
+    tasks = BotTaskStore(tmp_path / "tasks")
+    worktrees = WorktreeManager(tmp_path / "wt")
+    bot = registry.create("Result", repo, bot_id="result", session_id="bot-sess", max_concurrency=1)
+    tasks.enqueue("result", "Finished", "Work", task_id="t1", bot_generation=bot.generation)
+    (claimed,) = tasks.claim_next_runnable("result", max_concurrency=1)
+    token = claimed.claim_token or ""
+    result_path = tasks.result_path("result", "t1", token)
+    attached = tasks.attach_running(
+        "result",
+        "t1",
+        claim_token=token,
+        worktree_path=tmp_path / "wt" / "result" / "t1",
+        branch="bot/result/t1",
+        daemon_session_id="d-done",
+        result_path=str(result_path),
+    )
+    assert attached is not None and attached.result_path == str(result_path)
+    tasks.confirm_dispatched("result", "t1", daemon_session_id="d-done", expected_bot_generation=bot.generation)
+    result_path.parent.mkdir(parents=True, exist_ok=True)
+    result_text = "All done and tests pass." if result_status == "completed" else "The turn failed: tests broke"
+    result_path.write_text(
+        json.dumps(
+            {
+                "status": result_status,
+                "text": result_text,
+                "daemon_session_id": "d-done",
+                "sender_id": bot.session_id,
+                "finished_at": 1.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+
+    live = [DaemonInfo(session_id="d-done", workspace=str(repo), status="idle")] if worker_state == "idle" else []
+    stopped: list[str] = []
+    wakeups: list[str] = []
+
+    async def fake_stop(sid: str, *, force: bool = True, keep: bool = False) -> str:
+        del force, keep
+        stopped.append(sid)
+        return "stopped"
+
+    async def notify(_bot: Any, text: str) -> None:
+        wakeups.append(text)
+
+    coord = BotCoordinator(
+        registry=registry,
+        tasks=tasks,
+        worktrees=worktrees,
+        stop_worker=fake_stop,
+        list_workers=lambda: list(live),
+        dispatch_prompt=lambda *_a: asyncio.sleep(0),
+        notify_bot=notify,
+    )
+    reconciled = await coord.reconcile("result")
+    assert [t.task_id for t in reconciled] == ["t1"]
+    finished = tasks.get_task("result", "t1")
+    assert finished.status == result_status
+    if result_status == "completed":
+        assert "All done" in finished.summary
+        assert any("[Bot Task COMPLETED] t1:" in text for text in wakeups)
+    else:
+        assert "tests broke" in finished.error
+        assert any("[Bot Task FAILED] t1:" in text for text in wakeups)
+    assert not result_path.exists(), "the applied result file was deleted"
+    assert stopped == (["d-done"] if worker_state == "idle" else [])
+    await coord.aclose()
+
+
+async def test_reconcile_skips_a_bot_with_no_host(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    registry = BotRegistry(tmp_path / "bots.json")
+    tasks = BotTaskStore(tmp_path / "tasks")
+    bot = registry.create("Offline", repo, bot_id="offline", session_id="bot-sess", max_concurrency=1)
+    tasks.enqueue("offline", "Stuck", "Work", task_id="t1", bot_generation=bot.generation)
+    tasks.mark_running(
+        "offline",
+        "t1",
+        worktree_path=tmp_path / "wt" / "offline" / "t1",
+        branch="bot/offline/t1",
+        daemon_session_id="d-dead",
+    )
+    stopped: list[str] = []
+
+    async def fake_stop(sid: str, *, force: bool = True, keep: bool = False) -> str:
+        del force, keep
+        stopped.append(sid)
+        return "stopped"
+
+    coord = BotCoordinator(
+        registry=registry,
+        tasks=tasks,
+        worktrees=WorktreeManager(tmp_path / "wt"),
+        stop_worker=fake_stop,
+        list_workers=lambda: [],
+    )
+    assert coord.hosted(bot) is False
+    assert await coord.reconcile(bot.bot_id) == []
+    assert await coord.reconcile_all() == {}
+    assert tasks.get_task("offline", "t1").status == "running"
+    assert stopped == []
+
+    queued = await coord.submit_task(bot.bot_id, "Queued", "Later", task_id="t2")
+    assert queued.status == "pending"
+    assert stopped == []
+    await coord.aclose()
+
+
+async def test_an_unhosted_launch_whose_worker_cannot_be_stopped_records_it_and_fails_the_task(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    registry = BotRegistry(tmp_path / "bots.json")
+    tasks = BotTaskStore(tmp_path / "tasks")
+    worktrees = WorktreeManager(tmp_path / "wt")
+    bot = registry.create("Stuck", repo, bot_id="stuck", session_id="bot-sess-3", max_concurrency=1)
+
+    available = [True]
+    client = _FakeClient(bot.session_id or "")
+    live: dict[str, DaemonInfo] = {}
+    stopped: list[str] = []
+    refuse_stop = [True]
+
+    async def fake_spawn(workspace: Path, **kwargs: Any) -> DaemonInfo:
+        del kwargs
+        available[0] = False
+        info = DaemonInfo(session_id="d-1", workspace=str(workspace), status="working")
+        live[info.session_id] = info
+        return info
+
+    async def fake_stop(sid: str, *, force: bool = True, keep: bool = False) -> str:
+        del force, keep
+        if refuse_stop[0]:
+            refuse_stop[0] = False
+            raise RuntimeError("worker refuses to stop")
+        stopped.append(sid)
+        live.pop(sid, None)
+        return "stopped"
+
+    coord = BotCoordinator(
+        registry=registry,
+        tasks=tasks,
+        worktrees=worktrees,
+        spawn_worker=fake_spawn,
+        stop_worker=fake_stop,
+        list_workers=lambda: list(live.values()),
+        bot_client=lambda record: client if available[0] and record.bot_id == bot.bot_id else None,
+    )
+    task = await coord.submit_task(bot.bot_id, "Stuck", "Do it", task_id="t1")
+    assert task.status == "failed", "a worker that cannot be stopped is recorded and its task failed, not forgotten"
+    assert task.daemon_session_id == "d-1"
+    assert task.worktree_path is not None and task.worktree_path.exists()
+    assert "could not be stopped" in task.error
+    assert "d-1" in live and stopped == []
+
+    available[0] = True
+    await coord.reconcile(bot.bot_id)
+    assert stopped == ["d-1"], "reconcile stops a worker recorded on a task that already ended"
+    await coord.aclose()
+
+
+async def test_concurrent_resumes_deliver_each_wakeup_once(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    registry = BotRegistry(tmp_path / "bots.json")
+    tasks = BotTaskStore(tmp_path / "tasks")
+    bot = registry.create("Dup", repo, bot_id="dup", session_id="bot-sess")
+    coord = BotCoordinator(registry=registry, tasks=tasks, worktrees=WorktreeManager(tmp_path / "wt"))
+    for text in ("first", "second", "third"):
+        await coord._safe_notify(bot, text)
+
+    delivered: list[str] = []
+
+    async def slow_notify(_bot: Any, text: str) -> None:
+        await asyncio.sleep(0.02)
+        delivered.append(text)
+
+    coord.bind_host(notify_bot=slow_notify)
+    counts = await asyncio.gather(coord.deliver_pending_wakeups(bot.bot_id), coord.deliver_pending_wakeups(bot.bot_id))
+    assert sorted(delivered) == ["first", "second", "third"]
+    assert sum(counts) == 3
+    assert await asyncio.to_thread(coord.pending_wakeups, bot.bot_id) == []
+    await coord.aclose()
+
+
+async def test_a_completion_whose_wakeup_was_never_recorded_is_replayed_from_its_result_file(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    registry = BotRegistry(tmp_path / "bots.json")
+    tasks = BotTaskStore(tmp_path / "tasks")
+    bot = registry.create("Crash", repo, bot_id="crash", session_id="bot-sess", max_concurrency=1)
+    for task_id, terminal in (("t1", "completed"), ("t2", "cancelled")):
+        tasks.enqueue("crash", task_id, "Work", task_id=task_id, bot_generation=bot.generation)
+        (claimed,) = tasks.claim_next_runnable("crash", max_concurrency=1)
+        token = claimed.claim_token or ""
+        result_path = tasks.result_path("crash", task_id, token)
+        daemon_id = f"d-{task_id}"
+        tasks.attach_running(
+            "crash",
+            task_id,
+            claim_token=token,
+            worktree_path=tmp_path / "wt" / task_id,
+            branch=f"bot/crash/{task_id}",
+            daemon_session_id=daemon_id,
+            result_path=str(result_path),
+        )
+        tasks.confirm_dispatched("crash", task_id, daemon_session_id=daemon_id, expected_bot_generation=bot.generation)
+        result_path.parent.mkdir(parents=True, exist_ok=True)
+        result_path.write_text(
+            json.dumps(
+                {
+                    "status": "completed",
+                    "text": "done",
+                    "daemon_session_id": daemon_id,
+                    "sender_id": bot.session_id,
+                    "finished_at": 1.0,
+                }
+            ),
+            encoding="utf-8",
+        )
+        # The terminal write landed; the process died before the wakeup was recorded.
+        if terminal == "completed":
+            tasks.mark_completed("crash", task_id, summary="done", expected_daemon_session_id=daemon_id)
+        else:
+            tasks.mark_cancelled("crash", task_id, reason="stop", expected_daemon_session_id=daemon_id)
+
+    wakeups: list[str] = []
+
+    async def notify(_bot: Any, text: str) -> None:
+        wakeups.append(text)
+
+    coord = BotCoordinator(
+        registry=registry,
+        tasks=tasks,
+        worktrees=WorktreeManager(tmp_path / "wt"),
+        list_workers=lambda: [],
+        dispatch_prompt=lambda *_a: asyncio.sleep(0),
+        notify_bot=notify,
+    )
+    assert await coord.reconcile("crash") == []
+    assert len(wakeups) == 1 and "[Bot Task COMPLETED] t1:" in wakeups[0]
+    assert not any((tasks.results_dir / "crash").iterdir()), "both result files are gone once handled"
+    await coord.aclose()
+
+
+async def test_reconcile_applies_a_result_for_a_working_worker_and_drops_stale_files(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    registry = BotRegistry(tmp_path / "bots.json")
+    tasks = BotTaskStore(tmp_path / "tasks")
+    bot = registry.create("Mixed", repo, bot_id="mixed", session_id="bot-sess", max_concurrency=3)
+    for task_id in ("t1", "t2", "t3"):
+        tasks.enqueue("mixed", task_id, "Work", task_id=task_id, bot_generation=bot.generation)
+    claimed = tasks.claim_next_runnable("mixed", max_concurrency=3)
+    assert len(claimed) == 3
+    paths: dict[str, Path] = {}
+    for task in claimed:
+        token = task.claim_token or ""
+        path = tasks.result_path("mixed", task.task_id, token)
+        daemon_id = f"d-{task.task_id}"
+        tasks.attach_running(
+            "mixed",
+            task.task_id,
+            claim_token=token,
+            worktree_path=tmp_path / "wt" / task.task_id,
+            branch=f"bot/mixed/{task.task_id}",
+            daemon_session_id=daemon_id,
+            result_path=str(path),
+        )
+        tasks.confirm_dispatched(
+            "mixed", task.task_id, daemon_session_id=daemon_id, expected_bot_generation=bot.generation
+        )
+        path.parent.mkdir(parents=True, exist_ok=True)
+        paths[task.task_id] = path
+    paths["t1"].write_text(
+        json.dumps(
+            {
+                "status": "completed",
+                "text": "done",
+                "daemon_session_id": "d-t1",
+                "sender_id": bot.session_id,
+                "finished_at": 1.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    paths["t2"].write_text(
+        json.dumps(
+            {
+                "status": "completed",
+                "text": "other",
+                "daemon_session_id": "someone-else",
+                "sender_id": bot.session_id,
+                "finished_at": 1.0,
+            }
+        ),
+        encoding="utf-8",
+    )
+    paths["t3"].write_text("{not json", encoding="utf-8")
+
+    live = [
+        DaemonInfo(session_id=f"d-{task_id}", workspace=str(repo), status="working") for task_id in ("t1", "t2", "t3")
+    ]
+    stopped: list[str] = []
+    wakeups: list[str] = []
+
+    async def fake_stop(sid: str, *, force: bool = True, keep: bool = False) -> str:
+        del force, keep
+        stopped.append(sid)
+        return "stopped"
+
+    async def notify(_bot: Any, text: str) -> None:
+        wakeups.append(text)
+
+    coord = BotCoordinator(
+        registry=registry,
+        tasks=tasks,
+        worktrees=WorktreeManager(tmp_path / "wt"),
+        stop_worker=fake_stop,
+        list_workers=lambda: list(live),
+        dispatch_prompt=lambda *_a: asyncio.sleep(0),
+        notify_bot=notify,
+    )
+    reconciled = await coord.reconcile("mixed")
+    assert [t.task_id for t in reconciled] == ["t1"]
+    assert tasks.get_task("mixed", "t1").status == "completed"
+    assert stopped == ["d-t1"], "a worker that already reported is stopped even though it was working again"
+    assert not paths["t1"].exists()
+    assert not paths["t2"].exists() and not paths["t3"].exists(), "results that can never apply are removed"
+    assert tasks.get_task("mixed", "t2").status == "running"
+    assert tasks.get_task("mixed", "t3").status == "running"
+    assert len(wakeups) == 1
+    await coord.aclose()
+
+
+def test_prime_worker_cache_tracks_workers_from_the_ledger(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    registry = BotRegistry(tmp_path / "bots.json")
+    tasks = BotTaskStore(tmp_path / "tasks")
+    bot = registry.create("Primed", repo, bot_id="primed", session_id="bot-sess", max_concurrency=1)
+    tasks.enqueue("primed", "Running", "Work", task_id="t1", bot_generation=bot.generation)
+    tasks.mark_running("primed", "t1", worktree_path=tmp_path / "wt", branch="bot/primed/t1", daemon_session_id="d-old")
+    coord = BotCoordinator(registry=registry, tasks=tasks, worktrees=WorktreeManager(tmp_path / "wt"))
+
+    assert coord.is_known_active_worker("d-old") is False
+    assert coord.prime_worker_cache() == 1
+    assert coord.is_known_active_worker("d-old") is True
+
+
+def _running_task_with_result(tasks: BotTaskStore, bot: Any, task_id: str, daemon_id: str, payload: dict[str, Any]):
+    """Enqueue, claim, attach and dispatch one task, then write ``payload`` as its result file."""
+    tasks.enqueue(bot.bot_id, task_id, "Work", task_id=task_id, bot_generation=bot.generation)
+    (claimed,) = tasks.claim_next_runnable(bot.bot_id, max_concurrency=1)
+    token = claimed.claim_token or ""
+    result_path = tasks.result_path(bot.bot_id, task_id, token)
+    tasks.attach_running(
+        bot.bot_id,
+        task_id,
+        claim_token=token,
+        worktree_path=result_path.parent / "wt" / task_id,
+        branch=f"bot/{bot.bot_id}/{task_id}",
+        daemon_session_id=daemon_id,
+        result_path=str(result_path),
+    )
+    tasks.confirm_dispatched(bot.bot_id, task_id, daemon_session_id=daemon_id, expected_bot_generation=bot.generation)
+    result_path.parent.mkdir(parents=True, exist_ok=True)
+    result_path.write_text(json.dumps(payload), encoding="utf-8")
+    return result_path
+
+
+async def test_a_replay_skips_a_finished_task_whose_wakeup_is_already_in_the_ledger(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    registry = BotRegistry(tmp_path / "bots.json")
+    tasks = BotTaskStore(tmp_path / "tasks")
+    bot = registry.create("Crash", repo, bot_id="crash", session_id="bot-sess", max_concurrency=1)
+    result_path = _running_task_with_result(
+        tasks,
+        bot,
+        "t1",
+        "d-t1",
+        {
+            "status": "completed",
+            "text": "done",
+            "daemon_session_id": "d-t1",
+            "sender_id": bot.session_id,
+            "finished_at": 1.0,
+        },
+    )
+    finished = tasks.mark_completed("crash", "t1", summary="done", expected_daemon_session_id="d-t1")
+    assert finished is not None
+    # The crash came after the wakeup was written and before it was delivered or the file was removed.
+    recorded = "[Bot Task COMPLETED] t1: t1\nSummary: done"
+    tasks.add_pending_wakeup("crash", recorded)
+
+    wakeups: list[str] = []
+
+    async def notify(_bot: Any, text: str) -> None:
+        wakeups.append(text)
+
+    coord = BotCoordinator(
+        registry=registry,
+        tasks=tasks,
+        worktrees=WorktreeManager(tmp_path / "wt"),
+        list_workers=lambda: [],
+        dispatch_prompt=lambda *_a: asyncio.sleep(0),
+        notify_bot=notify,
+    )
+    assert await coord.reconcile("crash") == []
+    assert not result_path.exists(), "a wakeup that is already waiting is not written twice, and the file goes"
+    assert await asyncio.to_thread(coord.pending_wakeups, "crash") == [recorded]
+    assert await coord.deliver_pending_wakeups("crash") == 1
+    assert wakeups == [recorded]
+    await coord.aclose()
+
+
+async def test_a_wakeup_the_ledger_cannot_forget_is_delivered_again_later_instead_of_raising(
+    tmp_path: Path, monkeypatch
+):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    registry = BotRegistry(tmp_path / "bots.json")
+    tasks = BotTaskStore(tmp_path / "tasks")
+    bot = registry.create("Ack", repo, bot_id="ack", session_id="bot-sess")
+    coord = BotCoordinator(registry=registry, tasks=tasks, worktrees=WorktreeManager(tmp_path / "wt"))
+
+    delivered: list[str] = []
+
+    async def notify(_bot: Any, text: str) -> None:
+        delivered.append(text)
+
+    def broken_ack(bot_id: str, text: str) -> bool:
+        del bot_id, text
+        raise OSError("ledger is read-only")
+
+    coord.bind_host(notify_bot=notify)
+    monkeypatch.setattr(tasks, "ack_pending_wakeup", broken_ack)
+
+    text = "[Bot Task COMPLETED] t1: Done"
+    assert await coord._safe_notify(bot, text) is True
+    assert delivered == [text]
+    assert await asyncio.to_thread(coord.pending_wakeups, bot.bot_id) == [text]
+    assert await coord.deliver_pending_wakeups(bot.bot_id) == 1, "the forgotten wakeup is delivered again, not raised"
+    await coord.aclose()
+
+
+async def test_reconcile_stops_only_a_worker_whose_stop_was_recorded_as_failed(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    registry = BotRegistry(tmp_path / "bots.json")
+    tasks = BotTaskStore(tmp_path / "tasks")
+    bot = registry.create("Reuse", repo, bot_id="reuse", session_id="bot-sess", max_concurrency=2)
+    for task_id in ("t1", "t2"):
+        tasks.enqueue("reuse", task_id, "Work", task_id=task_id, bot_generation=bot.generation)
+    for claimed in tasks.claim_next_runnable("reuse", max_concurrency=2):
+        token = claimed.claim_token or ""
+        tasks.attach_running(
+            "reuse",
+            claimed.task_id,
+            claim_token=token,
+            worktree_path=tmp_path / "wt" / claimed.task_id,
+            branch=f"bot/reuse/{claimed.task_id}",
+            daemon_session_id="d-old" if claimed.task_id == "t1" else "d-2",
+        )
+    tasks.mark_completed("reuse", "t1", summary="done", expected_daemon_session_id="d-old")
+    tasks.mark_completed("reuse", "t2", summary="done", expected_daemon_session_id="d-2")
+    assert tasks.flag_worker_stop_pending("reuse", "t2", daemon_session_id="d-2") is not None
+
+    # ``d-old`` ended long ago; a session that merely reuses its id is somebody else's.
+    live = [
+        DaemonInfo(session_id="d-old", workspace=str(repo), status="working"),
+        DaemonInfo(session_id="d-2", workspace=str(repo), status="working"),
+    ]
+    stopped: list[str] = []
+
+    async def fake_stop(sid: str, *, force: bool = True, keep: bool = False) -> str:
+        del force, keep
+        stopped.append(sid)
+        return "stopped"
+
+    coord = BotCoordinator(
+        registry=registry,
+        tasks=tasks,
+        worktrees=WorktreeManager(tmp_path / "wt"),
+        stop_worker=fake_stop,
+        list_workers=lambda: list(live),
+        dispatch_prompt=lambda *_a: asyncio.sleep(0),
+        notify_bot=lambda *_a: asyncio.sleep(0),
+    )
+    assert coord.needs_reconcile("reuse") is True
+    await coord.reconcile("reuse")
+    assert stopped == ["d-2"]
+    assert tasks.get_task("reuse", "t1").stop_pending is False
+    assert tasks.get_task("reuse", "t2").stop_pending is False
+    assert coord.needs_reconcile("reuse") is False
+
+    # A mark whose worker is gone is cleared too, so a later session with that id is never taken for it.
+    tasks.flag_worker_stop_pending("reuse", "t2", daemon_session_id="d-2")
+    live.pop()
+    await coord.reconcile("reuse")
+    assert stopped == ["d-2"]
+    assert tasks.get_task("reuse", "t2").stop_pending is False
+    await coord.aclose()
+
+
+async def test_a_worker_reply_whose_stop_fails_marks_the_task_for_reconcile(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    registry = BotRegistry(tmp_path / "bots.json")
+    tasks = BotTaskStore(tmp_path / "tasks")
+    worktrees = WorktreeManager(tmp_path / "wt")
+    live: dict[str, DaemonInfo] = {}
+    stopped: list[str] = []
+    refuse_stop = [True]
+
+    async def fake_spawn(workspace: Path, **kwargs: Any) -> DaemonInfo:
+        del kwargs
+        info = DaemonInfo(session_id="d-1", workspace=str(workspace), status="working")
+        live[info.session_id] = info
+        return info
+
+    async def fake_stop(sid: str, *, force: bool = True, keep: bool = False) -> str:
+        del force, keep
+        if refuse_stop[0]:
+            raise RuntimeError("worker refuses to stop")
+        stopped.append(sid)
+        live.pop(sid, None)
+        return "stopped"
+
+    coord = BotCoordinator(
+        registry=registry,
+        tasks=tasks,
+        worktrees=worktrees,
+        spawn_worker=fake_spawn,
+        stop_worker=fake_stop,
+        list_workers=lambda: list(live.values()),
+        dispatch_prompt=lambda *_a: asyncio.sleep(0),
+        notify_bot=lambda *_a: asyncio.sleep(0),
+    )
+    bot = coord.create_bot("Reply", repo, bot_id="reply", session_id="bot-sess", max_concurrency=1)
+    await coord.submit_task(bot.bot_id, "Task", "Do it", task_id="t1")
+    finished = await coord.handle_worker_message("d-1", "All done")
+    assert finished is not None and finished.status == "completed"
+    assert stopped == [] and "d-1" in live
+    assert tasks.get_task("reply", "t1").stop_pending is True
+    assert coord.needs_reconcile("reply") is True
+
+    refuse_stop[0] = False
+    await coord.reconcile("reply")
+    assert stopped == ["d-1"]
+    assert tasks.get_task("reply", "t1").stop_pending is False
+    await coord.aclose()
+
+
+async def test_a_result_without_a_sender_never_closes_the_task(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    registry = BotRegistry(tmp_path / "bots.json")
+    tasks = BotTaskStore(tmp_path / "tasks")
+    bot = registry.create("Sender", repo, bot_id="sender", session_id="bot-sess", max_concurrency=1)
+    result_path = _running_task_with_result(
+        tasks,
+        bot,
+        "t1",
+        "d-1",
+        {
+            "status": "completed",
+            "text": "a turn nobody can account for",
+            "daemon_session_id": "d-1",
+            "finished_at": 1.0,
+        },
+    )
+    live = [DaemonInfo(session_id="d-1", workspace=str(repo), status="working")]
+    stopped: list[str] = []
+
+    async def fake_stop(sid: str, *, force: bool = True, keep: bool = False) -> str:
+        del force, keep
+        stopped.append(sid)
+        return "stopped"
+
+    coord = BotCoordinator(
+        registry=registry,
+        tasks=tasks,
+        worktrees=WorktreeManager(tmp_path / "wt"),
+        stop_worker=fake_stop,
+        list_workers=lambda: list(live),
+        dispatch_prompt=lambda *_a: asyncio.sleep(0),
+        notify_bot=lambda *_a: asyncio.sleep(0),
+    )
+    assert await coord.reconcile("sender") == []
+    assert tasks.get_task("sender", "t1").status == "running"
+    assert not result_path.exists()
+    assert stopped == []
+    await coord.aclose()

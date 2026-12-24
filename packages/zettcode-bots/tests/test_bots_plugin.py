@@ -30,10 +30,11 @@ from zettcode.bots.extension import (
     BOT_DISPATCH_TASK_TOOL,
     BOT_GET_TASK_TOOL,
     BOT_LIST_TASKS_TOOL,
+    BOT_REVIEW_TASK_TOOL,
 )
 from zettcode.plugin_api.right_panel import RightPanelContext
 from zettcode.sdk.bot_runner import BotCoordinator
-from zettcode.sdk.bot_tasks import BotTaskStore
+from zettcode.sdk.bot_tasks import BotTask, BotTaskStore
 from zettcode.sdk.bots import BotRegistry
 from zettcode.sdk.types import DaemonInfo
 from zettcode.sdk.worktrees import WorktreeManager
@@ -199,7 +200,7 @@ async def test_mode_gated_extension_injects_prompt_and_tools_only_in_bot_mode(tm
     assert len(sub_ctx.state.messages) == 2
     assert sub_ctx.tools == {}
 
-    # Bot mode: injects role + custom_prompt + task queue snapshot and registers all 4 tools.
+    # Bot mode: injects role + custom_prompt + task queue snapshot and registers all 5 tools.
     bot_ctx = _FakeRunContext({SESSION_MODE_KEY: MODE_BOT, BOT_ID_KEY: bot.bot_id})
     await ext.on_state(bot_ctx)  # type: ignore[arg-type]
     await ext.on_tool(bot_ctx)  # type: ignore[arg-type]
@@ -213,6 +214,7 @@ async def test_mode_gated_extension_injects_prompt_and_tools_only_in_bot_mode(tm
         BOT_LIST_TASKS_TOOL,
         BOT_GET_TASK_TOOL,
         BOT_CANCEL_TASK_TOOL,
+        BOT_REVIEW_TASK_TOOL,
     }
 
     # Exercise the registered tools end-to-end.
@@ -292,7 +294,8 @@ async def test_bot_tasks_panel_renders_opens_details_and_cancels(tmp_path: Path,
     detail_text = detail_h.text()
     assert "Build release wheel" in detail_text
     assert "bot/rel/t1" in detail_text
-    assert "1 Overview" in detail_text and "2 Worker" in detail_text and "3 Log" in detail_text
+    assert "1 Overview" in detail_text and "2 Log" in detail_text
+    assert "Worker" not in detail_text and "3 Log" not in detail_text
     detail_h.press("escape")
     assert len(closed) == 1
 
@@ -306,17 +309,16 @@ async def test_bot_tasks_panel_renders_opens_details_and_cancels(tmp_path: Path,
     h.press("right")
     assert widget._selected_task_id == "t1"
 
-    # Pressing 'm' opens Worker Messages tab directly; 'o' opens Daemon Log tab directly.
+    # Removed Worker Messages shortcuts: 'm' and 'w' no longer open a detail modal; 'o' opens Daemon Log directly.
     h.write("m")
+    h.write("w")
+    assert len(modals) == 1
+    h.write("o")
     assert len(modals) == 2
     assert isinstance(modals[1], BotTaskDetailWidget)
-    assert modals[1].active_tab == "messages"
-    h.write("o")
-    assert len(modals) == 3
-    assert isinstance(modals[2], BotTaskDetailWidget)
-    assert modals[2].active_tab == "log"
+    assert modals[1].active_tab == "log"
 
-    # BotTaskDetailWidget renders live worker conversation messages (assistant + tool calls + tool results) & tabs.
+    # BotTaskDetailWidget keeps Overview + Daemon Log only (no Worker Messages tab) while retaining transcript loading.
     from zettcode.sdk.bot_runner import WorkerMessage, WorkerTranscript
 
     sample_transcript = WorkerTranscript(
@@ -332,28 +334,84 @@ async def test_bot_tasks_panel_renders_opens_details_and_cancels(tmp_path: Path,
     inspected = BotTaskDetailWidget(
         coordinator.get_task("rel", "t1"),
         on_close=lambda: closed.append(True),
-        initial_tab="messages",
         transcript_loader=lambda _t: sample_transcript,
     )
+    assert inspected._load_task is None
+    ins_h = Harness(inspected, width=72, height=20)
+    overview_frame = ins_h.text()
+    assert "1 Overview" in overview_frame and "2 Log" in overview_frame
+    assert "Worker" not in overview_frame and "3 Log" not in overview_frame
+    assert "Running build now." not in overview_frame
+    ins_h.write("m")
+    ins_h.write("w")
+    assert inspected.active_tab == "overview"
+    assert "Running build now." not in ins_h.text()
+    ins_h.write("o")
+    assert inspected.active_tab == "log"
     assert inspected._load_task is not None
     await asyncio.wait_for(inspected._load_task, 5.0)
-    ins_h = Harness(inspected, width=72, height=20)
-    msg_frame = ins_h.text()
-    assert "2 Worker (3)" in msg_frame
-    assert "Running build now." in msg_frame
-    assert "bash(command=uv build)" in msg_frame
-    assert "Built zettcode-0.6.0.whl" in msg_frame
-    ins_h.press("tab")
-    assert inspected.active_tab == "log"
-    assert "worker started" in ins_h.text()
+    log_frame = ins_h.text()
+    assert "worker started" in log_frame
+    assert "Running build now." not in log_frame
+    assert "Build release wheel" not in log_frame
     ins_h.press("1")
     assert inspected.active_tab == "overview"
+    ins_h.press("2")
+    assert inspected.active_tab == "log"
+    ins_h.write("m")
+    assert inspected.active_tab == "log"
+    ins_h.write("w")
+    assert inspected.active_tab == "log"
 
     # Pressing 'c' cancels running t1 (background task); unmounting mid-cancel must NOT abort mark_cancelled!
     h.press("c")
     panel.on_unmount(widget)
     assert await _eventually(lambda: coordinator.get_task("rel", "t1").status == "cancelled")
     assert "daemon-1" in stopped
+
+
+def test_bot_task_detail_overview_shows_review_status_and_note():
+    def frame(task: BotTask) -> str:
+        widget = BotTaskDetailWidget(task, on_close=lambda: None)
+        return Harness(widget, width=76, height=20).text()
+
+    pending = frame(BotTask(task_id="t1", bot_id="b", title="Review me", prompt="Do the work", status="completed"))
+    assert "Review: pending" in pending
+
+    accepted = frame(
+        BotTask(
+            task_id="t1",
+            bot_id="b",
+            title="Review me",
+            prompt="Do the work",
+            status="completed",
+            review_status="accepted",
+            review_note="Diff and tests look good",
+        )
+    )
+    assert "Review: accepted" in accepted
+    assert "Review Note" in accepted
+    assert "Diff and tests look good" in accepted
+
+    needs_changes = frame(
+        BotTask(
+            task_id="t1",
+            bot_id="b",
+            title="Review me",
+            prompt="Do the work",
+            status="completed",
+            review_status="needs_changes",
+            review_note="Add a regression test\nRerun the focused suite",
+        )
+    )
+    assert "Review: needs_changes" in needs_changes
+    assert "Review Note" in needs_changes
+    assert "Add a regression test" in needs_changes
+    assert "Rerun the focused suite" in needs_changes
+
+    running = frame(BotTask(task_id="t1", bot_id="b", title="Review me", prompt="Do the work", status="running"))
+    assert "Review:" not in running
+    assert "Review Note" not in running
 
 
 def test_bot_editor_page_validation_cycling_and_submit(tmp_path: Path):
@@ -617,11 +675,13 @@ async def test_bot_tasks_panel_shortcuts_colors_and_sidebar_delete_edit(tmp_path
     assert "safe" in unfocused_frame
     assert "focus" in unfocused_frame and "hide" in unfocused_frame
     assert "view" in unfocused_frame and "cancel" in unfocused_frame
+    assert "msg" not in unfocused_frame
 
     h.focus(widget)
     focused_frame = h.text()
     assert "↑↓ nav" in focused_frame and "Enter view" in focused_frame and "c cancel" in focused_frame
     assert "r sync" in focused_frame and "e edit" in focused_frame and "Esc back" in focused_frame
+    assert "msg" not in focused_frame
 
     # Pressing 'e' inside the Bot Tasks panel triggers on_edit_bot.
     h.press("e")
@@ -1054,16 +1114,23 @@ async def test_round9_detail_async_custom_store_and_cancel_worktree_warning(tmp_
     panel = BotTasksPanel(coordinator_provider=lambda: coord)
     widget = panel.build(ctx)
     assert isinstance(widget, BotTasksWidget)
-    widget._open_details(task, initial_tab="messages")
+    widget._open_details(task, initial_tab="log")
     assert len(opened_modals) == 1
     detail = opened_modals[0]
     assert isinstance(detail, BotTaskDetailWidget)
-    # Async load completes in background thread and populates Worker Messages from custom store.
+    # Async load completes in background thread and reads the custom store transcript/log.
     assert detail._load_task is not None
     await asyncio.wait_for(detail._load_task, 5.0)
+    loaded_transcript = detail._transcript
+    assert loaded_transcript is not None
+    assert [message.text for message in loaded_transcript.messages] == [
+        "Inspect custom store",
+        "Loaded cleanly off-thread",
+    ]
     rendered = Harness(detail, width=80, height=20).text()
-    assert "Inspect custom store" in rendered
-    assert "Loaded cleanly off-thread" in rendered
+    assert "2 Log" in rendered
+    assert "Inspect custom store" not in rendered
+    assert "Loaded cleanly off-thread" not in rendered
 
     # `_schedule_cancel` catching `TaskCancelWorktreeError` notifies cancellation succeeded with a worktree warning.
     async def raise_wt_warn(*_a: object, **_kw: object) -> object:
@@ -1090,7 +1157,7 @@ async def test_round9_detail_async_custom_store_and_cancel_worktree_warning(tmp_
     err_detail = BotTaskDetailWidget(
         task,
         on_close=lambda: None,
-        initial_tab="messages",
+        initial_tab="log",
         transcript_loader=failing_loader,  # type: ignore[arg-type]
     )
     assert err_detail._load_task is not None

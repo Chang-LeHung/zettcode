@@ -333,6 +333,7 @@ async def spawn_daemon(
     parent_session_id: str | None = None,
     harness: str | None = None,
     collaboration_mode: Literal["default", "plan"] | None = None,
+    result_file: str | Path | None = None,
     _inherited_permission: str | None = None,
 ) -> DaemonInfo:
     """Start a background agent and return it once it can be messaged.
@@ -358,6 +359,7 @@ async def spawn_daemon(
         plugin_state: Explicit JSON inheritance, keyed by ``Plugin.name``. ``Client.spawn_daemon`` snapshots its
             active plugins for this; this module-level helper has no active client to inherit from. A remembered
             daemon resume preserves its saved state and refuses a conflicting nonempty snapshot.
+        result_file: Where a direct turn's outcome is written, once per launch, as JSON. ``None`` writes no file.
 
     Raises:
         ConfigurationError: The permission is not one of :data:`PERMISSIONS`, the workspace is not a directory, or
@@ -385,6 +387,8 @@ async def spawn_daemon(
         extra: dict[str, Any] = {}
         if parent_session_id is not None:
             extra["parent_session_id"] = parent_session_id
+        if result_file is not None:
+            extra["result_file"] = str(result_file)
         return Daemons().start(
             folder,
             model=model,

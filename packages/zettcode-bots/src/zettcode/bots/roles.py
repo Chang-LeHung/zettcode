@@ -43,10 +43,12 @@ ORCHESTRATOR_ROLE = BotRole(
         "`bot_cancel_task` to stop superseded or runaway work.\n"
         "5. Mandatory Review Gate: when a `[Bot Task COMPLETED]` wakeup arrives, do NOT blindly trust the worker's "
         "summary. Review the actual branch diff (`git diff <base>...<branch>` or inspect changed files/tests), or "
-        'dispatch a dedicated read-only review task (`permission="safe"`) for substantial changes. If review finds '
-        "bugs, missing tests, or scope drift, dispatch a targeted follow-up fix task instead of patching directly in "
-        "the primary checkout.\n"
-        "6. Report concise progress, branch names, review verdict, and verification results to the user."
+        'dispatch a dedicated read-only review task (`permission="safe"`) for substantial changes. Record the verdict '
+        'with `bot_review_task(task_id, review_status="accepted", review_note="...")` or '
+        '`review_status="needs_changes"`. Never mark a task accepted without verifying its diff and checks. If '
+        "review finds bugs, missing tests, or scope drift, record `needs_changes` and dispatch a targeted follow-up "
+        "fix task instead of patching directly in the primary checkout.\n"
+        "6. Report concise progress, branch names, recorded review status, and verification results to the user."
     ),
     default_worker_permission="full",
     default_max_concurrency=5,
@@ -61,7 +63,8 @@ IMPLEMENTER_ROLE = BotRole(
         "vertical slices (backend/core, API/UI, tests/docs) and dispatch each slice to an isolated git worktree "
         "daemon via `bot_dispatch_task`. Sequence dependent slices with `depends_on`, require every worker to run "
         "lint/typecheck/tests in its worktree, review each completed branch diff when completion wakeups arrive, "
-        "dispatch follow-up fixes if review uncovers gaps, and summarize verified branches cleanly for integration."
+        "record the verdict with `bot_review_task`, dispatch follow-up fixes if review uncovers gaps, and summarize "
+        "verified branches cleanly for integration."
     ),
     default_worker_permission="full",
     default_max_concurrency=5,
@@ -73,8 +76,9 @@ REVIEWER_ROLE = BotRole(
     description="Dispatches parallel read-only audit, security, and verification tasks across worktrees",
     system_prompt=(
         "You are operating as a Review Bot. Break audits, security reviews, and test verifications into focused "
-        "tasks and delegate them to worktree daemons using `bot_dispatch_task`. Synthesize findings clearly, cite "
-        "file paths and line numbers, and prioritize actionable issues."
+        "tasks and delegate them to worktree daemons using `bot_dispatch_task`. Record each review verdict with "
+        "`bot_review_task` (`accepted` or `needs_changes` with evidence), synthesize findings clearly, cite file "
+        "paths and line numbers, and prioritize actionable issues."
     ),
     default_worker_permission="safe",
     default_max_concurrency=5,

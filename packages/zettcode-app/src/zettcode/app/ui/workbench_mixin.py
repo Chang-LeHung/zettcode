@@ -19,6 +19,7 @@ from zettcode.plugin_api.right_panel import RightPanelContext, RightPanelProvide
 from zettcode.plugin_api.state import Activity, TurnContext
 from zettcode.presenters.text import terminal_safe
 from zettcode.prompt import PromptPart, carries_image, mention_parts
+from zettcode.sdk.bot_runner import BOT_WAKEUP_SENDER_ID
 from zettcode.sdk.events import ApprovalRequested, QuestionAsked
 from zettcode.sdk.types import Usage
 from zettcode.session_mode import MODE_GENERAL
@@ -213,6 +214,7 @@ class WorkbenchMixin(ShellState):
     _on_bot_session_bound_callback: Callable[[str, str], None] | None
     _on_session_deleted_callback: Callable[[str, Path], None] | None
     _relay_interceptors: list[Callable[[str, str], bool]]
+    _messaging_live_listeners: list[Callable[[], None]]
     _workbench_cleanups: list[Callable[[], None]]
     _workbench_async_cleanups: list[Callable[[], Any]]
     _workbench_startup_callbacks: list[Callable[[], None]]
@@ -265,6 +267,7 @@ class WorkbenchMixin(ShellState):
         self._on_bot_session_bound_callback = None
         self._on_session_deleted_callback = None
         self._relay_interceptors = []
+        self._messaging_live_listeners = []
         self._workbench_cleanups = []
         self._workbench_async_cleanups = []
         self._workbench_startup_callbacks = []
@@ -948,6 +951,26 @@ class WorkbenchMixin(ShellState):
     def _right_panel_notify(self, message: str) -> None:
         self.flash(message, level="info")
 
+    def _right_panel_open_session(self, session_id: str) -> bool:
+        """Switch to a session a right-panel plugin asked for, closing its overlays only when the switch starts.
+
+        Returns whether the switch was accepted; a request in flight or an update installing on disk refuses it
+        and says why, leaving the panel's detail overlay open.
+        """
+        if self._updating:
+            self.flash("Cannot switch sessions while an update is in progress", level="info")
+            return False
+        if self._busy:
+            self.flash("Cannot switch sessions while a request is running", level="info")
+            return False
+        while self._right_panel_modals:
+            remaining = len(self._right_panel_modals)
+            self._close_right_panel_modal()
+            if len(self._right_panel_modals) == remaining:
+                break
+        self.select_session(session_id)
+        return True
+
     def _right_panel_request_refresh(self) -> None:
         if self._workbench_stopped:
             return
@@ -998,6 +1021,7 @@ class WorkbenchMixin(ShellState):
             notify=self._right_panel_notify,
             request_refresh=self._right_panel_request_refresh,
             close_modal=self._close_right_panel_modal,
+            open_session=self._right_panel_open_session,
         )
 
     def _match_right_panel(self, context: RightPanelContext) -> RightPanelProvider | None:
@@ -1235,6 +1259,53 @@ class WorkbenchMixin(ShellState):
             ):
                 return True
         return False
+
+    def bot_session_client(self, bot_id: str) -> Any | None:
+        """Return the client of the Bot's conversation when this shell holds it as its own primary session.
+
+        A Bot conversation loaded as a secondary session runs in its workspace's server process, which hosts it
+        with its own coordinator; only the primary one is this shell's to dispatch from and to wake up.
+        """
+        if getattr(self, "_foreground_choice", None) is not None:
+            # The visible conversation is an external foreground session; the native Bot session is not on screen
+            # or registered with the broker, so it is not this shell's to host right now.
+            return None
+        from zettcode.session_mode import MODE_BOT
+
+        session = self.client.session
+        if getattr(session, "mode", None) != MODE_BOT or getattr(session, "bot_id", None) != bot_id:
+            return None
+        if getattr(session, "locked", False):
+            return None
+        if not getattr(self, "_messaging_live", False):
+            # Without a line to the broker this shell can neither dispatch nor receive a worker's reply, so its
+            # Bot tasks wait for a host instead of being launched into a send that must fail.
+            return None
+        messenger = getattr(self, "messenger", None)
+        if messenger is None or not getattr(messenger, "connected", False):
+            return None
+        registered = getattr(getattr(messenger, "client", None), "session", None)
+        if registered is None or getattr(registered, "session_id", None) != getattr(session, "id", None):
+            return None
+        return self.client
+
+    def deliver_bot_wakeup(self, bot_id: str, text: str) -> bool:
+        """Hand a Bot task wakeup to the primary Bot conversation as a relayed message; ``False`` when it is not ours."""
+        from zettcode.messaging.relayed import Relayed
+        from zettcode.modes import MODE_FOLLOWUP
+        from zettcode.wire import VIA_AGENT
+
+        if self.bot_session_client(bot_id) is None:
+            return False
+        relayed = Relayed(
+            sender_id=BOT_WAKEUP_SENDER_ID,
+            sender="Bot Tasks",
+            text=text,
+            via=VIA_AGENT,
+            hops=1,
+            mode=MODE_FOLLOWUP,
+        )
+        return bool(self._relay_received(relayed).accepted)
 
     async def leave_deleted_bot_session(
         self,
@@ -1527,6 +1598,16 @@ class WorkbenchMixin(ShellState):
         def _remove() -> None:
             with contextlib.suppress(ValueError):
                 self._relay_interceptors.remove(callback)
+
+        return _remove
+
+    def add_messaging_live_listener(self, callback: Callable[[], None]) -> Callable[[], None]:
+        """Register a callback run when this shell's broker connection comes up (and again after a reconnect)."""
+        self._messaging_live_listeners.append(callback)
+
+        def _remove() -> None:
+            with contextlib.suppress(ValueError):
+                self._messaging_live_listeners.remove(callback)
 
         return _remove
 

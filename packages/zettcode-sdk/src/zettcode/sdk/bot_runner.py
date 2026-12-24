@@ -1,31 +1,29 @@
-"""Worktree daemon orchestrator and broker completion wakeup coordinator for Bots.
+"""Worktree daemon orchestrator and completion wakeup coordinator for Bots.
 
 Connects :class:`~zettcode.sdk.bots.BotRegistry`, :class:`~zettcode.sdk.bot_tasks.BotTaskStore`,
 :class:`~zettcode.sdk.worktrees.WorktreeManager`, and worktree daemons (:mod:`zettcode.sdk.daemons`).
 
-When running against the local session broker, :class:`BotCoordinator` registers a dedicated external broker session
-so it can dispatch prompts with ``raw=True`` (which the broker promotes to ``direct=True`` for worktree daemons).
-Each finished worktree daemon then replies directly back to the coordinator via ``send_back()``, avoiding duplicate
-raw turns in the Bot's conversation. The coordinator updates the persistent task ledger, stops the finished daemon,
-schedules queued/dependent tasks up to ``bot.max_concurrency``, and delivers a single structured ``via="agent"``
-completion wakeup to the Bot's orchestrator session.
+:class:`BotCoordinator` dispatches a task through the Bot session's own client (or a host-supplied dispatcher), and
+each finished worktree daemon replies directly back to that session. The worker also writes its outcome to a
+per-launch result file, so a returning Bot can reconcile a finished worker from the persistent ledger. The coordinator
+updates the ledger, stops the finished daemon, schedules queued/dependent tasks up to ``bot.max_concurrency`` while the
+Bot session is hosted by this process, and delivers a structured ``via="agent"`` completion wakeup to the Bot.
 """
 
 from __future__ import annotations
 
 import asyncio
 import contextlib
-import hashlib
+import json
 import logging
-import os
+import re
 import threading
 import time
-import uuid
 from collections.abc import AsyncIterator, Awaitable, Callable, Iterator, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
 
 from zettcode.filelock import SingletonLock
 from zettcode.session_mode import normalize_bot_id
@@ -36,7 +34,11 @@ from .errors import BotNotFoundError, BotTaskNotFoundError, ConfigurationError, 
 from .types import DaemonInfo, IncomingMessage
 from .worktrees import WorktreeInfo, WorktreeManager
 
+if TYPE_CHECKING:
+    from .client import Client
+
 __all__ = [
+    "BOT_WAKEUP_SENDER_ID",
     "BotCoordinator",
     "TaskCancelWorktreeError",
     "WorkerMessage",
@@ -52,12 +54,16 @@ __all__ = [
 
 logger = logging.getLogger("zettcode.sdk.bots")
 
+#: Who a completion wakeup is delivered as when a host hands it to the Bot conversation. It is not a session id, so
+#: no worker-reply interception mistakes a wakeup for a worktree daemon.
+BOT_WAKEUP_SENDER_ID = "bot-tasks"
+
 SpawnWorker = Callable[..., Awaitable[DaemonInfo]]
 StopWorker = Callable[..., Awaitable[str]]
 DispatchPrompt = Callable[[str, str | None, str], Awaitable[None]]
 NotifyBot = Callable[[BotRecord, str], Awaitable[None]]
 ListWorkers = Callable[[], list[DaemonInfo]]
-CheckCoordinatorLive = Callable[[str], Awaitable[bool | None]]
+BotClient = Callable[[BotRecord], "Client | None"]
 
 _DEFAULT_LOCK = threading.Lock()
 _DEFAULT_COORDINATOR: BotCoordinator | None = None
@@ -139,7 +145,7 @@ def format_completion_wakeup(
     counts: BotTaskCounts | None = None,
     git_summary: str = "",
 ) -> str:
-    """Build the structured broker wakeup delivered to the Bot session when a task finishes."""
+    """Build the structured completion wakeup delivered to the Bot session when a task finishes."""
     header = f"[Bot Task {task.status.upper()}] {task.task_id}: {task.title}"
     lines = [header]
     if task.branch:
@@ -177,6 +183,7 @@ async def _default_spawn_worker(
     model: str | None = None,
     effort: str | None = None,
     parent_session_id: str | None = None,
+    result_file: str | None = None,
 ) -> DaemonInfo:
     from .daemons import spawn_daemon
 
@@ -188,6 +195,7 @@ async def _default_spawn_worker(
         model=model,
         effort=effort,
         parent_session_id=parent_session_id,
+        result_file=result_file,
     )
 
 
@@ -361,8 +369,7 @@ class BotCoordinator:
         list_workers: ListWorkers | None = None,
         dispatch_prompt: DispatchPrompt | None = None,
         notify_bot: NotifyBot | None = None,
-        check_coordinator_live: CheckCoordinatorLive | None = None,
-        broker_directory: Path | None = None,
+        bot_client: BotClient | None = None,
         store_root: Path | None = None,
         on_change: Callable[[str], None] | None = None,
     ) -> None:
@@ -374,14 +381,11 @@ class BotCoordinator:
         self._list_workers = list_workers or _default_list_workers
         self._custom_dispatch = dispatch_prompt
         self._custom_notify = notify_bot
-        self._custom_check_coordinator_live = check_coordinator_live
-        self._broker_directory = broker_directory
+        self._bot_client = bot_client
         self._store_root = store_root
-        self._broker_client: Any | None = None
-        self._broker_session_id: str | None = None
-        self._broker_lock: asyncio.Lock | None = None
-        self._broker_tasks: set[asyncio.Task[object]] = set()
         self._bg_cancel_tasks: set[asyncio.Task[object]] = set()
+        #: Per-Bot lock around wakeup persistence and delivery, separate from the ledger lock callers may hold.
+        self._wakeup_locks: dict[str, asyncio.Lock] = {}
         self._main_loop: asyncio.AbstractEventLoop | None = self._running_loop_or_none()
         self._listeners: list[tuple[Callable[[str], None], asyncio.AbstractEventLoop | None, int]] = []
         if on_change is not None:
@@ -397,9 +401,32 @@ class BotCoordinator:
         """Return the configured custom session store root, or ``None`` for the default store."""
         return self._store_root
 
-    def _stable_broker_session_id(self) -> str:
-        digest = hashlib.sha256(str(self.registry.path.expanduser().resolve()).encode("utf-8")).hexdigest()[:12]
-        return f"bot-coordinator-{digest}"
+    def bind_host(self, *, bot_client: BotClient | None = None, notify_bot: NotifyBot | None = None) -> None:
+        """Replace this host's Bot client and notifier; omitted values clear them."""
+        self._bot_client = bot_client
+        self._custom_notify = notify_bot
+
+    def _hosting_client(self, bot: BotRecord) -> Client | None:
+        """Return the Bot's client when this host dispatches through it, else ``None``."""
+        if self._custom_dispatch is not None or self._bot_client is None:
+            return None
+        try:
+            client = self._bot_client(bot)
+        except Exception as error:  # noqa: BLE001 - a stale or closed client is not a host
+            logger.warning(
+                "bot_coordinator.bot_client_failed",
+                extra={"bot_id": bot.bot_id, "reason": str(error)},
+            )
+            return None
+        if client is None or client.session.id != bot.session_id:
+            return None
+        return client
+
+    def hosted(self, bot: BotRecord) -> bool:
+        """Return whether this process hosts ``bot``: a custom dispatcher, or its own live Bot client."""
+        if self._custom_dispatch is not None:
+            return True
+        return self._hosting_client(bot) is not None
 
     def _remember_loop(self) -> None:
         loop = self._running_loop_or_none()
@@ -475,142 +502,71 @@ class BotCoordinator:
         tracked = self._active_daemons
         return tracked is not None and sender_session_id in tracked
 
-    async def _ensure_broker_client(self) -> Any:
-        """Lazily connect a registered external broker session so ``raw=True`` dispatch and replies work."""
-        from zettcode.broker.client import BrokerClient
-        from zettcode.broker.files import broker_dir
-        from zettcode.broker.finder import spawn_broker
-        from zettcode.broker.models import Incoming, Receipt, SessionInfo
-        from zettcode.broker.protocol import KIND_EXTERNAL
+    def prime_worker_cache(self) -> int:
+        """Load the ledger's running workers into memory and return how many are now tracked.
 
-        if self._broker_lock is None:
-            self._broker_lock = asyncio.Lock()
-        async with self._broker_lock:
-            if self._broker_client is not None and self._broker_client.connected:
-                return self._broker_client
-            if self._broker_client is not None:
-                with contextlib.suppress(Exception):
-                    await self._broker_client.close()
-                self._broker_client = None
+        A host calls this before it starts accepting mail, so a reply from a worker this process did not launch
+        (one that was already running before a restart) is recognised as a worker reply instead of being held as
+        an ordinary message for the Bot to answer.
+        """
+        with self._active_daemons_lock:
+            self._active_daemons = self.tasks.list_running_daemons()
+            self._active_daemons_mtime_ns = self._tasks_dir_mtime_ns()
+            return len(self._active_daemons)
 
-            def _on_incoming(incoming: Incoming) -> Receipt:
-                sender_id = incoming.sender.session_id
-                if not sender_id:
-                    return Receipt(False, "missing sender id")
-                try:
-                    loop = asyncio.get_running_loop()
-                except RuntimeError:
-                    return Receipt(False, "coordinator event loop is not running")
-                task = loop.create_task(self._handle_broker_reply(sender_id, incoming.text))
-                self._broker_tasks.add(task)
-                task.add_done_callback(self._broker_tasks.discard)
-                return Receipt(True, disposition="received")
-
-            # Prefer a deterministic per-registry reply identity so a restarted coordinator reclaims the same
-            # broker session and receives in-flight worker ``send_back()`` replies; fall back to a unique id if
-            # another live coordinator process already holds the primary name.
-            candidate_ids = (
-                self._stable_broker_session_id(),
-                f"bot-coordinator-{os.getpid()}-{uuid.uuid4().hex[:6]}",
-            )
-            last_error = "Coordinator failed to register with session broker"
-            for candidate_id in candidate_ids:
-                client = BrokerClient(
-                    on_message=_on_incoming,
-                    directory=self._broker_directory or broker_dir(),
-                    spawner=spawn_broker if self._broker_directory is None else None,
-                )
-                client.set_session(
-                    SessionInfo(
-                        session_id=candidate_id,
-                        title="Bot Coordinator",
-                        workspace="",
-                        status="idle",
-                        kind=KIND_EXTERNAL,
-                        direct=False,
-                    )
-                )
-                await client.start()
-                if not await client.wait_connected(5.0):
-                    reason = client.last_error or "No session broker answered"
-                    await client.close()
-                    raise SendError("offline", reason)
-                if await client.wait_registered(5.0):
-                    self._broker_client = client
-                    self._broker_session_id = candidate_id
-                    return client
-                last_error = client.conflict or last_error
-                await client.close()
-            raise SendError("offline", last_error)
-
-    async def _handle_broker_reply(self, sender_session_id: str, text: str) -> None:
-        try:
-            await self.handle_worker_message(sender_session_id, text)
-        except Exception as error:  # noqa: BLE001 - isolate background reply errors
-            logger.warning(
-                "bot_coordinator.broker_reply_failed",
-                extra={"sender_id": sender_session_id, "reason": str(error)},
-            )
-
-    async def _dispatch_prompt(self, daemon_session_id: str, bot_session_id: str | None, prompt: str) -> None:
+    async def _dispatch_prompt(
+        self,
+        daemon_session_id: str,
+        bot_session_id: str | None,
+        prompt: str,
+        *,
+        bot: BotRecord | None = None,
+    ) -> None:
         if self._custom_dispatch is not None:
             await self._custom_dispatch(daemon_session_id, bot_session_id, prompt)
             return
-        from zettcode.broker.models import SendError as BrokerSendError
-        from zettcode.broker.protocol import VIA_EXTERNAL
         from zettcode.modes import MODE_FOLLOWUP
 
-        broker = await self._ensure_broker_client()
-        try:
-            delivered = await broker.send(
-                daemon_session_id,
-                prompt,
-                via=VIA_EXTERNAL,
-                raw=True,
-                mode=MODE_FOLLOWUP,
-                exact=True,
-            )
-        except BrokerSendError as error:
-            raise SendError(error.reason, str(error)) from error
+        client = self._hosting_client(bot) if bot is not None else None
+        if client is None:
+            raise SendError("offline", f"Bot session {bot_session_id!r} is not hosted in this process")
+        delivered = await client.send(daemon_session_id, prompt, direct=True, mode=MODE_FOLLOWUP)
         if not delivered.direct:
             raise SendError(
                 "rejected",
                 f"Worker daemon {daemon_session_id} did not accept direct prompt dispatch",
             )
 
-    async def _notify_bot(self, bot: BotRecord, text: str) -> None:
-        if self._custom_notify is not None:
-            await self._custom_notify(bot, text)
-            return
-        if not bot.session_id:
-            await asyncio.to_thread(self._buffer_wakeup, bot.bot_id, text)
-            return
-        from zettcode.broker.protocol import VIA_AGENT
-        from zettcode.modes import MODE_FOLLOWUP
+    def _wakeup_lock_for(self, bot_id: str) -> asyncio.Lock:
+        """Return the lock that serializes one Bot's wakeup persistence and delivery.
 
+        Delivery runs while a caller may already hold the Bot's ledger lock, so it cannot wait for that one; this
+        lock is what keeps a completion and a host's resume from handing the same wakeup over twice.
+        """
+        key = normalize_bot_id(bot_id) or bot_id.strip()
+        lock = self._wakeup_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._wakeup_locks[key] = lock
+        return lock
+
+    async def _deliver_wakeup(self, bot: BotRecord, text: str) -> bool:
+        """Hand one wakeup to this host's notifier; ``False`` when there is none or it could not take it."""
+        if self._custom_notify is None:
+            return False
         try:
-            broker = await self._ensure_broker_client()
-            await broker.send(
-                bot.session_id,
-                text,
-                via=VIA_AGENT,
-                mode=MODE_FOLLOWUP,
-                exact=True,
-            )
-        except Exception as error:  # noqa: BLE001 - buffer undelivered wakeups when Bot session is offline/locked
+            await self._custom_notify(bot, text)
+            return True
+        except Exception as error:  # noqa: BLE001 - the wakeup stays persisted for the next attempt
             logger.warning(
-                "bot_coordinator.wakeup_buffered",
+                "bot_coordinator.wakeup_not_delivered",
                 extra={"bot_id": bot.bot_id, "session_id": bot.session_id, "reason": str(error)},
             )
-            await asyncio.to_thread(self._buffer_wakeup, bot.bot_id, text)
+            return False
 
     def _buffer_wakeup(self, bot_id: str, text: str) -> None:
+        """Keep a wakeup the ledger could not take in memory, so this process can still replay it."""
         norm_id = normalize_bot_id(bot_id) or bot_id.strip()
-        try:
-            self.tasks.add_pending_wakeup(norm_id, text)
-            return
-        except OSError:
-            pass
         buf = self._pending_wakeups.setdefault(norm_id, [])
         buf.append(text)
         if len(buf) > 20:
@@ -624,69 +580,46 @@ class BotCoordinator:
         return [*persisted, *mem]
 
     async def deliver_pending_wakeups(self, bot_id: str) -> int:
-        """Attempt to deliver buffered completion wakeups once ``bot_id``'s session is live.
+        """Deliver buffered completion wakeups through this host's notifier and return how many it took.
 
-        Persisted wakeups stay on disk until each individual send succeeds and is acknowledged, so a
-        crash mid-delivery never drops undelivered completion notifications.
+        The whole pass runs under the Bot's wakeup lock, so a completion being notified and a host resuming the
+        same Bot never hand the same wakeup over twice. Persisted wakeups stay on disk until each individual send
+        succeeds and is acknowledged, so a crash mid-delivery never drops one; with no notifier nothing is sent and
+        every wakeup remains where it is.
         """
         self._remember_loop()
         norm_id = normalize_bot_id(bot_id) or bot_id.strip()
-        persisted = await asyncio.to_thread(self.tasks.peek_pending_wakeups, norm_id)
-        mem = self._pending_wakeups.pop(norm_id, None) or []
-        queued: list[tuple[bool, str]] = [*((True, text) for text in persisted), *((False, text) for text in mem)]
-        if not queued:
-            return 0
-        try:
-            bot = await asyncio.to_thread(self.registry.get, norm_id)
-        except BotNotFoundError:
-            return 0
-        delivered = 0
-        for idx, (is_persisted, text) in enumerate(queued):
-            sent = False
-            if self._custom_notify is not None:
-                try:
-                    await self._custom_notify(bot, text)
-                    sent = True
-                except Exception as error:  # noqa: BLE001
-                    logger.warning(
-                        "bot_coordinator.wakeup_retry_failed",
-                        extra={"bot_id": norm_id, "reason": str(error)},
-                    )
-            else:
-                if bot.session_id:
-                    from zettcode.broker.protocol import VIA_AGENT
-                    from zettcode.modes import MODE_FOLLOWUP
-
-                    try:
-                        broker = await self._ensure_broker_client()
-                        await broker.send(
-                            bot.session_id,
-                            text,
-                            via=VIA_AGENT,
-                            mode=MODE_FOLLOWUP,
-                            exact=True,
-                        )
-                        sent = True
-                    except Exception as error:  # noqa: BLE001
-                        logger.warning(
-                            "bot_coordinator.wakeup_retry_failed",
-                            extra={"bot_id": norm_id, "session_id": bot.session_id, "reason": str(error)},
-                        )
-            if sent:
-                delivered += 1
-                if is_persisted:
-                    await asyncio.to_thread(self.tasks.ack_pending_wakeup, norm_id, text)
-                continue
-            # Preserve any undelivered in-memory items; persisted items remain safely on disk.
-            remaining_mem = [item for persisted_flag, item in queued[idx:] if not persisted_flag]
-            if remaining_mem:
-                buf = self._pending_wakeups.setdefault(norm_id, [])
-                self._pending_wakeups[norm_id] = [*remaining_mem, *buf][-20:]
-            break
-        return delivered
+        async with self._wakeup_lock_for(norm_id):
+            if self._custom_notify is None:
+                return 0
+            try:
+                bot = await asyncio.to_thread(self.registry.get, norm_id)
+            except BotNotFoundError:
+                return 0
+            persisted = await asyncio.to_thread(self.tasks.peek_pending_wakeups, norm_id)
+            mem = self._pending_wakeups.pop(norm_id, None) or []
+            queued: list[tuple[bool, str]] = [*((True, text) for text in persisted), *((False, text) for text in mem)]
+            delivered = 0
+            for idx, (is_persisted, text) in enumerate(queued):
+                if await self._deliver_wakeup(bot, text):
+                    delivered += 1
+                    if is_persisted:
+                        await self._ack_wakeup(norm_id, text)
+                    # The task this announces is announced: its result file must not make a later reconcile
+                    # replay it.
+                    await asyncio.to_thread(self._unlink_result_for_wakeup, norm_id, text)
+                    continue
+                # Stop at the first refusal so wakeups keep their order: persisted ones stay on disk, in-memory
+                # ones go back for this process to retry.
+                remaining_mem = [item for persisted_flag, item in queued[idx:] if not persisted_flag]
+                if remaining_mem:
+                    buf = self._pending_wakeups.setdefault(norm_id, [])
+                    self._pending_wakeups[norm_id] = [*remaining_mem, *buf][-20:]
+                break
+            return delivered
 
     async def aclose(self) -> None:
-        """Disconnect the coordinator's broker session and await pending cancel/reply handlers."""
+        """Await pending cancel finalizers."""
         cancel_tasks = [task for task in self._bg_cancel_tasks if not task.done()]
         if cancel_tasks:
             try:
@@ -697,17 +630,6 @@ class BotCoordinator:
                         task.cancel()
                 await asyncio.gather(*cancel_tasks, return_exceptions=True)
         self._bg_cancel_tasks.clear()
-        pending = list(self._broker_tasks)
-        for task in pending:
-            task.cancel()
-        if pending:
-            await asyncio.gather(*pending, return_exceptions=True)
-        self._broker_tasks.clear()
-        client, self._broker_client = self._broker_client, None
-        self._broker_session_id = None
-        if client is not None:
-            with contextlib.suppress(Exception):
-                await client.close()
 
     def subscribe(self, listener: Callable[[str], None]) -> Callable[[], None]:
         """Register a callback invoked with ``bot_id`` whenever Bot or task state changes."""
@@ -778,30 +700,132 @@ class BotCoordinator:
         self._emit_change(record.bot_id)
         return record
 
-    async def _is_coordinator_live(self, coord_session_id: str) -> bool | None:
-        """Check whether ``coord_session_id`` is currently connected on the session broker.
+    def _unlink_result_file(self, result_path: str | None) -> None:
+        """Delete a task's persisted result file best-effort, refusing paths outside ``results_dir``."""
+        if not result_path:
+            return
+        path = Path(result_path)
+        try:
+            path.resolve().relative_to(self.tasks.results_dir)
+        except (OSError, ValueError):
+            return
+        with contextlib.suppress(OSError):
+            path.unlink()
 
-        Returns ``True`` if live, ``False`` if confirmed absent from the broker roster, or ``None`` when the broker
-        roster cannot be queried (e.g. offline or mocked dispatch), so healthy workers are never killed on uncertainty.
+    async def _flag_stop_pending(self, bot_id: str, task_id: str, daemon_session_id: str) -> None:
+        """Record that a finished task's worker could not be stopped, so reconcile stops it later; never raises."""
+        with contextlib.suppress(Exception):
+            await asyncio.to_thread(
+                self.tasks.flag_worker_stop_pending, bot_id, task_id, daemon_session_id=daemon_session_id
+            )
+
+    async def _ack_wakeup(self, bot_id: str, text: str) -> None:
+        """Forget a delivered wakeup. A ledger that cannot say so leaves it to be delivered again; never raises."""
+        try:
+            await asyncio.to_thread(self.tasks.ack_pending_wakeup, bot_id, text)
+        except Exception as error:  # noqa: BLE001 - a duplicate later is better than a failed completion
+            logger.warning("bot_coordinator.wakeup_ack_failed", extra={"bot_id": bot_id, "reason": str(error)})
+
+    def _wakeup_recorded(self, bot_id: str, task: BotTask) -> bool:
+        """Return whether a wakeup announcing ``task``'s ending is already in the ledger or in memory."""
+        header = f"[Bot Task {task.status.upper()}] {task.task_id}:"
+        try:
+            texts = [*self.tasks.peek_pending_wakeups(bot_id), *self._pending_wakeups.get(bot_id, ())]
+        except (OSError, ValueError):
+            return False
+        return any(text.startswith(header) for text in texts)
+
+    def _unlink_result_for_wakeup(self, bot_id: str, text: str) -> None:
+        """Remove the result file of the finished task a delivered wakeup announces, so it is not replayed."""
+        match = re.match(r"\[Bot Task (?:COMPLETED|FAILED)\] ([^:\s]+):", text)
+        if match is None:
+            return
+        with contextlib.suppress(BotTaskNotFoundError, OSError, ValueError):
+            task = self.tasks.get_task(bot_id, match.group(1))
+            if task.is_terminal:
+                self._unlink_result_file(task.result_path)
+
+    def _read_result_file(self, task: BotTask) -> dict[str, Any] | None:
+        """Return a parsed result file when it is this launch's outcome, else ``None``.
+
+        A file counts only when it names the task's own worker and the session whose direct turn produced it. The
+        worker records only a turn from the session that started it, so a file that names no sender did not come
+        from such a turn; the Bot's session may have moved on since the launch, so it is not compared with that.
         """
-        if self._custom_check_coordinator_live is not None:
-            return await self._custom_check_coordinator_live(coord_session_id)
-        if self._broker_session_id is not None and coord_session_id == self._broker_session_id:
-            return True
-        if self._custom_dispatch is not None:
+        if not task.result_path or not task.daemon_session_id:
             return None
-        client = self._broker_client
-        if client is None or not client.connected:
+        try:
+            raw = json.loads(Path(task.result_path).read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return None
+        if not isinstance(raw, dict):
+            return None
+        status = raw.get("status")
+        text = raw.get("text")
+        daemon_session_id = raw.get("daemon_session_id")
+        if status not in ("completed", "failed") or not isinstance(text, str) or not isinstance(daemon_session_id, str):
+            return None
+        if daemon_session_id != task.daemon_session_id:
+            return None
+        if not isinstance(raw.get("sender_id"), str) or not raw["sender_id"]:
+            return None
+        return raw
+
+    async def _apply_result_file(
+        self,
+        bot: BotRecord,
+        task: BotTask,
+        result: dict[str, Any],
+        live_status: str | None,
+    ) -> BotTask | None:
+        """Apply a worker's persisted result through the CAS writers and stop the worker if still live."""
+        sid = task.daemon_session_id
+        if sid is None:
+            return None
+        text = str(result.get("text") or "")
+        expected_gen = bot.generation or None
+        if result.get("status") == "failed":
+            finished = await asyncio.to_thread(
+                self.tasks.mark_failed,
+                bot.bot_id,
+                task.task_id,
+                error=_extract_summary(text) if text.strip() else "Worktree daemon reported failure",
+                output_excerpt=text,
+                expected_daemon_session_id=sid,
+                expected_bot_generation=expected_gen,
+                require_running=True,
+            )
+        else:
+            finished = await asyncio.to_thread(
+                self.tasks.mark_completed,
+                bot.bot_id,
+                task.task_id,
+                summary=_extract_summary(text),
+                output_excerpt=text,
+                expected_daemon_session_id=sid,
+                expected_bot_generation=expected_gen,
+                require_running=True,
+            )
+        if finished is None:
+            return None
+        self._untrack_daemon(sid)
+        if live_status in ("idle", "starting", "working"):
             try:
-                client = await self._ensure_broker_client()
-            except Exception:  # noqa: BLE001 - broker unavailable; do not kill working workers blindly
-                return None
-        if self._broker_session_id is not None and coord_session_id == self._broker_session_id:
-            return True
-        roster = getattr(client, "roster", None)
-        if roster is None:
-            return None
-        return any(getattr(peer, "session_id", None) == coord_session_id for peer in roster)
+                await self._stop_worker(sid, force=True, keep=False)
+            except SessionNotFoundError:
+                pass
+            except Exception as error:  # noqa: BLE001 - the task is terminal; the mark brings reconcile back
+                logger.warning(
+                    "bot_coordinator.stop_finished_worker_failed",
+                    extra={
+                        "bot_id": bot.bot_id,
+                        "task_id": task.task_id,
+                        "daemon": sid,
+                        "reason": str(error),
+                    },
+                )
+                await self._flag_stop_pending(bot.bot_id, task.task_id, sid)
+        return finished
 
     def _teardown_lock(self, bot_id: str) -> SingletonLock:
         norm = normalize_bot_id(bot_id) or bot_id.strip()
@@ -1009,6 +1033,8 @@ class BotCoordinator:
                 raise ConfigurationError(f"Partial failure deleting Bot '{record.bot_id}': {details}")
             self._untrack_bot_daemons(record.bot_id)
             self._pending_wakeups.pop(record.bot_id, None)
+            for task in tasks:
+                self._unlink_result_file(task.result_path)
             try:
                 ledger_deleted = await asyncio.to_thread(
                     self.tasks.delete_bot_tasks,
@@ -1040,6 +1066,26 @@ class BotCoordinator:
 
     def counts(self, bot_id: str) -> BotTaskCounts:
         return self.tasks.counts(bot_id)
+
+    async def review_task(self, bot_id: str, task_id: str, *, review_status: str, review_note: str = "") -> BotTask:
+        """Record an execution's review separately from its lifecycle and refresh listeners."""
+        self._remember_loop()
+        norm_id = normalize_bot_id(bot_id) or bot_id.strip()
+        async with self._lock_for(norm_id):
+            bot = await asyncio.to_thread(self.registry.get, norm_id)
+            reviewed = await asyncio.to_thread(
+                self.tasks.review_task,
+                bot.bot_id,
+                task_id,
+                review_status=review_status,
+                review_note=review_note,
+                expected_bot_generation=bot.generation or None,
+                verify_bot=lambda: self._verify_bot_alive(bot.bot_id, bot.generation),
+            )
+            if reviewed is None:
+                raise ConfigurationError(f"Task {task_id!r} belongs to an older Bot generation")
+            self._emit_change(bot.bot_id)
+            return reviewed
 
     async def submit_task(
         self,
@@ -1226,6 +1272,10 @@ class BotCoordinator:
         for blocked in cascaded:
             counts = await asyncio.to_thread(self.tasks.counts, norm_id)
             await self._safe_notify(bot, format_completion_wakeup(bot, blocked, counts=counts))
+        if not self.hosted(bot):
+            if cascaded:
+                self._emit_change(norm_id)
+            return []
 
         started: list[BotTask] = []
         changed = bool(cascaded)
@@ -1240,6 +1290,7 @@ class BotCoordinator:
             claim_token = task.claim_token or ""
             worktree: WorktreeInfo | None = None
             daemon: DaemonInfo | None = None
+            result_path: Path | None = None
             attached = False
             try:
                 # Serialize worktree creation + worker spawn against `delete_bot` via the per-Bot teardown fence
@@ -1255,6 +1306,14 @@ class BotCoordinator:
                     )
                     if renewed is None:
                         continue
+                    if not self.hosted(bot):
+                        released = await asyncio.to_thread(
+                            self.tasks.release_claim, norm_id, task.task_id, claim_token=claim_token, error=None
+                        )
+                        if released is not None:
+                            changed = True
+                        continue
+                    result_path = self.tasks.result_path(norm_id, task.task_id, claim_token)
                     worktree = await self.worktrees.create(
                         norm_id,
                         task.task_id,
@@ -1264,6 +1323,13 @@ class BotCoordinator:
                         generation=bot.generation,
                         attempt=claim_token,
                     )
+                    # The worker is the Bot session's whoever dispatches the brief: it records a result only for a
+                    # direct turn from that session, so a custom dispatcher must send from it too. Without a Bot
+                    # session there is nobody to answer to, and no result to reconcile from.
+                    spawn_extra: dict[str, str] = {}
+                    if bot.session_id:
+                        spawn_extra["parent_session_id"] = bot.session_id
+                        spawn_extra["result_file"] = str(result_path)
                     daemon = await self._spawn_worker(
                         worktree.path,
                         name=task.worker_name or f"bot-{norm_id}-{task.task_id}",
@@ -1271,11 +1337,85 @@ class BotCoordinator:
                         permission=task.permission or bot.worker_permission,
                         model=task.model or bot.model,
                         effort=task.effort or bot.effort,
+                        **spawn_extra,
                     )
-                # Ensure our exact broker reply session id is established before attaching so reconcile sees the real id.
-                if self._custom_dispatch is None:
-                    await self._ensure_broker_client()
-                coord_sid = self._broker_session_id
+                if not self.hosted(bot):
+                    # The Bot session vanished mid-launch: stop the worker, drop the worktree, and return the
+                    # task to pending so a returning Bot can launch it later instead of seeing a failure.
+                    if daemon is not None:
+                        self._untrack_daemon(daemon.session_id)
+                        stopped_worker = False
+                        try:
+                            await self._stop_worker(daemon.session_id, force=True, keep=False)
+                            stopped_worker = True
+                        except SessionNotFoundError:
+                            stopped_worker = True
+                        except Exception as error:  # noqa: BLE001 - release the claim; teardown still sees the worker
+                            logger.warning(
+                                "bot_coordinator.unhosted_launch_stop_failed",
+                                extra={
+                                    "bot_id": norm_id,
+                                    "task_id": task.task_id,
+                                    "daemon": daemon.session_id,
+                                    "reason": str(error),
+                                },
+                            )
+                    else:
+                        stopped_worker = True
+                    if not stopped_worker and daemon is not None and worktree is not None:
+                        # A live worker that was never attached: releasing the claim would erase the only record
+                        # of it. Attach it to the task and fail the task instead, so reconcile stops the worker
+                        # and teardown can still remove its worktree.
+                        recorded = await asyncio.to_thread(
+                            self.tasks.attach_running,
+                            norm_id,
+                            task.task_id,
+                            claim_token=claim_token,
+                            worktree_path=worktree.path,
+                            branch=worktree.branch,
+                            daemon_session_id=daemon.session_id,
+                            result_path=str(result_path) if result_path is not None else None,
+                            verify_bot=lambda: self._verify_bot_alive(norm_id, bot.generation),
+                        )
+                        if recorded is not None:
+                            unhosted_failed = await asyncio.to_thread(
+                                self.tasks.mark_failed,
+                                norm_id,
+                                task.task_id,
+                                error="Bot session left before dispatch and its worker could not be stopped",
+                                expected_daemon_session_id=daemon.session_id,
+                                expected_bot_generation=bot.generation or None,
+                                require_running=True,
+                            )
+                            if unhosted_failed is not None:
+                                changed = True
+                                await self._flag_stop_pending(norm_id, task.task_id, daemon.session_id)
+                                counts = await asyncio.to_thread(self.tasks.counts, norm_id)
+                                await self._safe_notify(
+                                    bot, format_completion_wakeup(bot, unhosted_failed, counts=counts)
+                                )
+                                for blocked in await asyncio.to_thread(self.tasks.fail_blocked_dependents, norm_id):
+                                    counts = await asyncio.to_thread(self.tasks.counts, norm_id)
+                                    await self._safe_notify(bot, format_completion_wakeup(bot, blocked, counts=counts))
+                            continue
+                        # The claim no longer accepts an attach (its lease ran out or the Bot was replaced): leave
+                        # it as it is. Reconcile stops the orphan by its recorded name once the lease expires.
+                        changed = True
+                        continue
+                    if worktree is not None:
+                        await self._safe_remove_launch_worktree(
+                            bot,
+                            task.task_id,
+                            claim_token,
+                            worktree,
+                            daemon_session_id=None,
+                        )
+                    released = await asyncio.to_thread(
+                        self.tasks.release_claim, norm_id, task.task_id, claim_token=claim_token, error=None
+                    )
+                    if released is not None:
+                        changed = True
+                    continue
                 running = await asyncio.to_thread(
                     self.tasks.attach_running,
                     norm_id,
@@ -1284,7 +1424,7 @@ class BotCoordinator:
                     worktree_path=worktree.path,
                     branch=worktree.branch,
                     daemon_session_id=daemon.session_id,
-                    coordinator_session_id=coord_sid,
+                    result_path=str(result_path) if result_path is not None else None,
                     verify_bot=lambda: self._verify_bot_alive(norm_id, bot.generation),
                 )
                 if running is None:
@@ -1320,13 +1460,12 @@ class BotCoordinator:
                 attached = True
                 self._track_daemon(daemon.session_id, norm_id, task.task_id)
                 brief = format_worker_prompt(bot, running, worktree)
-                await self._dispatch_prompt(daemon.session_id, bot.session_id, brief)
+                await self._dispatch_prompt(daemon.session_id, bot.session_id, brief, bot=bot)
                 confirmed = await asyncio.to_thread(
                     self.tasks.confirm_dispatched,
                     norm_id,
                     task.task_id,
                     daemon_session_id=daemon.session_id,
-                    coordinator_session_id=self._broker_session_id or coord_sid,
                     expected_bot_generation=bot.generation or None,
                 )
                 if confirmed is None:
@@ -1449,6 +1588,9 @@ class BotCoordinator:
                         )
                 if failed is not None:
                     changed = True
+                    if not stopped_ok and daemon is not None:
+                        # The task ended but its worker is still alive: the mark makes reconcile stop that worker.
+                        await self._flag_stop_pending(norm_id, task.task_id, daemon.session_id)
                     counts = await asyncio.to_thread(self.tasks.counts, norm_id)
                     await self._safe_notify(bot, format_completion_wakeup(bot, failed, counts=counts))
                     for blocked in await asyncio.to_thread(self.tasks.fail_blocked_dependents, norm_id):
@@ -1482,7 +1624,7 @@ class BotCoordinator:
         *,
         failed: bool = False,
     ) -> BotTask | None:
-        """Process a completion or failure message returned by a worktree daemon over the broker.
+        """Process a completion or failure message returned by a worktree daemon.
 
         Returns the updated :class:`BotTask` when ``sender_session_id`` belongs to the currently running task
         (matching ``daemon_session_id`` and Bot generation via CAS), else ``None``. Once the terminal write starts,
@@ -1554,7 +1696,7 @@ class BotCoordinator:
                     await self._stop_worker(sender_session_id, force=True, keep=False)
                 except SessionNotFoundError:
                     pass
-                except Exception as error:  # noqa: BLE001 - task is terminal; delete_bot still cleans live daemons
+                except Exception as error:  # noqa: BLE001 - the task is terminal; the mark brings reconcile back
                     logger.warning(
                         "bot_coordinator.stop_finished_worker_failed",
                         extra={
@@ -1564,6 +1706,7 @@ class BotCoordinator:
                             "reason": str(error),
                         },
                     )
+                    await self._flag_stop_pending(bot_id, current.task_id, sender_session_id)
 
                 started_next = await self._schedule_after_change(bot_id)
                 counts = await asyncio.to_thread(self.tasks.counts, bot_id)
@@ -1574,7 +1717,10 @@ class BotCoordinator:
                     counts=counts,
                     git_summary=git_summary,
                 )
-                await self._safe_notify(bot, wakeup)
+                if await self._safe_notify(bot, wakeup):
+                    # The notification is in the ledger or already delivered, so the result file is no longer the
+                    # only record of how this task ended.
+                    self._unlink_result_file(current.result_path)
                 self._emit_change(bot_id)
                 return finished
 
@@ -1656,6 +1802,7 @@ class BotCoordinator:
                     raise ConfigurationError(
                         f"Task {task_id} changed state concurrently while cancelling; please retry"
                     )
+                self._unlink_result_file(cancelled.result_path)
                 worktree_error: Exception | None = None
                 if cleanup_worktree and task.worktree_path is not None and cancelled.status == "cancelled":
                     removed = False
@@ -1697,24 +1844,45 @@ class BotCoordinator:
         finalizer.add_done_callback(_cleanup_finalizer)
         return await asyncio.shield(finalizer)
 
+    def needs_reconcile(self, bot_id: str) -> bool:
+        """Return whether ``bot_id`` has work a reconcile would advance.
+
+        That is a queued or running task, a buffered wakeup, a finished task whose result file is still on disk,
+        or a worker recorded as left to stop. Synchronous and cheap enough for a host to call on every mount or
+        roster change, because it only reads the ledger.
+        """
+        norm_id = normalize_bot_id(bot_id) or bot_id.strip()
+        try:
+            counts = self.tasks.counts(norm_id)
+            if counts.running or counts.pending:
+                return True
+            if self.tasks.peek_pending_wakeups(norm_id) or self._pending_wakeups.get(norm_id):
+                return True
+            for task in self.tasks.list_tasks(norm_id):
+                if task.is_terminal and (task.stop_pending or (task.result_path and Path(task.result_path).is_file())):
+                    return True
+        except (BotNotFoundError, OSError, ValueError):
+            return False
+        return False
+
     async def reconcile(self, bot_id: str) -> list[BotTask]:
-        """Mark orphaned running tasks (exited, idle, expired lease, or confirmed dead reply target) failed & resume."""
+        """Apply finished result files, replay unrecorded notifications, fail orphaned running tasks, and resume
+        queued work for a hosted Bot."""
         self._remember_loop()
         norm_id = normalize_bot_id(bot_id) or bot_id.strip()
         async with self._lock_for(norm_id):
             bot = await asyncio.to_thread(self.registry.get, norm_id)
-            running = await asyncio.to_thread(self.tasks.list_tasks, bot.bot_id, status="running")
-            workers = await asyncio.to_thread(self._list_workers) if running else []
+            if not self.hosted(bot):
+                return []
+            all_tasks = await asyncio.to_thread(self.tasks.list_tasks, bot.bot_id)
+            running = [task for task in all_tasks if task.status == "running"]
+            workers = await asyncio.to_thread(self._list_workers) if all_tasks else []
             live = {d.session_id: d.status for d in workers}
             live_by_name = {d.name: d for d in workers if d.name}
             now = time.time()
-            # If any running task has a persisted coordinator reply session id, connect our broker client when possible
-            # so live in-flight workers can still reply and we can inspect the broker roster accurately.
-            has_coord_tasks = any(t.coordinator_session_id for t in running)
-            if has_coord_tasks and self._broker_session_id is None and self._custom_dispatch is None:
-                with contextlib.suppress(Exception):
-                    await self._ensure_broker_client()
-            dead_tasks: list[BotTask] = []
+            reconciled: list[BotTask] = []
+            #: Terminal tasks whose result file is still there: their notification was never recorded.
+            replay: list[BotTask] = []
             for task in running:
                 sid = task.daemon_session_id
                 if sid is None:
@@ -1744,17 +1912,24 @@ class BotCoordinator:
                         require_running=True,
                     )
                     if failed is not None:
-                        dead_tasks.append(failed)
+                        reconciled.append(failed)
                     continue
                 if not task.dispatched and task.claim_expires_at is not None and task.claim_expires_at > now:
                     # Prompt dispatch is still in flight within its lease window; leave alone.
                     continue
+                result = self._read_result_file(task)
+                if result is not None:
+                    finished = await self._apply_result_file(bot, task, result, live.get(sid))
+                    if finished is not None:
+                        # The file stays until the wakeup is durable; the tail of this pass removes it.
+                        reconciled.append(finished)
+                        continue
+                if task.result_path and Path(task.result_path).is_file():
+                    # The result is for another daemon, does not parse, or lost its race to a terminal write:
+                    # nothing will ever apply it, so it must not stay on disk.
+                    self._unlink_result_file(task.result_path)
                 status = live.get(sid)
-                unreachable_reply = False
-                if task.coordinator_session_id is not None:
-                    coord_live = await self._is_coordinator_live(task.coordinator_session_id)
-                    unreachable_reply = coord_live is False
-                if status not in ("starting", "working") or unreachable_reply:
+                if status not in ("starting", "working"):
                     if status in ("idle", "starting", "working"):
                         try:
                             await self._stop_worker(sid, force=True, keep=False)
@@ -1772,16 +1947,8 @@ class BotCoordinator:
                             )
                             continue
                     self._untrack_daemon(sid)
-                    if unreachable_reply:
-                        err = (
-                            "Worker daemon belonged to a previous coordinator session whose reply channel is gone "
-                            "(stopped and marked failed)"
-                        )
-                    elif status == "idle":
-                        err = (
-                            "Worker daemon returned to idle without delivering completion "
-                            "(coordinator restarted or disconnected)"
-                        )
+                    if status == "idle":
+                        err = "Worker daemon returned to idle without delivering completion"
                     else:
                         err = "Worker daemon is no longer running"
                     failed = await asyncio.to_thread(
@@ -1794,26 +1961,72 @@ class BotCoordinator:
                         require_running=True,
                     )
                     if failed is not None:
-                        dead_tasks.append(failed)
+                        reconciled.append(failed)
                 else:
                     self._track_daemon(sid, bot.bot_id, task.task_id)
+            current_generation = bot.generation or ""
+            for task in all_tasks:
+                if not task.is_terminal:
+                    continue
+                same_generation = (task.bot_generation or "") == current_generation
+                sid = task.daemon_session_id
+                if task.stop_pending and same_generation:
+                    # Only a worker whose stop was recorded as failed is still this task's to stop. A session
+                    # that merely reuses the id later is somebody else's, so the mark is cleared as soon as the
+                    # worker it named is gone.
+                    if sid is None or sid not in live:
+                        await asyncio.to_thread(self.tasks.clear_worker_stop_pending, bot.bot_id, task.task_id)
+                    else:
+                        try:
+                            await self._stop_worker(sid, force=True, keep=False)
+                        except SessionNotFoundError:
+                            pass
+                        except Exception as error:  # noqa: BLE001 - retried on the next reconcile
+                            logger.warning(
+                                "bot_coordinator.reconcile_stop_terminal_worker_failed",
+                                extra={
+                                    "bot_id": bot.bot_id,
+                                    "task_id": task.task_id,
+                                    "daemon": sid,
+                                    "reason": str(error),
+                                },
+                            )
+                            continue
+                        self._untrack_daemon(sid)
+                        await asyncio.to_thread(self.tasks.clear_worker_stop_pending, bot.bot_id, task.task_id)
+                if not task.result_path or not Path(task.result_path).is_file():
+                    continue
+                if not same_generation or task.status == "cancelled":
+                    # Nothing will ever apply or announce it again.
+                    self._unlink_result_file(task.result_path)
+                elif await asyncio.to_thread(self._wakeup_recorded, bot.bot_id, task):
+                    # The crash came after the wakeup was written: it is already waiting in the ledger, and a
+                    # second copy would be delivered twice.
+                    self._unlink_result_file(task.result_path)
+                else:
+                    # The task ended and no wakeup announcing it was ever recorded (a crash between the terminal
+                    # write and the wakeup): the result file is the proof, so derive the wakeup from the ledger.
+                    replay.append(task)
             started = await self._schedule_after_change(bot.bot_id)
-            if dead_tasks:
+            if reconciled or replay:
                 counts = await asyncio.to_thread(self.tasks.counts, bot.bot_id)
-                for failed in dead_tasks:
-                    await self._safe_notify(
+                for finished in reconciled:
+                    if await self._safe_notify(
                         bot,
-                        format_completion_wakeup(bot, failed, started_next=started, counts=counts),
-                    )
+                        format_completion_wakeup(bot, finished, started_next=started, counts=counts),
+                    ):
+                        self._unlink_result_file(finished.result_path)
+                for task in replay:
+                    if await self._safe_notify(bot, format_completion_wakeup(bot, task, counts=counts)):
+                        self._unlink_result_file(task.result_path)
                 self._emit_change(bot.bot_id)
-            return dead_tasks
+            return reconciled
 
     async def reconcile_all(self) -> dict[str, list[BotTask]]:
-        """Reconcile dead worker daemons and resume queued work across all registered Bots."""
+        """Reconcile every hosted Bot: apply results, replay unrecorded notifications, and resume queued work."""
         results: dict[str, list[BotTask]] = {}
         for bot in await asyncio.to_thread(self.registry.list):
-            counts = await asyncio.to_thread(self.tasks.counts, bot.bot_id)
-            if counts.running == 0 and counts.pending == 0:
+            if not self.hosted(bot):
                 continue
             with contextlib.suppress(BotNotFoundError):
                 dead = await self.reconcile(bot.bot_id)
@@ -1821,8 +2034,25 @@ class BotCoordinator:
                     results[bot.bot_id] = dead
         return results
 
-    async def _safe_notify(self, bot: BotRecord, text: str) -> None:
-        try:
-            await self._notify_bot(bot, text)
-        except Exception as error:  # noqa: BLE001 - wakeup failure must not corrupt task ledger
-            logger.warning("bot_coordinator.notify_failed", extra={"bot_id": bot.bot_id, "reason": str(error)})
+    async def _safe_notify(self, bot: BotRecord, text: str) -> bool:
+        """Make a completion wakeup durable, then hand it to the host; return whether it is durably recorded.
+
+        The wakeup is written to the ledger before any delivery is attempted, so a crash between a task's terminal
+        write and its notification leaves it to be replayed rather than lost. It is forgotten only once the host has
+        taken it; a host that cannot take it leaves it for the next resume. ``False`` means only this process
+        remembers it.
+        """
+        async with self._wakeup_lock_for(bot.bot_id):
+            try:
+                await asyncio.to_thread(self.tasks.add_pending_wakeup, bot.bot_id, text)
+            except Exception as error:  # noqa: BLE001 - a ledger that cannot take it must not stop the turn
+                logger.warning(
+                    "bot_coordinator.wakeup_persist_failed",
+                    extra={"bot_id": bot.bot_id, "reason": str(error)},
+                )
+                self._buffer_wakeup(bot.bot_id, text)
+                return False
+            if not await self._deliver_wakeup(bot, text):
+                return True
+            await self._ack_wakeup(bot.bot_id, text)
+            return True

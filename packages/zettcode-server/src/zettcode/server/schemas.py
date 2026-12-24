@@ -1142,6 +1142,7 @@ class BotUpdate(BaseModel):
 
 
 BotTaskStatusName = Literal["pending", "running", "completed", "failed", "cancelled"]
+BotTaskReviewStatusName = Literal["accepted", "needs_changes"]
 
 
 class BotTaskOut(BaseModel):
@@ -1163,6 +1164,8 @@ class BotTaskOut(BaseModel):
     summary: str = ""
     output_excerpt: str = ""
     error: str = ""
+    review_status: BotTaskReviewStatusName | None = None
+    review_note: str = ""
     warning: str | None = None
     created_at: float = 0.0
     started_at: float | None = None

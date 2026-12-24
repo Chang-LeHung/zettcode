@@ -858,6 +858,7 @@ class Client:
         system_prompt: str | None = None,
         harness: str | None = None,
         collaboration_mode: Literal["default", "plan"] | None = None,
+        result_file: str | Path | None = None,
     ) -> DaemonInfo:
         """Spawn from this active client, inheriting its plugins and current shell policy.
 
@@ -884,6 +885,7 @@ class Client:
             system_prompt=system_prompt,
             plugin_state=self._export_daemon_state(),
             _inherited_permission=inherited,
+            result_file=result_file,
         )
 
     def _export_daemon_state(self) -> dict[str, dict[str, Any]]:

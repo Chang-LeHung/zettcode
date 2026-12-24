@@ -80,7 +80,7 @@ Explain this project's entry point and how to run its tests. Do not edit files.
 
 - **Shell approvals**: When the agent wants to run a shell command, an approval panel asks before executing (`y` allow once, `p` allow this command permanently, `s` auto-allow read-only commands in `safe` mode, `a` allow all, `Esc` deny). See [Approvals & sandbox](/guide/terminal/approvals).
 - **File edits**: The native agent writes workspace files directly — review `git diff` or run `/code-review` before committing.
-- **Exit**: Press <kbd>Ctrl-D</kbd> on an empty prompt or run `/quit`. ZettCode prints the exact `zettcode -r <id>` command to resume later.
+- **Exit**: Press <kbd>Ctrl-D</kbd> from the sidebar, conversation, or right panel (or run `/quit`); a text field in an open page keeps <kbd>Ctrl-D</kbd> for delete-forward. ZettCode prints the exact `zettcode -r <id>` command to resume later.
 
 ## Next steps
 

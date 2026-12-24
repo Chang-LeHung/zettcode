@@ -23,6 +23,7 @@ def shortcut_choices(
     *,
     jump: bool = True,
     exit_available: bool = True,
+    exit_key: str = "Ctrl+D",
     interrupt: str = "",
     tools_compact: bool = False,
     tools: bool = False,
@@ -45,7 +46,7 @@ def shortcut_choices(
     elif tools:
         hints = ["Ctrl+O fold tools", *(hint for hint in hints if hint != "Ctrl+O fold tools")]
     if exit_available:
-        hints.append("Ctrl+D exit")
+        hints.append(f"{exit_key} exit")
     if interrupt:
         hints.insert(0, interrupt)
     return tuple(hints)

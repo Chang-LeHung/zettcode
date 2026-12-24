@@ -34,7 +34,7 @@
 | 按键 | 作用 |
 | --- | --- |
 | <kbd>Ctrl</kbd>+<kbd>C</kbd> | 复制并清除选区；无选区时停止运行中的请求；空闲时清空草稿。 |
-| <kbd>Ctrl</kbd>+<kbd>D</kbd> | 向后删字符；输入框为空且空闲时退出。 |
+| <kbd>Ctrl</kbd>+<kbd>D</kbd> | 在任何焦点下退出 ZettCode：左侧栏、对话区或右侧面板；打开的页面里若焦点在文本输入框，仍用于向后删除。后台会话仍在工作时会先确认。可用 `/keybinds` 重新绑定。 |
 | <kbd>Ctrl</kbd>+<kbd>L</kbd> | 重绘屏幕。 |
 | <kbd>Ctrl</kbd>+<kbd>T</kbd> | 展开或收起最新一段思考块。 |
 | <kbd>Ctrl</kbd>+<kbd>O</kbd> | 折叠或展开对话中的工具调用输出。 |

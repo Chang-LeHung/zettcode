@@ -13,7 +13,7 @@ from .host import Host
 CommandRun: TypeAlias = Callable[[AnyEvent, Host], bool]
 BindingPriority: TypeAlias = str
 
-_PRIORITIES = ("capture", "bubble")
+_PRIORITIES = ("global", "capture", "bubble")
 _SEPARATORS = re.compile(r"[-+\s]+")
 _MODIFIER_ORDER = ("ctrl", "alt", "shift", "meta")
 _MODIFIER_SET = frozenset(_MODIFIER_ORDER)
@@ -150,8 +150,9 @@ class Binding:
 
     Attributes:
         command: Name resolved through the command registry.
-        priority: ``"capture"`` runs before the widget tree sees the event,
-            ``"bubble"`` only after the focused widget declines it.
+        priority: ``"global"`` runs before any widget sees the event, ``"capture"`` after the widgets' capture
+            chain but before the focused widget handles it, and ``"bubble"`` only after the focused widget
+            declines it.
         when: Predicate re-checked on every matching key; ``None`` always allows.
         description: Human-readable text for a palette or a help screen.
     """
@@ -167,9 +168,11 @@ class Binding:
 
 
 class Keymap:
-    """Contextual bindings split into capture and bubble priorities.
+    """Contextual bindings split into global, capture and bubble priorities.
 
-    Capture bindings run before the widget tree sees the event, so an
+    Global bindings run before the widget tree sees the event at all, so a key
+    such as quit leaves from any focus. Capture bindings run after the widgets'
+    capture chain and before the focused widget handles the event, so an
     application can reserve keys such as ``ctrl_c``. Bubble bindings run only
     after the focused widget declines the event, which lets a composer keep
     keys like ``tab`` for completion.
@@ -195,7 +198,7 @@ class Keymap:
             command: Name looked up in the command registry when the key fires.
             when: Extra predicate sampled on every key press; the binding is
                 skipped while it returns False.
-            priority: ``"capture"`` or ``"bubble"``.
+            priority: ``"global"``, ``"capture"`` or ``"bubble"``.
             description: Human-readable text for a palette or a help screen.
 
         Returns:
