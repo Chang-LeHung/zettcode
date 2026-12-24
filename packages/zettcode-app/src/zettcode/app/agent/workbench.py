@@ -197,6 +197,15 @@ def _notify_row_change(holder: object) -> None:
         listener()
 
 
+def _notify_workspace_change(holder: object, previous: object) -> None:
+    """Tell the workbench a registered session moved to another workspace, when one is attached."""
+    listener = holder.__dict__.get("_on_workspace_change")
+    if listener is not None:
+        listener(holder, previous)
+    else:
+        _notify_row_change(holder)
+
+
 @dataclass
 class BotEntry:
     """One first-class Bot listed in the left sidebar's ``BOTS`` section."""
@@ -325,6 +334,11 @@ class TuiSessionState:
     compact_seq: int = 0
 
     def __setattr__(self, name: str, value: object) -> None:
+        if name == "workspace":
+            previous = self.__dict__.get("workspace")
+            object.__setattr__(self, name, value)
+            _notify_workspace_change(self, previous)
+            return
         object.__setattr__(self, name, value)
         if name in _SESSION_ROW_FIELDS:
             _notify_row_change(self)
@@ -627,15 +641,21 @@ class _RevisionSet:
 class _RevisionDict(dict[_K, _V]):
     """A dict that bumps its workbench revision on every in-place change (insert, delete, clear, update)."""
 
-    def __init__(self, on_change: Callable[[], None]) -> None:
+    def __init__(self, on_change: Callable[[], None], bind: Callable[[_V], None] | None = None) -> None:
         super().__init__()
         self._on_change = on_change
+        self._bind = bind
 
     def _bump(self) -> None:
         self._on_change()
 
+    def _notify(self, value: _V) -> None:
+        if self._bind is not None:
+            self._bind(value)
+
     def __setitem__(self, key: _K, value: _V) -> None:
         super().__setitem__(key, value)
+        self._notify(value)
         self._bump()
 
     def __delitem__(self, key: _K) -> None:
@@ -663,14 +683,18 @@ class _RevisionDict(dict[_K, _V]):
 
     def update(self, *args: Any, **kwargs: Any) -> None:
         if args or kwargs:
-            super().update(*args, **kwargs)
-            self._bump()
+            for key, value in dict(*args, **kwargs).items():
+                self[key] = value
 
     def setdefault(self, key: _K, default: Any = None) -> Any:
         if key in self:
             return self[key]
         self[key] = default
         return default
+
+    def __ior__(self, other: Any) -> _RevisionDict[_K, _V]:  # type: ignore[override, misc]
+        self.update(other)
+        return self
 
 
 class _SessionMap(dict[str, TuiSessionState]):
@@ -689,16 +713,17 @@ class _SessionMap(dict[str, TuiSessionState]):
         old = self.get(key)
         if old is not None:
             self._workbench._unfile_session(old)
-        session.workspace = normalize_workspace(session.workspace)
+        object.__setattr__(session, "workspace", normalize_workspace(session.workspace))
         super().__setitem__(key, session)
-        object.__setattr__(session, "_on_row_change", self._workbench._bump)
         self._workbench._file_session(session)
+        self._workbench._remember_session_order(key)
         self._workbench._bump()
 
     def __delitem__(self, key: str) -> None:
         session = self[key]
         super().__delitem__(key)
         self._workbench._unfile_session(session)
+        self._workbench._forget_session_order(key)
         self._workbench._bump()
 
     def pop(self, key: str, default: Any = _MISSING) -> Any:
@@ -706,10 +731,24 @@ class _SessionMap(dict[str, TuiSessionState]):
             session = self[key]
             super().__delitem__(key)
             self._workbench._unfile_session(session)
+            self._workbench._forget_session_order(key)
             self._workbench._bump()
             return session
         if default is _MISSING:
             raise KeyError(key)
+        return default
+
+    def popitem(self) -> tuple[str, TuiSessionState]:
+        key, session = super().popitem()
+        self._workbench._unfile_session(session)
+        self._workbench._forget_session_order(key)
+        self._workbench._bump()
+        return key, session
+
+    def setdefault(self, key: str, default: Any = None) -> Any:
+        if key in self:
+            return self[key]
+        self[key] = default
         return default
 
     def clear(self) -> None:
@@ -717,11 +756,16 @@ class _SessionMap(dict[str, TuiSessionState]):
             for session in self.values():
                 self._workbench._unfile_session(session)
             super().clear()
+            self._workbench._forget_all_session_order()
             self._workbench._bump()
 
     def update(self, *args: Any, **kwargs: Any) -> None:
         for key, session in dict(*args, **kwargs).items():
             self[key] = session
+
+    def __ior__(self, other: Any) -> _SessionMap:  # type: ignore[override, misc]
+        self.update(other)
+        return self
 
 
 @dataclass(frozen=True, slots=True)
@@ -748,6 +792,8 @@ class WorkbenchRows:
     """
 
     revision: int
+    #: Clock moment the time-decayed scores and ordering were computed at.
+    computed_at: float
     workspaces: tuple[WorkspaceRows, ...]
     labels: dict[Path, str]
     scores: dict[Path, float]
@@ -777,6 +823,11 @@ class WorkbenchState:
         self._revision = 0
         self._cache_revision = -1
         self._sessions_by_workspace: dict[Path, dict[str, TuiSessionState]] = {}
+        #: Workspace each indexed session key was filed under; unfiling reads this instead of the live attribute.
+        self._filed_workspace: dict[str, Path] = {}
+        #: Insertion order of the ``sessions`` mapping, so a bucket can be returned in registration order.
+        self._session_order: dict[str, int] = {}
+        self._next_session_order = 0
         self._sessions_in_cache: dict[Path, tuple[TuiSessionState, ...]] = {}
         self._bot_sessions_cache: dict[str, TuiSessionState] | None = None
         self._owned_bot_keys_cache: set[str] | None = None
@@ -784,8 +835,8 @@ class WorkbenchState:
         self._workspaces_summary_cache: tuple[int, int, int] | None = None
         self._bots_summary_cache: tuple[int, int, int] | None = None
         self._global_summary_cache: tuple[int, int, int] | None = None
-        self._workspaces: _RevisionDict[Path, WorkspaceEntry] = _RevisionDict(self._bump)
-        self._bots: _RevisionDict[str, BotEntry] = _RevisionDict(self._bump)
+        self._workspaces: _RevisionDict[Path, WorkspaceEntry] = _RevisionDict(self._bump, self._bind_entry)
+        self._bots: _RevisionDict[str, BotEntry] = _RevisionDict(self._bump, self._bind_entry)
         self._sessions: _SessionMap = _SessionMap(self)
         self._hidden_keys: _RevisionSet = _RevisionSet(self._bump)
         self._pinned_session_keys: _RevisionSet = _RevisionSet(self._bump)
@@ -818,21 +869,71 @@ class WorkbenchState:
         """Mark cached sidebar rows stale after a change the state's own hooks cannot observe."""
         self._bump()
 
+    def _bind_entry(self, entry: object) -> None:
+        """Attach the row-change hook to a workspace or bot entry inserted into the state."""
+        if entry is None:
+            return
+        object.__setattr__(entry, "_on_row_change", self._bump)
+
+    def _remember_session_order(self, key: str) -> None:
+        """Record ``key``'s place in the ``sessions`` mapping when it is inserted for the first time."""
+        if key not in self._session_order:
+            self._next_session_order += 1
+            self._session_order[key] = self._next_session_order
+
+    def _forget_session_order(self, key: str) -> None:
+        """Drop ``key``'s recorded place when it leaves the ``sessions`` mapping."""
+        self._session_order.pop(key, None)
+
+    def _forget_all_session_order(self) -> None:
+        """Drop every recorded place when the ``sessions`` mapping is cleared."""
+        self._session_order.clear()
+
+    def _session_workspace_changed(self, session: TuiSessionState, previous: object) -> None:
+        """Re-file a registered session whose ``workspace`` attribute was reassigned.
+
+        The attribute is normalized like ``add_session`` does, so the index bucket and the stored path
+        always agree. A session no longer in ``sessions`` keeps its old place untouched.
+        """
+        if self._sessions.get(session.key) is not session:
+            self._bump()
+            return
+        normalized = normalize_workspace(session.workspace)
+        if session.workspace != normalized:
+            object.__setattr__(session, "workspace", normalized)
+        old_path = self._filed_workspace.get(session.key)
+        if old_path is None and isinstance(previous, (Path, str)):
+            old_path = normalize_workspace(previous)
+        if old_path != normalized:
+            self._unfile_session(session)
+            self._file_session(session)
+        self._bump()
+
     def _file_session(self, session: TuiSessionState) -> None:
-        """Put ``session`` in the workspace index under its normalized workspace."""
-        bucket = self._sessions_by_workspace.get(session.workspace)
+        """Put ``session`` in the workspace index under its normalized workspace and attach its hooks."""
+        path = normalize_workspace(session.workspace)
+        bucket = self._sessions_by_workspace.get(path)
         if bucket is None:
-            bucket = self._sessions_by_workspace[session.workspace] = {}
+            bucket = self._sessions_by_workspace[path] = {}
         bucket[session.key] = session
+        self._filed_workspace[session.key] = path
+        self._remember_session_order(session.key)
+        object.__setattr__(session, "_on_row_change", self._bump)
+        object.__setattr__(session, "_on_workspace_change", self._session_workspace_changed)
 
     def _unfile_session(self, session: TuiSessionState) -> None:
-        """Take ``session`` out of the workspace index."""
-        bucket = self._sessions_by_workspace.get(session.workspace)
-        if bucket is None:
-            return
-        bucket.pop(session.key, None)
-        if not bucket:
-            del self._sessions_by_workspace[session.workspace]
+        """Take ``session`` out of the workspace index and detach its hooks."""
+        path = self._filed_workspace.pop(session.key, None)
+        if path is not None:
+            bucket = self._sessions_by_workspace.get(path)
+            if bucket is not None and bucket.get(session.key) is session:
+                del bucket[session.key]
+                if not bucket:
+                    del self._sessions_by_workspace[path]
+        for hook in ("_on_row_change", "_on_workspace_change"):
+            listener = session.__dict__.get(hook)
+            if listener is not None and getattr(listener, "__self__", None) is self:
+                object.__setattr__(session, hook, None)
 
     def _start_pass(self) -> None:
         """Drop the per-revision lazy caches when the workbench changed since they were filled."""
@@ -1249,9 +1350,8 @@ class WorkbenchState:
             else:
                 owned_bot_keys = self._owned_bot_session_keys()
                 hidden = self.hidden_keys
-                cached = tuple(
-                    session for key, session in bucket.items() if key not in hidden and key not in owned_bot_keys
-                )
+                ordered = sorted(bucket.items(), key=lambda item: self._session_order.get(item[0], 0))
+                cached = tuple(session for key, session in ordered if key not in hidden and key not in owned_bot_keys)
             self._sessions_in_cache[norm] = cached
         return cached
 
@@ -1555,6 +1655,7 @@ class WorkbenchState:
         self._workspace_summary_cache.update(summaries)
         return WorkbenchRows(
             revision=revision,
+            computed_at=current,
             workspaces=tuple(rows),
             labels=self.workspace_labels(),
             scores=scores,
