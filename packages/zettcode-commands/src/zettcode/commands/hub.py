@@ -184,8 +184,8 @@ class Daemon:
     configuration default, so a record that never reported one is shown by its model name alone. ``activity`` is when
     the daemon's record was last written, or for an ``offline`` row when its conversation last changed; the tab is
     sorted by it, newest first. ``input_tokens``, ``output_tokens``, ``output_rate`` and ``requests`` are the record's
-    last reported usage; a stored session has none of them, and an older record may lack them too, so the detail page
-    shows ``—`` for what is missing rather than inventing a reading.
+    last reported usage. Only daemon records show them: a Sessions or History row has no such lines, while a daemon
+    record that lacks a reading (an older or external record) shows ``—`` rather than inventing a value.
     """
 
     session_id: str
@@ -941,14 +941,14 @@ def _tokens_text(sent: int | None, made: int | None) -> str:
 
 
 def _speed_text(rate: float | None) -> str:
-    """Say the daemon's output rate the way the status line does; below one token a second it says nothing."""
+    """Say the daemon's output rate the way the turn-stats row does; below one token a second it says nothing."""
     if rate is None or rate < 1:
         return NEVER
     return f"{rate:.1f} tok/s" if rate < 10 else f"{rate:.0f} tok/s"
 
 
 def _requests_text(requests: int | None) -> str:
-    """Say how many model calls the daemon has made, or the missing-value mark before it reported any."""
+    """Say how many model calls the daemon has made, a reported zero included, or the missing-value mark."""
     return f"{requests:,}" if requests is not None else NEVER
 
 
