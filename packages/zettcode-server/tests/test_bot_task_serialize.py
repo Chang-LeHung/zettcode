@@ -36,7 +36,7 @@ def test_bot_task_out_serializes_the_task_record_fields():
         "note": "merged after checks",
         "branch": "bot/orchestrator/t1",
         "base_ref": "main",
-        "worktree_path": "/tmp/wt/t1",
+        "worktree_path": str(Path("/tmp/wt/t1")),
         "daemon_session_id": "d-1",
         "permission": "safe",
         "model": "gpt-5",
