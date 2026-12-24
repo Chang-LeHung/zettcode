@@ -1825,19 +1825,21 @@ def test_the_model_column_carries_the_effort_the_record_reports_beside_the_model
 
 
 @pytest.mark.parametrize("tab", [DAEMONS, CHILDREN])
-@pytest.mark.parametrize("width", [100, 120, 140, 160])
+@pytest.mark.parametrize("width", [120, 140, 160])
 def test_the_reported_level_stays_beside_the_model_at_normal_widths(tab, width):
-    """The reported level is part of the required MODEL width: other columns hide or scroll, never the level."""
+    """A MODEL column in the window shows the whole reported level: narrow windows scroll instead of clipping it."""
     daemon = Daemon(
         "d-1",
         "builder",
-        "idle",
+        "working",
         model="DeepSeek-Flash-Search",
         effort="ultra",
         workspace="/work",
         title="t",
         parent_session_id="me",
-        activity=NOW - 60,
+        started_at=NOW - 3723,
+        work_started_at=NOW - 192,
+        activity=NOW - 12,
     )
     opened = HubPage(data(daemons=(daemon,), me_id="me"), on_close=lambda: None)
     opened._show(tab)
@@ -1847,7 +1849,47 @@ def test_the_reported_level_stays_beside_the_model_at_normal_widths(tab, width):
     assert rows[5].index("DeepSeek-Flash-Search · ultra") == _cell_at(opened, "MODEL")
 
 
-def test_a_narrow_window_hides_other_columns_before_dropping_the_level():
+@pytest.mark.parametrize("tab", [DAEMONS, CHILDREN])
+def test_a_narrow_window_scrolls_to_the_model_with_the_whole_level(tab):
+    """A window too narrow for every column scrolls columns; once MODEL is on screen it keeps the whole level."""
+    from zettcode.tui.testing import Harness
+
+    daemon = Daemon(
+        "d-1",
+        "builder",
+        "working",
+        model="DeepSeek-Flash-Search",
+        effort="ultra",
+        workspace="/work",
+        title="t",
+        parent_session_id="me",
+        started_at=NOW - 3723,
+        work_started_at=NOW - 192,
+        activity=NOW - 12,
+    )
+    opened = HubPage(data(daemons=(daemon,), me_id="me"), on_close=lambda: None)
+    opened._show(tab)
+    drive = Harness(opened, width=100, height=24)
+
+    rows = drive.render().lines
+    assert "[/] cols" in rows[-1], "the narrow window scrolls the columns"
+    assert "▸ +" in rows[3], "the header says how many columns are hidden"
+    assert "MODEL" not in rows[3], "MODEL itself is scrolled out of the initial view"
+    assert "DeepSeek-Flash-Search · ultra" not in rows[5]
+    model = opened.table.titles.index("MODEL") - 1
+    for _ in range(len(opened.table.widths)):
+        view = opened._column_view()
+        if view.first <= model < view.last:
+            break
+        drive.write("]")
+    rows = drive.render().lines
+    view = opened._column_view()
+    assert view.first <= model < view.last, "MODEL was scrolled into view"
+    assert "DeepSeek-Flash-Search · ultra" in rows[5]
+
+
+def test_a_narrow_window_hides_other_columns_and_keeps_the_level():
+    """At a width short of every column, a trailing column scrolls out while the on-screen MODEL keeps the level."""
     from zettcode.commands.hub import COLUMN_GAP
 
     daemon = Daemon(
@@ -1865,14 +1907,14 @@ def test_a_narrow_window_hides_other_columns_before_dropping_the_level():
     table = opened.table
     gaps = COLUMN_GAP * (len(table.widths) - 1)
     full = table.name_width + COLUMN_GAP + sum(table.widths) + gaps
-    assert table.minimum_widths == table.widths, "the reported level is required width, not a hint"
+    assert table.minimum_widths == table.widths, "the reported level is part of the required width, not a hint"
     _rendered(opened, 200, 24)  # the page's margins and marker do not depend on the width
     margin = opened.list.rect.width - opened._column_view().room
 
     rows = _rendered(opened, full + margin - (table.widths[-1] + COLUMN_GAP), 24)
-    assert "[/] cols" in rows[-1], "a window short of every column scrolls the others instead of dropping the level"
+    assert "[/] cols" in rows[-1], "the trailing column scrolls out of the window instead of the level being dropped"
     assert rows[5].index("gpt-6.2-sol · high") == _cell_at(opened, "MODEL")
-    assert "WORKSPACE" not in rows[3], "the other columns are the ones that move out of the window"
+    assert "WORKSPACE" not in rows[3], "this trailing column is outside the window"
 
     rows = _rendered(opened, full + margin, 24)
     assert rows[5].index("gpt-6.2-sol · high") == _cell_at(opened, "MODEL")
