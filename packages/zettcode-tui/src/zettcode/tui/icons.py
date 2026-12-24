@@ -1,4 +1,4 @@
-"""Semantic icon sets for the terminal UI: Nerd Font (Codicons / Octicons) and crisp 1-cell Unicode fallback.
+"""Semantic icon sets for the terminal UI: Nerd Font (Codicons / Font Awesome / Octicons) and crisp 1-cell Unicode fallback.
 
 Every icon in both sets occupies exactly one terminal cell (``display_width == 1``) and avoids
 Emoji_Presentation code points so terminal colour themes and column alignment stay exact.
@@ -14,6 +14,7 @@ from dataclasses import dataclass
 __all__ = [
     "ICON_SETS",
     "ICON_SET_NAMES",
+    "NERD_FONT_SAFE_RANGES",
     "NERD_ICONS",
     "UNICODE_ICONS",
     "IconSet",
@@ -81,8 +82,21 @@ class IconSet:
         return self.bot
 
 
-#: Nerd Font icon set built primarily from VS Code Codicons (U+EA60..U+EC10) plus the Octicon git-branch
-#: mark (U+F418, matching ``zettcode-git-status``). All code points live in the BMP and measure 1 cell wide.
+#: Private-use code point ranges that mainstream Nerd Font builds carry: the VS Code Codicons subset
+#: (``U+EA60..U+EBFF``), the Font Awesome block (``U+F000..U+F2FF``) and Octicons (``U+F400..U+F4FF``).
+#: Every private-use glyph in :data:`NERD_ICONS` stays inside these ranges so the terminal never draws tofu:
+#: ``nf-cod-sparkle`` (``U+EC10``) sits past the Codicons block many builds ship and rendered as ``[?]``.
+NERD_FONT_SAFE_RANGES: tuple[tuple[int, int], ...] = (
+    (0xEA60, 0xEBFF),  # VS Code Codicons
+    (0xF000, 0xF2FF),  # Font Awesome 4
+    (0xF400, 0xF4FF),  # Octicons
+)
+
+
+#: Nerd Font icon set built from VS Code Codicons (U+EA60..U+EBFF), Font Awesome 4 (U+F0EB lightbulb),
+#: the Octicon git-branch mark (U+F418, matching ``zettcode-git-status``), and the bold filled triangles
+#: shared with :data:`UNICODE_ICONS`. Every private-use code point is listed in :data:`NERD_FONT_SAFE_RANGES`
+#: and every glyph lives in the BMP and measures 1 cell wide.
 NERD_ICONS = IconSet(
     name="nerd",
     workspaces="\uebd2",  # nf-cod-layers
@@ -93,8 +107,8 @@ NERD_ICONS = IconSet(
     root_folder="\ueb46",  # nf-cod-root_folder
     root_folder_open="\ueb45",  # nf-cod-root_folder_opened
     pinned="\ueba0",  # nf-cod-pinned
-    chevron_right="\ueab6",  # nf-cod-chevron_right
-    chevron_down="\ueab4",  # nf-cod-chevron_down
+    chevron_right="\u25b8",  # ▸
+    chevron_down="\u25be",  # ▾
     collapse_all="\ueac5",  # nf-cod-collapse_all
     expand_all="\ueb95",  # nf-cod-expand_all
     edit="\uea73",  # nf-cod-edit
@@ -116,7 +130,7 @@ NERD_ICONS = IconSet(
     task_failed="\uea87",  # nf-cod-error
     task_cancelled="\ueabd",  # nf-cod-circle_slash
     branch="\uf418",  # nf-oct-git_branch
-    hint_default="\uec10",  # nf-cod-sparkle
+    hint_default="\uf0eb",  # nf-fa-lightbulb
 )
 
 #: Pure 1-cell Unicode fallback for terminals without a Nerd Font installed.
