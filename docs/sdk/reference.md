@@ -66,7 +66,6 @@ from zettcode.sdk import (
     BotRecord,
     BotRegistry,
     BotTask,
-    BotTaskCounts,
     BotTaskStore,
     WorktreeInfo,
     WorktreeManager,
