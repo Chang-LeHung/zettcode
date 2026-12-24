@@ -12,7 +12,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, replace
 
 from zettcode.app.agent.conversation.transcript import Transcript
-from zettcode.plugin_api.entries import Entry, EntryKind, ToolEntry
+from zettcode.plugin_api.entries import Entry, EntryKind, RelayEntry, ToolEntry
 from zettcode.plugin_api.presenters import Presenters, ToolDisplayMode
 from zettcode.presenters.groups import (
     StripLeadingBlank,
@@ -126,16 +126,23 @@ class TranscriptSource(LineSource):
         return self._items[self._owner(index)]
 
     def user_starts(self, width: int) -> list[int]:
-        """Return the line each message the reader sent begins on, in order.
+        """Return the line each message addressed to this session begins on, in order.
 
-        A side question is not one of them: it is answered apart from the conversation and is not something the
-        reader would be looking for when they go back through what they asked.
+        A message addressed to this session is one the reader sent or one another session sent this session, so
+        the jump keys visit both. A message this session sent to another session is not one: it is something the
+        reader did, not something they are finding their way back to. A side question is not one either: it is
+        answered apart from the conversation and is not something the reader would be looking for when they go
+        back through what they asked.
         """
         self._sync(width)
         return [
             self._starts[position]
             for position, item in enumerate(self._items[: len(self._starts)])
-            if isinstance(item, Entry) and item.kind is EntryKind.USER and not getattr(item, "side", False)
+            if isinstance(item, Entry)
+            and (
+                (item.kind is EntryKind.USER and not getattr(item, "side", False))
+                or (isinstance(item, RelayEntry) and not item.outgoing)
+            )
         ]
 
     def _owner(self, index: int) -> int:
@@ -345,12 +352,13 @@ class TranscriptView(ScrollView):
         return not self.follow_tail
 
     def jump_to_message(self, direction: int) -> bool:
-        """Scroll so a message the reader sent is the first row: the one above the view, or the one below it.
+        """Scroll so a message addressed to this session is the first row: the one above the view, or the one below it.
 
-        Going back, the target is the nearest message that begins above the first visible row, so pressing again
-        walks back one message at a time; with none above, the view goes to the top of the conversation. Going
-        forward, it is the nearest one that begins below the first row, and with none left the view goes back to
-        the newest line and follows it again.
+        Both messages the reader sent and messages another session sent this session count; a message this session
+        sent out does not. Going back, the target is the nearest message that begins above the first visible row, so
+        pressing again walks back one message at a time; with none above, the view goes to the top of the
+        conversation. Going forward, it is the nearest one that begins below the first row, and with none left the
+        view goes back to the newest line and follows it again.
 
         Args:
             direction: ``-1`` for the previous message, ``1`` for the next.

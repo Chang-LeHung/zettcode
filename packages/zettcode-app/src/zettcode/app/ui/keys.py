@@ -155,11 +155,12 @@ class KeysMixin(ShellState):
         self.app.keymap.bind("escape", "interrupt_run", priority="capture", when=self._escaping_a_run)
         self.app.keymap.bind("page_up", "scroll_up")
         self.app.keymap.bind("page_down", "scroll_down")
-        # Alt (Option) and Ctrl with Up and Down walk through the messages the reader sent: the previous one goes
-        # to the top of the view, and past the last one the view returns to the newest line. They are the follow-up
-        # list's keys too, and the list wins them while it has something in it (bound above, with a predicate), so a
-        # reader with follow-ups queued keeps what they had and everyone else gets the jump. Capture priority, or the
-        # composer would read Up and Down as history.
+        # Alt (Option) and Ctrl with Up and Down walk through the messages addressed to this session (ones the reader
+        # sent and ones another session sent them): the previous one goes to the top of the view, and past the last
+        # one the view returns to the newest line. They are the follow-up list's keys too, and the list wins them
+        # while it has something in it (bound above, with a predicate), so a reader with follow-ups queued keeps
+        # what they had and everyone else gets the jump. Capture priority, or the composer would read Up and Down as
+        # history.
         for key, direction in MESSAGE_JUMP_KEYS.items():
             command = "previous_message" if direction < 0 else "next_message"
             self.app.keymap.bind(key, command, priority="capture", when=self._messages_can_be_walked)
@@ -527,7 +528,10 @@ class KeysMixin(ShellState):
         return self._sidebar_focused() or self._right_panel_focused()
 
     def _messages_can_be_walked(self) -> bool:
-        """Return whether Alt/Ctrl with Up or Down mean "another message of mine": no page is open, no follow-up list."""
+        """Return whether Alt/Ctrl with Up or Down walk messages addressed to this session.
+
+        No page is open and no follow-up list is waiting for those keys.
+        """
         return (
             not self._side_pane_focused()
             and self.app.screens.top.name not in (PAGE_SCREEN, ASK_SCREEN)
@@ -535,12 +539,12 @@ class KeysMixin(ShellState):
         )
 
     def _previous_message(self, event: AnyEvent, host: Host) -> bool:
-        """Scroll back to the message the reader sent before the one at the top of the view."""
+        """Scroll back to the previous message addressed to this session, before the one at the top of the view."""
         self.view.jump_to_message(-1)
         return True
 
     def _next_message(self, event: AnyEvent, host: Host) -> bool:
-        """Scroll forward to the next message the reader sent, or to the newest line after the last."""
+        """Scroll forward to the next message addressed to this session, or to the newest line after the last."""
         self.view.jump_to_message(1)
         return True
 
