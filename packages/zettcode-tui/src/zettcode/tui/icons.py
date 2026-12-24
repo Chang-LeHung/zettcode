@@ -1,4 +1,5 @@
-"""Semantic icon sets for the terminal UI: Nerd Font (Codicons / Font Awesome / Octicons) and crisp 1-cell Unicode fallback.
+"""Semantic icon sets for the terminal UI: Nerd Font (Codicons / Font Awesome / Octicons) and the 1-cell
+Unicode fallback.
 
 Every icon in both sets occupies exactly one terminal cell (``display_width == 1``) and avoids
 Emoji_Presentation code points so terminal colour themes and column alignment stay exact.
@@ -82,21 +83,23 @@ class IconSet:
         return self.bot
 
 
-#: Private-use code point ranges that mainstream Nerd Font builds carry: the VS Code Codicons subset
-#: (``U+EA60..U+EBFF``), the Font Awesome block (``U+F000..U+F2FF``) and Octicons (``U+F400..U+F4FF``).
-#: Every private-use glyph in :data:`NERD_ICONS` stays inside these ranges so the terminal never draws tofu:
-#: ``nf-cod-sparkle`` (``U+EC10``) sits past the Codicons block many builds ship and rendered as ``[?]``.
+#: Private-use code point ranges every mainstream Nerd Font build carries, kept at the conservative ceiling of
+#: the releases older than 3.2.0: VS Code Codicons (``U+EA60..U+EBEB``, unchanged from v2.3.3 through v3.1.1),
+#: Font Awesome 4.7 (``U+F000..U+F2E0``) and Octicons (``U+F400..U+F4A8``, the v2.3.3 block). Every private-use
+#: glyph in :data:`NERD_ICONS` stays inside these ranges so the terminal never draws tofu: Nerd Fonts 3.2.0 added
+#: ``nf-cod-sparkle`` (``U+EC10``), new Codicons past ``U+EBEB`` and Font Awesome glyphs through ``U+F2FF``,
+#: none of which older builds carry, and ``nf-cod-sparkle`` rendered as ``[?]`` in the sidebar footer.
 NERD_FONT_SAFE_RANGES: tuple[tuple[int, int], ...] = (
-    (0xEA60, 0xEBFF),  # VS Code Codicons
-    (0xF000, 0xF2FF),  # Font Awesome 4
-    (0xF400, 0xF4FF),  # Octicons
+    (0xEA60, 0xEBEB),  # VS Code Codicons (through Nerd Fonts v3.1.1)
+    (0xF000, 0xF2E0),  # Font Awesome 4.7
+    (0xF400, 0xF4A8),  # Octicons (through Nerd Fonts v2.3.3)
 )
 
 
-#: Nerd Font icon set built from VS Code Codicons (U+EA60..U+EBFF), Font Awesome 4 (U+F0EB lightbulb),
+#: Nerd Font icon set built from VS Code Codicons (U+EA60..U+EBEB), Font Awesome 4.7 (U+F0EB lightbulb),
 #: the Octicon git-branch mark (U+F418, matching ``zettcode-git-status``), and the bold filled triangles
-#: shared with :data:`UNICODE_ICONS`. Every private-use code point is listed in :data:`NERD_FONT_SAFE_RANGES`
-#: and every glyph lives in the BMP and measures 1 cell wide.
+#: shared with :data:`UNICODE_ICONS`. Every private-use code point lies in a :data:`NERD_FONT_SAFE_RANGES`
+#: block and every glyph lives in the BMP and measures 1 cell wide.
 NERD_ICONS = IconSet(
     name="nerd",
     workspaces="\uebd2",  # nf-cod-layers
