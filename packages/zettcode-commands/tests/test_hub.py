@@ -1824,33 +1824,63 @@ def test_the_model_column_carries_the_effort_the_record_reports_beside_the_model
     assert not opened.table.filtered("high").items, "a stored session has no reported level to find it by"
 
 
-def test_a_narrow_model_column_drops_the_effort_whole_and_keeps_the_other_columns():
+@pytest.mark.parametrize("tab", [DAEMONS, CHILDREN])
+@pytest.mark.parametrize("width", [100, 120, 140, 160])
+def test_the_reported_level_stays_beside_the_model_at_normal_widths(tab, width):
+    """The reported level is part of the required MODEL width: other columns hide or scroll, never the level."""
+    daemon = Daemon(
+        "d-1",
+        "builder",
+        "idle",
+        model="DeepSeek-Flash-Search",
+        effort="ultra",
+        workspace="/work",
+        title="t",
+        parent_session_id="me",
+        activity=NOW - 60,
+    )
+    opened = HubPage(data(daemons=(daemon,), me_id="me"), on_close=lambda: None)
+    opened._show(tab)
+
+    rows = _rendered(opened, width, 24)
+
+    assert rows[5].index("DeepSeek-Flash-Search · ultra") == _cell_at(opened, "MODEL")
+
+
+def test_a_narrow_window_hides_other_columns_before_dropping_the_level():
     from zettcode.commands.hub import COLUMN_GAP
 
     daemon = Daemon(
-        "d-1", "builder", "idle", model="gpt-6.2-sol", effort="high", workspace="/work", title="t", activity=NOW - 60
+        "d-1",
+        "builder",
+        "idle",
+        model="gpt-6.2-sol",
+        effort="high",
+        workspace="/work/zettcode/tools",
+        title="a longer title",
+        activity=NOW - 60,
     )
     opened = HubPage(data(daemons=(daemon,)), on_close=lambda: None)
     opened._show(DAEMONS)
     table = opened.table
     gaps = COLUMN_GAP * (len(table.widths) - 1)
-    minimum = table.name_width + COLUMN_GAP + sum(table.minimum_widths) + gaps
     full = table.name_width + COLUMN_GAP + sum(table.widths) + gaps
-    assert minimum < full, "the level really costs width"
+    assert table.minimum_widths == table.widths, "the reported level is required width, not a hint"
     _rendered(opened, 200, 24)  # the page's margins and marker do not depend on the width
     margin = opened.list.rect.width - opened._column_view().room
 
-    rows = _rendered(opened, minimum + margin, 24)
-    assert "[/] cols" not in rows[-1], "the level does not cost the table a column"
-    assert "WORKSPACE" in rows[3] and "/work" in rows[5]
-    assert rows[5].index("gpt-6.2-sol") == _cell_at(opened, "MODEL")
-    assert "·" not in rows[5], "the level goes whole, never cut into another word"
+    rows = _rendered(opened, full + margin - (table.widths[-1] + COLUMN_GAP), 24)
+    assert "[/] cols" in rows[-1], "a window short of every column scrolls the others instead of dropping the level"
+    assert rows[5].index("gpt-6.2-sol · high") == _cell_at(opened, "MODEL")
+    assert "WORKSPACE" not in rows[3], "the other columns are the ones that move out of the window"
 
     rows = _rendered(opened, full + margin, 24)
     assert rows[5].index("gpt-6.2-sol · high") == _cell_at(opened, "MODEL")
+    assert "WORKSPACE" in rows[3]
 
 
-def test_a_model_longer_than_its_column_is_cut_after_the_level_has_gone():
+def test_a_clipped_model_column_drops_the_level_whole_and_cuts_the_long_name():
+    """Only a column too narrow for the model and level together drops the level, whole, before cutting the name."""
     from zettcode.tui.testing import Harness
 
     daemon = Daemon("id", "builder", "idle", model="a-very-long-model-name", effort="high", workspace="/work")
@@ -1866,11 +1896,11 @@ def test_a_model_longer_than_its_column_is_cut_after_the_level_has_gone():
         drive.write("]")
     assert "MODEL" in title, "the column was scrolled to and is the only one left"
     assert "a-very-long-model" in row and "\u2026" in row, "a long model name is cut by its column like any value"
-    assert "·" not in row and "high" not in row, "the level goes before the name is cut"
+    assert "·" not in row and "high" not in row, "the clipped single column drops the level whole instead of cutting it"
 
 
-def test_a_filtered_table_keeps_the_level_dropped_whole():
-    """A search keeps the columns where they were, so a filtered table drops the level exactly as the whole one did."""
+def test_a_filtered_table_keeps_the_level_required_by_the_model_column():
+    """A search keeps the columns where they were, so the required level stays beside the model."""
     from zettcode.commands.hub import COLUMN_GAP
 
     launched = Daemon(
@@ -1888,15 +1918,18 @@ def test_a_filtered_table_keeps_the_level_dropped_whole():
     opened._set_query("high")
     rows = _rendered(opened, minimum + margin, 24)
     assert [item.value for item in opened.list.items] == ["d-1"], "only the row whose level matched is left"
-    assert rows[5].index("gpt-6.2-sol") == _cell_at(opened, "MODEL")
-    assert "·" not in rows[5], "the narrow window still drops the level whole"
+    assert rows[5].index("gpt-6.2-sol · high") == _cell_at(opened, "MODEL")
+
+    rows = _rendered(opened, minimum + margin - (table.widths[-1] + COLUMN_GAP), 24)
+    assert "[/] cols" in rows[-1]
+    assert rows[5].index("gpt-6.2-sol · high") == _cell_at(opened, "MODEL")
 
 
 def test_a_short_model_name_keeps_the_model_title_whole():
     """A name shorter than the title must not pull the column below ``MODEL`` and cut its own header.
 
-    ``o3`` is a real name, and the level beside it is the only thing that would make the column wider than the name;
-    the column's minimum is the names never below the title, so the header stays whole at every width that shows it.
+    ``o3`` is a real name, and the level beside it widens the column past the name; the column's required width is
+    never below the title, so the header stays whole at every width that shows it.
     """
     daemon = Daemon(
         "id",
@@ -1912,9 +1945,10 @@ def test_a_short_model_name_keeps_the_model_title_whole():
     )
     opened = HubPage(data(daemons=(daemon,)), on_close=lambda: None)
     opened._show(DAEMONS)
-    index = opened.table.titles.index("MODEL") - 1
+    table = opened.table
+    index = table.titles.index("MODEL") - 1
 
-    assert opened.table.minimum_widths[index] >= len("MODEL")
+    assert table.minimum_widths[index] == max(len("MODEL"), len("o3 · high"))
     seen = set()
     for width in range(80, 141, 2):
         head = _rendered(opened, width, 12)[3]
@@ -1923,8 +1957,8 @@ def test_a_short_model_name_keeps_the_model_title_whole():
     assert "MODEL" in seen
 
 
-def test_the_compaction_threshold_has_the_spare_before_the_level():
-    """Both hints ask for room, and the measured threshold is served first: the level waits for what is left."""
+def test_the_compaction_threshold_waits_for_spare_room_after_the_level():
+    """The reported level is required width; the optional threshold is written only where spare room holds it."""
     from zettcode.commands.hub import COLUMN_GAP
 
     daemon = Daemon(
@@ -1942,19 +1976,19 @@ def test_the_compaction_threshold_has_the_spare_before_the_level():
     opened = HubPage(data(daemons=(daemon,)), on_close=lambda: None)
     opened._show(DAEMONS)
     table = opened.table
-    ctx, model = (table.titles.index(title) - 1 for title in ("CTX", "MODEL"))
     gaps = COLUMN_GAP * (len(table.widths) - 1)
     minimum = table.name_width + COLUMN_GAP + sum(table.minimum_widths) + gaps
     full = table.name_width + COLUMN_GAP + sum(table.widths) + gaps
     _rendered(opened, 200, 24)  # the page's margins and marker do not depend on the width
-    margin = opened.list.rect.width - opened._column_view().room
+    overhead = 200 - (opened.list.rect.width - opened.list.MARKER_WIDTH)
 
-    rows = _rendered(opened, minimum + margin + table.widths[ctx] - table.minimum_widths[ctx] + 1, 24)
+    rows = _rendered(opened, minimum + overhead, 24)
+    assert "gpt-6.2-sol · high" in rows[5], "the reported level is part of the required column width"
+    assert "80%" not in rows[5], "the optional threshold waits for spare room"
+
+    rows = _rendered(opened, full + overhead, 24)
     assert "80%" in rows[5], "the threshold has the spare room"
-    assert "·" not in rows[5], "and the level waits until the threshold is whole"
-
-    rows = _rendered(opened, full + margin, 24)
-    assert "80%" in rows[5] and "· high" in rows[5]
+    assert "gpt-6.2-sol · high" in rows[5], "and the level stays whole beside it"
 
 
 def test_only_the_daemon_tabs_and_their_model_column_gain_the_level():
