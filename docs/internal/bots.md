@@ -37,8 +37,8 @@ decides and records what happens to a task; the program only dispatches it.
 ## Task record store (`zettcode.sdk.bot_tasks`)
 
 Each Bot owns one JSON ledger of the worktree tasks it has dispatched: `~/.zettcode/bot-tasks/<bot_id>.json` (or a
-`tasks_dir` passed to `BotTaskStore`). Writes are atomic (temp file + replace, mode `0600`), per-ledger access is
-serialized by a file lock beside the ledger, and an unreadable ledger is preserved as
+`tasks_dir` passed to `BotTaskStore`). Writes are atomic (temp file + replace, mode `0600`) and serialized per ledger by
+a file lock beside it (reads take no file lock and see a whole file); an unreadable ledger is preserved as
 `<bot_id>.json.corrupt.<stamp>` before being replaced.
 
 The on-disk schema is versioned (`"version": 2`, tasks keyed by task id). A ledger whose `version` is not 2 (no

@@ -3152,7 +3152,11 @@ def _is_in_at(workspace: str, here: Path, cwd: str) -> bool:
 
 
 def _is_in(workspace: str, here: Path) -> bool:
-    """Return whether a daemon's workspace is the reader's, remembered by its pair of paths (and cwd when relative)."""
+    """Return whether a daemon's workspace is the reader's, remembered by its expanded path (and cwd when relative).
+
+    A ``~`` path is keyed by what it expanded to, since that expansion reads ``HOME``; a relative path is keyed
+    with the working directory it resolves against.
+    """
     if not workspace:
         return False
     try:
@@ -3165,7 +3169,7 @@ def _is_in(workspace: str, here: Path) -> bool:
             cwd = os.getcwd()
         except OSError:
             cwd = ""
-    return _is_in_at(workspace, here, cwd)
+    return _is_in_at(str(expanded), here, cwd)
 
 
 _is_in.cache_clear = _is_in_at.cache_clear  # type: ignore[attr-defined]

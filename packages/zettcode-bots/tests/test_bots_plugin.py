@@ -885,6 +885,47 @@ async def test_round9_detail_async_custom_store_and_error_retry(tmp_path: Path, 
     widget.on_unmount()
 
 
+async def test_bot_task_detail_async_load_wakes_the_app_to_repaint():
+    """A load that finishes between events must ask the frame loop for a frame, success or failure."""
+    task = BotTask(task_id="t1", bot_id="rel", title="Build", prompt="p", status="running", daemon_session_id="d1")
+    detail = BotTaskDetailWidget(
+        task,
+        on_close=lambda: None,
+        transcript_loader=lambda _task: WorkerTranscript(
+            daemon_session_id="d1",
+            daemon_status="idle",
+            messages=(WorkerMessage(role="assistant", text="Loaded off-thread"),),
+        ),
+        daemon_loader=lambda _task: None,
+    )
+    harness = Harness(detail, width=80, height=20)
+    harness.app.scheduler.poll(now=harness.app.clock() + 1.0)
+    assert not harness.app.scheduler.pending
+    assert detail._load_task is not None
+    await asyncio.wait_for(detail._load_task, 5.0)
+    assert harness.app.scheduler.pending, "a transcript that arrives between events still asks for a frame"
+    assert "Loaded off-thread" in harness.text()
+
+    def failing_loader(_task: BotTask) -> WorkerTranscript:
+        raise OSError("disk unreachable")
+
+    failing = BotTaskDetailWidget(
+        task,
+        on_close=lambda: None,
+        transcript_loader=failing_loader,
+        daemon_loader=lambda _task: None,
+    )
+    failing_harness = Harness(failing, width=80, height=20)
+    failing_harness.app.scheduler.poll(now=failing_harness.app.clock() + 1.0)
+    assert not failing_harness.app.scheduler.pending
+    assert failing._load_task is not None
+    await asyncio.wait_for(failing._load_task, 5.0)
+    assert failing_harness.app.scheduler.pending, "a failed load also wakes the frame loop to show the error"
+    assert "disk unreachable" in failing_harness.text()
+    detail.on_unmount()
+    failing.on_unmount()
+
+
 async def test_bot_task_detail_async_failing_loader_retries_only_on_r():
     task = BotTask(task_id="t1", bot_id="rel", title="Build", prompt="p", status="running", daemon_session_id="d1")
     load_calls = 0
@@ -1064,6 +1105,24 @@ def test_bot_editor_page_validation_cycling_and_submit(tmp_path: Path):
     )
     assert custom_editor.submit() is True
     assert custom_saved[0].role == "my_plugin_role"
+
+
+def test_bot_editor_error_wakes_the_app_to_repaint(tmp_path: Path):
+    """A persistence error arrives from a background submit, so the modal has to ask for a frame itself."""
+    repo = (tmp_path / "repo").resolve()
+    repo.mkdir()
+    editor = BotEditorPage(
+        default_workspace=repo,
+        roles=BUILTIN_BOT_ROLES,
+        on_submit=lambda _draft: None,
+        on_cancel=lambda: None,
+    )
+    harness = Harness(editor, width=70, height=16)
+    harness.app.scheduler.poll(now=harness.app.clock() + 1.0)
+    assert not harness.app.scheduler.pending
+    editor.set_error("Bot registry lock timed out")
+    assert editor._error == "Bot registry lock timed out"
+    assert harness.app.scheduler.pending
 
 
 async def test_tui_bot_command_and_sidebar_integration_end_to_end(tmp_path: Path, monkeypatch):
