@@ -8,6 +8,7 @@ result are shaped by the same rules.
 from __future__ import annotations
 
 import base64
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any, cast
 
 from .schemas import (
@@ -45,7 +46,7 @@ from .schemas import (
 )
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
-    from zettcode.sdk.bot_tasks import BotTask, BotTaskCounts
+    from zettcode.sdk.bot_tasks import BotTask
     from zettcode.sdk.bots import BotRecord
     from zettcode.sdk.events import AnyEvent
     from zettcode.sdk.session import Session
@@ -89,20 +90,19 @@ def bot_role_out(role: BotRole) -> BotRoleOut:
     )
 
 
-def bot_counts_out(counts: BotTaskCounts) -> BotTaskCountsOut:
-    """Return a Bot's task status counts as JSON."""
+def bot_task_counts_out(tasks: Sequence[BotTask]) -> BotTaskCountsOut:
+    """Return a Bot's task status counts, summed from the task records the ledger holds."""
     return BotTaskCountsOut(
-        running=counts.running,
-        pending=counts.pending,
-        completed=counts.completed,
-        failed=counts.failed,
-        cancelled=counts.cancelled,
-        total=counts.total,
+        running=sum(1 for task in tasks if task.status == "running"),
+        completed=sum(1 for task in tasks if task.status == "completed"),
+        failed=sum(1 for task in tasks if task.status == "failed"),
+        cancelled=sum(1 for task in tasks if task.status == "cancelled"),
+        total=len(tasks),
     )
 
 
-def bot_out(bot: BotRecord, counts: BotTaskCounts) -> BotOut:
-    """Return one registered Bot and its task counts as JSON."""
+def bot_out(bot: BotRecord, tasks: Sequence[BotTask]) -> BotOut:
+    """Return one registered Bot and its task status counts as JSON."""
     perm: PermissionName = (
         cast(PermissionName, bot.worker_permission)
         if bot.worker_permission in ("deny", "ask", "safe", "full")
@@ -124,11 +124,11 @@ def bot_out(bot: BotRecord, counts: BotTaskCounts) -> BotOut:
         deleting=bot.deleting,
         created_at=bot.created_at,
         updated_at=bot.updated_at,
-        counts=bot_counts_out(counts),
+        counts=bot_task_counts_out(tasks),
     )
 
 
-def bot_task_out(task: BotTask, *, warning: str | None = None) -> BotTaskOut:
+def bot_task_out(task: BotTask) -> BotTaskOut:
     """Return one Bot task as JSON."""
     perm: PermissionName | None = (
         cast(PermissionName, task.permission) if task.permission in ("deny", "ask", "safe", "full") else None
@@ -139,7 +139,7 @@ def bot_task_out(task: BotTask, *, warning: str | None = None) -> BotTaskOut:
         title=task.title,
         prompt=task.prompt,
         status=task.status,
-        depends_on=list(task.depends_on),
+        note=task.note,
         branch=task.branch,
         base_ref=task.base_ref,
         worktree_path=str(task.worktree_path) if task.worktree_path is not None else None,
@@ -147,15 +147,7 @@ def bot_task_out(task: BotTask, *, warning: str | None = None) -> BotTaskOut:
         permission=perm,
         model=task.model,
         effort=task.effort,
-        summary=task.summary,
-        output_excerpt=task.output_excerpt,
-        error=task.error,
-        review_status=task.review_status,
-        review_note=task.review_note,
-        warning=warning,
         created_at=task.created_at,
-        started_at=task.started_at,
-        finished_at=task.finished_at,
         updated_at=task.updated_at,
     )
 

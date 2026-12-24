@@ -56,6 +56,7 @@ from .schemas import (
     BotTaskOut,
     BotTasksOut,
     BotTaskStatusName,
+    BotTaskUpdate,
     BotUpdate,
     CancelledOut,
     ClosedOut,
@@ -123,9 +124,9 @@ from .schemas import (
     WorkspaceUsageOut,
 )
 from .serialize import (
-    bot_counts_out,
     bot_out,
     bot_role_out,
+    bot_task_counts_out,
     bot_task_out,
     check_out,
     compaction_out,
@@ -1120,11 +1121,11 @@ def create_app(
 
     @protected.get("/bots", response_model=BotsOut, tags=["bots"])
     async def list_bots(runner: RunnerDep) -> BotsOut:
-        """List all registered Bots along with their live task counts."""
+        """List all registered Bots along with their task status counts."""
         coordinator = runner.bots
         bots = await asyncio.to_thread(coordinator.list_bots, include_deleting=True)
-        counts = await asyncio.to_thread(lambda: [coordinator.counts(bot.bot_id) for bot in bots])
-        return BotsOut(bots=[bot_out(bot, count) for bot, count in zip(bots, counts, strict=True)])
+        ledgers = await asyncio.to_thread(lambda: [coordinator.tasks.list_tasks(bot.bot_id) for bot in bots])
+        return BotsOut(bots=[bot_out(bot, tasks) for bot, tasks in zip(bots, ledgers, strict=True)])
 
     def _runner_store_root(runner: Runner, workspace: Path) -> Path | None:
         from zettcode.config import load_config
@@ -1206,16 +1207,16 @@ def create_app(
                 pinned=body.pinned,
             )
         )
-        counts = await asyncio.to_thread(coordinator.counts, created.bot_id)
-        return bot_out(created, counts)
+        tasks = await asyncio.to_thread(coordinator.tasks.list_tasks, created.bot_id)
+        return bot_out(created, tasks)
 
     @protected.get("/bots/{bot_id}", response_model=BotOut, tags=["bots"])
     async def get_bot(bot_id: str, runner: RunnerDep) -> BotOut:
-        """Fetch one registered Bot and its task counts."""
+        """Fetch one registered Bot and its task status counts."""
         coordinator = runner.bots
         record = await asyncio.to_thread(coordinator.registry.get, bot_id, include_deleting=True)
-        counts = await asyncio.to_thread(coordinator.counts, record.bot_id)
-        return bot_out(record, counts)
+        tasks = await asyncio.to_thread(coordinator.tasks.list_tasks, record.bot_id)
+        return bot_out(record, tasks)
 
     @protected.patch("/bots/{bot_id}", response_model=BotOut, tags=["bots"])
     async def update_bot(bot_id: str, body: BotUpdate, runner: RunnerDep) -> BotOut:
@@ -1237,16 +1238,16 @@ def create_app(
             )
         store_root = await asyncio.to_thread(_runner_store_root, runner, existing.workspace)
         updated = await asyncio.to_thread(partial(coordinator.update_bot, bot_id, store_root=store_root, **fields))
-        counts = await asyncio.to_thread(coordinator.counts, updated.bot_id)
-        return bot_out(updated, counts)
+        tasks = await asyncio.to_thread(coordinator.tasks.list_tasks, updated.bot_id)
+        return bot_out(updated, tasks)
 
     @protected.delete("/bots/{bot_id}", response_model=BotOut, tags=["bots"])
     async def delete_bot(bot_id: str, runner: RunnerDep, cleanup_worktrees: bool = False) -> BotOut:
-        """Stop running tasks for a Bot, remove its ledger, and delete it from the registry."""
+        """Stop the Bot's workers, remove its ledger and worktrees, and delete it from the registry."""
         coordinator = runner.bots
-        counts = await asyncio.to_thread(coordinator.counts, bot_id)
+        tasks = await asyncio.to_thread(coordinator.tasks.list_tasks, bot_id)
         deleted = await coordinator.delete_bot(bot_id, cleanup_worktrees=cleanup_worktrees)
-        return bot_out(deleted, counts)
+        return bot_out(deleted, tasks)
 
     @protected.get("/bots/{bot_id}/tasks", response_model=BotTasksOut, tags=["bots"])
     async def list_bot_tasks(
@@ -1256,38 +1257,59 @@ def create_app(
     ) -> BotTasksOut:
         """List tasks tracked in one Bot's ledger, optionally filtered by status."""
         coordinator = runner.bots
-        tasks = await asyncio.to_thread(partial(coordinator.list_tasks, bot_id, status=status))
-        counts = await asyncio.to_thread(coordinator.counts, bot_id)
+        tasks = await asyncio.to_thread(coordinator.list_tasks, bot_id)
+        filtered = [task for task in tasks if status is None or task.status == status]
         return BotTasksOut(
             bot_id=bot_id,
-            counts=bot_counts_out(counts),
-            tasks=[bot_task_out(task) for task in tasks],
+            counts=bot_task_counts_out(tasks),
+            tasks=[bot_task_out(task) for task in filtered],
         )
 
     @protected.post("/bots/{bot_id}/tasks", response_model=BotTaskOut, tags=["bots"], status_code=201)
-    async def submit_bot_task(bot_id: str, body: BotTaskCreate, runner: RunnerDep) -> BotTaskOut:
-        """Enqueue a new worktree task for a Bot and optionally start eligible queued tasks."""
-        coordinator = runner.bots
-        task = await coordinator.submit_task(
+    async def dispatch_bot_task(bot_id: str, body: BotTaskCreate, runner: RunnerDep) -> BotTaskOut:
+        """Dispatch a worktree task for a Bot: create its worktree and worker daemon, record it, and send the brief."""
+        task = await runner.bots.dispatch_task(
             bot_id,
             body.title,
             body.prompt,
-            task_id=body.task_id,
-            depends_on=body.depends_on,
             branch=body.branch,
             base_ref=body.base_ref,
             permission=body.permission,
             model=body.model,
             effort=body.effort,
-            auto_start=body.auto_start,
         )
         return bot_task_out(task)
 
     @protected.get("/bots/{bot_id}/tasks/{task_id}", response_model=BotTaskOut, tags=["bots"])
     async def get_bot_task(bot_id: str, task_id: str, runner: RunnerDep) -> BotTaskOut:
-        """Fetch one task from a Bot's ledger, including its output excerpt and status."""
+        """Fetch one task from a Bot's ledger."""
         task = await asyncio.to_thread(runner.bots.get_task, bot_id, task_id)
         return bot_task_out(task)
+
+    @protected.patch("/bots/{bot_id}/tasks/{task_id}", response_model=BotTaskOut, tags=["bots"])
+    async def update_bot_task(bot_id: str, task_id: str, body: BotTaskUpdate, runner: RunnerDep) -> BotTaskOut:
+        """Update the Bot-managed status and/or note of one task."""
+        fields = body.model_dump(exclude_unset=True)
+        if not fields:
+            raise ConfigurationError("Name at least one of status or note to change")
+        task = await runner.bots.update_task(
+            bot_id,
+            task_id,
+            status=fields.get("status"),
+            note=fields.get("note"),
+        )
+        return bot_task_out(task)
+
+    @protected.delete("/bots/{bot_id}/tasks/{task_id}", response_model=BotTaskOut, tags=["bots"])
+    async def delete_bot_task(
+        bot_id: str,
+        task_id: str,
+        runner: RunnerDep,
+        remove_worktree: bool = False,
+    ) -> BotTaskOut:
+        """Stop a task's worker daemon, delete its record, and optionally remove its worktree."""
+        deleted = await runner.bots.delete_task(bot_id, task_id, remove_worktree=remove_worktree)
+        return bot_task_out(deleted)
 
     @protected.post("/bots/{bot_id}/tasks/{task_id}/cancel", response_model=BotTaskOut, tags=["bots"])
     async def cancel_bot_task(
@@ -1296,15 +1318,9 @@ def create_app(
         runner: RunnerDep,
         body: BotTaskCancelIn | None = None,
     ) -> BotTaskOut:
-        """Cancel a pending or running Bot task, stopping its worktree daemon if running."""
-        from zettcode.sdk.bot_runner import TaskCancelWorktreeError
-
-        reason = body.reason if body is not None else "Cancelled by user"
+        """Stop a task's worker daemon, mark its record cancelled, and optionally remove its worktree."""
         cleanup = body.cleanup_worktree if body is not None else False
-        try:
-            task = await runner.bots.cancel_task(bot_id, task_id, reason=reason, cleanup_worktree=cleanup)
-        except TaskCancelWorktreeError as error:
-            return bot_task_out(error.task, warning=str(error))
+        task = await runner.bots.cancel_task(bot_id, task_id, cleanup_worktree=cleanup)
         return bot_task_out(task)
 
     @protected.post("/doctor", response_model=DoctorOut, tags=["models"])

@@ -46,10 +46,6 @@ __all__ = [
 
 logger = logging.getLogger("zettcode.sdk.bots")
 
-# TODO(refactor step 2): temporary import-compatibility constant for zettcode-app, which still imports it; remove it
-# once app's wakeup hooks are adapted to the task record store.
-BOT_WAKEUP_SENDER_ID = "bot-tasks"
-
 SpawnWorker = Callable[..., Awaitable[DaemonInfo]]
 StopWorker = Callable[..., Awaitable[str]]
 ListWorkers = Callable[[], list[DaemonInfo]]
@@ -284,23 +280,6 @@ def read_worker_transcript(
         messages=tuple(messages),
         log_tail=log_tail,
     )
-
-
-# TODO(refactor step 3): temporary import-compatibility shim for zettcode-server, which still imports this error; keep
-# it out of ``__all__`` and remove it once callers stop importing it.
-class TaskCancelWorktreeError(ConfigurationError):
-    """Raised when a task was cancelled successfully but removing its worktree failed.
-
-    Kept for callers that still import it; :meth:`BotCoordinator.cancel_task` now logs worktree cleanup failures
-    instead of raising.
-    """
-
-    def __init__(self, task: BotTask, worktree_error: Exception) -> None:
-        self.task = task
-        self.worktree_error = worktree_error
-        super().__init__(
-            f"Cancelled task {task.task_id}, but failed to remove worktree {task.worktree_path}: {worktree_error}"
-        )
 
 
 class BotCoordinator:

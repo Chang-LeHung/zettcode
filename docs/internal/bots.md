@@ -1,64 +1,184 @@
 # Bot Framework Architecture
 
-This document records the agreed architecture and 4-PR roadmap for Orca-style **Bot** capabilities in ZettCode.
+This document describes the Bot-task architecture as implemented today: durable Bot records, a per-Bot task record
+ledger, worktree dispatch through the Bot's own hosted session, and the plugin/UI surface built on top. The Bot
+decides and records what happens to a task; the program only dispatches it.
 
-## Goals & Principles
+## Goals & principles
 
 1. **Mode-aware agent runtime over `zett-agent` without forking it.**
-   - Every session carries a durable `mode` (default `"general"`, `"bot"` for Bot sessions) and optional `bot_id`, persisted in `SessionMetadata` (`metadata.json`).
-   - Every `zett-agent` request injects `context.metadata["mode"]` (and `"bot_id"` when present) through `AgentClient.stream(..., metadata=...)` / `run(..., metadata=...)`.
-   - Built-in coding tools (`CodingBundle`) remain available in `mode="bot"`; differences in behavior come from plugins dynamically inspecting `session_mode(context)` inside `on_tool(context)` and `on_state(context)` (injecting a Bot's role, orchestration prompt, and worktree task dispatch tools).
-2. **First-class Bot entities with VS Code-style left hierarchy and an extensible right sidebar.**
-   - Left sidebar splits into collapsible top-level sections: `BOTS` (each Bot is a first-class entity targeting a workspace/repo with one persistent primary `mode="bot"` conversation) and `WORKSPACES` (existing Workspace → Sessions hierarchy).
-   - Right sidebar is a general, plugin-extensible slot (`RightPanelProvider` ABC in `zettcode-plugin-api`) with a draggable divider, cold-boot zero-overhead lazy loading, auto-open on matching `mode="bot"` sessions, auto-collapse on `"general"` sessions, and graceful collapse on narrow terminals.
+   - Every session carries a durable `mode` (default `"general"`, `"bot"` for Bot sessions) and optional `bot_id`,
+     persisted in `SessionMetadata` (`metadata.json`).
+   - Every `zett-agent` request injects `context.metadata["mode"]` (and `"bot_id"` when present) through
+     `AgentClient.stream(..., metadata=...)` / `run(..., metadata=...)`.
+   - Built-in coding tools (`CodingBundle`) remain available in `mode="bot"`; mode-specific behavior comes from
+     plugins that inspect `session_mode(context)` and `on_state`/`on_tool` (role prompt and Bot task tools).
+2. **First-class Bot entities with a VS Code-style left hierarchy and an extensible right sidebar.**
+   - The left sidebar splits into collapsible top-level sections: `BOTS` (each Bot is a first-class entity targeting a
+     workspace/repo with one persistent primary `mode="bot"` conversation) and `WORKSPACES`.
+   - The right sidebar is a plugin-extensible slot (`RightPanelProvider` in `zettcode-plugin-api`); `zettcode-bots`
+     contributes the `BotTasksPanel` for `mode="bot"` sessions.
 3. **Strict layering (`packages/zettcode/tests/test_structure.py`).**
-   - `zettcode-engine`: `mode`, `bot_id`, `session_mode()`, `BotRole` contract & registry. Imports nothing from `sdk`, `daemon`, `broker`, `server`, `tui`, or `app`.
-   - `zettcode-plugin-api`: `RightPanelProvider` and `RightPanelContext` ABCs plus re-exports of engine mode/role contracts.
-   - `zettcode-sdk` & `zettcode-server`: Bot registry (`~/.zettcode/bots.json`), git worktree manager, persistent task ledger (`pending`/`running`/`completed`/`failed`/`cancelled`) with dependency & concurrency queue (default 5), daemon orchestration (`--permission` per Bot, default `full`), and HTTP/stdio endpoints. The coordinator owns no broker session of its own: see *Host-owned task flow* below.
-   - `zettcode-app`: Left `BOTS` + `WORKSPACES` sidebar hierarchy, right sidebar slot & divider, unified pointer/hover management, focus/keybinds, and the two host hooks a Bot needs (`bot_session_client`, `deliver_bot_wakeup`).
-   - `zettcode-bots`: Program-internal plugin distribution (`zettcode.plugin` + `zettcode.tui`) providing built-in role presets (e.g. `orchestrator`), mode-gated prompt injection & task dispatch tools, the `bot_review_task` acceptance tool, interactive right-hand `BotTasksPanel` (task status, review verdict, daemon log, cancel, open the worker session), and `/bot` management.
+   - `zettcode-engine`: `session_mode` (`mode`, `bot_id`, `BotRole` contract & registry), `paths` defaults. Imports
+     nothing from `sdk`, `daemon`, `broker`, `server`, `tui`, or `app`.
+   - `zettcode-plugin-api`: `RightPanelProvider` and `RightPanelContext` ABCs plus re-exports of the engine's
+     mode/role contracts.
+   - `zettcode-sdk`: Bot registry (`bots.py`), task record store (`bot_tasks.py`), coordinator and worker transcript
+     helpers (`bot_runner.py`), Git worktree manager (`worktrees.py`). The coordinator owns no broker session of its
+     own: see *Host-owned dispatch* below.
+   - `zettcode-server`: Bot registry and task routes (`app.py`, `schemas.py`, `serialize.py`) and the host binding
+     for the Bot conversations it holds open (`runner.py`).
+   - `zettcode-bots`: program-internal plugin distribution (`zettcode.plugin` + `zettcode.tui`) providing built-in
+     role presets, mode-gated prompt injection and task tools, the interactive right-hand `BotTasksPanel`, `/bot`
+     management, and left-sidebar `BOTS` creation/editing.
+   - `zettcode-app`: left `BOTS` + `WORKSPACES` sidebar hierarchy, the right sidebar slot and divider, and the Bot
+     host hook (`bot_session_client`) that binds dispatch for its primary session.
 
-## Host-owned task flow
+## Task record store (`zettcode.sdk.bot_tasks`)
 
-The Bot's conversation is hosted by the process that holds it — the terminal's primary session, or a server slot. That
-host, not a coordinator identity, is where a task is dispatched from and where its worker replies.
+Each Bot owns one JSON ledger of the worktree tasks it has dispatched: `~/.zettcode/bot-tasks/<bot_id>.json` (or a
+`tasks_dir` passed to `BotTaskStore`). Writes are atomic (temp file + replace, mode `0600`), per-ledger access is
+serialized by a file lock beside the ledger, and an unreadable ledger is preserved as
+`<bot_id>.json.corrupt.<stamp>` before being replaced.
 
-- **Dispatch.** `BotCoordinator` sends a task's brief with the Bot session's own client (`Client.send(...,
-  direct=True)`), which the broker already allows between native sessions; the worker runs it as its own prompt and
-  `send_back`s the answer to that session. A host may inject a `dispatch_prompt` callable instead; it must send from
-  the Bot's session, which is every worker's `parent_session_id`.
-- **Hosting.** `hosted(bot)` is true while the host holds the conversation (a custom dispatcher, or `bot_client(bot)`
-  returning the session's client, in bot mode with the matching `bot_id`). An unhosted Bot claims nothing, launches
-  nothing and is not reconciled: its tasks wait in `pending`. A Bot that stops being hosted mid-launch has its worker
-  stopped, its worktree removed and the task returned to `pending`. When the worker cannot be stopped it is recorded
-  on the task, the task fails and the task is marked: reconcile stops only marked workers of the Bot's current
-  generation, and clears the mark once the worker is gone, so a later session that reuses the id is left alone.
-- **Result file.** A worker started with `--result-file` writes its outcome once, before it replies
-  (`~/.zettcode/bot-results/<bot_id>/<task_id>-<claim>.json`), only for a direct turn from the session that started
-  it (its parent; without one nothing is recorded), and the file names that sender. `reconcile` applies a result only
-  when it names the task's own worker and the Bot's own session, to a worker that is idle, gone or already on a later
-  turn. The file stays until the notification is recorded; a result that can never apply is removed, and a finished
-  task whose file is still there has its notification replayed unless the ledger already holds one for it.
-- **Wakeups.** Completion wakeups are delivered through the host's `notify_bot` callable (the terminal queues a
-  relayed message; the server holds one in the Bot's inbox). Each is written to the ledger before delivery and
-  removed once the host has accepted it; delivery for one Bot is serialized. With no notifier, or when the host
-  cannot take one, the wakeup stays in the ledger until the Bot is hosted again. Both hosts queue in memory, so a
-  host that exits after accepting a wakeup and before the Bot's next turn takes it has lost it: a wakeup is durable
-  until the host accepts it, not after.
-- **Review.** Execution status and acceptance are separate: the host records `completed` / `failed`, and the Bot
-  records `accepted` / `needs_changes` with `bot_review_task` after it has checked the branch.
-- **Hosts.** The terminal binds host hooks for its primary session (`bot_session_client`, `deliver_bot_wakeup`) and
-  resumes a Bot when its session is opened, bound, its panel is mounted or the broker connection comes up; a
-  secondary session is hosted by its workspace's server process, which binds its own hooks and resumes a Bot after
-  its conversation has joined the broker on a slot that stays open. Both prime the coordinator's worker map before
-  the Bot becomes reachable, so a reply from a worker that was already running is consumed as a worker reply and not
-  as an ordinary message.
+The on-disk schema is versioned (`"version": 2`, tasks keyed by task id). A ledger with no version marker or a
+version below 2 belongs to an older release and is **discarded on read**, not migrated: the store returns an empty
+task list and the next write stores the current format. Records whose `task_id` key, `bot_id`, or shape do not
+match are dropped on load.
 
-## 4-PR Delivery Roadmap
+`BotTask` is a frozen record with these fields:
 
-| PR | Scope | Packages |
-| --- | --- | --- |
-| **PR 1** | Session `mode` / `bot_id` persistence & `AgentRunContext.metadata` injection, `BotRole` registry contract, `RightPanelProvider` ABC + `TuiGroups` hook, SDK/Server session `mode` plumbing | `zettcode-engine`, `zettcode-plugin-api`, `zettcode-sdk`, `zettcode-server`, `zettcode-app` (loader/groups) |
-| **PR 2** | Left sidebar VS Code-style `BOTS` + `WORKSPACES` collapsible sections & Right extensible sidebar slot, draggable divider, width budget, auto show/hide, focus & keybinds | `zettcode-app` |
-| **PR 3** | Bot registry (`~/.zettcode/bots.json`), git worktree manager, persistent task ledger & concurrency/dependency queue, worktree daemon launcher + broker completion wakeups, Server endpoints | `zettcode-sdk`, `zettcode-server` |
-| **PR 4** | `zettcode-bots` plugin: built-in `orchestrator` role, mode-gated agent tools & prompt injection, right-sidebar `BotTasksPanel` with details/cancel, `/bot` & sidebar creation/editing, end-to-end tests | `zettcode-bots`, `zettcode-app`, `zettcode` |
+| Field | Meaning |
+| --- | --- |
+| `bot_id`, `task_id` | Owning Bot and the task's id (`t-<8 hex>` allocated at dispatch, or an explicit valid id). |
+| `title`, `prompt` | Human title and the instructions the worker received. |
+| `status` | `running`, `completed`, `failed`, or `cancelled` (`VALID_TASK_STATUSES`). |
+| `note` | Free-form Bot note (empty by default). |
+| `branch`, `base_ref` | Git branch created/used for the worktree and the base ref it started from. |
+| `worktree_path` | Worktree directory (`Path` or `None`). |
+| `daemon_session_id` | Worker daemon session id when a daemon was spawned, else `None`. |
+| `model`, `effort`, `permission` | Resolved worker settings for this dispatch. |
+| `created_at`, `updated_at` | Unix seconds; `updated_at` moves on every status/note update. |
+
+`BotTaskStore` exposes `allocate_task_id(bot_id)`, `create_task(bot_id, title, prompt, *, task_id=None, branch="",
+worktree_path=None, daemon_session_id=None, model=None, effort=None, permission=None, base_ref=None)`,
+`list_tasks(bot_id)` (ordered by `created_at`, then `task_id`), `get_task(bot_id, task_id)`, `update_task(bot_id,
+task_id, *, status=None, note=None)`, `delete_task(bot_id, task_id)`, and `delete_bot_tasks(bot_id)`. Titles and
+prompts must not be blank; task ids match `[A-Za-z0-9][A-Za-z0-9._-]*` and must be unique per Bot; an unknown
+status raises `ConfigurationError` and an unknown task raises `BotTaskNotFoundError`.
+
+There is **no queue, scheduler, lease, dependency graph (`depends_on`), result file, wakeup record, or review
+state** in the ledger. A record is created once by dispatch and afterwards only its `status` and `note` change, and
+only the Bot changes them (through `bot_update_task`).
+
+## Host-owned dispatch
+
+The Bot's conversation is hosted by the process that holds it — the terminal's primary session, or a server slot.
+That host, not a coordinator identity, is where a task is dispatched from and where its worker replies.
+
+- **Hosting.** `bot_client(bot)` is the host hook: it returns the session's client when the process holds the Bot's
+  conversation in `bot` mode with the matching `bot_id` (a locked or different session is not a host).
+  `hosted(bot)` is true while that client answers with the Bot's `session_id`; `bind_host(*, bot_client=None)`
+  replaces or clears the hook. `dispatch_task` requires the Bot record to have a `session_id` and this process to
+  host it; otherwise it raises `SendError("offline", ...)` before creating anything. There is no separate
+  `dispatch_prompt` hook.
+- **Dispatch lifecycle.** `BotCoordinator.dispatch_task(bot_id, title, prompt, *, branch=None, base_ref=None,
+  permission=None, model=None, effort=None)` serializes per Bot and then:
+  1. validates the hosted Bot session and non-blank title/prompt;
+  2. allocates a task id and creates the worktree (`WorktreeManager.create(bot_id, task_id, workspace, branch=...,
+     base_ref=base_ref or bot.base_branch)`);
+  3. resolves `permission`/`model`/`effort` from the arguments or the Bot record and spawns a worker daemon in the
+     worktree (name `bot-<bot_id>-<task_id>`, title `<bot name>: <title>`, `parent_session_id=bot.session_id`);
+  4. persists the `running` task record with the worktree, branch, base ref, daemon id, and resolved settings;
+  5. formats the brief with `format_worker_prompt(bot, task, worktree)` and sends it through the Bot's own client:
+     `send(daemon_session_id, brief, direct=True, mode="followup")`. A delivery that does not report `direct` raises
+     `SendError("rejected", ...)`.
+  6. On any failure after a worktree, daemon, or record exists, it cleans up all three best-effort (stop daemon,
+     remove worktree, delete the created branch when the dispatch created it, delete the record). `ZettCodeError`
+     subclasses are re-raised unchanged; other exceptions are wrapped in `ConfigurationError`; cancellation passes
+     through unwrapped. A successful dispatch emits a change notification for the Bot.
+- **Worker session.** The worker daemon runs the brief as a direct prompt and **stays idle after the turn** in the
+  same worktree and branch. Follow-ups go to its `daemon_session_id` with the session `send_message` tool. Its
+  final reply is sent back to the Bot session (its parent) and arrives there as an **ordinary incoming message**:
+  neither the terminal nor the server intercepts or consumes it, and the program never updates the task record from
+  it. The Bot inspects the branch diff and test output, then records the outcome itself with `bot_update_task`.
+- **No reconciliation.** Opening or joining a Bot conversation starts no background work: there are no wakeups to
+  deliver, no result files to apply, and no pending tasks to reconcile. A Bot reads its ledger with `bot_list_tasks`
+  and `bot_get_task` when it is next prompted. `bot_get_task` adds live daemon state (from the daemon list) and a
+  bounded excerpt of the worker's latest assistant reply by reading the worker's persisted session transcript
+  (`read_worker_transcript`).
+
+## Bot-managed status and note
+
+Execution and judgement are the Bot's own: the program writes `running` when it creates the record, and `status` and
+`note` change only through `BotTaskStore.update_task` (called by `BotCoordinator.update_task` and the
+`bot_update_task` tool). Invalid statuses (anything outside `running`/`completed`/`failed`/`cancelled`) and missing
+tasks are refused before any write. Every successful update moves `updated_at` and notifies change listeners; the
+worker daemon is never touched by an update. `bot_update_task(status=None, note=None)` leaves a field unchanged when
+it is omitted; `note=""` clears the note.
+
+## Cancellation, deletion, and teardown
+
+- `BotCoordinator.cancel_task(bot_id, task_id, *, cleanup_worktree=False)` stops the recorded worker daemon (a missing
+  daemon is ignored; any other stop failure propagates and leaves the task running so the caller can retry), marks the
+  record `cancelled`, and, when asked, removes the worktree. A failed worktree removal is logged and never blocks the
+  cancellation (`cleanup_worktree` defaults to false, and the branch is kept).
+- `BotCoordinator.delete_task(bot_id, task_id, *, remove_worktree=False)` stops the worker best-effort (any failure is
+  logged), optionally removes the worktree best-effort, and deletes the record. The deleted `BotTask` is returned.
+- `BotCoordinator.delete_bot(bot_id, *, cleanup_worktrees=False)` stops every recorded worker and, when asked, removes
+  every recorded worktree (both best-effort), deletes the Bot's ledger, detaches its session metadata back to
+  `general`, and removes the registry entry. A registry record left `deleting=True` after a partial teardown stays
+  visible to `GET /bots` and `GET /bots/{bot_id}` and deleting it again finishes the teardown; task routes treat a
+  deleting Bot as unavailable (`404 not_found`).
+- `max_concurrency` is stored on the Bot record as an advisory limit for the Bot's own prompt; nothing enforces or
+  schedules against it. Likewise `worker_permission`, `model`, `effort`, and `base_branch` are defaults the dispatch
+  resolves overrides against.
+
+## Plugin surface (`zettcode-bots`)
+
+- **Roles.** Built-in `BotRole` presets (`orchestrator`, `implementer`, `reviewer`, `debugger`, `maintainer`) whose
+  prompts teach the task-record lifecycle: dispatch, review the worker's diff/tests yourself, record the outcome with
+  `bot_update_task`, follow up with `send_message`, and treat `max_concurrency` as advisory. No role mentions the
+  removed review tool, dependency graph, or wakeups.
+- **Tools.** In `mode="bot"` (and never for a subagent run) the plugin registers `bot_dispatch_task(title, prompt,
+  branch=..., base_ref=..., permission=..., model=..., effort=...)`, `bot_list_tasks(status=None)`,
+  `bot_get_task(task_id)` (record + live daemon info + bounded last reply), `bot_update_task(task_id, status=None,
+  note=None)`, `bot_cancel_task(task_id, cleanup_worktree=False)`, and `bot_delete_task(task_id,
+  remove_worktree=False)`.
+- **Panel.** `BotTasksPanel` groups rows by stored status (`Running`, `Completed`, `Failed`, `Cancelled`), newest
+  first within a group, with collapsible sections and a details overlay carrying the task record, transcript/log
+  tabs, live daemon state, and the last worker reply. List keys: `Enter`/`i`/space open details, `x`/`c` stop a
+  running task, `s` open the worker session, `d` twice to delete, `r` refresh, `e` edit the Bot, `←`/`→` fold
+  sections. Detail keys: `Tab`/`←`/`→` switch tabs (`1` overview, `2`/`o`/`L` log), `s` open the worker, `x`/`c` stop
+  a running task, `d` twice to delete, `r` refresh, `Esc` close. There is no review verdict control.
+- **Commands.** `/bot [list | new <name> | tasks <bot_id> | dispatch <title> :: <prompt> | cancel [bot_id] <task_id> |
+  delete <bot_id>]`; `/tasks` and `/cancel` are the mode-gated shortcuts for bot sessions. The sidebar's `BOTS`
+  section creates and edits Bot records.
+
+## Server API
+
+`packages/zettcode-server` exposes the registry and task ledger under `/bots` and `/bot-roles` (see
+`docs/server/api.md` for payloads): Bot list/create/get/update/delete (counts summarised from the ledger:
+`running`, `completed`, `failed`, `cancelled`, `total`), task list (optional `status` filter; counts over all tasks)
+and get, `POST /bots/{bot_id}/tasks` (dispatch; `404 unreachable` when the Bot is not hosted, `409 worktree_error`
+when the worktree fails), `PATCH /bots/{bot_id}/tasks/{task_id}` (status and/or note), `DELETE
+/bots/{bot_id}/tasks/{task_id}?remove_worktree=false`, and `POST /bots/{bot_id}/tasks/{task_id}/cancel` with an
+optional `{"cleanup_worktree": bool}` body. The runner binds `bot_client` for the coordinator it creates (injected
+coordinators keep their own hooks) and leaves worker replies as ordinary inbox messages (`GET /messages`, answered
+with `POST /messages/{id}`).
+
+## Test map
+
+- SDK: `test_bots_and_worktrees.py` (registry, worktree manager, task store + v2 discard, coordinator CRUD,
+  dispatch lifecycle, host binding, update/cancel/delete, transcripts, worker prompt), `test_daemon_result_file.py`
+  (the daemon's optional result file, which Bot dispatch does not pass).
+- Bots plugin: `test_bot_task_tools.py` (tools and detail formatting), `test_bot_open_worker.py` (panel worker
+  switch), `test_bots_plugin.py` (roles, tools registration, panel grouping, `/bot`), `test_bot_host_binding.py`
+  (plugin host binding, no relay interceptor).
+- Server: `test_bots_api.py` (bots/tasks endpoints, dispatch, PATCH, DELETE, cancel, counts, offline/unhosted and
+  worktree errors, worker reply as an ordinary message), `test_bot_host.py` (hosted slot, host binding, no wakeup or
+  resume plumbing), `test_bot_task_serialize.py` (task payload and counts).
+- App: `test_bot_host_hooks.py` (primary-session host hook, no wakeup plumbing),
+  `test_bot_sidebar_and_right_panel.py` (sidebar hierarchy and right panel layout).
+- Layering: `packages/zettcode/tests/test_structure.py`; load-bearing rules: `docs/internal/invariants.md` rows
+  `BOT-W1`…`BOT-W8`.

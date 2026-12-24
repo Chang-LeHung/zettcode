@@ -14,7 +14,7 @@ from server_fakes import FakeClient
 from zettcode.sdk.bot_runner import BotCoordinator
 from zettcode.sdk.bot_tasks import BotTaskStore
 from zettcode.sdk.bots import BotRegistry
-from zettcode.sdk.types import DaemonInfo
+from zettcode.sdk.types import DaemonInfo, IncomingMessage
 from zettcode.sdk.worktrees import WorktreeManager
 from zettcode.server.app import create_app
 from zettcode.server.settings import Settings
@@ -37,10 +37,11 @@ async def _serve_with_bots(
     tmp_path: Path,
     *,
     roles: tuple[BotRole, ...] = (),
-) -> AsyncIterator[tuple[httpx.AsyncClient, BotCoordinator]]:
+) -> AsyncIterator[tuple[httpx.AsyncClient, BotCoordinator, FakeClient, list[str], object]]:
     client = FakeClient()
     client.bot_roles = roles
     counter = 0
+    stopped: list[str] = []
 
     async def fake_spawn(workspace: Path, **kwargs):
         nonlocal counter
@@ -51,17 +52,13 @@ async def _serve_with_bots(
             status="working",
             name=str(kwargs.get("name", "")),
             permission=str(kwargs.get("permission", "full")),
+            parent_session_id=kwargs.get("parent_session_id"),
         )
 
-    async def fake_stop(_sid: str, *, force: bool = True, keep: bool = False) -> str:
+    async def fake_stop(session_id: str, *, force: bool = True, keep: bool = False) -> str:
         del force, keep
+        stopped.append(session_id)
         return "stopped"
-
-    async def fake_dispatch(_daemon: str, _bot: str | None, _prompt: str) -> None:
-        return None
-
-    async def fake_notify(_bot, _text: str) -> None:
-        return None
 
     coordinator = BotCoordinator(
         registry=BotRegistry(tmp_path / "bots.json"),
@@ -69,8 +66,8 @@ async def _serve_with_bots(
         worktrees=WorktreeManager(tmp_path / "worktrees"),
         spawn_worker=fake_spawn,
         stop_worker=fake_stop,
-        dispatch_prompt=fake_dispatch,
-        notify_bot=fake_notify,
+        list_workers=lambda: [],
+        bot_client=lambda bot: client if bot.session_id and bot.session_id == client.session.id else None,
     )
     app = create_app(
         Settings(workspace=repo, token=None),
@@ -80,10 +77,10 @@ async def _serve_with_bots(
     async with app.router.lifespan_context(app):
         transport = httpx.ASGITransport(app=app)
         async with httpx.AsyncClient(transport=transport, base_url="http://testserver") as http:
-            yield http, coordinator
+            yield http, coordinator, client, stopped, app
 
 
-async def test_bot_roles_and_bots_crud_and_task_endpoints(tmp_path: Path, monkeypatch):
+async def test_bot_roles_bots_crud_and_task_lifecycle(tmp_path: Path):
     repo = tmp_path / "repo"
     _init_git_repo(repo)
     orch = BotRole(
@@ -95,12 +92,12 @@ async def test_bot_roles_and_bots_crud_and_task_endpoints(tmp_path: Path, monkey
         default_max_concurrency=3,
     )
 
-    async with _serve_with_bots(repo, tmp_path, roles=(orch,)) as (http, _coordinator):
+    async with _serve_with_bots(repo, tmp_path, roles=(orch,)) as (http, coordinator, client, stopped, app):
         roles_resp = await http.get("/bot-roles")
         assert roles_resp.status_code == 200
         assert [r["name"] for r in roles_resp.json()["roles"]] == ["orchestrator"]
 
-        # Create a Bot.
+        # Create a Bot, then the Bot-mode conversation that hosts its dispatch.
         created = await http.post(
             "/bots",
             json={
@@ -114,108 +111,203 @@ async def test_bot_roles_and_bots_crud_and_task_endpoints(tmp_path: Path, monkey
         assert created.status_code == 201
         bot_body = created.json()
         assert bot_body["bot_id"] == "planner"
-        assert bot_body["counts"]["total"] == 0
+        assert bot_body["counts"] == {"running": 0, "completed": 0, "failed": 0, "cancelled": 0, "total": 0}
+        assert "pending" not in bot_body["counts"]
+
+        session = await http.post("/sessions", json={"mode": "bot", "bot_id": "planner"})
+        assert session.status_code == 201
+        sid = session.json()["id"]
+        bound = await http.patch("/bots/planner", json={"session_id": sid})
+        assert bound.status_code == 200 and bound.json()["session_id"] == sid
 
         # List & fetch & update.
         listed = await http.get("/bots")
         assert listed.status_code == 200
         assert [b["bot_id"] for b in listed.json()["bots"]] == ["planner"]
+        assert (await http.get("/bots/planner")).json()["counts"]["total"] == 0
 
         patched = await http.patch("/bots/planner", json={"pinned": True, "max_concurrency": 1})
         assert patched.status_code == 200
         assert patched.json()["pinned"] is True
         assert patched.json()["max_concurrency"] == 1
 
-        # Submit two tasks: concurrency=1 starts t1 and leaves t2 pending.
+        # Dispatch: the coordinator creates the worktree, the worker daemon, and the record, then sends the brief
+        # from the Bot's own hosted session as a direct prompt.
         t1 = await http.post(
             "/bots/planner/tasks",
-            json={"task_id": "t1", "title": "Implement API", "prompt": "Add endpoints"},
+            json={
+                "title": "Implement API",
+                "prompt": "Add endpoints",
+                "branch": "feat/api",
+                "base_ref": "main",
+                "permission": "safe",
+                "model": "gpt-5",
+                "effort": "high",
+            },
         )
-        assert t1.status_code == 201
-        assert t1.json()["status"] == "running"
+        assert t1.status_code == 201, t1.text
+        task1 = t1.json()
+        assert task1["status"] == "running" and task1["note"] == ""
+        assert task1["title"] == "Implement API" and task1["prompt"] == "Add endpoints"
+        assert task1["branch"] == "feat/api" and task1["base_ref"] == "main"
+        assert task1["permission"] == "safe" and task1["model"] == "gpt-5" and task1["effort"] == "high"
+        assert task1["daemon_session_id"] == "daemon-1"
+        assert Path(task1["worktree_path"]).is_dir()
+        assert client.sent[-1][0] == "daemon-1" and client.sent[-1][2] == "followup"
+        assert client.sent_direct[-1] is True
+        assert f"Task ID: {task1['task_id']}" in client.sent[-1][1]
+        assert "Add endpoints" in client.sent[-1][1]
 
-        t2 = await http.post(
-            "/bots/planner/tasks",
-            json={"task_id": "t2", "title": "Write docs", "prompt": "Document endpoints"},
-        )
+        t2 = await http.post("/bots/planner/tasks", json={"title": "Write docs", "prompt": "Document endpoints"})
         assert t2.status_code == 201
-        assert t2.json()["status"] == "pending"
+        task2 = t2.json()
+        assert task2["status"] == "running"
+        assert task2["branch"] == f"bot/planner/{task2['task_id']}"
+        assert task2["daemon_session_id"] == "daemon-2"
 
-        # Filter tasks by status.
-        pending_only = await http.get("/bots/planner/tasks", params={"status": "pending"})
-        assert pending_only.status_code == 200
-        assert [t["task_id"] for t in pending_only.json()["tasks"]] == ["t2"]
-        assert pending_only.json()["counts"]["running"] == 1
-        assert pending_only.json()["counts"]["pending"] == 1
+        # List: new records in creation order, with a summary summed from the ledger.
+        listed_tasks = await http.get("/bots/planner/tasks")
+        assert listed_tasks.status_code == 200
+        body = listed_tasks.json()
+        assert [t["task_id"] for t in body["tasks"]] == [task1["task_id"], task2["task_id"]]
+        assert body["counts"] == {"running": 2, "completed": 0, "failed": 0, "cancelled": 0, "total": 2}
 
-        # Inspect single task & cancel running t1 -> auto-starts t2.
-        detail = await http.get("/bots/planner/tasks/t1")
+        # The Bot records its own outcome through PATCH; status filtering keeps the full summary.
+        updated = await http.patch(
+            f"/bots/planner/tasks/{task1['task_id']}", json={"status": "completed", "note": "tests pass"}
+        )
+        assert updated.status_code == 200
+        assert updated.json()["status"] == "completed" and updated.json()["note"] == "tests pass"
+        assert updated.json()["prompt"] == "Add endpoints"
+        completed_only = await http.get("/bots/planner/tasks", params={"status": "completed"})
+        assert [t["task_id"] for t in completed_only.json()["tasks"]] == [task1["task_id"]]
+        assert completed_only.json()["counts"] == {
+            "running": 1,
+            "completed": 1,
+            "failed": 0,
+            "cancelled": 0,
+            "total": 2,
+        }
+        # Note-only PATCH clears the note with an empty string; explicit null, an empty body and an unknown status
+        # are refused.
+        noted = await http.patch(f"/bots/planner/tasks/{task1['task_id']}", json={"note": ""})
+        assert noted.status_code == 200 and noted.json()["note"] == "" and noted.json()["status"] == "completed"
+        assert (await http.patch(f"/bots/planner/tasks/{task1['task_id']}", json={"status": None})).status_code == 422
+        assert (await http.patch(f"/bots/planner/tasks/{task1['task_id']}", json={})).status_code == 400
+        assert (
+            await http.patch(f"/bots/planner/tasks/{task1['task_id']}", json={"status": "pending"})
+        ).status_code == 422
+
+        # The detail payload carries the task record fields and none of the removed queue/review ones.
+        detail = await http.get(f"/bots/planner/tasks/{task1['task_id']}")
         assert detail.status_code == 200
-        assert detail.json()["branch"].startswith("bot/planner/t1-")
+        detail_body = detail.json()
+        for old in (
+            "depends_on",
+            "review_status",
+            "review_note",
+            "summary",
+            "output_excerpt",
+            "error",
+            "warning",
+            "started_at",
+            "finished_at",
+        ):
+            assert old not in detail_body
+        assert detail_body["prompt"] == "Add endpoints"
 
-        cancelled = await http.post("/bots/planner/tasks/t1/cancel", json={"reason": "superseded"})
+        # Cancel stops the daemon, marks the record cancelled, and removes the worktree when asked.
+        cancelled = await http.post(f"/bots/planner/tasks/{task2['task_id']}/cancel", json={"cleanup_worktree": True})
         assert cancelled.status_code == 200
         assert cancelled.json()["status"] == "cancelled"
+        assert stopped == ["daemon-2"]
+        assert not Path(task2["worktree_path"]).exists()
+        counts = (await http.get("/bots/planner/tasks")).json()["counts"]
+        assert counts == {"running": 0, "completed": 1, "failed": 0, "cancelled": 1, "total": 2}
 
-        t2_after = await http.get("/bots/planner/tasks/t2")
-        assert t2_after.status_code == 200
-        assert t2_after.json()["status"] == "running"
+        # Deleting a task keeps its worktree unless remove_worktree is set.
+        t3 = (await http.post("/bots/planner/tasks", json={"title": "Cleanup", "prompt": "Tidy"})).json()
+        deleted3 = await http.delete(f"/bots/planner/tasks/{t3['task_id']}")
+        assert deleted3.status_code == 200 and deleted3.json()["task_id"] == t3["task_id"]
+        assert Path(t3["worktree_path"]).is_dir(), "delete keeps the worktree unless remove_worktree=true"
+        assert (await http.get(f"/bots/planner/tasks/{t3['task_id']}")).status_code == 404
 
-        # Explicit null on non-nullable fields returns 422 (never 500); missing workspace dir returns 400.
-        assert (await http.patch("/bots/planner", json={"name": None})).status_code == 422
-        assert (await http.patch("/bots/planner", json={"workspace": None})).status_code == 422
-        assert (
-            await http.post("/bots", json={"name": "BadWS", "workspace": str(tmp_path / "missing-dir")})
-        ).status_code == 400
+        t4 = (await http.post("/bots/planner/tasks", json={"title": "Gone", "prompt": "Remove"})).json()
+        deleted4 = await http.delete(f"/bots/planner/tasks/{t4['task_id']}", params={"remove_worktree": True})
+        assert deleted4.status_code == 200 and not Path(t4["worktree_path"]).exists()
+        assert stopped[-1] == t4["daemon_session_id"]
 
-        from zettcode.sdk.errors import WorktreeError
+        # A worker reply arrives at the Bot session as an ordinary incoming message: it is held in the inbox, the
+        # program leaves the task record alone, and answering it runs a normal turn in the Bot conversation.
+        runner = app.state.runner
+        receipt = runner.received(
+            IncomingMessage(sender_id=task1["daemon_session_id"], sender="worker", text="Implemented it")
+        )
+        assert receipt.accepted and receipt.disposition == "queued"
+        messages = (await http.get("/messages")).json()["messages"]
+        assert [(m["sender_id"], m["text"]) for m in messages] == [(task1["daemon_session_id"], "Implemented it")]
+        assert coordinator.get_task("planner", task1["task_id"]).status == "completed"
+        async with http.stream("POST", f"/messages/{messages[0]['id']}") as answer:
+            stream_body = "".join([chunk async for chunk in answer.aiter_text()])
+        assert answer.status_code == 200 and "event: result" in stream_body
+        assert client.relayed[0].text == "Implemented it"
+        assert (await http.get("/messages")).json() == {"messages": []}
 
-        async def fail_submit(*args, **kwargs):
-            raise WorktreeError("Could not create worktree")
-
-        with monkeypatch.context() as patch:
-            patch.setattr(_coordinator, "submit_task", fail_submit)
-            failure = await http.post("/bots/planner/tasks", json={"title": "Try worktree", "prompt": "Run"})
-        assert failure.status_code == 409
-        assert failure.json()["error"] == "worktree_error"
-
-        # 404s for missing bot or task.
-        assert (await http.get("/bots/unknown")).status_code == 404
-        assert (await http.delete("/bots/unknown")).status_code == 404
-        assert (await http.get("/bots/planner/tasks/unknown")).status_code == 404
-
-        # Server Runner._received consumes active worker daemon replies without queueing raw turns.
-        from zettcode.sdk.types import IncomingMessage
-        from zettcode.server.runner import Runner
-
-        def block_disk_worker_check(*args, **kwargs):
-            raise AssertionError("Broker delivery must not scan the task ledger inline")
-
-        monkeypatch.setattr(_coordinator, "is_active_worker", block_disk_worker_check)
-        runner = Runner(Settings(workspace=repo, token=None), lambda: FakeClient(), bot_coordinator=_coordinator)
-        await runner.start()
-        try:
-            running_t2 = _coordinator.get_task("planner", "t2")
-            assert running_t2.daemon_session_id is not None
-            receipt = runner.received(
-                IncomingMessage(sender_id=running_t2.daemon_session_id, sender="worker", text="Docs written!")
-            )
-            assert receipt.accepted is True and receipt.disposition == "consumed"
-            assert list(runner.waiting_entries()) == []
-        finally:
-            # Shutdown drains the in-flight worker response instead of cancelling it mid-transition.
-            await runner.close()
-        assert _coordinator.get_task("planner", "t2").status == "completed"
-
-        # A partial teardown must remain discoverable so another DELETE can retry it.
-        _coordinator.registry.mark_deleting("planner")
+        # A partial teardown must remain discoverable so another DELETE can retry it, with counts from the ledger.
+        coordinator.registry.mark_deleting("planner")
         listed = await http.get("/bots")
-        assert [(row["bot_id"], row["deleting"]) for row in listed.json()["bots"]] == [("planner", True)]
-        detail = await http.get("/bots/planner")
-        assert detail.status_code == 200 and detail.json()["deleting"] is True
+        rows = listed.json()["bots"]
+        assert [(row["bot_id"], row["deleting"]) for row in rows] == [("planner", True)]
+        assert rows[0]["counts"]["total"] == 2
+        assert (await http.get("/bots/planner")).status_code == 200
+        assert (await http.get("/bots/planner/tasks")).status_code == 404
         deleted = await http.delete("/bots/planner", params={"cleanup_worktrees": True})
         assert deleted.status_code == 200
+        assert deleted.json()["counts"]["total"] == 2
+        assert not Path(task1["worktree_path"]).exists()
         assert (await http.get("/bots")).json()["bots"] == []
+
+
+async def test_dispatch_requires_a_hosted_bot_and_rolls_back_a_failed_worktree(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    plain = tmp_path / "plain"
+    plain.mkdir()
+
+    async with _serve_with_bots(repo, tmp_path) as (http, coordinator, client, _stopped, _app):
+        # A Bot with no session cannot dispatch: the SDK refuses with SendError("offline"), mapped to 404.
+        solo = await http.post("/bots", json={"name": "Solo", "bot_id": "solo"})
+        assert solo.status_code == 201
+        offline = await http.post("/bots/solo/tasks", json={"title": "No host", "prompt": "Should not run"})
+        assert offline.status_code == 404
+        assert offline.json()["error"] == "unreachable"
+        assert coordinator.tasks.list_tasks("solo") == []
+
+        # Host a Bot through its open Bot-mode conversation.
+        session = await http.post("/sessions", json={"mode": "bot", "bot_id": "planner"})
+        sid = session.json()["id"]
+        assert (await http.post("/bots", json={"name": "Planner", "bot_id": "planner"})).status_code == 201
+        assert (await http.patch("/bots/planner", json={"session_id": sid})).status_code == 200
+
+        # A whitespace-only title is refused by the coordinator as 400 invalid, with nothing created.
+        blank = await http.post("/bots/planner/tasks", json={"title": "   ", "prompt": "Run"})
+        assert blank.status_code == 400 and blank.json()["error"] == "invalid"
+        assert coordinator.tasks.list_tasks("planner") == []
+
+        # Switching the current session away from the Bot's makes the Bot unhosted again.
+        assert (await http.post("/sessions/session-2/open")).status_code == 200
+        unhosted = await http.post("/bots/planner/tasks", json={"title": "Away", "prompt": "Should not run"})
+        assert unhosted.status_code == 404 and unhosted.json()["error"] == "unreachable"
+        assert coordinator.tasks.list_tasks("planner") == []
+        assert (await http.post(f"/sessions/{sid}/open")).status_code == 200
+
+        # A worktree failure is mapped to 409 worktree_error and leaves no task record behind.
+        coordinator.create_bot("No Git", plain, bot_id="nogit", session_id=sid)
+        failed = await http.post("/bots/nogit/tasks", json={"title": "No repo", "prompt": "Fail"})
+        assert failed.status_code == 409
+        assert failed.json()["error"] == "worktree_error"
+        assert coordinator.tasks.list_tasks("nogit") == []
+        assert client.sent == [], "nothing is sent to a worker when the worktree cannot be created"
 
 
 async def test_delete_session_endpoint_closes_slot_and_removes_disk_folder(tmp_path: Path):
@@ -391,11 +483,11 @@ async def test_round8_server_commands_respect_session_mode(tmp_path: Path, monke
                 assert timed_out.status_code == 200
                 assert timed_out.json()["notification"] == "Bot registry lock timed out"
 
-                task = coordinator.tasks.enqueue(bot_id, "Keep pending", "Run", task_id="t-1")
+                task = coordinator.tasks.create_task(bot_id, "Keep running", "Run", task_id="t-1")
                 for arg in (f"tasks {bot_id}", f"cancel {bot_id} t-1", f"dispatch --bot-id {bot_id} Try :: Run"):
                     blocked = await http.post("/commands/bot", json={"argument": arg})
                     assert blocked.json()["notification"].endswith("is only available in bot sessions.")
-                assert coordinator.get_task(bot_id, task.task_id).status == "pending"
+                assert coordinator.get_task(bot_id, task.task_id).status == "running"
 
                 bot_sess = await http.post("/sessions", json={"mode": "bot", "bot_id": bot_id})
                 assert bot_sess.status_code == 201
@@ -487,29 +579,27 @@ async def test_round8_server_commands_respect_session_mode(tmp_path: Path, monke
                 assert del_sid not in runner._session_settings
                 assert coordinator.get_bot(bot_id).session_id is None
 
-                # Round 10 #4: POST /bots/{id}/tasks/{id}/cancel returns 200 + warning when worktree cleanup fails.
-                from zettcode.sdk.bot_runner import TaskCancelWorktreeError
+                # Cancelling with cleanup_worktree answers the cancelled task even when removing the worktree fails:
+                # the cleanup failure is logged by the coordinator, not raised to the client.
+                wt_task = coordinator.tasks.create_task(
+                    bot_id, "CancelCleanup", "Run", task_id="twarn", worktree_path=tmp_path / "wt" / "twarn"
+                )
+                original_remove = coordinator.worktrees.remove
 
-                wt_task = coordinator.tasks.enqueue(bot_id, "WarnCancel", "Run", task_id="twarn")
-                cancelled_task = coordinator.tasks.mark_cancelled(bot_id, wt_task.task_id, reason="user")
-                assert cancelled_task is not None
+                async def failing_remove(*_args: object, **_kwargs: object) -> None:
+                    raise OSError("worktree locked")
 
-                async def raise_wt_cancel(*_a: object, **_kw: object) -> object:
-                    raise TaskCancelWorktreeError(cancelled_task, OSError("worktree locked"))
-
-                orig_cancel = coordinator.cancel_task
-                coordinator.cancel_task = raise_wt_cancel  # type: ignore[method-assign]
+                coordinator.worktrees.remove = failing_remove  # type: ignore[method-assign]
                 try:
                     warn_resp = await http.post(
                         f"/bots/{bot_id}/tasks/{wt_task.task_id}/cancel",
                         json={"cleanup_worktree": True},
                     )
-                    assert warn_resp.status_code == 200
-                    body = warn_resp.json()
-                    assert body["status"] == "cancelled"
-                    assert body["warning"] and "worktree locked" in body["warning"]
                 finally:
-                    coordinator.cancel_task = orig_cancel  # type: ignore[method-assign]
+                    coordinator.worktrees.remove = original_remove  # type: ignore[method-assign]
+                assert warn_resp.status_code == 200
+                assert warn_resp.json()["status"] == "cancelled"
+                assert "warning" not in warn_resp.json()
     finally:
         reset_default_coordinator()
         await coordinator.aclose()

@@ -41,28 +41,6 @@ __all__ = [
 TaskStatus = Literal["running", "completed", "failed", "cancelled"]
 VALID_TASK_STATUSES: frozenset[str] = frozenset({"running", "completed", "failed", "cancelled"})
 
-
-# TODO(refactor step 3): temporary import-compatibility shim for zettcode-server, which still imports this name;
-# remove it once the server moves to task records.
-@dataclass(frozen=True, slots=True)
-class BotTaskCounts:
-    """Task status rollup (compatibility shim for callers that have not moved to task records yet)."""
-
-    running: int = 0
-    pending: int = 0
-    completed: int = 0
-    failed: int = 0
-    cancelled: int = 0
-
-    @property
-    def total(self) -> int:
-        return self.running + self.pending + self.completed + self.failed + self.cancelled
-
-    @property
-    def finished(self) -> int:
-        return self.completed + self.failed + self.cancelled
-
-
 _TASK_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 _SCHEMA_VERSION = 2
 
