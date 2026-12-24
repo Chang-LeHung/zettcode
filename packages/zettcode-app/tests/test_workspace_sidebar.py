@@ -212,6 +212,26 @@ def test_sidebar_renders_mixed_harnesses_and_collapsed_rollup(tmp_path: Path):
     assert len(actions) == prev_len
 
 
+def test_the_header_workbench_badge_uses_the_active_icon_set(tmp_path: Path):
+    from zettcode.tui import NERD_ICONS, UNICODE_ICONS, use_icons
+
+    app = build_app()
+    now = 1_700_000_000.0
+    workbench = WorkbenchState(tmp_path, now=now, clock=lambda: now)
+    workbench.add_session(TuiSessionState("working", tmp_path, title="Working", status="working", last_activity_at=now))
+    workbench.add_session(TuiSessionState("idle", tmp_path, title="Idle", status="idle", last_activity_at=now - 60))
+    app._workbench = workbench
+
+    with use_icons(NERD_ICONS):
+        nerd_badge = app._workbench_badge().text
+    assert f"1{NERD_ICONS.working}" in nerd_badge
+
+    with use_icons(UNICODE_ICONS):
+        unicode_badge = app._workbench_badge().text
+    assert f"1{UNICODE_ICONS.working}" in unicode_badge
+    assert "⚡" not in unicode_badge
+
+
 def test_sidebar_is_hidden_by_default_and_opens_with_alt_s_preserving_readline(tmp_path: Path, monkeypatch):
     monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
     app = build_app()
@@ -311,9 +331,11 @@ async def test_multi_session_drafts_background_approval_and_exit_confirm(tmp_pat
     else:
         raise AssertionError("secondary session did not reach waiting_approval")
 
-    # Background approval parks without opening a modal over primary; header shows 1!.
+    # Background approval parks without opening a modal over primary; header shows the attention rollup.
     assert app.app.screens.top is app.app.screens.base
-    assert "1!" in _canvas_text(app)
+    from zettcode.tui import NERD_ICONS
+
+    assert f"1{NERD_ICONS.attention}" in _canvas_text(app)
 
     # Ctrl+D while background session is active prompts for confirmation rather than exiting immediately.
     exited = False
