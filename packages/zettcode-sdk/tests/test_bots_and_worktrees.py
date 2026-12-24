@@ -406,6 +406,7 @@ def test_task_record_roundtrip_statuses_and_malformed_records():
 
 
 def test_removed_bot_task_shims_stay_absent():
+    from zettcode import paths as paths_module
     from zettcode.sdk import bot_runner as bot_runner_module
     from zettcode.sdk import bot_tasks as bot_tasks_module
 
@@ -415,6 +416,21 @@ def test_removed_bot_task_shims_stay_absent():
     for name in ("BotTaskCounts", "VALID_REVIEW_STATUSES"):
         assert not hasattr(bot_tasks_module, name)
         assert name not in bot_tasks_module.__all__
+    assert not hasattr(paths_module, "DEFAULT_BOT_RESULTS_DIR")
+    assert not hasattr(bot_runner_module, "format_completion_wakeup")
+    for name in (
+        "submit_task",
+        "reconcile",
+        "review_task",
+        "deliver_pending_wakeups",
+        "prime_worker_cache",
+        "is_known_active_worker",
+        "is_active_worker",
+        "handle_worker_message",
+    ):
+        assert not hasattr(BotCoordinator, name)
+    for name in ("review_task", "mark_cancelled", "refresh_claim", "enqueue", "claim_runnable"):
+        assert not hasattr(BotTaskStore, name)
 
 
 def test_task_store_discards_old_format_ledgers_and_corrupt_files(tmp_path: Path):
@@ -722,6 +738,11 @@ async def test_dispatch_task_applies_branch_base_ref_and_model_effort_overrides(
     assert default_task.model == "gpt-5" and default_task.effort == "low"
     assert spawned[1]["permission"] == "safe"
     assert spawned[1]["model"] == "gpt-5" and spawned[1]["effort"] == "low"
+
+    # An explicit `auto` permission is the old name of `full` and is normalized before it is stored or spawned.
+    auto_task = await coordinator.dispatch_task(bot.bot_id, "Auto", "Use full", permission="auto")
+    assert auto_task.permission == "full"
+    assert spawned[2]["permission"] == "full"
 
 
 @pytest.mark.parametrize("mode", ["no_session", "no_client", "wrong_session"])
@@ -1379,6 +1400,49 @@ async def test_delete_bot_stops_workers_cleans_worktrees_ledger_session_and_regi
     assert not wt5.path.exists()
     assert tasks.list_tasks(stale.bot_id) == []
     assert registry.find(stale.bot_id, include_deleting=True) is None
+
+
+async def test_delete_bot_marks_deleting_and_stays_retryable_after_a_failed_teardown(tmp_path: Path):
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    registry = BotRegistry(tmp_path / "bots.json")
+    tasks = BotTaskStore(tmp_path / "tasks")
+    changes: list[str] = []
+    coordinator = BotCoordinator(
+        registry=registry,
+        tasks=tasks,
+        worktrees=WorktreeManager(tmp_path / "wt"),
+        list_workers=lambda: [],
+        on_change=changes.append,
+    )
+    bot = registry.create("Retry Delete", repo, bot_id="retry-delete")
+
+    original_delete = tasks.delete_bot_tasks
+
+    def failing_delete(_bot_id: str) -> None:
+        raise OSError("ledger locked")
+
+    tasks.delete_bot_tasks = failing_delete  # type: ignore[method-assign]
+    try:
+        with pytest.raises(ConfigurationError, match="Failed to remove task ledger"):
+            await coordinator.delete_bot(bot.bot_id)
+    finally:
+        tasks.delete_bot_tasks = original_delete  # type: ignore[method-assign]
+
+    still_there = registry.get(bot.bot_id, include_deleting=True)
+    assert still_there.deleting is True
+    assert [record.bot_id for record in coordinator.list_bots(include_deleting=True)] == [bot.bot_id]
+    assert coordinator.list_bots() == []
+    with pytest.raises(BotNotFoundError):
+        coordinator.list_tasks(bot.bot_id)
+    with pytest.raises(BotNotFoundError):
+        await coordinator.dispatch_task(bot.bot_id, "Blocked", "Do not dispatch while deleting")
+    assert changes == []
+
+    deleted = await coordinator.delete_bot(bot.bot_id)
+    assert deleted.bot_id == bot.bot_id and deleted.deleting is True
+    assert registry.find(bot.bot_id, include_deleting=True) is None
+    assert changes == [bot.bot_id]
 
 
 async def test_read_worker_transcript_reads_custom_store_conversation(tmp_path: Path):

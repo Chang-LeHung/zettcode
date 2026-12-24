@@ -24,7 +24,7 @@ from typing import TYPE_CHECKING, Any, Literal
 from zettcode.session_mode import normalize_bot_id
 
 from .bot_tasks import BotTask, BotTaskStore
-from .bots import BotRecord, BotRegistry, detach_bot_session_metadata
+from .bots import BotRecord, BotRegistry, _normalize_permission, detach_bot_session_metadata
 from .errors import ConfigurationError, SendError, SessionNotFoundError, ZettCodeError
 from .types import DaemonInfo
 from .worktrees import WorktreeInfo, WorktreeManager
@@ -459,11 +459,12 @@ class BotCoordinator:
         return record
 
     async def delete_bot(self, bot_id: str, *, cleanup_worktrees: bool = False) -> BotRecord:
-        """Stop the Bot's workers, optionally remove its worktrees, drop its ledger, detach its session, unregister it."""
+        """Mark the Bot deleting, stop its workers, optionally remove its worktrees, drop its ledger, detach its
+        session, and unregister it."""
         self._remember_loop()
         norm_id = self._bot_key(bot_id)
         async with self._lock_for(norm_id):
-            record = await asyncio.to_thread(self.registry.get, norm_id, include_deleting=True)
+            record = await asyncio.to_thread(self.registry.mark_deleting, norm_id)
             tasks = await asyncio.to_thread(self.tasks.list_tasks, record.bot_id)
             for task in tasks:
                 if not task.daemon_session_id:
@@ -583,7 +584,10 @@ class BotCoordinator:
                     branch=branch,
                     base_ref=base_ref or bot.base_branch,
                 )
-                resolved_permission = permission or bot.worker_permission
+                explicit_permission = permission.strip() if isinstance(permission, str) else ""
+                resolved_permission = (
+                    _normalize_permission(permission) if explicit_permission else bot.worker_permission
+                )
                 resolved_model = model or bot.model
                 resolved_effort = effort or bot.effort
                 daemon = await self._spawn_worker(

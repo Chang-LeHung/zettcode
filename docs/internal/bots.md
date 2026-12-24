@@ -68,8 +68,9 @@ prompts must not be blank; task ids match `[A-Za-z0-9][A-Za-z0-9._-]*` and must 
 status raises `ConfigurationError` and an unknown task raises `BotTaskNotFoundError`.
 
 There is **no queue, scheduler, lease, dependency graph (`depends_on`), result file, wakeup record, or review
-state** in the ledger. A record is created once by dispatch and afterwards only its `status` and `note` change, and
-only the Bot changes them (through `bot_update_task`).
+state** in the ledger. A record is created once by dispatch and afterwards only its `status` and `note` change: the
+Bot sets them through `bot_update_task` (or `PATCH /bots/{bot_id}/tasks/{task_id}`), and an explicit cancel marks the
+record `cancelled`.
 
 ## Host-owned dispatch
 
@@ -87,8 +88,9 @@ That host, not a coordinator identity, is where a task is dispatched from and wh
   1. validates the hosted Bot session and non-blank title/prompt;
   2. allocates a task id and creates the worktree (`WorktreeManager.create(bot_id, task_id, workspace, branch=...,
      base_ref=base_ref or bot.base_branch)`);
-  3. resolves `permission`/`model`/`effort` from the arguments or the Bot record and spawns a worker daemon in the
-     worktree (name `bot-<bot_id>-<task_id>`, title `<bot name>: <title>`, `parent_session_id=bot.session_id`);
+  3. resolves `permission`/`model`/`effort` from the arguments or the Bot record (`permission` is normalized, so
+     `auto` means `full`) and spawns a worker daemon in the worktree (name `bot-<bot_id>-<task_id>`, title `<bot
+     name>: <title>`, `parent_session_id=bot.session_id`);
   4. persists the `running` task record with the worktree, branch, base ref, daemon id, and resolved settings;
   5. formats the brief with `format_worker_prompt(bot, task, worktree)` and sends it through the Bot's own client:
      `send(daemon_session_id, brief, direct=True, mode="followup")`. A delivery that does not report `direct` raises
@@ -111,7 +113,7 @@ That host, not a coordinator identity, is where a task is dispatched from and wh
 ## Bot-managed status and note
 
 Execution and judgement are the Bot's own: the program writes `running` when it creates the record, and `status` and
-`note` change only through `BotTaskStore.update_task` (called by `BotCoordinator.update_task` and the
+`note` change only through `BotTaskStore.update_task` (called by `BotCoordinator.update_task`, `cancel_task` and the
 `bot_update_task` tool). Invalid statuses (anything outside `running`/`completed`/`failed`/`cancelled`) and missing
 tasks are refused before any write. Every successful update moves `updated_at` and notifies change listeners; the
 worker daemon is never touched by an update. `bot_update_task(status=None, note=None)` leaves a field unchanged when
@@ -125,11 +127,11 @@ it is omitted; `note=""` clears the note.
   cancellation (`cleanup_worktree` defaults to false, and the branch is kept).
 - `BotCoordinator.delete_task(bot_id, task_id, *, remove_worktree=False)` stops the worker best-effort (any failure is
   logged), optionally removes the worktree best-effort, and deletes the record. The deleted `BotTask` is returned.
-- `BotCoordinator.delete_bot(bot_id, *, cleanup_worktrees=False)` stops every recorded worker and, when asked, removes
-  every recorded worktree (both best-effort), deletes the Bot's ledger, detaches its session metadata back to
-  `general`, and removes the registry entry. A registry record left `deleting=True` after a partial teardown stays
-  visible to `GET /bots` and `GET /bots/{bot_id}` and deleting it again finishes the teardown; task routes treat a
-  deleting Bot as unavailable (`404 not_found`).
+- `BotCoordinator.delete_bot(bot_id, *, cleanup_worktrees=False)` marks the Bot `deleting=True`, then stops every
+  recorded worker and, when asked, removes every recorded worktree (both best-effort), deletes the Bot's ledger,
+  detaches its session metadata back to `general`, and removes the registry entry. A deletion that fails after it
+  starts leaves the record `deleting=True`, visible to `GET /bots` and `GET /bots/{bot_id}`, and deleting it again
+  finishes the teardown; task routes treat a deleting Bot as unavailable (`404 not_found`).
 - `max_concurrency` is stored on the Bot record as an advisory limit for the Bot's own prompt; nothing enforces or
   schedules against it. Likewise `worker_permission`, `model`, `effort`, and `base_branch` are defaults the dispatch
   resolves overrides against.
@@ -146,14 +148,15 @@ it is omitted; `note=""` clears the note.
   note=None)`, `bot_cancel_task(task_id, cleanup_worktree=False)`, and `bot_delete_task(task_id,
   remove_worktree=False)`.
 - **Panel.** `BotTasksPanel` groups rows by stored status (`Running`, `Completed`, `Failed`, `Cancelled`), newest
-  first within a group, with collapsible sections and a details overlay carrying the task record, transcript/log
-  tabs, live daemon state, and the last worker reply. List keys: `Enter`/`i`/space open details, `x`/`c` stop a
-  running task, `s` open the worker session, `d` twice to delete, `r` refresh, `e` edit the Bot, `←`/`→` fold
-  sections. Detail keys: `Tab`/`←`/`→` switch tabs (`1` overview, `2`/`o`/`L` log), `s` open the worker, `x`/`c` stop
-  a running task, `d` twice to delete, `r` refresh, `Esc` close. There is no review verdict control.
-- **Commands.** `/bot [list | new <name> | tasks <bot_id> | dispatch <title> :: <prompt> | cancel [bot_id] <task_id> |
-  delete <bot_id>]`; `/tasks` and `/cancel` are the mode-gated shortcuts for bot sessions. The sidebar's `BOTS`
-  section creates and edits Bot records.
+  first within a group, with collapsible sections and a details overlay carrying the task record, overview and log
+  tabs, live daemon state, and the last worker reply. List keys: `Enter`/`i`/space open details, `o`/`L` open details
+  on the log tab, `x`/`c` stop a running task, `s` open the worker session, `d` twice to delete, `r` refresh, `e` edit
+  the Bot, `←`/`→` (or `h`/`l`) fold or expand sections (`→`/`l` on a task opens details). Detail keys:
+  `Tab`/`←`/`→` (or `h`/`l`) switch tabs (`1` overview, `2`/`o`/`L` log), `s` open the worker, `x`/`c` stop a
+  running task, `d` twice to delete, `r` refresh, `Esc` close. There is no review verdict control.
+- **Commands.** `/bot [list | new | edit | open | tasks | dispatch | cancel | delete]`; `/tasks`, `/dispatch`, and
+  `/cancel` are the mode-gated shortcuts for bot sessions (the TUI registers all three; a headless host registers
+  `/tasks` and `/cancel`). The sidebar's `BOTS` section creates and edits Bot records.
 
 ## Server API
 
@@ -181,4 +184,4 @@ with `POST /messages/{id}`).
 - App: `test_bot_host_hooks.py` (primary-session host hook, no wakeup plumbing),
   `test_bot_sidebar_and_right_panel.py` (sidebar hierarchy and right panel layout).
 - Layering: `packages/zettcode/tests/test_structure.py`; load-bearing rules: `docs/internal/invariants.md` rows
-  `BOT-W1`…`BOT-W8`.
+  `BOT-W1`…`BOT-W11` and `B1`…`B4`.

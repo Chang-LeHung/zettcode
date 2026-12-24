@@ -343,8 +343,8 @@ class BotOrchestratorExtension(AgentExtension):
             guidelines=(
                 "Use after reviewing a task's branch diff and tests yourself to record its outcome: status one of "
                 "running, completed, failed, or cancelled, and/or a concise note with evidence.",
-                "This is the only way a task's stored status or note changes after dispatch; the program never "
-                "transitions them automatically.",
+                "Apart from bot_cancel_task marking a task cancelled, this is the only way a task's stored status "
+                "or note changes after dispatch; the program never transitions them automatically.",
             ),
         )
         async def bot_update_task(task_id: str, status: str | None = None, note: str | None = None) -> str:
