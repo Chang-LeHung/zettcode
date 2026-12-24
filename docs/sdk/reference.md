@@ -537,7 +537,7 @@ Properties: `ok` (`stop is None`) and `failed_tools`.
 
 ### `DaemonInfo` and `zettcode.sdk.daemons`
 
-Background agents are run and listed from `zettcode.sdk.daemons`: `list_daemons()` returns `DaemonInfo` (including `session_id`, `workspace`, `status`, `name`, `title`, `model`, `effort`, `permission`, `pid`, `started_at`, `updated_at`, and `work_started_at`) for each one on this machine; `await spawn_daemon(...)` starts one and returns its `DaemonInfo` (`DaemonStartError` when it never became reachable); `await stop_daemon(session_id)` stops one; `daemon_log(session_id, *, lines=200)` reads the end of its log.
+Background agents are run and listed from `zettcode.sdk.daemons`: `list_daemons()` returns `DaemonInfo` (including `session_id`, `workspace`, `status`, `name`, `title`, `model`, `effort`, `permission`, `pid`, `started_at`, `updated_at`, and `work_started_at`) for each one on this machine; `await spawn_daemon(...)` starts one and returns its `DaemonInfo` (`DaemonStartError` when it never became reachable); its `result_file` names a file the daemon writes its first direct turn's outcome to, once, before it answers the sender; it writes only for a direct turn from the session that started it (its `parent_session_id`), and records nothing when it was started without one; `await stop_daemon(session_id)` stops one; `daemon_log(session_id, *, lines=200)` reads the end of its log.
 
 ### `Totals`
 
@@ -607,14 +607,20 @@ or write failures raise `ConfigurationError`.
 ## zettcode.sdk.bot_tasks {#zettcode-sdk-bot-tasks}
 
 `BotTask` records `task_id`, `bot_id`, `title`, `prompt`, `status`, `depends_on` (a tuple of IDs), `branch`, `base_ref`,
-`worktree_path` (`Path` or `None`), `daemon_session_id`, `permission`, `model`, `effort`, `summary`, `output_excerpt`,
+`worktree_path` (`Path` or `None`), `daemon_session_id`, `result_path` (the worker's result file, or `None`), `permission`,
+`model`, `effort`, `summary`, `output_excerpt`,
 `error`, `bot_generation`, `claim_token`, `claim_expires_at`, `coordinator_session_id`, `worker_name`, `dispatched`,
-`created_at`, `started_at`, `finished_at`, and `updated_at`. `TaskStatus` is `pending`, `running`, `completed`, `failed`,
+`created_at`, `started_at`, `finished_at`, `updated_at`, `review_status` (`accepted`, `needs_changes` or `None`),
+and `review_note`. `TaskStatus` is `pending`, `running`, `completed`, `failed`,
 or `cancelled`; `is_terminal` is true for the last three. `BotTaskCounts` has one integer per status, plus
 properties `total` (all statuses) and `finished` (terminal statuses).
 
-`BotTaskStore(tasks_dir=None, *, clock=None)` persists per-Bot ledgers, validates task dependencies, and claims
-runnable tasks up to the concurrency limit. `refresh_claim(bot_id, task_id, *, claim_token, lease_seconds=60.0)` extends an unattached claim whose token
+`BotTaskStore(tasks_dir=None, *, clock=None, results_dir=None)` persists per-Bot ledgers, validates task dependencies, and claims
+runnable tasks up to the concurrency limit. `results_dir` is where worker result files live (explicit, beside a custom
+tasks dir, or `~/.zettcode/bot-results`), and `result_path(bot_id, task_id, claim_token)` names one launch's file.
+`review_task(bot_id, task_id, *, review_status, review_note="", expected_bot_generation=None, verify_bot=None)`
+records a verdict on a completed task and returns it, or `None` for a task of an older Bot generation.
+`refresh_claim(bot_id, task_id, *, claim_token, lease_seconds=60.0)` extends an unattached claim whose token
 still matches, returning the updated `BotTask` or `None` if the task is no longer eligible for renewal.
 `mark_cancelled(bot_id, task_id, *, reason="Cancelled by user", expected_daemon_session_id=None,
 expected_bot_generation=None, require_unattached=False)` returns the updated task (or an already-terminal task
@@ -633,7 +639,19 @@ are async. `sanitize_branch_name(raw)` normalizes a branch name, raising `Worktr
 
 ## zettcode.sdk.bot_runner {#zettcode-sdk-bot-runner}
 
-`BotCoordinator` handles Bot changes, task queueing, worker launch, cancellation, and broker completion messages.
+`BotCoordinator` handles Bot changes, task queueing, worker launch, cancellation, and completion wakeups. It owns no
+broker session: a task is dispatched through the Bot session's own client (`bot_client`), or a host-supplied
+`dispatch_prompt`, and the worker replies to that session. `hosted(bot)` is true while this process holds the Bot
+conversation; an unhosted Bot launches nothing and is not reconciled, so its tasks wait in `pending`.
+`bind_host(*, bot_client=None, notify_bot=None)` replaces or clears those host hooks. `await reconcile(bot_id)`
+applies finished workers' result files, fails orphaned tasks and resumes queued work for a hosted Bot.
+`await review_task(bot_id, task_id, *, review_status, review_note="")` records the Bot's verdict separately from the
+execution status. Completion wakeups go through `notify_bot`; with no notifier they stay buffered in the ledger. A wakeup is written to
+the ledger before it is handed to the host and removed only once the host has taken it, and
+`deliver_pending_wakeups(bot_id)` delivers what is left; delivery for one Bot is serialized, so concurrent resumes
+never deliver a wakeup twice. `reconcile` also replays a notification for a finished task whose result file is still
+on disk. `prime_worker_cache()` loads the ledger's running workers into memory and returns how many, so a host can
+recognise a reply from a worker it did not launch. `BOT_WAKEUP_SENDER_ID` is the sender id a host delivers a wakeup as.
 `list_bots(*, include_deleting=False)` can include records left in teardown. `await delete_bot(bot_id, *,
 cleanup_worktrees=False)` stops workers, optionally removes worktrees, then removes the ledger and Bot record.
 If teardown fails after it starts, the record stays `deleting=True` and deletion can be retried.

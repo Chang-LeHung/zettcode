@@ -512,7 +512,7 @@ SDK 分页保留对话角色和旁路消息；终端 `/rewind` 对每批结果�
 
 ### `DaemonInfo` 与 `zettcode.sdk.daemons`
 
-后台 agent 通过 `zettcode.sdk.daemons` 运行和列出:`list_daemons()` 为本机上的每一个返回 `DaemonInfo`（包括 `session_id`、`workspace`、`status`、`name`、`title`、`model`、`effort`、`permission`、`pid`、`started_at`、`updated_at` 和 `work_started_at`）;`await spawn_daemon(...)` 启动一个并返回它的 `DaemonInfo`(一直没能连上时抛出 `DaemonStartError`);`await stop_daemon(session_id)` 停止一个;`daemon_log(session_id, *, lines=200)` 读取它日志的末尾。
+后台 agent 通过 `zettcode.sdk.daemons` 运行和列出:`list_daemons()` 为本机上的每一个返回 `DaemonInfo`（包括 `session_id`、`workspace`、`status`、`name`、`title`、`model`、`effort`、`permission`、`pid`、`started_at`、`updated_at` 和 `work_started_at`）;`await spawn_daemon(...)` 启动一个并返回它的 `DaemonInfo`(一直没能连上时抛出 `DaemonStartError`);它的 `result_file` 指定一个文件，daemon 会在回答发送方之前，把第一次直发回合的结果写入其中且只写一次；它只为启动它的会话（`parent_session_id`）发来的直发回合写入，没有父会话时什么都不记录;`await stop_daemon(session_id)` 停止一个;`daemon_log(session_id, *, lines=200)` 读取它日志的末尾。
 
 ### `Totals`
 
@@ -580,13 +580,19 @@ SDK 分页保留对话角色和旁路消息；终端 `/rewind` 对每批结果�
 ## zettcode.sdk.bot_tasks {#zettcode-sdk-bot-tasks}
 
 `BotTask` 记录 `task_id`、`bot_id`、`title`、`prompt`、`status`、`depends_on`（ID 元组）、`branch`、`base_ref`、
-`worktree_path`（`Path` 或 `None`）、`daemon_session_id`、`permission`、`model`、`effort`、`summary`、`output_excerpt`、
+`worktree_path`（`Path` 或 `None`）、`daemon_session_id`、`result_path`（worker 的结果文件，或 `None`）、`permission`、
+`model`、`effort`、`summary`、`output_excerpt`、
 `error`、`bot_generation`、`claim_token`、`claim_expires_at`、`coordinator_session_id`、`worker_name`、`dispatched`、
-`created_at`、`started_at`、`finished_at` 和 `updated_at`。`TaskStatus` 为 `pending`、`running`、`completed`、`failed`
+`created_at`、`started_at`、`finished_at`、`updated_at`、`review_status`（`accepted`、`needs_changes` 或 `None`）
+和 `review_note`。`TaskStatus` 为 `pending`、`running`、`completed`、`failed`
 或 `cancelled`；后面三种状态的 `is_terminal` 为 true。`BotTaskCounts` 包含每种状态的整数计数，另有 `total`（全部状态之和）
 和 `finished`（已结束的状态之和）两个属性。
 
-`BotTaskStore(tasks_dir=None, *, clock=None)` 按 Bot 持久化任务账本、校验任务依赖，并按并发上限认领可运行的任务。
+`BotTaskStore(tasks_dir=None, *, clock=None, results_dir=None)` 按 Bot 持久化任务账本、校验任务依赖，并按并发上限认领可运行的任务。
+`results_dir` 是 worker 结果文件所在目录（显式指定、紧邻自定义 tasks 目录，或 `~/.zettcode/bot-results`），
+`result_path(bot_id, task_id, claim_token)` 返回某次启动的结果文件路径。
+`review_task(bot_id, task_id, *, review_status, review_note="", expected_bot_generation=None, verify_bot=None)`
+为已结束的任务记录验收结论并返回它；任务属于旧一代 Bot 时返回 `None`。
 `refresh_claim(bot_id, task_id, *, claim_token, lease_seconds=60.0)` 为令牌仍匹配、尚未绑定 worker 的认领续期，
 返回更新后的 `BotTask`；不再满足续期条件时返回 `None`。
 `mark_cancelled(bot_id, task_id, *, reason="Cancelled by user", expected_daemon_session_id=None,
@@ -605,7 +611,16 @@ base_ref=None, generation="", attempt="")` 返回 `WorktreeInfo`；`generation` 
 
 ## zettcode.sdk.bot_runner {#zettcode-sdk-bot-runner}
 
-`BotCoordinator` 负责修改 Bot、排队、启动 worker、取消任务，以及通过 broker 发送任务完成消息。
+`BotCoordinator` 负责修改 Bot、排队、启动 worker、取消任务和投递完成通知。它不拥有自己的 broker 会话：任务通过 Bot 会话
+自己的客户端（`bot_client`）或宿主提供的 `dispatch_prompt` 派发，worker 直接回信给该会话。只要本进程持有 Bot 会话，
+`hosted(bot)` 就为 true；未被托管的 Bot 不启动任何任务、也不做对账，任务留在 `pending`。
+`bind_host(*, bot_client=None, notify_bot=None)` 替换或清除这些宿主钩子。`await reconcile(bot_id)` 会应用 worker 落盘的
+结果文件、把孤儿任务标为失败，并为已托管的 Bot 恢复排队任务。
+`await review_task(bot_id, task_id, *, review_status, review_note="")` 把 Bot 的验收结论与执行状态分开记录。
+完成通知经 `notify_bot` 投递；没有通知器时，它们留在账本里等待 Bot 再次被托管。唤醒会先写入账本再交给宿主，宿主接收后才从中移除；
+`deliver_pending_wakeups(bot_id)` 投递剩余的唤醒；同一个 Bot 的投递是串行的，并发恢复不会重复投递。`reconcile` 还会为
+「已结束但结果文件仍在」的任务补发通知。`prime_worker_cache()` 把账本中运行中的 worker 载入内存并返回数量，让宿主能认出
+并非自己启动的 worker 的回信。`BOT_WAKEUP_SENDER_ID` 是宿主投递唤醒时使用的发送方 ID。
 `list_bots(*, include_deleting=False)` 可以包含尚未完成清理的记录。
 `await delete_bot(bot_id, *, cleanup_worktrees=False)` 先停止 worker，按需移除 worktree，然后移除任务账本和 Bot 记录。
 如果开始清理后失败，记录保留为 `deleting=True`，可重试删除。

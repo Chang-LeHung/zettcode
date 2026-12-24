@@ -20,6 +20,7 @@ import contextlib
 import json
 import os
 import signal
+import tempfile
 import time
 from collections import deque
 from dataclasses import dataclass, field, replace
@@ -58,6 +59,53 @@ BEAT_SECONDS = 5.0
 #: Exit statuses, as the daemon's own process reports them.
 EXIT_OK = 0
 EXIT_UNUSABLE = 2
+
+
+def write_execution_result(
+    path: str | Path, *, status: str, text: str, daemon_session_id: str, sender_id: str | None = None
+) -> bool:
+    """Write one direct turn's outcome to ``path`` atomically, once per launch.
+
+    The file is written through a temporary file in the same directory and hard-linked into place, so a reader
+    never sees a half-written result and an existing file is never replaced: a daemon writes its result once. Any
+    OS error is swallowed and reported as ``False``, because a result file must never fail a turn.
+
+    Args:
+        path: Where to write the JSON result.
+        status: ``"completed"`` or ``"failed"``.
+        text: The answer, or the failure reason.
+        daemon_session_id: The daemon's session id.
+        sender_id: The session whose direct turn this is, so a reader can tell whose outcome it records.
+
+    Returns:
+        ``True`` when written; ``False`` when the file already existed or on any OS error.
+    """
+    target = Path(path)
+    payload = {
+        "status": status,
+        "text": text,
+        "daemon_session_id": daemon_session_id,
+        "sender_id": sender_id,
+        "finished_at": time.time(),
+    }
+    if target.exists():
+        return False
+    temp_name: str | None = None
+    try:
+        target.parent.mkdir(parents=True, exist_ok=True)
+        fd, temp_name = tempfile.mkstemp(dir=str(target.parent), prefix=f".{target.name}.", suffix=".tmp")
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+        # A hard link never replaces an existing name, so two writers racing for one launch cannot overwrite each
+        # other's result: the loser's link fails and it reports that the result was already written.
+        os.link(temp_name, target)
+        return True
+    except OSError:
+        return False
+    finally:
+        if temp_name is not None:
+            with contextlib.suppress(OSError):
+                os.unlink(temp_name)
 
 
 class Inbox:
@@ -155,6 +203,8 @@ class Options:
     expected_stopped_token: str | None = None
     expected_permission_revision: str | None = None
     collaboration_mode: Literal["default", "plan"] = "default"
+    #: Where a direct turn's outcome is written, once per launch; ``None`` writes no result file.
+    result_file: str | None = None
 
 
 class Daemon:
@@ -456,14 +506,19 @@ class Daemon:
                 break
             await asyncio.sleep(RETRY_DELAYS[min(attempt, len(RETRY_DELAYS) - 1)])
         if not succeeded:
-            await self._failed(message, why or "the turn failed")
+            reason = why or "the turn failed"
+            if message.direct:
+                self._write_result("failed", f"{DIRECT_FAILED}{reason}"[:500], message)
+            await self._failed(message, reason)
             return
         self.record.log(f"turn finished in {time.monotonic() - began:.1f}s")
         if message.direct and answer is not None:
             # The first attempt answered the window itself; a continued one must do it too, or the window waits
             # for a turn that has already finished. Delivering it outside the retry loop keeps a send failure
             # from being taken for a turn failure and continued a second time.
-            await self._tell(message, answer if answer.strip() else DIRECT_EMPTY, what="how the continued turn ended")
+            text = answer if answer.strip() else DIRECT_EMPTY
+            self._write_result("completed", text, message)
+            await self._tell(message, text, what="how the continued turn ended")
 
     async def _once(self, message: IncomingMessage) -> None:
         """Run the message once: as this session's own prompt when it is direct, and as a relayed turn otherwise."""
@@ -497,7 +552,9 @@ class Daemon:
                 if isinstance(event, QuestionAsked):
                     await self._question(event)
         answer = run.result.text if run.result is not None else ""
-        await self._tell(message, answer if answer.strip() else DIRECT_EMPTY, what="how the turn ended")
+        text = answer if answer.strip() else DIRECT_EMPTY
+        self._write_result("completed", text, message)
+        await self._tell(message, text, what="how the turn ended")
 
     async def _approve(self, event: ApprovalRequested) -> bool:
         """Offer the exact native shell call in the live inbox; the SDK applies a one-shot decision."""
@@ -595,6 +652,35 @@ class Daemon:
         # Every sender whose message was part of a merged turn is told, not only the first.
         for item in message.batch or (message,):
             await self._tell(item, reason, what=f"the turn failed: {why}")
+
+    def _write_result(self, status: str, text: str, message: IncomingMessage) -> None:
+        """Write a direct turn's outcome to the optional result file, never failing the turn for it.
+
+        Only the session this worker was started for may close its task, so a result file without a parent session
+        records nothing: a direct message from any other peer is that peer's turn, not this worker's task.
+        """
+        path = self.options.result_file
+        if path is None:
+            return
+        parent = self.options.parent_session_id
+        if parent is None:
+            self.record.log(f"no execution result was written to {path}: the worker has no parent session")
+            return
+        if message.sender_id != parent:
+            return
+        try:
+            written = write_execution_result(
+                path,
+                status=status,
+                text=text,
+                daemon_session_id=self.client.session.id,
+                sender_id=message.sender_id,
+            )
+        except Exception as error:  # noqa: BLE001 - a result file must never fail a turn
+            self.record.log(f"the execution result could not be written to {path}: {type(error).__name__}: {error}")
+            return
+        if not written:
+            self.record.log(f"the execution result was not written to {path}: it already exists or failed")
 
     async def _tell(self, message: IncomingMessage, text: str, *, what: str) -> None:
         """Send a line back to the sender, and leave the fact in the log when there is nobody to receive it."""

@@ -50,5 +50,5 @@
 | 鼠标无法复制 | ZettCode 在拖选松开时自动复制；按住 <kbd>Shift</kbd> 或 <kbd>Option</kbd> 可临时使用终端原生选中。SSH 场景见 [快捷键与效率技巧](/zh/guide/terminal/shortcuts)。 |
 | Skill、MCP 或插件未生效 | 失败不会中断会话。查看 `~/.zettcode/log/tui.log`，或在普通 Python 环境中直接 import 插件定位报错。 |
 | 升级后仍显示旧版本 | 用 `which zettcode` 与 `zettcode --version` 排查是否被可编辑安装或 `PYTHONPATH` 覆盖。 |
-| 如何退出 | 运行 `/quit`，或在空输入框按 <kbd>Ctrl-D</kbd>（`Ctrl-C` 用于中断当前轮次）。 |
+| 如何退出 | 运行 `/quit`，或在左侧栏、对话区、右侧面板按 <kbd>Ctrl-D</kbd>；页面中焦点在文本输入框时 <kbd>Ctrl-D</kbd> 仍用于向后删除（`Ctrl-C` 用于中断当前轮次）。 |
 | 提交 Bug 需附带的日志 | 附上 `~/.zettcode/log/tui.log` 与 `~/.zettcode/log/terminal.jsonl`（可设 `ZETTCODE_LOG_LEVEL=debug` 获取详细轨迹，分享前请先检查敏感信息）。 |

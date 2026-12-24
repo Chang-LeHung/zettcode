@@ -41,6 +41,9 @@ class RightPanelContext:
         notify: Display a one-line flash/toast notification in the shell.
         request_refresh: Ask the shell to repaint and re-evaluate layout after background state changes.
         close_modal: Ask the shell to dismiss the currently open modal/overlay widget.
+        open_session: Ask the shell to switch to a stored session by id, returning whether the switch was accepted,
+            or ``None`` when this host cannot open sessions. A host that accepts closes this panel's overlays
+            itself, so the panel must not close them again.
     """
 
     session_id: str
@@ -51,6 +54,7 @@ class RightPanelContext:
     notify: Callable[[str], None]
     request_refresh: Callable[[], None]
     close_modal: Callable[[], None] = _noop_close
+    open_session: Callable[[str], bool] | None = None
 
 
 class RightPanelProvider(ABC):

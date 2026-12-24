@@ -604,9 +604,8 @@ def create_app(
     @protected.post("/sessions/{session_id}/mode", response_model=CurrentSessionOut, tags=["sessions"])
     async def set_session_mode(session_id: str, body: SessionModeUpdate, runner: RunnerDep) -> CurrentSessionOut:
         """Update the operating mode (``general``/``bot``) and optional ``bot_id`` of a stored session."""
-        async with runner.session_slot(session_id) as slot:
-            slot.client.session.set_mode(body.mode, bot_id=body.bot_id)
-            return current_session_out(slot.client.session)
+        session = await runner.set_session_mode(session_id, body.mode, bot_id=body.bot_id)
+        return current_session_out(session)
 
     @protected.post("/sessions/{session_id}/pin", response_model=PinnedOut, tags=["sessions"])
     async def pin_session(session_id: str, runner: RunnerDep) -> PinnedOut:

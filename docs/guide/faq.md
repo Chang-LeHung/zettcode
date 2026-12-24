@@ -50,5 +50,5 @@ On startup, ZettCode checks PyPI in the background and offers **Upgrade now**, *
 | Mouse copy not working | ZettCode copies on drag release; hold <kbd>Shift</kbd> or <kbd>Option</kbd> for native terminal selection. Over SSH, see [Shortcuts & power tips](/guide/terminal/shortcuts). |
 | Skill, MCP server, or plugin silent | Failures are reported without crashing the session. Check `~/.zettcode/log/tui.log` or import the plugin in a plain Python shell. |
 | Still shows old version after upgrade | Check `which zettcode` and `zettcode --version` for an editable checkout or `PYTHONPATH` shadow. |
-| How to exit | Run `/quit` or press <kbd>Ctrl-D</kbd> on an empty composer (`Ctrl-C` interrupts a turn, not the app). |
+| How to exit | Run `/quit` or press <kbd>Ctrl-D</kbd> from the sidebar, conversation, or right panel; a page's focused text field keeps <kbd>Ctrl-D</kbd> for delete-forward (`Ctrl-C` interrupts a turn, not the app). |
 | Collecting logs for a bug report | Attach `~/.zettcode/log/tui.log` and `~/.zettcode/log/terminal.jsonl` (set `ZETTCODE_LOG_LEVEL=debug` for detailed traces; review before sharing). |

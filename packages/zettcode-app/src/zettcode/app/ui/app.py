@@ -506,6 +506,7 @@ class ZettCodeApp(
         self._lock_watch: asyncio.Task[None] | None = None
         self._lock_said: str | None = None
         self._messaging_live = False
+        self._messaging_connected = False
         self._messaging_trouble = False
         self._messaging_session: str | None = None
         self._messaging_start: asyncio.Future[None] | None = None

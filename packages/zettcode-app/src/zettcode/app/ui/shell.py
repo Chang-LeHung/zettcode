@@ -313,6 +313,12 @@ class ShellState:
     async def resume_session(self, session_id: str, *, allow_foreground: bool = False) -> None:
         """Restore a stored session behind the interface rather than in front of it."""
 
+    def select_session(self, session_id: str, *, allow_foreground: bool = False) -> None:
+        """Close the page and resume a stored session behind the interface."""
+
+    def _relay_received(self, relayed: Any) -> Any:
+        """Take a message another session sent; see :class:`MessagingMixin`."""
+
     def _set_busy(self, busy: bool) -> None:
         """Track in-flight work and keep the frame loop alive while it runs."""
 

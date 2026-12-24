@@ -124,11 +124,11 @@ RESERVED_KEYBINDS: frozenset[str] = frozenset(
         "left",
         "right",
         "space",
-        # Readline & core terminal editing / process signals
+        # Readline & core terminal editing / process signals (``ctrl_d`` is not here: it is the quit action's
+        # default, and a global binding wins before any widget reads it).
         "ctrl_a",
         "ctrl_b",
         "ctrl_c",
-        "ctrl_d",
         "ctrl_e",
         "ctrl_f",
         "ctrl_h",
@@ -262,6 +262,13 @@ KEYBIND_SPECS: tuple[KeybindSpec, ...] = (
         "ctrl_l",
         "Redraw screen",
         "Force a full terminal repaint",
+        "Shell",
+    ),
+    KeybindSpec(
+        "quit",
+        "ctrl_d",
+        "Quit",
+        "Leave ZettCode from any focused pane",
         "Shell",
     ),
 )

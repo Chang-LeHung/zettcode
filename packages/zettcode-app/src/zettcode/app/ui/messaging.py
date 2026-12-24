@@ -58,6 +58,8 @@ class MessagingMixin(ShellState):
     _turn_answer: str | None
     #: Whether the connection has been started; before that there is no loop to tell it anything on.
     _messaging_live: bool
+    #: Whether the broker connection is up right now, tracked to notice the moment a Bot conversation becomes hostable.
+    _messaging_connected: bool
     #: The session id the broker was last told about, to notice a switch.
     _messaging_session: str | None
     #: The connection's start, which returns at once but is still a task to be awaited on the way out.
@@ -134,18 +136,37 @@ class MessagingMixin(ShellState):
         messenger.on_problem = self._messaging_problem
         self._messaging_live = True
         self._sync_messaging()
+        # Record the starting connection state without announcing it: startup hooks run right after this and
+        # resume hosted Bots, while a later connect or reconnect calls _sync_messaging_connection.
+        self._messaging_connected = bool(messenger.connected)
         self._messaging_start = asyncio.ensure_future(messenger.start())
 
     async def _stop_messaging(self) -> None:
         """Leave the broker. Nothing here may delay leaving."""
         messenger = self.messenger
         self._messaging_live = False
+        self._messaging_connected = False
         self._sync_foreground_relay(None)
         start = self._messaging_start
         if start is not None:
             await asyncio.gather(start, return_exceptions=True)
         if messenger is not None:
             await messenger.close()
+
+    def _sync_messaging_connection(self) -> None:
+        """Notice a connection that came up or dropped, and resume hosted Bots when it comes up."""
+        messenger = self.messenger
+        connected = bool(messenger is not None and self._messaging_live and messenger.connected)
+        if connected == self._messaging_connected:
+            return
+        self._messaging_connected = connected
+        if not connected:
+            return
+        for callback in tuple(getattr(self, "_messaging_live_listeners", ())):
+            try:
+                callback()
+            except Exception:  # noqa: BLE001 - isolate plugin listeners
+                pass
 
     def _sync_messaging(self) -> None:
         """Tell the broker what this session is now: its id, its title, whether it is busy.
@@ -195,7 +216,12 @@ class MessagingMixin(ShellState):
         )
 
     def _peers_changed(self) -> None:
-        """Repaint: the completion menu and the styling of an ``@name`` read the current list."""
+        """Repaint: the completion menu and the styling of an ``@name`` read the current list.
+
+        The roster also arrives when the connection comes up or goes down, and startup hooks run before the
+        first connection exists, so this is where a hosted Bot's waiting work is resumed.
+        """
+        self._sync_messaging_connection()
         self.app.invalidate()
 
     def _messaging_conflict(self, message: str | None) -> None:
@@ -212,6 +238,7 @@ class MessagingMixin(ShellState):
         elif self._messaging_trouble:
             self._messaging_trouble = False
             self.transcript.notice("messages: connected to the session broker again")
+        self._sync_messaging_connection()
         self.app.invalidate()
 
     # -- receiving --------------------------------------------------------------------------------

@@ -103,6 +103,7 @@ class Daemons:
         inherited_permission: str | None = None,
         expected_stopped_token: str | None = None,
         expected_permission_revision: str | None = None,
+        result_file: str | None = None,
     ) -> Record:
         """Start one daemon in ``workspace`` and return the record it wrote once it was reachable.
 
@@ -324,6 +325,7 @@ class Daemons:
                             collaboration_mode=collaboration_mode,
                             expected_stopped_token=expected_stopped_token,
                             expected_permission_revision=expected_permission_revision,
+                            result_file=result_file,
                         )
                     ),
                     workspace,
@@ -391,6 +393,8 @@ class Daemons:
             argv += ["--expected-stopped-token", options.expected_stopped_token]
         if options.expected_permission_revision is not None:
             argv += ["--expected-permission-revision", options.expected_permission_revision]
+        if options.result_file is not None:
+            argv += ["--result-file", options.result_file]
         return argv
 
     def _await(self, child: _Child, token: str, timeout: float) -> Record | None:
@@ -1222,6 +1226,7 @@ def _options(
     expected_stopped_token: str | None = None,
     expected_permission_revision: str | None = None,
     collaboration_mode: Literal["default", "plan"] = "default",
+    result_file: str | None = None,
 ) -> Options:
     """Build what ``daemon run`` should be told, without importing its module until it is needed."""
     from .run import Options
@@ -1243,6 +1248,7 @@ def _options(
         collaboration_mode=collaboration_mode,
         expected_stopped_token=expected_stopped_token,
         expected_permission_revision=expected_permission_revision,
+        result_file=result_file,
     )
 
 

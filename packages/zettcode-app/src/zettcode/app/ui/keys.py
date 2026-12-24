@@ -22,7 +22,7 @@ from zettcode.keybinds import (
 )
 from zettcode.plugin_api.presenters import ToolDisplayMode
 from zettcode.presenters.labels import shortcut_choices
-from zettcode.tui import AnyEvent, Host, KeyEvent, TextEvent, event_key
+from zettcode.tui import AnyEvent, Host, KeyEvent, TextArea, TextEvent, Widget, event_key
 from zettcode.tui.clipboard import copy_route
 
 from .clipboard import read_image
@@ -118,9 +118,6 @@ class KeysMixin(ShellState):
                 f"alt_{index}", f"switch_workbench_{index}", priority="capture", when=self._on_base_workbench
             )
         self.app.keymap.bind("ctrl_c", "interrupt", priority="capture")
-        # Capture priority is what lets the predicate win: the composer would
-        # otherwise swallow Ctrl-D as "delete forward" even on an empty draft.
-        self.app.keymap.bind("ctrl_d", "quit", priority="capture", when=self._can_quit_with_ctrl_d)
         # The follow-up list. The modifier key (Option on a Mac) is the list's own: with
         # nothing highlighted it walks into the list from the composer's side, and with a
         # message highlighted it moves that message. VS Code's terminal rewrites Option-Up and
@@ -232,9 +229,11 @@ class KeysMixin(ShellState):
             and not self.view.has_selection()
         ):
             interrupt = "Ctrl+C interrupt"
+        exit_label = self._keybind_label("quit")
         base = shortcut_choices(
             jump=self._messages_can_be_walked(),
-            exit_available=self._can_quit_with_ctrl_d(),
+            exit_available=self._can_quit() and exit_label != "(unbound)",
+            exit_key=exit_label,
             interrupt=interrupt,
             tools_compact=self.transcript.presenters.tool_display is ToolDisplayMode.COMPACT,
             tools=self.transcript.has_foldable_tools,
@@ -305,6 +304,8 @@ class KeysMixin(ShellState):
         return not getattr(self.app.focused_widget(), "capturing", False)
 
     def _custom_keybind_predicate(self, action: str) -> Callable[[], bool]:
+        if action == "quit":
+            return self._can_quit
         if action == "toggle_sidebar_focus":
             return self._can_toggle_sidebar_focus
         if action in (
@@ -375,8 +376,10 @@ class KeysMixin(ShellState):
             self.app.keymap.unbind(old_key, action)
         new_keys = self._keys_for_action(action)
         predicate = self._custom_keybind_predicate(action)
+        # Quit is global so that no widget — a sidebar, the right panel, a page — can swallow the key first.
+        priority = "global" if action == "quit" else "capture"
         for key in new_keys:
-            self.app.keymap.bind(key, action, priority="capture", when=predicate)
+            self.app.keymap.bind(key, action, priority=priority, when=predicate)
         self._bound_custom_keys[action] = new_keys
 
     def _install_custom_keybinds(self) -> None:
@@ -486,15 +489,33 @@ class KeysMixin(ShellState):
         self.app.invalidate()
         return unsaved
 
-    def _can_quit_with_ctrl_d(self) -> bool:
-        """Whether Ctrl+D exits instead of editing the draft."""
-        return (
-            not self._side_pane_focused()
-            and self.app.screens.top.name != PAGE_SCREEN
-            and not self._busy
-            and not self.composer.text
-            and not self._updating
-        )
+    def _page_text_editor_focused(self) -> bool:
+        """Whether a page or modal has focus inside one of its text editors.
+
+        There Ctrl-D is delete-forward rather than quit, so a page's editor keeps the key it has always taken.
+        """
+        top = self.app.screens.top
+        if top is self.app.screens.base and not top.modal:
+            return False
+        focused = self.app.focused_widget()
+        if not isinstance(focused, TextArea):
+            return False
+        node: Widget | None = focused
+        while node is not None:
+            if node is top.widget:
+                return True
+            node = node.parent
+        return False
+
+    def _can_quit(self) -> bool:
+        """Whether the quit key leaves the application from wherever focus sits.
+
+        It is held back by a page capturing the next keypress to rebind an action, an update replacing the program
+        on disk, and a page or modal whose focused widget is a text editor (where Ctrl-D deletes forward). A
+        sidebar, the right panel, a page with non-editor focus, a draft or a running turn does not: leaving still
+        confirms first when background sessions are working.
+        """
+        return self._not_capturing_keybind() and not self._updating and not self._page_text_editor_focused()
 
     def _sidebar_focused(self) -> bool:
         """Return whether keyboard focus is currently on the workspace/session sidebar."""

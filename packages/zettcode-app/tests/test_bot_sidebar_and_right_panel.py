@@ -721,10 +721,13 @@ async def test_right_panel_ctrl_x_shift_r_ctrl_d_hover_body_click_and_modal_esca
     assert provider.editor is not None
     assert app.app.focused_widget() is provider.editor
 
-    # Ctrl+D inside the right panel's TextArea deletes forward instead of quitting the app!
-    assert app._can_quit_with_ctrl_d() is False
+    # Ctrl+D inside the right panel's TextArea leaves the app: the quit key is global, so no widget sees it first.
+    exits: list[bool] = []
+    app.app.exit = lambda: exits.append(True)  # type: ignore[method-assign]
+    assert app._can_quit() is True
     app.app.dispatch(KeyEvent(key="ctrl_d"))
-    assert provider.editor.text == "acd"
+    assert exits == [True]
+    assert provider.editor.text == "abcd"
 
     # Typing '[' inside a focused TextArea inserts '[' without resizing the right panel.
     width_before_bracket = app._right_panel_width

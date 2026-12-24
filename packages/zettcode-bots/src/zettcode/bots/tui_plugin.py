@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 from typing import Any
 
@@ -87,6 +87,16 @@ def _active_bot_id(host: CommandHost | None) -> str | None:
     return getattr(session, "bot_id", None)
 
 
+def _host_notifier(deliver: Callable[[str, str], bool]) -> Callable[[BotRecord, str], Awaitable[None]]:
+    """Return a wakeup notifier that hands text to one host's Bot conversation and fails when it is not ours."""
+
+    async def _notify(bot: BotRecord, text: str) -> None:
+        if not deliver(bot.bot_id, text):
+            raise RuntimeError("the Bot session did not take the wakeup")
+
+    return _notify
+
+
 class BotsTuiPlugin(TuiPlugin):
     """Wires the right-hand ``BotTasksPanel``, interactive ``/bot`` management, and left sidebar ``BOTS`` actions."""
 
@@ -160,6 +170,36 @@ class BotsTuiPlugin(TuiPlugin):
         host_key = id(host)
         host_tasks: set[asyncio.Task[object]] = set()
         self._host_buckets[host_key] = host_tasks
+
+        # Prime the in-memory worker map before this host starts accepting mail, so a reply from a worker that was
+        # already running before a restart is intercepted as worker traffic instead of entering the Bot's relay queue.
+        prime_task: asyncio.Task[object] | None = None
+
+        async def _prime_worker_cache() -> None:
+            with contextlib.suppress(OSError, ZettCodeError):
+                await asyncio.to_thread(coordinator.prime_worker_cache)
+
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            # The shell is built off the loop (the CLI builds it in a worker thread): prime that thread now rather
+            # than closing a coroutine, so the cache is ready before the first connection can accept mail.
+            with contextlib.suppress(OSError, ZettCodeError):
+                coordinator.prime_worker_cache()
+        else:
+            prime_task = asyncio.get_running_loop().create_task(_prime_worker_cache())
+            host_tasks.add(prime_task)
+            prime_task.add_done_callback(host_tasks.discard)
+        # Only a host that holds the Bot conversation in this process can dispatch its tasks or wake it up; a
+        # secondary session is hosted by its workspace's server process, which binds its own hooks.
+        client_hook: Callable[[str], Any] | None = getattr(host, "bot_session_client", None)
+        wakeup_hook: Callable[[str, str], bool] | None = getattr(host, "deliver_bot_wakeup", None)
+        host_binds = client_hook is not None and wakeup_hook is not None
+        if client_hook is not None and wakeup_hook is not None:
+            coordinator.bind_host(
+                bot_client=lambda bot: client_hook(bot.bot_id),
+                notify_bot=_host_notifier(wakeup_hook),
+            )
         add_cleanup = getattr(host, "add_workbench_cleanup", None)
         add_async_cleanup = getattr(host, "add_workbench_async_cleanup", None)
         add_startup = getattr(host, "add_workbench_startup", None)
@@ -203,6 +243,8 @@ class BotsTuiPlugin(TuiPlugin):
 
             def _detach() -> None:
                 self._host_buckets.pop(host_key, None)
+                if host_binds:
+                    coordinator.bind_host()
                 if add_async_cleanup is None:
                     for task in tuple(host_tasks):
                         task.cancel()
@@ -231,6 +273,17 @@ class BotsTuiPlugin(TuiPlugin):
         if self._panel is not None:
             self._panel.set_on_edit_bot(lambda bot_id: self._open_edit_bot_modal(host, bot_id))
             self._panel.set_store_root_provider(lambda workspace: _host_store_root(host, workspace))
+            # Switching to a Bot session through the ordinary session list mounts the panel without opening the
+            # Bot; that is the moment to reconcile its ledger and start whatever waited for a host. Defer through
+            # the startup hook when the shell is still constructing so messaging is live before the reconcile runs.
+
+            def _resume_on_mount(bot_id: str) -> None:
+                if add_startup is not None:
+                    add_startup(lambda: self._resume_bot(bot_id, bucket=host_tasks))
+                else:
+                    self._resume_bot(bot_id, bucket=host_tasks)
+
+            self._panel.set_on_mount(_resume_on_mount)
 
         set_delete = getattr(host, "set_on_delete_bot", None)
         if set_delete is not None:
@@ -250,6 +303,7 @@ class BotsTuiPlugin(TuiPlugin):
                 async def _bind() -> None:
                     with contextlib.suppress(ZettCodeError, OSError):
                         await asyncio.to_thread(coordinator.update_bot, bot_id, session_id=session_id)
+                        await coordinator.reconcile(bot_id)
                         await coordinator.deliver_pending_wakeups(bot_id)
 
                 self._spawn_bg(_bind(), bucket=host_tasks)
@@ -286,27 +340,38 @@ class BotsTuiPlugin(TuiPlugin):
             if add_cleanup is not None:
                 add_cleanup(unsub_relay)
 
-        # Schedule startup reconciliation once the event loop is running if any persisted Bot has active/queued work.
-        def _has_active_tasks() -> bool:
-            return any(row[5] or row[6] for row in _bot_entries(coordinator))
-
+        # Schedule startup reconciliation after messaging starts for every hosted Bot that has work waiting:
+        # queued or running tasks, buffered wakeups, a finished task whose result file is still on disk, or a
+        # worker left to stop. The live listener repeats it when the broker connection comes up or reconnects.
         def _launch_startup_reconcile() -> None:
+            if host_key not in self._host_buckets:
+                return
+
             async def _startup_reconcile() -> None:
                 try:
-                    if await asyncio.to_thread(_has_active_tasks):
-                        await coordinator.reconcile_all()
+                    if prime_task is not None:
+                        await asyncio.gather(prime_task, return_exceptions=True)
+                    for bot in await asyncio.to_thread(coordinator.list_bots):
+                        if not coordinator.hosted(bot):
+                            continue
+                        if await asyncio.to_thread(coordinator.needs_reconcile, bot.bot_id):
+                            await coordinator.reconcile(bot.bot_id)
+                        await coordinator.deliver_pending_wakeups(bot.bot_id)
                 except Exception as error:  # noqa: BLE001
                     logger.warning("bots_ui.startup_reconcile_failed", extra={"reason": str(error)})
 
             self._spawn_bg(_startup_reconcile(), bucket=host_tasks)
 
-        try:
-            asyncio.get_running_loop()
-        except RuntimeError:
-            if add_startup is not None:
-                add_startup(_launch_startup_reconcile)
+        if add_startup is not None:
+            add_startup(_launch_startup_reconcile)
         else:
             _launch_startup_reconcile()
+        if host_binds:
+            add_live = getattr(host, "add_messaging_live_listener", None)
+            if add_live is not None:
+                unsub_live = add_live(_launch_startup_reconcile)
+                if add_cleanup is not None:
+                    add_cleanup(unsub_live)
 
     def _intercept_worker_message(
         self,
@@ -328,6 +393,19 @@ class BotsTuiPlugin(TuiPlugin):
 
         self._spawn_bg(_run(), bucket=bucket)
         return True
+
+    def _resume_bot(self, bot_id: str, *, bucket: set[asyncio.Task[object]] | None = None) -> None:
+        """Reconcile a Bot's ledger against its workers' results, start what waited, and deliver what waited for this host."""
+        coordinator = self._coordinator_provider()
+
+        async def _run() -> None:
+            try:
+                await coordinator.reconcile(bot_id)
+                await coordinator.deliver_pending_wakeups(bot_id)
+            except Exception as error:  # noqa: BLE001 - a resumed Bot must not take the shell down
+                logger.warning("bots_ui.resume_bot_failed", extra={"bot_id": bot_id, "reason": str(error)})
+
+        self._spawn_bg(_run(), bucket=bucket)
 
     def _schedule_open_bot(
         self,
@@ -358,8 +436,7 @@ class BotsTuiPlugin(TuiPlugin):
         if sid and sid != bot.session_id and not sid.startswith("draft:"):
             bot = await asyncio.to_thread(coordinator.update_bot, bot.bot_id, session_id=sid)
         await _sync_host_bots(host, coordinator)
-        if bot.session_id:
-            self._spawn_bg(coordinator.deliver_pending_wakeups(bot.bot_id), bucket=self._bucket_for(host))
+        self._resume_bot(bot.bot_id, bucket=self._bucket_for(host))
         return bot, True
 
     def _build_editor_widget(self, host: CommandHost, *, existing: BotRecord | None) -> BotEditorPage:

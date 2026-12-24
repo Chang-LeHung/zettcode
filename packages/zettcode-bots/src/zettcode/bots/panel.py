@@ -25,7 +25,6 @@ from zettcode.tui import (
     Canvas,
     Constraints,
     Host,
-    IconSet,
     KeyEvent,
     MouseAction,
     MouseEvent,
@@ -35,10 +34,9 @@ from zettcode.tui import (
     TextEvent,
     Theme,
     Widget,
-    current_icons,
     event_key,
 )
-from zettcode.tui.render import blend, display_width, truncate, wrap_words
+from zettcode.tui.render import blend, display_width, truncate
 
 from .runtime import get_bot_coordinator
 
@@ -174,12 +172,12 @@ class _DetailLine:
     tone: str = "text"
 
 
-DetailTab = Literal["overview", "messages", "log"]
-_DETAIL_TABS: tuple[DetailTab, ...] = ("overview", "messages", "log")
+DetailTab = Literal["overview", "log"]
+_DETAIL_TABS: tuple[DetailTab, ...] = ("overview", "log")
 
 
 class BotTaskDetailWidget(Widget):
-    """Scrollable multi-tab task inspector showing Overview, live Worker Messages, and Daemon Log."""
+    """Scrollable task inspector showing Overview and Daemon Log."""
 
     def __init__(
         self,
@@ -187,6 +185,7 @@ class BotTaskDetailWidget(Widget):
         *,
         on_close: Callable[[], None],
         on_cancel_task: Callable[[BotTask], None] | None = None,
+        on_open_worker: Callable[[BotTask], None] | None = None,
         initial_tab: DetailTab = "overview",
         transcript_loader: Callable[[BotTask], WorkerTranscript] | None = None,
         task_reloader: Callable[[], BotTask | None] | None = None,
@@ -196,6 +195,7 @@ class BotTaskDetailWidget(Widget):
         self._task = task
         self._on_close = on_close
         self._on_cancel_task = on_cancel_task
+        self._on_open_worker = on_open_worker
         self._tab: DetailTab = initial_tab if initial_tab in _DETAIL_TABS else "overview"
         self._store_root = store_root
         self._transcript_loader = transcript_loader or (
@@ -210,9 +210,8 @@ class BotTaskDetailWidget(Widget):
         self._scroll = 0
         self._tab_hitboxes: list[tuple[int, int, int, DetailTab]] = []
         self._overview_lines = self._build_overview_lines(task)
-        self._message_lines: list[_DetailLine] = []
         self._log_lines: list[_DetailLine] = []
-        if self._tab in ("messages", "log"):
+        if self._tab == "log":
             self._ensure_transcript_loaded()
 
     @property
@@ -229,7 +228,6 @@ class BotTaskDetailWidget(Widget):
         self._loading = False
         self._load_error = None
         self._overview_lines = self._build_overview_lines(task, daemon_status=transcript.daemon_status)
-        self._message_lines = self._build_message_lines(task, transcript, icons=self.icons)
         self._log_lines = self._build_log_lines(task, transcript)
 
     def _load_transcript_sync(self, *, reload_task: bool = False) -> tuple[BotTask, WorkerTranscript]:
@@ -305,33 +303,11 @@ class BotTaskDetailWidget(Widget):
         if tab != self._tab:
             self._tab = tab
             self._scroll = 0
-        if tab in ("messages", "log") and self._transcript is None and self._load_error is None:
+        if tab == "log" and self._transcript is None and self._load_error is None:
             self._ensure_transcript_loaded()
         self.invalidate()
 
     def _active_lines(self) -> list[_DetailLine]:
-        if self._tab == "messages":
-            if self._load_error is not None:
-                return [
-                    _DetailLine(
-                        "body",
-                        value=f"Could not load worker messages: {self._load_error}. Press r to retry.",
-                        tone="error",
-                    )
-                ]
-            if self._transcript is None:
-                self._ensure_transcript_loaded()
-                if self._load_error is not None:
-                    return [
-                        _DetailLine(
-                            "body",
-                            value=f"Could not load worker messages: {self._load_error}. Press r to retry.",
-                            tone="error",
-                        )
-                    ]
-                if self._transcript is None:
-                    return [_DetailLine("body", value="Loading worker messages…", tone="muted")]
-            return self._message_lines
         if self._tab == "log":
             if self._load_error is not None:
                 return [
@@ -372,6 +348,20 @@ class BotTaskDetailWidget(Widget):
             lines.append(_DetailLine("kv", "Daemon", f"{task.daemon_session_id}{suffix}", "message"))
         if task.depends_on:
             lines.append(_DetailLine("kv", "Depends on", ", ".join(task.depends_on), "warning"))
+        if task.review_status is not None or task.status == "completed":
+            review = task.review_status or "pending"
+            if review == "accepted":
+                review_tone = "addition"
+            elif review == "needs_changes":
+                review_tone = "error"
+            else:
+                review_tone = "warning"
+            lines.append(_DetailLine("kv", "Review", review, review_tone))
+        if task.review_note:
+            lines.append(_DetailLine("blank"))
+            lines.append(_DetailLine("heading", "Review Note", tone="warning"))
+            for line in task.review_note.splitlines():
+                lines.append(_DetailLine("body", value=line, tone="text"))
         lines.append(_DetailLine("blank"))
         lines.append(_DetailLine("heading", "Prompt", tone="accent"))
         for line in task.prompt.splitlines() or ("(empty)",):
@@ -391,57 +381,6 @@ class BotTaskDetailWidget(Widget):
             lines.append(_DetailLine("heading", "Daemon Output", tone="search"))
             for line in task.output_excerpt.splitlines():
                 lines.append(_DetailLine("body", value=line, tone="subtle"))
-        return lines
-
-    @staticmethod
-    def _build_message_lines(
-        task: BotTask, transcript: WorkerTranscript, *, icons: IconSet | None = None
-    ) -> list[_DetailLine]:
-        """Format live worktree daemon conversation messages & tool calls for the Worker Messages tab."""
-        active_icons = icons if icons is not None else current_icons()
-        lines: list[_DetailLine] = []
-        if task.daemon_session_id:
-            status_text = transcript.daemon_status or ("exited" if task.is_terminal else "starting")
-            lines.append(_DetailLine("kv", "Worker", f"{task.daemon_session_id}  [{status_text}]", "message"))
-        if not transcript.messages:
-            lines.append(_DetailLine("blank"))
-            if not task.daemon_session_id:
-                lines.append(_DetailLine("body", value="Task has not spawned a worker daemon yet.", tone="muted"))
-            else:
-                lines.append(
-                    _DetailLine(
-                        "body",
-                        value="No worker conversation messages recorded yet. Press r to refresh.",
-                        tone="muted",
-                    )
-                )
-            return lines
-        for idx, msg in enumerate(transcript.messages):
-            if idx > 0 or lines:
-                lines.append(_DetailLine("blank"))
-            if msg.role == "user":
-                lines.append(_DetailLine("heading", "Dispatch Prompt", tone="accent"))
-                for raw in msg.text.splitlines():
-                    for wrapped in wrap_words(raw, 76) or [""]:
-                        lines.append(_DetailLine("body", value=wrapped, tone="subtle"))
-            elif msg.role == "assistant":
-                lines.append(_DetailLine("heading", "Worker", tone="subagent"))
-                if msg.text:
-                    for raw in msg.text.splitlines():
-                        for wrapped in wrap_words(raw, 76) or [""]:
-                            lines.append(_DetailLine("body", value=wrapped, tone="text"))
-                for call in msg.tool_calls:
-                    lines.append(_DetailLine("body", value=f"{active_icons.task_running} {call}", tone="warning"))
-            elif msg.role == "tool":
-                tone = "error" if msg.is_error else "addition"
-                icon = active_icons.task_failed if msg.is_error else active_icons.task_completed
-                lines.append(_DetailLine("heading", f"{icon} {msg.tool_name or 'tool'}", tone=tone))
-                excerpt_lines = msg.text.splitlines()[:8]
-                for raw in excerpt_lines:
-                    for wrapped in wrap_words(raw, 76) or [""]:
-                        lines.append(_DetailLine("body", value=wrapped, tone="error" if msg.is_error else "subtle"))
-                if len(msg.text.splitlines()) > 8:
-                    lines.append(_DetailLine("body", value="… (truncated)", tone="muted"))
         return lines
 
     @staticmethod
@@ -501,12 +440,9 @@ class BotTaskDetailWidget(Widget):
         if show_tabs:
             tab_bar_bg = blend(theme.surface, theme.surface_alt, 0.45)
             canvas.fill(x, tab_y, w, 1, Style(background=tab_bar_bg))
-            msg_count = len(self._transcript.messages) if self._transcript is not None else None
-            msg_label = f"2 Worker ({msg_count})" if msg_count is not None else "2 Worker"
             tabs: tuple[tuple[DetailTab, str], ...] = (
                 ("overview", "1 Overview"),
-                ("messages", msg_label),
-                ("log", "3 Log"),
+                ("log", "2 Log"),
             )
             tx = x + 1
             for tab_id, label in tabs:
@@ -671,11 +607,7 @@ class BotTaskDetailWidget(Widget):
                 self._set_tab("overview")
                 host.invalidate()
                 return True
-            if key in ("2", "m", "w"):
-                self._set_tab("messages")
-                host.invalidate()
-                return True
-            if key in ("3", "o", "L"):
+            if key in ("2", "o", "L"):
                 self._set_tab("log")
                 host.invalidate()
                 return True
@@ -687,6 +619,9 @@ class BotTaskDetailWidget(Widget):
                 self._cancel_load()
                 self._on_cancel_task(self._task)
                 self._on_close()
+                return True
+            if key == "s" and self._on_open_worker is not None and self._task.daemon_session_id:
+                self._on_open_worker(self._task)
                 return True
         return False
 
@@ -963,6 +898,20 @@ class BotTasksWidget(Widget):
         self._background_tasks.add(bg)
         bg.add_done_callback(self._background_tasks.discard)
 
+    def _open_worker(self, task: BotTask) -> None:
+        """Ask the shell to switch to the task's worker session, which holds the whole conversation."""
+        open_session = self._context.open_session
+        session_id = task.daemon_session_id
+        if not session_id:
+            self._context.notify("This task has no worker session yet.")
+            return
+        if open_session is None:
+            self._context.notify("This host cannot open worker sessions.")
+            return
+        # The host closes this panel's overlays when it accepts the switch; closing them here as well would
+        # close twice.
+        open_session(session_id)
+
     def _open_details(self, task: BotTask, *, initial_tab: DetailTab = "overview") -> None:
         bot_id = self._context.bot_id
 
@@ -989,6 +938,7 @@ class BotTasksWidget(Widget):
             task,
             on_close=self._context.close_modal,
             on_cancel_task=self._schedule_cancel,
+            on_open_worker=self._open_worker,
             initial_tab=initial_tab,
             task_reloader=_reload_task,
             transcript_loader=_load_transcript,
@@ -1146,9 +1096,10 @@ class BotTasksWidget(Widget):
                 top_hints: list[_HintSpec] = [
                     ("↑↓", "nav", None),
                     ("Enter", "view", None),
-                    ("m", "msg", "accent"),
                     ("c", "cancel", cancel_tone),
                 ]
+                if selected.daemon_session_id and self._context.open_session is not None:
+                    top_hints.append(("s", "worker", None))
                 bottom_hints: list[_HintSpec] = [
                     ("←→", "fold", None),
                     ("r", "sync", None),
@@ -1171,7 +1122,6 @@ class BotTasksWidget(Widget):
             ]
             bottom_hints = [
                 ("Enter", "view", None),
-                ("m", "msg", None),
                 ("c", "cancel", cancel_tone),
                 ("r", "sync", None),
             ]
@@ -1476,11 +1426,11 @@ class BotTasksWidget(Widget):
                     self._selected_section = sel_row.section
                     host.invalidate()
                     return True
-            if key in ("m", "w") and selected is not None:
-                self._open_details(selected, initial_tab="messages")
-                return True
             if key in ("o", "L") and selected is not None:
                 self._open_details(selected, initial_tab="log")
+                return True
+            if key == "s" and selected is not None:
+                self._open_worker(selected)
                 return True
             if key in ("c", "x"):
                 if selected is not None and not selected.is_terminal:
@@ -1509,11 +1459,17 @@ class BotTasksPanel(RightPanelProvider):
         coordinator_provider: Callable[[], BotCoordinator] = get_bot_coordinator,
         on_edit_bot: Callable[[str], None] | None = None,
         store_root_provider: Callable[[Path], Path | None] | None = None,
+        on_mount: Callable[[str], None] | None = None,
     ) -> None:
         self._coordinator_provider = coordinator_provider
         self._on_edit_bot = on_edit_bot
         self._store_root_provider = store_root_provider
+        self._on_mount = on_mount
         self._widget: BotTasksWidget | None = None
+
+    def set_on_mount(self, callback: Callable[[str], None] | None) -> None:
+        """Install or clear the callback invoked with ``bot_id`` when the panel is mounted for a Bot session."""
+        self._on_mount = callback
 
     def set_on_edit_bot(self, callback: Callable[[str], None] | None) -> None:
         """Install or clear the callback invoked when pressing ``e`` inside the Bot Tasks panel."""
@@ -1536,6 +1492,8 @@ class BotTasksPanel(RightPanelProvider):
             store_root_provider=self._store_root_provider,
         )
         self._widget = widget
+        if self._on_mount is not None and context.bot_id:
+            self._on_mount(context.bot_id)
         return widget
 
     def update(self, widget: Widget, context: RightPanelContext) -> None:

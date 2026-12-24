@@ -4,7 +4,7 @@ When a session runs with ``AgentRunContext.metadata["mode"] == "bot"``, this ext
 1. Injects the Bot's role instructions, workspace/concurrency context, and a live task queue snapshot into the
    request's system messages (``on_state``).
 2. Dynamically registers worktree task orchestration tools (``bot_dispatch_task``, ``bot_list_tasks``,
-   ``bot_get_task``, ``bot_cancel_task``) on top of the normal coding tools (``on_tool``).
+   ``bot_get_task``, ``bot_cancel_task``, ``bot_review_task``) on top of the normal coding tools (``on_tool``).
 
 In ``mode="general"`` sessions or coding subagents, both hooks are zero-overhead no-ops.
 """
@@ -22,7 +22,7 @@ from zett_agent.messages import SystemMessage
 from zett_agent.tools.base import AgentTool, tool
 
 from zettcode.sdk.bot_runner import BotCoordinator
-from zettcode.sdk.bot_tasks import VALID_TASK_STATUSES, BotTask
+from zettcode.sdk.bot_tasks import VALID_REVIEW_STATUSES, VALID_TASK_STATUSES, BotTask
 from zettcode.sdk.errors import ZettCodeError
 from zettcode.session_mode import BotRole, is_bot_mode, session_bot_id, session_bot_role
 
@@ -34,6 +34,7 @@ __all__ = [
     "BOT_DISPATCH_TASK_TOOL",
     "BOT_GET_TASK_TOOL",
     "BOT_LIST_TASKS_TOOL",
+    "BOT_REVIEW_TASK_TOOL",
     "BotOrchestratorExtension",
 ]
 
@@ -41,6 +42,7 @@ BOT_DISPATCH_TASK_TOOL = "bot_dispatch_task"
 BOT_LIST_TASKS_TOOL = "bot_list_tasks"
 BOT_GET_TASK_TOOL = "bot_get_task"
 BOT_CANCEL_TASK_TOOL = "bot_cancel_task"
+BOT_REVIEW_TASK_TOOL = "bot_review_task"
 
 
 def _format_task_brief(task: BotTask) -> dict[str, Any]:
@@ -54,6 +56,8 @@ def _format_task_brief(task: BotTask) -> dict[str, Any]:
         "daemon_session_id": task.daemon_session_id,
         "summary": task.summary,
         "error": task.error,
+        "review_status": task.review_status,
+        "review_note": task.review_note,
     }
 
 
@@ -136,7 +140,8 @@ class BotOrchestratorExtension(AgentExtension):
             for task in recent:
                 dep_note = f" (depends_on: {', '.join(task.depends_on)})" if task.depends_on else ""
                 branch_note = f" [{task.branch}]" if task.branch else ""
-                lines.append(f"- `{task.task_id}` [{task.status}] {task.title}{branch_note}{dep_note}")
+                review_note = f" (review: {task.review_status})" if task.review_status else ""
+                lines.append(f"- `{task.task_id}` [{task.status}] {task.title}{branch_note}{dep_note}{review_note}")
 
         return "\n".join(lines)
 
@@ -157,6 +162,7 @@ class BotOrchestratorExtension(AgentExtension):
         context.register_tool(self._list_tool(bot_id))
         context.register_tool(self._get_tool(bot_id))
         context.register_tool(self._cancel_tool(bot_id))
+        context.register_tool(self._review_tool(bot_id))
 
     def _require_bot_id(self, bot_id: str | None) -> str:
         if not bot_id:
@@ -320,3 +326,45 @@ class BotOrchestratorExtension(AgentExtension):
                 return json.dumps({"error": str(error)})
 
         return bot_cancel_task
+
+    def _review_tool(self, bot_id: str | None) -> AgentTool:
+        coordinator_provider = self._coordinator_provider
+
+        @tool(
+            name=BOT_REVIEW_TASK_TOOL,
+            guidelines=(
+                "Use after reviewing a completed worktree task to record accepted or needs_changes with a concise note.",
+                "Only this Bot's completed tasks can be reviewed; needs_changes should be followed by a fix task.",
+            ),
+        )
+        async def bot_review_task(task_id: str, review_status: str, review_note: str = "") -> str:
+            """Record the review verdict for one completed Bot task.
+
+            Args:
+                task_id: Completed task ID returned by ``bot_list_tasks`` or a completion wakeup.
+                review_status: ``accepted`` or ``needs_changes``.
+                review_note: Optional concise findings, verification evidence, or follow-up instructions.
+            """
+            try:
+                resolved = self._require_bot_id(bot_id)
+                cleaned_status = review_status.strip().lower() if isinstance(review_status, str) else ""
+                if cleaned_status not in VALID_REVIEW_STATUSES:
+                    return json.dumps(
+                        {
+                            "error": (
+                                f"Invalid review_status {review_status!r}; expected {sorted(VALID_REVIEW_STATUSES)}"
+                            )
+                        }
+                    )
+                coordinator = coordinator_provider()
+                reviewed = await coordinator.review_task(
+                    resolved,
+                    task_id,
+                    review_status=cleaned_status,
+                    review_note=review_note,
+                )
+                return json.dumps(_format_task_detail(reviewed), indent=2)
+            except (ZettCodeError, ValueError) as error:
+                return json.dumps({"error": str(error)})
+
+        return bot_review_task
