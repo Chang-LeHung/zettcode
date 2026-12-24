@@ -54,6 +54,8 @@ def _format_task_brief(task: BotTask) -> dict[str, Any]:
         "branch": task.branch,
         "worktree_path": str(task.worktree_path) if task.worktree_path is not None else None,
         "daemon_session_id": task.daemon_session_id,
+        "model": task.model,
+        "effort": task.effort,
         "summary": task.summary,
         "error": task.error,
         "review_status": task.review_status,
@@ -179,6 +181,7 @@ class BotOrchestratorExtension(AgentExtension):
             guidelines=(
                 "Use to delegate a scoped implementation or verification task to an isolated git worktree daemon.",
                 "Pass depends_on with existing task IDs whenever a task relies on another task's changes.",
+                "Pass model or effort only when this task should override the Bot's configured model or reasoning effort.",
             ),
         )
         async def bot_dispatch_task(
@@ -188,6 +191,8 @@ class BotOrchestratorExtension(AgentExtension):
             branch: str | None = None,
             base_ref: str | None = None,
             permission: str | None = None,
+            model: str | None = None,
+            effort: str | None = None,
         ) -> str:
             """Dispatch a scoped coding or verification task to an isolated git worktree daemon.
 
@@ -198,6 +203,9 @@ class BotOrchestratorExtension(AgentExtension):
                 branch: Optional git branch name; defaults to ``bot/<bot_id>/<task_id>``.
                 base_ref: Optional git base ref/branch; defaults to the Bot's base_branch or repo HEAD.
                 permission: Optional worker shell permission override (``deny``, ``ask``, ``safe``, ``full``).
+                model: Optional model override for this task's worker daemon; defaults to the Bot's configured model.
+                effort: Optional reasoning effort override for this task's worker daemon (e.g. low/medium/high/ultra);
+                    defaults to the Bot's configured effort.
             """
             try:
                 resolved = self._require_bot_id(bot_id)
@@ -210,6 +218,8 @@ class BotOrchestratorExtension(AgentExtension):
                     branch=branch,
                     base_ref=base_ref,
                     permission=permission,
+                    model=model,
+                    effort=effort,
                 )
                 return json.dumps(_format_task_brief(task), indent=2)
             except (ZettCodeError, ValueError) as error:

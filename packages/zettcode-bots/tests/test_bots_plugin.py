@@ -237,6 +237,108 @@ async def test_mode_gated_extension_injects_prompt_and_tools_only_in_bot_mode(tm
     assert len(stopped) == 1
 
 
+async def test_dispatch_tool_exposes_model_and_effort_overrides(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    counter = 0
+    spawn_calls: list[dict[str, Any]] = []
+    live_daemons: dict[str, DaemonInfo] = {}
+
+    async def recording_spawn(workspace: Path, **kwargs: Any) -> DaemonInfo:
+        nonlocal counter
+        counter += 1
+        sid = f"daemon-{counter}"
+        spawn_calls.append({"workspace": workspace, **kwargs})
+        info = DaemonInfo(
+            session_id=sid,
+            workspace=str(workspace),
+            status="working",
+            name=str(kwargs.get("name", "")),
+            permission=str(kwargs.get("permission", "full")),
+        )
+        live_daemons[sid] = info
+        return info
+
+    async def fake_stop(sid: str, *, force: bool = True, keep: bool = False) -> str:
+        del force, keep
+        live_daemons.pop(sid, None)
+        return "stopped"
+
+    async def fake_dispatch(_daemon_sid: str, _bot_sid: str | None, _prompt: str) -> None:
+        return None
+
+    async def fake_notify(_bot: Any, _text: str) -> None:
+        return None
+
+    coordinator = BotCoordinator(
+        registry=BotRegistry(tmp_path / "bots.json"),
+        tasks=BotTaskStore(tmp_path / "tasks"),
+        worktrees=WorktreeManager(tmp_path / "worktrees"),
+        spawn_worker=recording_spawn,
+        stop_worker=fake_stop,
+        list_workers=lambda: list(live_daemons.values()),
+        dispatch_prompt=fake_dispatch,
+        notify_bot=fake_notify,
+    )
+    bot = coordinator.create_bot(
+        "Planner",
+        repo,
+        bot_id="planner",
+        role="orchestrator",
+        max_concurrency=3,
+        model="Bot-Model",
+        effort="medium",
+    )
+    ext = BotOrchestratorExtension(coordinator_provider=lambda: coordinator)
+    dispatch_tool = ext._dispatch_tool(bot.bot_id)
+    get_tool = ext._get_tool(bot.bot_id)
+
+    # Per-task overrides are persisted on the task, returned by the tool, and forwarded to the worker spawner.
+    dispatched = json.loads(
+        await dispatch_tool.handler(
+            title="Search docs",
+            prompt="Search the docs for the crash",
+            model="DeepSeek-Flash-Search",
+            effort="ultra",
+        )
+    )
+    assert dispatched["model"] == "DeepSeek-Flash-Search"
+    assert dispatched["effort"] == "ultra"
+    override_task_id = dispatched["task_id"]
+    override_task = coordinator.tasks.get_task(bot.bot_id, override_task_id)
+    assert override_task.model == "DeepSeek-Flash-Search"
+    assert override_task.effort == "ultra"
+    assert len(spawn_calls) == 1
+    assert spawn_calls[0]["model"] == "DeepSeek-Flash-Search"
+    assert spawn_calls[0]["effort"] == "ultra"
+    detail = json.loads(await get_tool.handler(task_id=override_task_id))
+    assert detail["model"] == "DeepSeek-Flash-Search"
+    assert detail["effort"] == "ultra"
+
+    # Omitting the overrides (or passing blank strings) leaves them None, so the Bot's configured defaults apply.
+    dispatched_default = json.loads(
+        await dispatch_tool.handler(title="Default task", prompt="Use Bot defaults", model="  ", effort="")
+    )
+    assert dispatched_default["model"] is None
+    assert dispatched_default["effort"] is None
+    default_task = coordinator.tasks.get_task(bot.bot_id, dispatched_default["task_id"])
+    assert default_task.model is None
+    assert default_task.effort is None
+    assert len(spawn_calls) == 2
+    assert spawn_calls[1]["model"] == "Bot-Model"
+    assert spawn_calls[1]["effort"] == "medium"
+
+    # Omitted entirely (the common case) behaves the same way.
+    dispatched_omitted = json.loads(await dispatch_tool.handler(title="Omitted task", prompt="Also use Bot defaults"))
+    assert dispatched_omitted["model"] is None
+    assert dispatched_omitted["effort"] is None
+    assert len(spawn_calls) == 3
+    assert spawn_calls[2]["model"] == "Bot-Model"
+    assert spawn_calls[2]["effort"] == "medium"
+
+    await coordinator.aclose()
+
+
 async def test_bot_tasks_panel_renders_opens_details_and_cancels(tmp_path: Path, monkeypatch):
     import threading
 
