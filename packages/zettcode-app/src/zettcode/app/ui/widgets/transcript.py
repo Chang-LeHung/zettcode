@@ -128,11 +128,11 @@ class TranscriptSource(LineSource):
     def user_starts(self, width: int) -> list[int]:
         """Return the line each message addressed to this session begins on, in order.
 
-        A message addressed to this session is one the reader sent or one another session sent this session, so
-        the jump keys visit both. A message this session sent to another session is not one: it is something the
-        reader did, not something they are finding their way back to. A side question is not one either: it is
-        answered apart from the conversation and is not something the reader would be looking for when they go
-        back through what they asked.
+        A message addressed to this session is one the reader sent, or one another session or external sender
+        sent to this session (one-to-one or in a group), so the jump keys visit both. A message this session sent
+        out is not one: it is something the reader did, not something they are finding their way back to. A side
+        question is not one either: it is answered apart from the conversation and is not something the reader
+        would be looking for when they go back through what they asked.
         """
         self._sync(width)
         return [
@@ -354,11 +354,11 @@ class TranscriptView(ScrollView):
     def jump_to_message(self, direction: int) -> bool:
         """Scroll so a message addressed to this session is the first row: the one above the view, or the one below it.
 
-        Both messages the reader sent and messages another session sent this session count; a message this session
-        sent out does not. Going back, the target is the nearest message that begins above the first visible row, so
-        pressing again walks back one message at a time; with none above, the view goes to the top of the
-        conversation. Going forward, it is the nearest one that begins below the first row, and with none left the
-        view goes back to the newest line and follows it again.
+        Both messages the reader sent and messages another session or an external sender sent to this session
+        count; a message this session sent out does not. Going back, the target is the nearest message that begins
+        above the first visible row, so pressing again walks back one message at a time; with none above, the view
+        goes to the top of the conversation. Going forward, it is the nearest one that begins below the first row,
+        and with none left the view goes back to the newest line and follows it again.
 
         Args:
             direction: ``-1`` for the previous message, ``1`` for the next.

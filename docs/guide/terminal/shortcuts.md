@@ -40,7 +40,7 @@ The composer uses Readline bindings. Focus determines key ownership: inside a pa
 | <kbd>Ctrl</kbd>+<kbd>O</kbd> | Fold or expand tool call output across the conversation. |
 | <kbd>Ctrl</kbd>+<kbd>V</kbd> | Attach clipboard image (`[image #N]`). Use terminal paste for text. |
 | <kbd>Page Up</kbd> / <kbd>Page Down</kbd> | Scroll transcript while keeping composer focused. |
-| <kbd>Alt</kbd>+<kbd>↑</kbd> / <kbd>Alt</kbd>+<kbd>↓</kbd> (or <kbd>Ctrl</kbd>+<kbd>↑</kbd> / <kbd>Ctrl</kbd>+<kbd>↓</kbd>) | Jump to previous/next user message; when follow-ups are queued, walk that list instead. |
+| <kbd>Alt</kbd>+<kbd>↑</kbd> / <kbd>Alt</kbd>+<kbd>↓</kbd> (or <kbd>Ctrl</kbd>+<kbd>↑</kbd> / <kbd>Ctrl</kbd>+<kbd>↓</kbd>) | Jump to previous/next message addressed to this session (yours, or one another session or external sender sent); when follow-ups are queued, walk that list instead. |
 | <kbd>Esc</kbd> | Return to bottom, close panel/menu, release highlighted follow-up, or stop running request. |
 
 ### While a request runs
