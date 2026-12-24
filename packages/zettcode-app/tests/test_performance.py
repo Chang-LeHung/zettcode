@@ -571,3 +571,50 @@ def test_one_sidebar_pass_reads_each_workspace_once_and_resolves_no_paths(tmp_pa
     assert builds == [1]
     assert sorted(workspace_reads) == sorted(wb.workspaces)
     assert resolve_calls == [], "a sidebar frame resolves no workspace path"
+
+
+def test_sidebar_row_model_refreshes_as_the_clock_moves(tmp_path: Path, monkeypatch):
+    """Time decay can cool a workspace across the score floor and reorder rows without any mutation."""
+    from zettcode.app.agent.workbench import TuiSessionState, WorkbenchState
+    from zettcode.app.ui.widgets.workspace_sidebar import _ROWS_MODEL_TTL
+
+    day = 86_400.0
+    start = 10_000_000.0
+    clock = [start]
+    older = (tmp_path / "older").resolve()
+    newer = (tmp_path / "newer").resolve()
+    older.mkdir()
+    newer.mkdir()
+    wb = WorkbenchState(older, now=1.0, clock=lambda: clock[0])
+    wb.ensure_workspace(newer, added_at=start - day)
+    wb.workspaces[older].added_at = start - 100.0 * day
+    session = TuiSessionState("sa", older, title="Aged", last_activity_at=start - 7.8 * day)
+    session.transcript.user_message("work")
+    wb.add_session(session)
+
+    sidebar = _make_sidebar(wb)
+    harness = Harness(sidebar, width=28, height=20)
+    # An unfocused sidebar keeps no sort anchor, so the test observes the live order moving.
+    harness.focus(None)
+    harness.render()
+    model = sidebar._rows_model()
+    assert [row.path for row in model.workspaces] == [older, newer]
+    assert model.scores[older] > 0
+
+    builds: list[int] = []
+    real_model = wb.sidebar_rows
+    monkeypatch.setattr(wb, "sidebar_rows", lambda **kwargs: (builds.append(1), real_model(**kwargs))[1])
+    clock[0] += _ROWS_MODEL_TTL / 2.0
+    harness.render()
+    assert builds == [], "a frame inside the refresh interval reuses the cached score clock"
+    assert [row.path for row in sidebar._rows_model().workspaces] == [older, newer]
+
+    # Past the interval the cooled workspace must reorder and lose its warm score even though no
+    # mutation moved the revision.
+    clock[0] = start + 3.0 * day
+    harness.render()
+    assert builds == [1]
+    model = sidebar._rows_model()
+    assert [row.path for row in model.workspaces] == wb.ordered_workspaces(now=clock[0]) == [newer, older]
+    assert model.scores[older] == 0.0
+    assert [row.workspace for row in sidebar.build_rows() if row.kind == "workspace"] == [newer, older]

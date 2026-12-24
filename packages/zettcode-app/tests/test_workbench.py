@@ -1170,7 +1170,12 @@ async def test_load_native_session_snapshot_restores_usage_and_cache_hit(tmp_pat
 def _assert_workspace_index_matches_scan(wb: WorkbenchState) -> None:
     """``sessions_in`` must equal a filtered scan over every session, whatever mutations came before."""
     owned = {session.key for session in wb.bot_sessions().values()}
-    for workspace in [*wb.workspaces, Path("/tmp/not-a-workspace")]:
+    workspaces = [
+        *wb.workspaces,
+        *(session.workspace for session in wb.sessions.values()),
+        Path("/tmp/not-a-workspace"),
+    ]
+    for workspace in workspaces:
         norm = normalize_workspace(workspace)
         expected = [
             session
@@ -1179,6 +1184,7 @@ def _assert_workspace_index_matches_scan(wb: WorkbenchState) -> None:
         ]
         assert wb.sessions_in(workspace) == expected
     indexed = {session.key: session for bucket in wb._sessions_by_workspace.values() for session in bucket.values()}
+    assert set(indexed) == set(wb.sessions)
     assert indexed == {key: wb.sessions[key] for key in indexed}
 
 
@@ -1236,6 +1242,38 @@ def test_sessions_in_index_matches_a_filtered_scan_after_every_mutation(tmp_path
     _assert_workspace_index_matches_scan(wb)
     assert [s.key for s in wb.sessions_in(repo_b)] == ["native:bot1"]
     assert [s.key for s in wb.sessions_in(repo_a)] == ["native:bound"]
+
+    # Replacing a key in place preserves the filtered-scan order, and a direct workspace write re-files.
+    wb.add_session(TuiSessionState("order-1", repo_a, title="o1", last_activity_at=80.0))
+    wb.add_session(TuiSessionState("order-2", repo_a, title="o2", last_activity_at=81.0))
+    wb.sessions["order-1"] = TuiSessionState("order-1", repo_a, title="o1-new", last_activity_at=82.0)
+    _assert_workspace_index_matches_scan(wb)
+    assert [s.key for s in wb.sessions_in(repo_a)] == ["native:bound", "order-1", "order-2"]
+    wb.sessions["order-1"].workspace = repo_b
+    _assert_workspace_index_matches_scan(wb)
+    assert [s.key for s in wb.sessions_in(repo_a)] == ["native:bound", "order-2"]
+    # Re-adding the very same object after its workspace attribute moved it cannot file it twice.
+    moved = wb.sessions["order-2"]
+    moved.workspace = repo_b
+    wb.add_session(moved)
+    _assert_workspace_index_matches_scan(wb)
+    assert [s.key for s in wb.sessions_in(repo_a)] == ["native:bound"]
+    assert [s.key for s in wb.sessions_in(repo_b)] == ["native:bot1", "order-1", "order-2"]
+
+    # Every other map mutator keeps the index and registration order in step.
+    wb.sessions.setdefault("set-default", TuiSessionState("set-default", repo_a, last_activity_at=90.0))
+    _assert_workspace_index_matches_scan(wb)
+    sessions = wb.sessions
+    sessions |= {"union": TuiSessionState("union", repo_a, last_activity_at=91.0)}
+    assert wb.sessions is sessions
+    _assert_workspace_index_matches_scan(wb)
+    key, popped = wb.sessions.popitem()
+    assert (key, popped.key) == ("union", "union")
+    _assert_workspace_index_matches_scan(wb)
+    wb.sessions.clear()
+    _assert_workspace_index_matches_scan(wb)
+    assert not wb._sessions_by_workspace
+    assert wb.sessions_in(repo_a) == [] and wb.sessions_in(repo_b) == []
 
 
 def test_normalize_workspace_memoizes_resolution_by_raw_path(tmp_path: Path, monkeypatch):

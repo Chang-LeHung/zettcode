@@ -79,6 +79,12 @@ _COMPACT_LABELS: dict[str, str] = {
     "interrupt": "stop",
 }
 
+#: How long a cached row model may serve frames before its time-decayed scores and ordering are
+#: recomputed. Decay is slow (a two-day half-life) but a workspace crossing the score floor changes
+#: its place and warmth, and an idle shell repaints on its own timer, so a bounded refresh keeps the
+#: sidebar agreeing with ``ordered_workspaces`` without rebuilding on every scroll or spinner frame.
+_ROWS_MODEL_TTL = 5.0
+
 #: Every key name ``WorkspaceSidebar._handle_key`` can act on. Anything else (page up/down, home, end,
 #: unbound chords, paste-like text events) returns ``False`` before the row list is materialized, so the
 #: event bubbles to the shell's bindings without paying a sidebar row rebuild.
@@ -364,10 +370,11 @@ class WorkspaceSidebar(Widget):
         self._hint_drawn_frame: tuple[_FlowHint, int, int, bool] | None = None
         self._hint_urgent_active = False
         self._pointer_cursor_active = False
-        #: Row model cached against ``workbench.revision``; rebuilt only when a mutation moved it.
+        #: Row model cached against ``workbench.revision``; rebuilt only when a mutation moved it
+        #: or the score clock moved past ``_ROWS_MODEL_TTL``.
         self._rows_model_cache: WorkbenchRows | None = None
-        #: Rows built from the cached model, together with the revision they belong to.
-        self._built_rows_cache: tuple[int, tuple[SidebarRow, ...]] | None = None
+        #: Rows built from the cached model, together with the exact model instance they belong to.
+        self._built_rows_cache: tuple[WorkbenchRows, tuple[SidebarRow, ...]] | None = None
 
     @property
     def is_renaming(self) -> bool:
@@ -463,12 +470,15 @@ class WorkspaceSidebar(Widget):
         self._sync_freeze()
 
     def _rows_model(self) -> WorkbenchRows:
-        """Return the row model cached against the workbench revision, rebuilding it when a mutation moved it."""
+        """Return the cached row model, rebuilding it on a revision change or a stale score clock."""
         model = self._rows_model_cache
-        revision = self.workbench.revision
-        if model is None or model.revision != revision:
-            model = self.workbench.sidebar_rows(now=self._clock())
-            self._rows_model_cache = model
+        now = self._clock()
+        if model is not None and model.revision == self.workbench.revision:
+            age = now - model.computed_at
+            if 0.0 <= age < _ROWS_MODEL_TTL:
+                return model
+        model = self.workbench.sidebar_rows(now=now)
+        self._rows_model_cache = model
         return model
 
     def _build_rows_from(self, model: WorkbenchRows) -> list[SidebarRow]:
@@ -493,6 +503,15 @@ class WorkspaceSidebar(Widget):
             rows.append(SidebarRow("add"))
         return rows
 
+    def _rows_for_model(self, model: WorkbenchRows) -> list[SidebarRow]:
+        """Return the tree rows for ``model``, reusing them while it is still the cached model instance."""
+        cached = self._built_rows_cache
+        if cached is not None and cached[0] is model:
+            return list(cached[1])
+        rows = self._build_rows_from(model)
+        self._built_rows_cache = (model, tuple(rows))
+        return rows
+
     def build_rows(self) -> list[SidebarRow]:
         """Materialize the VS Code-style collapsible ``BOTS`` and ``WORKSPACES`` tree rows.
 
@@ -500,13 +519,7 @@ class WorkspaceSidebar(Widget):
         scrolls, hovers or moves the selection reuses them, while any row-relevant mutation (session,
         workspace, bot, pin, collapse, anchor) bumps the revision and rebuilds them next call.
         """
-        model = self._rows_model()
-        cached = self._built_rows_cache
-        if cached is not None and cached[0] == model.revision:
-            return list(cached[1])
-        rows = self._build_rows_from(model)
-        self._built_rows_cache = (model.revision, tuple(rows))
-        return rows
+        return self._rows_for_model(self._rows_model())
 
     def _is_bot_row_active(
         self,
@@ -680,7 +693,7 @@ class WorkspaceSidebar(Widget):
             return
         theme = self.theme
         model = self._rows_model()
-        rows = self.build_rows()
+        rows = self._rows_for_model(model)
         bot_sessions = model.bot_sessions
         height = self.rect.height
         header_rows = self._header_rows(height)
