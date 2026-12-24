@@ -232,6 +232,24 @@ def test_the_header_workbench_badge_uses_the_active_icon_set(tmp_path: Path):
     assert "⚡" not in unicode_badge
 
 
+def test_flow_hint_glyphs_are_font_safe_and_keep_the_warning_and_nav_roles():
+    """Normal flow hints use a font-safe tip glyph; alerts keep the warning icon and nav keeps the chevron."""
+    from zettcode.app.ui.widgets.workspace_sidebar import _hint_glyph
+    from zettcode.tui import NERD_ICONS, UNICODE_ICONS
+    from zettcode.tui.render import display_width
+
+    for icon_set in (NERD_ICONS, UNICODE_ICONS):
+        tip = _hint_glyph(("Ctrl+O", "fold tools"), "normal", icon_set)
+        assert tip == icon_set.hint_default
+        assert tip != "\uec10"
+        assert display_width(tip) == 1
+        assert _hint_glyph(("Ctrl+X !", "next alert"), "alert", icon_set) == icon_set.attention
+        assert _hint_glyph(("Ctrl+C/Esc", "interrupt"), "interrupt", icon_set) == "■"
+        assert _hint_glyph(("Ctrl+X k", "switch"), "normal", icon_set) == icon_set.chevron_right
+        assert _hint_glyph(("Ctrl+X n", "new"), "normal", icon_set) == icon_set.chevron_right
+    assert NERD_ICONS.hint_default == "\uf0eb"
+
+
 def test_sidebar_is_hidden_by_default_and_opens_with_alt_s_preserving_readline(tmp_path: Path, monkeypatch):
     monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
     app = build_app()

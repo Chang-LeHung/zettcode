@@ -26,7 +26,7 @@ theme = "nord"
 
 ### Sidebar and Bot panel icons {#icons}
 
-The workspace sidebar and Bot panels use Nerd Font icons (VS Code Codicons + Octicons, matching the `git-status` plugin) by default. If your terminal font does not include Nerd Font glyphs, switch to the 1-cell Unicode fallback under `[ui]` in `~/.zettcode/config.toml`:
+The workspace sidebar and Bot panels use Nerd Font icons (VS Code Codicons, Font Awesome and Octicons, matching the `git-status` plugin) by default. If your terminal font does not include Nerd Font glyphs, switch to the 1-cell Unicode fallback under `[ui]` in `~/.zettcode/config.toml`:
 
 ```toml
 [ui]

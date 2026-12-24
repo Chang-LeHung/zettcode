@@ -264,6 +264,32 @@ def test_every_icon_in_every_icon_set_is_one_cell_wide_and_switchable():
     assert panel.icons is NERD_ICONS
 
 
+def test_every_nerd_icon_stays_in_a_range_mainstream_nerd_fonts_carry():
+    """A private-use glyph outside the mainstream Nerd Font blocks falls back to tofu on real terminals."""
+    from dataclasses import fields
+
+    from zettcode.tui import NERD_ICONS, UNICODE_ICONS
+    from zettcode.tui.icons import NERD_FONT_SAFE_RANGES
+
+    for item in fields(NERD_ICONS):
+        if item.name == "name":
+            continue
+        glyph = getattr(NERD_ICONS, item.name)
+        assert len(glyph) == 1, f"NERD_ICONS.{item.name} must be one code point"
+        code = ord(glyph)
+        if code >= 0xE000:  # the private use area is where Nerd Font glyphs live
+            assert any(low <= code <= high for low, high in NERD_FONT_SAFE_RANGES), (
+                f"NERD_ICONS.{item.name}=U+{code:04X} is outside the Nerd Font ranges mainstream builds carry"
+            )
+
+    # nf-cod-sparkle (U+EC10) sat past the Codicons block most builds ship and rendered as [?] in the footer.
+    assert NERD_ICONS.hint_default != "\uec10"
+    assert NERD_ICONS.hint_default == "\uf0eb"
+    # Both sets share the bold filled triangles so disclosure arrows stay crisp and font-safe.
+    assert NERD_ICONS.chevron_right == UNICODE_ICONS.chevron_right == "\u25b8"
+    assert NERD_ICONS.chevron_down == UNICODE_ICONS.chevron_down == "\u25be"
+
+
 def test_the_apps_icon_set_is_bound_while_measuring_dispatching_and_ticking():
     """A row a widget builds outside ``render`` must not fall back to the default icons.
 

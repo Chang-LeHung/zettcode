@@ -26,7 +26,7 @@ theme = "nord"
 
 ### 侧边栏与 Bot 面板图标 {#icons}
 
-工作区侧边栏与 Bot 任务面板默认使用 Nerd Font 图标（VS Code Codicons 与 Octicons，与 `git-status` 插件一致）。若终端未安装 Nerd Font 字体，可在 `~/.zettcode/config.toml` 的 `[ui]` 段切换为精简的单宽 Unicode 回退集：
+工作区侧边栏与 Bot 任务面板默认使用 Nerd Font 图标（VS Code Codicons、Font Awesome 与 Octicons，与 `git-status` 插件一致）。若终端未安装 Nerd Font 字体，可在 `~/.zettcode/config.toml` 的 `[ui]` 段切换为精简的单宽 Unicode 回退集：
 
 ```toml
 [ui]
