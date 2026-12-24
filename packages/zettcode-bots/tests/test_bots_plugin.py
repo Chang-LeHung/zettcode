@@ -578,13 +578,13 @@ async def test_bot_tasks_panel_cancels_deletes_and_refreshes_without_reconcile(t
     h.press("d")
     assert await _eventually(lambda: [t.task_id for t in coordinator.list_tasks(bot.bot_id)] == [done.task_id])
     assert any("Deleted task t1" in note for note in notes)
-    assert "Build wheel" not in h.text()
+    assert await _eventually(lambda: "Build wheel" not in h.text())
     # Selection falls back to the remaining task; delete it too so the quiet empty summary shows.
     assert await _eventually(lambda: "Finished task" in h.text())
     h.press("d")
     h.press("d")
     assert await _eventually(lambda: coordinator.list_tasks(bot.bot_id) == [])
-    assert "Finished task" not in h.text()
+    assert await _eventually(lambda: "Finished task" not in h.text())
     # No tasks left: the quiet summary says so and nothing crashes.
     assert await _eventually(lambda: "No tasks yet" in h.text())
 
@@ -695,7 +695,7 @@ def test_bot_task_detail_widget_shows_live_daemon_prompt_and_last_reply():
     assert "Diff and tests look good" in frame
     assert "Model: Model-A · high" in frame
     assert "Branch: bot/rel/t1" in frame
-    assert "Worktree: /tmp/worktrees/rel/t1" in frame
+    assert f"Worktree: {task.worktree_path}" in frame
     assert "Daemon: daemon-9" in frame
     assert "Worker: idle · pid 4321 · Model-A · high" in frame
     assert "1200/200000 ctx" in frame and "340 in" in frame and "560 out" in frame
