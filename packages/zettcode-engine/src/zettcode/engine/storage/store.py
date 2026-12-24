@@ -1333,15 +1333,18 @@ class SessionPersistenceMixin:
                 metadata_mtime, indexed = 0, False
             bound = max(conversation_mtime or 0, metadata_mtime if indexed else legacy_mtime)
             candidates.append((bound + _LISTING_BOUND_MARGIN_NS, name, indexed, conversation_mtime, conversation_stamp))
-        candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+        # Descending by the time bound, then by conversation activity as the old full walk was, so the header probe
+        # budget is spent on the newest legacy sessions first when a store holds more of them than it can open.
+        candidates.sort(key=lambda item: (-item[0], -(item[3] or 0), item[1]))
         take = offset + limit
         rows: list[SessionInfo] = []
         threshold: tuple[int, str] | None = None
-        consumed = len(candidates)
-        for index, (bound, session_id, _, conversation_mtime, _) in enumerate(candidates):
+        skipped_probes: list[tuple[str, tuple[int, int, int, int, int] | None]] = []
+        for bound, session_id, indexed, conversation_mtime, stamp in candidates:
             if threshold is not None and (bound, session_id) < threshold:
-                consumed = index
-                break
+                if not indexed:
+                    skipped_probes.append((session_id, stamp))
+                continue
             metadata = self._readonly_metadata(session_id, budget)
             if metadata is not None:
                 rows.append(
@@ -1357,14 +1360,13 @@ class SessionPersistenceMixin:
         if not budget.limited:
             probes = 0
             with self._cache_lock:
-                for _, session_id, indexed, _, stamp in candidates[consumed:]:
-                    if indexed:
-                        continue
+                for session_id, stamp in skipped_probes:
                     cached = self._listing_headers.get(session_id)
-                    if cached is None or stamp is None or cached[0] != stamp:
+                    if stamp is not None and (cached is None or cached[0] != stamp):
                         probes += 1
             if probes > budget.headers:
                 budget.limited = True
+        rows.sort(key=lambda info: (info.updated_at, info.session_id), reverse=True)
         return SessionListing(rows[offset : offset + limit], legacy_limited=budget.limited)
 
     def _listing_row(
@@ -1386,12 +1388,6 @@ class SessionPersistenceMixin:
         if row.session_cache is not None and session_id in self._session_cache_gaps:
             row = replace(row, session_cache=replace(row.session_cache, from_start=False))
         return row
-
-    def _listing_activity(self, session_id: str) -> int:
-        try:
-            return self.session_path(session_id).lstat().st_mtime_ns
-        except OSError:
-            return 0
 
     # -- metadata -------------------------------------------------------------
     def _metadata_file(self, session_id: str) -> Path:

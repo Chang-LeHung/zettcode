@@ -330,6 +330,20 @@ def test_a_warm_daemon_listing_reuses_parsed_states_and_unchanged_folders(folder
     assert {item.session_id for item in daemons.list_daemons()} == {"01a"}
 
 
+@pytest.mark.skipif(
+    os.name == "nt", reason="Windows keeps the creation time, so a restored directory mtime is not a change"
+)
+def test_a_daemon_added_under_a_restored_folder_mtime_is_still_noticed(folders):
+    project = folders / "project"
+    project.mkdir()
+    record(project, "01a", started_at=1.0)
+    assert {item.session_id for item in daemons.list_daemons()} == {"01a"}
+    before = project.stat()
+    record(project, "01b", started_at=2.0)
+    os.utime(project, ns=(before.st_atime_ns, before.st_mtime_ns))
+    assert {item.session_id for item in daemons.list_daemons()} == {"01a", "01b"}
+
+
 def test_the_levels_the_sdk_offers_are_the_daemons_own():
     """The SDK and the daemon spell the same native shell levels."""
     from zettcode.daemon import PERMISSIONS
