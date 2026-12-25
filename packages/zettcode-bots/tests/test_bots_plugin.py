@@ -236,7 +236,8 @@ async def test_mode_gated_extension_injects_prompt_and_tools_only_in_bot_mode(tm
     assert len(sub_ctx.state.messages) == 2
     assert sub_ctx.tools == {}
 
-    # Bot mode: injects role + custom_prompt + current task list and registers all six tools.
+    # Bot mode: injects the static role + custom_prompt + concurrency policy and registers all six tools.
+    # The mutable task list is attached to the user turn instead (see test_bot_prompt_cache.py).
     bot_ctx = _FakeRunContext({SESSION_MODE_KEY: MODE_BOT, BOT_ID_KEY: bot.bot_id})
     await ext.on_state(bot_ctx)  # type: ignore[arg-type]
     await ext.on_tool(bot_ctx)  # type: ignore[arg-type]
@@ -249,6 +250,7 @@ async def test_mode_gated_extension_injects_prompt_and_tools_only_in_bot_mode(tm
     assert "advisory" in injected
     assert "user-assigned task" in injected
     assert "plain daemon" in injected
+    assert "Current Worktree Tasks" not in injected
     assert "depends_on" not in injected
     assert "bot_review_task" not in injected
     assert "review gate" not in injected.lower()

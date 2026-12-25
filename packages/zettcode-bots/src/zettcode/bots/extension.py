@@ -1,29 +1,36 @@
 """Mode-gated :class:`AgentExtension` for Bot orchestrator sessions.
 
 When a session runs with ``AgentRunContext.metadata["mode"] == "bot"``, this extension:
-1. Injects the Bot's role instructions, workspace/concurrency context, and a concise current-task list into the
-   request's system messages (``on_state``).
-2. Dynamically registers worktree task tools (``bot_dispatch_task``, ``bot_list_tasks``, ``bot_get_task``,
+1. Injects the Bot's static role instructions and workspace/concurrency context into the request's system messages
+   (``on_state``). The system prompt is byte-identical across turns for a given Bot configuration, so the provider's
+   prompt cache can extend from one turn to the next.
+2. Attaches the mutable current-task snapshot to the pending user message (``on_message``) as model-only text, only
+   when the snapshot changed since the last attached one. Dynamic task state therefore lives in the append-only
+   conversation instead of the cached system prefix.
+3. Dynamically registers worktree task tools (``bot_dispatch_task``, ``bot_list_tasks``, ``bot_get_task``,
    ``bot_update_task``, ``bot_cancel_task``, ``bot_delete_task``) on top of the normal coding tools (``on_tool``).
 
-In ``mode="general"`` sessions or coding subagents, both hooks are zero-overhead no-ops.
+In ``mode="general"`` sessions or coding subagents, all hooks are zero-overhead no-ops.
 """
 
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
 from zett_agent.agent import AgentRunContext
 from zett_agent.extensions.base import AgentExtension
-from zett_agent.messages import SystemMessage
+from zett_agent.messages import AnyMessage, SystemMessage, TextContent, UserContent, UserMessage
 from zett_agent.tools.base import AgentTool, tool
 
 from zettcode.sdk.bot_runner import BotCoordinator, read_worker_transcript
 from zettcode.sdk.bot_tasks import VALID_TASK_STATUSES, BotTask
+from zettcode.sdk.bots import BotRecord
 from zettcode.sdk.errors import ZettCodeError
 from zettcode.session_mode import BotRole, is_bot_mode, session_bot_id, session_bot_role
 
@@ -37,6 +44,7 @@ __all__ = [
     "BOT_DISPATCH_TASK_TOOL",
     "BOT_GET_TASK_TOOL",
     "BOT_LIST_TASKS_TOOL",
+    "BOT_TASKS_ATTRIBUTE",
     "BOT_UPDATE_TASK_TOOL",
     "BotOrchestratorExtension",
 ]
@@ -47,6 +55,13 @@ BOT_GET_TASK_TOOL = "bot_get_task"
 BOT_UPDATE_TASK_TOOL = "bot_update_task"
 BOT_CANCEL_TASK_TOOL = "bot_cancel_task"
 BOT_DELETE_TASK_TOOL = "bot_delete_task"
+
+#: Attribute on a user message recording the digest of the task snapshot attached to it. A later request compares its
+#: own snapshot digest against the newest marker restored from the conversation and attaches nothing when they match.
+BOT_TASKS_ATTRIBUTE = "bot_tasks"
+
+_TASK_SNAPSHOT_TITLE = "## Current Worktree Tasks"
+_TASK_SNAPSHOT_NOTICE = "(Attached automatically as current task context — not typed by the user.)"
 
 _TOOL_ERRORS = (ZettCodeError, ValueError, OSError)
 
@@ -93,6 +108,68 @@ def _excerpt(text: str, limit: int = 120) -> str:
     if len(cleaned) <= limit:
         return cleaned
     return cleaned[: max(1, limit - 1)].rstrip() + "…"
+
+
+def _render_task_snapshot(bot: BotRecord, tasks: Sequence[BotTask]) -> str:
+    """Render the mutable task-state snapshot the Bot reads as conversation context.
+
+    The text is deterministic for the same task records — no timestamps or incidental ordering — so its digest can tell
+    whether the conversation already carries the current state. It is attached to the pending user message rather than
+    the system prompt, keeping the system prompt byte-identical across turns.
+    """
+    lines = [
+        _TASK_SNAPSHOT_TITLE,
+        _TASK_SNAPSHOT_NOTICE,
+        f"Keep at most {bot.max_concurrency} worker daemons running at once — you enforce this; the program does not.",
+    ]
+    running = [task for task in tasks if task.status == "running"]
+    recent = running + [task for task in tasks if task.status != "running"][-5:]
+    if recent:
+        for task in recent:
+            model_bits = " · ".join(part for part in (task.model, task.effort) if part)
+            meta = f" [{model_bits}]" if model_bits else ""
+            branch = f" ({task.branch})" if task.branch else ""
+            note = f" — {_excerpt(task.note)}" if task.note.strip() else ""
+            lines.append(f"- `{task.task_id}` [{task.status}] {task.title}{meta}{branch}{note}")
+    else:
+        lines.append("- No tasks recorded yet.")
+    return "\n".join(lines)
+
+
+def _task_snapshot_digest(snapshot: str) -> str:
+    """Return the stable content digest stored alongside an attached task snapshot."""
+    return hashlib.sha256(snapshot.encode("utf-8")).hexdigest()
+
+
+def _last_task_snapshot_digest(messages: Sequence[AnyMessage]) -> str | None:
+    """Return the digest of the newest task snapshot already attached to the conversation, if any."""
+    for message in reversed(messages):
+        attributes = getattr(message, "attributes", None)
+        if not isinstance(attributes, Mapping):
+            continue
+        digest = attributes.get(BOT_TASKS_ATTRIBUTE)
+        if isinstance(digest, str) and digest:
+            return digest
+    return None
+
+
+def _with_task_snapshot(message: UserMessage, snapshot: str, digest: str) -> UserMessage:
+    """Return a copy of ``message`` with ``snapshot`` appended as model-only text and its digest marked.
+
+    ``attributes["prompt"]`` keeps the text the reader or sender actually wrote so replay and history views show
+    that instead of the attached context. Existing attributes (mentions, relay metadata, side marks) and message
+    flags are preserved, and the prior message objects are left untouched.
+    """
+    attributes = dict(message.attributes)
+    if "prompt" not in attributes:
+        attributes["prompt"] = message.text
+    attributes[BOT_TASKS_ATTRIBUTE] = digest
+    content: UserContent
+    if isinstance(message.content, str):
+        content = f"{message.content}\n\n{snapshot}" if message.content else snapshot
+    else:
+        content = [*message.content, TextContent(snapshot)]
+    return replace(message, content=content, attributes=attributes)
 
 
 def _optional_arg(value: str | None) -> str | None:
@@ -157,36 +234,61 @@ class BotOrchestratorExtension(AgentExtension):
         if bot is not None and bot.custom_prompt:
             lines.extend(["", "## Bot-Specific Instructions", bot.custom_prompt.strip()])
 
+        # Static for a given Bot configuration: the mutable task list rides in the conversation (``on_message``) so
+        # this prefix stays byte-identical across turns and the provider's prompt cache can extend.
         if bot is not None:
-            tasks = coordinator.tasks.list_tasks(bot.bot_id)
             lines.extend(
                 [
                     "",
-                    "## Current Worktree Tasks",
+                    "## Worktree Task Policy",
                     f"Keep at most {bot.max_concurrency} worker daemons running at once — you enforce this; "
                     "the program does not.",
                 ]
             )
-            recent = [t for t in tasks if t.status == "running"] + [t for t in tasks if t.status != "running"][-5:]
-            if recent:
-                for task in recent:
-                    model_bits = " · ".join(part for part in (task.model, task.effort) if part)
-                    meta = f" [{model_bits}]" if model_bits else ""
-                    branch = f" ({task.branch})" if task.branch else ""
-                    note = f" — {_excerpt(task.note)}" if task.note.strip() else ""
-                    lines.append(f"- `{task.task_id}` [{task.status}] {task.title}{meta}{branch}{note}")
-            else:
-                lines.append("- No tasks recorded yet.")
 
         return "\n".join(lines)
 
+    def _task_state(self, context: AgentRunContext) -> tuple[str, str, bool] | None:
+        """Return ``(snapshot, digest, has_tasks)`` for this Bot, or ``None`` when the Bot is not registered."""
+        coordinator = self._coordinator_provider()
+        bot_id = session_bot_id(context)
+        bot = coordinator.registry.find(bot_id) if bot_id else None
+        if bot is None:
+            return None
+        tasks = coordinator.tasks.list_tasks(bot.bot_id)
+        snapshot = _render_task_snapshot(bot, tasks)
+        return snapshot, _task_snapshot_digest(snapshot), bool(tasks)
+
     async def on_state(self, context: AgentRunContext) -> None:
-        """Inject Bot role and current-task instructions when running in ``mode="bot"``."""
+        """Inject the static Bot role, policy, and concurrency instructions in ``mode="bot"``."""
         if not is_bot_mode(context) or self._is_subagent(context):
             return
         prompt = await asyncio.to_thread(self._build_system_prompt, context)
         instructions = [m for m in context.state.messages if isinstance(m, SystemMessage)]
         context.add_message(SystemMessage(content=prompt), index=len(instructions))
+
+    async def on_message(self, context: AgentRunContext) -> None:
+        """Attach the current task snapshot to the pending turn when it changed since the last attached one.
+
+        The append-only conversation carries the mutable task state, so the cached system prompt never changes when a
+        task is dispatched or its status/note updates. Marked messages record the snapshot digest; an unchanged
+        snapshot is already present in restored history and is not attached again.
+        """
+        if not is_bot_mode(context) or self._is_subagent(context):
+            return
+        message = context.input_message
+        if not isinstance(message, UserMessage):
+            return
+        state = await asyncio.to_thread(self._task_state, context)
+        if state is None:
+            return
+        snapshot, digest, has_tasks = state
+        previous = _last_task_snapshot_digest(context.state.messages)
+        if previous == digest:
+            return
+        if previous is None and not has_tasks:
+            return
+        context.input_message = _with_task_snapshot(message, snapshot, digest)
 
     async def on_tool(self, context: AgentRunContext) -> None:
         """Register worktree task tools when running in ``mode="bot"``."""
