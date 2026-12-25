@@ -26,7 +26,7 @@ dependencies = [
   "zettcode-messaging>=0.7.0,<0.8",
   "zettcode-plugin-api>=0.7.0,<0.8",
   "zettcode-presenters>=0.7.0,<0.8",
-  "zett-agent>=0.3.7,<0.4",
+  "zett-agent>=0.3.8,<0.4",
   # The release check verifies the index against the system trust store; imported by `update.py` with a
   # fallback, so it is a hint rather than a requirement.
   "truststore>=0.10,<1",
