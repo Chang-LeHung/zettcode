@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import sys
 from pathlib import Path
 
 import pytest
@@ -317,6 +318,39 @@ def test_scan_ledger_timestamp_forms_match_or_fall_back(tmp_path: Path):
         native = session_core.scan_ledger(path, offset)
         assert native == support.reference_scan(path, offset), stamp
         assert native is not None and native[0] == [], stamp
+
+
+@requires_rust
+def test_scan_ledger_leaves_long_integer_literals_to_python(tmp_path: Path):
+    """Python's ``json`` converts integers through ``int()``, which refuses literals past its digit limit."""
+    # 641 digits passes the smallest limit Python lets `sys.set_int_max_str_digits` take (640), but the
+    # native scanner still hands the line back instead of assuming which limit is in force.
+    over_minimum = (
+        b'{"kind":"message","request_id":"r","created_at":"2026-01-01T00:00:00Z",'
+        b'"usage":{"input_tokens":2},"extra":' + b"9" * 641 + b"}\n"
+    )
+    path, offset = scan_file(tmp_path, "over-minimum", over_minimum)
+    assert session_core.scan_ledger(path, offset) is None
+    expected = support.reference_scan(path, offset)
+    assert expected is not None and [row[0] for row in expected[0]] == ["r"]
+
+    # At that minimum the row is still read natively, as the default limits (none on 3.10, 4300 later) do.
+    at_minimum = over_minimum.replace(b"9" * 641, b"9" * 640)
+    path, offset = scan_file(tmp_path, "at-minimum", at_minimum)
+    reference = support.reference_scan(path, offset)
+    assert reference is not None and [row[0] for row in reference[0]] == ["r"]
+    assert session_core.scan_ledger(path, offset) == reference
+
+    # Past the interpreter's own limit (3.11+, default 4300) Python's `json` refuses the whole document, so
+    # the full scan drops the row; the native scanner hands the line over either way.
+    limit = sys.get_int_max_str_digits() if hasattr(sys, "get_int_max_str_digits") else 0
+    if limit:
+        too_long = over_minimum.replace(b"9" * 641, b"9" * (limit + 1))
+        path, offset = scan_file(tmp_path, "too-long", too_long)
+        assert session_core.scan_ledger(path, offset) is None
+        assert _row_of(too_long.decode()) is None
+        dropped = support.reference_scan(path, offset)
+        assert dropped is not None and dropped[0] == [] and dropped[1] == 1
 
 
 @requires_rust
