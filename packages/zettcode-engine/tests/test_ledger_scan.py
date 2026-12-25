@@ -354,6 +354,48 @@ def test_scan_ledger_leaves_long_integer_literals_to_python(tmp_path: Path):
 
 
 @requires_rust
+def test_scan_ledger_leaves_deep_nesting_to_python(tmp_path: Path):
+    """Python's ``json`` reader raises RecursionError past a version-dependent nesting depth."""
+
+    def line(depth: int) -> bytes:
+        return (
+            b'{"kind":"message","request_id":"r","created_at":"2026-01-01T00:00:00Z",'
+            b'"usage":{"input_tokens":2},"extra":' + b"[" * depth + b"1" + b"]" * depth + b"}\n"
+        )
+
+    # Shallow nesting is decided natively and matches the Python reference.
+    for depth in (50, 127):
+        path, offset = scan_file(tmp_path, f"deep-ok-{depth}", line(depth))
+        native = session_core.scan_ledger(path, offset)
+        assert native is not None, depth
+        assert native == support.reference_scan(path, offset), depth
+
+    # Past the conservative bound the line is handed to Python, whose own recursion limit decides.
+    for depth in (128, 200, 1000, 200_000):
+        path, offset = scan_file(tmp_path, f"deep-fallback-{depth}", line(depth))
+        assert session_core.scan_ledger(path, offset) is None, depth
+        reference = support.reference_scan(path, offset)
+        assert reference is not None and reference[1] == 1, depth
+
+
+def test_deeply_nested_json_is_a_damaged_ledger_line_not_a_failure(tmp_path: Path):
+    """``sys.getrecursionlimit`` is version- and user-dependent, so a reader that cannot descend drops the line."""
+    line = (
+        b'{"kind":"message","request_id":"r","created_at":"2026-01-01T00:00:00Z",'
+        b'"usage":{"input_tokens":2},"extra":' + b"[" * 200_000 + b"1" + b"]" * 200_000 + b"}\n"
+    )
+    row = _row_of(line.decode())
+    assert row is None or row[0] == "r"
+
+    # A header Python cannot descend is treated as unreadable rather than failing the workspace read.
+    path = tmp_path / "deep-header" / "data.jsonl"
+    path.parent.mkdir(parents=True)
+    path.write_bytes(b"[" * 200_000 + b"1" + b"]" * 200_000 + b"\n")
+    scanned = _scan(path, None)
+    assert scanned is not None
+
+
+@requires_rust
 def test_scan_ledger_offset_semantics(tmp_path: Path):
     body = b"".join(
         [

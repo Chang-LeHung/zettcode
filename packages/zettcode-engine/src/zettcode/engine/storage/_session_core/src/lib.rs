@@ -7,13 +7,15 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
 use std::marker::PhantomData;
+#[cfg(unix)]
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
-use std::time::{Instant, UNIX_EPOCH};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use memchr::{memchr, memmem};
-use memmap2::MmapOptions;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 use rayon::prelude::*;
@@ -22,7 +24,6 @@ use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
-const MMAP_THRESHOLD: u64 = 1024 * 1024;
 const PARALLEL_THRESHOLD: usize = 512 * 1024;
 const MAX_CACHE_ENTRIES: usize = 8;
 const WINDOW_CHUNK: usize = 1024;
@@ -2211,9 +2212,86 @@ struct CacheKey {
     window_slack: usize,
 }
 
-struct CachedSnapshot {
+/// The identity of the file a cached snapshot was read from.
+///
+/// Length, modification time and a content sample catch a file rewritten in place; the Unix device, inode
+/// and change time catch a replacement or any write whose timestamps were restored; creation time does the
+/// same where the platform exposes it. A snapshot is only served when all of them still match.
+#[derive(Clone, PartialEq, Eq)]
+struct FileIdentity {
     length: u64,
     modified_ns: i128,
+    created_ns: Option<i128>,
+    #[cfg(unix)]
+    device: u64,
+    #[cfg(unix)]
+    inode: u64,
+    #[cfg(unix)]
+    changed_ns: i128,
+}
+
+fn system_time_ns(time: std::io::Result<SystemTime>) -> Option<i128> {
+    let time = time.ok()?;
+    Some(match time.duration_since(UNIX_EPOCH) {
+        Ok(duration) => {
+            duration.as_secs() as i128 * 1_000_000_000 + duration.subsec_nanos() as i128
+        }
+        Err(error) => {
+            let duration = error.duration();
+            -(duration.as_secs() as i128 * 1_000_000_000 + duration.subsec_nanos() as i128)
+        }
+    })
+}
+
+impl FileIdentity {
+    fn of(metadata: &std::fs::Metadata) -> Self {
+        FileIdentity {
+            length: metadata.len(),
+            modified_ns: system_time_ns(metadata.modified()).unwrap_or(0),
+            created_ns: system_time_ns(metadata.created()),
+            #[cfg(unix)]
+            device: metadata.dev(),
+            #[cfg(unix)]
+            inode: metadata.ino(),
+            #[cfg(unix)]
+            changed_ns: metadata.ctime() as i128 * 1_000_000_000 + metadata.ctime_nsec() as i128,
+        }
+    }
+}
+
+/// Bytes taken from each end of a file to fingerprint the bytes a cached snapshot was read from.
+const SAMPLE_BYTES: usize = 4096;
+
+fn sample_of(data: &[u8]) -> Vec<u8> {
+    let taken = data.len().min(SAMPLE_BYTES);
+    let mut sample = Vec::with_capacity(taken + if data.len() > SAMPLE_BYTES { taken } else { 0 });
+    sample.extend_from_slice(&data[..taken]);
+    if data.len() > SAMPLE_BYTES {
+        sample.extend_from_slice(&data[data.len() - taken..]);
+    }
+    sample
+}
+
+fn read_sample(file: &mut File, length: u64) -> Option<Vec<u8>> {
+    let length = usize::try_from(length).ok()?;
+    let taken = length.min(SAMPLE_BYTES);
+    let mut sample = Vec::with_capacity(taken + if length > SAMPLE_BYTES { taken } else { 0 });
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let mut head = vec![0u8; taken];
+    file.read_exact(&mut head).ok()?;
+    sample.extend_from_slice(&head);
+    if length > SAMPLE_BYTES {
+        file.seek(SeekFrom::Start((length - taken) as u64)).ok()?;
+        let mut tail = vec![0u8; taken];
+        file.read_exact(&mut tail).ok()?;
+        sample.extend_from_slice(&tail);
+    }
+    Some(sample)
+}
+
+struct CachedSnapshot {
+    identity: FileIdentity,
+    sample: Vec<u8>,
     snapshot: Arc<Snapshot>,
 }
 
@@ -2222,17 +2300,17 @@ fn cache() -> &'static Mutex<HashMap<CacheKey, CachedSnapshot>> {
     CACHE.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn cache_get(key: &CacheKey, length: u64, modified_ns: i128) -> Option<Arc<Snapshot>> {
+fn cache_get(key: &CacheKey, identity: &FileIdentity, sample: &[u8]) -> Option<Arc<Snapshot>> {
     let guard = cache().lock().ok()?;
     let entry = guard.get(key)?;
-    if entry.length == length && entry.modified_ns == modified_ns {
+    if entry.identity == *identity && entry.sample == sample {
         Some(entry.snapshot.clone())
     } else {
         None
     }
 }
 
-fn cache_put(key: CacheKey, length: u64, modified_ns: i128, snapshot: Arc<Snapshot>) {
+fn cache_put(key: CacheKey, identity: FileIdentity, sample: Vec<u8>, snapshot: Arc<Snapshot>) {
     if let Ok(mut guard) = cache().lock() {
         if guard.len() >= MAX_CACHE_ENTRIES {
             guard.clear();
@@ -2240,40 +2318,11 @@ fn cache_put(key: CacheKey, length: u64, modified_ns: i128, snapshot: Arc<Snapsh
         guard.insert(
             key,
             CachedSnapshot {
-                length,
-                modified_ns,
+                identity,
+                sample,
                 snapshot,
             },
         );
-    }
-}
-
-fn mtime_ns(metadata: &std::fs::Metadata) -> i128 {
-    match metadata.modified() {
-        Ok(time) => match time.duration_since(UNIX_EPOCH) {
-            Ok(duration) => {
-                duration.as_secs() as i128 * 1_000_000_000 + duration.subsec_nanos() as i128
-            }
-            Err(error) => {
-                let duration = error.duration();
-                -(duration.as_secs() as i128 * 1_000_000_000 + duration.subsec_nanos() as i128)
-            }
-        },
-        Err(_) => 0,
-    }
-}
-
-enum FileData {
-    Mapped(memmap2::Mmap),
-    Owned(Vec<u8>),
-}
-
-impl FileData {
-    fn bytes(&self) -> &[u8] {
-        match self {
-            FileData::Mapped(mapped) => mapped,
-            FileData::Owned(owned) => owned,
-        }
     }
 }
 
@@ -2283,35 +2332,40 @@ fn compute_snapshot(
     window_slack: usize,
 ) -> Option<(Arc<Snapshot>, bool)> {
     let read_start = Instant::now();
-    let file = File::open(path).ok()?;
+    let mut file = File::open(path).ok()?;
     let metadata = file.metadata().ok()?;
-    let length = metadata.len();
-    let modified_ns = mtime_ns(&metadata);
+    let identity = FileIdentity::of(&metadata);
     let key = CacheKey {
         path: path.to_path_buf(),
         max_entries,
         window_slack,
     };
-    if let Some(snapshot) = cache_get(&key, length, modified_ns) {
-        return Some((snapshot, true));
-    }
-    let data = if length >= MMAP_THRESHOLD {
-        match unsafe { MmapOptions::new().map(&file) } {
-            Ok(mapped) => FileData::Mapped(mapped),
-            Err(_) => FileData::Owned(std::fs::read(path).ok()?),
+    if let Some(sample) = read_sample(&mut file, identity.length) {
+        if let Some(snapshot) = cache_get(&key, &identity, &sample) {
+            // The path must still name the file whose bytes were fingerprinted before the hit is served.
+            let after = std::fs::metadata(path).ok()?;
+            if FileIdentity::of(&after) != identity {
+                return None;
+            }
+            return Some((snapshot, true));
         }
-    } else {
-        FileData::Owned(std::fs::read(path).ok()?)
-    };
+    }
+    file.seek(SeekFrom::Start(0)).ok()?;
+    let capacity = usize::try_from(identity.length).ok()?;
+    let mut data = Vec::with_capacity(capacity);
+    file.read_to_end(&mut data).ok()?;
     let read_ms = elapsed_ms(read_start);
-    let mut snapshot = build_snapshot(data.bytes(), max_entries, window_slack)?;
-    snapshot.timings.read_ms = read_ms;
-    let after = std::fs::metadata(path).ok()?;
-    if after.len() != length || mtime_ns(&after) != modified_ns {
+    // Reading is bounded by the opened file, never a shared mapping: a concurrent truncation or replacement
+    // invalidates the bytes and is handed to Python, whose reader copies the file the same safe way.
+    let handle_after = file.metadata().ok()?;
+    let path_after = std::fs::metadata(path).ok()?;
+    if FileIdentity::of(&handle_after) != identity || FileIdentity::of(&path_after) != identity {
         return None;
     }
+    let mut snapshot = build_snapshot(&data, max_entries, window_slack)?;
+    snapshot.timings.read_ms = read_ms;
     let snapshot = Arc::new(snapshot);
-    cache_put(key, length, modified_ns, snapshot.clone());
+    cache_put(key, identity, sample_of(&data), snapshot.clone());
     Some((snapshot, false))
 }
 
@@ -2505,8 +2559,99 @@ fn extract_model(raw_message: &str) -> Result<String, ()> {
 /// inside a string only costs that conservative fallback.
 const PYTHON_MIN_INT_DIGITS: usize = 640;
 
-fn has_long_digit_run(bytes: &[u8]) -> bool {
+/// The deepest JSON nesting the ledger scanner decides itself.
+///
+/// Python 3.10 and 3.11's `json` scanner raises `RecursionError` once a value nests past about 995
+/// containers (newer versions reach tens of thousands), so a line nested deeper than this bound is left to
+/// Python, whose version and recursion limit decide. The bound sits well below the shallowest reader limit.
+const PYTHON_JSON_NESTING_BOUND: usize = 128;
+
+/// Return whether any byte of one machine word is the given ASCII byte.
+///
+/// The byte-at-a-time oracle is only reached when a digit or bracket is actually present, so the fast
+/// path stays a plain word loop over the ordinary letters and spaces of a message body.
+#[inline]
+fn has_byte(word: u64, byte: u8) -> bool {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let x = word ^ ((byte as u64) * ONES);
+    (x.wrapping_sub(ONES) & !x & HIGH) != 0
+}
+
+#[inline]
+fn has_digit_byte(word: u64) -> bool {
+    const ONES: u64 = 0x0101_0101_0101_0101;
+    const HIGH: u64 = 0x8080_8080_8080_8080;
+    let x = word ^ (0x30 * ONES);
+    (!x & x.wrapping_sub(0x0A * ONES) & HIGH) != 0
+}
+
+#[inline]
+fn has_container_open_byte(word: u64) -> bool {
+    has_byte(word, b'[') || has_byte(word, b'{')
+}
+
+/// Return whether a raw line must be left to Python: a digit run longer than Python's smallest integer
+/// limit, or JSON nested deeper than [`PYTHON_JSON_NESTING_BOUND`].
+///
+/// Most lines are ordinary message records, so the bound is first approximated by counting every `[` and
+/// `{` byte in the same pass as the digit run; only a line with more containers than the bound pays for
+/// the string-aware pass that tells object nesting from brackets inside string values.
+fn line_needs_python(bytes: &[u8]) -> bool {
     let mut run = 0usize;
+    let mut opens = 0usize;
+    let mut chunks = bytes.chunks_exact(8);
+    for chunk in &mut chunks {
+        let word = u64::from_ne_bytes(chunk.try_into().unwrap_or([0u8; 8]));
+        if has_digit_byte(word) {
+            for &byte in chunk {
+                if byte.wrapping_sub(b'0') < 10 {
+                    run += 1;
+                    if run > PYTHON_MIN_INT_DIGITS {
+                        return true;
+                    }
+                } else {
+                    run = 0;
+                }
+            }
+        } else {
+            run = 0;
+        }
+        if has_container_open_byte(word) {
+            for &byte in chunk {
+                if matches!(byte, b'[' | b'{') {
+                    opens += 1;
+                }
+            }
+            if opens > PYTHON_JSON_NESTING_BOUND {
+                return has_excessive_nesting(bytes);
+            }
+        }
+    }
+    for &byte in chunks.remainder() {
+        if byte.wrapping_sub(b'0') < 10 {
+            run += 1;
+            if run > PYTHON_MIN_INT_DIGITS {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+        if matches!(byte, b'[' | b'{') {
+            opens += 1;
+            if opens > PYTHON_JSON_NESTING_BOUND {
+                return has_excessive_nesting(bytes);
+            }
+        }
+    }
+    false
+}
+
+fn has_excessive_nesting(bytes: &[u8]) -> bool {
+    let mut run = 0usize;
+    let mut depth = 0usize;
+    let mut in_string = false;
+    let mut escaped = false;
     for &byte in bytes {
         if byte.is_ascii_digit() {
             run += 1;
@@ -2515,6 +2660,27 @@ fn has_long_digit_run(bytes: &[u8]) -> bool {
             }
         } else {
             run = 0;
+        }
+        if in_string {
+            if escaped {
+                escaped = false;
+            } else if byte == b'\\' {
+                escaped = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+            continue;
+        }
+        match byte {
+            b'"' => in_string = true,
+            b'[' | b'{' => {
+                depth += 1;
+                if depth > PYTHON_JSON_NESTING_BOUND {
+                    return true;
+                }
+            }
+            b']' | b'}' => depth = depth.saturating_sub(1),
+            _ => {}
         }
     }
     false
@@ -2537,7 +2703,7 @@ fn ledger_row(line: &[u8]) -> Result<Option<LedgerRow>, ()> {
     if !text.trim_start().starts_with('{') {
         return Ok(None);
     }
-    if has_long_digit_run(line) {
+    if line_needs_python(line) {
         return Err(());
     }
     // Python's `json` takes a wider language than serde_json (lone surrogate escapes, NaN and Infinity), so a
@@ -2631,33 +2797,42 @@ fn ledger_row(line: &[u8]) -> Result<Option<LedgerRow>, ()> {
 }
 
 fn scan_ledger_rust(path: &str, start_offset: usize) -> Option<LedgerScan> {
-    let data = std::fs::read(path).ok()?;
-    if start_offset > data.len() {
+    let mut file = File::open(path).ok()?;
+    let length = file.metadata().ok()?.len();
+    let start = u64::try_from(start_offset).ok()?;
+    if start > length {
         return None;
     }
+    file.seek(SeekFrom::Start(start)).ok()?;
+    let mut reader = BufReader::with_capacity(64 * 1024, file);
     let mut rows = Vec::new();
     let mut entries: u64 = 0;
     let mut offset = start_offset;
-    let mut position = start_offset;
-    while position < data.len() {
-        let Some(relative) = memchr(b'\n', &data[position..]) else {
-            break;
+    let mut line = Vec::new();
+    loop {
+        line.clear();
+        let read = match reader.read_until(b'\n', &mut line) {
+            Ok(0) => break,
+            Ok(read) => read,
+            Err(_) => return None,
         };
-        let newline = position + relative;
-        let line = &data[position..newline];
+        if line.last() != Some(&b'\n') {
+            // A line without its newline is still being written: leave it for next time.
+            break;
+        }
+        line.pop();
         if MESSAGE_MARKS
             .iter()
-            .any(|mark| memmem::find(line, *mark).is_some())
+            .any(|mark| memmem::find(&line, *mark).is_some())
         {
             entries += 1;
         }
-        match ledger_row(line) {
+        match ledger_row(&line) {
             Ok(Some(row)) => rows.push(row),
             Ok(None) => {}
             Err(()) => return None,
         }
-        offset = newline + 1;
-        position = newline + 1;
+        offset += read;
     }
     Some(LedgerScan {
         rows,
@@ -3110,18 +3285,18 @@ mod tests {
 
     #[test]
     fn long_digit_runs_are_left_to_python() {
-        assert!(!has_long_digit_run(b"1234567890"));
+        assert!(!line_needs_python(b"1234567890"));
         let at_limit = format!(
             "{{\"kind\":\"message\",\"request_id\":\"r\",\"created_at\":\"2026-01-01T00:00:00Z\",\"usage\":{{\"input_tokens\":2}},\"extra\":{}}}",
             "9".repeat(PYTHON_MIN_INT_DIGITS)
         );
-        assert!(!has_long_digit_run(at_limit.as_bytes()));
+        assert!(!line_needs_python(at_limit.as_bytes()));
         assert!(matches!(ledger_row(at_limit.as_bytes()), Ok(Some(_))));
         let over_limit = at_limit.replace(
             &"9".repeat(PYTHON_MIN_INT_DIGITS),
             &"9".repeat(PYTHON_MIN_INT_DIGITS + 1),
         );
-        assert!(has_long_digit_run(over_limit.as_bytes()));
+        assert!(line_needs_python(over_limit.as_bytes()));
         // Python's `json` refuses the whole document once an integer literal passes its limit, so the row is
         // handed back rather than decided here; digits inside a string take the same conservative path.
         assert!(ledger_row(over_limit.as_bytes()).is_err());
@@ -3130,6 +3305,111 @@ mod tests {
             "9".repeat(PYTHON_MIN_INT_DIGITS + 1)
         );
         assert!(ledger_row(in_string.as_bytes()).is_err());
+    }
+
+    #[test]
+    fn line_scanner_matches_a_bytewise_oracle() {
+        fn oracle(bytes: &[u8]) -> bool {
+            let mut run = 0usize;
+            for &byte in bytes {
+                if byte.is_ascii_digit() {
+                    run += 1;
+                    if run > PYTHON_MIN_INT_DIGITS {
+                        return true;
+                    }
+                } else {
+                    run = 0;
+                }
+            }
+            let mut depth = 0usize;
+            let mut in_string = false;
+            let mut escaped = false;
+            for &byte in bytes {
+                if in_string {
+                    if escaped {
+                        escaped = false;
+                    } else if byte == b'\\' {
+                        escaped = true;
+                    } else if byte == b'"' {
+                        in_string = false;
+                    }
+                    continue;
+                }
+                match byte {
+                    b'"' => in_string = true,
+                    b'[' | b'{' => {
+                        depth += 1;
+                        if depth > PYTHON_JSON_NESTING_BOUND {
+                            return true;
+                        }
+                    }
+                    b']' | b'}' => depth = depth.saturating_sub(1),
+                    _ => {}
+                }
+            }
+            false
+        }
+
+        // Non-ASCII bytes are never ASCII digits, batches of digits are found across word boundaries,
+        // and brackets inside strings and escapes do not count as nesting.
+        let alphabet = b"0123456789abc[]{} \",\\\xff\x80";
+        let mut state: u64 = 0x1234_5678_9abc_def0;
+        for length in 0..400usize {
+            let mut bytes = Vec::with_capacity(length);
+            for _ in 0..length {
+                state = state
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                bytes.push(alphabet[(state >> 33) as usize % alphabet.len()]);
+            }
+            assert_eq!(
+                line_needs_python(&bytes),
+                oracle(&bytes),
+                "length={length} bytes={bytes:?}"
+            );
+        }
+        let mut digits = b"{\"x\":\"".to_vec();
+        digits.extend(std::iter::repeat(b'9').take(PYTHON_MIN_INT_DIGITS));
+        digits.extend_from_slice(b"\"}");
+        assert!(!line_needs_python(&digits));
+        digits.insert(digits.len() - 2, b'9');
+        assert!(line_needs_python(&digits));
+    }
+
+    #[test]
+    fn excessive_nesting_is_left_to_python() {
+        let row = |depth: usize| {
+            format!(
+                "{{\"kind\":\"message\",\"request_id\":\"r\",\"created_at\":\"2026-01-01T00:00:00Z\",\"usage\":{{\"input_tokens\":2}},\"extra\":{}1{}}}",
+                "[".repeat(depth),
+                "]".repeat(depth)
+            )
+        };
+        // Bounded nesting is decided natively; the root object plus `depth` arrays is what the bound counts.
+        assert!(!line_needs_python(
+            row(PYTHON_JSON_NESTING_BOUND - 1).as_bytes()
+        ));
+        assert!(matches!(
+            ledger_row(row(PYTHON_JSON_NESTING_BOUND - 1).as_bytes()),
+            Ok(Some(_))
+        ));
+        assert!(line_needs_python(row(PYTHON_JSON_NESTING_BOUND).as_bytes()));
+        assert!(ledger_row(row(PYTHON_JSON_NESTING_BOUND).as_bytes()).is_err());
+        // Brackets inside strings do not count as nesting.
+        let in_string = format!(
+            "{{\"kind\":\"message\",\"request_id\":\"r\",\"created_at\":\"2026-01-01T00:00:00Z\",\"usage\":{{\"input_tokens\":2}},\"extra\":\"{}\"}}",
+            "[".repeat(PYTHON_JSON_NESTING_BOUND + 10)
+        );
+        assert!(!line_needs_python(in_string.as_bytes()));
+        assert!(matches!(ledger_row(in_string.as_bytes()), Ok(Some(_))));
+        // Escaped quotes inside a string keep the scanner in the string.
+        let escaped = format!(
+            "{{\"kind\":\"message\",\"request_id\":\"r\",\"created_at\":\"2026-01-01T00:00:00Z\",\"usage\":{{\"input_tokens\":2}},\"extra\":\"{}\\\"{}1{}\"}}",
+            "[".repeat(PYTHON_JSON_NESTING_BOUND + 10),
+            "[".repeat(10),
+            "]".repeat(10)
+        );
+        assert!(!line_needs_python(escaped.as_bytes()));
     }
 
     #[test]
