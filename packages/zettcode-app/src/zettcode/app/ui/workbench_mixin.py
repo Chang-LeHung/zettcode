@@ -29,6 +29,7 @@ from zettcode.tui import (
     ConfirmAction,
     ConfirmDialog,
     Constraints,
+    FocusEvent,
     Overlay,
     OverlaySlot,
     Rect,
@@ -59,6 +60,11 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
 logger = logging.getLogger("zettcode.terminal.workbench")
 
 MIN_SIDEBAR_TERMINAL_WIDTH = 96
+
+#: Seconds after the last sidebar or right-panel resize step before the widths are written to ``workspaces.json``.
+#: A held ``[``/``]`` or a divider drag changes the width every step; the in-memory widths move immediately and one
+#: write after the steps stop persists the last one. Drag end, panel teardown, focus loss and shutdown flush it.
+RESIZE_SAVE_SECONDS = 0.25
 
 
 class SidebarSlotWidget(Widget):
@@ -195,6 +201,9 @@ class WorkbenchMixin(ShellState):
     _right_panel_width: int
     _right_panel_width_dirty: bool
     _right_panel_prefs_loaded: bool
+    _resize_save_timer: asyncio.TimerHandle | None
+    _resize_save_pending: bool
+    _resize_focus_watched: bool
     _dual_split_widths: tuple[int, int, int] | None
     _left_sidebar_was_shown: bool
     _right_panel_was_shown: bool
@@ -248,6 +257,9 @@ class WorkbenchMixin(ShellState):
         self._right_panel_width = 34
         self._right_panel_width_dirty = False
         self._right_panel_prefs_loaded = False
+        self._resize_save_timer = None
+        self._resize_save_pending = False
+        self._resize_focus_watched = False
         self._dual_split_widths = None
         self._left_sidebar_was_shown = False
         self._right_panel_was_shown = False
@@ -824,7 +836,71 @@ class WorkbenchMixin(ShellState):
         base = shown_left if shown_left > 0 else workbench.sidebar_width
         self._workbench_resize_sidebar(base + delta)
         if self._dual_split_widths is None:
-            self._save_workbench()
+            self._schedule_resize_save()
+
+    def _schedule_resize_save(self, *, right_panel: bool = False) -> None:
+        """Coalesce the preference write a sidebar or right-panel resize step would otherwise do.
+
+        Repeated `[`/`]` keys or drag steps change the width every step; the in-memory widths move at once and
+        one atomic write after the steps stop persists the last one. A caller with no running event loop (headless
+        tests) flushes immediately, and drag end, panel teardown, focus loss and shutdown call
+        :meth:`_flush_resize_save` so a last width is never lost.
+        """
+        if self._dual_split_widths is not None:
+            return
+        if right_panel:
+            workbench = self._ensure_workbench()
+            workbench.right_panel_width = self._right_panel_width
+        elif self._workbench is None:
+            return
+        self._resize_save_pending = True
+        self._watch_resize_save_focus()
+        timer, self._resize_save_timer = self._resize_save_timer, None
+        if timer is not None:
+            timer.cancel()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            self._flush_resize_save()
+            return
+        self._resize_save_timer = loop.call_later(RESIZE_SAVE_SECONDS, self._on_resize_save_timer)
+
+    def _watch_resize_save_focus(self) -> None:
+        """Flush a pending width save when the window loses focus, installing the listener once."""
+        if self._resize_focus_watched:
+            return
+        app = getattr(self, "app", None)
+        if app is None:
+            return
+        self._resize_focus_watched = True
+
+        def _flush_on_blur(event: object) -> None:
+            if isinstance(event, FocusEvent) and not event.focused:
+                self._flush_resize_save()
+
+        app.add_listener(_flush_on_blur)
+
+    def _on_resize_save_timer(self) -> None:
+        """Write the widths of the last resize step once the quiet period ran out."""
+        self._resize_save_timer = None
+        self._flush_resize_save()
+
+    def _discard_resize_save(self) -> None:
+        """Cancel a pending resize save without writing."""
+        timer, self._resize_save_timer = self._resize_save_timer, None
+        if timer is not None:
+            timer.cancel()
+        self._resize_save_pending = False
+
+    def _flush_resize_save(self) -> None:
+        """Write the widths of the last resize step now, cancelling the pending write."""
+        pending, self._resize_save_pending = self._resize_save_pending, False
+        timer, self._resize_save_timer = self._resize_save_timer, None
+        if timer is not None:
+            timer.cancel()
+        if not pending or self._dual_split_widths is not None or self._workbench is None:
+            return
+        self._save_workbench()
 
     def _ensure_right_panel_prefs(self) -> None:
         if self._right_panel_prefs_loaded:
@@ -908,7 +984,7 @@ class WorkbenchMixin(ShellState):
         term_w = getattr(self.app, "width", 120)
         target_x = term_w - (base + delta) - 1
         self._workbench_resize_right_panel(target_x)
-        self._save_right_panel_prefs()
+        self._schedule_resize_save(right_panel=True)
 
     def _registered_right_panels(self) -> tuple[RightPanelProvider, ...]:
         raw = getattr(self.agent, "plugin_right_panels", ())
@@ -1037,6 +1113,7 @@ class WorkbenchMixin(ShellState):
         return None
 
     def _teardown_right_panel(self, *, clear_override: bool = False) -> None:
+        self._flush_resize_save()
         provider, widget, container = (
             self._right_panel_provider,
             self._right_panel_widget,
@@ -1949,6 +2026,7 @@ class WorkbenchMixin(ShellState):
             self.flash(f"Bot {bot.name} has no active conversation yet", level="info")
 
     def _save_workbench(self) -> None:
+        self._discard_resize_save()
         if self._workbench is None:
             return
         from ..agent.workbench import DEFAULT_WORKSPACES_FILE, save_workbench_prefs
@@ -5283,6 +5361,7 @@ class WorkbenchMixin(ShellState):
 
     async def _stop_workbench(self) -> None:
         self._workbench_stopped = True
+        self._flush_resize_save()
         cleanups, self._workbench_cleanups = self._workbench_cleanups, []
         for cleanup in cleanups:
             with contextlib.suppress(Exception):
