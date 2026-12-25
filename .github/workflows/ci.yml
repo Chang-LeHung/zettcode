@@ -356,7 +356,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          export PYO3_PYTHON="$(uv python find --no-project 3.10)"
+          export PYO3_PYTHON="$(uv python find --no-project 3.10 | tr -d '\r')"
           export PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1
           for crate in \
             packages/zettcode-engine/src/zettcode/engine/storage/_session_core \
@@ -373,11 +373,12 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          python="$(uv python find --no-project 3.10)"
+          python="$(uv python find --no-project 3.10 | tr -d '\r')"
           export PYO3_PYTHON="$python"
           export PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1
-          libdir="$("$python" -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR") or "")')"
-          base="$("$python" -c 'import sys; print(sys.base_prefix)')"
+          # Python's stdout on Windows is CRLF; strip the CR so `base` is a path Git Bash and cygpath can use.
+          libdir="$("$python" -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR") or "")' | tr -d '\r')"
+          base="$("$python" -c 'import sys; print(sys.base_prefix)' | tr -d '\r')"
           if [ -z "$libdir" ]; then libdir="$base/lib"; fi
           case "${RUNNER_OS}" in
             Linux) export LD_LIBRARY_PATH="$libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;;
@@ -399,7 +400,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          export PYO3_PYTHON="$(uv python find --no-project 3.10)"
+          export PYO3_PYTHON="$(uv python find --no-project 3.10 | tr -d '\r')"
           if command -v make >/dev/null 2>&1; then
             make -C packages/zettcode-engine rust
             make -C packages/zettcode-tui rust
