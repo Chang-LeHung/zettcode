@@ -784,7 +784,9 @@ class Gateway:
             enough=None if everything else enough,
         )
         if not found:
-            # No readable journal: the gateway shows only what reached it, as for a sender with no conversation.
+            # No readable journal: the gateway shows only what reached it, as for a sender with no conversation, and
+            # a count an earlier look gave is not a readable journal's count now.
+            meta.readable = False
             return [], False, False
         meta.readable = True
         items = items_of_events(events, gateway_id, handle=handle)
@@ -1125,17 +1127,23 @@ class Gateway:
         if view is None:
             raise GatewayError(404, "not_found", "No such session is listed")
         meta = self._meta.setdefault(session_id, Meta())
-        if _external_harness(view.get("harness")) is not None:
+        harness = _external_harness(view.get("harness"))
+        if harness is not None:
             # A harness thread's count is its journal's: what a readable journal said, whether a refresh learned it
             # or opening the thread counted it, is the baseline to mark read. Marking read never lowers a baseline
             # a journal already set: a window that slid back, or a look that could not count, must not turn answers
             # already read unread. A journal that could not be read is not a baseline to mark read from: it waits
             # for a readable journal, as ``_learn`` does, so a damaged record does not make older answers unread
             # once it is repaired. Without any journal the thread shows only what reached the inbox, and marking it
-            # read counts that without lowering the journal's baseline either.
+            # read counts that without lowering the journal's baseline either. A journal whose first look failed put
+            # its stamp back to ``None`` so the next refresh tries it again, so the backend is asked whether there
+            # is one now: that thread waits for a readable journal, it is not a thread without a journal.
+            workspace = view.get("workspace") or ""
             if meta.readable:
                 count = meta.spoken
-            elif meta.stamp is None:
+            elif meta.stamp is None and (
+                not workspace or self.backend.external_stamp(session_id, workspace, harness) is None
+            ):
                 count = spoken(self._inbox.get(session_id, ()))
             else:
                 count = 0

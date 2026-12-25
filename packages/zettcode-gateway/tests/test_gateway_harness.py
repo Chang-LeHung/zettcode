@@ -312,6 +312,65 @@ async def test_a_journal_that_could_not_be_read_does_not_make_its_answers_unread
     assert (view["preview"], view["unread"]) == ("hello", 0)
 
 
+async def test_marking_read_while_a_journal_failed_its_first_look_waits_for_it_to_be_readable(tmp_path):
+    gateway, backend = await make(tmp_path)
+    work = str(tmp_path / "work")
+    backend.add_daemon(DAEMON, work, name="codex", harness="codex", direct=True)
+    readable = backend.external_history
+    backend.set_external_history(DAEMON, [user("hi"), said("one"), said("two", turn=2), said("three", turn=3)])
+
+    async def broken(*args: object, **kwargs: object) -> HistoryPage:
+        raise OSError("the journal is busy")
+
+    backend.external_history = broken  # type: ignore[method-assign]
+    await gateway.refresh()
+    backend.inbound(DAEMON, "codex", "from the inbox")
+    await gateway.refresh()
+
+    opened = await gateway.thread(DAEMON)
+    assert opened["items"] == [{"kind": "in", "text": "from the inbox", "via": "agent", "sender": "codex"}]
+    assert (opened["unread_from"], opened["thread"]["unread"]) == (0, 1)
+
+    await gateway.read(DAEMON)
+    assert DAEMON not in gateway._seen, "a journal that exists but failed to read takes no inbox baseline"
+
+    backend.external_history = readable  # type: ignore[method-assign]
+    await gateway.refresh()
+
+    view = gateway.threads()[0]
+    assert (view["preview"], view["unread"]) == ("three", 0), "the repaired journal does not resurrect older answers"
+
+
+async def test_marking_read_after_the_journal_stopped_reading_keeps_the_unread_it_counted(tmp_path):
+    gateway, backend = await make(tmp_path)
+    work = str(tmp_path / "work")
+    backend.add_daemon(DAEMON, work, name="codex", harness="codex", direct=True)
+    readable = backend.external_history
+    events = [user("hi"), said("one"), said("two", turn=2)]
+    backend.set_external_history(DAEMON, events)
+    await gateway.refresh()
+    await gateway.read(DAEMON)
+    assert gateway._seen.get(DAEMON) == 2
+
+    backend.set_external_history(DAEMON, [*events, said("three", turn=3), said("four", turn=4)])
+    await gateway.refresh()
+    assert gateway.threads()[0]["unread"] == 2
+
+    async def broken(*args: object, **kwargs: object) -> HistoryPage:
+        raise OSError("the journal is busy")
+
+    backend.external_history = broken  # type: ignore[method-assign]
+    await gateway.thread(DAEMON)
+    await gateway.read(DAEMON)
+    assert gateway._seen.get(DAEMON) == 2, "a look that could not read the journal is not a baseline to mark read"
+
+    backend.external_history = readable  # type: ignore[method-assign]
+    await gateway.refresh()
+
+    view = gateway.threads()[0]
+    assert (view["preview"], view["unread"]) == ("four", 2), "the answers already read stay read, the new ones stay"
+
+
 async def test_marking_read_while_the_journal_is_unreadable_keeps_the_last_baseline(tmp_path):
     gateway, backend = await make(tmp_path)
     work = str(tmp_path / "work")
