@@ -47,6 +47,9 @@ packages/zettcode-tui/src/zettcode/tui/render/_tui_core*.dylib
 packages/zettcode-tui/src/zettcode/tui/render/_tui_core*.dll
 packages/zettcode-tui/src/zettcode/tui/render/_tui_core*.pdb
 dist-tui/
+dist-engine/
+dist-deps/
+.verify-venv*/
 **/*.rs.bk
 
 # Rust session core build artifacts and compiled native extension.

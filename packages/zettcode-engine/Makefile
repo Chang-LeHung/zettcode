@@ -7,15 +7,20 @@ UV ?= uv
 
 .PHONY: test lint typecheck rust
 
-# Build the optional Rust session core extension (_session_core.abi3.so).
+# Build the optional Rust session core extension (_session_core.abi3.so, or _session_core.pyd on Windows).
 rust:
-	@cd src/zettcode/engine/storage/_session_core && PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 cargo build --release && \
+	@cd src/zettcode/engine/storage/_session_core || exit 1; \
+	extra=""; \
+	if [ "$${OS:-}" = "Windows_NT" ]; then extra="--features pyo3/generate-import-lib"; fi; \
+	PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 cargo build --release --locked $$extra && \
 	if [ -f target/release/lib_session_core.dylib ]; then \
 		rm -f ../_session_core.abi3.so && cp target/release/lib_session_core.dylib ../_session_core.abi3.so; \
 	elif [ -f target/release/lib_session_core.so ]; then \
 		rm -f ../_session_core.abi3.so && cp target/release/lib_session_core.so ../_session_core.abi3.so; \
 	elif [ -f target/release/_session_core.dll ]; then \
 		rm -f ../_session_core.pyd && cp target/release/_session_core.dll ../_session_core.pyd; \
+	else \
+		echo "no compiled _session_core library under target/release" >&2; exit 1; \
 	fi
 
 # This distribution's tests only, with the pytest configuration in this package's `pyproject.toml`.

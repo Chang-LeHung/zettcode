@@ -519,6 +519,8 @@ invariant breaks, not merely that the code is exercised.
 
 | P23 | Terminal `/help` is a required plugin. Its service is visible to later activations; declare `deps = ("help",)` to guarantee that order. Only accepted plugins' notes appear, and only under currently available commands, so a failed plugin cannot leave misleading instructions behind. | done | `test_required_plugins.py::test_the_required_plugins_are_the_rows_and_the_presenters`, `test_required_plugins.py::test_a_disable_line_that_names_a_part_of_the_program_does_nothing`, `test_help.py::test_help_lists_only_accepted_notes_under_available_commands` |
 
+| P24 | Both optional Rust extensions ship as separate `cp310-abi3-<platform>` wheels beside the pure `py3-none-any` fallback: a binary wheel carries exactly one native module at its import path (`zettcode/tui/render/_tui_core.abi3.so` or `.pyd`, `zettcode/engine/storage/_session_core.abi3.so` or `.pyd`), drops the crate source tree the sdist keeps, marks `Root-Is-Purelib: false`, rewrites the single `Tag:` line, and writes a `RECORD` whose digest and size match every entry; repacking replaces any stale module from the base wheel. | done | `test_native_wheels.py::test_repack_embeds_the_extension_and_rewrites_wheel_metadata`, `test_repack_uses_a_pyd_module_on_windows`, `test_repack_replaces_a_stale_native_module_in_the_base_wheel`, `test_compile_rust_uses_zigbuild_locked_and_finds_the_stripped_target_dir`, `test_compile_rust_generates_the_import_lib_when_cross_compiling_windows`, `test_build_wheel_install_local_copies_the_extension_beside_the_python_sources`, `test_package_wrappers_keep_their_cli_and_package_a_prebuilt_library` |
+
 ## Terminal identity
 
 | # | Invariant (what breaks) | Status | Test |
