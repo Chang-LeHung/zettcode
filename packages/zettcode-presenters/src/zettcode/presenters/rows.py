@@ -6,8 +6,6 @@ the program loads them ahead of a reader's plugins, so a plugin can replace a ro
 
 from __future__ import annotations
 
-from pathlib import Path
-
 from zettcode.plugin_api import PluginContext
 from zettcode.plugin_api.plugin import TuiPlugin
 from zettcode.plugin_api.state import ShellContext, TurnBuilder
@@ -25,15 +23,15 @@ from zettcode.presenters.text import (
 from zettcode.tui import ARROW_DOWN, ARROW_UP, OPTION, STATUS
 
 #: Last header-left row and the session state it was built from, including the
-#: home directory and label constants the workspace path and title are built with.
-#: The header is painted every frame; unchanged state reuses the same Row instead
-#: of rebuilding labels and compacting the workspace path again.
+#: row class, the label builders and constants, and the home directory the path
+#: and title are built with. The header is painted every frame; unchanged state
+#: reuses the same Row instead of rebuilding labels and compacting the path again.
 _header_left_cache: tuple[tuple[object, ...], Row] | None = None
 
-#: Last header-right row keyed by the model name, effort, and no-model label it shows.
+#: Last header-right row keyed by the row class, builder, model name, effort, and no-model label it shows.
 _header_right_cache: tuple[tuple[object, ...], Row] | None = None
 
-#: The status-right row and the label builder plus platform modifier its shortcut text was built with.
+#: The status-right row and the row class, label builders, and platform modifier its shortcut text was built with.
 _status_right_cache: tuple[tuple[object, ...], Row] | None = None
 
 
@@ -67,6 +65,7 @@ class ShellRows(TuiPlugin):
             session.name,
             session.handle,
             session.harness,
+            labels.Row,
             labels.header_left,
             labels.compact_path,
             labels._fit,
@@ -75,7 +74,7 @@ class ShellRows(TuiPlugin):
             labels.SEPARATOR,
             labels.TITLE_COLUMNS,
             labels.ELLIPSIS,
-            str(Path.home()),
+            str(labels.Path.home()),
         )
         cached = _header_left_cache
         if cached is not None and cached[0] == key:
@@ -93,7 +92,7 @@ class ShellRows(TuiPlugin):
         """Show the model and the reasoning effort the next request will use."""
         global _header_right_cache
         model = context.model
-        key = (labels.header_right, model.name, model.effort, labels.NO_MODEL)
+        key = (labels.Row, labels.header_right, model.name, model.effort, labels.NO_MODEL)
         cached = _header_right_cache
         if cached is not None and cached[0] == key:
             return cached[1]
@@ -143,7 +142,7 @@ class ShellRows(TuiPlugin):
     def render_status_right(self, context: ShellContext) -> Row:
         """Provide the keys slot and its initial shortcut."""
         global _status_right_cache
-        key = (labels.status_right, labels.shortcut_choices, labels.OPTION)
+        key = (labels.Row, labels.status_right, labels.shortcut_choices, labels.OPTION)
         cached = _status_right_cache
         if cached is not None and cached[0] == key:
             return cached[1]

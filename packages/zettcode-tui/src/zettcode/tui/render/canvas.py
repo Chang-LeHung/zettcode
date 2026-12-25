@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib
+import sys
 from collections.abc import Callable
 from dataclasses import replace
 from typing import Any
@@ -11,6 +12,10 @@ from wcwidth import wcwidth
 
 from .style import BLANK_CELL, DEFAULT_STYLE, Cell, Span, Style
 from .text import cell_glyph, display_width
+
+#: Bounds of the ``isize`` coordinates the Rust core accepts; larger Python ints take the Python path.
+_ISIZE_MIN = -sys.maxsize - 1
+_ISIZE_MAX = sys.maxsize
 
 
 def _load_rust_core() -> Any | None:
@@ -401,7 +406,14 @@ class Canvas:
             return
         if source_y < 0 or source_y >= source.height:
             return
-        if self._rust is not None and source is not self and source._rust is not None:
+        if (
+            self._rust is not None
+            and source is not self
+            and source._rust is not None
+            and _ISIZE_MIN <= x <= _ISIZE_MAX
+            and _ISIZE_MIN <= source_x <= _ISIZE_MAX
+            and (width is None or _ISIZE_MIN <= width <= _ISIZE_MAX)
+        ):
             self._cells = None
             self._rust.blit_row(source._rust, x, y, source_x, source_y, width)
             return
