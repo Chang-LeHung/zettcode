@@ -1,12 +1,16 @@
 <script setup lang="ts">
-import { computed } from "vue";
+import { computed, onMounted } from "vue";
 import { t } from "../../i18n";
 import { duration } from "../../lib/format";
+import { harnessTitle } from "../../lib/harness";
+import { loadConfig, settings } from "../../stores/config";
 import { openSheet } from "../../stores/ui";
 import ProfileSheet from "./ProfileSheet.vue";
 import type { Thread } from "../../types";
 
 const props = defineProps<{ thread: Thread }>();
+
+onMounted(() => void loadConfig());
 
 const rows = computed(() => {
   const thread = props.thread;
@@ -15,6 +19,7 @@ const rows = computed(() => {
     [t("Kind"), t(thread.kind === "daemon" ? "Daemon" : thread.kind === "external" ? "External program" : "Session")],
     [t("Status"), t(thread.status)],
   ];
+  if (thread.harness) found.push([t("Harness"), harnessTitle(settings.data?.harnesses, thread.harness)]);
   if (thread.handle) found.push([t("Handle"), `@${thread.handle}`]);
   if (thread.workspace) found.push([t("Workspace"), thread.workspace]);
   if (thread.model) found.push([t("Model"), thread.effort ? `${thread.model} · ${thread.effort}` : thread.model]);

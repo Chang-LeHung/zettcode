@@ -1,7 +1,8 @@
 // What the role creation form holds. It lives outside the form so leaving the page and coming back keeps what was typed.
 
 import { reactive } from "vue";
-import type { SpawnForm, VendorBotForm, VendorProvider } from "../types";
+import { backendPermission } from "../lib/harness";
+import type { HarnessBotForm, HarnessInfo, SpawnForm, VendorBotForm, VendorProvider } from "../types";
 import { prefs, type Template } from "./prefs";
 
 const blank = (): SpawnForm => ({
@@ -14,24 +15,61 @@ const blank = (): SpawnForm => ({
 });
 
 export const draft = reactive<SpawnForm>(blank());
-export const vendor = reactive({
-  provider: "zettcode" as VendorProvider | "zettcode",
+
+/** The chosen backend and what belongs to it: `provider` is "zettcode", a harness id, or a vendor provider. */
+export interface BackendChoice {
+  provider: string;
+  model: string;
+  permission: string;
+}
+
+export const vendor = reactive<BackendChoice>({
+  provider: "zettcode",
   model: "",
-  permission: "workspace" as VendorBotForm["permission"],
+  permission: "workspace",
 });
 
-export function vendorPayload(form: SpawnForm, choice: typeof vendor): VendorBotForm | null {
-  const common = choice.provider === "gemini"
+/** Switch backends: the old backend's model is cleared, and a harness starts on one of its own permission modes. */
+export function selectBackend(value: string, harnesses: HarnessInfo[] = []): void {
+  const permission = backendPermission(value, vendor.permission, harnesses);
+  vendor.provider = value;
+  vendor.model = "";
+  vendor.permission = permission;
+}
+
+/** A legacy plugin vendor bot: its own provider payload, with no ZettCode model, effort or shell level inside. */
+export function vendorPayload(form: SpawnForm, choice: BackendChoice): VendorBotForm | null {
+  const provider = choice.provider;
+  if (!provider || provider === "zettcode") return null;
+  const common = provider === "gemini"
     ? { name: form.name.trim(), workspace: "", system_prompt: form.system_prompt.trim() }
     : rolePayload(form);
-  if (!common?.name || choice.provider === "zettcode") return null;
+  if (!common?.name) return null;
   return {
-    provider: choice.provider,
+    provider: provider as VendorProvider,
     workspace: common.workspace,
     name: common.name,
-    permission: choice.provider === "gemini" ? "read" : choice.permission,
+    permission: provider === "gemini" ? "read" : (choice.permission as VendorBotForm["permission"]),
     ...(choice.model.trim() ? { model: choice.model.trim() } : {}),
     ...(common.system_prompt ? { system_prompt: common.system_prompt } : {}),
+  };
+}
+
+/** An external harness daemon: its harness, its own permission mode, and only the optional fields that were given. */
+export function harnessPayload(form: SpawnForm, choice: BackendChoice): HarnessBotForm | null {
+  const harness = choice.provider.trim();
+  const workspace = form.workspace.trim();
+  const name = form.name.trim();
+  if (!harness || harness === "zettcode" || !workspace || !name) return null;
+  const system_prompt = form.system_prompt.trim();
+  const model = choice.model.trim();
+  return {
+    workspace,
+    name,
+    permission: choice.permission,
+    harness,
+    ...(model ? { model } : {}),
+    ...(system_prompt ? { system_prompt } : {}),
   };
 }
 

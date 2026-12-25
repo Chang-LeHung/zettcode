@@ -6,4 +6,7 @@ Object.assign(globalThis, {
   window: dom.window,
   document: dom.window.document,
   localStorage: dom.window.localStorage,
+  // Vue's v-model checks the element's root node with these constructors, which Node does not define.
+  Document: dom.window.Document,
+  ShadowRoot: dom.window.ShadowRoot,
 });

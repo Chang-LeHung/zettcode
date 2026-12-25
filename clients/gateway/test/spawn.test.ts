@@ -3,8 +3,8 @@ import { test } from "node:test";
 import "./dom-setup";
 import { createApp, nextTick } from "vue";
 import SpawnShell from "../src/components/spawn/SpawnShell.vue";
-import { applyTemplate, draft, resetDraft, rolePayload, vendorPayload } from "../src/stores/spawn";
-import type { SpawnForm } from "../src/types";
+import { applyTemplate, draft, harnessPayload, resetDraft, rolePayload, selectBackend, vendor, vendorPayload } from "../src/stores/spawn";
+import type { HarnessInfo, SpawnForm } from "../src/types";
 
 const input: SpawnForm = {
   name: " Review lead ",

@@ -16,8 +16,39 @@ export interface VendorBotForm {
   system_prompt?: string;
 }
 
+export interface HarnessModel {
+  id: string;
+  label: string;
+}
+
+/** An external harness the gateway can spawn daemons for. Its permissions are the harness's own modes, not shell levels. */
+export interface HarnessInfo {
+  id: string;
+  title: string;
+  permissions: string[];
+  default_permission: string;
+  /** Static fallback catalog, used when discovery is unavailable or returns nothing. */
+  models: HarnessModel[];
+  collaboration_modes: string[];
+}
+
+/** A daemon started through an external harness. `effort` belongs to ZettCode's native roles only. */
+export interface HarnessBotForm {
+  workspace: string;
+  name: string;
+  permission: string;
+  harness: string;
+  model?: string;
+  system_prompt?: string;
+}
+
+/** What `POST /api/daemons` accepts: ZettCode's own role fields, or an external harness daemon. */
+export type SpawnRequest = Partial<SpawnForm> & { harness?: string };
+
 export interface Thread {
   provider?: VendorProvider;
+  /** The external harness a daemon thread runs on; absent or null for ZettCode and vendor bots. */
+  harness?: string | null;
   /** This owned bot's provider supports group chat. It must also be online to be added. */
   group_eligible?: boolean;
   id: string;
@@ -163,6 +194,7 @@ export interface GatewayConfig {
   version: string;
   roots: string[];
   allow_full: boolean;
+  harnesses?: HarnessInfo[];
   vendor_providers?: VendorProvider[];
   permissions: string[];
   models: ModelOption[];
