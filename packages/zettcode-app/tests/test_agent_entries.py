@@ -333,6 +333,33 @@ def test_an_animation_step_reads_only_the_rows_of_this_request():
     assert entries.reads == 1
 
 
+def test_streaming_an_answer_marks_the_dirty_row_from_the_tail():
+    """Streaming a delta touches the answer row above the pinned wait row, without scanning history.
+
+    Every delta ends in ``_changed``, which marks the row dirty so the view re-measures only
+    that suffix. The wait row stays last while the request runs, so a head-first search would
+    walk the whole transcript for each token; the tail-first walk must find it in a few reads.
+    """
+    transcript = Transcript(clock=lambda: 0.0, max_entries=4000)
+    for index in range(1500):
+        transcript.notice(f"line {index}")
+    transcript.begin_turn("question")
+    transcript.append_answer("first ")
+    transcript.take_dirty()
+    entries = _CountedEntries(transcript.entries)
+    transcript.entries = entries
+    entries.reads = 0
+
+    transcript.append_answer("second")
+
+    reads = entries.reads
+    assert reads <= 5, "the answer row is the entry above the tail, so the mark is found at once"
+    assert transcript.take_dirty() == len(transcript.entries) - 2
+    assert transcript.entries[-1].kind == "wait"
+    assert isinstance(transcript.entries[-2], MarkdownEntry)
+    assert transcript.entries[-2].text == "first second"
+
+
 def test_a_settled_wait_row_is_not_rebuilt_by_an_animation_step():
     """A settled row is dead text: the frame is not part of what it draws."""
     row = WaitEntry(

@@ -27,6 +27,9 @@ from .conversation.transcript import Transcript
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     import asyncio
 
+    from zettcode.engine.extensions.usage import UsageSnapshot
+    from zettcode.engine.storage.records import MessageLine
+
     from .session_driver import PendingApproval, PendingQuestion, SessionDriver
 
 SessionStatus = Literal[
@@ -2453,6 +2456,135 @@ class NativeSessionSnapshot:
     bot_id: str | None = None
 
 
+#: The integer counters the native window's usage dictionary carries, all non-negative.
+_NATIVE_USAGE_COUNTS = (
+    "input_tokens",
+    "output_tokens",
+    "cache_read_tokens",
+    "cache_write_tokens",
+    "reasoning_tokens",
+    "requests",
+    "context_tokens",
+)
+
+
+def _native_usage(raw: object) -> UsageSnapshot | None:
+    """Return the native window's nine usage fields as an engine ``UsageSnapshot``, or None when malformed.
+
+    The extension wrapper already validates that shape; checking it again here keeps the snapshot's
+    contract honest even if a caller replaces the fast path, so a half-shaped answer falls back to
+    the Python reader instead of becoming a snapshot with missing or mistyped counters.
+    """
+    from zettcode.engine.extensions.usage import UsageSnapshot
+
+    if not isinstance(raw, Mapping):
+        return None
+    values: dict[str, int] = {}
+    for name in _NATIVE_USAGE_COUNTS:
+        value = raw.get(name)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            return None
+        values[name] = value
+    cache_reported = raw.get("cache_reported")
+    seconds = raw.get("seconds")
+    if not isinstance(cache_reported, bool) or isinstance(seconds, bool) or not isinstance(seconds, (int, float)):
+        return None
+    if seconds < 0:
+        return None
+    return UsageSnapshot(
+        input_tokens=values["input_tokens"],
+        output_tokens=values["output_tokens"],
+        cache_read_tokens=values["cache_read_tokens"],
+        cache_write_tokens=values["cache_write_tokens"],
+        cache_reported=cache_reported,
+        reasoning_tokens=values["reasoning_tokens"],
+        seconds=float(seconds),
+        requests=values["requests"],
+        context_tokens=values["context_tokens"],
+    )
+
+
+def _native_window_lines(window: bytes) -> list[MessageLine] | None:
+    """Validate the raw lines a native window carries as stored messages, or None when any is not one.
+
+    The lines are the active branch's window, oldest first, so each one continues the one before it.
+    A line that does not validate, a record that is not a message, or a broken chain means the native
+    view is not one the Python reader would have produced, and the whole read falls back to Python.
+    """
+    from pydantic import ValidationError
+
+    from zettcode.engine.storage.records import LINES, MessageLine
+
+    lines: list[MessageLine] = []
+    for raw in window.split(b"\n"):
+        if not raw.strip():
+            continue
+        try:
+            record = LINES.validate_json(raw)
+        except ValidationError:
+            return None
+        if not isinstance(record, MessageLine):
+            return None
+        if lines and record.parent != lines[-1].id:
+            return None
+        lines.append(record)
+    return lines
+
+
+def _fast_native_session_snapshot(
+    session_core: Any,
+    data_path: Path,
+    meta_path: Path,
+    session_id: str,
+    max_entries: int,
+    presenters: Any,
+) -> NativeSessionSnapshot | None:
+    """Build one native session snapshot from the Rust window, or return None for the Python reader.
+
+    The extension returns only the active branch's window lines and the usage of the whole branch;
+    Python validates those lines, replays them through the same :func:`replay_window` the full path
+    uses, and reads the same metadata. Every failure — the extension absent, the file below the size
+    threshold or changing while read, a window line or usage block with an unexpected shape, or
+    anything raised while building the rows — returns None, so :func:`load_native_session_snapshot`
+    runs its Python path and keeps its exact behavior and errors.
+    """
+    from zettcode.engine.storage.metadata import effective_updated_at, read_session_metadata
+    from zettcode.sdk.translation import usage_from
+
+    from .conversation.replay import WINDOW_SLACK, replay_window
+
+    try:
+        found = session_core.load_session_window(data_path, max_entries=max_entries, window_slack=WINDOW_SLACK)
+        if not isinstance(found, tuple) or len(found) != 2:
+            return None
+        raw_window, raw_usage = found
+        if not isinstance(raw_window, (bytes, bytearray)):
+            return None
+        window = _native_window_lines(bytes(raw_window))
+        usage = _native_usage(raw_usage)
+        if window is None or usage is None:
+            return None
+        kwargs: dict[str, Any] = {}
+        if presenters is not None:
+            kwargs["presenters"] = presenters
+        transcript = replay_window(window, max_entries=max_entries, **kwargs)
+        metadata = read_session_metadata(meta_path, session_id) if meta_path.is_file() else None
+        updated_at = effective_updated_at(metadata, data_path).timestamp() if metadata else _folder_mtime(data_path)
+        return NativeSessionSnapshot(
+            transcript=transcript,
+            usage=usage_from(usage),
+            title=metadata.title if metadata is not None else None,
+            model=metadata.model if metadata is not None else None,
+            effort=metadata.effort if metadata is not None else None,
+            updated_at=updated_at,
+            conversation_bytes=_file_size(data_path),
+            mode=metadata.mode if metadata is not None else MODE_GENERAL,
+            bot_id=metadata.bot_id if metadata is not None else None,
+        )
+    except Exception:
+        return None
+
+
 def load_native_session_snapshot(
     workspace: Path,
     session_id: str,
@@ -2462,6 +2594,7 @@ def load_native_session_snapshot(
     max_entries: int | None = None,
 ) -> NativeSessionSnapshot:
     """Read and replay one persisted native session together with its branch usage and metadata."""
+    from zettcode.config import DEFAULT_TRANSCRIPT_MAX_ENTRIES
     from zettcode.engine.storage.metadata import SESSION_METADATA_FILE, effective_updated_at, read_session_metadata
     from zettcode.engine.storage.store import SessionStore
     from zettcode.sdk.translation import usage_from
@@ -2469,6 +2602,17 @@ def load_native_session_snapshot(
     from .conversation.replay import replay
 
     session_store = SessionStore(store, normalize_workspace(workspace))
+    data_path = session_store.session_path(session_id)
+    meta_path = session_store.session_dir(session_id) / SESSION_METADATA_FILE
+    effective_entries = DEFAULT_TRANSCRIPT_MAX_ENTRIES if max_entries is None else max_entries
+    if type(effective_entries) is int and effective_entries >= 1:
+        from zettcode.engine.storage import session_core
+
+        fast = _fast_native_session_snapshot(
+            session_core, data_path, meta_path, session_id, effective_entries, presenters
+        )
+        if fast is not None:
+            return fast
     stored = session_store.read(session_id)
     kwargs: dict[str, Any] = {}
     if presenters is not None:
@@ -2476,9 +2620,7 @@ def load_native_session_snapshot(
     if max_entries is not None:
         kwargs["max_entries"] = max_entries
     replayed = replay(stored, **kwargs)
-    meta_path = session_store.session_dir(session_id) / SESSION_METADATA_FILE
     metadata = read_session_metadata(meta_path, session_id) if meta_path.is_file() else None
-    data_path = session_store.session_path(session_id)
     updated_at = effective_updated_at(metadata, data_path).timestamp() if metadata else _folder_mtime(data_path)
     return NativeSessionSnapshot(
         transcript=replayed.transcript,
