@@ -244,3 +244,25 @@ async def test_a_tool_result_whose_call_is_before_the_window_adds_no_row(tmp_pat
 
     tools = [entry for entry in replayed.transcript.entries if entry.kind == "tool"]
     assert all(entry.text.startswith("body ") for entry in tools), "no tool row is left without its result"
+
+
+async def test_a_bot_task_snapshot_attached_to_a_user_turn_replays_the_text_the_reader_typed(tmp_path: Path):
+    """The mutable task block is model-only context: the stored turn keeps it, the transcript shows what was typed."""
+    store = SessionStore(tmp_path)
+    snapshot = (
+        "## Current Worktree Tasks\n"
+        "(Attached automatically as current task context — not typed by the user.)\n"
+        "- `t-00000001` [running] Fix bug"
+    )
+    content = f"Check the worker\n\n{snapshot}"
+    await store.append(
+        "s",
+        "req",
+        UserMessage(content=content, attributes={"prompt": "Check the worker", "bot_tasks": "digest-1"}),
+    )
+
+    replayed = replay(store.read("s"))
+
+    assert [entry.text for entry in replayed.transcript.entries if entry.kind == "user"] == ["Check the worker"]
+    assert [message.content for message in replayed.history] == [content], "the model still reads the attached snapshot"
+    assert replayed.history[0].attributes["bot_tasks"] == "digest-1"
