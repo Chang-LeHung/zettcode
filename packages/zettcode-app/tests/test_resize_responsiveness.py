@@ -349,3 +349,41 @@ async def test_right_panel_resize_is_coalesced_and_flushes_on_blur_and_shutdown(
     count = len(saves)
     await asyncio.sleep(0.03)
     assert len(saves) == count
+
+
+async def test_a_dual_split_does_not_drop_the_last_valid_pending_save(tmp_path, monkeypatch):
+    monkeypatch.setattr(workbench_mixin, "RESIZE_SAVE_SECONDS", 0.01)
+    saves: list[tuple[int, int]] = []
+    real_save = workbench_module.save_workbench_prefs
+
+    def spy(workbench, path):
+        saves.append((workbench.sidebar_width, workbench.right_panel_width))
+        return real_save(workbench, path)
+
+    monkeypatch.setattr(workbench_module, "save_workbench_prefs", spy)
+
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 40)
+    app._toggle_sidebar()
+    _install_right_panel(app)
+    workbench = app._ensure_workbench()
+    workbench.sidebar_width = 37
+    workbench.right_panel_width = 34
+    assert app._resolved_sidebar_widths() == (37, 34)
+
+    # The first step fits and schedules a debounced save of the last valid width (39).
+    app._workbench_adjust_sidebar(2)
+    assert app._dual_split_widths is None and app._resize_save_pending
+    assert workbench.sidebar_width == 39 and saves == []
+
+    # The second step exceeds the available width and enters a transient dual split, which stores no
+    # preference of its own; the pending save of the last valid width must still reach the file.
+    app._workbench_adjust_sidebar(2)
+    assert app._dual_split_widths is not None
+    assert workbench.sidebar_width == 39 and workbench.right_panel_width == 34
+    await _wait_until(lambda: not app._resize_save_pending)
+    assert saves == [(39, 34)]
+    assert _saved_widths(app) == (39, 34)
+    await asyncio.sleep(0.03)
+    assert saves == [(39, 34)]
