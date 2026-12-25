@@ -396,6 +396,14 @@ class BotsTuiPlugin(TuiPlugin):
         page_holder.append(page)
         return page
 
+    @staticmethod
+    def _editor_panel_rows(host: Any) -> int:
+        app = getattr(host, "app", None)
+        height = getattr(app, "height", 0) if app is not None else 0
+        if isinstance(height, int) and height >= 26:
+            return min(22, max(16, height - 6))
+        return 16
+
     def _open_editor_modal(self, host: CommandHost, *, existing: BotRecord | None) -> None:
         from zettcode.tui import Screen
 
@@ -403,7 +411,7 @@ class BotsTuiPlugin(TuiPlugin):
         if app is None:
             return
         editor = self._build_editor_widget(host, existing=existing)
-        app.push_screen(Screen(bottom_panel(editor, rows=16), name="page", modal=True))
+        app.push_screen(Screen(bottom_panel(editor, rows=self._editor_panel_rows(host)), name="page", modal=True))
         app.invalidate()
 
     def _open_edit_bot_modal(self, host: CommandHost, bot_id: str) -> None:
@@ -543,7 +551,7 @@ class BotsTuiPlugin(TuiPlugin):
                             notification="Usage: /bot new <name> [--role orchestrator] [--permission full] [--concurrency 5]"
                         )
                     editor = self._build_editor_widget(host, existing=None)
-                    return CommandResult(widget=bottom_panel(editor, rows=16))
+                    return CommandResult(widget=bottom_panel(editor, rows=self._editor_panel_rows(host)))
                 ws = Path(opts["workspace"]).expanduser() if "workspace" in opts else workspace
                 conc = int(opts["concurrency"]) if "concurrency" in opts else 5
                 created = await asyncio.to_thread(
@@ -585,7 +593,7 @@ class BotsTuiPlugin(TuiPlugin):
                     if host is None:
                         return CommandResult(notification="Pass options such as --role, --permission, or --concurrency")
                     editor = self._build_editor_widget(host, existing=existing)
-                    return CommandResult(widget=bottom_panel(editor, rows=16))
+                    return CommandResult(widget=bottom_panel(editor, rows=self._editor_panel_rows(host)))
                 updates: dict[str, Any] = {}
                 if "name" in opts:
                     updates["name"] = opts["name"]

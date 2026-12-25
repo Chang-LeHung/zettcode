@@ -27,7 +27,7 @@ from zettcode.tui import (
     Widget,
     event_key,
 )
-from zettcode.tui.render import blend, display_width, truncate
+from zettcode.tui.render import blend, display_width, truncate, wrap_columns, wrap_words
 
 from .panel import _paint_key_hints, _permission_color
 from .roles import BUILTIN_BOT_ROLES, CUSTOM_ROLE_NAME
@@ -35,6 +35,12 @@ from .roles import BUILTIN_BOT_ROLES, CUSTOM_ROLE_NAME
 __all__ = ["BotEditorDraft", "BotEditorPage"]
 
 _PERMISSIONS = ("full", "safe", "ask", "deny")
+_PERMISSION_DESCRIPTIONS: dict[str, str] = {
+    "full": "Unrestricted shell & file access for workers",
+    "safe": "Read-only & safe commands; no destructive writes",
+    "ask": "Prompt for approval before running shell commands",
+    "deny": "Disable shell execution in worker sessions",
+}
 _ROLE_SLUG_RE = re.compile(r"^[a-z][a-z0-9_-]{0,63}$")
 _CUSTOM_PRESET = BotRole(
     name=CUSTOM_ROLE_NAME,
@@ -130,6 +136,10 @@ class BotEditorPage(Widget):
         # 3=permission, 4=concurrency, 5=prompt
         self._active_row = 0
         self._row_rects: dict[int, Rect] = {}
+        self._label_w = 14
+        self._role_desc_rect: Rect | None = None
+        self._role_desc_lines: tuple[str, ...] = ()
+        self._role_desc_inline = False
 
     @property
     def _is_custom_role(self) -> bool:
@@ -163,8 +173,8 @@ class BotEditorPage(Widget):
         host.invalidate()
 
     def measure(self, constraints: Constraints) -> Size:
-        w = min(constraints.max_width or 76, 76)
-        h = min(constraints.max_height or 16, 16)
+        w = constraints.max_width if constraints.max_width is not None else 88
+        h = constraints.max_height if constraints.max_height is not None else 18
         return constraints.constrain(Size(max(36, w), max(12, h)))
 
     def set_error(self, message: str) -> None:
@@ -178,50 +188,127 @@ class BotEditorPage(Widget):
     def layout(self, rect: Rect) -> None:
         super().layout(rect)
         self._row_rects.clear()
-        inner_x = rect.x + 2
-        inner_w = max(10, rect.width - 4)
-        label_w = 14
+        self._role_desc_rect = None
+        self._role_desc_lines = ()
+        self._role_desc_inline = False
+        if rect.empty:
+            for editor in self._fields:
+                editor.layout(Rect(rect.x, rect.y, 0, 0))
+            return
+
+        pad_x = 1 if rect.width < 52 else 2
+        inner_x = rect.x + pad_x
+        inner_w = max(10, rect.width - pad_x * 2)
+        label_w = 13 if rect.width < 52 else 14
+        self._label_w = label_w
         field_x = inner_x + label_w
         field_w = max(8, inner_w - label_w)
-        # Reserve 1 header row + 1 footer row (+ 1 error row when space allows).
-        compact = rect.height < 16
-        gap = 0 if compact else 1
-        y = rect.y + (1 if compact else 2)
-        footer_reserve = 2 if rect.height >= 10 else 1
-        content_bottom = max(y + 1, rect.bottom - footer_reserve)
 
-        single_rows: tuple[tuple[int, TextArea | None], ...] = (
-            (0, self._name),
-            (1, self._workspace),
-            (2, None),
-            (3, None),
-            (4, self._concurrency),
+        # Header (1) + footer (1) + error row reserve (1 when height >= 11).
+        footer_reserve = 2 if rect.height >= 11 else 1
+        top_pad = 1 if rect.height >= 15 else 0
+        y = rect.y + 1 + top_pad
+        content_bottom = max(y + 1, rect.bottom - footer_reserve)
+        avail_h = max(1, content_bottom - y)
+
+        # Base minimum rows needed for the 6 fields: Name(1), Workspace(1), Role(1), Perm(1), Concurrency(1), Prompt(1).
+        extra_h = max(0, avail_h - 6)
+
+        # Allocate wrapped Role description lines right under Role when it does not fit inline.
+        role = self._roles[self._role_idx]
+        role_desc_h = 0
+        if not self._is_custom_role and role.description:
+            role_icon = self.icons.role_icon(role.name)
+            role_pill = f"‹ {role_icon} {role.title} ({role.name}) ›"
+            if display_width(role_pill) + 2 + display_width(role.description) <= field_w:
+                self._role_desc_inline = True
+            elif extra_h >= 1:
+                wrapped = wrap_words(role.description, field_w) or []
+                max_desc = min(2, extra_h)
+                if len(wrapped) > max_desc:
+                    kept = wrapped[: max_desc - 1]
+                    tail = truncate(" ".join(wrapped[max_desc - 1 :]), field_w, ellipsis=ELLIPSIS)
+                    self._role_desc_lines = (*kept, tail)
+                else:
+                    self._role_desc_lines = tuple(wrapped)
+                role_desc_h = len(self._role_desc_lines)
+                extra_h -= role_desc_h
+
+        # Let long Name / Workspace values wrap to 2 rows instead of scrolling off the start when height allows.
+        name_h = 2 if (extra_h >= 2 and display_width(self._name.text) >= field_w) else 1
+        extra_h -= name_h - 1
+        ws_h = 2 if (extra_h >= 2 and display_width(self._workspace.text) >= field_w) else 1
+        extra_h -= ws_h - 1
+        self._name.max_height = name_h
+        self._workspace.max_height = ws_h
+
+        # Give Prompt generous vertical space (up to 6 rows) before adding breathing room between sections.
+        prompt_target = min(6, 1 + max(0, extra_h - (1 if extra_h >= 4 else 0)))
+        extra_h = max(0, extra_h - (prompt_target - 1))
+        gap_before_prompt = 1 if extra_h >= 1 else 0
+        extra_h -= gap_before_prompt
+
+        # Place Name, Workspace, Role (+ optional description), Permission, Concurrency.
+        field_specs: tuple[tuple[int, TextArea | None, int], ...] = (
+            (0, self._name, name_h),
+            (1, self._workspace, ws_h),
+            (2, None, 1),
+            (3, None, 1),
+            (4, self._concurrency, 1),
         )
         custom_placed = False
-        for row_id, widget in single_rows:
+        for row_id, widget, row_h in field_specs:
             if y < content_bottom:
-                self._row_rects[row_id] = Rect(inner_x, y, inner_w, 1)
+                actual_h = min(row_h, content_bottom - y)
+                self._row_rects[row_id] = Rect(inner_x, y, inner_w, actual_h)
                 if row_id == 2 and self._is_custom_role and field_w >= 8:
                     prefix_w = 12 if field_w > 16 else max(4, field_w // 2)
                     custom_w = max(4, field_w - prefix_w)
                     self._custom_role.layout(Rect(field_x + prefix_w, y, custom_w, 1))
                     self._row_rects[6] = Rect(field_x + prefix_w, y, custom_w, 1)
                     custom_placed = True
+                elif row_id == 4 and widget is not None:
+                    conc_w = min(field_w, 6)
+                    widget.layout(Rect(field_x, y, conc_w, 1))
                 elif widget is not None:
-                    widget.layout(Rect(field_x, y, field_w, 1))
+                    widget.layout(Rect(field_x, y, field_w, actual_h))
+                y += actual_h
+                if row_id == 2 and role_desc_h > 0 and y < content_bottom:
+                    desc_h = min(role_desc_h, content_bottom - y)
+                    self._role_desc_rect = Rect(field_x, y, field_w, desc_h)
+                    y += desc_h
             elif widget is not None:
                 widget.layout(Rect(field_x, y, 0, 0))
-            y += 1 + gap
 
         if not custom_placed:
             self._custom_role.layout(Rect(field_x, rect.y, 0, 0))
 
-        prompt_h = max(0, min(3, content_bottom - y))
+        y += gap_before_prompt
+        prompt_h = max(0, min(prompt_target, content_bottom - y))
+        self._prompt.max_height = max(1, prompt_h)
         if prompt_h > 0:
             self._row_rects[5] = Rect(inner_x, y, inner_w, prompt_h)
             self._prompt.layout(Rect(field_x, y, field_w, prompt_h))
         else:
             self._prompt.layout(Rect(field_x, y, 0, 0))
+
+    @staticmethod
+    def _truncate_path_preview(text: str, width: int) -> str:
+        """Keep the meaningful tail of a long filesystem path when an unfocused single-line box overflows."""
+        if width <= 0 or display_width(text) <= width:
+            return text
+        if width <= 3:
+            return truncate(text, width, ellipsis=ELLIPSIS)
+        rem = width - 1
+        kept: list[str] = []
+        used = 0
+        for ch in reversed(text):
+            cw = display_width(ch)
+            if used + cw > rem:
+                break
+            kept.append(ch)
+            used += cw
+        return ELLIPSIS + "".join(reversed(kept))
 
     def render(self, canvas: Canvas) -> None:
         if self.rect.empty:
@@ -253,35 +340,38 @@ class BotEditorPage(Widget):
             4: "Concurrency",
             5: "Prompt",
         }
+        label_w = self._label_w
         for row_id in (0, 1, 2, 3, 4, 5):
             row_rect = self._row_rects.get(row_id)
             if row_rect is None:
                 continue
             active = row_id == self._active_row or (row_id == 2 and self._active_row == 6)
             if active:
-                canvas.draw_text(
-                    x,
-                    row_rect.y,
-                    "▌",
-                    Style(foreground=theme.accent_bright, background=theme.surface, bold=True),
-                    max_width=1,
-                )
+                for dy in range(row_rect.height):
+                    canvas.draw_text(
+                        x,
+                        row_rect.y + dy,
+                        "▌",
+                        Style(foreground=theme.accent_bright, background=theme.surface, bold=True),
+                        max_width=1,
+                    )
             label_style = Style(
                 foreground=theme.accent_bright if active else theme.subtle,
                 background=theme.surface,
                 bold=active,
             )
-            canvas.draw_text(row_rect.x, row_rect.y, f"{labels[row_id]}:", label_style, max_width=13)
+            canvas.draw_text(row_rect.x, row_rect.y, f"{labels[row_id]}:", label_style, max_width=label_w - 1)
+            val_x = row_rect.x + label_w
+            val_w = max(1, row_rect.width - label_w)
             if row_id == 2:
                 role = self._roles[self._role_idx]
                 role_selector_active = self._active_row == 2
                 val_bg = theme.selection if role_selector_active else theme.surface_alt
-                val_w = max(1, row_rect.width - 14)
                 if self._is_custom_role:
                     prefix_budget = 11 if val_w > 16 else max(4, val_w // 2 - 1)
                     val = "‹ Custom ›" if prefix_budget >= 10 else "‹C›"
                     canvas.draw_text(
-                        row_rect.x + 14,
+                        val_x,
                         row_rect.y,
                         truncate(val, prefix_budget, ellipsis=ELLIPSIS),
                         Style(foreground=theme.tools.subagent, background=val_bg, bold=True),
@@ -297,7 +387,7 @@ class BotEditorPage(Widget):
                         )
                     ]
                     used = display_width(val)
-                    if role.description and used + 3 < val_w:
+                    if self._role_desc_inline and role.description and used + 3 < val_w:
                         desc_budget = val_w - used - 2
                         val_spans.append(Span("  ", Style(background=theme.surface)))
                         val_spans.append(
@@ -306,34 +396,89 @@ class BotEditorPage(Widget):
                                 Style(foreground=theme.muted, background=theme.surface),
                             )
                         )
-                    canvas.draw_spans(row_rect.x + 14, row_rect.y, tuple(val_spans), max_width=val_w)
+                    canvas.draw_spans(val_x, row_rect.y, tuple(val_spans), max_width=val_w)
             elif row_id == 3:
                 perm = _PERMISSIONS[self._perm_idx]
                 perm_fg = _permission_color(theme, perm)
                 val = f"‹ {perm} ›"
                 val_bg = theme.selection if active else blend(theme.surface_alt, perm_fg, 0.14)
-                val_style = Style(
-                    foreground=perm_fg,
-                    background=val_bg,
-                    bold=True,
-                )
+                perm_spans: list[Span] = [
+                    Span(
+                        truncate(val, val_w, ellipsis=ELLIPSIS),
+                        Style(foreground=perm_fg, background=val_bg, bold=True),
+                    )
+                ]
+                perm_desc = _PERMISSION_DESCRIPTIONS.get(perm, "")
+                used = display_width(val)
+                if perm_desc and used + 4 < val_w:
+                    perm_spans.append(Span("  ", Style(background=theme.surface)))
+                    perm_spans.append(
+                        Span(
+                            truncate(perm_desc, val_w - used - 2, ellipsis=ELLIPSIS),
+                            Style(foreground=theme.muted, background=theme.surface),
+                        )
+                    )
+                canvas.draw_spans(val_x, row_rect.y, tuple(perm_spans), max_width=val_w)
+            elif row_id == 4:
+                conc_w = self._concurrency.rect.width
+                hint_x = val_x + conc_w + 2
+                hint_w = (row_rect.x + row_rect.width) - hint_x
+                if hint_w >= 8:
+                    hint_text = "advisory max parallel workers (1–32)" if hint_w >= 24 else "1–32 workers"
+                    canvas.draw_text(
+                        hint_x,
+                        row_rect.y,
+                        truncate(hint_text, hint_w, ellipsis=ELLIPSIS),
+                        Style(foreground=theme.muted, background=theme.surface),
+                        max_width=hint_w,
+                    )
+
+        if self._role_desc_rect is not None and self._role_desc_lines:
+            for idx, desc_line in enumerate(self._role_desc_lines[: self._role_desc_rect.height]):
                 canvas.draw_text(
-                    row_rect.x + 14,
-                    row_rect.y,
-                    truncate(val, max(1, row_rect.width - 14)),
-                    val_style,
-                    max_width=max(1, row_rect.width - 14),
+                    self._role_desc_rect.x,
+                    self._role_desc_rect.y + idx,
+                    truncate(desc_line, self._role_desc_rect.width, ellipsis=ELLIPSIS),
+                    Style(foreground=theme.muted, background=theme.surface),
+                    max_width=self._role_desc_rect.width,
                 )
 
+        focused_widget = self.app.focused_widget() if self.app is not None else None
         for editor in self._fields:
-            if not editor.rect.empty:
-                canvas.fill(
-                    editor.rect.x,
-                    editor.rect.y,
-                    editor.rect.width,
-                    editor.rect.height,
-                    Style(background=theme.surface_alt),
+            if editor.rect.empty:
+                continue
+            is_focused = focused_widget is editor
+            field_bg = blend(theme.surface_alt, theme.accent, 0.14) if is_focused else theme.surface_alt
+            canvas.fill(
+                editor.rect.x,
+                editor.rect.y,
+                editor.rect.width,
+                editor.rect.height,
+                Style(background=field_bg),
+            )
+            # An unfocused Name/Workspace/Role TextArea with text longer than its box scrolls past the beginning to
+            # the trailing cursor; paint a clean truncated/tail-ellipsis preview across its rows instead.
+            if (
+                not is_focused
+                and editor in (self._name, self._workspace, self._custom_role)
+                and editor.text
+                and display_width(editor.text) > editor.rect.width * editor.rect.height
+            ):
+                total_budget = editor.rect.width * editor.rect.height
+                preview = (
+                    self._truncate_path_preview(editor.text, total_budget)
+                    if editor is self._workspace
+                    else truncate(editor.text, total_budget, ellipsis=ELLIPSIS)
                 )
+                for line_idx, piece in enumerate(wrap_columns(preview, editor.rect.width)[: editor.rect.height]):
+                    canvas.draw_text(
+                        editor.rect.x,
+                        editor.rect.y + line_idx,
+                        piece,
+                        Style(foreground=theme.text, background=field_bg),
+                        max_width=editor.rect.width,
+                    )
+            else:
                 editor.render(canvas)
 
         footer_y = self.rect.bottom - 1
@@ -352,14 +497,15 @@ class BotEditorPage(Widget):
             w,
             theme,
             (
+                ("Enter", "save", "accent"),
                 ("Tab/↑↓", "field", None),
                 ("‹›", "cycle", None),
-                ("Enter", "save", "accent"),
                 ("Shift+Enter", "newline", None),
                 ("Esc", "cancel", None),
             ),
             background=theme.surface_alt,
             focused=True,
+            preserve_last=True,
         )
 
     def cursor(self):
