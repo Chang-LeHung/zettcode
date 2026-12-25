@@ -35,7 +35,7 @@ zettcode daemon spawn --name builder --title "tool builder" --permission safe
 | `--effort LEVEL` | 推理档位：原生 daemon 默认取模型支持范围的中点；外部引擎使用已保存的档位或引擎默认值。 |
 | `--harness ID` | 以外部引擎（`codex`、`claude-code`、`agy`）daemon 方式运行，而不是原生 ZettCode 会话。见[后台外部引擎](/zh/guide/external-harnesses/background)。 |
 | `--collaboration-mode MODE` | 对支持该选项的引擎（Codex）设置 `default` 或 `plan`，与沙箱独立。 |
-| `--compact PERCENT` | 自动压缩阈值，按上下文窗口百分比设置（`> 0` 且 `<= 100`，如 `60` 或 `60%`）。仅覆盖本次运行，不改配置文件；`--resume` 时需重新传入以保持。 |
+| `--compact PERCENT` | 自动压缩阈值，按上下文窗口百分比设置（`> 0` 且 `<= 100`，如 `60` 或 `60%`）。仅覆盖本次运行，不改配置文件；`--resume` 时需重新传入以保持。仅适用于原生 daemon；外部引擎 daemon 会拒绝该选项。 |
 | `-n`、`--name LABEL` | 在 `daemon list` 中显示的标签。 |
 | `--title TEXT` | 会话标题（默认在首次回复后自动生成）。 |
 | `--system TEXT` | 追加到每轮 system prompt 的角色说明。 |

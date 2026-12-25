@@ -77,10 +77,10 @@ packages/zettcode-engine/src/zettcode/processes.py     reading a process's comma
 * **A thread's words come from its conversation; control from the broker.** The page is `kind=external`; it reads the
   messages between itself and a session through the owner token, and the broker says whether a message was taken,
   who is there, and that something arrived. What a session said is also read from its conversation — the native
-  session store for a native session or daemon, the local external journal for an external-harness daemon — so a
-  thread's preview and unread count come from there, and a thread with neither the store nor a journal shows only
-  what reached the gateway's inbox. The gateway's id is kept across restarts (`host.json`), so a daemon told to
-  reply to it still can.
+  session store for a native session or daemon, the local external journal for an external-harness thread (a daemon
+  or a registered foreground session) — so a thread's preview and unread count come from there, and a thread with
+  neither the store nor a journal shows only what reached the gateway's inbox. The gateway's id is kept across
+  restarts (`host.json`), so a daemon told to reply to it still can.
 * **The gateway registers as an external session**, so its text is `via=external`; a daemon still answers with
   `send_message`. An external session may be added to groups by the broker owner and then receive and write to them.
 * **Private role ownership.** `roles.json` holds explicitly created roles, not an inventory of daemons or the
@@ -171,5 +171,4 @@ packages/zettcode-engine/src/zettcode/processes.py     reading a process's comma
 
 ## Not yet
 
-Editing models from the page, and choosing `collaboration_mode` in the New bot form (the API accepts it; the form
-leaves the daemon default).
+Choosing `collaboration_mode` in the New bot form (the API accepts it; the form leaves the daemon default).

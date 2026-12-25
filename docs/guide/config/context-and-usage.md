@@ -98,7 +98,7 @@ Providers cache an identical request *prefix*. Model switches, compaction, tool 
 
 ## External harness usage {#external-harnesses}
 
-External harnesses report their own telemetry. ZettCode stores what the vendor reported: a counter the vendor does not report stays `—` in `/hub` row details, and the status line and turn footer omit a speed or call count that was not measured. The status line shows measured speed, the turn footer shows tokens, cache, speed, and model calls, and `/hub` row details and the Gateway Dashboard show the recorded totals.
+External harnesses report their own telemetry. ZettCode stores what the vendor reported: a counter the vendor does not report stays `—` in `/hub` row details, and the status line and turn footer omit a speed or call count that was not measured. The status line shows measured speed and the turn footer shows tokens, cache, speed, and model calls; for a harness daemon, `/hub` row details and the Gateway Dashboard show the recorded totals.
 
 | Metric | Claude Code | Codex | Antigravity CLI (AGY) |
 | --- | --- | --- | --- |
@@ -134,7 +134,7 @@ Run `/usage` to summarize provider-reported usage across all saved sessions in t
 - **`cached`:** Share of input served from provider cache (`-` if no input or incomplete reporting).
 - **`reasoning`:** Provider-reported reasoning tokens (already included in `out`).
 - **Requests:** Model calls recorded with usage, including compaction calls.
-- **Sessions:** Saved conversations in this workspace, excluding subagent sessions and their usage. Forked history is not double-counted. `/usage` reads the native session store, so external-harness sessions are not included; their vendor-reported totals appear in the status line, turn footer, `/hub` row details, and the Gateway Dashboard.
+- **Sessions:** Saved conversations in this workspace, excluding subagent sessions and their usage. Forked history is not double-counted. `/usage` reads the native session store, so external-harness sessions are not included; their vendor-reported totals appear in the foreground status line and turn footer, and a harness daemon's in `/hub` row details and the Gateway Dashboard.
 - **Dates:** Grouped in your local time zone.
 
 On first run, `/usage` scans saved sessions and caches an index in `usage.json` (with one cache file per session under the hidden `.usage` folder) alongside them under `~/.zettcode/sessions`. Delete `usage.json` to force a rebuild on the next `/usage`.

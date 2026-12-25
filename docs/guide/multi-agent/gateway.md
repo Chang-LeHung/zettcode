@@ -49,7 +49,7 @@ External-harness bots are built in — do not install a plugin for them. **New b
 - **Restart:** **Restart** resumes the same conversation and preserves harness, permission, model, effort, and Plan mode. A bot stopped before its first turn has no history to continue and is refused with `nothing_to_resume`.
 - **History:** threads read ZettCode's local external journal for that workspace and session, with streamed answer deltas merged into one message. A running turn streams live while the gateway watches. Pictures are not served for harness threads.
 - **Approvals:** live escalations and questions from a harness bot go to a connected terminal's [`/inbox`](/guide/multi-agent/daemons#daemon-choices), as described in [Background external harnesses](/guide/external-harnesses/background); the browser cannot approve them.
-- **Groups:** an online harness bot can be added at group creation or with **Invite**, receives group messages, and answers through its harness's messaging tools (Codex exposes broker messaging tools; Claude Code and AGY as their adapters support).
+- **Groups:** a listed harness bot can be added at group creation (the picker lists online ones) or with **Invite**; it receives group messages while connected and answers through its harness's messaging tools (Codex exposes broker messaging tools; Claude Code and AGY as their adapters support).
 - **Usage:** the Dashboard and `/api/usage` include a harness daemon's tokens, requests, and cache share from its daemon record; a cache share appears only when the recorded snapshot covers the input it counts.
 - **Delete:** deleting a harness bot removes its daemon record; the local external journal stays on disk (there is no UI cleanup yet).
 

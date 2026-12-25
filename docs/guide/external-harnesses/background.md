@@ -31,7 +31,7 @@ All external daemons register with the same local broker as native sessions:
 ## Live turns and usage
 
 - While a watcher is connected (the Web Gateway), an external daemon publishes its running turn — `begin`, streamed `text`, `thinking`, `tool`/`tool_end`, and one `end` — and the watcher replaces the live view with the local journal record when the turn ends.
-- The vendor-reported usage (tokens and cache, context occupancy, and measured speed and model calls where the vendor provides them) is saved in the daemon record and local journal and restored on resume. It appears in `/hub` row details, the foreground status line and turn footer, and the Gateway Dashboard; see [Context and usage](/guide/config/context-and-usage#external-harnesses) for the per-vendor table and caveats.
+- The vendor-reported usage (tokens and cache, context occupancy, and measured speed and model calls where the vendor provides them) is saved in the daemon record and local journal and restored on resume. A daemon's totals appear in `/hub` row details and the Gateway Dashboard, and a foreground session's in the status line and turn footer; see [Context and usage](/guide/config/context-and-usage#external-harnesses) for the per-vendor table and caveats.
 
 ## Harness-specific daemon rules
 
@@ -72,7 +72,7 @@ Open **New bot → Backend** in the Web Gateway and pick **Codex**, **Claude Cod
 - **Permission:** each harness keeps its own modes instead of ZettCode shell levels — Claude Code **Deny / Auto** (default Auto), Codex **Read-only / Workspace write** (default Workspace write on macOS / Linux), AGY **Auto**. The gateway cannot widen them, and `--no-full` refuses creating and restarting external bots.
 - **Model:** the picker loads the harness's model catalog for the chosen workspace, or leave **Default** to use the harness's own model configuration. Discovery falls back to the adapter's static model list when the vendor catalog cannot be read.
 - **Restart:** a stopped harness bot restarts on the same conversation and keeps its harness, permission, model, effort, and Plan mode. A bot stopped before its first turn has nothing to resume.
-- **Groups:** an online harness bot can join groups and receives group messages; it answers through the broker messaging tools its harness exposes (Codex exposes them; Claude Code and AGY as their adapters support).
+- **Groups:** a listed harness bot can be added at group creation (the picker lists online ones) or with **Invite**; it receives group messages while connected and answers through the broker messaging tools its harness exposes (Codex exposes them; Claude Code and AGY as their adapters support).
 - **History and stats:** threads read ZettCode's local external journal, with streamed answer deltas merged into one message; pictures are not served for harness threads; the Dashboard uses the counters in the daemon record.
 - **Delete:** removing a harness bot deletes its daemon record; its local external journal stays on disk under `~/.zettcode/daemon/external-history/`.
 
