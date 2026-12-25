@@ -97,12 +97,61 @@ test("the New bot form offers harnesses first and gives a harness its own model 
 });
 
 test("the New bot form disables external backends when the gateway started with --no-full", async (t) => {
+  const calls: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    calls.push(url);
+    return new Response("{}");
+  });
   const host = mount(t, config({ allow_full: false }));
   await pick(host, "codex");
   assert.match(host.textContent ?? "", /External bots are disabled by --no-full\./);
   assert.equal((host.querySelector('button[type="submit"]') as HTMLButtonElement).disabled, true);
   await pick(host, "zettcode");
   assert.equal((host.querySelector('button[type="submit"]') as HTMLButtonElement).disabled, false);
+  assert.deepEqual(calls, [], "a disabled external backend does not probe models");
+});
+
+test("a harness with no permission modes is shown as unavailable instead of posting an empty permission", async (t) => {
+  const calls: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    calls.push(url);
+    return new Response("{}");
+  });
+  const noModes: HarnessInfo = { ...codex, permissions: [], default_permission: "" };
+  const host = mount(t, config({ harnesses: [noModes, claude] }));
+  await pick(host, "codex");
+  assert.match(host.textContent ?? "", /This harness has no daemon permission modes\./);
+  assert.equal((host.querySelector('button[type="submit"]') as HTMLButtonElement).disabled, true);
+  assert.deepEqual(calls, []);
+});
+
+test("changing the workspace while vendor models load keeps the probe and its catalog", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.after(() => t.mock.timers.runAll());
+  const calls: string[] = [];
+  let release!: () => void;
+  const waiting = new Promise<void>((resolve) => { release = resolve; });
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    calls.push(url);
+    await waiting;
+    return new Response(JSON.stringify({ models: [{ id: "vendor-one", label: "Vendor One" }] }));
+  });
+  const host = mount(t, config({ harnesses: [], vendor_providers: ["codex"] }));
+  await pick(host, "codex");
+  assert.deepEqual(calls, ["/api/bots/vendor/models/codex"]);
+  assert.match(host.querySelector("#vendor-model-hint")?.textContent ?? "", /Loading models…/);
+
+  draft.workspace = "/work/project";
+  await nextTick();
+  release();
+  await new Promise((resolve) => setImmediate(resolve));
+  await nextTick();
+  assert.equal(calls.length, 1, "a workspace edit neither cancels nor repeats the vendor probe");
+  assert.deepEqual(
+    Array.from((host.querySelector("#vendor-model") as HTMLSelectElement).options).map((option) => option.value),
+    ["", "vendor-one"],
+  );
+  assert.match(host.textContent ?? "", /Default uses the provider's model configuration on the gateway machine\./);
 });
 
 test("harness models load for the chosen workspace after a debounce and a failure can be retried", async (t) => {
@@ -178,6 +227,7 @@ test("creating a harness bot posts the harness payload to the daemon spawn endpo
     toasts.splice(0);
   });
   const host = mount(t);
+  location.hash = "";
   await pick(host, "codex");
   draft.workspace = "/work/project";
   draft.name = "Review lead";
@@ -198,6 +248,36 @@ test("creating a harness bot posts the harness payload to the daemon spawn endpo
     system_prompt: "Read each diff.",
   });
   assert.equal(calls.some((call) => call.url.startsWith("/api/bots/vendor")), false);
+  assert.equal(host.querySelector(".errcard"), null);
   assert.equal(toasts.at(-1)?.text, "Bot created");
+  assert.equal(location.hash, "#/chats/codex-bot");
   assert.equal(vendor.provider, "zettcode");
+});
+
+test("a harness bot needs a name and workspace before anything is posted", async (t) => {
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  t.after(() => t.mock.timers.runAll());
+  const calls: string[] = [];
+  t.mock.method(globalThis, "fetch", async (url: string) => {
+    calls.push(url);
+    return new Response("{}");
+  });
+  const host = mount(t);
+  await pick(host, "codex");
+  draft.name = "   ";
+  draft.workspace = "/work/project";
+  await nextTick();
+  const form = host.querySelector("form")!;
+  form.dispatchEvent(new window.Event("submit", { cancelable: true }));
+  await nextTick();
+  assert.equal(calls.length, 0);
+  assert.match(host.querySelector(".errcard")?.textContent ?? "", /Enter text, not just spaces\./);
+
+  draft.name = "Review lead";
+  draft.workspace = " \n ";
+  await nextTick();
+  form.dispatchEvent(new window.Event("submit", { cancelable: true }));
+  await nextTick();
+  assert.equal(calls.length, 0);
+  assert.match(host.querySelector(".errcard")?.textContent ?? "", /Enter text, not just spaces\./);
 });

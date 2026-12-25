@@ -5,6 +5,7 @@ import {
   backendPermission,
   harnessPermission,
   harnessTitle,
+  isExternalHarness,
   permissionLabel,
   vendorLabel,
 } from "../src/lib/harness";
@@ -68,12 +69,25 @@ test("a harness title comes from config and falls back to its id", () => {
   assert.equal(harnessTitle(harnesses, null), "");
 });
 
+test("ZettCode's own harness record is never offered or named as an external harness", () => {
+  const native = { ...codex, id: "zettcode", title: "ZettCode" };
+  assert.deepEqual(backendOptions([native, codex], []).map((option) => option.value), ["zettcode", "codex"]);
+  assert.equal(harnessTitle([native], "zettcode"), "");
+  assert.equal(isExternalHarness("zettcode"), false);
+  assert.equal(isExternalHarness("codex"), true);
+  assert.equal(isExternalHarness(null), false);
+  assert.equal(backendPermission("zettcode", "read-only", [native]), "read-only");
+});
+
 test("a harness keeps a permission it supports and otherwise takes its own default", () => {
   assert.equal(harnessPermission(codex, "read-only"), "read-only");
   assert.equal(harnessPermission(codex, "workspace"), "workspace-write");
   assert.equal(harnessPermission(claude, "deny"), "deny");
   assert.equal(harnessPermission(claude, "workspace"), "auto");
   assert.equal(harnessPermission(agy, "workspace"), "auto");
+  // A default that is not one of the offered modes cannot leave the select empty.
+  assert.equal(harnessPermission({ ...codex, default_permission: "missing" }, "missing"), "read-only");
+  assert.equal(harnessPermission({ ...codex, permissions: [], default_permission: "" }, "missing"), "");
 });
 
 test("switching backends gives a harness a valid mode and a vendor provider a vendor mode", () => {
