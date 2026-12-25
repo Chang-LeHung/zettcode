@@ -4,6 +4,7 @@ import { gateway } from "../../api/gateway";
 import { ApiError } from "../../api/http";
 import { t } from "../../i18n";
 import { duration } from "../../lib/format";
+import { isExternalHarness, permissionLabel } from "../../lib/harness";
 import { counts, parseLog, visible, type LogFilter, type LogLine } from "../../lib/logs";
 import { go } from "../../stores/route";
 import { threadOf } from "../../stores/threads";
@@ -90,7 +91,10 @@ onBeforeUnmount(() => clearInterval(timer));
       <div v-if="thread" class="card">
         <div class="kv"><span>{{ t("Status") }}</span><span>{{ t(thread.status) }}</span></div>
         <div class="kv"><span>{{ t("Model") }}</span><span>{{ thread.model }}<template v-if="thread.effort"> · {{ thread.effort }}</template></span></div>
-        <div class="kv"><span>{{ t("Shell level") }}</span><span>{{ thread.permission }}</span></div>
+        <div class="kv">
+          <span>{{ t(isExternalHarness(thread.harness) ? "Permission" : "Shell level") }}</span>
+          <span>{{ isExternalHarness(thread.harness) ? t(permissionLabel(thread.permission ?? "")) : thread.permission }}</span>
+        </div>
         <div class="kv"><span>{{ t("Workspace") }}</span><span class="mono">{{ thread.workspace }}</span></div>
         <div class="kv"><span>{{ t("Process") }}</span><span>{{ thread.pid || "–" }}</span></div>
         <div class="kv"><span>{{ t("Running for") }}</span><span>{{ thread.started_at ? duration(Date.now() / 1000 - thread.started_at) : "–" }}</span></div>

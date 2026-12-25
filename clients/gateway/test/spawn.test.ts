@@ -15,6 +15,15 @@ const input: SpawnForm = {
   permission: "safe",
 };
 
+const codexHarness: HarnessInfo = {
+  id: "codex",
+  title: "Codex",
+  permissions: ["read-only", "workspace-write"],
+  default_permission: "workspace-write",
+  models: [{ id: "gpt-5", label: "GPT-5" }],
+  collaboration_modes: ["default", "plan"],
+};
+
 test("role creation sends standing responsibilities, not a first message or a resumed session", () => {
   const legacyDraft = { ...input, resume: "old-thread", message: "old-first-message" };
   assert.deepEqual(rolePayload(legacyDraft), {
@@ -70,6 +79,51 @@ test("Gemini cannot inherit elevated permissions from another backend", () => {
   assert.equal(body?.provider, "gemini");
   assert.equal(body?.model, "gemini-flash-latest");
   assert.equal(body?.permission, "read");
+});
+
+test("harness creation sends its own backend, permission and model, never native effort or shell level", () => {
+  assert.deepEqual(
+    harnessPayload(
+      { ...input, permission: "ask", effort: " high " },
+      { provider: " codex ", model: " gpt-5 ", permission: "workspace-write" },
+    ),
+    {
+      workspace: "/work/project",
+      name: "Review lead",
+      permission: "workspace-write",
+      harness: "codex",
+      model: "gpt-5",
+      system_prompt: "Read each diff.\nExplain any risks.",
+    },
+  );
+  assert.deepEqual(
+    harnessPayload(
+      { ...input, system_prompt: " \n ", model: " ", effort: "high" },
+      { provider: "codex", model: "  ", permission: "read-only" },
+    ),
+    { workspace: "/work/project", name: "Review lead", permission: "read-only", harness: "codex" },
+  );
+  assert.equal(harnessPayload({ ...input, workspace: "  " }, { provider: "codex", model: "", permission: "read-only" }), null);
+  assert.equal(harnessPayload({ ...input, name: " \n " }, { provider: "codex", model: "", permission: "read-only" }), null);
+  assert.equal(harnessPayload(input, { provider: "zettcode", model: "", permission: "workspace" }), null);
+});
+
+test("switching backends clears the model and starts each backend on a mode it supports", () => {
+  try {
+    resetDraft();
+    selectBackend("codex", [codexHarness]);
+    assert.deepEqual({ ...vendor }, { provider: "codex", model: "", permission: "workspace-write" });
+    vendor.permission = "read-only";
+    vendor.model = "gpt-5";
+    selectBackend("zettcode", [codexHarness]);
+    assert.deepEqual({ ...vendor }, { provider: "zettcode", model: "", permission: "read-only" });
+    selectBackend("codex", [codexHarness]);
+    assert.deepEqual({ ...vendor }, { provider: "codex", model: "", permission: "read-only" });
+    selectBackend("claude", [codexHarness]);
+    assert.deepEqual({ ...vendor }, { provider: "claude", model: "", permission: "workspace" });
+  } finally {
+    resetDraft();
+  }
 });
 
 test("a role requires a non-blank name and workspace", () => {

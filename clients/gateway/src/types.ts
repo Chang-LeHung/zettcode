@@ -47,7 +47,7 @@ export type SpawnRequest = Partial<SpawnForm> & { harness?: string };
 
 export interface Thread {
   provider?: VendorProvider;
-  /** The external harness a daemon thread runs on; absent or null for ZettCode and vendor bots. */
+  /** The external harness a daemon thread runs on; absent, null, or "zettcode" for ZettCode and vendor bots. */
   harness?: string | null;
   /** This owned bot's provider supports group chat. It must also be online to be added. */
   group_eligible?: boolean;

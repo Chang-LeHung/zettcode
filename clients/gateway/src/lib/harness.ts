@@ -32,11 +32,18 @@ function harnessRepresentsVendor(provider: string, harnesses: HarnessInfo[]): bo
   return harnesses.some((harness) => ids.has(harness.id) || harness.title.trim().toLowerCase() === label);
 }
 
+/** Whether an id names an external harness: ZettCode's own daemons and vendor bots are not external harnesses. */
+export function isExternalHarness(id: string | null | undefined): id is string {
+  return !!id && id !== "zettcode";
+}
+
 /** Backend choices: ZettCode first, then every installed harness, then vendor providers no harness already covers. */
 export function backendOptions(harnesses: HarnessInfo[] = [], vendors: string[] = []): BackendOption[] {
   return [
     { value: "zettcode", label: "ZettCode" },
-    ...harnesses.map((harness) => ({ value: harness.id, label: harness.title || harness.id, harness })),
+    ...harnesses
+      .filter((harness) => isExternalHarness(harness.id))
+      .map((harness) => ({ value: harness.id, label: harness.title || harness.id, harness })),
     ...vendors
       .filter((provider) => !harnessRepresentsVendor(provider, harnesses))
       .map((provider) => ({ value: provider, label: vendorLabel(provider) })),
@@ -45,19 +52,20 @@ export function backendOptions(harnesses: HarnessInfo[] = [], vendors: string[] 
 
 /** A harness's title from config, falling back to the id when config does not list it (or has not loaded). */
 export function harnessTitle(harnesses: HarnessInfo[] | undefined, id: string | null | undefined): string {
-  if (!id) return "";
+  if (!isExternalHarness(id)) return "";
   return harnesses?.find((harness) => harness.id === id)?.title || id;
 }
 
 /** A harness keeps the chosen mode when it supports it; otherwise it starts at its own default. */
 export function harnessPermission(harness: HarnessInfo, current: string): string {
-  if (harness.permissions.includes(current)) return current;
-  return harness.default_permission || harness.permissions[0] || "";
+  const permissions = harness.permissions ?? [];
+  if (permissions.includes(current)) return current;
+  return permissions.includes(harness.default_permission) ? harness.default_permission : (permissions[0] ?? "");
 }
 
 /** The permission a backend starts with: a harness gets a valid mode of its own, a vendor provider a vendor mode. */
 export function backendPermission(backend: string, current: string, harnesses: HarnessInfo[] = []): string {
-  const harness = harnesses.find((entry) => entry.id === backend);
+  const harness = harnesses.find((entry) => isExternalHarness(entry.id) && entry.id === backend);
   if (harness) return harnessPermission(harness, current);
   if (backend === "zettcode" || backend === "gemini") return current;
   return (VENDOR_PERMISSIONS as readonly string[]).includes(current) ? current : "workspace";

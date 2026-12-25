@@ -117,6 +117,27 @@ test("vendor restart respects write access, presence, and --no-full", () => {
   }
 });
 
+test("harness daemon restart respects --no-full, while a native daemon is not mistaken for a harness", () => {
+  const oldAuth = auth.readOnly;
+  const oldSettings = settings.data;
+  const harness = daemon("harness", { harness: "codex", permission: "workspace-write" });
+  try {
+    auth.readOnly = false;
+    settings.data = { allow_full: true } as NonNullable<typeof settings.data>;
+    assert.equal(canRestart(harness), true);
+    auth.readOnly = true;
+    assert.equal(canRestart(harness), false);
+    auth.readOnly = false;
+    settings.data = { allow_full: false } as NonNullable<typeof settings.data>;
+    assert.equal(canRestart(harness), false);
+    assert.match(restartBlocker(harness)!, /--no-full/);
+    assert.equal(canRestart(daemon("native", { harness: "zettcode" })), true);
+  } finally {
+    auth.readOnly = oldAuth;
+    settings.data = oldSettings;
+  }
+});
+
 test("batch eligibility keeps the caller's scope and skips running or unavailable sessions", () => {
   const oldThreads = lobby.threads;
   const oldAuth = auth.readOnly;

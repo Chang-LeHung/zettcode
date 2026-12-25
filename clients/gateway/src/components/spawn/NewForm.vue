@@ -1,9 +1,9 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from "vue";
+import { computed, onBeforeUnmount, onMounted, ref, watch } from "vue";
 import { gateway } from "../../api/gateway";
 import { ApiError } from "../../api/http";
 import { t } from "../../i18n";
-import { backendOptions, permissionLabel } from "../../lib/harness";
+import { backendOptions, isExternalHarness, permissionLabel } from "../../lib/harness";
 import { loadConfig, settings } from "../../stores/config";
 import { prefs, rememberWorkspace } from "../../stores/prefs";
 import { go } from "../../stores/route";
@@ -31,7 +31,9 @@ const busy = ref(false);
 const failure = ref("");
 const blankField = ref(false);
 
-const harnesses = computed<HarnessInfo[]>(() => settings.data?.harnesses ?? []);
+const harnesses = computed<HarnessInfo[]>(() =>
+  (settings.data?.harnesses ?? []).filter((harness) => isExternalHarness(harness.id)),
+);
 const providers = computed<VendorProvider[]>(() => settings.data?.vendor_providers ?? []);
 const backends = computed(() => backendOptions(harnesses.value, providers.value));
 const nativeSelected = computed(() => vendor.provider === "zettcode");
@@ -43,14 +45,23 @@ const harnessPermissions = computed(() => selectedHarness.value?.permissions ?? 
 const noBackends = computed(() => !!settings.data && harnesses.value.length === 0 && providers.value.length === 0);
 const backendUnavailable = computed(() => {
   if (nativeSelected.value) return false;
-  if (selectedHarness.value) return settings.data?.allow_full !== true;
+  if (selectedHarness.value) return settings.data?.allow_full !== true || harnessPermissions.value.length === 0;
   return settings.data?.allow_full !== true || !providers.value.includes(vendor.provider as VendorProvider);
+});
+const unavailableHint = computed(() => {
+  if (settings.data?.allow_full === false) return t("External bots are disabled by --no-full.");
+  if (selectedHarness.value && harnessPermissions.value.length === 0) return t("This harness has no daemon permission modes.");
+  return t("External bot availability could not be confirmed.");
 });
 
 const models = ref<HarnessModel[]>([]);
 const modelsLoading = ref(false);
 const modelsError = ref("");
 const modelsAttempt = ref(0);
+/** Identifies the newest model load, so a late answer from a superseded backend is ignored. */
+let modelsRun = 0;
+
+onBeforeUnmount(() => { modelsRun += 1; });
 
 const harnessModelHint = computed(() => {
   if (modelsLoading.value) return t("Loading models…");
@@ -68,26 +79,26 @@ watch(
     const backendChanged = !previous || previous[0] !== backend;
     const retried = !!previous && previous[3] !== attempt;
     const becameAvailable = !!previous && previous[2] !== unavailable;
+    // A workspace edit only matters to a harness catalog: a vendor probe that is running keeps its result and loading state.
     if (!harness && !backendChanged && !retried && !becameAvailable) return;
+    const run = ++modelsRun;
     models.value = [];
     modelsError.value = "";
     modelsLoading.value = false;
     if (backend === "zettcode" || unavailable) return;
-    let current = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     onCleanup(() => {
-      current = false;
       if (timer !== undefined) clearTimeout(timer);
     });
     if (!harness) {
       modelsLoading.value = true;
       void gateway.vendorModels(backend as VendorProvider)
-        .then((result) => { if (current) models.value = result.models; })
+        .then((result) => { if (run === modelsRun) models.value = result.models; })
         .catch((error: unknown) => {
-          if (current) modelsError.value = error instanceof Error ? error.message : String(error);
+          if (run === modelsRun) modelsError.value = error instanceof Error ? error.message : String(error);
         })
         .finally(() => {
-          if (current) modelsLoading.value = false;
+          if (run === modelsRun) modelsLoading.value = false;
         });
       return;
     }
@@ -97,11 +108,11 @@ watch(
     const load = async (): Promise<void> => {
       try {
         const result = await gateway.harnessModels(harness.id, path);
-        if (current) models.value = result.models;
+        if (run === modelsRun) models.value = result.models;
       } catch (error) {
-        if (current) modelsError.value = error instanceof Error ? error.message : String(error);
+        if (run === modelsRun) modelsError.value = error instanceof Error ? error.message : String(error);
       } finally {
-        if (current) modelsLoading.value = false;
+        if (run === modelsRun) modelsLoading.value = false;
       }
     };
     if (backendChanged || retried || becameAvailable) void load();
@@ -210,7 +221,7 @@ function saveTemplate(): void {
             {{ t("Install the code-agents plugin on the gateway to use vendor bots.") }}
           </p>
           <p v-else-if="externalSelected && backendUnavailable" class="card-hint" role="status">
-            {{ settings.data?.allow_full === false ? t("External bots are disabled by --no-full.") : t("Vendor bot availability could not be confirmed.") }}
+            {{ unavailableHint }}
           </p>
         </div>
         <SpawnTemplates v-if="nativeSelected" />
