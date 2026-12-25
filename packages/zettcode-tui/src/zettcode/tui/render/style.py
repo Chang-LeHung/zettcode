@@ -56,7 +56,7 @@ class Style:
                 return cached
             if len(_STYLE_CACHE) >= _STYLE_CACHE_LIMIT:
                 _STYLE_CACHE.clear()
-        style = super().__new__(cls)
+        style = object.__new__(cls)
         object.__setattr__(style, "foreground", fields[0])
         object.__setattr__(style, "background", fields[1])
         object.__setattr__(style, "bold", fields[2])

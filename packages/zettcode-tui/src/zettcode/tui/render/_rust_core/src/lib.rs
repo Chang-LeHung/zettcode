@@ -805,35 +805,37 @@ impl RustCanvas {
         if source_y < 0 || (source_y as usize) >= src_height {
             return;
         }
+        // Clip in i128 so every `isize` argument matches the Python path: saturating
+        // at `isize::MAX` would overstate `count` and leave the coordinates one off.
         let mut count = match width {
-            Some(width) => width,
-            None => (src_width as isize).saturating_sub(source_x),
+            Some(width) => width as i128,
+            None => src_width as i128 - source_x as i128,
         };
         if count <= 0 {
             return;
         }
-        let mut src_x = source_x;
-        let mut dst_x = x;
+        let mut src_x = source_x as i128;
+        let mut dst_x = x as i128;
         if src_x < 0 {
-            let cut = src_x.saturating_neg().min(count);
-            dst_x = dst_x.saturating_add(cut);
-            src_x = src_x.saturating_add(cut);
+            let cut = (-src_x).min(count);
+            dst_x += cut;
+            src_x += cut;
             count -= cut;
         }
         if dst_x < 0 {
-            let cut = dst_x.saturating_neg().min(count);
-            src_x = src_x.saturating_add(cut);
-            dst_x = dst_x.saturating_add(cut);
+            let cut = (-dst_x).min(count);
+            src_x += cut;
+            dst_x += cut;
             count -= cut;
         }
-        if count <= 0 || dst_x >= dst_width as isize || src_x >= src_width as isize {
+        let dst_limit = dst_width as i128;
+        let src_limit = src_width as i128;
+        if count <= 0 || dst_x >= dst_limit || src_x >= src_limit {
             return;
         }
         let mut dst_u = dst_x as usize;
         let mut src_u = src_x as usize;
-        let mut len = (count as usize)
-            .min(dst_width - dst_u)
-            .min(src_width - src_u);
+        let mut len = count.min(dst_limit - dst_x).min(src_limit - src_x) as usize;
         if len == 0 {
             return;
         }

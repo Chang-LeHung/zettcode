@@ -484,6 +484,13 @@ def test_rust_and_python_canvas_blit_row_match_including_mixed_backends():
         (0, 0, -(2**63), 0, None),
         (-5, 0, 2**63 - 1, 0, 10),
         (0, 0, -(2**63), 0, 2**63 - 1),
+        # Both coordinates near isize::MIN with width None: the uncapped count
+        # exceeds isize::MAX, so clipping must not saturate at it.
+        (-(2**63), 0, -(2**63), 0, None),
+        (-(2**63), 0, -(2**63) + 1, 0, None),
+        (-(2**63), 0, -(2**63) + 5, 0, None),
+        (-(2**63) + 1, 0, -(2**63), 0, None),
+        (-(2**63) + 2, 0, -(2**63), 0, None),
     ]
     destinations = {
         "filled": lambda use_rust: _filled(12, 3, use_rust),
