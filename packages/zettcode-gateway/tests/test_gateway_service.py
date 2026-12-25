@@ -834,6 +834,23 @@ async def test_no_spawn_argument_carries_a_null_character(tmp_path):
     assert backend.spawned == []
 
 
+async def test_no_spawn_argument_carries_an_unpaired_surrogate(tmp_path):
+    gateway, backend = await make(tmp_path, allow_full=True)
+    work = str(tmp_path / "work")
+
+    for form in (
+        {"workspace": work, "harness": "codex", "system_prompt": "Review\ud800changes"},
+        {"workspace": work, "system_prompt": "Review\ud800changes"},
+    ):
+        with pytest.raises(GatewayError) as refused:
+            await gateway.spawn(form)
+        assert (refused.value.status, refused.value.code) == (400, "invalid"), form
+        assert "unpaired surrogate" in str(refused.value)
+    assert backend.spawned == []
+    await gateway.spawn({"workspace": work, "harness": "codex", "name": "emoji", "system_prompt": "Review 😀"})
+    assert backend.spawned[-1]["system_prompt"] == "Review 😀", "a real astral character is not a surrogate"
+
+
 async def test_no_full_refuses_an_external_harness_bot(tmp_path):
     gateway, backend = await make(tmp_path)
 
