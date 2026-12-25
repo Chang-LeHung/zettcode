@@ -150,9 +150,12 @@ def replay(
             case UserMessage():
                 # A message whose ``@`` references expanded carries the text the
                 # reader typed as an attribute; the row restores that, while
-                # ``history`` keeps the text the model was given.
+                # ``history`` keeps the text the model was given. An empty
+                # attribute is a real prompt too (an image-only turn, or a Bot
+                # turn whose task snapshot was attached): it must not fall back
+                # to the model's text, which carries that attached context.
                 original = message.attributes.get("prompt")
-                shown = original if isinstance(original, str) and original else message.text
+                shown = original if isinstance(original, str) else message.text
                 relayed = relay_of(message.attributes, shown)
                 if relayed is not None and not side:
                     transcript.relayed_message(relayed)
