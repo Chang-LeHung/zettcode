@@ -473,6 +473,37 @@ async def test_long_multibyte_text_is_cut_into_lines_the_broker_passes(host):
         assert "".join(piece for piece in pieces if isinstance(piece, str)) == burst
 
 
+def test_escaped_weight_matches_what_a_character_weighs_in_json():
+    from zettcode.broker.external import _escaped_weight
+
+    for char in ("a", '"', "\\", "\b", "\f", "\n", "\r", "\t", "\x00", "\x1f", "\x7f", "汉", "😀", "\ud800"):
+        assert _escaped_weight(char) == len(json.dumps(char)) - 2, repr(char)
+
+
+async def test_long_text_full_of_escapes_is_cut_into_lines_the_broker_passes(host):
+    async with (
+        ExternalSession(A, "Worker", directory=host.directory) as worker,
+        ExternalSession(B, "Watcher", directory=host.directory) as watcher,
+    ):
+        heard: list[dict[str, object]] = []
+        watcher.on_stream(lambda _session_id, event: heard.append(event))
+        watcher.watch(worker.session_id)
+        await eventually(lambda: worker.watched)
+
+        burst = 'line\n\t"\\\x00' * (STREAM_CHUNK // 2)
+        worker.stream("text", text=burst)
+        worker.stream("end")
+        await eventually(lambda: heard and heard[-1]["t"] == "end")
+
+        lines = heard[:-1]
+        assert lines and all(event["t"] == "text" for event in lines)
+        pieces = [event["text"] for event in lines]
+        assert all(isinstance(piece, str) and piece for piece in pieces)
+        assert all(len(piece) <= STREAM_CHUNK for piece in pieces)
+        assert all(len(json.dumps(event)) <= MAX_STREAM for event in lines)
+        assert "".join(piece for piece in pieces if isinstance(piece, str)) == burst
+
+
 async def test_a_pending_piece_is_dropped_when_the_last_watcher_leaves(host, monkeypatch):
     from zettcode.broker import external as broker_external
 

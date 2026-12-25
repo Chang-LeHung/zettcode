@@ -653,8 +653,8 @@ class ExternalDaemon:
 
     async def turn(self, conversation: Conversation, message: Incoming) -> tuple[TurnEnd, bool]:
         # A live view of the turn for whoever watches this session: ``begin`` when it starts, and exactly one
-        # ``end`` in the finally, after the journal's own end event is committed on success or on any failure, so a
-        # watcher that refreshes on ``end`` reads the finished conversation and a torn turn never stays open.
+        # ``end`` in the finally, after the journal's own end event on success and after its last write on a
+        # failure, so a watcher that refreshes on ``end`` reads what was stored and a torn turn never stays open.
         # ``stream`` itself is a no-op when nobody watches, the connection is gone or the session is closed.
         self.broker.stream("begin")
         try:
