@@ -62,7 +62,9 @@ def _one_line(text: str) -> str:
 
 
 def _decision(receipt: ApprovalReceipt) -> str:
-    return "Allowed once" if receipt.allowed else "Denied"
+    if not receipt.allowed:
+        return "Denied"
+    return "Full access" if receipt.full_access else "Allowed once"
 
 
 def _choice_row(item: Choice, source_text: str) -> ListItem:
@@ -427,7 +429,13 @@ class OperatorInboxMixin(ShellState):
             if accepted and item.approval and type(answer) is int and answer in (0, 1, 2):
                 # Only this answering connection receives the correlated acceptance. A choice_close by
                 # itself could be a withdrawal, disconnect, or someone else's answer.
-                receipt = ApprovalReceipt(item.session_id, item.id, datetime.now(timezone.utc), answer in (1, 2))
+                receipt = ApprovalReceipt(
+                    item.session_id,
+                    item.id,
+                    datetime.now(timezone.utc),
+                    answer in (1, 2),
+                    full_access=answer == 2,
+                )
                 write = asyncio.create_task(self._save_approval_receipt(receipt))
                 self._receipt_writes.add(write)
                 write.add_done_callback(self._receipt_writes.discard)
