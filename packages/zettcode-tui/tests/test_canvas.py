@@ -458,6 +458,13 @@ def test_rust_raw_cell_writes_keep_the_wide_cell_invariant():
     assert cells[0].style.background is None, "the leader is untouched"
     _assert_wide_invariant(canvas)
 
+    # A raw continuation write carrying a wide glyph, with no wide leader covering the
+    # column, cannot leave that glyph behind as a leader with no continuation cells.
+    canvas._rust.set_cell_raw(4, 0, "中", _style_id(Style(foreground="#ff0000")), True)
+    cells = canvas.row_cells(0)
+    assert not cells[4].continuation and cells[4].character == ""
+    _assert_wide_invariant(canvas)
+
 
 @pytest.mark.skipif(not RUST_CORE_AVAILABLE, reason="Rust _tui_core extension is not compiled")
 def test_python_and_rust_canvases_agree_on_wide_glyph_overwrites():
