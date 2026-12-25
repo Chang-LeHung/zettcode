@@ -306,11 +306,13 @@ async def test_a_context_request_for_a_session_with_no_slot_uses_the_stored_fast
     fast.sessions.open = open_session  # type: ignore[method-assign]
     async with serve_runner(fast) as (http, runner):
         response = await http.get("/sessions/current/context", params={"session_id": "session-2"})
+        padded = await http.get("/sessions/current/context", params={"session_id": "  session-2  "})
         current = (await http.get("/sessions/current")).json()
         slots = [slot.session_id for slot in runner.slots]
 
     assert response.status_code == 200
-    assert calls == ["session-2"]
+    assert padded.status_code == 200 and padded.json() == response.json()
+    assert calls == ["session-2", "session-2"], "the server trims the id before asking the store"
     assert opened == [], "the stored fast path opens nothing"
     assert current["id"] == "session-1", "the current conversation is untouched"
     assert slots == ["session-1"], "no aside slot was created"
@@ -336,9 +338,12 @@ async def test_a_context_request_for_a_session_with_a_slot_reports_its_live_requ
 
     fake = FakeClient()
     live = ContextReport(window=321, used=12, measured_by="live", shares=(ContextShare("Live", 12, 1),))
+    stored = ContextReport(window=999, used=99, measured_by="stored", shares=(ContextShare("Stored", 99, 1),))
+    calls: list[str] = []
 
     async def context_of(session_id: str):
-        raise AssertionError("a session with an open slot must report its live request, not the stored file")
+        calls.append(session_id)
+        return stored
 
     fake.sessions.context_of = context_of  # type: ignore[attr-defined]
     async with serve(fake) as http:
@@ -346,9 +351,12 @@ async def test_a_context_request_for_a_session_with_a_slot_reports_its_live_requ
         assert opened.status_code == 200
         fake.session.report = live
         response = await http.get("/sessions/current/context", params={"session_id": "session-2"})
+        padded = await http.get("/sessions/current/context", params={"session_id": "  session-2  "})
 
+    assert calls == [], "a session with an open slot reports its live request, never the stored file"
     assert response.status_code == 200 and response.json()["window"] == 321
     assert response.json()["used"] == 12 and response.json()["measured_by"] == "live"
+    assert padded.status_code == 200 and padded.json() == response.json()
 
 
 async def test_a_context_request_falls_back_to_the_full_open_when_the_stored_read_is_none_or_fails():

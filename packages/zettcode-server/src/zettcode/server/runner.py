@@ -710,23 +710,25 @@ class Runner:
         session is never answered from a stored file that may lag behind it. One with no slot is measured through
         the SDK's stored fast path, which opens nothing, takes no lock and leaves the current slot alone; when that
         read is not certain, or the id names no stored conversation, the old slot path opens it and reports live.
+        The id is trimmed before it is matched, as the SDK's ``open`` and stored read trim it.
         """
+        target = session_id.strip() if isinstance(session_id, str) else None
         if (
-            session_id is not None
-            and isinstance(session_id, str)
-            and session_id.strip()
-            and self._slot_for(session_id) is None
+            target
+            and not self._closing
+            and self._slot_for(target) is None
             and (client := self.maybe_client) is not None
         ):
             context_of = getattr(getattr(client, "sessions", None), "context_of", None)
             if callable(context_of):
                 try:
-                    stored = await context_of(session_id)
+                    stored = await context_of(target)
                 except Exception:  # noqa: BLE001 - any failure is answered by opening the slot below
                     stored = None
-                if stored is not None:
+                # A slot opened while the file was read reports live; closing falls through to the old refusal.
+                if stored is not None and not self._closing and self._slot_for(target) is None:
                     return context_out(stored)
-        async with self.session_slot(session_id) as slot:
+        async with self.session_slot(target) as slot:
             report = await slot.client.session.context()
             return None if report is None else context_out(report)
 
