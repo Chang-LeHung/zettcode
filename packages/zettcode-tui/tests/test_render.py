@@ -348,9 +348,20 @@ def test_style_instances_are_interned_replaceable_copyable_and_bounded(monkeypat
 
     first = Style(foreground="#123456", bold=True)
     assert Style(foreground="#123456", bold=True) is first
+    assert Style("#123456", None, True) is first, "positional construction still matches keyword construction"
     assert replace(first, bold=False) is Style(foreground="#123456", bold=False)
     assert copy(first) is first
     assert hash(first) == hash(Style(foreground="#123456", bold=True))
+
+    class Tinted(Style):
+        pass
+
+    assert type(Style(foreground="#a1b2c3")) is Style
+    tinted = Tinted(foreground="#a1b2c3")
+    assert type(tinted) is Tinted, "a subclass never receives a cached base instance"
+    assert type(Style(foreground="#a1b2c3")) is Style, "and a subclass never poisons the base cache"
+    assert Tinted(foreground="#a1b2c3") is not tinted
+    assert tinted == Style(foreground="#a1b2c3") and hash(tinted) == hash(Style(foreground="#a1b2c3"))
 
     monkeypatch.setattr(style_module, "_STYLE_CACHE_LIMIT", 2)
     style_module._STYLE_CACHE.clear()
@@ -373,6 +384,13 @@ def test_span_and_text_line_widths_are_cached_on_the_immutable_value():
     assert line.width == 5
     assert line._width == 5
     assert line == TextLine((Span("汉a", Style(bold=True)), Span("bc")))
+    assert hash(line) == hash(TextLine((Span("汉a", Style(bold=True)), Span("bc"))))
+    assert Span("汉a", Style(bold=True))._width is None, "equality and hashing never depend on the cached width"
+
+    changed = replace(span, text="ab")
+    assert changed._width is None and changed.width == 2
+    widened = replace(line, spans=(Span("汉a"), Span("bcd")))
+    assert widened._width is None and widened.width == 6
 
 
 def test_left_aligned_non_wrapping_layout_takes_the_fast_path_without_changing_rows():
@@ -381,10 +399,10 @@ def test_left_aligned_non_wrapping_layout_takes_the_fast_path_without_changing_r
         TextLine((Span("汉字", Style(foreground="#ff0000")),)),
         TextLine(),
     )
-    for width in (1, 2, 3, 5, 10):
+    for width in (-1, 0, 1, 2, 3, 5, 10):
         rows = layout_rich_lines(lines, width, wrap=False)
-        assert rows == tuple(TextLine(truncate_spans(line.spans, width)) for line in lines)
-        assert all(display_width(row.text) <= width for row in rows)
+        assert rows == (() if width <= 0 else tuple(TextLine(truncate_spans(line.spans, width)) for line in lines))
+        assert all(display_width(row.text) <= max(0, width) for row in rows)
     assert layout_rich_lines((TextLine((Span("ab", Style()),)),), 6, wrap=False, align="right")[0].text == "    ab"
     with pytest.raises(ValueError, match="Unknown alignment"):
         layout_rich_lines(lines, 6, wrap=False, align="middle")  # type: ignore[arg-type]
@@ -406,7 +424,7 @@ def test_counting_wrapped_rows_for_non_ascii_matches_wrapping_all_rows():
         "\u0301\u0301中",
     )
     for text in samples:
-        for width in (1, 2, 3, 4, 5, 8):
+        for width in (-2, 0, 1, 2, 3, 4, 5, 8):
             assert count_wrapped_rows(text, width) == len(wrap_columns(text, width)), (width, repr(text))
 
 

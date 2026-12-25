@@ -581,16 +581,21 @@ class ToolPresenter(Presenter[T]):
         """
         if not running:
             return self._compute_body_lines(entry, width, theme, muted, compact, running)
-        key = (
-            type(self),
-            entry.id,
-            width,
-            theme,
-            muted,
-            compact,
-            tuple(getattr(entry, name) for name in _body_key_fields(type(entry))),
-        )
-        cached = _RUNNING_BODY_CACHE.get(key)
+        try:
+            key = (
+                type(self),
+                type(entry),
+                entry.id,
+                width,
+                theme,
+                muted,
+                compact,
+                tuple(getattr(entry, name) for name in _body_key_fields(type(entry))),
+            )
+            cached = _RUNNING_BODY_CACHE.get(key)
+        except TypeError:
+            # An entry a plugin defined may carry an unhashable field: draw it fresh.
+            return self._compute_body_lines(entry, width, theme, muted, compact, running)
         if cached is not None:
             return cached
         body = self._compute_body_lines(entry, width, theme, muted, compact, running)

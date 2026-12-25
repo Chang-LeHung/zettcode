@@ -795,45 +795,87 @@ impl RustCanvas {
         source_y: isize,
         width: Option<isize>,
     ) {
-        if y < 0 || (y as usize) >= self.height {
+        let dst_width = self.width;
+        let dst_height = self.height;
+        let src_width = source.width;
+        let src_height = source.height;
+        if y < 0 || (y as usize) >= dst_height {
             return;
         }
-        if source_y < 0 || (source_y as usize) >= source.height {
+        if source_y < 0 || (source_y as usize) >= src_height {
             return;
         }
-        let mut count = width.unwrap_or((source.width as isize) - source_x);
+        let mut count = match width {
+            Some(width) => width,
+            None => (src_width as isize).saturating_sub(source_x),
+        };
         if count <= 0 {
             return;
         }
         let mut src_x = source_x;
         let mut dst_x = x;
         if src_x < 0 {
-            let cut = (-src_x).min(count);
-            dst_x += cut;
-            src_x += cut;
+            let cut = src_x.saturating_neg().min(count);
+            dst_x = dst_x.saturating_add(cut);
+            src_x = src_x.saturating_add(cut);
             count -= cut;
         }
         if dst_x < 0 {
-            let cut = (-dst_x).min(count);
-            src_x += cut;
-            dst_x += cut;
+            let cut = dst_x.saturating_neg().min(count);
+            src_x = src_x.saturating_add(cut);
+            dst_x = dst_x.saturating_add(cut);
             count -= cut;
         }
-        if count <= 0 || dst_x >= self.width as isize || src_x >= source.width as isize {
+        if count <= 0 || dst_x >= dst_width as isize || src_x >= src_width as isize {
             return;
         }
-        let dst_u = dst_x as usize;
-        let src_u = src_x as usize;
-        let len = (count as usize)
-            .min(self.width - dst_u)
-            .min(source.width - src_u);
+        let mut dst_u = dst_x as usize;
+        let mut src_u = src_x as usize;
+        let mut len = (count as usize)
+            .min(dst_width - dst_u)
+            .min(src_width - src_u);
         if len == 0 {
             return;
         }
-        let dst_start = (y as usize) * self.width + dst_u;
-        let src_start = (source_y as usize) * source.width + src_u;
-        self.cells[dst_start..dst_start + len]
-            .copy_from_slice(&source.cells[src_start..src_start + len]);
+        let src_row_start = (source_y as usize) * src_width;
+        let dst_row_start = (y as usize) * dst_width;
+
+        // A span that starts inside a wide glyph drops the glyph's trailing continuation cells.
+        let mut lead = 0usize;
+        while lead < len && cell_is_cont(source.cells[src_row_start + src_u + lead]) {
+            lead += 1;
+        }
+        if lead > 0 {
+            if lead >= len {
+                return;
+            }
+            src_u += lead;
+            dst_u += lead;
+            len -= lead;
+        }
+        // A span that stops inside a wide glyph drops its leader as well.
+        let src_end = src_u + len;
+        if src_end < src_width && cell_is_cont(source.cells[src_row_start + src_end]) {
+            let mut end = src_end;
+            while end > src_u && cell_is_cont(source.cells[src_row_start + end - 1]) {
+                end -= 1;
+            }
+            len = end - src_u - 1;
+            if len == 0 {
+                return;
+            }
+        }
+        let dst_end = dst_u + len;
+        // Clear existing wide glyphs that the copy would cut in half at either edge.
+        if cell_is_cont(self.cells[dst_row_start + dst_u]) {
+            self.clear_glyph_at(dst_row_start, dst_u);
+        }
+        if dst_end < dst_width && cell_is_cont(self.cells[dst_row_start + dst_end]) {
+            self.clear_glyph_at(dst_row_start, dst_end);
+        }
+        let dst_start = dst_row_start + dst_u;
+        let src_start = src_row_start + src_u;
+        self.cells[dst_start..dst_start + len].copy_from_slice(&source.cells[src_start..src_start + len]);
     }
 
     #[pyo3(signature = (x, y, width, height, style_id, character=" "))]

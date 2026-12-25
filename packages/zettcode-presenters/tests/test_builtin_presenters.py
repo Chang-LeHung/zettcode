@@ -241,6 +241,112 @@ def test_running_body_cache_is_bounded():
         _RUNNING_BODY_CACHE.clear()
 
 
+def test_running_body_cache_keys_every_non_timing_entry_field():
+    from zettcode.plugin_api.entries import ToolEntry
+    from zettcode.presenters.presenters import _RUNNING_BODY_CACHE, ToolPresenter
+
+    class CountingToolPresenter(ToolPresenter):
+        calls = 0
+
+        def body_lines(self, entry, width, theme, muted):
+            type(self).calls += 1
+            return super().body_lines(entry, width, theme, muted)
+
+    _RUNNING_BODY_CACHE.clear()
+    try:
+        presenter = CountingToolPresenter()
+        entry = ToolEntry(id=777001, call_id="c", tool="t", title="Ran t", text="one\n")
+        presenter.lines(entry, 40, DARK, 0)
+        assert CountingToolPresenter.calls == 1
+
+        entry.started_at = 10.0
+        entry.duration = 99.0
+        entry.block = object()
+        entry.block_key = ("x",)
+        presenter.lines(entry, 40, DARK, 0)
+        assert CountingToolPresenter.calls == 1, "the clock and the block cache slots do not change the body"
+
+        for change in (
+            lambda: setattr(entry, "text", "two\nthree\n"),
+            lambda: setattr(entry, "expanded", True),
+            lambda: setattr(entry, "tool", "other"),
+            lambda: setattr(entry, "external_arguments", "{}"),
+        ):
+            before = CountingToolPresenter.calls
+            change()
+            presenter.lines(entry, 40, DARK, 0)
+            assert CountingToolPresenter.calls == before + 1
+
+        before = CountingToolPresenter.calls
+        presenter.lines(entry, 41, DARK, 0)
+        assert CountingToolPresenter.calls == before + 1, "width is part of the key"
+        presenter.lines(entry, 41, LIGHT, 0)
+        assert CountingToolPresenter.calls == before + 2, "theme is part of the key"
+    finally:
+        _RUNNING_BODY_CACHE.clear()
+
+
+def test_running_body_cache_draws_fresh_for_an_unhashable_plugin_field():
+    from dataclasses import dataclass, field
+
+    from zettcode.plugin_api.entries import ToolEntry
+    from zettcode.presenters.presenters import _RUNNING_BODY_CACHE, ToolPresenter
+
+    @dataclass(slots=True, kw_only=True)
+    class TaggedEntry(ToolEntry):
+        tags: dict[str, str] = field(default_factory=dict)
+
+    _RUNNING_BODY_CACHE.clear()
+    try:
+        entry = TaggedEntry(id=777002, call_id="c", tool="t", title="Ran t", text="x", tags={"a": "b"})
+        assert ToolPresenter().lines(entry, 40, DARK, 0)
+        assert _RUNNING_BODY_CACHE == {}, "a row whose fields cannot be hashed is still drawn, just not cached"
+    finally:
+        _RUNNING_BODY_CACHE.clear()
+
+
+def test_shell_rows_rebuilds_the_header_when_home_changes(tmp_path, monkeypatch):
+    from zettcode.presenters import labels
+    from zettcode.presenters.rows import ShellRows
+
+    home_a = tmp_path / "home-a"
+    home_b = tmp_path / "home-b"
+    current = [home_a]
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: current[0]))
+
+    def compact(path, *, limit=38):
+        return f"{current[0].name}:{path.name}"
+
+    monkeypatch.setattr(labels, "compact_path", compact)
+    base = _shell_context()
+    context = replace(base, session=replace(base.session, workspace=home_a / "project"))
+    rows = ShellRows()
+
+    first = rows.render_header_left(context)
+    assert "home-a:project" in first.text()
+    current[0] = home_b
+    second = rows.render_header_left(context)
+    assert second is not first
+    assert "home-b:project" in second.text()
+
+
+def test_shell_rows_rebuilds_the_status_shortcut_when_the_modifier_changes(monkeypatch):
+    from zettcode.presenters import labels
+    from zettcode.presenters.rows import ShellRows
+
+    rows = ShellRows()
+    context = _shell_context()
+    monkeypatch.setattr(labels, "OPTION", "Alt")
+    alt = rows.render_status_right(context)
+    assert rows.render_status_right(context) is alt
+    assert "Alt+↑/↓ jump to message" in alt.text()
+
+    monkeypatch.setattr(labels, "OPTION", "Option")
+    option = rows.render_status_right(context)
+    assert option is not alt
+    assert "Option+↑/↓ jump to message" in option.text()
+
+
 def test_output_lines_keeps_the_preview_and_expanded_row_limits():
     from zettcode.plugin_api.entries import EntryStatus, ToolEntry
     from zettcode.presenters.presenters import ToolPresenter

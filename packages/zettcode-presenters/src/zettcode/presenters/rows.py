@@ -6,6 +6,8 @@ the program loads them ahead of a reader's plugins, so a plugin can replace a ro
 
 from __future__ import annotations
 
+from pathlib import Path
+
 from zettcode.plugin_api import PluginContext
 from zettcode.plugin_api.plugin import TuiPlugin
 from zettcode.plugin_api.state import ShellContext, TurnBuilder
@@ -22,16 +24,18 @@ from zettcode.presenters.text import (
 )
 from zettcode.tui import ARROW_DOWN, ARROW_UP, OPTION, STATUS
 
-#: Last header-left row and the session state it was built from. The header is
-#: painted every frame; unchanged state reuses the same immutable Row instead of
-#: rebuilding labels and compacting the workspace path again.
+#: Last header-left row and the session state it was built from, including the
+#: home directory the workspace path collapses against. The header is painted
+#: every frame; unchanged state reuses the same Row instead of rebuilding labels
+#: and compacting the workspace path again.
 _header_left_cache: tuple[tuple[object, ...], Row] | None = None
 
 #: Last header-right row keyed by the model name and effort it shows.
 _header_right_cache: tuple[tuple[object, ...], Row] | None = None
 
-#: The status-right row is constant (the initial shortcut slot), so build it once.
-_status_right_cache: Row | None = None
+#: The status-right row and the platform modifier its shortcut text was built
+#: with, so a patched shortcut label still repaints.
+_status_right_cache: tuple[str, Row] | None = None
 
 
 class ShellRows(TuiPlugin):
@@ -59,7 +63,15 @@ class ShellRows(TuiPlugin):
         """Label the app, the session (its title and the name others reach it by), and the workspace."""
         global _header_left_cache
         session = context.session
-        key = (session.workspace, session.name, session.handle, session.harness)
+        key = (
+            session.workspace,
+            session.name,
+            session.handle,
+            session.harness,
+            labels.HEADER,
+            labels.SEPARATOR,
+            str(Path.home()),
+        )
         cached = _header_left_cache
         if cached is not None and cached[0] == key:
             return cached[1]
@@ -126,10 +138,12 @@ class ShellRows(TuiPlugin):
     def render_status_right(self, context: ShellContext) -> Row:
         """Provide the keys slot and its initial shortcut."""
         global _status_right_cache
-        row = _status_right_cache
-        if row is None:
-            row = labels.status_right()
-            _status_right_cache = row
+        option = labels.OPTION
+        cached = _status_right_cache
+        if cached is not None and cached[0] == option:
+            return cached[1]
+        row = labels.status_right()
+        _status_right_cache = (option, row)
         return row
 
 
