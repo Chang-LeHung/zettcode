@@ -79,7 +79,18 @@ def test_a_bad_timeout_is_refused_when_the_bot_starts(monkeypatch, tmp_path):
         provider.create_bot("owned", "Gemini", spec)
 
     monkeypatch.delenv("ZETTCODE_CODE_AGENTS_TIMEOUT")
-    assert gemini._timeout() > 0
+    assert gemini._timeout() == 900.0
+
+
+def test_the_timeout_is_read_from_the_environment_when_the_bot_starts(monkeypatch, tmp_path):
+    spec = BotSpec(tmp_path, "read")
+    provider = gemini.GeminiProvider()
+    default = provider.create_bot("default", "Gemini", spec)
+    assert isinstance(default, gemini.GeminiSession) and default._timeout == 900.0
+
+    monkeypatch.setenv("ZETTCODE_CODE_AGENTS_TIMEOUT", "2.5")
+    configured = provider.create_bot("configured", "Gemini", spec)
+    assert isinstance(configured, gemini.GeminiSession) and configured._timeout == 2.5
 
 
 @pytest.mark.parametrize("overrides", [{"model": " "}, {"model": 42}, {"system_prompt": ""}])
@@ -156,6 +167,18 @@ async def test_uses_the_official_sdk_without_tools_and_with_model_and_instructio
     assert options["config"].automatic_function_calling.disable is True
     factory.return_value.aio.__aexit__.assert_awaited_once()
     factory.return_value.__exit__.assert_called_once()
+
+
+async def test_create_for_the_legacy_roster_uses_the_default_model_and_no_instructions(sdk_client):
+    _, generate = sdk_client
+    bot = gemini.GeminiProvider().create("legacy", "Gemini")
+    assert isinstance(bot, gemini.GeminiSession)
+
+    assert await bot._answer(PROMPT) == "answer"
+    options = generate.await_args.kwargs
+    assert options["model"] == gemini.DEFAULT_MODEL
+    assert options["config"].system_instruction is None
+    assert options["config"].tools is None
 
 
 async def test_history_is_chat_local_lru_bounded_and_does_not_survive_close(tmp_path, monkeypatch, sdk_client):
