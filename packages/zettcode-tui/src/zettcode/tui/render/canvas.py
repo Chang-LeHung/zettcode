@@ -10,7 +10,7 @@ from typing import Any
 from wcwidth import wcwidth
 
 from .style import BLANK_CELL, DEFAULT_STYLE, Cell, Span, Style
-from .text import cell_glyph
+from .text import cell_glyph, display_width
 
 
 def _load_rust_core() -> Any | None:
@@ -116,6 +116,50 @@ def _inverted_style(style: Style) -> Style:
     return inverted
 
 
+def _blank_style(style: Style) -> Style:
+    """Return the style a cell takes when a wide glyph is cleared out from under it.
+
+    Only the background survives: a blank cell must stay a blank cell, so a
+    foreground, ``reverse`` from a selection or any other attribute of the glyph
+    that used to be there is dropped, while the page fill or panel band under it
+    stays whole.
+    """
+    background = style.background
+    if background is None:
+        return DEFAULT_STYLE
+    return _with_background(DEFAULT_STYLE, background)
+
+
+def _fill_width(character: str) -> int:
+    """Return the columns a fill glyph occupies, never less than one cell."""
+    width = display_width(character)
+    return width if width > 1 else 1
+
+
+def _glyph_span(row: list[Cell], column: int) -> tuple[int, int] | None:
+    """Return the inclusive ``(lead, end)`` of the wide glyph touching ``column``.
+
+    ``None`` when the cell is an ordinary one-column cell. A continuation cell
+    walks left to the cell that leads it; a leader with continuation cells to its
+    right ends at the last of them. A stray run of continuation cells with no
+    leader in front of it (which no Canvas write leaves) is still reported so a
+    caller can clear it.
+    """
+    length = len(row)
+    if row[column].continuation:
+        lead = column
+        while lead > 0 and row[lead].continuation:
+            lead -= 1
+    elif column + 1 < length and row[column + 1].continuation:
+        lead = column
+    else:
+        return None
+    end = column
+    while end + 1 < length and row[end + 1].continuation:
+        end += 1
+    return lead, end
+
+
 class Canvas:
     """Clipped two-dimensional cell buffer."""
 
@@ -167,6 +211,10 @@ class Canvas:
         foreground-only span cannot punch a hole through the page fill or the
         panel band it is drawn on top of. ``Canvas.fill`` writes cells verbatim
         and stays the way to clear a region on purpose.
+
+        A wide glyph owns its leading cell plus one continuation cell per extra
+        column; overwriting any cell of one clears the rest of it to blank
+        spaces, so the row never keeps a torn half of a glyph.
         """
         if self._rust is not None:
             self._cells = None
@@ -183,10 +231,27 @@ class Canvas:
         if x < 0 or x + width > self.width:
             return width
         style = self._keep_background(x, y, style)
-        self._cells[y][x] = _shared_cell(glyph, style)
+        row = self._cells[y]
+        self._clear_overlapping_glyphs(row, x, width)
+        row[x] = _shared_cell(glyph, style)
         for offset in range(1, width):
-            self._cells[y][x + offset] = Cell("", style, continuation=True)
+            row[x + offset] = Cell("", style, continuation=True)
         return width
+
+    def _clear_glyph_at(self, row: list[Cell], column: int) -> None:
+        """Blank the whole wide glyph touching ``column``, including the half outside a rectangle."""
+        span = _glyph_span(row, column)
+        if span is None:
+            return
+        lead, end = span
+        for col in range(lead, end + 1):
+            row[col] = _shared_cell(" ", _blank_style(row[col].style))
+
+    def _clear_overlapping_glyphs(self, row: list[Cell], x: int, width: int) -> None:
+        """Blank every wide glyph whose leading or continuation cell overlaps ``[x, x + width)``."""
+        for column in range(x, x + width):
+            if _glyph_span(row, column) is not None:
+                self._clear_glyph_at(row, column)
 
     def _keep_background(self, x: int, y: int, style: Style) -> Style:
         """Return ``style`` with the cell's existing background when it names none."""
@@ -232,6 +297,13 @@ class Canvas:
         if 0 <= y < self.height and x >= 0 and text.isascii() and text.isprintable():
             chunk = text[:limit]
             row = self._cells[y]
+            size = len(chunk)
+            # Every cell of the chunk is rewritten as a one-column cell, so only a
+            # wide glyph cut by either edge of the chunk can be left half-written.
+            if row[x].continuation:
+                self._clear_glyph_at(row, x)
+            if x + size < self.width and row[x + size].continuation:
+                self._clear_glyph_at(row, x + size)
             if style.background is not None:
                 for offset, ch in enumerate(chunk):
                     row[x + offset] = _shared_cell(ch, style)
@@ -305,7 +377,10 @@ class Canvas:
             width: Cells to fill horizontally.
             height: Rows to fill vertically.
             style: Style applied to every cell written.
-            character: Glyph written into each cell; wide glyphs are not widened.
+            character: Glyph written into each cell. A wide glyph is placed whole,
+                with its continuation cells, tiling the row from the rectangle's
+                left edge; a trailing column too narrow for it becomes a blank
+                cell of ``style``.
         """
         if self._rust is not None:
             self._cells = None
@@ -319,10 +394,28 @@ class Canvas:
         count = x1 - x0
         if y0 >= y1 or count <= 0:
             return
+        glyph_width = _fill_width(character)
         cell = _shared_cell(character, style)
-        fill_slice = [cell] * count
-        for row in range(y0, y1):
-            self._cells[row][x0:x1] = fill_slice
+        blank = _shared_cell(" ", style)
+        for row_index in range(y0, y1):
+            row = self._cells[row_index]
+            # A wide glyph cut by either edge of the rectangle is cleared whole,
+            # including the half that lies outside the rectangle.
+            if row[x0].continuation:
+                self._clear_glyph_at(row, x0)
+            if x1 < self.width and row[x1].continuation:
+                self._clear_glyph_at(row, x1)
+            if glyph_width <= 1:
+                row[x0:x1] = [cell] * count
+                continue
+            column = x0
+            while column + glyph_width <= x1:
+                row[column] = cell
+                for offset in range(1, glyph_width):
+                    row[column + offset] = Cell("", style, continuation=True)
+                column += glyph_width
+            if column < x1:
+                row[column:x1] = [blank] * (x1 - column)
 
     def invert_range(self, x: int, y: int, width: int) -> None:
         """Toggle ``reverse`` across one clipped column range, skipping continuations."""
