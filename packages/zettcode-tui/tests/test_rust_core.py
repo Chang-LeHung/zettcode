@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+import sys
 from dataclasses import replace
 from io import StringIO
 
@@ -529,3 +530,18 @@ def test_rust_and_python_canvas_blit_row_match_including_mixed_backends():
             assert mixed_src.cells == py_dst.cells
             _assert_wide_glyphs_intact(mixed_src)
             _assert_wide_glyphs_intact(py_dst)
+
+
+@pytest.mark.skipif(not RUST_CORE_AVAILABLE, reason="Rust _tui_core extension is not compiled")
+def test_canvas_blit_row_clips_rows_beyond_isize_instead_of_overflowing():
+    # A zero-width Rust canvas can still own a height no isize holds; such a row is a valid
+    # index of it and must clip to nothing on the Python path rather than raise OverflowError.
+    tall = Canvas(0, sys.maxsize + 2, _use_rust=True)
+    source = Canvas(2, 1, _use_rust=True)
+    tall.blit_row(source, 0, sys.maxsize + 1)
+    tall.blit_row(source, 0, sys.maxsize)
+
+    destination = Canvas(2, 1, _use_rust=True)
+    destination.blit_row(tall, 0, 0, 0, sys.maxsize + 1)
+    destination.blit_row(tall, 0, 0, 0, sys.maxsize)
+    assert destination.cells == Canvas(2, 1, _use_rust=False).cells

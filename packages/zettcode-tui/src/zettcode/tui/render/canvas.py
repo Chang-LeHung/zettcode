@@ -411,7 +411,9 @@ class Canvas:
             and source is not self
             and source._rust is not None
             and _ISIZE_MIN <= x <= _ISIZE_MAX
+            and _ISIZE_MIN <= y <= _ISIZE_MAX
             and _ISIZE_MIN <= source_x <= _ISIZE_MAX
+            and _ISIZE_MIN <= source_y <= _ISIZE_MAX
             and (width is None or _ISIZE_MIN <= width <= _ISIZE_MAX)
         ):
             self._cells = None
