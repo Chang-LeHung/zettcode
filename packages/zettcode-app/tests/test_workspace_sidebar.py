@@ -2342,7 +2342,11 @@ async def test_secondary_compact_shows_compaction_row_queues_when_busy_and_lock_
 async def test_sync_secondary_lock_state_probe_closed_keeps_snapshot_metadata_and_checks_local_lock(
     tmp_path: Path, monkeypatch
 ):
-    """An open=False probe updates only the lock (via the local lock file) and keeps loaded snapshot metadata."""
+    """An open=False probe leaves the lock to the local lock file and keeps loaded snapshot metadata.
+
+    The probe answers the opposite of the local lock in both calls, so only rechecking the local file can produce
+    the asserted lock state.
+    """
     from zettcode.engine.storage import LOCK_FILE
     from zettcode.engine.storage.store import SessionStore
     from zettcode.filelock import SingletonLock
@@ -2362,7 +2366,7 @@ async def test_sync_secondary_lock_state_probe_closed_keeps_snapshot_metadata_an
 
         async def session_state(self, session_id: str) -> dict[str, object]:
             self.state_calls.append(session_id)
-            return {"id": session_id, "open": False, "locked": lock.held}
+            return {"id": session_id, "open": False, "locked": not lock.held}
 
         async def current_session(self, session_id: str | None = None) -> dict[str, object]:
             raise AssertionError("a closed state probe must not fall back to current_session")

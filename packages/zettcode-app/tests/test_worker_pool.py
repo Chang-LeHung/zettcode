@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -265,9 +266,9 @@ async def test_workspace_worker_pool_warm_deduplicates_and_closes_cleanly(tmp_pa
 
 @pytest.mark.parametrize("prewarm_fails", [False, True])
 async def test_workspace_worker_pool_warm_requests_settings_once_and_ignores_failure(
-    tmp_path: Path, prewarm_fails: bool
+    tmp_path: Path, prewarm_fails: bool, caplog
 ):
-    """Warm sends one authorized GET /settings and still returns the worker when prewarming fails."""
+    """Warm sends one authorized GET /settings and still returns the worker when the server answers 409."""
     calls: list[tuple[str, str, float | None]] = []
 
     class _Worker:
@@ -276,7 +277,7 @@ async def test_workspace_worker_pool_warm_requests_settings_once_and_ignores_fai
         async def request(self, method: str, path: str, body: object = None, *, timeout: float | None = 60.0):
             calls.append((method, path, timeout))
             if prewarm_fails:
-                raise RuntimeError("no model configured")
+                raise StdioServerError("No model is configured yet", status=409, code="no_model")
             return StdioReply(status=200, body={})
 
     worker = _Worker()
@@ -287,11 +288,13 @@ async def test_workspace_worker_pool_warm_requests_settings_once_and_ignores_fai
 
     pool = _Pool(transport_factory=lambda _ws, _cfg: _FakeStdioTransport(lambda *_: []))
     repo = tmp_path / "repo"
-    task = pool.warm(repo)
-    assert isinstance(task, asyncio.Task)
-    assert pool.warm(repo) is task, "one warming task is kept per workspace"
-    assert await task is worker
+    with caplog.at_level(logging.DEBUG, logger="zettcode.terminal.workers"):
+        task = pool.warm(repo)
+        assert isinstance(task, asyncio.Task)
+        assert pool.warm(repo) is task, "one warming task is kept per workspace"
+        assert await task is worker
     assert calls == [("GET", "/settings", 30.0)]
+    assert ("worker_pool.prewarm_failed" in caplog.text) is prewarm_fails
     await pool.close_all()
 
 
