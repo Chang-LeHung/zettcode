@@ -6,6 +6,7 @@ import asyncio
 import json
 from contextlib import asynccontextmanager
 from functools import wraps
+from pathlib import Path
 from typing import cast
 
 import pytest
@@ -230,7 +231,7 @@ def test_launch_disables_agy_auto_update_and_drops_parent_secrets(monkeypatch):
     monkeypatch.setenv("AGY_CLI_DISABLE_AUTO_UPDATE", "false")
     monkeypatch.setenv("SECRET_PARENT_TOKEN", "must-not-leak")
     binary, env = lifecycle._launch()
-    assert binary == "/opt/agy"
+    assert binary == str(Path("/opt/agy").absolute())
     assert env["AGY_CLI_DISABLE_AUTO_UPDATE"] == "true"
     assert env["HOME"] and "PATH" in env
     assert "SECRET_PARENT_TOKEN" not in env
