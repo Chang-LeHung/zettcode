@@ -120,8 +120,8 @@ def test_scan_ledger_differential_table(tmp_path: Path):
     timestamp_cases = [
         "2026-01-01T00:00:00Z",
         "2026-01-01T00:00:00+02:00",
-        "2026-01-01T00:00:00-0530",
-        "2026-01-01T00:00:00.1234567Z",
+        "2026-01-01T00:00:00-05:30",
+        "2026-01-01T00:00:00.123456Z",
         "2026-01-01 00:00:00Z",
         "2026-01-01T00:00:00",
         "2026-01-01",
@@ -293,6 +293,48 @@ def test_scan_ledger_falls_back_on_unmodelled_values(tmp_path: Path):
     path, offset = scan_file(tmp_path, "nan", nan)
     assert session_core.scan_ledger(path, offset) is None
     assert support.reference_scan(path, offset) is not None  # Python's json accepts NaN; fall back to it
+
+
+@requires_rust
+def test_scan_ledger_falls_back_on_forms_python_versions_disagree_about(tmp_path: Path):
+    """Timestamps that ``datetime.fromisoformat`` takes on one Python version and not another go to Python."""
+    ambiguous = [
+        "2026-01-01T00:00:00-0530",
+        "2026-01-01T00:00:00+05",
+        "2026-01-01T00:00:00+05:60",
+        "2026-01-01T00:00:00+05:30:00",
+        "2026-01-01T00:00:00+05:30:00.5",
+        "2026-01-01T00:00:00+053000.5",
+        "2026-01-01T00:00:00.1Z",
+        "2026-01-01T00:00:00.12Z",
+        "2026-01-01T00:00:00.1234567Z",
+        "2026-01-01T24:00:00Z",
+        "2026-01-01T00:00Z",
+        "2026-01-01X00:00:00Z",
+        # `int(datetime.timestamp())` is a float division; beyond these bounds it can round across a second.
+        "9999-12-31T23:59:59.999999Z",
+        "0001-01-01T00:00:00Z",
+    ]
+    for index, stamp in enumerate(ambiguous):
+        path, offset = scan_file(tmp_path, f"ambiguous-{index}", record(**message_record(created_at=stamp)))
+        assert session_core.scan_ledger(path, offset) is None, stamp
+        assert support.reference_scan(path, offset) is not None, stamp
+
+
+@requires_rust
+def test_scan_ledger_falls_back_on_strings_python_json_takes(tmp_path: Path):
+    """Lone surrogate escapes are valid to Python's json and not to serde; the line is left to Python."""
+    lines = {
+        "model": b'{"kind":"message","request_id":"r","created_at":"2026-01-01T00:00:00Z","usage":{"input_tokens":2},"message":[{"kind":3,"data":{"model":"\\ud800"}}]}\n',
+        "top-level key": b'{"kind":"message","request_id":"r","created_at":"2026-01-01T00:00:00Z","usage":{"input_tokens":2},"\\ud800":1}\n',
+        "usage key": b'{"kind":"message","request_id":"r","created_at":"2026-01-01T00:00:00Z","usage":{"input_tokens":2,"\\ud800":1}}\n',
+        "timing key": b'{"kind":"message","request_id":"r","created_at":"2026-01-01T00:00:00Z","usage":{"input_tokens":2},"timing":{"duration_ns":1,"\\ud800":1}}\n',
+    }
+    for name, raw in lines.items():
+        path, offset = scan_file(tmp_path, name.replace(" ", "-"), raw)
+        assert _row_of(raw.decode()) is not None, name
+        assert session_core.scan_ledger(path, offset) is None, name
+        assert support.reference_scan(path, offset) is not None, name
 
 
 @requires_rust

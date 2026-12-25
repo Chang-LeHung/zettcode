@@ -43,14 +43,38 @@ async def report_of(runtime: ZettCodeEngine, session_id: str) -> ContextReport |
     return runtime.context.report(session_id, window=window, tokenizer=tokenizer, reported=reported)
 
 
+def _stored_context_lines(context_bytes: bytes) -> tuple[CompactionLine | None, list[AnyMessage]] | None:
+    """Validate the stored context lines into the checkpoint and tail messages.
+
+    The native core emits at most one checkpoint followed by message lines; anything else means the
+    file is not what the fast path assumes, and ``None`` sends the caller back to the full read.
+    """
+    checkpoint: CompactionLine | None = None
+    tail: list[AnyMessage] = []
+    for raw in context_bytes.split(b"\n"):
+        if not raw.strip():
+            continue
+        line = LINES.validate_json(raw)
+        match line:
+            case CompactionLine():
+                if checkpoint is not None:
+                    return None
+                checkpoint = line
+            case MessageLine():
+                tail.append(line.message[0])
+            case _:
+                return None
+    return checkpoint, tail
+
+
 async def stored_context_report_of(runtime: ZettCodeEngine, session_id: str) -> ContextReport | None:
     """Return a context report measured from the stored session file, without opening the session.
 
-    The file is read once through the optional native core, its system prompt and stored tail rebuilt in the
-    same order :meth:`ContextMixin._stored_request` uses, and then restated so a write in flight turns into a
-    fallback instead of a torn report. A cached report is checked before the stored lines are parsed. ``None``
-    is returned whenever the file, extension, record shape or stat is not certain — the caller then opens the
-    session and reports the live request instead.
+    The file is read off the event loop through the optional native core, its system prompt and stored tail
+    rebuilt in the same order :meth:`ContextMixin._stored_request` uses, and then restated so a write in flight
+    turns into a fallback instead of a torn report — a cached report included. ``None`` is returned whenever the
+    file, extension, record shape or stat is not certain — the caller then opens the session and reports the
+    live request instead.
 
     Args:
         runtime: The engine whose model, tokenizer, context extension and persistence are used.
@@ -63,7 +87,7 @@ async def stored_context_report_of(runtime: ZettCodeEngine, session_id: str) -> 
     except Exception:
         return None
     try:
-        loaded = load_session_context(path)
+        loaded = await asyncio.to_thread(load_session_context, path)
     except Exception:
         return None
     if loaded is None:
@@ -82,6 +106,7 @@ async def stored_context_report_of(runtime: ZettCodeEngine, session_id: str) -> 
         reported = context_tokens if 0 < context_tokens < window else None
         extension = runtime.context
         tools = extension.tools
+        prompt = build_system_prompt(runtime.config, model=model, role=runtime.system_prompt)
         cached = extension.cached_stored_report(
             session_id,
             stamp=stamp,
@@ -89,25 +114,19 @@ async def stored_context_report_of(runtime: ZettCodeEngine, session_id: str) -> 
             window=window,
             tokenizer=tokenizer,
             reported=reported,
+            prompt=prompt,
         )
         if cached is not None:
+            # The native read and this stat may have seen different files if one was appended in
+            # between; a stamp that moved means the cached report is no answer for this file.
+            after = path.stat()
+            if (after.st_size, after.st_mtime_ns) != stamp:
+                return None
             return cached
-        checkpoint: CompactionLine | None = None
-        tail: list[AnyMessage] = []
-        for raw in context_bytes.split(b"\n"):
-            if not raw.strip():
-                continue
-            line = LINES.validate_json(raw)
-            match line:
-                case CompactionLine():
-                    if checkpoint is not None:
-                        return None
-                    checkpoint = line
-                case MessageLine():
-                    tail.append(line.message[0])
-                case _:
-                    return None
-        prompt = build_system_prompt(runtime.config, model=model, role=runtime.system_prompt)
+        parsed = await asyncio.to_thread(_stored_context_lines, context_bytes)
+        if parsed is None:
+            return None
+        checkpoint, tail = parsed
         messages: list[AnyMessage] = [SystemMessage(content=prompt)]
         if checkpoint is not None and checkpoint.message:
             messages.append(checkpoint.message[0])
@@ -123,6 +142,7 @@ async def stored_context_report_of(runtime: ZettCodeEngine, session_id: str) -> 
             window=window,
             tokenizer=tokenizer,
             reported=reported,
+            prompt=prompt,
         )
     except Exception:
         return None

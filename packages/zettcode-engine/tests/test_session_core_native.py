@@ -372,6 +372,99 @@ def test_side_watched_and_entries_added_by_variants_match_python(tmp_path: Path)
     assert_context_matches(path)
 
 
+def test_float_zero_tags_are_falsy_like_python(tmp_path: Path):
+    """A JSON ``0.0`` tag is false to Python: serde must not read a number as a non-empty object."""
+    path = support.write_session(
+        support.session_file(tmp_path, "floats"),
+        [
+            support.header("floats"),
+            support.message(
+                "m1",
+                None,
+                [AssistantMessage(content="a", reasoning="r")],
+                session_id="floats",
+                tags={"side": 0.0},
+            ),
+            support.message(
+                "m2",
+                "m1",
+                [AssistantMessage(content="b")],
+                session_id="floats",
+                tags={"side": True, "watched": 0.0},
+            ),
+            support.message("m3", "m2", [AssistantMessage(content="c")], session_id="floats"),
+        ],
+    )
+    for max_entries, slack in ((0, 0), (1, 0), (2, 0), (3, 0), (10, 64)):
+        assert_window_matches(path, max_entries, slack)
+    assert_context_matches(path)
+
+
+def test_numeric_values_never_stand_for_objects_and_ambiguous_dates_fall_back(tmp_path: Path):
+    """Numbers are not objects to pydantic, and dates the Python versions disagree on are left to Python."""
+    header = _header_record()
+    message = _valid_message_record()
+    cases: dict[str, list[object]] = {
+        "metadata float": [header, {**message, "metadata": 1.5}],
+        "metadata huge int": [header, {**message, "metadata": 123456789012345678901234567890}],
+        "tags float": [header, {**message, "tags": 1.5}],
+        "attributes float": [
+            header,
+            {**message, "message": [{"kind": 2, "data": {"content": "hi", "attributes": 1.5}}]},
+        ],
+        "tool arguments float": [
+            header,
+            {
+                **message,
+                "message": [
+                    {"kind": 3, "data": {"content": "x", "tool_calls": [{"id": "1", "name": "n", "arguments": 1.5}]}}
+                ],
+            },
+        ],
+        "stop detail float": [
+            header,
+            {
+                **message,
+                "message": [{"kind": 3, "data": {"content": "x", "stop": {"reason": "other", "detail": 1.5}}}],
+            },
+        ],
+        "hour 24 created_at": [header, {**message, "created_at": "2026-01-01T24:00:00Z"}],
+        "hour-only offset created_at": [header, {**message, "created_at": "2026-01-01T00:00:00+05"}],
+        "other separator created_at": [header, {**message, "created_at": "2026-01-01X00:00:00Z"}],
+        "hour 24 timing": [
+            header,
+            {**message, "timing": {**message["timing"], "started_at": "2026-01-01T24:00:00Z"}},
+        ],
+    }
+    for label, records in cases.items():
+        path = support.write_session(support.session_file(tmp_path, label.replace(" ", "-")), records)
+        rejected = False
+        try:
+            for raw in path.read_bytes().split(b"\n"):
+                if not raw.strip():
+                    continue
+                parsed = support.LINES.validate_json(raw)
+                if isinstance(parsed, support.MessageLine):
+                    _ = parsed.message[0]
+                elif isinstance(parsed, support.CompactionLine):
+                    _ = parsed.message
+        except Exception:
+            rejected = True
+        assert rejected, f"{label}: pydantic should reject the record"
+        assert direct_window(path, 0, 0) is None, f"{label}: window should fall back"
+        assert direct_context(path) is None, f"{label}: context should fall back"
+
+    # A compact offset is one pydantic takes; the native parser still hands it to Python rather than guess.
+    compact = support.write_session(
+        support.session_file(tmp_path, "compact-offset"),
+        [header, {**message, "created_at": "2026-01-01T00:00:00+0530"}],
+    )
+    compact_line = support.line_json({**message, "created_at": "2026-01-01T00:00:00+0530"}).encode()
+    assert isinstance(support.LINES.validate_json(compact_line), support.MessageLine)
+    assert direct_window(compact, 0, 0) is None
+    assert direct_context(compact) is None
+
+
 def test_usage_timing_and_cache_reporting_variants_match_python(tmp_path: Path):
     t0 = support.utc(2026, 1, 1, 0, 0, 0)
     t1 = support.utc(2026, 1, 1, 0, 0, 2)
