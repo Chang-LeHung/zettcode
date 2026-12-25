@@ -470,6 +470,15 @@ class ZettCodeApp(
         self._effort_animation: tuple[str, str, float] | None = None
         #: The context re-measure a restore started, replaced by the next restore.
         self._measure_task: asyncio.Task[None] | None = None
+        #: Caches for the bar sides and shortcut hints (see ``BarsMixin`` and ``KeysMixin``): the
+        #: per-pass ones key on the TuiApp render epoch and the cross-frame ones on displayed state.
+        self._model_now_cache = None
+        self._shell_context_cache = None
+        self._side_epoch_cache = None
+        self._side_epoch_cache_epoch = None
+        self._static_side_cache = {}
+        self._shortcut_hints_cache = None
+        self._sidebar_shortcut_hints_cache = None
         #: The release check or upgrade in flight. Set here, not only where one is
         #: started: the shutdown drops it whatever the configuration, and a shell
         #: that never started one — because the update check is off, or because it
@@ -684,8 +693,10 @@ class ZettCodeApp(
         the row is, so it is told where the gauge starts.
         """
         animation = self._effort_animation
+        if animation is None:
+            return None
         model = self.model
-        if animation is None or model is None:
+        if model is None:
             return None
         previous, current, started = animation
         if current in SHIMMER_LEVELS:

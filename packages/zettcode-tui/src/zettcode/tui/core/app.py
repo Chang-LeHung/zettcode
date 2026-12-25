@@ -99,6 +99,10 @@ class TuiApp(Host):
         self._hover_tracking: bool = False
         self._mouse_capture: Widget | None = None
         self._frame: Canvas | None = None
+        #: Counter of render passes started so far, and whether one is in progress. Components
+        #: that cache per-frame values key them on the epoch and only hit inside this window.
+        self._render_epoch = 0
+        self._rendering = False
         self._select_anchor: tuple[int, int] | None = None
         self._select_head: tuple[int, int] | None = None
         self._layout_dirty = True
@@ -147,6 +151,16 @@ class TuiApp(Host):
         self._icons = value
         self.refreshed = True
         self.scheduler.request_repaint()
+
+    @property
+    def render_epoch(self) -> int:
+        """Return the number of render passes started so far."""
+        return self._render_epoch
+
+    @property
+    def rendering(self) -> bool:
+        """Return whether :meth:`render` is currently painting the tree."""
+        return self._rendering
 
     # -- lifecycle ----------------------------------------------------------
     def mount(self) -> None:
@@ -446,18 +460,27 @@ class TuiApp(Host):
         background is somebody else's dark. A palette with no page colour —
         the dark one — leaves those cells to the terminal, so only the widgets
         that draw a surface of their own change what is underneath.
+
+        The pass number is bumped and the rendering flag raised before anything
+        is measured or painted, and the flag is cleared in a ``finally`` so an
+        exception from a widget still leaves the tree outside a render.
         """
-        if self._layout_dirty:
-            self.layout()
-        canvas = Canvas(self.width, self.height)
-        if self.theme.background is not None:
-            canvas.fill(0, 0, self.width, self.height, Style(background=self.theme.background))
-        with use_icons(self._icons):
-            for screen in self.screens:
-                screen.widget.render(canvas)
-        self._frame = canvas
-        self._paint_selection(canvas)
-        return canvas
+        self._render_epoch += 1
+        self._rendering = True
+        try:
+            if self._layout_dirty:
+                self.layout()
+            canvas = Canvas(self.width, self.height)
+            if self.theme.background is not None:
+                canvas.fill(0, 0, self.width, self.height, Style(background=self.theme.background))
+            with use_icons(self._icons):
+                for screen in self.screens:
+                    screen.widget.render(canvas)
+            self._frame = canvas
+            self._paint_selection(canvas)
+            return canvas
+        finally:
+            self._rendering = False
 
     def _paint_selection(self, canvas: Canvas) -> None:
         """Mark the cells a screen selection covers, leaving their glyphs alone."""

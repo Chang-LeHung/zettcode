@@ -85,6 +85,10 @@ _COMPACT_LABELS: dict[str, str] = {
 #: sidebar agreeing with ``ordered_workspaces`` without rebuilding on every scroll or spinner frame.
 _ROWS_MODEL_TTL = 5.0
 
+#: Most off-screen session-row canvases kept between frames; a full cache is cleared so a long
+#: session with many renaming/selection states cannot grow without bound.
+_ROW_CANVAS_CACHE_LIMIT = 512
+
 #: Every key name ``WorkspaceSidebar._handle_key`` can act on. Anything else (page up/down, home, end,
 #: unbound chords, paste-like text events) returns ``False`` before the row list is materialized, so the
 #: event bubbles to the shell's bindings without paying a sidebar row rebuild.
@@ -375,6 +379,12 @@ class WorkspaceSidebar(Widget):
         self._rows_model_cache: WorkbenchRows | None = None
         #: Rows built from the cached model, together with the exact model instance they belong to.
         self._built_rows_cache: tuple[WorkbenchRows, tuple[SidebarRow, ...]] | None = None
+        #: Off-screen canvases for session rows keyed by every painted value; cleared at the limit.
+        self._row_canvas_cache: dict[tuple[object, ...], Canvas] | None = {}
+        #: Last inactive footer hint groups and the inputs they were derived from.
+        self._inactive_hint_cache: (
+            tuple[tuple[object, ...], tuple[tuple[_HintPair, ...], tuple[_HintPair, ...], tuple[_HintPair, ...]]] | None
+        ) = None
 
     @property
     def is_renaming(self) -> bool:
@@ -750,6 +760,29 @@ class WorkspaceSidebar(Widget):
                     bg = theme.surface
                 else:
                     bg = None
+                session = (
+                    self.workbench.sessions.get(row.session_key)
+                    if row.kind == "session" and row.session_key is not None
+                    else None
+                )
+                if session is not None and self._renaming_key != row.session_key and self._row_canvas_cache is not None:
+                    canvas.blit_row(
+                        self._session_row_canvas(
+                            row_width,
+                            row,
+                            session,
+                            bg=bg,
+                            active=is_active,
+                            selected=is_selected,
+                            hovered=is_hovered,
+                            now=now,
+                            guide_fg=guide_fg,
+                            sel_sub=sel_sub,
+                        ),
+                        self.rect.x,
+                        y,
+                    )
+                    continue
                 if bg is not None:
                     canvas.fill(self.rect.x, y, row_width, 1, Style(background=bg))
                 self._paint_row(
@@ -1786,7 +1819,12 @@ class WorkspaceSidebar(Widget):
 
     def _inactive_hint_groups(self) -> tuple[tuple[_HintPair, ...], tuple[_HintPair, ...], tuple[_HintPair, ...]]:
         """Return ``(pinned, urgent, flow)`` hints shown while focus is outside the sidebar."""
+        result: tuple[tuple[_HintPair, ...], tuple[_HintPair, ...], tuple[_HintPair, ...]]
         if self._shortcut_hints is None:
+            key: tuple[object, ...] = ("raw", self._hint_focus, self._hint_toggle, self._hint_chord)
+            cached = self._inactive_hint_cache
+            if cached is not None and cached[0] == key:
+                return cached[1]
             pinned: tuple[_HintPair, ...] = ((self._hint_focus, "focus"),) if self._hint_focus else ()
             flow: list[_HintPair] = []
             if self._hint_chord:
@@ -1796,8 +1834,14 @@ class WorkspaceSidebar(Widget):
             flow.append(("/keybinds", "rebind"))
             flow.append(("[ ]", "size"))
             flow.append(("Drag", "bar"))
-            return pinned, (), tuple(flow)
+            result = (pinned, (), tuple(flow))
+            self._inactive_hint_cache = (key, result)
+            return result
         pinned_hints, sliding = self._shortcut_hints()
+        key = ("hints", pinned_hints, sliding, self._hint_chord)
+        cached = self._inactive_hint_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
         # Only alerts preempt the flow row. The built-in flow omits interrupt hints before they reach
         # the footer, but a hint supplied directly still flows and keeps its error tone.
         urgent: list[_HintPair] = [pair for pair in sliding if _hint_tone(pair) == "alert"]
@@ -1808,7 +1852,9 @@ class WorkspaceSidebar(Widget):
         ordered.extend(regular)
         ordered.append(("[ ]", "size"))
         ordered.append(("Drag", "bar"))
-        return tuple(pinned_hints), tuple(dict.fromkeys(urgent)), tuple(dict.fromkeys(ordered))
+        result = (tuple(pinned_hints), tuple(dict.fromkeys(urgent)), tuple(dict.fromkeys(ordered)))
+        self._inactive_hint_cache = (key, result)
+        return result
 
     def _rescue_dropped_pinned(
         self, pinned: Sequence[_HintPair], kept_count: int, flow: Sequence[_HintPair], width: int
@@ -2083,6 +2129,95 @@ class WorkspaceSidebar(Widget):
                 hovered=row_hovered,
             )
 
+    def _session_row_canvas(
+        self,
+        width: int,
+        row: SidebarRow,
+        session: TuiSessionState,
+        *,
+        bg: str | None,
+        active: bool,
+        selected: bool,
+        hovered: bool,
+        now: float,
+        guide_fg: str | None,
+        sel_sub: str | None,
+    ) -> Canvas:
+        """Return the off-screen canvas for one session row, reusing it while every painted value matches.
+
+        The cache key is the whole row state including the width, selection/active/hover state,
+        background, title, session flags, age bucket, glyph/spinner, theme and icon identities and
+        the two shared guide colours; ``bg is None`` rows keep the page background the app filled
+        the frame with, so the cached row carries that fill too. Misses paint into a fresh canvas
+        at column zero and are bounded by clearing the cache once it holds
+        ``_ROW_CANVAS_CACHE_LIMIT`` rows.
+        """
+        theme = self.theme
+        icons = self.icons
+        glyph, glyph_fg = self._session_glyph(session, selected=selected)
+        if self.rect.width >= _TIME_MIN_WIDTH:
+            age_text, age_secs = _compact_age(session.last_activity_at, now=now)
+            age_colour = _age_colour(theme, age_secs, selected=selected) if age_text else None
+        else:
+            age_text, age_colour = "", None
+        key = (
+            row.session_key,
+            width,
+            self.rect.width,
+            selected,
+            active,
+            hovered,
+            bg,
+            session.title,
+            session.pinned,
+            session.locked,
+            session.mode,
+            session.runtime_kind,
+            session.harness_id,
+            session.unread,
+            session.is_attention,
+            session.is_working,
+            age_text,
+            age_colour,
+            glyph,
+            glyph_fg,
+            self._spinner_index if session.is_working else -1,
+            (id(theme), theme),
+            (id(icons), icons),
+            guide_fg,
+            sel_sub,
+        )
+        cache = self._row_canvas_cache
+        if cache is not None:
+            cached = cache.get(key)
+            if cached is not None:
+                return cached
+        row_canvas = Canvas(width, 1)
+        if bg is not None:
+            row_canvas.fill(0, 0, width, 1, Style(background=bg))
+        elif theme.background is not None:
+            row_canvas.fill(0, 0, width, 1, Style(background=theme.background))
+        self._paint_row(
+            row_canvas,
+            0,
+            width,
+            row,
+            {},
+            {},
+            now=now,
+            bg=bg,
+            active=active,
+            selected=selected,
+            guide_fg=guide_fg,
+            sel_sub=sel_sub,
+            origin_x=0,
+        )
+        if cache is not None:
+            if len(cache) >= _ROW_CANVAS_CACHE_LIMIT:
+                cache.clear()
+            cache[key] = row_canvas
+        return row_canvas
+
     def _paint_row(
         self,
         canvas: Canvas,
@@ -2100,10 +2235,11 @@ class WorkspaceSidebar(Widget):
         model: WorkbenchRows | None = None,
         guide_fg: str | None = None,
         sel_sub: str | None = None,
+        origin_x: int | None = None,
     ) -> None:
         theme = self.theme
         icons = self.icons
-        x = self.rect.x
+        x = self.rect.x if origin_x is None else origin_x
         guide_fg = blend(theme.border, theme.muted, 0.55) if guide_fg is None else guide_fg
         sel_sub = blend(theme.subtle, theme.text, 0.65) if sel_sub is None else sel_sub
 
