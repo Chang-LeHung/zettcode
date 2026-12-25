@@ -18,7 +18,7 @@ use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 use rayon::prelude::*;
 use serde::de::value::{MapAccessDeserializer, StringDeserializer};
-use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::{DeserializeSeed, Deserializer, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -276,14 +276,23 @@ impl<'de> Deserialize<'de> for DateTimeUs {
     }
 }
 
-/// Walk a JSON value that is skipped, refusing a lone `{"__kcs_bytes__": ...}` marker anywhere inside it.
+/// Walk a JSON value the native parser would otherwise skip, reading every string and number.
 ///
-/// Python's stored-envelope decoder turns every such marker into bytes, and raises when it cannot decode it,
-/// before pydantic sees the envelope — even under a field the model ignores. Skipping the value without this
-/// check would let the native parse accept a record the full read rejects, so such a value is left to Python.
-struct CheckedIgnored;
+/// `serde`'s `IgnoredAny` skips a string without decoding it, so an unpaired surrogate escape or an
+/// invalid UTF-8 byte inside a skipped value would pass the native parse while pydantic's JSON reader
+/// refuses the whole document; reading the value with `deserialize_any` validates it exactly as serde's
+/// typed readers do (UTF-8, surrogate pairing, number range, nesting limit).
+///
+/// `MARKS` additionally refuses a lone `{"__kcs_bytes__": ...}` marker anywhere inside it. Python's
+/// stored-envelope decoder turns every such marker into bytes, and raises when it cannot decode it,
+/// before pydantic sees the envelope — even under a field the model ignores — so inside a message
+/// envelope a marker a full read rejects must hand the record back to Python. Outside the envelope
+/// Python does not decode markers, so `CheckedValue` lets them through.
+struct Checked<const MARKS: bool>;
 
-fn drain_checked_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<(), A::Error> {
+fn drain_checked_map<'de, A: MapAccess<'de>, const MARKS: bool>(
+    mut map: A,
+) -> Result<(), A::Error> {
     let mut entries = 0usize;
     let mut only_marker = true;
     while let Some(key) = map.next_key::<String>()? {
@@ -291,61 +300,67 @@ fn drain_checked_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<(), A::Error>
         if key != "__kcs_bytes__" {
             only_marker = false;
         }
-        let _: CheckedIgnored = map.next_value()?;
+        let _: Checked<MARKS> = map.next_value()?;
     }
     // Python's dict keeps the last value for a repeated key, so repeated `__kcs_bytes__` keys still make
     // the single-key marker object it decodes to bytes.
-    if entries > 0 && only_marker {
+    if MARKS && entries > 0 && only_marker {
         return Err(serde::de::Error::custom("bytes marker object"));
     }
     Ok(())
 }
 
-impl<'de> Deserialize<'de> for CheckedIgnored {
+/// A skipped value that must not be or contain a bytes marker (used inside stored message envelopes).
+type CheckedIgnored = Checked<true>;
+
+/// A skipped value that is only validated as JSON (used for parts Python does not decode).
+type CheckedValue = Checked<false>;
+
+impl<'de, const MARKS: bool> Deserialize<'de> for Checked<MARKS> {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct CheckedVisitor;
-        impl<'de> Visitor<'de> for CheckedVisitor {
-            type Value = CheckedIgnored;
+        struct CheckedVisitor<const MARKS: bool>;
+        impl<'de, const MARKS: bool> Visitor<'de> for CheckedVisitor<MARKS> {
+            type Value = Checked<MARKS>;
             fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
                 formatter.write_str("any JSON value")
             }
-            fn visit_bool<E>(self, _value: bool) -> Result<CheckedIgnored, E> {
-                Ok(CheckedIgnored)
+            fn visit_bool<E>(self, _value: bool) -> Result<Checked<MARKS>, E> {
+                Ok(Checked)
             }
-            fn visit_i64<E>(self, _value: i64) -> Result<CheckedIgnored, E> {
-                Ok(CheckedIgnored)
+            fn visit_i64<E>(self, _value: i64) -> Result<Checked<MARKS>, E> {
+                Ok(Checked)
             }
-            fn visit_u64<E>(self, _value: u64) -> Result<CheckedIgnored, E> {
-                Ok(CheckedIgnored)
+            fn visit_u64<E>(self, _value: u64) -> Result<Checked<MARKS>, E> {
+                Ok(Checked)
             }
-            fn visit_f64<E>(self, _value: f64) -> Result<CheckedIgnored, E> {
-                Ok(CheckedIgnored)
+            fn visit_f64<E>(self, _value: f64) -> Result<Checked<MARKS>, E> {
+                Ok(Checked)
             }
-            fn visit_str<E>(self, _value: &str) -> Result<CheckedIgnored, E> {
-                Ok(CheckedIgnored)
+            fn visit_str<E>(self, _value: &str) -> Result<Checked<MARKS>, E> {
+                Ok(Checked)
             }
-            fn visit_borrowed_str<E>(self, _value: &str) -> Result<CheckedIgnored, E> {
-                Ok(CheckedIgnored)
+            fn visit_borrowed_str<E>(self, _value: &str) -> Result<Checked<MARKS>, E> {
+                Ok(Checked)
             }
-            fn visit_string<E>(self, _value: String) -> Result<CheckedIgnored, E> {
-                Ok(CheckedIgnored)
+            fn visit_string<E>(self, _value: String) -> Result<Checked<MARKS>, E> {
+                Ok(Checked)
             }
-            fn visit_unit<E>(self) -> Result<CheckedIgnored, E> {
-                Ok(CheckedIgnored)
+            fn visit_unit<E>(self) -> Result<Checked<MARKS>, E> {
+                Ok(Checked)
             }
-            fn visit_none<E>(self) -> Result<CheckedIgnored, E> {
-                Ok(CheckedIgnored)
+            fn visit_none<E>(self) -> Result<Checked<MARKS>, E> {
+                Ok(Checked)
             }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<CheckedIgnored, A::Error> {
-                while seq.next_element::<CheckedIgnored>()?.is_some() {}
-                Ok(CheckedIgnored)
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Checked<MARKS>, A::Error> {
+                while seq.next_element::<Checked<MARKS>>()?.is_some() {}
+                Ok(Checked)
             }
-            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<CheckedIgnored, A::Error> {
-                drain_checked_map(map)?;
-                Ok(CheckedIgnored)
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Checked<MARKS>, A::Error> {
+                drain_checked_map::<A, MARKS>(map)?;
+                Ok(Checked)
             }
         }
-        deserializer.deserialize_any(CheckedVisitor)
+        deserializer.deserialize_any(CheckedVisitor::<MARKS>)
     }
 }
 
@@ -513,7 +528,7 @@ impl<'de> Deserialize<'de> for MessageArrayStub {
                 formatter.write_str("a JSON array")
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<CheckedValue>()?.is_some() {}
                 Ok(MessageArrayStub)
             }
         }
@@ -561,14 +576,14 @@ impl<'de> Deserialize<'de> for Truthy {
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Truthy, A::Error> {
                 let mut nonempty = false;
-                while seq.next_element::<IgnoredAny>()?.is_some() {
+                while seq.next_element::<CheckedValue>()?.is_some() {
                     nonempty = true;
                 }
                 Ok(Truthy(nonempty))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Truthy, A::Error> {
                 let mut nonempty = false;
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {
+                while map.next_entry::<CheckedValue, CheckedValue>()?.is_some() {
                     nonempty = true;
                 }
                 Ok(Truthy(nonempty))
@@ -600,7 +615,7 @@ impl<'de> Deserialize<'de> for TagsStub {
                         "side" => tags.side = map.next_value::<Truthy>()?.0,
                         "watched" => tags.watched = map.next_value::<Truthy>()?.0,
                         _ => {
-                            let _: IgnoredAny = map.next_value()?;
+                            let _: CheckedValue = map.next_value()?;
                         }
                     }
                 }
@@ -657,11 +672,11 @@ impl<'de> Deserialize<'de> for CacheReported {
                 Ok(CacheReported(false))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<CacheReported, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<CheckedValue>()?.is_some() {}
                 Ok(CacheReported(false))
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<CacheReported, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                while map.next_entry::<CheckedValue, CheckedValue>()?.is_some() {}
                 Ok(CacheReported(false))
             }
         }
@@ -712,7 +727,7 @@ fn deserialize_rule<'de, D: Deserializer<'de>>(
             Ok(false)
         }
         fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<bool, A::Error> {
-            drain_checked_map(map)?;
+            drain_checked_map::<A, true>(map)?;
             Ok(false)
         }
     }
@@ -823,7 +838,7 @@ impl<'de> Deserialize<'de> for AltTextField {
                 Ok(AltTextField(false))
             }
             fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<AltTextField, A::Error> {
-                drain_checked_map(map)?;
+                drain_checked_map::<A, true>(map)?;
                 Ok(AltTextField(false))
             }
         }
@@ -909,7 +924,7 @@ impl<'de> Deserialize<'de> for B64Check {
                 Ok(B64Check(false))
             }
             fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<B64Check, A::Error> {
-                drain_checked_map(map)?;
+                drain_checked_map::<A, true>(map)?;
                 Ok(B64Check(false))
             }
         }
@@ -1427,6 +1442,7 @@ fn window_entries_of_line(line: &[u8]) -> Option<usize> {
 // -------------------------------------------------------------------------------------------------
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 #[allow(dead_code)]
 struct TimingRaw {
     started_at: DateTimeUs,
@@ -1492,6 +1508,7 @@ impl TimingRaw {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 #[allow(dead_code)]
 struct UsageRaw {
     #[serde(default)]
@@ -1596,6 +1613,7 @@ impl<'de> Deserialize<'de> for HeadIdPresence {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 #[allow(dead_code)]
 struct RawLine {
     #[serde(default)]
@@ -2479,6 +2497,29 @@ fn extract_model(raw_message: &str) -> Result<String, ()> {
     }
 }
 
+/// The smallest non-zero digit limit Python lets `sys.set_int_max_str_digits` take.
+///
+/// Python's `json` converts every integer literal through `int()`, which refuses one longer than the
+/// configured limit (4300 by default since 3.11, never less than 640 when set); 3.10 has no limit. A
+/// document with a longer digit run is therefore left to Python, whose version and setting decide. A run
+/// inside a string only costs that conservative fallback.
+const PYTHON_MIN_INT_DIGITS: usize = 640;
+
+fn has_long_digit_run(bytes: &[u8]) -> bool {
+    let mut run = 0usize;
+    for &byte in bytes {
+        if byte.is_ascii_digit() {
+            run += 1;
+            if run > PYTHON_MIN_INT_DIGITS {
+                return true;
+            }
+        } else {
+            run = 0;
+        }
+    }
+    false
+}
+
 /// Return the ledger row a stored line records, `Ok(None)` when it records none, or `Err(())` when
 /// an unsupported-but-possibly-valid shape needs Python to decide.
 fn ledger_row(line: &[u8]) -> Result<Option<LedgerRow>, ()> {
@@ -2495,6 +2536,9 @@ fn ledger_row(line: &[u8]) -> Result<Option<LedgerRow>, ()> {
     // nothing to Python either, so it is skipped without the whole scan falling back.
     if !text.trim_start().starts_with('{') {
         return Ok(None);
+    }
+    if has_long_digit_run(line) {
+        return Err(());
     }
     // Python's `json` takes a wider language than serde_json (lone surrogate escapes, NaN and Infinity), so a
     // document serde cannot read is handed back to Python instead of being dropped as a non-record.
@@ -3008,6 +3052,22 @@ mod tests {
             );
         }
         assert!(serde_json::from_str::<CheckedIgnored>("{\"a\":[1,{\"b\":2}]}").is_ok());
+        // A skipped value outside an envelope is validated as JSON: markers are ordinary objects there, but a
+        // lone surrogate escape, an out-of-range number or an unknown field of a derived record is not.
+        assert!(serde_json::from_str::<CheckedValue>("{\"__kcs_bytes__\":\"YQ==\"}").is_ok());
+        assert!(serde_json::from_str::<CheckedValue>("\"\\ud800\"").is_err());
+        assert!(serde_json::from_str::<CheckedValue>("{\"a\":\"\\ud800\"}").is_err());
+        assert!(serde_json::from_str::<CheckedValue>("[1,\"\\ud800\"]").is_err());
+        assert!(serde_json::from_str::<CheckedValue>("1e400").is_err());
+        assert!(serde_json::from_str::<CheckedIgnored>("\"\\ud800\"").is_err());
+        assert!(serde_json::from_str::<RawLine>("{\"unknown_top\":1}").is_err());
+        assert!(serde_json::from_str::<RawLine>("{\"tags\":{\"other\":\"\\ud800\"}}").is_err());
+        assert!(serde_json::from_str::<TimingRaw>(
+            "{\"started_at\":\"2026-01-01T00:00:00Z\",\"completed_at\":\"2026-01-01T00:00:00Z\",\"duration_ns\":0,\"extra\":1}"
+        )
+        .is_err());
+        assert!(serde_json::from_str::<UsageRaw>("{\"input_tokens\":1,\"extra\":1}").is_err());
+        assert!(serde_json::from_str::<UsageRaw>("{\"input_tokens\":1}").is_ok());
     }
 
     #[test]
@@ -3046,6 +3106,30 @@ mod tests {
         ] {
             assert!(ledger_row(unmodelled).is_err());
         }
+    }
+
+    #[test]
+    fn long_digit_runs_are_left_to_python() {
+        assert!(!has_long_digit_run(b"1234567890"));
+        let at_limit = format!(
+            "{{\"kind\":\"message\",\"request_id\":\"r\",\"created_at\":\"2026-01-01T00:00:00Z\",\"usage\":{{\"input_tokens\":2}},\"extra\":{}}}",
+            "9".repeat(PYTHON_MIN_INT_DIGITS)
+        );
+        assert!(!has_long_digit_run(at_limit.as_bytes()));
+        assert!(matches!(ledger_row(at_limit.as_bytes()), Ok(Some(_))));
+        let over_limit = at_limit.replace(
+            &"9".repeat(PYTHON_MIN_INT_DIGITS),
+            &"9".repeat(PYTHON_MIN_INT_DIGITS + 1),
+        );
+        assert!(has_long_digit_run(over_limit.as_bytes()));
+        // Python's `json` refuses the whole document once an integer literal passes its limit, so the row is
+        // handed back rather than decided here; digits inside a string take the same conservative path.
+        assert!(ledger_row(over_limit.as_bytes()).is_err());
+        let in_string = format!(
+            "{{\"kind\":\"message\",\"request_id\":\"r\",\"created_at\":\"2026-01-01T00:00:00Z\",\"usage\":{{\"input_tokens\":2}},\"extra\":\"{}\"}}",
+            "9".repeat(PYTHON_MIN_INT_DIGITS + 1)
+        );
+        assert!(ledger_row(in_string.as_bytes()).is_err());
     }
 
     #[test]

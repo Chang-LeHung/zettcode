@@ -11,6 +11,7 @@ import copy
 import json
 import math
 import os
+import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -553,6 +554,116 @@ def test_array_shaped_records_and_bytes_markers_fall_back(tmp_path: Path):
     )
     assert direct_window(repeated, 0, 0) is None
     assert direct_context(repeated) is None
+
+
+def test_lines_python_json_reader_refuses_fall_back(tmp_path: Path):
+    """A line pydantic's JSON reader refuses is never accepted natively, even where serde would skip it.
+
+    Skipping a value without reading its strings or numbers lets a lone surrogate escape, invalid UTF-8, an
+    integer literal past Python's digit limit or nesting past its reader pass the native parse while
+    ``LINES.validate_json`` refuses the whole line; each must hand the file back to Python. A conservative
+    fallback for a line Python accepts is fine: the full read still answers.
+    """
+    header = support.line_json(_header_record()).encode()
+    message = _valid_message_record()
+    line = support.line_json(message).encode()
+
+    def timing_with(extra: bytes) -> bytes:
+        marker = b'"timing": {'
+        assert line.count(marker) == 1
+        return line.replace(marker, marker + extra + b", ")
+
+    # Each splice writes the malformed bytes after serialization, so no encoder repairs the escape.
+    raw_cases: dict[str, bytes] = {
+        "surrogate unknown top": line[:-1] + b', "unknown_top": "\\ud800"}',
+        "surrogate tags value": line[:-1] + b', "tags": {"other": "\\ud800"}}',
+        "surrogate tags nested": line[:-1] + b', "tags": {"side": [1, "\\ud800"]}}',
+        "surrogate timing extra": timing_with(b'"extra": "\\ud800"'),
+        "surrogate usage extra": line[:-1] + b', "usage": {"input_tokens": 1, "extra": "\\ud800"}}',
+        "surrogate cache flag": line[:-1] + b', "usage": {"input_tokens": 1, "cache_reported": {"x": "\\ud800"}}}',
+        "invalid utf8 unknown top": line[:-1] + b', "unknown_top": "\xff"}',
+        "invalid utf8 tags value": line[:-1] + b', "tags": {"other": "\xff"}}',
+        "tags nested 200 deep": line[:-1] + b', "tags": {"other": ' + b"[" * 200 + b"1" + b"]" * 200 + b"}}",
+    }
+    for label, raw in raw_cases.items():
+        with pytest.raises(ValueError):
+            support.LINES.validate_json(raw)
+        path = support.write_session_bytes(
+            support.session_file(tmp_path, label.replace(" ", "-")), header + b"\n" + raw + b"\n"
+        )
+        assert direct_window(path, 0, 0) is None, f"{label}: window should fall back"
+        assert direct_context(path) is None, f"{label}: context should fall back"
+
+    # An integer literal past the interpreter's digit limit (3.11+, default 4300) makes Python's `int()` refuse
+    # the value; whether pydantic's reader refuses it too, the native parser hands the line back.
+    limit = sys.get_int_max_str_digits() if hasattr(sys, "get_int_max_str_digits") else 0
+    if limit:
+        huge = line[:-1] + b', "tags": {"other": ' + b"9" * (limit + 1) + b"}}"
+        path = support.write_session_bytes(
+            support.session_file(tmp_path, "huge-integer"), header + b"\n" + huge + b"\n"
+        )
+        assert direct_window(path, 0, 0) is None
+        assert direct_context(path) is None
+
+    # The same malformed escape inside a side exchange or off the active branch still reaches pydantic's JSON
+    # reader, which refuses the whole line, so neither is skipped natively just because nothing decodes it.
+    side = (
+        support.line_json({**message, "id": "s1", "tags": {"side": True}})
+        .encode()
+        .replace(b'"content": "hi"', b'"content": "hi", "extra": "\\ud800"')
+    )
+    with pytest.raises(ValueError):
+        support.LINES.validate_json(side)
+    path = support.write_session_bytes(
+        support.session_file(tmp_path, "side-envelope"),
+        header + b"\n" + line + b"\n" + side + b"\n",
+    )
+    assert direct_window(path, 0, 0) is None
+    assert direct_context(path) is None
+
+    off_branch = (
+        support.line_json({**message, "id": "off", "parent": "m1"})
+        .encode()
+        .replace(b'"content": "hi"', b'"content": "hi", "extra": "\\ud800"')
+    )
+    with pytest.raises(ValueError):
+        support.LINES.validate_json(off_branch)
+    path = support.write_session_bytes(
+        support.session_file(tmp_path, "off-branch"),
+        header + b"\n" + line + b"\n" + off_branch + b"\n" + support.line_json(support.head("m1")).encode() + b"\n",
+    )
+    assert direct_window(path, 0, 0) is None
+    assert direct_context(path) is None
+
+    # Fields pydantic ignores, numbers past f64 (but below Python's digit limit) and deep-but-valid nesting are
+    # all accepted by the full read; the native parser hands those lines back instead of guessing.
+    accepted_fallbacks = [
+        line[:-1] + b', "unknown_top": 1}',
+        timing_with(b'"extra": 1'),
+        line[:-1] + b', "usage": {"input_tokens": 1, "extra": 1}}',
+        line[:-1] + b', "tags": {"other": ' + b"9" * 400 + b"}}",
+        line[:-1] + b', "unknown_top": ' + b"[" * 100 + b"1" + b"]" * 100 + b"}",
+    ]
+    for index, raw in enumerate(accepted_fallbacks):
+        support.LINES.validate_json(raw)
+        path = support.write_session_bytes(
+            support.session_file(tmp_path, f"accepted-{index}"), header + b"\n" + raw + b"\n"
+        )
+        assert direct_window(path, 0, 0) is None
+        assert direct_context(path) is None
+
+    # Valid escapes and ordinary nesting stay native: ASCII-escaped Unicode text and nested metadata are read
+    # and matched against the Python reference.
+    escaped = json.dumps(
+        json.loads(support.line_json({**message, "metadata": {"text": "中文\nline", "nested": {"a": [1, {"b": 2}]}}})),
+        ensure_ascii=True,
+        sort_keys=True,
+    ).encode()
+    path = support.write_session_bytes(
+        support.session_file(tmp_path, "escaped-unicode"), header + b"\n" + escaped + b"\n"
+    )
+    assert_window_matches(path, 0, 0)
+    assert_context_matches(path)
 
 
 def test_usage_timing_and_cache_reporting_variants_match_python(tmp_path: Path):
