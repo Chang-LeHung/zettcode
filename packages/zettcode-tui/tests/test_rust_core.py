@@ -12,6 +12,7 @@ from zettcode.tui import ColorDepth, DifferentialRenderer, Span, StaticLines, St
 from zettcode.tui.core.geometry import Rect
 from zettcode.tui.core.scheduler import DEFAULT_CPU_BUDGET, DEFAULT_MAX_FPS, Scheduler
 from zettcode.tui.layout.scroll import ScrollView
+from zettcode.tui.render import display_width
 from zettcode.tui.render.canvas import RUST_CORE_AVAILABLE, Canvas
 
 PALETTE = [
@@ -316,6 +317,34 @@ def _filled(width: int, height: int, use_rust: bool) -> Canvas:
     return canvas
 
 
+def _wide_row(width: int, use_rust: bool) -> Canvas:
+    """Return one row of wide glyphs painted over a filled background."""
+    canvas = _filled(width, 1, use_rust)
+    canvas.draw_text(0, 0, "中文中文中文"[: width // 2], Style(foreground="#ff0000"))
+    return canvas
+
+
+def _assert_wide_glyphs_intact(canvas: Canvas) -> None:
+    """Fail when a row has an orphan continuation or a torn wide glyph."""
+    for y, row in enumerate(canvas.cells):
+        column = 0
+        while column < len(row):
+            cell = row[column]
+            assert not cell.continuation, f"row {y} column {column} is an orphan continuation cell"
+            width = display_width(cell.character)
+            if width > 1:
+                assert column + width <= len(row), f"wide glyph at ({column}, {y}) is cut by the row end"
+                for offset in range(1, width):
+                    tail = row[column + offset]
+                    assert tail.continuation and tail.character == "", f"missing tail at ({column + offset}, {y})"
+                column += width
+            else:
+                assert column + 1 >= len(row) or not row[column + 1].continuation, (
+                    f"one-column glyph at ({column}, {y}) owns a continuation cell"
+                )
+                column += 1
+
+
 def test_canvas_blit_row_copies_crops_and_keeps_wide_glyph_continuations():
     source = _blit_source(False)
 
@@ -328,6 +357,7 @@ def test_canvas_blit_row_copies_crops_and_keeps_wide_glyph_continuations():
     assert copied.cells[1][5] == source.cells[1][3]
     assert copied.cells[1][13].character == "X", "cells past the copied row are untouched"
     assert copied.cells[0] == _filled(14, 3, False).cells[0], "other rows are untouched"
+    _assert_wide_glyphs_intact(copied)
 
     cropped = _filled(12, 1, False)
     cropped.blit_row(source, -2, 0, width=5)
@@ -338,9 +368,13 @@ def test_canvas_blit_row_copies_crops_and_keeps_wide_glyph_continuations():
     clipped.blit_row(source, 10, 0, source_x=1, width=5)
     assert "".join(cell.character for cell in clipped.cells[0][10:]) == "el"
 
+    # source_x=2 is a continuation cell: that partial glyph is dropped and only the
+    # complete glyph 文 (columns 3-4) is copied, at destination columns 4-5.
     shifted = _filled(12, 1, False)
     shifted.blit_row(source, 3, 0, source_x=2, source_y=1, width=3)
-    assert [span for span in shifted.cells[0][3:6]] == list(source.cells[1][2:5])
+    assert [cell for cell in shifted.cells[0][4:6]] == list(source.cells[1][3:5])
+    assert shifted.cells[0][3].character == "X" and shifted.cells[0][6].character == "X"
+    _assert_wide_glyphs_intact(shifted)
 
     untouched = _filled(12, 2, False)
     untouched.blit_row(source, 0, 99)
@@ -348,6 +382,86 @@ def test_canvas_blit_row_copies_crops_and_keeps_wide_glyph_continuations():
     untouched.blit_row(source, 0, 0, width=0)
     untouched.blit_row(source, 0, 0, source_x=99)
     assert untouched.cells == _filled(12, 2, False).cells
+
+    with pytest.raises(TypeError, match="source must be a Canvas"):
+        untouched.blit_row(object(), 0, 0)  # type: ignore[arg-type]
+
+
+def test_canvas_blit_row_drops_partial_source_wide_glyphs_and_leaves_the_gap_untouched():
+    source = Canvas(8, 1, _use_rust=False)
+    source.draw_text(0, 0, "a中b文c", Style(bold=True))  # columns: a 中(1-2) b(3) 文(4-5) c(6)
+
+    trailing = _filled(8, 1, False)
+    trailing.blit_row(source, 0, 0, width=2)  # a + the leader of 中, whose tail is cut
+    assert trailing.cells[0][0].character == "a"
+    assert trailing.cells[0][1].character == "X", "the torn wide glyph is not copied"
+    _assert_wide_glyphs_intact(trailing)
+
+    leading = _filled(8, 1, False)
+    leading.blit_row(source, 0, 0, source_x=2, width=3)  # tail of 中 + b + leader of 文
+    assert leading.cells[0][0].character == "X"
+    assert leading.cells[0][1].character == "b"
+    assert leading.cells[0][2].character == "X"
+    _assert_wide_glyphs_intact(leading)
+
+    empty = _filled(8, 1, False)
+    empty.blit_row(source, 0, 0, source_x=1, width=1)  # only the leader of 中
+    empty.blit_row(source, 0, 0, source_x=2, width=1)  # only its tail
+    assert empty.cells == _filled(8, 1, False).cells, "a span with no complete glyph changes nothing"
+
+    narrow = Canvas(2, 1, _use_rust=False)
+    narrow.fill(0, 0, 2, 1, Style(background="#222222"), "X")
+    narrow.blit_row(source, 0, 0, width=None)  # destination edge cuts 中 after its leader
+    assert narrow.cells[0][0].character == "a"
+    assert narrow.cells[0][1].character == "X", "the wide glyph cut by the destination edge is dropped"
+    _assert_wide_glyphs_intact(narrow)
+
+
+def test_canvas_blit_row_clears_wide_glyphs_cut_by_the_destination_edges():
+    for use_rust in (False, True):
+        dest = _wide_row(12, use_rust)  # 中(0-1) 文(2-3) 中(4-5) 文(6-7) 中(8-9) 文(10-11)
+        ascii_source = Canvas(6, 1, _use_rust=use_rust)
+        ascii_source.draw_text(0, 0, "hello", Style(foreground="#00ff00"))
+
+        left_cut = dest
+        left_cut.blit_row(ascii_source, 1, 0, width=5)  # begins on 中's continuation
+        assert left_cut.cells[0][0].character == " "
+        assert left_cut.cells[0][0].continuation is False
+        assert left_cut.cells[0][0].style == Style(background="#222222")
+        assert "".join(cell.character for cell in left_cut.cells[0][1:6]) == "hello"
+        assert left_cut.cells[0][6].character == "文"
+        _assert_wide_glyphs_intact(left_cut)
+
+        right_cut = _wide_row(12, use_rust)
+        right_cut.blit_row(ascii_source, 2, 0, width=5)  # ends on 文's continuation at column 7
+        assert "".join(cell.character for cell in right_cut.cells[0][2:7]) == "hello"
+        assert right_cut.cells[0][7].character == " " and not right_cut.cells[0][7].continuation
+        assert right_cut.cells[0][7].style == Style(background="#222222")
+        _assert_wide_glyphs_intact(right_cut)
+
+        inside = _wide_row(4, use_rust)  # 中(0-1) 文(2-3)
+        one = Canvas(1, 1, _use_rust=use_rust)
+        one.draw_text(0, 0, "Z", Style(bold=True))
+        inside.blit_row(one, 1, 0)
+        assert inside.cells[0][0].character == " " and inside.cells[0][1].character == "Z"
+        assert inside.cells[0][2].character == "文" and inside.cells[0][3].continuation
+        _assert_wide_glyphs_intact(inside)
+
+
+def test_canvas_blit_row_handles_self_blit_on_both_backends():
+    for use_rust in (False, True):
+        moving = Canvas(8, 1, _use_rust=use_rust)
+        moving.draw_text(0, 0, "a中b文c", Style(bold=True))
+        moving.blit_row(moving, 3, 0, source_x=1, width=4)
+        assert [cell.character for cell in moving.cells[0]] == ["a", "中", "", "中", "", "b", "c", " "]
+        _assert_wide_glyphs_intact(moving)
+
+        cutting = Canvas(4, 1, _use_rust=use_rust)
+        cutting.draw_text(0, 0, "中文", Style(bold=True))
+        cutting.blit_row(cutting, 1, 0, source_x=0, width=2)
+        assert [cell.character for cell in cutting.cells[0]] == [" ", "中", "", " "]
+        assert cutting.cells[0][2].continuation is True
+        _assert_wide_glyphs_intact(cutting)
 
 
 @pytest.mark.skipif(not RUST_CORE_AVAILABLE, reason="Rust _tui_core extension is not compiled")
@@ -365,21 +479,37 @@ def test_rust_and_python_canvas_blit_row_match_including_mixed_backends():
         (0, 99, 0, 0, None),
         (0, 0, 0, 0, 0),
         (0, 0, 0, 0, 100),
+        (0, 0, 0, 0, -3),
+        (-(2**63), 0, 0, 0, None),
+        (0, 0, -(2**63), 0, None),
+        (-5, 0, 2**63 - 1, 0, 10),
+        (0, 0, -(2**63), 0, 2**63 - 1),
     ]
-    for x, y, source_x, source_y, width in cases:
-        py_dst = _filled(12, 3, False)
-        py_src = _blit_source(False)
-        py_dst.blit_row(py_src, x, y, source_x, source_y, width)
+    destinations = {
+        "filled": lambda use_rust: _filled(12, 3, use_rust),
+        "wide": lambda use_rust: _wide_row(12, use_rust),
+    }
+    for destination_name, destination in destinations.items():
+        for x, y, source_x, source_y, width in cases:
+            if destination_name == "wide":
+                y = 0
+            py_dst = destination(False)
+            py_src = _blit_source(False)
+            py_dst.blit_row(py_src, x, y, source_x, source_y, width)
 
-        rs_dst = _filled(12, 3, True)
-        rs_src = _blit_source(True)
-        rs_dst.blit_row(rs_src, x, y, source_x, source_y, width)
-        assert rs_dst.cells == py_dst.cells, (x, y, source_x, source_y, width)
+            rs_dst = destination(True)
+            rs_src = _blit_source(True)
+            rs_dst.blit_row(rs_src, x, y, source_x, source_y, width)
+            assert rs_dst.cells == py_dst.cells, (destination_name, x, y, source_x, source_y, width)
+            _assert_wide_glyphs_intact(rs_dst)
 
-        mixed_dst = _filled(12, 3, True)
-        mixed_dst.blit_row(py_src, x, y, source_x, source_y, width)
-        assert mixed_dst.cells == py_dst.cells
+            mixed_dst = destination(True)
+            mixed_dst.blit_row(py_src, x, y, source_x, source_y, width)
+            assert mixed_dst.cells == py_dst.cells
+            _assert_wide_glyphs_intact(mixed_dst)
 
-        mixed_src = _filled(12, 3, False)
-        mixed_src.blit_row(rs_src, x, y, source_x, source_y, width)
-        assert mixed_src.cells == py_dst.cells
+            mixed_src = destination(False)
+            mixed_src.blit_row(rs_src, x, y, source_x, source_y, width)
+            assert mixed_src.cells == py_dst.cells
+            _assert_wide_glyphs_intact(mixed_src)
+            _assert_wide_glyphs_intact(py_dst)

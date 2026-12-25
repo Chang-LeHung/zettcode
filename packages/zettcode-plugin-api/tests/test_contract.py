@@ -239,7 +239,7 @@ def test_modes_are_normalized_when_a_command_or_subcommand_is_made_and_a_bare_st
 
 
 def test_presenters_cache_tool_aliases_including_none_per_registry():
-    from zettcode.plugin_api.presenters import ToolRenderingAlias
+    from zettcode.plugin_api.presenters import ToolDisplayMode, ToolRenderingAlias
 
     class Aliases(Presenter):
         def __init__(self) -> None:
@@ -268,3 +268,11 @@ def test_presenters_cache_tool_aliases_including_none_per_registry():
     rebuilt = registry.replacing()
     assert rebuilt.tool_rendering_alias("ssh__read") == alias
     assert provider.calls == ["ssh__read", "unknown", "ssh__read"], "a new registry has its own cache"
+
+    assert registry.with_tool_display(ToolDisplayMode.DETAILED) is registry
+    assert registry.with_tool_display(ToolDisplayMode.COMPACT) is not registry
+    assert registry.tool_rendering_alias("ssh__read") == alias
+    assert provider.calls == ["ssh__read", "unknown", "ssh__read"], "the original registry keeps its own cache"
+    display = registry.with_tool_display(ToolDisplayMode.COMPACT)
+    assert display.tool_rendering_alias("ssh__read") == alias
+    assert provider.calls == ["ssh__read", "unknown", "ssh__read", "ssh__read"]

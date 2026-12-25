@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import shutil
 import subprocess
 from pathlib import Path
@@ -578,6 +579,20 @@ def test_untracked_cache_reuses_an_unchanged_file_without_reopening_it(repo: Pat
     opens.clear()
     assert read_git_status(repo, untracked_cache=cache).added == 3
     assert len(opens) == 1, "a changed file is read again"
+
+
+@needs_git
+def test_untracked_cache_rereads_a_same_size_file_whose_mtime_changed(repo: Path):
+    target = repo / "a.txt"
+    target.write_text("a\nb\n", encoding="utf-8")
+    cache: dict[tuple[Path, int, int], tuple[int, int]] = {}
+    assert read_git_status(repo, untracked_cache=cache).added == 2
+
+    info = target.stat()
+    target.write_text("abcd", encoding="utf-8")  # same 4 bytes, but one line now
+    os.utime(target, ns=(info.st_atime_ns, info.st_mtime_ns + 1_000_000_000))
+    assert target.stat().st_size == info.st_size
+    assert read_git_status(repo, untracked_cache=cache).added == 1
 
 
 @needs_git

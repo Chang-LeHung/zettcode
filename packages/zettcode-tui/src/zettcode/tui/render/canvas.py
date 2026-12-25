@@ -382,6 +382,11 @@ class Canvas:
         This is a raw cell copy, continuation cells included, so a cached off-screen
         row can be blitted back without re-drawing its glyphs.
 
+        A wide glyph is never torn: a source span that starts or ends inside one
+        drops the partial glyph, and an existing wide glyph whose leading or
+        continuation cell overlaps the destination span is cleared to blank cells
+        (keeping only their background) before the copy is written.
+
         Args:
             source: Canvas to copy from.
             x: Destination column; a negative value crops the left of the span.
@@ -390,13 +395,15 @@ class Canvas:
             source_y: Source row; outside the source canvas nothing is copied.
             width: Columns to copy; ``None`` copies to the end of the source row.
         """
-        if self._rust is not None and source is not self and source._rust is not None:
-            self._cells = None
-            self._rust.blit_row(source._rust, x, y, source_x, source_y, width)
-            return
+        if not isinstance(source, Canvas):
+            raise TypeError(f"blit_row source must be a Canvas, not {type(source).__name__}")
         if y < 0 or y >= self.height:
             return
         if source_y < 0 or source_y >= source.height:
+            return
+        if self._rust is not None and source is not self and source._rust is not None:
+            self._cells = None
+            self._rust.blit_row(source._rust, x, y, source_x, source_y, width)
             return
         count = source.width - source_x if width is None else width
         if count <= 0:
@@ -419,24 +426,54 @@ class Canvas:
         length = min(length, self.width - dst_x, source.width - src_x)
         if length <= 0:
             return
-        if source._rust is not None:
-            source_row = source.row_cells(source_y)[src_x : src_x + length]
-        else:
-            assert source._cells is not None
-            source_row = source._cells[source_y][src_x : src_x + length]
+
+        # Snapshot the source row, so a canvas blitted onto itself still reads the
+        # cells it had before the copy.
+        source_row = source.row_cells(source_y)
+        # A span that starts inside a wide glyph drops the glyph's trailing continuation cells.
+        trim = 0
+        while trim < length and source_row[src_x + trim].continuation:
+            trim += 1
+        if trim:
+            src_x += trim
+            dst_x += trim
+            length -= trim
+            if length <= 0:
+                return
+        # A span that stops inside a wide glyph drops its leader as well.
+        end = src_x + length
+        if end < source.width and source_row[end].continuation:
+            while end > src_x and source_row[end - 1].continuation:
+                end -= 1
+            length = end - src_x - 1
+            if length <= 0:
+                return
+        copied = source_row[src_x : src_x + length]
+        dst_end = dst_x + length
+
         if self._rust is not None:
             self._cells = None
-            for offset, cell in enumerate(source_row):
-                self._rust.set_cell_raw(
-                    dst_x + offset,
-                    y,
-                    cell.character,
-                    _style_id(cell.style),
-                    cell.continuation,
-                )
+            dest_row = self.row_cells(y)
+            cleared: list[int] = []
+            for column in (dst_x, dst_end):
+                if column < self.width and dest_row[column].continuation:
+                    span = _glyph_span(dest_row, column)
+                    if span is not None:
+                        self._clear_glyph_at(dest_row, column)
+                        lead, last = span
+                        cleared.extend(range(lead, last + 1))
+            for column in cleared:
+                cell = dest_row[column]
+                self._rust.set_cell_raw(column, y, cell.character, _style_id(cell.style), cell.continuation)
+            for offset, cell in enumerate(copied):
+                self._rust.set_cell_raw(dst_x + offset, y, cell.character, _style_id(cell.style), cell.continuation)
             return
         assert self._cells is not None
-        self._cells[y][dst_x : dst_x + length] = source_row
+        row = self._cells[y]
+        for column in (dst_x, dst_end):
+            if column < self.width and row[column].continuation:
+                self._clear_glyph_at(row, column)
+        row[dst_x:dst_end] = copied
 
     def fill(self, x: int, y: int, width: int, height: int, style: Style, character: str = " ") -> None:
         """Fill one clipped rectangle.

@@ -49,26 +49,37 @@ class Style:
         reverse: bool = False,
     ) -> Style:
         """Return the shared instance for these seven style fields, bounded by ``_STYLE_CACHE_LIMIT``."""
-        key = (foreground, background, bool(bold), bool(italic), bool(dim), bool(strike), bool(reverse))
-        cached = _STYLE_CACHE.get(key)
-        if cached is not None:
-            return cached
-        if len(_STYLE_CACHE) >= _STYLE_CACHE_LIMIT:
-            _STYLE_CACHE.clear()
+        fields = (foreground, background, bool(bold), bool(italic), bool(dim), bool(strike), bool(reverse))
+        if cls is Style:
+            cached = _STYLE_CACHE.get(fields)
+            if cached is not None:
+                return cached
+            if len(_STYLE_CACHE) >= _STYLE_CACHE_LIMIT:
+                _STYLE_CACHE.clear()
         style = super().__new__(cls)
-        object.__setattr__(style, "foreground", key[0])
-        object.__setattr__(style, "background", key[1])
-        object.__setattr__(style, "bold", key[2])
-        object.__setattr__(style, "italic", key[3])
-        object.__setattr__(style, "dim", key[4])
-        object.__setattr__(style, "strike", key[5])
-        object.__setattr__(style, "reverse", key[6])
-        object.__setattr__(style, "_hash_cache", hash(key))
-        _STYLE_CACHE[key] = style
+        object.__setattr__(style, "foreground", fields[0])
+        object.__setattr__(style, "background", fields[1])
+        object.__setattr__(style, "bold", fields[2])
+        object.__setattr__(style, "italic", fields[3])
+        object.__setattr__(style, "dim", fields[4])
+        object.__setattr__(style, "strike", fields[5])
+        object.__setattr__(style, "reverse", fields[6])
+        object.__setattr__(style, "_hash_cache", hash(fields))
+        if cls is Style:
+            _STYLE_CACHE[fields] = style
         return style
 
-    def __init__(self, *args: object, **kwargs: object) -> None:
-        """The fields are set in ``__new__``; an empty ``__init__`` lets ``dataclasses.replace`` build a copy."""
+    def __init__(
+        self,
+        foreground: str | None = None,
+        background: str | None = None,
+        bold: bool = False,
+        italic: bool = False,
+        dim: bool = False,
+        strike: bool = False,
+        reverse: bool = False,
+    ) -> None:
+        """The fields are set in ``__new__``; the explicit signature serves ``dataclasses.replace`` and type checkers."""
 
     def __reduce__(self) -> tuple[type[Style], tuple[str | None, str | None, bool, bool, bool, bool, bool]]:
         """Rebuild through the constructor, so copying or unpickling reuses the interned instance."""
