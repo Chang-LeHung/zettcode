@@ -193,13 +193,27 @@ def test_installed_harnesses_report_the_modes_their_daemons_accept(installed):
 
     assert daemon_permissions("claude-code") == ("deny", "auto")
     assert daemon_default_permission("claude-code") == "auto"
-    assert daemon_permissions("agy") == ("auto",)
-    assert daemon_default_permission("agy") == "auto"
+    agy = ("auto",) if os.name == "posix" else ()
+    assert daemon_permissions("agy") == agy
+    assert daemon_default_permission("agy") == ("auto" if os.name == "posix" else None)
     codex = ("read-only", "workspace-write") if os.name == "posix" else ()
     assert daemon_permissions("codex") == codex
     assert daemon_default_permission("codex") == ("workspace-write" if os.name == "posix" else None)
     assert daemon_permissions("not-installed") == ()
     assert daemon_default_permission("not-installed") is None
+
+
+def test_the_installed_agy_descriptor_marks_its_daemons_posix_only(installed):
+    from zettcode.sdk.harnesses import daemon_default_permission, daemon_permissions, daemon_supported
+
+    capabilities = harnesses.external_backends()["agy"].descriptor.capabilities
+    assert capabilities.daemon_posix_only
+    assert daemon_supported(capabilities, platform="posix")
+    assert not daemon_supported(capabilities, platform="nt")
+    assert daemon_permissions("agy", platform="posix") == ("auto",)
+    assert daemon_default_permission("agy", platform="posix") == "auto"
+    assert daemon_permissions("agy", platform="nt") == ()
+    assert daemon_default_permission("agy", platform="nt") is None
 
 
 def test_a_saved_external_daemon_accepts_auto_for_any_harness(tmp_path):
