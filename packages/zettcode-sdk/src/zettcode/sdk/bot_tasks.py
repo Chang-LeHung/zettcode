@@ -29,7 +29,7 @@ from zettcode.filelock import SingletonLock
 from zettcode.paths import DEFAULT_BOT_TASKS_DIR
 from zettcode.session_mode import normalize_bot_id
 
-from .errors import BotNotFoundError, BotTaskNotFoundError, ConfigurationError
+from .errors import BotNotFoundError, BotTaskNotFoundError, ConfigurationError, ZettCodeError
 
 __all__ = [
     "VALID_TASK_STATUSES",
@@ -203,6 +203,20 @@ class BotTaskStore:
         except ValueError as error:
             raise ConfigurationError(f"Bot ledger path escaped tasks_dir: {bot_id!r}") from error
         return target
+
+    def ledger_stamp(self, bot_id: str) -> tuple[int, int, int] | None:
+        """Return a cheap change fingerprint of ``bot_id``'s ledger file, or ``None`` when it is absent.
+
+        The fingerprint is ``(st_mtime_ns, st_size, st_ino)``. A ledger is replaced atomically on every write, so a
+        write from another process (a server hosting the Bot conversation) changes at least the inode and mtime,
+        even when the file size happens to stay the same. Nothing here reads or parses the JSON, creates the file,
+        or takes the ledger lock; a malformed Bot id or an unreadable file has no fingerprint.
+        """
+        try:
+            info = self._ledger_path(bot_id).stat()
+        except (OSError, ZettCodeError):
+            return None
+        return (info.st_mtime_ns, info.st_size, info.st_ino)
 
     @contextlib.contextmanager
     def _file_lock(self, bot_id: str) -> Iterator[None]:

@@ -5,11 +5,18 @@ from __future__ import annotations
 from pathlib import Path
 from types import SimpleNamespace
 
+from test_bots_api import _init_git_repo
+
 from server_fakes import FakeClient
-from zettcode.sdk.bot_runner import BotCoordinator, reset_default_coordinator, set_default_coordinator
+from zettcode.sdk.bot_runner import (
+    BotCoordinator,
+    get_default_coordinator,
+    reset_default_coordinator,
+    set_default_coordinator,
+)
 from zettcode.sdk.bot_tasks import BotTaskStore
 from zettcode.sdk.bots import BotRegistry
-from zettcode.sdk.types import IncomingMessage
+from zettcode.sdk.types import DaemonInfo, IncomingMessage
 from zettcode.sdk.worktrees import WorktreeManager
 from zettcode.server.runner import Runner
 from zettcode.server.settings import Settings
@@ -142,10 +149,126 @@ async def test_the_bound_host_dispatches_through_the_open_bot_conversation(tmp_p
         await runner.start()
         client.session.set_mode(MODE_BOT, bot_id="rel")
         bot = coordinator.create_bot("Release", tmp_path, bot_id="rel", session_id="session-1")
+        # ``runner.bots`` was never read: raising the client bound the coordinator's host hook itself.
+        assert coordinator.hosted(bot) is True
+        assert coordinator._hosting_client(bot) is client
         assert runner.bots is coordinator
+        await runner.close()
+    finally:
+        reset_default_coordinator()
+        await coordinator.aclose()
+
+
+async def test_start_binds_the_process_coordinator_without_reading_the_bots_property(tmp_path: Path):
+    client = FakeClient()
+    runner = Runner(Settings(workspace=tmp_path, token=None), lambda: client)
+    coordinator = BotCoordinator(
+        registry=BotRegistry(tmp_path / "bots.json"),
+        tasks=BotTaskStore(tmp_path / "tasks"),
+        worktrees=WorktreeManager(tmp_path / "worktrees"),
+    )
+    set_default_coordinator(coordinator)
+    try:
+        await runner.start()
+        # The Bot orchestrator extension resolves the process-shared coordinator while the client is built; the
+        # runner must have bound it before any request reaches ``/bots`` or reads ``runner.bots``.
+        assert coordinator._bot_client is not None
+        client.session.set_mode(MODE_BOT, bot_id="rel")
+        bot = coordinator.create_bot("Release", tmp_path, bot_id="rel", session_id=client.session.id)
         assert coordinator.hosted(bot) is True
         assert coordinator._hosting_client(bot) is client
         await runner.close()
     finally:
         reset_default_coordinator()
         await coordinator.aclose()
+
+
+async def test_dispatch_through_the_host_bound_at_start_reaches_the_bot_session_client(tmp_path: Path):
+    repo = tmp_path / "repo"
+    _init_git_repo(repo)
+    client = FakeClient()
+    spawned: list[str] = []
+
+    async def fake_spawn(workspace: Path, **kwargs) -> DaemonInfo:
+        spawned.append(str(workspace))
+        return DaemonInfo(
+            session_id="daemon-1",
+            workspace=str(workspace),
+            status="working",
+            name=str(kwargs.get("name", "")),
+            permission=str(kwargs.get("permission", "full")),
+        )
+
+    async def fake_stop(session_id: str, *, force: bool = True, keep: bool = False) -> str:
+        del session_id, force, keep
+        return "stopped"
+
+    coordinator = BotCoordinator(
+        registry=BotRegistry(tmp_path / "bots.json"),
+        tasks=BotTaskStore(tmp_path / "tasks"),
+        worktrees=WorktreeManager(tmp_path / "worktrees"),
+        spawn_worker=fake_spawn,
+        stop_worker=fake_stop,
+        list_workers=lambda: [],
+    )
+    runner = Runner(Settings(workspace=repo, token=None), lambda: client)
+    set_default_coordinator(coordinator)
+    try:
+        await runner.start()
+        client.session.set_mode(MODE_BOT, bot_id="rel")
+        bot = coordinator.create_bot("Release", repo, bot_id="rel", session_id=client.session.id)
+        # A server-hosted Bot session dispatches through the client this server opened, without any /bots request.
+        task = await coordinator.dispatch_task(bot.bot_id, "Build", "Build it")
+        assert task.daemon_session_id == "daemon-1"
+        assert spawned == [str(task.worktree_path)]
+        assert len(client.sent) == 1
+        assert client.sent[0][0] == "daemon-1"
+        assert client.sent_direct == [True]
+        await runner.close()
+    finally:
+        reset_default_coordinator()
+        await coordinator.aclose()
+
+
+async def test_the_built_client_sees_the_injected_coordinator_not_the_process_default(tmp_path: Path):
+    injected = BotCoordinator(
+        registry=BotRegistry(tmp_path / "injected-bots.json"), tasks=BotTaskStore(tmp_path / "injected")
+    )
+    process_default = BotCoordinator(
+        registry=BotRegistry(tmp_path / "default-bots.json"), tasks=BotTaskStore(tmp_path / "default")
+    )
+    client = FakeClient()
+    seen: list[BotCoordinator] = []
+
+    def factory() -> FakeClient:
+        # What a Bot plugin extension does while the client activates: resolve the process coordinator.
+        seen.append(get_default_coordinator())
+        return client
+
+    runner = Runner(Settings(workspace=tmp_path, token=None), factory, bot_coordinator=injected)
+    set_default_coordinator(process_default)
+    try:
+        await runner.start()
+        assert seen == [injected], "the client is built under the runner's coordinator override"
+        # An injected coordinator keeps its own host hooks; the process default is not bound by this runner.
+        assert injected._bot_client is None
+        assert process_default._bot_client is None
+        assert runner.bots is injected
+        await runner.close()
+    finally:
+        reset_default_coordinator()
+        await injected.aclose()
+        await process_default.aclose()
+
+
+async def test_start_creates_and_binds_the_process_coordinator_when_none_exists(tmp_path: Path):
+    reset_default_coordinator()
+    runner = Runner(Settings(workspace=tmp_path, token=None), lambda: FakeClient())
+    try:
+        await runner.start()
+        coordinator = get_default_coordinator()
+        assert runner.bots is coordinator
+        assert coordinator._bot_client is not None
+        await runner.close()
+    finally:
+        reset_default_coordinator()

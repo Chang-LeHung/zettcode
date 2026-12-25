@@ -1730,7 +1730,13 @@ class Runner:
         """
         from zettcode.sdk.bot_runner import use_bot_coordinator
 
-        with use_bot_coordinator(self._bots):
+        # Resolve ``bots`` here, before the client builds its plugins: the property creates the process-shared
+        # coordinator on first use and binds this runner's Bot-session host hook to it, and the Bot orchestrator
+        # extension captures the coordinator while it activates. Using the raw ``_bots`` would leave a coordinator
+        # this runner created unbound whenever no request has reached ``/bots`` yet, so every dispatch from the
+        # server-hosted Bot session would report that the session is not open in this process.
+        coordinator = self.bots
+        with use_bot_coordinator(coordinator):
             return await self._build_client(
                 model=model, effort=effort, permission=permission, harness=harness, resume=resume
             )

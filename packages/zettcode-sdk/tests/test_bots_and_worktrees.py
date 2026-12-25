@@ -322,6 +322,35 @@ def test_task_store_creates_lists_gets_updates_and_deletes_records(tmp_path: Pat
     store.delete_bot_tasks("bot-1")
 
 
+def test_task_store_ledger_stamp_tracks_each_atomic_write(tmp_path: Path):
+    now = [1_000.0]
+    store = BotTaskStore(tmp_path / "tasks", clock=lambda: now[0])
+    other = BotTaskStore(tmp_path / "tasks", clock=lambda: now[0])
+
+    # A missing ledger has no fingerprint, and reading the stamp creates nothing on disk.
+    assert store.ledger_stamp("bot-1") is None
+    assert not (tmp_path / "tasks").exists()
+    assert store.ledger_stamp("   ") is None
+    assert store.ledger_stamp("../escape") is None
+
+    task = store.create_task("bot-1", "One", "Do it", task_id="t1")
+    stamp = store.ledger_stamp("bot-1")
+    assert stamp is not None and len(stamp) == 3
+    # A fresh store over the same directory reads the same fingerprint without parsing the ledger.
+    assert other.ledger_stamp("bot-1") == stamp
+    assert store.ledger_stamp("bot-1") == stamp
+
+    # A write from another store (same clock, so timestamps alone would not tell) changes the fingerprint.
+    other.update_task("bot-1", task.task_id, status="completed", note="done")
+    changed = store.ledger_stamp("bot-1")
+    assert changed is not None and changed != stamp
+    assert store.ledger_stamp("bot-1") == changed
+
+    # Removing the ledger removes the fingerprint.
+    store.delete_bot_tasks("bot-1")
+    assert store.ledger_stamp("bot-1") is None
+
+
 def test_task_record_roundtrip_statuses_and_malformed_records():
     assert VALID_TASK_STATUSES == frozenset({"running", "completed", "failed", "cancelled"})
     status: TaskStatus = "failed"

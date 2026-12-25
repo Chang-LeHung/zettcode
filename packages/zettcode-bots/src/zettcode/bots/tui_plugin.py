@@ -243,6 +243,9 @@ class BotsTuiPlugin(TuiPlugin):
         if self._panel is not None:
             self._panel.set_on_edit_bot(lambda bot_id: self._open_edit_bot_modal(host, bot_id))
             self._panel.set_store_root_provider(lambda workspace: _host_store_root(host, workspace))
+            # A ledger write made by the workspace server process refreshes the task panel; re-sync the left
+            # sidebar's BOTS running counts from the same refresh instead of waiting for a manual action.
+            self._panel.set_on_tasks_changed(_request_refresh)
 
             def _sync_on_mount(_bot_id: str) -> None:
                 async def _sync() -> None:
