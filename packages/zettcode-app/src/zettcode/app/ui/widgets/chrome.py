@@ -124,20 +124,20 @@ class DetailPage(DocumentPage):
 
         all_labels = [label for _, pairs in self._sections for label, _ in pairs]
         label_width = (max((display_width(label) for label in all_labels), default=0) + 2) if all_labels else 0
-        stacked = width < label_width + 16
+        stacked = width < label_width + 16 or (label_width > 16 and label_width > (width * 2) // 5)
         lines: list[TextLine] = []
         for heading, pairs in self._sections:
             if lines:
                 lines.append(TextLine(()))
-            lines.extend(TextLine((Span(row, heading_style),)) for row in wrap_columns(heading, width))
-            rule_width = min(width, max(display_width(heading) + 4, 24))
-            lines.append(TextLine((Span(RULE_GLYPH * rule_width, rule_style),)))
+            lines.extend(TextLine((Span(row, heading_style),)) for row in wrap_words(heading, width))
+            lines.append(TextLine((Span(RULE_GLYPH * max(1, width), rule_style),)))
             for label, raw_value in pairs:
                 value = terminal_safe(raw_value) or EMPTY_VALUE
                 if stacked:
-                    lines.extend(TextLine((Span(row, label_style),)) for row in wrap_columns(label, width))
+                    lines.extend(TextLine((Span(row, label_style),)) for row in wrap_words(label, width))
                 room = max(1, width if stacked else width - label_width)
-                wrapped = [row for part in value.split("\n") for row in wrap_columns(part, room)]
+                wrap_fn = wrap_words if room >= 24 else wrap_columns
+                wrapped = [row for part in value.split("\n") for row in wrap_fn(part, room)]
                 for idx, row in enumerate(wrapped):
                     label_cell = label if idx == 0 else ""
                     padded_label = label_cell + " " * max(0, label_width - display_width(label_cell))

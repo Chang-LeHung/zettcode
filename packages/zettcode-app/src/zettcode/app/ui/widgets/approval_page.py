@@ -8,7 +8,18 @@ from dataclasses import dataclass
 from zettcode._compat import StrEnum
 from zettcode.plugin_api.panels import pressed
 from zettcode.tui import MARKER, SEPARATOR, Canvas, Host, MouseAction, MouseEvent, Widget
-from zettcode.tui.render import ELLIPSIS, SHELL, Span, Style, display_width, highlight, truncate, wrap_spans
+from zettcode.tui.render import (
+    ELLIPSIS,
+    SHELL,
+    Span,
+    Style,
+    display_width,
+    highlight,
+    truncate,
+    wrap_columns,
+    wrap_spans,
+)
+from zettcode.tui.widgets.chrome import tail_text
 
 
 class ApprovalChoice(StrEnum):
@@ -149,6 +160,9 @@ class ApprovalPage(Widget):
         self.work_dir = work_dir
         self.options = self._options(remember_supported, permission)
         self.selected = 0
+        self._command_offset = 0
+        self._command_total = 0
+        self._command_visible = 0
 
     @staticmethod
     def _options(remember_supported: bool, permission: str = "ask") -> tuple[ApprovalOption, ...]:
@@ -252,6 +266,12 @@ class ApprovalPage(Widget):
                 self.move(-1)
             case "down":
                 self.move(1)
+            case "page_up":
+                if self._scroll_command(-max(1, self._command_visible - 1)):
+                    host.invalidate()
+            case "page_down":
+                if self._scroll_command(max(1, self._command_visible - 1)):
+                    host.invalidate()
             case "enter":
                 self.activate()
             case digit if digit.isascii() and digit.isdigit() and 1 <= int(digit) <= len(self.options):
@@ -261,17 +281,59 @@ class ApprovalPage(Widget):
                 return False
         return True
 
-    def _handle_mouse(self, event: MouseEvent) -> bool:
-        """Commit a clicked option row, the way Enter commits the highlighted one."""
-        if event.action is not MouseAction.DOWN or not self.rect.contains(event.x, event.y):
+    def _scroll_command(self, delta: int) -> bool:
+        """Scroll the command preview when a long command overflows its vertical budget."""
+        if self._command_total <= self._command_visible or self._command_visible <= 0:
             return False
-        top = self.rect.y + 6 + len(self._command_rows(max(0, self.rect.width - 4))) + (1 if self.work_dir else 0)
+        limit = max(0, self._command_total - self._command_visible)
+        updated = min(limit, max(0, self._command_offset + delta))
+        if updated == self._command_offset:
+            return False
+        self._command_offset = updated
+        return True
+
+    def _handle_mouse(self, event: MouseEvent) -> bool:
+        """Commit a clicked option row, or scroll the command preview with the wheel."""
+        if not self.rect.contains(event.x, event.y):
+            return False
+        if event.action in (MouseAction.SCROLL_UP, MouseAction.SCROLL_DOWN):
+            return self._scroll_command(-3 if event.action is MouseAction.SCROLL_UP else 3)
+        if event.action is not MouseAction.DOWN:
+            return False
+        room = max(0, self.rect.width - 4)
+        work_dir_rows = self._work_dir_rows(room)
+        top = self.rect.y + 6 + len(self._command_rows(room, work_dir_count=len(work_dir_rows))) + len(work_dir_rows)
         index = event.y - top
         if not 0 <= index < len(self.options):
             return False
         self.selected = index
         self.activate()
         return True
+
+    def _work_dir_rows(self, room: int) -> list[str]:
+        """Return wrapped rows for ``work_dir`` so long paths never lose their leaf directory."""
+        if not self.work_dir or room <= 0:
+            return []
+        label = f"in {self.work_dir}"
+        if display_width(label) <= room:
+            return [label]
+        # Allow up to two wrapped lines when height can spare it; otherwise keep the trailing path.
+        spare = self.rect.height - len(self.options) - self.FIXED_ROWS
+        if spare >= 4 and room >= 8:
+            first = wrap_columns(label, room)[0]
+            # Prefer breaking at a path separator so the leaf directory name stays intact.
+            for sep in ("/", "\\"):
+                cut = first.rfind(sep)
+                if cut >= max(4, len(first) // 2) and cut + 1 < len(label):
+                    first = label[: cut + 1]
+                    break
+            rest = label[len(first) :]
+            if not rest:
+                return [first]
+            cont_room = max(1, room - 3)
+            second = rest if display_width(rest) <= cont_room else tail_text(rest, cont_room)
+            return [first, f"   {second}"]
+        return [f"in {tail_text(self.work_dir, max(1, room - 3))}"]
 
     def render(self, canvas: Canvas) -> None:
         """Fill the panel, then draw the question, the command, and the options."""
@@ -292,20 +354,19 @@ class ApprovalPage(Widget):
         room = max(0, self.rect.width - 4)
         heading = Style(foreground=theme.text, bold=True)
         hint = Style(foreground=theme.muted)
-        canvas.draw_text(x, self.rect.y + 1, self.QUESTION, heading, max_width=room)
-        canvas.draw_text(
-            x,
-            self.rect.y + 3,
-            f"Environment: {self.environment} {SEPARATOR} Permission: {self.permission}",
-            hint,
-            max_width=room,
-        )
-        rows = self._command_rows(room)
+        question = self.QUESTION if display_width(self.QUESTION) <= room else truncate("Run this command?", room)
+        canvas.draw_text(x, self.rect.y + 1, question, heading, max_width=room)
+        meta = f"Environment: {self.environment} {SEPARATOR} Permission: {self.permission}"
+        if display_width(meta) > room:
+            meta = truncate(f"Env: {self.environment} {SEPARATOR} Perm: {self.permission}", room)
+        canvas.draw_text(x, self.rect.y + 3, meta, hint, max_width=room)
+        work_dir_rows = self._work_dir_rows(room)
+        rows = self._command_rows(room, work_dir_count=len(work_dir_rows))
         for offset, spans in enumerate(rows):
             canvas.draw_spans(x, self.rect.y + 5 + offset, spans, max_width=room)
         top = self.rect.y + 6 + len(rows)
-        if self.work_dir:
-            canvas.draw_text(x, top, f"in {self.work_dir}", hint, max_width=room)
+        for line in work_dir_rows:
+            canvas.draw_text(x, top, line, hint, max_width=room)
             top += 1
         tier = self._row_tier(room)
         for index, option in enumerate(self.options):
@@ -332,12 +393,13 @@ class ApprovalPage(Widget):
         """Return the key hint drawn after one row's label."""
         return f" ({_KEY_HINTS.get(option.key, option.key)})"
 
-    def _command_rows(self, width: int) -> list[tuple[Span, ...]]:
-        """Return the highlighted command, wrapped and cut to the rows that fit.
+    def _command_rows(self, width: int, *, work_dir_count: int | None = None) -> list[tuple[Span, ...]]:
+        """Return the highlighted command, wrapped and scrollable when longer than the panel.
 
         The first row carries a ``$`` prompt and continuation rows are indented,
-        the way a shell transcript reads. A command longer than the panel leaves
-        a lone ellipsis row rather than looking complete.
+        the way a shell transcript reads. A command longer than the panel shows a
+        scrollable window and a status line naming the visible line range and
+        ``PgUp/PgDn`` so the full command is always inspectable before approving.
         """
         code = self.theme.code
         prompt = Span("$ ", Style(foreground=self.theme.accent, bold=True))
@@ -346,10 +408,26 @@ class ApprovalPage(Widget):
         for line in self.command.splitlines() or [""]:
             for chunk in wrap_spans(highlight(line, SHELL, code), max(1, width - 2)):
                 rows.append((prompt if not rows else indent, *chunk))
-        budget = max(0, self.rect.height - len(self.options) - self.FIXED_ROWS - (1 if self.work_dir else 0))
+        dir_rows = (1 if self.work_dir else 0) if work_dir_count is None else work_dir_count
+        budget = max(0, self.rect.height - len(self.options) - self.FIXED_ROWS - dir_rows)
+        self._command_total = len(rows)
         if len(rows) <= budget:
+            self._command_visible = len(rows)
+            self._command_offset = 0
             return rows
-        return [*rows[: max(0, budget - 1)], (indent, Span(ELLIPSIS, Style(foreground=self.theme.muted)))]
+        visible = max(0, budget - 1)
+        self._command_visible = visible
+        max_offset = max(0, len(rows) - visible)
+        self._command_offset = min(max(0, self._command_offset), max_offset)
+        window = rows[self._command_offset : self._command_offset + visible]
+        start = self._command_offset + 1
+        end = self._command_offset + len(window)
+        status = f"{ELLIPSIS} lines {start}\u2013{end}/{len(rows)} {SEPARATOR} PgUp/PgDn to scroll"
+        if display_width(status) > max(1, width - 2):
+            status = f"{ELLIPSIS} {start}\u2013{end}/{len(rows)} {SEPARATOR} PgUp/PgDn"
+        if display_width(status) > max(1, width - 2):
+            status = truncate(f"{ELLIPSIS} {start}\u2013{end}/{len(rows)}", max(1, width - 2))
+        return [*window, (indent, Span(status, Style(foreground=self.theme.muted)))]
 
     def _render_option(self, canvas: Canvas, y: int, index: int, option: ApprovalOption, *, tier: int = 0) -> None:
         """Draw one numbered row, banding the highlighted one.

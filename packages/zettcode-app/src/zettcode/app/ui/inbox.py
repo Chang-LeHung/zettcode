@@ -26,7 +26,7 @@ from zettcode.tui import (
     Style,
     Theme,
 )
-from zettcode.tui.render import truncate
+from zettcode.tui.render import truncate, wrap_words
 
 from ..operator_inbox import APPROVAL_HISTORY_LIMIT, ApprovalReceipt, InboxItem
 from .shell import PAGE_SCREEN, TOAST_SCREEN, ShellState
@@ -113,7 +113,10 @@ def _note_row(item: InboxItem) -> ListItem:
 def _receipt_row(receipt: ApprovalReceipt) -> ListItem:
     decision = _decision(receipt)
     glyph = "\u2713" if receipt.allowed else "\u2715"
-    detail = f"{receipt.decided_at:%Y-%m-%d %H:%M:%S} UTC \u00b7 Session: {_one_line(receipt.session_id)}"
+    detail = (
+        f"{receipt.decided_at:%Y-%m-%d %H:%M:%S} UTC \u00b7 Session: {_one_line(receipt.session_id)}"
+        f" \u00b7 Request: {_one_line(receipt.request_id)}"
+    )
 
     def parts(theme: Theme) -> tuple[tuple[str, str | None], ...]:
         colour = theme.addition if receipt.allowed else theme.error
@@ -201,17 +204,27 @@ class _InboxPage(ListPage):
             self.layout(self.rect)
         self.invalidate()
 
+    def _banner_rows(self, room: int) -> tuple[list[str], list[str]]:
+        """Wrap warning and status banner strings to ``room`` columns (capped to keep list usable)."""
+        if room <= 0:
+            return [], []
+        warn = wrap_words(self.receipt_warning, room)[:2] if self.receipt_warning else []
+        status = wrap_words(self._status_line, room)[:2] if self._status_line else []
+        return warn, status
+
     def layout(self, rect: Rect) -> None:
         Widget_layout = super(ListPage, self).layout
         Widget_layout(rect)
         if rect.empty:
             self.list.layout(Rect(rect.x, rect.y, 0, 0))
             return
-        extra = int(bool(self._status_line)) + int(bool(self.receipt_warning))
+        room = max(0, rect.width - 4)
+        warn_rows, status_rows = self._banner_rows(room)
+        extra = len(warn_rows) + len(status_rows)
         top = rect.y + 3 + extra
         footer_rows = 2 if rect.height >= 6 else 1
         height = max(0, rect.bottom - footer_rows - top)
-        self.list.layout(Rect(rect.x + 2, top, max(0, rect.width - 4), height))
+        self.list.layout(Rect(rect.x + 2, top, room, height))
 
     def render(self, canvas: Canvas) -> None:
         if self.rect.empty:
@@ -233,6 +246,13 @@ class _InboxPage(ListPage):
         if self.history_active and not self.history_status and len(self.receipts) == APPROVAL_HISTORY_LIMIT:
             right_spans.append(
                 Span(f"Latest {APPROVAL_HISTORY_LIMIT} approvals", Style(foreground=theme.muted, background=bg))
+            )
+        total_rows = len(self.list.items)
+        if total_rows > self.list.rect.height > 0 and self.list.selected >= 0:
+            if right_spans:
+                right_spans.append(Span(" \u00b7 ", Style(foreground=theme.muted, background=bg)))
+            right_spans.append(
+                Span(f"{self.list.selected + 1}/{total_rows}", Style(foreground=theme.muted, background=bg))
             )
 
         footer_rows = 2 if self.rect.height >= 6 else (1 if self.rect.height >= 4 else 0)
@@ -260,25 +280,32 @@ class _InboxPage(ListPage):
         if self.rect.y + 2 < footer_top:
             draw_rule(canvas, theme, x, self.rect.y + 2, room, background=bg)
         banner_y = self.rect.y + 3
-        if self.receipt_warning and banner_y < footer_top:
+        warn_rows, status_rows = self._banner_rows(room)
+        for line in warn_rows:
+            if banner_y >= footer_top:
+                break
             canvas.draw_text(
                 x,
                 banner_y,
-                truncate(self.receipt_warning, room),
+                truncate(line, room),
                 Style(foreground=theme.error, background=bg, bold=True),
                 max_width=room,
             )
             banner_y += 1
-        if self._status_line and banner_y < footer_top:
+        if status_rows:
             is_error = "Cannot " in self._status_line or "Could not " in self._status_line
             status_colour = theme.error if is_error else theme.subtle
-            canvas.draw_text(
-                x,
-                banner_y,
-                truncate(self._status_line, room),
-                Style(foreground=status_colour, background=bg),
-                max_width=room,
-            )
+            for line in status_rows:
+                if banner_y >= footer_top:
+                    break
+                canvas.draw_text(
+                    x,
+                    banner_y,
+                    truncate(line, room),
+                    Style(foreground=status_colour, background=bg),
+                    max_width=room,
+                )
+                banner_y += 1
 
         if self.list.items:
             self.list.render(canvas)
@@ -677,11 +704,15 @@ class OperatorInboxMixin(ShellState):
             self.app.push_screen(Screen(picker, name=PAGE_SCREEN, modal=True))
 
         title = f"Inbox · {terminal_safe(item.title)}"
+        body = item.body
         if not item.pending:
             status = "Handled" if item.selection is None else f"Selected: {terminal_safe(item.options[item.selection])}"
             title = f"Inbox · {status} · {terminal_safe(item.title)}"
+        elif item.options:
+            choices_block = "\n".join(f"{index}. {opt}" for index, opt in enumerate(item.options, 1))
+            body = f"{body}\n\nOptions:\n{choices_block}" if body else f"Options:\n{choices_block}"
         detail = _InboxDocument(
-            item.body,
+            body,
             title,
             plain=not item.markdown,
             on_cancel=self.close_page,

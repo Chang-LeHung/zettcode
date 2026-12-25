@@ -362,24 +362,23 @@ class HarnessApprovalPage(ListPage):
         rows, _ = self._scope_rows_with_meta(width)
         return rows
 
-    def _footer_rows(self, *, scrolling: bool) -> tuple[str, str]:
-        """Return the hint on the bottom row, and the short form for a narrow panel.
-
-        Args:
-            scrolling: Whether the scope is longer than the rows the panel can
-                show, so the short form has to keep the paging keys as well.
-        """
+    def _footer_rows(self, *, scrolling: bool) -> tuple[str, ...]:
+        """Return footer candidates from richest to narrowest, always keeping the key actions."""
         if self.expired:
-            return ("Esc back to inbox", "Esc back")
+            return ("Esc back to inbox", "Esc back", "Esc")
         if self.confirming:
             return (
                 f"Select Full, then press Shift-F · {self._escape_hint}",
                 f"Select Full · Shift-F · {self._escape_hint}",
+                f"Full · Shift-F · {self._escape_hint}",
+                "Full · Shift-F · Esc",
             )
         paging = "PgUp/PgDn · " if scrolling else ""
+        short_paging = "Pg · " if scrolling else ""
         return (
             f"↑/↓ choose · Enter select · {self._escape_hint}",
             f"↑↓ Enter · {paging}{self._escape_hint}",
+            f"↑↓ Enter · {short_paging}Esc",
         )
 
     def _status_row(self, start: int, end: int, room: int) -> str:
@@ -446,9 +445,9 @@ class HarnessApprovalPage(ListPage):
             self._width = room
             self.rows, self._row_meta = self._scope_rows_with_meta(rect.width)
         scrolling = bool(self.list.items) and 1 <= available < len(self.rows)
-        full, compact = self._footer_rows(scrolling=scrolling)
+        candidates = self._footer_rows(scrolling=scrolling)
         self.title = self._title(room)
-        self.footer = full if display_width(full) <= room else compact
+        self.footer = next((item for item in candidates if display_width(item) <= room), candidates[-1])
         if not self.list.items:
             return
         if available < 1 or room < display_width(self.footer):

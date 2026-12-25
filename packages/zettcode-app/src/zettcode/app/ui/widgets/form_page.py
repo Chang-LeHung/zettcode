@@ -30,7 +30,7 @@ from zettcode.tui import (
 )
 from zettcode.tui.core.geometry import Constraints, Point
 from zettcode.tui.layout import Slot
-from zettcode.tui.render import blend, display_width
+from zettcode.tui.render import blend, character_width, display_width, truncate
 
 #: What stands in for each character of a secret, so the reader sees that something was typed.
 MASK = "\u2022"
@@ -86,7 +86,8 @@ class LineArea(TextArea):
 
     A key is not a paragraph. A paste that carries the newline it was copied with (a token selected by triple click
     takes it along) would otherwise leave a second row in a field that has room for one, and the value saved with a
-    line break inside it.
+    line break inside it. Single-line editors scroll horizontally around the cursor rather than wrapping vertically
+    onto a hidden second row, so the typed value always remains visible even in narrow bare-mode fields.
     """
 
     NEWLINE_KEYS: tuple[str, ...] = ()
@@ -94,6 +95,58 @@ class LineArea(TextArea):
     def paste(self, text: str) -> None:
         """Insert pasted text with its line breaks removed."""
         self._insert(text.replace("\r", "").replace("\n", ""))
+
+    def render(self, canvas: Canvas) -> None:
+        """Paint one horizontally scrolled line keeping the cursor and surrounding text visible."""
+        if self.rect.empty:
+            return
+        theme = self.theme
+        width = max(1, self.rect.width)
+        background = theme.surface_alt if self.surface else None
+        if self.surface:
+            canvas.fill(self.rect.x, self.rect.y, self.rect.width, self.rect.height, Style(background=background))
+        body_style = Style(foreground=theme.text, background=background)
+        if not self.text:
+            if self.placeholder:
+                canvas.draw_text(
+                    self.rect.x,
+                    self.rect.y,
+                    truncate(self.placeholder, width),
+                    Style(foreground=theme.muted, background=background),
+                    max_width=width,
+                )
+            self._cursor_screen = Point(self.rect.x, self.rect.y)
+            return
+
+        # Compute a horizontal window in character indices that keeps the cursor on screen.
+        pos = max(0, min(self.position, len(self.text)))
+        # Keep room for the cursor cell at the right edge when focused at the end of a long value.
+        cursor_room = max(1, width - (1 if self.focused and pos == len(self.text) and width > 1 else 0))
+        start = 0
+        before_w = display_width(self.text[:pos])
+        if before_w > cursor_room:
+            # Walk left from pos until the slice fits cursor_room.
+            used = 0
+            start = pos
+            while start > 0:
+                step = character_width(self.text[start - 1])
+                if used + step > cursor_room:
+                    break
+                used += step
+                start -= 1
+        # Collect as many characters from start as fit in width.
+        end = start
+        used = 0
+        while end < len(self.text):
+            step = character_width(self.text[end])
+            if used + step > width:
+                break
+            used += step
+            end += 1
+        visible = self.text[start:end]
+        canvas.draw_spans(self.rect.x, self.rect.y, self.spans_for(visible, start, body_style), max_width=width)
+        cursor_col = min(max(0, width - 1), display_width(self.text[start:pos]))
+        self._cursor_screen = Point(self.rect.x + cursor_col, self.rect.y)
 
 
 class SecretLine(LineArea):
@@ -113,20 +166,21 @@ def _boxed_frame(canvas: Canvas, theme: Theme, rect: Rect, label: str, here: boo
     style = Style(foreground=theme.accent_bright if here else theme.muted)
     width, x, y = rect.width, rect.x, rect.y
     rule = BOX_HORIZONTAL * max(0, width - 2)
-    canvas.draw_text(x, y, f"{BOX_TOP_LEFT}{rule}{BOX_TOP_RIGHT}", style)
-    canvas.draw_text(x, y + 1, BOX_VERTICAL, style)
-    canvas.draw_text(x + width - 1, y + 1, BOX_VERTICAL, style)
-    canvas.draw_text(x, y + 2, f"{BOX_BOTTOM_LEFT}{rule}{BOX_BOTTOM_RIGHT}", style)
+    canvas.draw_text(x, y, f"{BOX_TOP_LEFT}{rule}{BOX_TOP_RIGHT}", style, max_width=width)
+    canvas.draw_text(x, y + 1, BOX_VERTICAL, style, max_width=1)
+    canvas.draw_text(x + width - 1, y + 1, BOX_VERTICAL, style, max_width=1)
+    canvas.draw_text(x, y + 2, f"{BOX_BOTTOM_LEFT}{rule}{BOX_BOTTOM_RIGHT}", style, max_width=width)
     if width > 6:
         words = Style(foreground=theme.accent_bright if here else theme.subtle, bold=here)
-        canvas.draw_text(x + 2, y, f" {label} ", words, max_width=width - 4)
+        canvas.draw_text(x + 2, y, truncate(f" {label} ", width - 4), words, max_width=width - 4)
 
 
 def _bare_label(canvas: Canvas, theme: Theme, rect: Rect, label: str, here: bool, column: int) -> None:
     """Draw a form line's label outside a box, shared by editors and switches."""
     marker = f"{PROMPT} " if here else "  "
     words = Style(foreground=theme.accent_bright if here else theme.muted, bold=here)
-    canvas.draw_text(rect.x, rect.y, marker + label, words, max_width=column)
+    budget = max(0, column - 1)
+    canvas.draw_text(rect.x, rect.y, truncate(marker + label, budget), words, max_width=budget)
 
 
 class FieldBox(Widget):
@@ -393,10 +447,15 @@ class FormPage(VBox):
             self.areas[field.key] = area
             self.controls[field.key] = area
         #: Where a bare line's editor starts: after the marker, the longest label, and the gap.
-        self.column = max(display_width(self.label_of(field)) for field in self.fields) + MARKER_WIDTH + LABEL_GAP
-        self._heading = RichText(self._heading_lines)
-        self._hint = RichText(self._hint_line, wrap=True)
-        self._keys = Text(f"tab next line {SEPARATOR} {save_label} {SEPARATOR} {cancel_label}", muted=True)
+        self._natural_column = (
+            max(display_width(self.label_of(field)) for field in self.fields) + MARKER_WIDTH + LABEL_GAP
+        )
+        self.column = self._natural_column
+        self._heading = RichText(self._heading_lines, word_wrap=True)
+        self._hint = RichText(self._hint_line, wrap=True, word_wrap=True)
+        self._save_label = save_label
+        self._cancel_label = cancel_label
+        self._keys = Text(self._keys_line, muted=True)
         rows: list[Slot] = [
             Slot(self._heading, size=lambda width: self._heading.measure(Constraints(max_width=width)).height)
         ]
@@ -408,6 +467,17 @@ class FormPage(VBox):
         rows += [Slot(self._hint, size=2), Slot(self._keys, size=1)]
         super().__init__(rows)
 
+    def _keys_line(self) -> str:
+        """Pick the richest key footer that fits on one row."""
+        full = f"tab next line {SEPARATOR} {self._save_label} {SEPARATOR} {self._cancel_label}"
+        width = self.rect.width or 80
+        if display_width(full) <= width:
+            return full
+        compact = f"tab {SEPARATOR} {self._save_label} {SEPARATOR} {self._cancel_label}"
+        if display_width(compact) <= width:
+            return compact
+        return truncate(f"{self._save_label} {SEPARATOR} {self._cancel_label}", width)
+
     # -- geometry --------------------------------------------------------------------
     @property
     def line_rows(self) -> int:
@@ -417,6 +487,11 @@ class FormPage(VBox):
     def layout(self, rect: Rect) -> None:
         """Choose boxes when the panel is tall enough for all of them, and lay the lines out."""
         self.boxed = rect.height >= form_rows(len(self.fields), note=bool(self.note))
+        if rect.width > 0:
+            max_col = max(10, rect.width // 2) if rect.width >= 20 else max(4, rect.width // 2)
+            self.column = min(self._natural_column, max_col)
+        else:
+            self.column = self._natural_column
         super().layout(rect)
 
     @staticmethod
