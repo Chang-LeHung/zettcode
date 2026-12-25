@@ -12,7 +12,7 @@ from ..core.geometry import Constraints, Size
 from ..core.host import Host
 from ..core.theme import Theme
 from ..core.widget import Widget
-from ..render import Canvas, Style, truncate
+from ..render import Canvas, Span, Style, truncate, truncate_spans
 from ..render.text import display_width
 
 #: Text and the colour to draw it in; ``None`` leaves the colour the row would have had.
@@ -31,16 +31,21 @@ def draw_parts(canvas: Canvas, x: int, y: int, parts: Sequence[Part], style: Sty
         y: Row.
         parts: Text and foreground colour of each piece, in order; a ``None`` colour keeps ``style``'s.
         style: Everything but the foreground: background, weight.
-        max_width: Column budget for all the pieces together; the one that does not fit is cut, the rest dropped.
+        max_width: Column budget for all the pieces together; overflow is clamped cleanly with one ellipsis.
     """
-    used = 0
-    for text, colour in parts:
-        room = max_width - used
-        if room <= 0:
-            break
-        piece = style if colour is None else Style(foreground=colour, background=style.background, bold=style.bold)
-        used += canvas.draw_text(x + used, y, truncate(text, room), piece, max_width=room)
-    return used
+    if max_width <= 0 or not parts:
+        return 0
+    spans = tuple(
+        Span(
+            text,
+            style if colour is None else Style(foreground=colour, background=style.background, bold=style.bold),
+        )
+        for text, colour in parts
+        if text
+    )
+    if not spans:
+        return 0
+    return canvas.draw_spans(x, y, truncate_spans(spans, max_width), max_width=max_width)
 
 
 @dataclass(frozen=True, slots=True)
@@ -205,9 +210,47 @@ class ListView(Widget):
     def render(self, canvas: Canvas) -> None:
         """Scroll the selection into view, then paint the visible rows."""
         column = max((display_width(item.label) for item in self._items), default=0)
-        self.render_rows(canvas, self._items, column=column)
+        self.render_rows(canvas, self._items, column=column, balance=True)
 
-    def render_rows(self, canvas: Canvas, items: Sequence[ListItem], *, column: int) -> None:
+    def _description_column(self, items: Sequence[ListItem], column: int, *, balance: bool) -> tuple[int, bool]:
+        """Return ``(start_column, is_aligned)`` for descriptions inside ``self.rect.width``.
+
+        When all labels and descriptions fit naturally, descriptions align after
+        the widest label. When ``balance`` is enabled and natural widths overflow
+        the viewport, label and description columns split the width so one
+        outlier label never starves descriptions or creates a wide empty gap
+        across shorter rows. Callers that pre-pad every label to a uniform
+        column width (multi-column tables built over ``ListView``) keep their
+        exact column alignment whenever at least 10 columns remain for
+        descriptions. Very narrow viewports fall back to tucking each
+        description one space after its own label.
+        """
+        natural = self.MARKER_WIDTH + column + self.COLUMN_GAP
+        max_desc = max((display_width(item.description) for item in items if item.description), default=0)
+        if not max_desc:
+            return self.rect.width, False
+        if natural + max_desc <= self.rect.width:
+            return natural, True
+        if balance:
+            # Uniformly pre-padded multi-column labels (e.g., HarnessPage) already aligned
+            # themselves to a header row above the list; keep their boundary while room allows.
+            uniform_labels = len(items) > 1 and all(display_width(item.label) == column for item in items)
+            if uniform_labels and self.rect.width - natural >= 10:
+                return natural, True
+            inner = self.rect.width - self.MARKER_WIDTH - self.COLUMN_GAP
+            if self.rect.width >= 18 and inner >= 12 and column > 0:
+                # Reserve up to 40% of the inner width for descriptions (at least 12 cols
+                # when needed) and give primary labels the rest up to their natural width.
+                min_desc = min(max_desc, max(12, (inner * 2) // 5))
+                label_col = min(column, max(10, inner - min_desc))
+                start = self.MARKER_WIDTH + label_col + self.COLUMN_GAP
+                if self.rect.width - start > 3:
+                    return start, True
+        if self.rect.width - natural > 3:
+            return natural, True
+        return natural, False
+
+    def render_rows(self, canvas: Canvas, items: Sequence[ListItem], *, column: int, balance: bool = False) -> None:
         """Paint a one-to-one display projection of the rows, with a known label column width.
 
         The original rows still own selection, scrolling, and callbacks.
@@ -216,7 +259,7 @@ class ListView(Widget):
             return
         self._ensure_visible()
         theme = self.theme
-        aligned = self.MARKER_WIDTH + column + self.COLUMN_GAP
+        aligned, use_aligned = self._description_column(items, column, balance=balance)
         for row in range(self.rect.height):
             index = self.top + row
             if index >= len(items):
@@ -246,11 +289,16 @@ class ListView(Widget):
                 canvas.fill(self.rect.x, self.rect.y + row, self.rect.width, 1, style)
             # Without room for a second column, the description falls back to
             # one space after the label, as it did before the column existed.
-            start = aligned if self.rect.width - aligned > 3 else display_width(marker + item.label) + 1
-            limit = self.rect.width if not item.description else max(0, start - 1)
+            if use_aligned:
+                start = aligned
+                gap_reserve = self.COLUMN_GAP if start < self.MARKER_WIDTH + column + self.COLUMN_GAP else 1
+                limit = self.rect.width if not item.description else max(0, start - gap_reserve)
+            else:
+                start = display_width(marker + item.label) + 1
+                limit = self.rect.width if not item.description else min(self.rect.width, max(0, start - 1))
             if item.label_parts is None or item.disabled:
                 label = truncate(marker + item.label, limit)
-                canvas.draw_text(self.rect.x, self.rect.y + row, label, style, max_width=self.rect.width)
+                canvas.draw_text(self.rect.x, self.rect.y + row, label, style, max_width=limit)
             else:
                 marker_w = canvas.draw_text(self.rect.x, self.rect.y + row, marker, style, max_width=limit)
                 if limit > marker_w:

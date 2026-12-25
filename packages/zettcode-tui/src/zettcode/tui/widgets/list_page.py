@@ -10,7 +10,7 @@ from ..core.events import KeyEvent
 from ..core.geometry import Rect
 from ..core.host import Host
 from ..core.widget import Widget
-from ..render import Canvas, Style
+from ..render import Canvas, Style, display_width, truncate
 from .list import ListItem, ListView, Parts, draw_parts
 
 
@@ -87,13 +87,23 @@ class ListPage(Widget):
         """Expose the list so it lays out, paints, and takes focus."""
         return (self.list,)
 
+    def _compact_chrome(self, height: int) -> bool:
+        """Tighten vertical padding on very short rectangles so rows remain visible."""
+        over = 1 if self.subtitle is not None else 0
+        return height < 6 + over
+
     def layout(self, rect: Rect) -> None:
         """Inset the list under the title, capped to the visible rows."""
         super().layout(rect)
         over = 1 if self.subtitle is not None else 0
-        room = max(0, rect.height - 5 - over)
+        if self._compact_chrome(rect.height):
+            list_y = rect.y + 1 + over
+            room = max(0, rect.height - 2 - over)
+        else:
+            list_y = rect.y + 3 + over
+            room = max(0, rect.height - 5 - over)
         height = room if self.visible_rows is None else min(self.visible_rows, room)
-        self.list.layout(Rect(rect.x + 2, rect.y + 3 + over, max(0, rect.width - 4), height))
+        self.list.layout(Rect(rect.x + 2, list_y, max(0, rect.width - 4), height))
 
     def render(self, canvas: Canvas) -> None:
         """Fill the page, then draw the title, the list, and the footer."""
@@ -104,14 +114,38 @@ class ListPage(Widget):
         heading = Style(foreground=theme.text, background=theme.surface_alt, bold=True)
         hint = Style(foreground=theme.muted, background=theme.surface_alt)
         room = max(0, self.rect.width - 4)
-        canvas.draw_text(self.rect.x + 2, self.rect.y + 1, self.title, heading, max_width=room)
-        if self.subtitle is not None:
+        compact = self._compact_chrome(self.rect.height)
+        title_y = self.rect.y if compact else self.rect.y + 1
+        title_room = room
+        total = len(self.list.items)
+        if total > self.list.rect.height > 0 and self.list.selected >= 0:
+            counter = f"{self.list.selected + 1}/{total}"
+            counter_w = display_width(counter)
+            if room >= counter_w + 10:
+                title_room = room - counter_w - 2
+                canvas.draw_text(
+                    self.rect.x + 2 + room - counter_w,
+                    title_y,
+                    counter,
+                    hint,
+                    max_width=counter_w,
+                )
+        canvas.draw_text(self.rect.x + 2, title_y, truncate(self.title, title_room), heading, max_width=title_room)
+        if self.subtitle is not None and title_y + 1 < self.rect.bottom - 1:
             if self.subtitle_parts is None:
-                canvas.draw_text(self.rect.x + 2, self.rect.y + 2, self.subtitle, hint, max_width=room)
+                canvas.draw_text(self.rect.x + 2, title_y + 1, truncate(self.subtitle, room), hint, max_width=room)
             else:
-                draw_parts(canvas, self.rect.x + 2, self.rect.y + 2, self.subtitle_parts(theme), hint, max_width=room)
+                draw_parts(
+                    canvas,
+                    self.rect.x + 2,
+                    title_y + 1,
+                    self.subtitle_parts(theme),
+                    hint,
+                    max_width=room,
+                )
         self.list.render(canvas)
-        canvas.draw_text(self.rect.x + 2, self.rect.bottom - 1, self.footer, hint, max_width=room)
+        if self.rect.height >= 2:
+            canvas.draw_text(self.rect.x + 2, self.rect.bottom - 1, truncate(self.footer, room), hint, max_width=room)
 
     def capture_event(self, event, host: Host) -> bool:
         """Close on Escape before the focused list can see the key."""

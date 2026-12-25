@@ -10,7 +10,7 @@ from ..core.events import KeyEvent, MouseAction, MouseEvent
 from ..core.geometry import Constraints, Rect, Size
 from ..core.host import Host
 from ..core.widget import Widget
-from ..render import Canvas, Style, truncate
+from ..render import Canvas, Style, display_width, truncate
 
 
 class Collapsible(Widget):
@@ -70,10 +70,11 @@ class Collapsible(Widget):
 
     def measure(self, constraints: Constraints) -> Size:
         """Ask for the header row, plus the body while it is expanded."""
+        header_width = display_width(self.title) + 2
         if self.body is None or not self.expanded:
-            return constraints.constrain(Size(len(self.title) + 2, 1))
+            return constraints.constrain(Size(header_width, 1))
         inner = self.body.measure(constraints)
-        return constraints.constrain(Size(max(len(self.title) + 2, inner.width), 1 + inner.height))
+        return constraints.constrain(Size(max(header_width, inner.width), 1 + inner.height))
 
     def layout(self, rect: Rect) -> None:
         """Reserve the first row for the header and give the rest to the body."""

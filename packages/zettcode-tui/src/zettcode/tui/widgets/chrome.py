@@ -7,7 +7,7 @@ from dataclasses import dataclass
 
 from ..core.theme import Theme
 from ..glyphs import SEPARATOR
-from ..render import Canvas, Span, Style, contrast, display_width
+from ..render import Canvas, Span, Style, contrast, display_width, truncate_spans
 
 #: Horizontal rule glyph used under headers and above footers.
 RULE_GLYPH = "\u2500"
@@ -251,4 +251,4 @@ def draw_key_footer(
             spans.append(Span(key, key_style))
         if label:
             spans.append(Span(f" {label}" if key else label, label_style))
-    canvas.draw_spans(x, y, tuple(spans), max_width=room)
+    canvas.draw_spans(x, y, truncate_spans(tuple(spans), room), max_width=room)
