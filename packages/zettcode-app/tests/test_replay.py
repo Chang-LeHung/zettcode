@@ -5,7 +5,15 @@ from __future__ import annotations
 from pathlib import Path
 
 from zett_agent.events import AgentEvent, AgentEventType
-from zett_agent.messages import AssistantMessage, ToolCall, ToolMessage, UserMessage
+from zett_agent.messages import (
+    AssistantMessage,
+    ImageBytesSource,
+    ImageContent,
+    TextContent,
+    ToolCall,
+    ToolMessage,
+    UserMessage,
+)
 
 from zettcode.app.agent.conversation.projection import TranscriptProjector
 from zettcode.app.agent.conversation.replay import replay
@@ -266,3 +274,26 @@ async def test_a_bot_task_snapshot_attached_to_a_user_turn_replays_the_text_the_
     assert [entry.text for entry in replayed.transcript.entries if entry.kind == "user"] == ["Check the worker"]
     assert [message.content for message in replayed.history] == [content], "the model still reads the attached snapshot"
     assert replayed.history[0].attributes["bot_tasks"] == "digest-1"
+
+
+async def test_an_image_only_bot_turn_replays_an_empty_prompt_not_the_attached_snapshot(tmp_path: Path):
+    """An image-only turn carries an empty ``prompt`` attribute; the transcript must not show the task block."""
+    store = SessionStore(tmp_path)
+    snapshot = (
+        "## Current Worktree Tasks\n"
+        "(Attached automatically as current task context — not typed by the user.)\n"
+        "- `t-00000001` [running] Fix bug"
+    )
+    image = ImageContent(source=ImageBytesSource(data=b"\x89PNG\r\n\x1a\n" + b"0" * 8, media_type="image/png"))
+    content = [image, TextContent(snapshot)]
+    await store.append(
+        "s",
+        "req",
+        UserMessage(content=content, attributes={"prompt": "", "bot_tasks": "digest-1"}),
+    )
+
+    replayed = replay(store.read("s"))
+
+    assert [entry.text for entry in replayed.transcript.entries if entry.kind == "user"] == [""]
+    assert [message.content for message in replayed.history] == [content]
+    assert replayed.history[0].attributes["prompt"] == ""
