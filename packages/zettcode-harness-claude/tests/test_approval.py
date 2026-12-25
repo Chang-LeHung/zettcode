@@ -277,6 +277,55 @@ async def test_auto_safety_check_flag_is_visible_and_rechecked(tmp_path):
     assert isinstance(await operator.can_use_tool("Bash", arguments, changed), PermissionResultDeny)
 
 
+async def test_foreground_auto_and_full_fail_closed_on_an_unchecked_safety_result(tmp_path):
+    present = AsyncMock(return_value=ApprovalDecision.ALLOW_ONCE)
+    arguments = {"command": "echo ok"}
+    for kwargs, full in (({"auto": True}, False), ({"auto": True}, True), ({}, True)):
+        approvals = _approval.ClaudeApprovals(HOST_ID, tmp_path, present, **kwargs)
+        approvals.full = full
+        approvals.turn = object()
+        context = ToolPermissionContext(tool_use_id="toolu_foreground_unchecked")
+        context.auto_mode_unchecked = True
+        assert isinstance(await approvals.can_use_tool("Bash", arguments, context), PermissionResultDeny)
+    present.assert_not_awaited()
+
+
+async def test_hosted_full_access_allows_unchecked_residual_requests_after_the_flag_was_reviewed(tmp_path):
+    present = AsyncMock(return_value=ApprovalDecision.FULL)
+    arguments = {"command": "echo ok"}
+    context = ToolPermissionContext(tool_use_id="toolu_full_unchecked", decision_reason="Auto check unavailable")
+    context.auto_mode_unchecked = True
+    approvals = _approval.ClaudeApprovals(HOST_ID, tmp_path, present, operator=True)
+    approvals.turn = object()
+    first = await approvals.can_use_tool("Bash", arguments, context)
+    assert isinstance(first, PermissionResultAllow)
+    assert first.updated_permissions == [
+        PermissionUpdate(type="setMode", mode="bypassPermissions", destination="session")
+    ]
+    (request,) = present.call_args.args
+    assert json.loads(request.details)["auto_mode_unchecked"] is True
+    assert approvals.full is True
+
+    residual = ToolPermissionContext(tool_use_id="toolu_after_full", decision_reason="Auto check unavailable")
+    residual.auto_mode_unchecked = True
+    later = await approvals.can_use_tool("Edit", {"file_path": "/tmp/x"}, residual)
+    assert isinstance(later, PermissionResultAllow)
+    present.assert_awaited_once()
+
+
+async def test_a_non_bool_unchecked_safety_flag_is_rejected_even_for_a_hosted_operator(tmp_path):
+    present = AsyncMock(return_value=ApprovalDecision.ALLOW_ONCE)
+    context = ToolPermissionContext(tool_use_id="toolu_bad_unchecked")
+    context.auto_mode_unchecked = "yes"
+    approvals = _approval.ClaudeApprovals(HOST_ID, tmp_path, present, operator=True)
+    approvals.turn = object()
+    assert isinstance(
+        await approvals.can_use_tool("Bash", {"command": "echo ok"}, context),
+        PermissionResultDeny,
+    )
+    present.assert_not_awaited()
+
+
 async def test_auto_denies_internal_confirmations_and_unrenderable_inputs(tmp_path):
     present = AsyncMock(return_value=ApprovalDecision.ALLOW_ONCE)
     gate = _approval.ClaudeApprovals(HOST_ID, tmp_path, present, operator=True)
