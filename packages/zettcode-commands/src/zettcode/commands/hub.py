@@ -99,7 +99,7 @@ from zettcode.tui import (
     Widget,
     event_key,
 )
-from zettcode.tui.render import Span, Style, display_width, truncate
+from zettcode.tui.render import Span, Style, display_width, truncate, wrap_words
 from zettcode.wire import HARNESS_CLAUDE_CODE, HARNESS_ZETTCODE, BranchCache, SessionCache
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
@@ -145,8 +145,8 @@ MIN_GRAPH_WIDTH = 40
 MIN_GRAPH_HEIGHT = 10
 
 #: The largest rectangle lines are routed in; on a bigger screen the picture is centred in it.
-MAX_ROUTED_WIDTH = 150
-MAX_ROUTED_HEIGHT = 44
+MAX_ROUTED_WIDTH = 180
+MAX_ROUTED_HEIGHT = 50
 
 #: Rows above the picture (blank, tabs, summary, note) and below it (legend, keys), and the page height from which
 #: the legend is drawn at all.
@@ -303,6 +303,10 @@ class Table:
     ctx_usage_width: int = 0
     #: Daemon or History rows, kept in display order even when two workspaces use the same UUID.
     daemon_rows: tuple[Daemon | None, ...] = ()
+    #: Untruncated natural display width of each column after NAME (used when expanding into spare room).
+    full_widths: tuple[int, ...] = ()
+    #: Untruncated display width of the widest NAME cell (used to detect truncation).
+    full_name_width: int = 4
 
     @property
     def minimum_widths(self) -> tuple[int, ...]:
@@ -321,7 +325,23 @@ class Table:
     def name_layout(self, room: int) -> tuple[int, bool]:
         """Keep the full table's NAME width even when a filter hides its widest row."""
         fits = self.fits(room, hints=False)
-        return (self.name_width if fits else min(self.name_width, max(4, room // 3))), fits
+        if fits:
+            return self.name_width, True
+        name = min(self.name_width, max(4, room // 3))
+        widths = self.minimum_widths
+        if widths and name > max(12, room // 4):
+            detail = max(0, room - name - COLUMN_GAP)
+            used = widths[0]
+            last = 1
+            while last < len(widths) and used + COLUMN_GAP + widths[last] <= detail:
+                used += COLUMN_GAP + widths[last]
+                last += 1
+            if last < len(widths):
+                deficit = used + COLUMN_GAP + widths[last] - detail
+                floor = max(12, room // 4)
+                if 0 < deficit <= min(4, name - floor):
+                    name -= deficit
+        return name, False
 
     def filtered(self, query: str, *, name_width: int | None = None) -> Table:
         """Return the rows that contain every word of ``query``, ignoring case; the columns keep their widths.
@@ -372,8 +392,23 @@ COLUMN_GAP = 2
 #: The most cells reserved for NAME, even when all columns fit.
 TABLE_NAME_WIDTH = 20
 
-#: The most columns a table's TITLE cell takes, so a long title takes at most its own share of the row.
+#: The most columns a table's TITLE cell takes as baseline width; expands further when spare room exists.
 TABLE_TITLE_WIDTH = 32
+
+#: The most columns a table's WORKSPACE cell takes as baseline width; expands further when spare room exists.
+TABLE_WORKSPACE_WIDTH = 28
+
+#: Minimum readable widths when flexing a trailing TITLE or WORKSPACE column into unused right-hand room.
+_MIN_FLEX_TITLE = 14
+_MIN_FLEX_WORKSPACE = 14
+
+#: Empty-state messages shown on table tabs when there are no rows and no active search filter.
+_EMPTY_TAB_MESSAGES = {
+    SESSIONS: "no running sessions",
+    DAEMONS: "no daemon records",
+    SUBDAEMONS: "no subdaemons linked to this session",
+    HISTORY: "no stored sessions",
+}
 
 #: The most columns the reader's own name and title take at the top left, so a long title never crowds the page.
 ME_NAME_WIDTH = 20
@@ -557,6 +592,99 @@ def _grown_into_spare(
     return (*widths[:index], min(table.widths[index], widths[index] + spare), *widths[index + 1 :])
 
 
+def _fitted_workspace(path: str, budget: int) -> str:
+    """Shorten a workspace path to ``budget`` columns, preserving the distinguishing tail."""
+    if budget <= 0:
+        return ""
+    if display_width(path) <= budget:
+        return path
+    short = path
+    try:
+        home = str(Path.home())
+    except (OSError, RuntimeError):
+        home = ""
+    if home and (short == home or short.startswith(home + "/")):
+        short = "~" + short[len(home) :]
+        if display_width(short) <= budget:
+            return short
+    if "/" in short and budget >= 4:
+        segments = [seg for seg in short.split("/") if seg]
+        kept: list[str] = []
+        used = 2  # leading "…/"
+        for seg in reversed(segments):
+            add = display_width(seg) + (1 if kept else 0)
+            if used + add > budget:
+                break
+            kept.append(seg)
+            used += add
+        if kept:
+            return "\u2026/" + "/".join(reversed(kept))
+    return _tail(short, budget)
+
+
+def _expand_widths(
+    widths: tuple[int, ...],
+    table: Table,
+    first: int,
+    last: int,
+    detail: int,
+    *,
+    fill_remaining: bool,
+    reserve_right: int = 0,
+) -> tuple[int, ...]:
+    """Expand visible flexible columns into spare room: eliminate truncation first, then balance excess width."""
+    if first >= last:
+        return widths
+    budget = max(0, detail - reserve_right)
+    used = sum(widths[first:last]) + COLUMN_GAP * (last - first - 1)
+    spare = budget - used
+    if spare <= 0:
+        return widths
+    full_widths = table.full_widths or table.widths
+    updated = list(widths)
+
+    # Pass 1: grow truncated text columns (TITLE, WORKSPACE, MODEL) fairly up to their full natural width.
+    flex_order = ("TITLE", "WORKSPACE", "MODEL")
+    deficits: list[tuple[int, int]] = []
+    for index in range(first, last):
+        title = table.titles[index + 1]
+        if title in flex_order and index < len(full_widths):
+            need = full_widths[index] - updated[index]
+            if need > 0:
+                deficits.append((index, need))
+    while spare > 0 and deficits:
+        share = max(1, spare // len(deficits))
+        next_deficits: list[tuple[int, int]] = []
+        for index, need in deficits:
+            if spare <= 0:
+                break
+            give = min(need, share, spare)
+            updated[index] += give
+            spare -= give
+            if need - give > 0:
+                next_deficits.append((index, need - give))
+        deficits = next_deficits
+
+    # Pass 2: when all columns fit and every cell already shows whole, gently use leftover right-hand space.
+    if fill_remaining and spare > 0:
+        visible_titles = {table.titles[index + 1]: index for index in range(first, last)}
+        if "TITLE" in visible_titles and spare > 0:
+            give = min(16, spare // 3)
+            if give > 0:
+                updated[visible_titles["TITLE"]] += give
+                spare -= give
+        if "MODEL" in visible_titles and spare > 0:
+            give = min(8, spare // 5)
+            if give > 0:
+                updated[visible_titles["MODEL"]] += give
+                spare -= give
+        if "WORKSPACE" in visible_titles and spare > 0:
+            updated[visible_titles["WORKSPACE"]] += spare
+            spare = 0
+
+    return tuple(updated)
+
+
 def _table(
     titles: tuple[str, ...],
     rows: Sequence[tuple[str, str, str, tuple[str, ...], str]],
@@ -573,23 +701,38 @@ def _table(
         fallback_ids: Rows with no name that show an abbreviated ID instead.
     """
     cells = [(f"{hub_graph.glyph(state)} {text}", *rest) for _, _, state, (text, *rest), _ in rows]
-    widths = tuple(
+    full_widths = tuple(
         max(display_width(title), max((_cell_width(title, row[index]) for row in cells), default=0))
         for index, title in enumerate(titles[1:])
     )
+    caps = {"TITLE": TABLE_TITLE_WIDTH, "WORKSPACE": TABLE_WORKSPACE_WIDTH}
+    widths = tuple(
+        max(display_width(title), min(full_w, caps[title]) if title in caps else full_w)
+        for title, full_w in zip(titles[1:], full_widths, strict=True)
+    )
     items = []
     for (value, name, state, _, _), row in zip(rows, cells, strict=True):
-        padded = [
-            cell + " " * (width - display_width(cell) + COLUMN_GAP) for cell, width in zip(row, widths, strict=True)
+        shown_cells = [
+            _fitted_workspace(cell, width)
+            if title == "WORKSPACE" and display_width(cell) > width
+            else truncate(cell, width)
+            if display_width(cell) > width
+            else cell
+            for title, cell, width in zip(titles[1:], row, widths, strict=True)
         ]
-        padded[-1] = row[-1]
+        padded = [
+            cell + " " * (width - display_width(cell) + COLUMN_GAP)
+            for cell, width in zip(shown_cells, widths, strict=True)
+        ]
+        padded[-1] = shown_cells[-1]
 
         def parts(theme: Theme, state: str = state, padded: list[str] = padded) -> list[tuple[str, str | None]]:
             return [(padded[0], hub_graph.colours(theme)[state]), *((text, theme.muted) for text in padded[1:])]
 
         items.append(ListItem(value, name, "".join(padded), parts=parts))
     short = _short_ids(fallback_ids, TABLE_NAME_WIDTH)
-    name_width = min(TABLE_NAME_WIDTH, max((4, *(display_width(short.get(value, name)) for value, name, *_ in rows))))
+    raw_name_width = max((4, *(display_width(short.get(value, name)) for value, name, *_ in rows)))
+    name_width = min(TABLE_NAME_WIDTH, raw_name_width)
     return Table(
         items,
         titles,
@@ -599,6 +742,8 @@ def _table(
         tuple(r[2] for r in rows),
         fallback_ids,
         name_width,
+        full_widths=full_widths,
+        full_name_width=raw_name_width,
     )
 
 
@@ -675,7 +820,7 @@ def _session_table(data: HubData) -> Table:
                 _duration(peer.started_at, data.now),
                 _ago(peer.activity, data.now),
                 peer.model or NEVER,
-                truncate(peer.title or "untitled", TABLE_TITLE_WIDTH),
+                peer.title or "untitled",
                 runtime,
                 peer.workspace,
             ),
@@ -875,7 +1020,7 @@ def _daemon_rows(data: HubData, items: Sequence[Daemon], *, notice: bool) -> Tab
                     *((_duration(daemon.started_at, data.now) if state != OFFLINE else NEVER,) if not notice else ()),
                     _ago(daemon.activity, data.now),
                     f"{model}{_EFFORT_MARK}{effort}" if effort else model,
-                    truncate(daemon.title or "untitled", TABLE_TITLE_WIDTH),
+                    daemon.title or "untitled",
                     runtime,
                     daemon.workspace,
                 ),
@@ -1332,19 +1477,32 @@ class HubPage(ListPage):
                 self._draw_graph(canvas, hint, room)
         else:
             view = self._column_view()
+            inspector_h = self._sync_list_height(view)
             if self.rect.height > 3:
                 self._draw_search_and_note(canvas, theme, room)
             if self.list.rect.height > 0:
                 if view.items and self.table.titles:
-                    self._draw_titles(canvas, theme, view)
-                    draw_rule(canvas, theme, x, self.rect.y + 4, room)
+                    overflow_on_rule = self._draw_titles(canvas, theme, view)
+                    self._draw_header_rule(canvas, theme, x, self.rect.y + 4, room, overflow_on_rule)
                     self.list.render_rows(canvas, view.items, column=view.name)
+                    if inspector_h > 0:
+                        self._render_inspector(
+                            canvas, theme, view, x, self.rect.bottom - 1 - inspector_h, room, inspector_h
+                        )
                 elif self.queries[self.tab] and not self.list.items:
                     draw_rule(canvas, theme, x, self.rect.y + 4, room)
                     canvas.draw_text(
                         self.rect.x + 4,
                         self.list.rect.y,
                         truncate(f"nothing matches \u201c{self.queries[self.tab]}\u201d", max(0, room - 2)),
+                        hint,
+                    )
+                elif not view.items and self.tab in _EMPTY_TAB_MESSAGES:
+                    draw_rule(canvas, theme, x, self.rect.y + 4, room)
+                    canvas.draw_text(
+                        self.rect.x + 4,
+                        self.list.rect.y,
+                        truncate(_EMPTY_TAB_MESSAGES[self.tab], max(0, room - 2)),
                         hint,
                     )
         draw_key_footer(
@@ -1410,9 +1568,34 @@ class HubPage(ListPage):
             while last < len(widths) and used + COLUMN_GAP + widths[last] <= detail:
                 used += COLUMN_GAP + widths[last]
                 last += 1
+            # Fill trailing blank room when the next column is flexible prose/path (TITLE or WORKSPACE).
+            if last < len(widths):
+                next_title = table.titles[last + 1]
+                if next_title in ("TITLE", "WORKSPACE"):
+                    hidden_after = len(widths) - (last + 1)
+                    overflow_reserve = display_width(f" \u25b8 +{hidden_after}") if hidden_after > 0 else 0
+                    avail = detail - used - COLUMN_GAP - overflow_reserve
+                    min_flex = _MIN_FLEX_TITLE if next_title == "TITLE" else _MIN_FLEX_WORKSPACE
+                    if avail >= min_flex:
+                        full_widths = table.full_widths or table.widths
+                        flex_w = min(full_widths[last], avail)
+                        widths = (*widths[:last], flex_w, *widths[last + 1 :])
+                        last += 1
         if table.ctx_usage_width:
             widths = _grown_into_spare(widths, table, "CTX", first, last, detail)
         if widths:
+            hidden_right = len(widths) - last
+            reserve_right = display_width(f" \u25b8 +{hidden_right}") if hidden_right > 0 else 0
+            all_visible = first == 0 and last == len(widths)
+            widths = _expand_widths(
+                widths,
+                table,
+                first,
+                last,
+                detail,
+                fill_remaining=all_visible and fits,
+                reserve_right=reserve_right,
+            )
             items = self._project_rows(first, last, name, detail, _short_ids(table.fallback_ids, name), widths)
         view = _TableView(table, width, offset, first, last, name, detail, widths, items)
         self._table_view = view
@@ -1490,6 +1673,8 @@ class HubPage(ListPage):
                 cell = _fitted_context(cell, budget)
             elif title == "MODEL" and display_width(cell) > budget:
                 cell = _fitted_model(cell, budget)
+            elif title == "WORKSPACE" and display_width(cell) > budget:
+                cell = _fitted_workspace(cell, budget)
             aligned = _align(title, cell, budget)
             if index == last - 1:
                 pieces.append(aligned)
@@ -1508,14 +1693,18 @@ class HubPage(ListPage):
             pieces.append(piece if index == view.last - 1 else piece + " " * COLUMN_GAP)
         return tuple(pieces)
 
-    def _draw_titles(self, canvas: Canvas, theme: Theme, view: _TableView) -> None:
-        """Draw aligned column titles and subtle horizontal overflow indicators."""
+    def _draw_titles(self, canvas: Canvas, theme: Theme, view: _TableView) -> str:
+        """Draw aligned column titles and horizontal overflow indicators.
+
+        Returns any right-side overflow badge that did not fit on the header row so the rule row can host it.
+        """
         style = Style(foreground=theme.subtle, background=theme.surface_alt, bold=True)
         accent = Style(foreground=theme.accent, background=theme.surface_alt, bold=True)
         x, y = self.list.rect.x + self.list.MARKER_WIDTH, self.rect.y + 3
         name_room = max(0, min(view.name, self.list.rect.right - x))
         titles = view.table.titles
         canvas.draw_text(x, y, _align(titles[0], titles[0], view.name), style, max_width=name_room)
+        overflow_fallback = ""
         if view.room > 3:
             detail_x = x + view.name + self.list.COLUMN_GAP
             pieces = self._title_pieces(view)
@@ -1528,8 +1717,220 @@ class HubPage(ListPage):
             if left_mark and detail_x >= 2:
                 canvas.draw_text(detail_x - 2, y, left_mark, accent, max_width=2)
             canvas.draw_text(detail_x, y, rendered, style, max_width=view.room)
-            if overflow_right and display_width(rendered.rstrip()) + right_w <= view.room:
-                canvas.draw_text(detail_x + view.room - right_w, y, overflow_right, accent, max_width=right_w)
+            if overflow_right:
+                if display_width(rendered.rstrip()) + right_w <= view.room:
+                    canvas.draw_text(detail_x + view.room - right_w, y, overflow_right, accent, max_width=right_w)
+                else:
+                    overflow_fallback = overflow_right
+        return overflow_fallback
+
+    def _draw_header_rule(self, canvas: Canvas, theme: Theme, x: int, y: int, room: int, overflow_badge: str) -> None:
+        """Draw the subtle header rule, hosting any overflow badge that could not fit on the title row."""
+        if overflow_badge:
+            badge_w = display_width(overflow_badge)
+            if badge_w + 4 <= room:
+                draw_rule(canvas, theme, x, y, room - badge_w)
+                accent = Style(foreground=theme.accent, background=theme.surface_alt, bold=True)
+                canvas.draw_text(x + room - badge_w, y, overflow_badge, accent, max_width=badge_w)
+                return
+        draw_rule(canvas, theme, x, y, room)
+
+    def _view_has_overflow(self, view: _TableView) -> bool:
+        """Return whether any column is scrolled off-screen or any table cell exceeds its visible column width."""
+        table = view.table
+        if not table.widths or not view.items:
+            return False
+        if view.first > 0 or view.last < len(table.widths):
+            return True
+        if view.name < table.full_name_width:
+            return True
+        full_widths = table.full_widths or table.widths
+        for index in range(view.first, view.last):
+            budget = min(view.widths[index], view.room) if view.first == view.last - 1 else view.widths[index]
+            if index < len(full_widths) and full_widths[index] > budget:
+                return True
+        return False
+
+    def _sync_list_height(self, view: _TableView) -> int:
+        """Reserve a steady bottom inspector strip when columns are hidden or truncated and height permits."""
+        body_h = max(0, self.rect.height - 6)
+        inspector_h = 0
+        if self.rect.height >= 14 and self._view_has_overflow(view):
+            desired = 5 if self.rect.height >= 34 else (4 if self.rect.height >= 22 else 3)
+            inspector_h = min(desired, max(0, body_h - 5))
+        target_list_h = max(0, body_h - inspector_h)
+        if self.list.rect.height != target_list_h:
+            self.list.layout(Rect(self.list.rect.x, self.list.rect.y, self.list.rect.width, target_list_h))
+        return inspector_h
+
+    def _selected_overflow_fields(self, view: _TableView) -> list[tuple[str, str]]:
+        """Return ``(label, full_value)`` pairs for hidden or truncated fields of the currently marked row."""
+        idx = self.list.selected
+        if not (0 <= idx < len(self.table.items)) or self.table.items[idx].disabled:
+            return []
+        if idx >= len(self.table.cells) or not self.table.cells[idx]:
+            return []
+        item = self.table.items[idx]
+        row_cells = self.table.cells[idx]
+        visible = set(range(view.first, view.last))
+
+        def _is_truncated(col_idx: int, title: str, raw: str) -> bool:
+            if col_idx not in visible:
+                return False
+            budget = min(view.widths[col_idx], view.room) if view.first == view.last - 1 else view.widths[col_idx]
+            if title == "CTX":
+                clean_ctx = _unpad_context(raw)
+                if display_width(clean_ctx) <= budget:
+                    return False
+                fitted = _fitted_context(raw, budget)
+                _, mark, limit = _context_parts(raw)
+                return bool(mark and limit not in fitted) or display_width(fitted) > budget
+            return display_width(raw) > budget
+
+        labels = {
+            "STATE": "State",
+            "CTX": "Ctx",
+            "CACHE": "Cache",
+            "UPTIME": "Uptime",
+            "LAST": "Last",
+            "MODEL": "Model",
+            "TITLE": "Title",
+            "HARNESS": "Harness",
+            "WORKSPACE": "Path",
+        }
+        priority: list[tuple[str, str]] = []
+        secondary: list[tuple[str, str]] = []
+        if display_width(item.label) > view.name:
+            priority.append(("Name", item.label))
+        for col_idx, title in enumerate(self.table.titles[1:]):
+            raw = row_cells[col_idx]
+            clean = _unpad_context(raw) if title == "CTX" else raw
+            hidden = col_idx not in visible
+            clipped = _is_truncated(col_idx, title, raw)
+            if not hidden and not clipped:
+                continue
+            label = labels.get(title, title.title())
+            if title in ("TITLE", "WORKSPACE", "MODEL"):
+                if clean and clean != NEVER:
+                    priority.append((label, clean))
+            elif clean and clean != NEVER:
+                secondary.append((label, clean))
+            else:
+                secondary.append((label, clean or NEVER))
+        result = priority + secondary
+        if not result:
+            # Selected row has short fields even though another row overflowed: show full identity cleanly.
+            by_title = dict(zip(self.table.titles[1:], row_cells, strict=True))
+            result.append(("Name", item.label))
+            if title_val := by_title.get("TITLE"):
+                result.append(("Title", title_val))
+            if ws_val := by_title.get("WORKSPACE"):
+                result.append(("Path", ws_val))
+        return result
+
+    def _render_inspector(
+        self,
+        canvas: Canvas,
+        theme: Theme,
+        view: _TableView,
+        x: int,
+        top: int,
+        room: int,
+        height: int,
+    ) -> None:
+        """Render the bottom selected-row inspector showing hidden/truncated fields wrapped across full width."""
+        if height < 2 or room < 8:
+            return
+        bg = theme.surface_alt
+        muted = Style(foreground=theme.muted, background=bg)
+        label_style = Style(foreground=theme.subtle, background=bg, bold=True)
+        value_style = Style(foreground=theme.text, background=bg)
+        header = " Selected "
+        header_w = display_width(header)
+        draw_rule(canvas, theme, x, top, room)
+        if header_w + 4 <= room:
+            canvas.draw_text(x + 1, top, header, muted, max_width=header_w)
+        hint_badge = " i details "
+        hint_w = display_width(hint_badge)
+        if header_w + hint_w + 8 <= room:
+            canvas.draw_text(x + room - hint_w - 1, top, hint_badge, muted, max_width=hint_w)
+
+        fields = self._selected_overflow_fields(view)
+        if not fields:
+            return
+        max_rows = height - 1
+        # Pack short scalar fields onto shared lines, and wrap long prose/path fields cleanly across rows.
+        lines: list[list[tuple[str, Style]]] = []
+        packed: list[tuple[str, str]] = []
+
+        def flush_packed() -> None:
+            if not packed:
+                return
+            row_spans: list[tuple[str, Style]] = []
+            used = 0
+            sep = "  \u00b7  "
+            sep_w = display_width(sep)
+            for lbl, val in packed:
+                chunk_w = display_width(lbl) + 1 + display_width(val)
+                if row_spans and used + sep_w + chunk_w > room:
+                    lines.append(row_spans)
+                    row_spans = []
+                    used = 0
+                if row_spans:
+                    row_spans.append((sep, muted))
+                    used += sep_w
+                if chunk_w <= room:
+                    row_spans.append((f"{lbl} ", label_style))
+                    row_spans.append((val, value_style))
+                    used += chunk_w
+                else:
+                    avail = max(1, room - display_width(lbl) - 1)
+                    row_spans.append((f"{lbl} ", label_style))
+                    row_spans.append((truncate(val, avail), value_style))
+                    used = room
+            if row_spans:
+                lines.append(row_spans)
+            packed.clear()
+
+        for lbl, val in fields:
+            prefix = f"{lbl} "
+            prefix_w = display_width(prefix)
+            long_field = lbl in ("Title", "Path", "Name") and prefix_w + display_width(val) > max(24, room // 2)
+            if not long_field:
+                packed.append((lbl, val))
+                continue
+            flush_packed()
+            first_avail = max(1, room - prefix_w)
+            cont_indent = " " * min(prefix_w, max(2, room // 4))
+            cont_avail = max(1, room - display_width(cont_indent))
+            clean_val = val.strip()
+            chunks = wrap_words(clean_val, first_avail)
+            if not chunks:
+                continue
+            lines.append([(prefix, label_style), (chunks[0], value_style)])
+            if len(chunks) > 1:
+                if cont_avail == first_avail:
+                    extra_chunks = chunks[1:]
+                else:
+                    rest_text = clean_val[len(chunks[0]) :].lstrip() if clean_val.startswith(chunks[0]) else ""
+                    extra_chunks = wrap_words(rest_text, cont_avail) if rest_text else chunks[1:]
+                for extra in extra_chunks:
+                    lines.append([(cont_indent, muted), (extra, value_style)])
+        flush_packed()
+
+        clipped_tail = len(lines) > max_rows
+        for row_idx, spans in enumerate(lines[:max_rows]):
+            ry = top + 1 + row_idx
+            cx = x
+            row_limit = room - 1 if clipped_tail and row_idx == max_rows - 1 and room > 2 else room
+            for text, st in spans:
+                avail = x + row_limit - cx
+                if avail <= 0:
+                    break
+                shown = truncate(text, avail) if display_width(text) > avail else text
+                cx += canvas.draw_text(cx, ry, shown, st, max_width=avail)
+            if clipped_tail and row_idx == max_rows - 1 and room > 2:
+                canvas.draw_text(min(cx, x + room - 1), ry, "\u2026", muted, max_width=1)
 
     def _stamp(self, room: int) -> str:
         """Return the fullest account of the last reading that fits in ``room`` columns, or nothing.

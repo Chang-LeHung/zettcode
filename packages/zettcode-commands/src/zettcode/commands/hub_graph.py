@@ -332,7 +332,13 @@ def _ring_order(nodes: Sequence[Node], links: Sequence[Link]) -> list[Node]:
 
 
 def _spots(
-    shown: Sequence[Node], links: Sequence[Link], width: int, height: int, *, whole_rows: bool = False
+    shown: Sequence[Node],
+    links: Sequence[Link],
+    width: int,
+    height: int,
+    *,
+    whole_rows: bool = False,
+    phase: float = -math.pi / 2,
 ) -> dict[str, Cell]:
     """Return the centre of each node's box: the reader's own in the middle, the rest on an ellipse round it.
 
@@ -361,7 +367,7 @@ def _spots(
     if centre is not None:
         spots[centre.key] = (cx, cy)
     for index, node in enumerate(ring):
-        angle = -math.pi / 2 + 2 * math.pi * index / len(ring)
+        angle = phase + 2 * math.pi * index / len(ring)
         spots[node.key] = (round(cx + rx * math.cos(angle)), round(cy + ry * math.sin(angle)))
     return spots
 
@@ -582,14 +588,20 @@ def _layout(nodes: Sequence[Node], links: Sequence[Link], width: int, height: in
     boxes: dict[str, tuple[int, int, int]] = {}
     for count in range(min(MAX_NODES, len(ranked)), 0, -1):
         shown = ranked[:count]
-        for whole_rows in (False, True):
-            spots = _spots(shown, links, width, height, whole_rows=whole_rows)
-            boxes = _rects(shown, spots)
-            if _clear(boxes, width, height):
+        ring_len = max(1, count - int(any(node.me for node in shown)))
+        phases = (-math.pi / 2, 0.0, -math.pi / 2 + math.pi / ring_len) if count >= 3 else (-math.pi / 2,)
+        found_fit = False
+        for phase in phases:
+            for whole_rows in (False, True):
+                spots = _spots(shown, links, width, height, whole_rows=whole_rows, phase=phase)
+                boxes = _rects(shown, spots)
+                if _clear(boxes, width, height):
+                    found_fit = True
+                    break
+            if found_fit:
                 break
-        else:
-            continue
-        break
+        if found_fit:
+            break
     else:
         return Picture(hidden_nodes=len(nodes))
 
