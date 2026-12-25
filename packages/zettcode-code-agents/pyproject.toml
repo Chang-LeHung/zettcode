@@ -1,13 +1,13 @@
 [project]
 name = "zettcode-code-agents"
-description = "Gateway plugins for Codex, Claude Code and Gemini"
+description = "Gateway plugin for Gemini"
 readme = "README.md"
 requires-python = ">=3.10"
 dynamic = ["version"]
 license = "MIT"
 license-files = ["LICENSE"]
 authors = [{name = "Chang-LeHung"}]
-keywords = ["zettcode", "gateway", "codex", "claude", "agents"]
+keywords = ["zettcode", "gateway", "gemini", "agents"]
 classifiers = [
   "Development Status :: 4 - Beta",
   "Environment :: Console",
@@ -23,12 +23,7 @@ classifiers = [
 dependencies = [
   "zettcode-broker>=0.7.0,<0.8",
   "zettcode-gateway>=0.7.0,<0.8",
-  "openai-codex>=0.174,<0.175",
-  "claude-agent-sdk>=0.2.189,<0.3",
   "google-genai>=2.31,<3",
-  "mcp>=2.1,<3",
-  "starlette>=0.51,<2",
-  "uvicorn>=0.35,<1",
 ]
 
 [project.urls]
@@ -36,8 +31,6 @@ Repository = "https://github.com/Chang-LeHung/zettcode/tree/main/packages/zettco
 Issues = "https://github.com/Chang-LeHung/zettcode/issues"
 
 [project.entry-points."zettcode.gateway.external"]
-codex = "zettcode.code_agents:CodexAgent"
-claude = "zettcode.code_agents:ClaudeCodeAgent"
 gemini = "zettcode.code_agents.gemini:GeminiProvider"
 
 [tool.zettcode]

@@ -60,6 +60,34 @@ def test_key_probe_and_creation_need_a_server_key(tmp_path, monkeypatch):
     assert provider.probe() == ""
 
 
+def test_the_provider_carries_its_name_and_logo():
+    provider = gemini.GeminiProvider()
+    assert provider.name == "gemini" and provider.title == "Gemini"
+    assert provider.avatar.startswith("data:image/svg+xml;base64,")
+    assert gemini._logo("missing.svg") == ""
+
+
+def test_a_bad_timeout_is_refused_when_the_bot_starts(monkeypatch, tmp_path):
+    spec = BotSpec(tmp_path, "read")
+    provider = gemini.GeminiProvider()
+    monkeypatch.setenv("ZETTCODE_CODE_AGENTS_TIMEOUT", "nine")
+    with pytest.raises(AgentError, match="number of seconds"):
+        provider.create_bot("owned", "Gemini", spec)
+
+    monkeypatch.setenv("ZETTCODE_CODE_AGENTS_TIMEOUT", "0")
+    with pytest.raises(AgentError, match="positive"):
+        provider.create_bot("owned", "Gemini", spec)
+
+    monkeypatch.delenv("ZETTCODE_CODE_AGENTS_TIMEOUT")
+    assert gemini._timeout() > 0
+
+
+@pytest.mark.parametrize("overrides", [{"model": " "}, {"model": 42}, {"system_prompt": ""}])
+def test_overrides_reject_invalid_values(overrides):
+    with pytest.raises(ValueError, match="must be a non-empty string"):
+        gemini.Overrides(**overrides)
+
+
 async def test_model_catalog_prefers_current_text_models_and_keeps_stable_default(sdk_client):
     factory, _ = sdk_client
 
