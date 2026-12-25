@@ -10,9 +10,9 @@ The registry (`Presenters`) is here and not with the built-in rows because `Pres
 the base class names the registry in its own signature, so moving the registry out would make the base class import its
 implementation for a type.
 
-The two line sources here are how a block is cached: the entry keeps the last block it was drawn as, its key made of
-the width, the palette, the registry, the icon set and what the row looks like, so a frame that changes nothing redraws
-nothing.
+The line sources here are how a block is cached and fitted: the entry keeps the last block it was drawn as, its key
+made of the width, the palette, the registry, the icon set and what the row looks like, so a frame that changes
+nothing redraws nothing, and the margin wrappers reserve the transcript's left indent and right breathing room.
 """
 
 from __future__ import annotations
@@ -63,6 +63,34 @@ class ToolRenderingAlias:
 
 #: Columns a row's content is inset by, past the gutter marker.
 CONTENT_INDENT = 2
+
+#: Columns kept clear at the right edge of every transcript row, matching the left indent so
+#: text, rules, tables and surfaces never touch or clip against the frame's edge.
+CONTENT_RIGHT_MARGIN = CONTENT_INDENT
+
+
+def right_margin(width: int, *, left: int = 0) -> int:
+    """Return the columns kept clear at the right edge of a row ``width`` columns wide.
+
+    Args:
+        width: Columns available to the row, which is the transcript viewport's width.
+        left: Columns already taken on the left, such as the indent of a non-gutter row. The
+            reserve shrinks on a narrow row so at least one column of content always remains.
+    """
+    return min(CONTENT_RIGHT_MARGIN, max(0, width - max(0, left) - 1))
+
+
+def content_width(width: int, *, left: int = 0) -> int:
+    """Return the columns left for a row's content after both transcript margins.
+
+    Args:
+        width: Columns available to the row.
+        left: Columns already taken on the left; zero for a gutter row, which draws its
+            own marker in the first column. The result is never below one column.
+    """
+    margin = max(0, left)
+    return max(1, width - margin - right_margin(width, left=margin))
+
 
 #: The entry a presenter accepts; each subclass pins it to one entry type.
 E = TypeVar("E", bound=Entry)
@@ -150,6 +178,11 @@ class Presenter(Generic[E], ABC):
     def block(self, entry: E, width: int, theme: Theme, frame: int, owner: Presenters) -> LineSource:
         """Return the entry's cached rows, rendering them again only when the look changed.
 
+        The rows are laid out inside the transcript's margins: a non-gutter row keeps
+        :data:`CONTENT_INDENT` free on the left, and every row keeps the right-hand
+        breathing margin clear so nothing runs into the frame's edge. Both shrink on a
+        narrow row so at least one column of content remains.
+
         Args:
             entry: The entry to present; its cache slots hold the last result.
             width: Columns available.
@@ -160,9 +193,9 @@ class Presenter(Generic[E], ABC):
         """
         key: tuple[object, ...] = (width, theme, owner, current_icons(), self.look(entry, frame))
         if entry.block is None or entry.block_key != key:
-            margin = min(CONTENT_INDENT, max(0, width - 1))
-            content_width = width if self.gutter else max(1, width - margin)
-            rendered = StaticLines(self.lines(entry, content_width, theme, frame))
+            left = 0 if self.gutter else min(CONTENT_INDENT, max(0, width - 1))
+            room = content_width(width, left=left)
+            rendered = StaticLines(self.lines(entry, room, theme, frame))
             entry.block = rendered if self.gutter else Indented(rendered)
             entry.block_key = key
         return entry.block
@@ -251,6 +284,38 @@ class Indented(LineSource):
     def _margin(self, width: int) -> int:
         """Keep at least one column available for content on narrow screens."""
         return min(self.columns, max(0, width - 1))
+
+
+class ReservedRight(LineSource):
+    """LineSource that keeps the transcript's breathing margin clear at the right edge.
+
+    The nested source is laid out that many columns narrower, so its rows wrap or
+    truncate inside the inner width instead of running into the frame's right edge;
+    nothing is painted in the reserved columns. On a narrow screen the reserve shrinks
+    until at least one column of content remains, mirroring :class:`Indented`.
+    """
+
+    def __init__(self, source: LineSource, columns: int = CONTENT_RIGHT_MARGIN) -> None:
+        """Wrap ``source`` so its rightmost ``columns`` cells stay empty.
+
+        Args:
+            source: Line source laid out narrower.
+            columns: Margin in cells; the nested source wraps that much narrower.
+        """
+        self.source = source
+        self.columns = max(0, columns)
+
+    def count(self, width: int) -> int:
+        """Return the nested row count at the reduced width."""
+        return self.source.count(self._inner(width))
+
+    def line(self, index: int, width: int) -> TextLine:
+        """Return the nested row, laid out at the reduced width."""
+        return self.source.line(index, self._inner(width))
+
+    def _inner(self, width: int) -> int:
+        """Keep at least one column of content on narrow screens."""
+        return max(1, width - min(self.columns, max(0, width - 1)))
 
 
 class Presenters:

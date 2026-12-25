@@ -276,3 +276,78 @@ def test_presenters_cache_tool_aliases_including_none_per_registry():
     display = registry.with_tool_display(ToolDisplayMode.COMPACT)
     assert display.tool_rendering_alias("ssh__read") == alias
     assert provider.calls == ["ssh__read", "unknown", "ssh__read", "ssh__read"]
+
+
+def test_the_right_margin_mirrors_the_left_and_clamps_to_leave_one_content_column():
+    from zettcode.plugin_api.presenters import (
+        CONTENT_INDENT,
+        CONTENT_RIGHT_MARGIN,
+        ReservedRight,
+        content_width,
+        right_margin,
+    )
+    from zettcode.tui import LineSource, Span, Style, TextLine
+
+    assert CONTENT_RIGHT_MARGIN == CONTENT_INDENT == 2
+    assert [right_margin(width) for width in (1, 2, 3, 4, 5, 20)] == [0, 1, 2, 2, 2, 2]
+    assert [right_margin(width, left=2) for width in (1, 2, 3, 4, 5, 20)] == [0, 0, 0, 1, 2, 2]
+    assert [content_width(width) for width in (1, 2, 3, 4, 5, 20)] == [1, 1, 1, 2, 3, 18]
+    assert [content_width(width, left=2) for width in (1, 2, 3, 4, 5, 20)] == [1, 1, 1, 1, 1, 16]
+
+    laid_out: list[int] = []
+
+    class Recorder(LineSource):
+        def count(self, width: int) -> int:
+            laid_out.append(width)
+            return 1
+
+        def line(self, index: int, width: int) -> TextLine:
+            return TextLine((Span("x" * width, Style()),))
+
+    for width in (1, 2, 3, 4, 5, 20):
+        wrapped = ReservedRight(Recorder())
+        assert wrapped.count(width) == 1
+        row = wrapped.line(0, width)
+        assert row.width == content_width(width)
+        assert row.width <= width - right_margin(width)
+    assert laid_out == [content_width(width) for width in (1, 2, 3, 4, 5, 20)]
+
+
+def test_a_presenter_block_keeps_the_right_margin_and_clamps_on_narrow_widths():
+    from zettcode.plugin_api.entries import ToolEntry
+    from zettcode.plugin_api.presenters import Presenter, Presenters, content_width, right_margin
+    from zettcode.tui import Span, Style, TextLine
+
+    seen: list[tuple[bool, int]] = []
+
+    class GutterFill(Presenter[TextEntry]):
+        gutter = True
+
+        def handle(self, entry, next):
+            return self
+
+        def lines(self, entry: TextEntry, width: int, theme, frame: int) -> list[TextLine]:
+            seen.append((True, width))
+            return [TextLine((Span("g" * width, Style()),))]
+
+    class IndentFill(Presenter[TextEntry]):
+        def handle(self, entry, next):
+            return self
+
+        def lines(self, entry: TextEntry, width: int, theme, frame: int) -> list[TextLine]:
+            seen.append((False, width))
+            return [TextLine((Span("i" * width, Style()),))]
+
+    registries = {True: Presenters([GutterFill()]), False: Presenters([IndentFill()])}
+    entries = {
+        False: TextEntry(id=1, kind=EntryKind.NOTICE, text="x"),
+        True: ToolEntry(id=2, call_id="c", tool="t", title="Ran t"),
+    }
+    for width in (1, 2, 3, 4, 5, 6, 12, 40):
+        for gutter, entry in entries.items():
+            left = 0 if gutter else min(2, max(0, width - 1))
+            block = registries[gutter].block(entry, width, DARK, 0)
+            row = block.line(0, width)
+            assert row.width == width - right_margin(width, left=left), (width, gutter, row.text)
+            assert seen[-1] == (gutter, content_width(width, left=left)), (width, gutter)
+            assert row.width >= 1
