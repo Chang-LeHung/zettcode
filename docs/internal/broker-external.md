@@ -67,6 +67,13 @@ The broker adds one hop on delivery and refuses a send as `loop` if that would e
 A trusted gateway plugin can pass `kind="zettcode"`; then `send_group`, `join_group` and `groups` are available and
 its messages use `via="agent"`. Only installed gateway code should use that kind.
 
+Any registered session — `external` or `zettcode` — can also show its running turn to the sessions that watch it:
+`watched` says whether anybody does, and `stream(kind, **fields)` publishes one piece of the turn (`begin`, `text`,
+`thinking`, `tool`, `tool_end`, `end`) over the client's existing `op="stream"` line. Pieces of `text` and `thinking`
+are gathered for `STREAM_BATCH` seconds and sent together, a non-text piece sends any pending piece first, and long
+text is cut into `STREAM_CHUNK`-character lines; when nobody watches, `stream` does nothing. The stream is a view of
+the running turn and stores nothing — the journal or the stored conversation is what is true once the turn ends.
+
 ## Multiple adapters
 
 Each instance is a separate WebSocket and a separate roster entry:

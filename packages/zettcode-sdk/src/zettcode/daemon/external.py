@@ -22,6 +22,7 @@ from zettcode.engine.storage.layout import claim_workspace, find_workspace
 from zettcode.harness import (
     ApprovalDecision,
     ApprovalRequest,
+    AssistantText,
     Conversation,
     Harness,
     HarnessUnavailable,
@@ -30,9 +31,13 @@ from zettcode.harness import (
     Prompt,
     QuestionAnswer,
     QuestionRequest,
+    ReasoningText,
     Tool,
+    ToolCall,
+    ToolOutcome,
     ToolResult,
     TurnEnd,
+    VisibleEvent,
 )
 from zettcode.messaging.history import format_history
 from zettcode.messaging.relayed import REPLY_TOOL, Relayed
@@ -40,7 +45,7 @@ from zettcode.modes import MODE_FOLLOWUP, MODE_STEER, MODES
 from zettcode.sdk.external_effort import confirm_open_effort, require_effort
 from zettcode.sdk.external_history import ExternalHistory
 from zettcode.sdk.external_turn import read_external_turn
-from zettcode.sdk.types import DIRECT_EMPTY, DIRECT_FAILED, DIRECT_UNFINISHED
+from zettcode.sdk.types import DIRECT_EMPTY, DIRECT_FAILED, DIRECT_UNFINISHED, brief_of
 from zettcode.wire import HARNESS_CLAUDE_CODE
 
 from . import HARNESS_AGY
@@ -647,50 +652,62 @@ class ExternalDaemon:
         )
 
     async def turn(self, conversation: Conversation, message: Incoming) -> tuple[TurnEnd, bool]:
-        visible = Prompt(message.text, tuple(Image(**image.to_wire()) for image in message.images))
-        prompt = visible
-        if not message.direct:
-            relayed = Relayed(
-                message.sender.session_id,
-                message.sender.handle,
-                message.text,
-                message.via,
-                message.hops,
-                group=message.group,
-            )
-            prompt = Prompt(relayed.framed(reply_guidance=self._reply_guidance(message)))
-        number = self.history.begin(visible, sender=message.sender.handle, via=message.via, group=message.group)
-        handle = conversation.resume_handle
-        end, interrupted = await self._read_turn(conversation, prompt, number, message)
-        if handle is not None and conversation.resume_handle != handle:
-            raise HarnessUnavailable("connection", f"{self.harness.title} changed the open conversation")
-        self.history.set_resume_handle(conversation.resume_handle)
-        detail: dict[str, object] = {"error_kind": end.error_kind} if end.error_kind is not None else {}
-        report = end.telemetry
-        model = model_id(report.model) if report is not None else None
-        if report is not None and model is None:
-            # A turn without a known model cannot put a reading under the previous or requested model.
-            report = replace(report, context_tokens=None, context_window=None)
-        usage = self.usage.observe(report)
-        if (
-            usage.cache is not None
-            or usage.sent is not None
-            or usage.made is not None
-            or (report is not None and report.thread_totals)
-        ):
-            # An invalid thread replacement must not resurrect the old tally on resume.
-            detail["usage"] = usage.to_wire()
-        if model is not None:
-            # The record and the listing show what the vendor reported. This is display metadata, written before
-            # the end event so a torn turn never looks committed, and it never opens the next conversation: an
-            # unidentified turn keeps the saved observation, and an equal one is not a second write.
-            self.history.set_effective_model(model)
-        self.history.append(number, "end", text=end.text, error=end.error, interrupted=interrupted, **detail)
-        self.usage = usage
-        if report is not None and model is not None:
-            self.broker.model = model
-            self.confirmed_effort = effort_id(report.effort)
-        return end, interrupted
+        # A live view of the turn for whoever watches this session: ``begin`` when it starts, and exactly one
+        # ``end`` in the finally, after the journal's own end event is committed on success or on any failure, so a
+        # watcher that refreshes on ``end`` reads the finished conversation and a torn turn never stays open.
+        began = self.broker.watched
+        if began:
+            self.broker.stream("begin")
+        try:
+            visible = Prompt(message.text, tuple(Image(**image.to_wire()) for image in message.images))
+            prompt = visible
+            if not message.direct:
+                relayed = Relayed(
+                    message.sender.session_id,
+                    message.sender.handle,
+                    message.text,
+                    message.via,
+                    message.hops,
+                    group=message.group,
+                )
+                prompt = Prompt(relayed.framed(reply_guidance=self._reply_guidance(message)))
+            number = self.history.begin(visible, sender=message.sender.handle, via=message.via, group=message.group)
+            handle = conversation.resume_handle
+            end, interrupted = await self._read_turn(conversation, prompt, number, message)
+            if handle is not None and conversation.resume_handle != handle:
+                raise HarnessUnavailable("connection", f"{self.harness.title} changed the open conversation")
+            self.history.set_resume_handle(conversation.resume_handle)
+            detail: dict[str, object] = {"error_kind": end.error_kind} if end.error_kind is not None else {}
+            report = end.telemetry
+            model = model_id(report.model) if report is not None else None
+            if report is not None and model is None:
+                # A turn without a known model cannot put a reading under the previous or requested model.
+                report = replace(report, context_tokens=None, context_window=None)
+            usage = self.usage.observe(report)
+            if (
+                usage.cache is not None
+                or usage.sent is not None
+                or usage.made is not None
+                or (report is not None and report.thread_totals)
+            ):
+                # An invalid thread replacement must not resurrect the old tally on resume.
+                detail["usage"] = usage.to_wire()
+            if model is not None:
+                # The record and the listing show what the vendor reported. This is display metadata, written before
+                # the end event so a torn turn never looks committed, and it never opens the next conversation: an
+                # unidentified turn keeps the saved observation, and an equal one is not a second write.
+                self.history.set_effective_model(model)
+            self.history.append(number, "end", text=end.text, error=end.error, interrupted=interrupted, **detail)
+            self.usage = usage
+            if report is not None and model is not None:
+                self.broker.model = model
+                self.confirmed_effort = effort_id(report.effort)
+            return end, interrupted
+        finally:
+            # Also close a turn a watcher first saw mid-way, after ``begin`` had been skipped; ``stream`` is a
+            # no-op when the connection is gone or nobody watches.
+            if began or self.broker.watched:
+                self.broker.stream("end")
 
     async def _read_turn(
         self, conversation: Conversation, prompt: Prompt, number: int, message: Incoming
@@ -698,10 +715,25 @@ class ExternalDaemon:
         def close_tools() -> None:
             self._tool_turn = None
 
+        def forward(event: VisibleEvent) -> None:
+            # The broker stream is a view only; the journal above is what the turn actually left behind.
+            if not self.broker.watched:
+                return
+            if isinstance(event, AssistantText):
+                self.broker.stream("text", text=event.text)
+            elif isinstance(event, ReasoningText):
+                self.broker.stream("thinking")
+            elif isinstance(event, ToolCall):
+                self.broker.stream("tool", id=event.call_id, name=event.name, brief=brief_of(event.arguments))
+            elif isinstance(event, ToolOutcome):
+                self.broker.stream("tool_end", id=event.call_id, ok=not (event.error or event.cancelled))
+
         async def stream() -> TurnEnd:
             self._tool_turn = message
             try:
-                return await read_external_turn(conversation, prompt, self.history, number, on_terminal=close_tools)
+                return await read_external_turn(
+                    conversation, prompt, self.history, number, on_event=forward, on_terminal=close_tools
+                )
             finally:
                 close_tools()
 
