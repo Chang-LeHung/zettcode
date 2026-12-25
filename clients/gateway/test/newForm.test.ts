@@ -118,7 +118,8 @@ test("a harness with no permission modes is shown as unavailable instead of post
     calls.push(url);
     return new Response("{}");
   });
-  const noModes: HarnessInfo = { ...codex, permissions: [], default_permission: "" };
+  // The shape `/api/config` returns for a harness this platform cannot host daemons for.
+  const noModes: HarnessInfo = { ...codex, permissions: [], default_permission: null };
   const host = mount(t, config({ harnesses: [noModes, claude] }));
   await pick(host, "codex");
   assert.match(host.textContent ?? "", /This harness has no daemon permission modes\./);

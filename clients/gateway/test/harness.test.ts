@@ -87,7 +87,10 @@ test("a harness keeps a permission it supports and otherwise takes its own defau
   assert.equal(harnessPermission(agy, "workspace"), "auto");
   // A default that is not one of the offered modes cannot leave the select empty.
   assert.equal(harnessPermission({ ...codex, default_permission: "missing" }, "missing"), "read-only");
-  assert.equal(harnessPermission({ ...codex, permissions: [], default_permission: "" }, "missing"), "");
+  // An unsupported platform advertises no modes and a null default; the form then offers no mode at all.
+  assert.equal(harnessPermission({ ...codex, permissions: [], default_permission: null }, "missing"), "");
+  assert.equal(harnessPermission({ ...codex, default_permission: null }, "workspace"), "read-only");
+  assert.equal(backendPermission("codex", "workspace", [{ ...codex, permissions: [], default_permission: null }]), "");
 });
 
 test("switching backends gives a harness a valid mode and a vendor provider a vendor mode", () => {
