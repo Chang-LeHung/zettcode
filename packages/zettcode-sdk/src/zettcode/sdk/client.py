@@ -46,6 +46,7 @@ from .handlers import ApprovalHandler, QuestionHandler
 from .session import EventCallback, Prompt, RunStream, Session, messages_of
 from .types import (
     CacheMode,
+    ContextReport,
     Delivered,
     GlobalUsage,
     Image,
@@ -2195,6 +2196,32 @@ class Sessions:
         self._client._check_open()
         root = self._client._agent.runtime.persistence.root
         return await asyncio.to_thread(read_saved_usage, root, tuple(targets))
+
+    async def context_of(self, session_id: str) -> ContextReport | None:
+        """Return what a stored session's next request would carry, without opening it.
+
+        The report is measured from the conversation file directly, so ``session_id`` is never made current,
+        its lock is not taken, and no session is opened, installed or spawned. ``None`` is returned for a
+        blank id, a session the store cannot measure, or an uncertain read; the caller then opens the
+        session and reports its live request instead.
+
+        Raises:
+            ClientClosedError: The client was closed.
+        """
+        self._client._check_open()
+        if not isinstance(session_id, str) or not session_id.strip():
+            return None
+        agent = getattr(self._client, "_agent", None)
+        stored = getattr(agent, "stored_context_report", None)
+        if not callable(stored):
+            return None
+        from .translation import context_report_from
+
+        try:
+            report = await stored(session_id.strip())
+        except Exception:  # noqa: BLE001 - the stored fast path is optional; the caller falls back to opening
+            return None
+        return context_report_from(report)
 
     async def history_of(
         self, session_id: str, *, workspace: str | Path | None = None, full: bool = True

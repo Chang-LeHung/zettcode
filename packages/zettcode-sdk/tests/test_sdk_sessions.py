@@ -10,6 +10,7 @@ import pytest
 import zettcode.sdk as zc
 from sdk_helpers import ScriptedModel, asks_for, call, config_for, models, wire
 from zettcode.sdk.errors import (
+    ClientClosedError,
     NothingToDoError,
     RunError,
     RunTimeoutError,
@@ -23,6 +24,21 @@ from zettcode.wire import SessionCache
 
 def make(tmp_path: Path, **changes) -> zc.Client:
     return zc.Client(config=config_for(tmp_path, **changes))
+
+
+def stored_context_in_python(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Read the stored context with the reference reader when the optional native core is not built."""
+    from zettcode.engine.agent import context as context_module
+    from zettcode.engine.storage import session_core
+
+    if session_core.RUST_SESSION_CORE_AVAILABLE:
+        return
+    import session_core_support as support
+
+    def load(path: object) -> tuple[bytes, int]:
+        return support.reference_context(Path(str(path)))
+
+    monkeypatch.setattr(context_module, "load_session_context", load)
 
 
 async def test_nodes_page_is_lazy_bounded_and_node_reads_only_selected_original(tmp_path, monkeypatch):
@@ -1396,6 +1412,77 @@ async def test_the_context_of_a_resumed_session_is_measured_too(tmp_path, monkey
         report = await again.session.context()
 
     assert report is not None and report.used > 0
+
+
+async def test_context_of_reads_a_stored_session_without_opening_or_switching(tmp_path, monkeypatch):
+    wire(monkeypatch, ScriptedModel("first reply", "second reply"))
+    stored_context_in_python(monkeypatch)
+    async with make(tmp_path) as client:
+        first = client.session
+        await first.prompt("hello")
+        stored_id = first.id
+        second = client.sessions.new()
+        await second.prompt("another conversation")
+        current_id = client.session.id
+        assert current_id != stored_id
+
+        runtime = client._agent.runtime
+
+        def refuse(*args, **kwargs):
+            raise AssertionError("the stored fast path must not switch, open, install or lock a session")
+
+        with monkeypatch.context() as guard:
+            guard.setattr(client.sessions, "open", refuse)
+            guard.setattr(client._agent, "install_session", refuse)
+            guard.setattr(type(runtime), "use_session", refuse)
+            guard.setattr(type(runtime.session_locks), "claim", refuse)
+            guard.setattr(client, "_switch_to", refuse)
+            report = await client.sessions.context_of(stored_id)
+
+        assert isinstance(report, ContextReport) and report.window > 0 and report.used > 0
+        assert {share.name for share in report.shares} >= {"User messages"}
+        assert client.session.id == current_id, "the current session is untouched"
+        assert not client.busy
+
+        # The full open path on this same runtime produces the identical breakdown.
+        full = await (await client.sessions.open(stored_id)).context()
+        assert report == full
+        assert await client.sessions.context_of(f"  {stored_id}  ") == report
+        assert client.session.id == stored_id
+
+
+async def test_context_of_returns_none_when_the_stored_report_is_unavailable(tmp_path, monkeypatch):
+    async with make(tmp_path) as client:
+        assert await client.sessions.context_of("") is None
+        assert await client.sessions.context_of("   ") is None
+        assert await client.sessions.context_of("missing") is None
+        assert await client.sessions.context_of("../escape") is None
+
+        async def broken(session_id: str) -> None:
+            raise RuntimeError("the file could not be measured")
+
+        monkeypatch.setattr(client._agent, "stored_context_report", broken)
+        assert await client.sessions.context_of("any-session") is None
+
+        async def silent(session_id: str) -> None:
+            return None
+
+        monkeypatch.setattr(client._agent, "stored_context_report", silent)
+        assert await client.sessions.context_of("any-session") is None
+
+
+async def test_context_of_refuses_a_closed_client_and_a_missing_agent(tmp_path):
+    from types import SimpleNamespace
+
+    from zettcode.sdk.client import Sessions
+
+    async with make(tmp_path) as client:
+        pass
+    with pytest.raises(ClientClosedError):
+        await client.sessions.context_of("any-session")
+
+    without_agent = SimpleNamespace(_check_open=lambda: None, _agent=None)
+    assert await Sessions(without_agent).context_of("any-session") is None  # type: ignore[arg-type]
 
 
 async def test_restored_context_uses_its_own_model_prompt_after_another_request(tmp_path, monkeypatch):

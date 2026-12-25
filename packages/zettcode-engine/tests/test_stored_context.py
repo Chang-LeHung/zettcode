@@ -230,6 +230,35 @@ async def test_stored_context_report_equals_the_full_open_report(tmp_path):
     assert again is report
 
 
+async def test_the_context_report_service_falls_back_to_the_stored_report_when_nothing_is_assembled(tmp_path):
+    from zettcode.engine.core import _ContextReportAdapter
+    from zettcode.engine.extensions.usage import UsageExtension
+
+    runtime, agent, _encoder = make_runtime(tmp_path)
+    runtime.usage = UsageExtension()
+    stored_session(runtime, tmp_path)
+    await runtime.tokenizer.prepare()
+    service = _ContextReportAdapter()
+    service.bind(runtime)
+
+    report = await service.report("s1")
+
+    expected = await agent.stored_context_report("s1")
+    assert expected is not None
+    assert report == expected
+
+    # A live assembled request is the honest answer and is returned without reading the stored file.
+    side_context = SimpleNamespace(config=AgentRunConfig(session_id="s1"))
+    await runtime.context.before_model(
+        side_context,
+        ModelRequest(messages=(UserMessage(content="the live question"),), tools=(TOOL,)),
+    )
+    live = await service.report("s1")
+
+    assert live is not None and live is not report
+    assert any(share.name == "Tool schemas" for share in live.shares)
+
+
 async def test_stored_context_report_uses_metadata_model_then_active_model(tmp_path):
     runtime, agent, _encoder = make_runtime(tmp_path, active_model=MODEL_1)
     stored_session(runtime, tmp_path, with_metadata_model="m2")

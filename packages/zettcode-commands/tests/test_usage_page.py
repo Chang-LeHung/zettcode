@@ -467,6 +467,20 @@ def command_over(tmp_path: Path):
     return config, ctx.tui.registered_commands[0]
 
 
+def record_ledger_readers(monkeypatch, usage_module) -> list[tuple[Path, object]]:
+    """Record every reader ``UsageCommand`` makes through ``LedgerReader.at``."""
+    made: list[tuple[Path, object]] = []
+    real_at = usage_module.LedgerReader.at.__func__
+
+    def at(cls, folder, *, index=True):
+        reader = real_at(cls, folder, index=index)
+        made.append((Path(folder), reader))
+        return reader
+
+    monkeypatch.setattr(usage_module.LedgerReader, "at", classmethod(at))
+    return made
+
+
 def test_usage_is_its_own_plugin_and_a_command_that_may_run_beside_a_request(tmp_path: Path):
     assert not any(isinstance(group, UsageCommand) for group in CommandsPlugin().groups)
     ctx = terminal_context(ZettCodeConfig(workspace=tmp_path, models=(ModelConfig(model="m", token="t"),)))
@@ -1151,6 +1165,135 @@ async def test_a_failed_global_usage_load_waits_for_retry_instead_of_retrying_on
     harness.write("g")
     await asyncio.sleep(0.02)
     assert calls == 2, "pressing g is the explicit retry"
+
+
+async def test_usage_reuses_one_reader_per_remote_workspace_folder_and_keeps_its_cache(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+
+    from zettcode.commands import usage as usage_module
+
+    work_one = tmp_path / "work-one"
+    work_two = tmp_path / "work-two"
+    work_one.mkdir()
+    work_two.mkdir()
+    config = ZettCodeConfig(
+        workspace=work_one,
+        store=tmp_path / "sessions",
+        models=(ModelConfig(model="m", token="t"),),
+        plugins_enabled=False,
+        skills_enabled=False,
+        mcp_enabled=False,
+    )
+    ctx = terminal_context(config)
+    UsageCommand().activate(ctx)
+    (command,) = ctx.tui.registered_commands
+    made = record_ledger_readers(monkeypatch, usage_module)
+
+    usage = ModelUsage(
+        input_tokens=100, output_tokens=10, cache_read_tokens=0, cache_write_tokens=0, reasoning_tokens=0
+    )
+    store_one = SessionStore(config.store, work_one)
+    await store_one.append("s-one", "r1", AssistantMessage(content="x", model="m"), usage=usage)
+    store_two = SessionStore(config.store, work_two)
+    await store_two.append("s-two", "r2", AssistantMessage(content="y", model="m"), usage=usage)
+
+    async def worker_ledger():
+        raise AssertionError("a local store folder exists, so the worker ledger must not be asked")
+
+    client = SimpleNamespace(workspace=work_one, usage_ledger=worker_ledger)
+    host = SimpleNamespace(is_remote=True, client=client)
+
+    first = await command.handler(CommandContext(argument="", ui=Silent(), host=host))
+    await store_one.append("s-one", "r2", AssistantMessage(content="z", model="m"), usage=usage)
+    second = await command.handler(CommandContext(argument="", ui=Silent(), host=host))
+
+    assert len(made) == 1, "the same folder reuses its reader"
+    reader = made[0][1]
+    assert reader.directory == made[0][0]
+    assert first.widget.ledger.total.requests == 1
+    assert second.widget.ledger.total.requests == 2, "the reused reader still sees appended replies"
+
+    # A reader reused for the folder must not reload its index — its in-memory state is warm.
+    reloaded: list[bool] = []
+    monkeypatch.setattr(reader, "_load_index", lambda: reloaded.append(True) or {})
+    third = await command.handler(CommandContext(argument="", ui=Silent(), host=host))
+    assert reloaded == [] and third.widget.ledger.total.requests == 2
+
+    client.workspace = work_two
+    other = await command.handler(CommandContext(argument="", ui=Silent(), host=host))
+
+    assert len(made) == 2, "a different folder gets its own reader"
+    assert made[0][1] is not made[1][1]
+    assert other.widget.ledger.total.requests == 1
+
+
+async def test_usage_remote_falls_back_to_the_worker_when_the_local_folder_is_missing(tmp_path: Path, monkeypatch):
+    from types import SimpleNamespace
+
+    from zettcode.commands import usage as usage_module
+
+    work = tmp_path / "remote-only"
+    work.mkdir()
+    config = ZettCodeConfig(
+        workspace=work,
+        store=tmp_path / "sessions",
+        models=(ModelConfig(model="m", token="t"),),
+        plugins_enabled=False,
+        skills_enabled=False,
+        mcp_enabled=False,
+    )
+    ctx = terminal_context(config)
+    UsageCommand().activate(ctx)
+    (command,) = ctx.tui.registered_commands
+    made = record_ledger_readers(monkeypatch, usage_module)
+    calls: list[str] = []
+
+    async def worker_ledger() -> WorkspaceUsage:
+        calls.append("worker")
+        return WorkspaceUsage(sessions=(), models=(), days=(), total=Totals(requests=5, input_tokens=50))
+
+    host = SimpleNamespace(is_remote=True, client=SimpleNamespace(workspace=work, usage_ledger=worker_ledger))
+    result = await command.handler(CommandContext(argument="", ui=Silent(), host=host))
+
+    assert calls == ["worker"] and made == [], "no local reader is made for a folder that does not exist"
+    assert result.widget.ledger.total.requests == 5
+
+
+async def test_usage_without_a_service_reads_the_configured_store_and_reuses_its_reader(tmp_path: Path, monkeypatch):
+    from zettcode.commands import usage as usage_module
+
+    work = tmp_path / "work"
+    work.mkdir()
+    config = ZettCodeConfig(
+        workspace=work,
+        store=tmp_path / "sessions",
+        models=(ModelConfig(model="m", token="t"),),
+        plugins_enabled=False,
+        skills_enabled=False,
+        mcp_enabled=False,
+    )
+    ctx = terminal_context(config)
+    UsageCommand().activate(ctx)
+    (command,) = ctx.tui.registered_commands
+    host = host_for(config)
+    made = record_ledger_readers(monkeypatch, usage_module)
+
+    empty = await command.handler(CommandContext(argument="", ui=Silent(), host=host))
+    assert empty.widget is not None and empty.widget.ledger.total.requests == 0
+    assert len(made) == 1 and made[0][1].directory == made[0][0]
+    assert not (tmp_path / "sessions").exists(), "reading an empty store creates nothing"
+
+    usage = ModelUsage(
+        input_tokens=100, output_tokens=10, cache_read_tokens=0, cache_write_tokens=0, reasoning_tokens=0
+    )
+    store = SessionStore(config.store, work)
+    await store.append("s-a", "r1", AssistantMessage(content="x", model="m"), usage=usage)
+    first = await command.handler(CommandContext(argument="", ui=Silent(), host=host))
+    await store.append("s-a", "r2", AssistantMessage(content="y", model="m"), usage=usage)
+    second = await command.handler(CommandContext(argument="", ui=Silent(), host=host))
+
+    assert len(made) == 1, "the local fallback keeps one reader for the configured folder"
+    assert first.widget.ledger.total.requests == 1 and second.widget.ledger.total.requests == 2
 
 
 async def test_usage_command_supports_all_and_workspaces_arguments_across_multiple_workspaces(tmp_path: Path):
