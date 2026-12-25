@@ -35,6 +35,7 @@ CREATE TABLE IF NOT EXISTS approval_receipts (
     request_id TEXT NOT NULL,
     decided_at TEXT NOT NULL,
     allowed INTEGER NOT NULL CHECK (allowed IN (0, 1)),
+    full_access INTEGER NOT NULL DEFAULT 0 CHECK (full_access IN (0, 1)),
     PRIMARY KEY (session_id, request_id)
 )
 """
@@ -55,12 +56,18 @@ class InboxItem:
 
 @dataclass(frozen=True, slots=True)
 class ApprovalReceipt:
-    """An acknowledged live inbox decision, not a pending request or a permission grant."""
+    """An acknowledged live inbox decision, not a pending request or a permission grant.
+
+    ``allowed`` is the deny/allow outcome; ``full_access`` distinguishes a harness
+    approval answered with Full access from a one-call approval. Older rows read
+    as ``False`` because their schema only recorded the allow outcome.
+    """
 
     session_id: str
     request_id: str
     decided_at: datetime
     allowed: bool
+    full_access: bool = False
 
 
 class InboxStore:
@@ -129,29 +136,39 @@ class InboxStore:
         with self._read("approval_receipts") as db:
             if db is None:
                 return ()
+            columns = {column[1] for column in db.execute("PRAGMA table_info(approval_receipts)")}
+            full_access = "full_access" if "full_access" in columns else "0 AS full_access"
             rows = db.execute(
-                "SELECT session_id, request_id, decided_at, allowed FROM approval_receipts "
+                f"SELECT session_id, request_id, decided_at, allowed, {full_access} FROM approval_receipts "
                 "ORDER BY decided_at DESC, session_id, request_id LIMIT ?",
                 (APPROVAL_HISTORY_LIMIT,),
             )
             return tuple(
-                ApprovalReceipt(session_id, request_id, datetime.fromisoformat(decided_at), bool(allowed))
-                for session_id, request_id, decided_at, allowed in rows
+                ApprovalReceipt(session_id, request_id, datetime.fromisoformat(decided_at), bool(allowed), bool(full))
+                for session_id, request_id, decided_at, allowed, full in rows
             )
 
     def record_approval(self, receipt: ApprovalReceipt) -> None:
         """Keep the first receipt for an exact session/request pair across writers."""
         with self._write() as db:
             db.execute(_RECEIPTS_SCHEMA)
+            columns = {column[1] for column in db.execute("PRAGMA table_info(approval_receipts)")}
+            if "full_access" not in columns:
+                # Keep a pre-Full-access inbox usable: earlier receipts were one-call approvals or denials.
+                db.execute(
+                    "ALTER TABLE approval_receipts ADD COLUMN full_access INTEGER NOT NULL DEFAULT 0 "
+                    "CHECK (full_access IN (0, 1))"
+                )
             db.execute(_RECENT_RECEIPTS_INDEX)
             db.execute(
-                "INSERT INTO approval_receipts (session_id, request_id, decided_at, allowed) VALUES (?, ?, ?, ?) "
-                "ON CONFLICT(session_id, request_id) DO NOTHING",
+                "INSERT INTO approval_receipts (session_id, request_id, decided_at, allowed, full_access) "
+                "VALUES (?, ?, ?, ?, ?) ON CONFLICT(session_id, request_id) DO NOTHING",
                 (
                     receipt.session_id,
                     receipt.request_id,
                     receipt.decided_at.astimezone(timezone.utc).isoformat(timespec="microseconds"),
                     int(receipt.allowed),
+                    int(receipt.allowed and receipt.full_access),
                 ),
             )
 

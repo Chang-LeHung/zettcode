@@ -54,7 +54,9 @@ def test_receipts_are_minimal_durable_and_deduplicated_across_connections(tmp_pa
     with ThreadPoolExecutor(2) as workers:
         list(workers.map(lambda receipt: InboxStore(path).record_approval(receipt), (first, first)))
     store.record_approval(replace(first, decided_at=now + timedelta(seconds=1), allowed=True))
-    other = replace(first, session_id="another-session", decided_at=now + timedelta(seconds=2), allowed=True)
+    other = replace(
+        first, session_id="another-session", decided_at=now + timedelta(seconds=2), allowed=True, full_access=True
+    )
     store.record_approval(other)
     reopened = InboxStore(path)
     assert reopened.approval_receipts() == (other, first)
@@ -64,10 +66,32 @@ def test_receipts_are_minimal_durable_and_deduplicated_across_connections(tmp_pa
             "request_id",
             "decided_at",
             "allowed",
+            "full_access",
         ]
     assert reopened.items() == () and reopened.pending_count() == 0
     assert reopened.post("A note", "Separate from approvals")
     assert reopened.pending_count() == 1 and reopened.approval_receipts() == (other, first)
+
+
+def test_receipts_from_an_older_inbox_read_as_one_call_approvals_and_accept_full_access(tmp_path):
+    path = tmp_path / "inbox.sqlite3"
+    now = datetime.now(timezone.utc)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute(
+            "CREATE TABLE approval_receipts (session_id TEXT NOT NULL, request_id TEXT NOT NULL, "
+            "decided_at TEXT NOT NULL, allowed INTEGER NOT NULL CHECK (allowed IN (0, 1)), "
+            "PRIMARY KEY (session_id, request_id))"
+        )
+        db.execute(
+            "INSERT INTO approval_receipts (session_id, request_id, decided_at, allowed) VALUES (?, ?, ?, ?)",
+            ("older-session", str(uuid4()), now.isoformat(timespec="microseconds"), 1),
+        )
+    store = InboxStore(path)
+    (legacy,) = store.approval_receipts()
+    assert (legacy.session_id, legacy.allowed, legacy.full_access) == ("older-session", True, False)
+    full = ApprovalReceipt("newer-session", str(uuid4()), now + timedelta(seconds=1), True, full_access=True)
+    store.record_approval(full)
+    assert store.approval_receipts() == (full, legacy)
 
 
 def test_only_the_latest_receipts_are_listed_without_pruning_storage(tmp_path):

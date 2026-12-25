@@ -19,6 +19,7 @@ from uuid import uuid4
 import pytest
 from test_zettcode_app import _approval_vendor, _review_scope, _vendor_page, build_app
 
+from zettcode.app.operator_inbox import InboxStore
 from zettcode.app.ui.shell import PAGE_SCREEN, TOAST_SCREEN
 from zettcode.app.ui.widgets.approval_page import ApprovalPage
 from zettcode.app.ui.widgets.harness_approval_page import HarnessApprovalPage, painted_over
@@ -209,6 +210,20 @@ async def test_the_inbox_review_offers_full_access_for_harness_choices(tmp_path,
     await asyncio.wait_for(app._choice_send, 2)
     assert sent == [(item, 2)]
     assert app._choice_review is None and "Operator inbox" in drive.text()
+    if app._receipt_writes:
+        await asyncio.gather(*app._receipt_writes)
+    [receipt] = InboxStore().approval_receipts()
+    assert (receipt.session_id, receipt.request_id, receipt.allowed, receipt.full_access) == (
+        item.session_id,
+        item.id,
+        True,
+        True,
+    )
+    drive.press("tab")
+    read = app._receipt_read
+    assert read is not None
+    await asyncio.wait_for(read, 4)
+    assert "History" in drive.text() and "Tool approval · Full access" in drive.text()
 
 
 async def test_the_inbox_review_backs_out_under_a_notification(tmp_path, monkeypatch):
