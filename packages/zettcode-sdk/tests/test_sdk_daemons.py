@@ -160,6 +160,41 @@ async def test_the_stamp_of_a_stored_session_moves_when_it_does_and_is_nothing_f
         assert client.sessions.stamp("../escape") is None
 
 
+def test_the_stamp_of_an_external_journal_moves_with_the_file_and_creates_nothing(folders):
+    from uuid import uuid4
+
+    from zettcode.daemon.external import history_for
+    from zettcode.harness import Prompt
+
+    workspace = folders / "project"
+    workspace.mkdir()
+    session_id = str(uuid4())
+    root = Registry()
+    assert daemons.daemon_history_stamp(workspace, session_id, "codex") is None
+    assert not root.root.exists(), "asking for a stamp must not create the daemon folder"
+
+    journal = history_for(root, str(workspace), session_id)
+    journal.initialize(session_id, "claude-code", "sonnet")
+    opened = journal.path.stat()
+    assert daemons.daemon_history_stamp(workspace, session_id, "claude-code") == (opened.st_mtime_ns, opened.st_size)
+    assert root.find(session_id) is None, "the journal is readable without a daemon record"
+
+    turn = journal.begin(Prompt("hello"), sender="User", via="user", group=None)
+    journal.append(turn, "assistant", text="hi")
+    appended = journal.path.stat()
+    assert appended.st_size > opened.st_size
+    assert daemons.daemon_history_stamp(workspace, session_id, "claude-code") == (
+        appended.st_mtime_ns,
+        appended.st_size,
+    )
+    assert daemons.daemon_history_stamp(workspace, session_id, "codex") == (
+        appended.st_mtime_ns,
+        appended.st_size,
+    ), "the journal belongs to the daemon's session, whichever harness wrote it"
+    assert daemons.daemon_history_stamp(workspace, "not-a-uuid", "codex") is None
+    assert daemons.daemon_history_stamp(folders / "missing", session_id, "codex") is None
+
+
 # -- peers -----------------------------------------------------------------------------------------------------
 async def test_a_client_without_sessions_sees_nobody_and_is_not_reachable(tmp_path):
     async with Client(config=config_for(tmp_path)) as client:

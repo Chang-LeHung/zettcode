@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import sys
 from contextlib import asynccontextmanager
 from importlib.metadata import EntryPoint
@@ -131,6 +132,49 @@ def test_explicit_auto_follows_operator_approval_rather_than_the_harness_id():
 
     capabilities = Capabilities(operator_approval=True, interrupt_timeout=1.0)
     _check_external_options("third-party", "Third Party", capabilities, "auto", "default", None, None, {}, {})
+
+
+def test_daemon_permission_modes_come_from_adapter_capabilities_and_the_platform():
+    from zettcode.sdk.harnesses import daemon_default_permission, daemon_permissions
+
+    claude = Capabilities(resume=True, operator_approval=True, interrupt_timeout=1.0)
+    assert daemon_permissions("claude-code", claude) == ("deny", "auto")
+    assert daemon_default_permission("claude-code", claude) == "auto"
+
+    codex = Capabilities(resume=True, daemon_read_only=True, daemon_workspace_write=True)
+    assert daemon_permissions("codex", codex, platform="posix") == ("read-only", "workspace-write")
+    assert daemon_default_permission("codex", codex, platform="posix") == "workspace-write"
+    assert daemon_permissions("codex", codex, platform="nt") == ()
+    assert daemon_default_permission("codex", codex, platform="nt") is None
+
+    agy = Capabilities(
+        resume=True, operator_approval=True, interrupt_timeout=1.0, daemon_plan=True, user_questions=True
+    )
+    assert daemon_permissions("agy", agy) == ("auto",)
+    assert daemon_default_permission("agy", agy) == "auto"
+    assert daemon_permissions("deny-only", Capabilities(resume=True)) == ("deny",)
+    assert daemon_default_permission("deny-only", Capabilities(resume=True)) == "deny"
+    assert daemon_permissions("read-only", Capabilities(resume=True, daemon_read_only=True)) == ("read-only",)
+    assert daemon_default_permission("read-only", Capabilities(resume=True, daemon_read_only=True)) == "read-only"
+    assert daemon_permissions("posix-only", Capabilities(resume=True, daemon_posix_only=True), platform="nt") == ()
+    assert (
+        daemon_default_permission("posix-only", Capabilities(resume=True, daemon_posix_only=True), platform="nt")
+        is None
+    )
+
+
+def test_installed_harnesses_report_the_modes_their_daemons_accept(installed):
+    from zettcode.sdk.harnesses import daemon_default_permission, daemon_permissions
+
+    assert daemon_permissions("claude-code") == ("deny", "auto")
+    assert daemon_default_permission("claude-code") == "auto"
+    assert daemon_permissions("agy") == ("auto",)
+    assert daemon_default_permission("agy") == "auto"
+    codex = ("read-only", "workspace-write") if os.name == "posix" else ()
+    assert daemon_permissions("codex") == codex
+    assert daemon_default_permission("codex") == ("workspace-write" if os.name == "posix" else None)
+    assert daemon_permissions("not-installed") == ()
+    assert daemon_default_permission("not-installed") is None
 
 
 def test_a_saved_external_daemon_accepts_auto_for_any_harness(tmp_path):

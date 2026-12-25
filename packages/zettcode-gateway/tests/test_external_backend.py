@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import os
 import pathlib
 from uuid import uuid4
 
@@ -237,5 +238,208 @@ async def test_a_broker_refusal_that_is_not_about_the_session_still_raises(host,
         with pytest.raises(GatewayError) as refused:
             await backend.history("01a1df6b-5f00-7596-8270-a5103e5ddf18", "")
         assert refused.value.code == "broker"
+    finally:
+        await backend.close()
+
+
+async def test_spawn_forwards_harness_and_collaboration_mode(tmp_path, monkeypatch):
+    from zettcode.sdk import daemons as sdk_daemons
+    from zettcode.sdk.types import DaemonInfo
+
+    asked: list[dict[str, object]] = []
+
+    async def spawn_daemon(workspace, **options):
+        asked.append({"workspace": str(workspace), **options})
+        return DaemonInfo(session_id="01d", workspace=str(workspace), harness=options.get("harness"))
+
+    monkeypatch.setattr(sdk_daemons, "spawn_daemon", spawn_daemon)
+    backend = ExternalBackend(tmp_path / "gw")
+
+    info = await backend.spawn(
+        tmp_path,
+        model="gpt-5-codex",
+        effort="high",
+        resume=None,
+        name="reviewer",
+        permission="workspace-write",
+        system_prompt="Review changes.",
+        harness="codex",
+        collaboration_mode="plan",
+    )
+    await backend.spawn(
+        tmp_path, model=None, effort=None, resume=None, name=None, permission="safe", system_prompt=None
+    )
+
+    assert asked[0] == {
+        "workspace": str(tmp_path),
+        "model": "gpt-5-codex",
+        "effort": "high",
+        "resume": None,
+        "name": "reviewer",
+        "permission": "workspace-write",
+        "system_prompt": "Review changes.",
+        "harness": "codex",
+        "collaboration_mode": "plan",
+    }
+    assert asked[1]["harness"] is None and asked[1]["collaboration_mode"] is None
+    assert info.harness == "codex"
+
+
+def test_the_harness_catalog_is_metadata_only_and_lists_known_harnesses_first(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from zettcode.gateway.backend import SdkBackend
+    from zettcode.harness import Capabilities, HarnessDescriptor
+    from zettcode.sdk import harnesses as sdk_harnesses
+
+    installed = sdk_harnesses.external_backends()
+    backends = {
+        name: replace(backend, factory=lambda: pytest.fail("the catalog loaded an adapter"))
+        for name, backend in installed.items()
+    }
+    backends["aaa-custom"] = sdk_harnesses.ExternalBackend(
+        HarnessDescriptor(
+            "aaa-custom",
+            "Custom",
+            Capabilities(resume=True, daemon_read_only=True, daemon_plan=True, user_questions=True),
+        ),
+        lambda: pytest.fail("the catalog loaded an adapter"),
+    )
+    monkeypatch.setattr(sdk_harnesses, "external_backends", lambda: backends)
+
+    for backend in (SdkBackend(tmp_path, tmp_path / "gw"), ExternalBackend(tmp_path / "gw")):
+        catalog = backend.harnesses()
+        ids = [entry["id"] for entry in catalog]
+        known = [name for name in ("codex", "claude-code", "agy") if name in backends]
+        assert ids[: len(known)] == known
+        assert ids[len(known) :] == ["aaa-custom"]
+        by_id = {entry["id"]: entry for entry in catalog}
+        assert by_id["aaa-custom"] == {
+            "id": "aaa-custom",
+            "title": "Custom",
+            "permissions": ["read-only"],
+            "default_permission": "read-only",
+            "models": [],
+            "collaboration_modes": ["default", "plan"],
+        }
+        if "codex" in by_id:
+            assert by_id["codex"]["permissions"] == (["read-only", "workspace-write"] if os.name == "posix" else [])
+            assert by_id["codex"]["default_permission"] == ("workspace-write" if os.name == "posix" else None)
+            assert by_id["codex"]["collaboration_modes"] == ["default", "plan"]
+        if "claude-code" in by_id:
+            assert by_id["claude-code"]["permissions"] == ["deny", "auto"]
+            assert by_id["claude-code"]["default_permission"] == "auto"
+            assert by_id["claude-code"]["models"] == [
+                {"id": "sonnet", "label": "Claude Sonnet (fallback alias)"},
+                {"id": "opus", "label": "Claude Opus (fallback alias)"},
+                {"id": "haiku", "label": "Claude Haiku (fallback alias)"},
+            ]
+            assert by_id["claude-code"]["collaboration_modes"] == ["default"]
+        if "agy" in by_id:
+            assert by_id["agy"]["permissions"] == ["auto"] and by_id["agy"]["default_permission"] == "auto"
+
+
+async def test_harness_models_uses_the_installed_discovery_and_reports_unknown_harnesses(tmp_path, monkeypatch):
+    from zettcode.gateway.backend import SdkBackend
+    from zettcode.harness import Capabilities, HarnessDescriptor, HarnessModel
+    from zettcode.sdk import harnesses as sdk_harnesses
+
+    discovered: list[pathlib.Path] = []
+    fallback: list[pathlib.Path] = []
+
+    async def discover(workspace: pathlib.Path) -> tuple[HarnessModel, ...]:
+        discovered.append(workspace)
+        return (HarnessModel("gpt-5", "GPT-5"),)
+
+    async def broken(workspace: pathlib.Path) -> tuple[HarnessModel, ...]:
+        fallback.append(workspace)
+        raise OSError("CLI failed")
+
+    static = HarnessDescriptor(
+        "probed",
+        "Probed",
+        Capabilities(resume=True, select_model=True),
+        (HarnessModel("static", "Static"),),
+    )
+    failing = HarnessDescriptor(
+        "fallback",
+        "Fallback",
+        Capabilities(resume=True, select_model=True),
+        (HarnessModel("kept", "Kept"),),
+    )
+    backends = {
+        "probed": sdk_harnesses.ExternalBackend(static, lambda: pytest.fail("loaded an adapter"), discover),
+        "fallback": sdk_harnesses.ExternalBackend(failing, lambda: pytest.fail("loaded an adapter"), broken),
+    }
+    monkeypatch.setattr(sdk_harnesses, "external_backends", lambda: backends)
+    work = tmp_path / "project"
+
+    for backend in (SdkBackend(tmp_path, tmp_path / "gw"), ExternalBackend(tmp_path / "gw")):
+        assert await backend.harness_models("probed", work) == ([("gpt-5", "GPT-5")], False)
+        assert await backend.harness_models("fallback", work) == ([("kept", "Kept")], True)
+        with pytest.raises(ValueError, match="no external harness called 'nope'"):
+            await backend.harness_models("nope", work)
+    assert discovered == [work, work] and fallback == [work, work]
+
+
+async def test_external_history_and_stamp_read_the_local_journal_without_a_daemon_record(tmp_path, monkeypatch):
+    from zettcode.daemon.external import history_for
+    from zettcode.daemon.state import Registry
+    from zettcode.harness import Prompt
+
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    workspace = tmp_path / "project"
+    workspace.mkdir()
+    session_id = str(uuid4())
+    backend = ExternalBackend(tmp_path / "gw")
+
+    assert backend.external_stamp(session_id, str(workspace), "codex") is None
+    assert not (tmp_path / "daemon").exists(), "asking for a stamp must not create the daemon folder"
+    with pytest.raises(SessionNotFoundError):
+        await backend.external_history(session_id, str(workspace), "codex")
+
+    root = Registry()
+    journal = history_for(root, str(workspace), session_id)
+    journal.initialize(session_id, "codex", "gpt-5")
+    turn = journal.begin(Prompt("hello"), sender="User", via="user", group=None)
+    journal.append(turn, "assistant", text="hi")
+    seen = journal.path.stat()
+    assert root.find(session_id) is None, "the journal is readable without a daemon record"
+    assert backend.external_stamp(session_id, str(workspace), "codex") == (seen.st_mtime_ns, seen.st_size)
+
+    page = await backend.external_history(session_id, str(workspace), "codex")
+    assert [event.kind for event in page.events] == ["user", "assistant"]
+    assert page.events[1].payload["text"] == "hi"
+    with pytest.raises(SessionNotFoundError):
+        await backend.external_history(session_id, str(workspace), "claude-code")
+
+
+def test_external_stamp_delegates_to_the_sdk(tmp_path, monkeypatch):
+    from zettcode.sdk import daemons as sdk_daemons
+
+    asked: list[tuple[str, str, str]] = []
+
+    def stamp(workspace, session_id, harness):
+        asked.append((workspace, session_id, harness))
+        return (7, 9)
+
+    monkeypatch.setattr(sdk_daemons, "daemon_history_stamp", stamp)
+
+    assert ExternalBackend(tmp_path / "gw").external_stamp("01d", "/w", "codex") == (7, 9)
+    assert asked == [("/w", "01d", "codex")]
+
+
+async def test_peers_carry_the_harness_the_broker_reports(host, tmp_path):
+    backend = ExternalBackend(tmp_path / "gw")
+    await backend.start(lambda _: Receipt(True, disposition="delivered"), lambda: None)
+    try:
+        owner = await RawPeer.connect(host.broker.port, token=host.token)
+        try:
+            assert (await owner.register(A, "Codex daemon", harness="codex"))["op"] == "done"
+            await eventually(lambda: backend.peers())
+            peer = backend.peers()[0]
+            assert (peer.session_id, peer.harness) == (A, "codex")
+        finally:
+            await owner.close()
     finally:
         await backend.close()

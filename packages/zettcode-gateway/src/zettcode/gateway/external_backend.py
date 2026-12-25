@@ -13,7 +13,7 @@ import logging
 import secrets
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 import httpx
 
@@ -26,6 +26,7 @@ from zettcode.engine.storage.store import SessionStore
 from zettcode.modes import MODE_FOLLOWUP
 from zettcode.sdk import daemons as sdk_daemons
 from zettcode.sdk.errors import SendError, SessionNotFoundError
+from zettcode.sdk.external_history import HistoryPage
 from zettcode.sdk.models import add_model, available_models, remove_model, update_model
 from zettcode.sdk.session import messages_of
 from zettcode.sdk.types import (
@@ -42,7 +43,16 @@ from zettcode.sdk.types import (
     StreamEvent,
 )
 
-from .backend import HOST_FILE, TITLE, Backend, GatewayStartError
+from .backend import (
+    HOST_FILE,
+    TITLE,
+    Backend,
+    GatewayStartError,
+    harness_catalog,
+    harness_history_page,
+    harness_history_stamp,
+    harness_model_choices,
+)
 from .jsonfile import read_json, write_json
 
 #: The agent types a gateway offers with no plugin installed. The page can still browse and write.
@@ -147,6 +157,7 @@ class ExternalBackend(Backend):
                 entry.status,
                 entry.kind,
                 entry.direct,
+                harness=entry.harness,
             )
             for entry in self.session.roster
             if entry.session_id != self.gateway_id
@@ -369,6 +380,20 @@ class ExternalBackend(Backend):
     def remove_model(self, name: str) -> list[ModelInfo]:
         return list(remove_model(name))
 
+    def harnesses(self) -> list[dict[str, object]]:
+        return harness_catalog()
+
+    async def harness_models(self, harness: str, workspace: Path) -> tuple[list[tuple[str, str]], bool]:
+        return await harness_model_choices(harness, workspace)
+
+    async def external_history(
+        self, session_id: str, workspace: str, harness: str, *, before: int | None = None, limit: int = 200
+    ) -> HistoryPage:
+        return await harness_history_page(session_id, workspace, harness, before=before, limit=limit)
+
+    def external_stamp(self, session_id: str, workspace: str, harness: str) -> tuple[int, int] | None:
+        return harness_history_stamp(session_id, workspace, harness)
+
     def daemons(self) -> list[DaemonInfo]:
         return sdk_daemons.list_daemons()
 
@@ -382,6 +407,8 @@ class ExternalBackend(Backend):
         name: str | None,
         permission: str,
         system_prompt: str | None = None,
+        harness: str | None = None,
+        collaboration_mode: Literal["default", "plan"] | None = None,
     ) -> DaemonInfo:
         return await sdk_daemons.spawn_daemon(
             workspace,
@@ -391,6 +418,8 @@ class ExternalBackend(Backend):
             name=name,
             permission=permission,
             system_prompt=system_prompt,
+            harness=harness,
+            collaboration_mode=collaboration_mode,
         )
 
     async def stop(self, session_id: str, *, force: bool) -> str:

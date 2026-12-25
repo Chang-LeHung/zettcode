@@ -11,12 +11,14 @@ from __future__ import annotations
 from abc import ABC, abstractmethod
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from zettcode.modes import MODE_FOLLOWUP
 from zettcode.sdk import daemons as sdk_daemons
+from zettcode.sdk import harnesses as sdk_harnesses
 from zettcode.sdk.client import Client
 from zettcode.sdk.errors import ConfigurationError, SendError, SessionLockedError, SessionNotFoundError, ZettCodeError
+from zettcode.sdk.external_history import HistoryPage
 from zettcode.sdk.models import add_model, available_models, remove_model, update_model
 from zettcode.sdk.types import (
     DaemonInfo,
@@ -40,6 +42,64 @@ TITLE = "Web gateway"
 #: The file in the gateway's folder that remembers the id of its session, so a restart is the same session to the
 #: daemons that were told where to answer.
 HOST_FILE = "host.json"
+
+#: Installed external harnesses that lead the catalog, in the order the new-bot form lists them.
+KNOWN_HARNESSES = ("codex", "claude-code", "agy")
+
+
+def harness_catalog() -> list[dict[str, object]]:
+    """Return the installed external harnesses for the page, from their descriptors only.
+
+    No adapter is loaded: this is read when the page opens the New bot form, not when a session starts. Each entry
+    carries the harness id and title, the daemon permissions it accepts here and its default (``None`` when this
+    platform cannot host that harness), its static models, and the collaboration modes its capabilities allow.
+    """
+    backends = sdk_harnesses.external_backends()
+    order = [name for name in KNOWN_HARNESSES if name in backends]
+    order += sorted(name for name in backends if name not in KNOWN_HARNESSES)
+    entries: list[dict[str, object]] = []
+    for harness in order:
+        backend = backends[harness]
+        capabilities = backend.descriptor.capabilities
+        entries.append(
+            {
+                "id": harness,
+                "title": backend.title,
+                "permissions": list(sdk_harnesses.daemon_permissions(harness, capabilities)),
+                "default_permission": sdk_harnesses.daemon_default_permission(harness, capabilities),
+                "models": [{"id": model.id, "label": model.label} for model in backend.descriptor.models],
+                "collaboration_modes": (
+                    ["default", "plan"] if capabilities.daemon_plan and capabilities.user_questions else ["default"]
+                ),
+            }
+        )
+    return entries
+
+
+async def harness_model_choices(harness: str, workspace: Path) -> tuple[list[tuple[str, str]], bool]:
+    """Return the model choices an installed harness offers for a workspace, and whether they are fallback."""
+    backend = sdk_harnesses.external_backends().get(harness)
+    if backend is None:
+        raise ValueError(f"no external harness called {harness!r}")
+    models, fallback = await backend.discover_models(workspace)
+    return [(model.id, model.label) for model in models], fallback
+
+
+async def harness_history_page(
+    session_id: str, workspace: str, harness: str, *, before: int | None = None, limit: int = 200
+) -> HistoryPage:
+    """Read a page of a harness daemon's local journal; an absent or unreadable journal is not found."""
+    if not 1 <= limit <= 200 or (before is not None and before < 1):
+        raise ValueError("invalid external history page bounds")
+    try:
+        return await sdk_daemons.daemon_history_page(workspace, session_id, harness, before=before, limit=limit)
+    except ValueError as error:
+        raise SessionNotFoundError(f"Cannot read the local external history for {session_id}: {error}") from error
+
+
+def harness_history_stamp(session_id: str, workspace: str, harness: str) -> tuple[int, int] | None:
+    """Return a value that moves when a harness daemon's local journal does, or ``None`` when it has none."""
+    return sdk_daemons.daemon_history_stamp(workspace, session_id, harness)
 
 
 class GatewayStartError(ZettCodeError):
@@ -181,6 +241,24 @@ class Backend(ABC):
         """Remove one model; the last cannot go (``ValueError``)."""
 
     @abstractmethod
+    def harnesses(self) -> list[dict[str, object]]:
+        """Return the installed external harnesses and what a form and the page need to know about each."""
+
+    @abstractmethod
+    async def harness_models(self, harness: str, workspace: Path) -> tuple[list[tuple[str, str]], bool]:
+        """Return an external harness's model choices for a workspace, and whether they fell back to static ones."""
+
+    @abstractmethod
+    async def external_history(
+        self, session_id: str, workspace: str, harness: str, *, before: int | None = None, limit: int = 200
+    ) -> HistoryPage:
+        """Return a page of a harness daemon's local external journal, or raise ``SessionNotFoundError``."""
+
+    @abstractmethod
+    def external_stamp(self, session_id: str, workspace: str, harness: str) -> tuple[int, int] | None:
+        """Return a value that changes when a harness daemon's local external journal does, or ``None``."""
+
+    @abstractmethod
     def daemons(self) -> list[DaemonInfo]:
         """Return every daemon on this machine, newest first."""
 
@@ -211,6 +289,8 @@ class Backend(ABC):
         name: str | None,
         permission: str,
         system_prompt: str | None = None,
+        harness: str | None = None,
+        collaboration_mode: Literal["default", "plan"] | None = None,
     ) -> DaemonInfo:
         """Start a daemon and return it once it can be messaged."""
 
@@ -382,6 +462,20 @@ class SdkBackend(Backend):
     def remove_model(self, name: str) -> list[ModelInfo]:
         return list(remove_model(name))
 
+    def harnesses(self) -> list[dict[str, object]]:
+        return harness_catalog()
+
+    async def harness_models(self, harness: str, workspace: Path) -> tuple[list[tuple[str, str]], bool]:
+        return await harness_model_choices(harness, workspace)
+
+    async def external_history(
+        self, session_id: str, workspace: str, harness: str, *, before: int | None = None, limit: int = 200
+    ) -> HistoryPage:
+        return await harness_history_page(session_id, workspace, harness, before=before, limit=limit)
+
+    def external_stamp(self, session_id: str, workspace: str, harness: str) -> tuple[int, int] | None:
+        return harness_history_stamp(session_id, workspace, harness)
+
     def daemons(self) -> list[DaemonInfo]:
         return sdk_daemons.list_daemons()
 
@@ -395,6 +489,8 @@ class SdkBackend(Backend):
         name: str | None,
         permission: str,
         system_prompt: str | None = None,
+        harness: str | None = None,
+        collaboration_mode: Literal["default", "plan"] | None = None,
     ) -> DaemonInfo:
         return await sdk_daemons.spawn_daemon(
             workspace,
@@ -404,6 +500,8 @@ class SdkBackend(Backend):
             name=name,
             permission=permission,
             system_prompt=system_prompt,
+            harness=harness,
+            collaboration_mode=collaboration_mode,
         )
 
     async def stop(self, session_id: str, *, force: bool) -> str:
