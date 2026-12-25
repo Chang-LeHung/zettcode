@@ -28,8 +28,10 @@ The host does not interpret level IDs, use a native fallback, or mutate live dae
 ## Daemons and the gateway
 
 A daemon confirms its explicit or saved effort before accepting messages (EE3), and the gateway does not interpret the
-level either: the New bot form and `POST /api/daemons` accept at most a single token of at most 64 characters as
-`effort`, refuse it for a harness whose capabilities offer no effort at all, and leave acceptance to the adapter's
-open. Restart forwards the daemon record's `effort` unchanged. `collaboration_mode` is independent of effort: the
-gateway accepts `default` or `plan`, forwards only `plan` (so an omitted or `default` value leaves the daemon's own
-default), and refuses `plan` for a harness whose catalog does not advertise it; restart preserves `plan`.
+level either: `POST /api/daemons` accepts at most a single token of at most 64 characters as a harness's `effort`,
+refuses it for a harness whose capabilities offer no effort at all, and leaves acceptance to the adapter's open. The
+New bot form has no effort field for a harness bot; its effort picker belongs to native roles and is checked against
+the chosen native model. Restart forwards the daemon record's `effort` unchanged. `collaboration_mode` is independent
+of effort: the gateway accepts `default` or `plan`, forwards only `plan` (so an omitted or `default` value leaves the
+daemon's own default), and refuses `plan` for a harness whose catalog does not advertise it; restart preserves
+`plan`.

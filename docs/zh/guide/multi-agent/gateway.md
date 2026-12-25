@@ -41,7 +41,7 @@ zettcode restart all             # 按顺序重启 broker 与网关（亦支持 
 
 ### 外部引擎 Bot（Codex、Claude Code、AGY）
 
-外部引擎 Bot 已内置，无需安装插件。**新建机器人 → 后端** 列出当前网关主机可运行的引擎；当前平台无法托管的引擎（例如 Windows 上的 Codex）会显示为不可用并给出提示，不能创建。
+外部引擎 Bot 已内置，无需安装插件。**新建机器人 → 后端** 列出已安装的引擎；当前平台无法托管的引擎（例如 Windows 上的 Codex）会显示为不可用并给出提示，不能创建。
 
 - **权限：** 各引擎使用自己的模式而非 ZettCode shell 级别——Claude Code **Deny / Auto**（默认 Auto）、Codex **Read-only / Workspace write**（macOS / Linux 默认 Workspace write）、AGY **Auto**。浏览器无法放宽；`--no-full` 同时禁止创建与重启。
 - **模型：** 选择器按所选工作区加载引擎模型目录（需先选择工作区；探测失败时回退到适配器的静态模型）。**默认** 沿用引擎自身的模型配置；ZettCode 不会用原生 `[[models]]` 列表校验厂商模型 ID。

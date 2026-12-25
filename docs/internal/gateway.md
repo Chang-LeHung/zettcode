@@ -74,10 +74,13 @@ packages/zettcode-engine/src/zettcode/processes.py     reading a process's comma
 
 ## Decisions
 
-* **Words come from the broker's relay, control from the broker.** The page is `kind=external`; it reads the
+* **A thread's words come from its conversation; control from the broker.** The page is `kind=external`; it reads the
   messages between itself and a session through the owner token, and the broker says whether a message was taken,
-  who is there, and that something arrived. A session's own stored conversation (model turns, tool rows) is not
-  read by this page; a thread that had no traffic in this run starts with no preview or timestamp. The gateway's id is kept across restarts (`host.json`), so a daemon told to reply to it still can.
+  who is there, and that something arrived. What a session said is also read from its conversation — the native
+  session store for a native session or daemon, the local external journal for an external-harness daemon — so a
+  thread's preview and unread count come from there, and a thread with neither the store nor a journal shows only
+  what reached the gateway's inbox. The gateway's id is kept across restarts (`host.json`), so a daemon told to
+  reply to it still can.
 * **The gateway registers as an external session**, so its text is `via=external`; a daemon still answers with
   `send_message`. An external session may be added to groups by the broker owner and then receive and write to them.
 * **Private role ownership.** `roles.json` holds explicitly created roles, not an inventory of daemons or the
@@ -86,7 +89,8 @@ packages/zettcode-engine/src/zettcode/processes.py     reading a process's comma
   malformed registry or an out-of-band edit blocks role creation before spawn. There is a second check at write
   time: if saving fails after a native spawn, the gateway force-stops only that new daemon and never deletes its
   conversation. The operator can remove that remaining stopped record with `zettcode daemon kill <id>`. When
-  wiring external lifecycle operations, persist the spec before starting the bot and remove it before teardown. The [registry recovery guide](/guide/gateway#recover-the-role-registry) covers stale
+  wiring external lifecycle operations, persist the spec before starting the bot and remove it before teardown. The
+  [registry recovery guide](/guide/multi-agent/gateway#recover-the-role-registry) covers stale
   ownership and failed writes. `POST /api/daemons` treats missing, null and blank `system_prompt` as no extra
   instructions, and rejects non-string values other than null. A supplied prompt is fixed at creation and stays
   in the daemon record, not in Graph or dashboard data. The role form does not send a first message.
@@ -101,8 +105,9 @@ packages/zettcode-engine/src/zettcode/processes.py     reading a process's comma
   ID and listed with `harness` set, `kind="daemon"` and no `provider`, so stop/restart/delete are the daemon routes and
   it joins groups as a listed daemon. Restart sends harness, saved permission, the vendor model, effort, `plan` and the
   role back through spawn (refusing a workspace outside the roots before reading anything) and answers 409
-  `nothing_to_resume` when the journal has no event, while a journal unreadable for another reason is left to the
-  start to report. `GET /api/harnesses/{id}/models?workspace=` is write-token only, resolves the workspace within the
+  `nothing_to_resume` when the journal is missing, has no event or cannot be read (the backend reports an unreadable
+  journal as `SessionNotFoundError`, like a missing one), while another history read error is left to the start to
+  report. `GET /api/harnesses/{id}/models?workspace=` is write-token only, resolves the workspace within the
   roots, returns `{models, fallback}` (static fallback when discovery fails), 404 for an unknown harness, 504 on the
   15 s probe timeout and 502 for other probe failures. `Thread.harness` is null for native daemons and vendor bots,
   and a broker `Peer.harness` of `"zettcode"` reads as native. Deleting a harness bot removes its daemon record and
@@ -113,14 +118,17 @@ packages/zettcode-engine/src/zettcode/processes.py     reading a process's comma
   journal that exists but cannot be read reads as an empty journal, with its stamp put back so the next refresh
   retries without taking a baseline, while a missing or foreign journal has no stamp at all and leaves the preview and
   count as they were. `chat.items_of_events`
-  maps events to the same items as a stored conversation: `user` is `out` when the sender id (or the daemon's recorded
-  handle) is this gateway and `from` otherwise (with `sender`/`via`, reply-request scaffolding stripped), consecutive
+  maps events to the same items as a stored conversation: `user` is `out` when the sender id is this gateway, or
+  the sender handle equals this gateway's own handle (a daemon journal records only the sender's handle), and
+  `from` otherwise (with `sender`/`via`, reply-request scaffolding stripped), consecutive
   `assistant` events of one turn join into one `in`, a `send_message` whose `to` is this gateway is `reply`, a
   `tool_call` pairs with the last `tool_result` for its `call_id` (`ok` false on error/cancelled, bounded `output`),
   and other events, damaged payloads and results with no call are ignored. A `thread` read walks pages until 400 items
   or `JOURNAL_READ_EVENTS = 40_000` events (`everything=True` reads all pages); with older pages left the answer is
-  truncated and preview/spoken keep the learned count, while a whole read always sets the preview and sets the spoken
-  count only when the learned count was whole too or the thread had never been counted. Marking read never lowers a
+  truncated, the preview comes from the newest items read (keeping the learned preview when they say nothing), and
+  the spoken count keeps the learned count (counting the journal the way a refresh does when the thread was never
+  counted), while a whole read always sets the preview and sets the spoken count only when the learned count was
+  whole too or the thread had never been counted. Marking read never lowers a
   journal baseline: it records what a readable journal gave (or the inbox count when there is no journal at all) and
   records nothing while a journal exists but has not been read or its first look failed. A harness thread never
   touches the native store, stamp or lock probe, serves no pictures (404), shows a direct-turn failure notice

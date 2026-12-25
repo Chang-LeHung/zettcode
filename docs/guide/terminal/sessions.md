@@ -80,4 +80,4 @@ Oversized tool outputs are shown to the model as head-and-tail excerpts with a p
 
 ### External harness sessions {#external-harness-sessions}
 
-Foreground and daemon sessions of Claude Code, Codex, and AGY keep their local transcript in a separate journal under `~/.zettcode/daemon/external-history/<workspace key>/<session id>/` (`events.jsonl` and `events.jsonl.meta.json`, or `$ZETTCODE_DAEMON_DIR`). `/resume` lists only foreground journals; `/hub` and the Web Gateway browse daemon journals. Deleting a Gateway harness bot removes its daemon record but leaves this journal on disk.
+Foreground and daemon sessions of Claude Code, Codex, and AGY keep their local transcript in a separate journal under `~/.zettcode/daemon/external-history/<workspace key>/<session id>/` (`events.jsonl` and `events.jsonl.meta.json`; `$ZETTCODE_DAEMON_DIR` replaces `~/.zettcode/daemon` when set). `/resume` lists only foreground journals; `/hub` and the Web Gateway browse daemon journals. Deleting a Gateway harness bot removes its daemon record but leaves this journal on disk.

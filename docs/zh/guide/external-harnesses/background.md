@@ -39,7 +39,7 @@ zettcode daemon spawn --harness agy --permission auto --name reviewer
 
 - **权限模式**：默认使用 Claude Code 自身的 **Auto** 模式（`--permission auto`），请仅在可信工作区使用。传入 `--permission deny` 时仅暴露消息总线与问答工具，禁用 Claude 的 shell/文件工具与工作区设置。
 - **模型与恢复**：通过 `zettcode daemon model --harness claude-code` 列出的 `--model <名称>` 指定模型，省略则使用默认模型。恢复时如需切换模式，先停止再配合 `--resume` 传入 `--permission auto|deny`。
-- **本地历史**：记录保存在 `~/.zettcode/daemon/external-history/`（或 `$ZETTCODE_DAEMON_DIR`），请保留该目录以确保恢复完整性校验。
+- **本地历史**：记录保存在 `~/.zettcode/daemon/external-history/`（设置 `$ZETTCODE_DAEMON_DIR` 时会替换 `~/.zettcode/daemon`），请保留该目录以确保恢复完整性校验。
 
 ### Codex（`--harness codex`）
 
