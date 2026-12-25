@@ -391,7 +391,9 @@ def _foreground_status(
     raw: object, unfinished: bool, saved_effort: str | None
 ) -> tuple[ExternalUsage, str | None, str | None]:
     data = raw if isinstance(raw, dict) else {}
-    usage = ExternalUsage.from_wire(raw)
+    # A journal without a committed usage snapshot belongs to a session that has not completed a turn yet:
+    # its usage is complete from the start, exactly as the first prompt treats it.
+    usage = ExternalUsage(complete=True) if raw is None else ExternalUsage.from_wire(raw)
     usage = replace(usage, context=tokens(data.get("context")), window=tokens(data.get("window")))
     if unfinished:
         usage = usage.observe(None)
@@ -902,8 +904,6 @@ class ForegroundSession:
                 )
                 raw, unfinished = journal.latest_daemon_usage()
                 previous, previous_model, previous_effort = _foreground_status(raw, unfinished, effort)
-                if raw is None and not unfinished:
-                    previous = ExternalUsage(complete=True)
                 if relayed is None:
                     number = journal.begin(prompt, sender="User", via="user", group=None)
                     vendor_prompt = prompt

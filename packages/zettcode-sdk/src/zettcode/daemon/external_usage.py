@@ -44,6 +44,13 @@ class ExternalUsage:
     meaning as ``Usage.output_rate``. A turn missing either reading contributes to neither, so a thread
     snapshot with no attributable output delta never invents a rate or lowers one with an unknown window.
     ``requests`` is the vendor-reported model-call count, never zero for an unreported count.
+
+    ``generation_total`` is the last cumulative API-call time a vendor reported for its conversation (a
+    running total rather than a turn window): only the positive increase over the previous total pairs
+    with a turn's output tokens, and a turn that reports no total drops it so the next total is not
+    attributed across the gap. ``output_baseline`` is the thread output total the next thread snapshot
+    may delta against: a snapshot after a gap or an invalidation clears it while keeping ``made`` for
+    display, so unmeasured output is never paired with another turn's generation window.
     """
 
     context: int | None = None
@@ -55,41 +62,99 @@ class ExternalUsage:
     seconds: float | None = None
     timed_output: int | None = None
     requests: int | None = None
+    generation_total: float | None = None
+    output_baseline: int | None = None
 
     @property
     def output_rate(self) -> float | None:
         """Return generated tokens per second of measured generation time, or ``None`` when unmeasured."""
         if self.seconds is None or self.timed_output is None or self.seconds <= 0 or self.timed_output <= 0:
             return None
-        return self.timed_output / self.seconds
+        rate = self.timed_output / self.seconds
+        return rate if math.isfinite(rate) else None
+
+    def cumulative_window(self, total: float | None) -> float | None:
+        """Return the positive increase of a vendor cumulative generation total over the stored baseline.
+
+        A fresh session whose usage has not been observed yet starts from zero. A resumed session with no
+        stored total has no baseline, so its first total is only recorded and never paired with one turn.
+        """
+        if total is None:
+            return None
+        prior = self.generation_total
+        if prior is None:
+            if not (
+                self.complete
+                and self.sent is None
+                and self.made is None
+                and self.seconds is None
+                and self.requests is None
+            ):
+                return None
+            prior = 0.0
+        increase = total - prior
+        return increase if increase > 0 else None
+
+    def thread_baseline(self) -> tuple[int, int] | None:
+        """Return the stored ``(input, output)`` thread totals the next snapshot may delta against.
+
+        A fresh session that has not seen a snapshot starts from zero; a gap, an invalidation or an unknown
+        start leaves no baseline, so the next snapshot is re-based instead of paired with this turn's window.
+        """
+        if self.output_baseline is None:
+            if (
+                self.complete
+                and self.sent is None
+                and self.made is None
+                and self.seconds is None
+                and self.requests is None
+            ):
+                return 0, 0
+            return None
+        if self.sent is None:
+            return None
+        return self.sent, self.output_baseline
 
     def observe(self, report: TurnTelemetry | None) -> ExternalUsage:
         if not isinstance(report, TurnTelemetry):
-            # Count the gap in turn coverage without adding an input denominator.
+            # Count the gap in turn coverage without adding an input denominator. A gap also drops both
+            # pairing baselines: a later total or deltas may include the unmeasured turn's spend.
             if self.cache is not None and self.cache.scope == "turn":
                 return self.observe(TurnTelemetry())
             cache = self.cache
             if cache is not None:
                 cache = replace(cache, from_start=False)
-            return replace(self, context=None, window=None, cache=cache, complete=False)
+            return replace(
+                self,
+                context=None,
+                window=None,
+                cache=cache,
+                complete=False,
+                generation_total=None,
+                output_baseline=None,
+            )
         context = tokens(report.context_tokens)
         window = (tokens(report.context_window) or None) if context is not None else None
         sent, made, read = map(tokens, (report.input_tokens, report.output_tokens, report.cached_input_tokens))
         seconds = generation_seconds(report.generation_seconds)
+        total = generation_seconds(report.generation_total_seconds)
         calls = tokens(report.requests)
         cache = self.cache
         if report.thread_totals is True:
             if sent is None or read is None or read > sent:
+                valid = False
                 # An explicit invalid replacement (e.g. Codex overflow) cannot leave an older snapshot on display.
                 cache = None
             else:
+                valid = True
                 # The protocol gives the measured thread counters, not a count of measured calls or proof
                 # that every call was measured. Replace the previous snapshot; do not count repeats.
                 cache = SessionCache(read, sent, scope="thread")
-            # The token fields are a thread snapshot, so pair this turn's measured window with the output-token
-            # delta from the previous snapshot. A first snapshot of a fresh session (complete) has a zero
-            # baseline; a snapshot after a resumed gap or an invalidation has none and contributes no timing.
-            prior_output = self.made if self.made is not None else (0 if self.complete else None)
+            # The token fields are a thread snapshot: pair this turn's window with the output-token delta
+            # from the stored baseline. A first snapshot of a fresh session has a zero baseline; a snapshot
+            # after a gap or an invalidation re-bases without timing, so it never pairs unmeasured output.
+            baseline = self.thread_baseline()
+            prior_output = baseline[1] if baseline is not None else None
             delta = (
                 made - prior_output if made is not None and prior_output is not None and made > prior_output else None
             )
@@ -105,9 +170,18 @@ class ExternalUsage:
                 seconds=total_seconds,
                 timed_output=timed_output,
                 requests=requests,
+                generation_total=total,
+                output_baseline=made if valid and made is not None else None,
             )
+        # A vendor that reports its conversation's cumulative generation time instead of a turn window is
+        # paired by delta; an explicit per-turn window wins when both are supplied. Either way a turn with
+        # no total drops the stored baseline so a later total is never paired across the gap.
+        window_seconds = seconds
+        if window_seconds is None and total is not None:
+            window_seconds = self.cumulative_window(total)
         if sent is None and made is None and (cache is None or cache.scope != "turn"):
-            # Metadata-only adapters do not imply a cache observation.
+            # Metadata-only adapters do not imply a cache observation, but a cumulative total still advances
+            # the baseline so the next turn's increase stays attributable.
             requests = self._add(self.requests, calls)
             return ExternalUsage(
                 context=context,
@@ -118,6 +192,7 @@ class ExternalUsage:
                 seconds=self.seconds,
                 timed_output=self.timed_output,
                 requests=requests,
+                generation_total=total,
             )
         prior_cache = cache if cache is not None and cache.scope == "turn" else SessionCache(scope="turn")
         measured = sent is not None and sent > 0 and read is not None and read <= sent
@@ -130,7 +205,7 @@ class ExternalUsage:
             observed_calls=prior_cache.observed_calls + 1,
             from_start=complete,
         )
-        timed_output, total_seconds = self._timed(self.timed_output, self.seconds, made, seconds)
+        timed_output, total_seconds = self._timed(self.timed_output, self.seconds, made, window_seconds)
         requests = self._add(self.requests, calls)
         return ExternalUsage(
             context=context,
@@ -142,6 +217,7 @@ class ExternalUsage:
             seconds=total_seconds,
             timed_output=timed_output,
             requests=requests,
+            generation_total=total,
         )
 
     def _add(self, before: int | None, now: int | None) -> int | None:
@@ -174,6 +250,8 @@ class ExternalUsage:
             "seconds": self.seconds,
             "timed_output": self.timed_output,
             "requests": self.requests,
+            "generation_total": self.generation_total,
+            "output_baseline": self.output_baseline,
         }
 
     @classmethod
@@ -195,6 +273,8 @@ class ExternalUsage:
             seconds=seconds,
             timed_output=timed_output,
             requests=tokens(raw.get("requests")),
+            generation_total=generation_seconds(raw.get("generation_total")),
+            output_baseline=tokens(raw.get("output_baseline")),
         )
 
 

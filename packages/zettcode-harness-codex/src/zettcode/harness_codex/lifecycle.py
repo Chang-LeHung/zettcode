@@ -436,11 +436,12 @@ class _GenerationWindow:
 
     Codex reports a turn's wall time (``turn.durationMs``), which includes tool execution, and thread token
     totals, but no per-call generation timer. Each streamed output delta is timestamped where the transport
-    reads it, and every streaming item contributes from its first delta to its last. That excludes
-    time-to-first-token, gaps between items and tool execution between model responses, so it is only paired
-    with this turn's output-token delta and never with the whole turn's wall time. A turn whose output came in
-    one delta has no measurable span and reports no generation time. Vendor-counted output that was never
-    streamed as deltas has no span either, so the rate can read high when such output exists.
+    reads it, and every streaming item contributes from its first delta to its last; overlapping item spans
+    count once. That excludes time-to-first-token, gaps between items and tool execution between model
+    responses, so it is only paired with this turn's output-token delta and never with the whole turn's wall
+    time. A turn whose output came in one delta has no measurable span and reports no generation time.
+    Vendor-counted output that was never streamed as deltas has no span either, so the rate can read high
+    when such output exists.
     """
 
     def __init__(self) -> None:
@@ -452,7 +453,20 @@ class _GenerationWindow:
         self._last[key] = max(self._last.get(key, at), at)
 
     def seconds(self) -> float | None:
-        total = sum(self._last[key] - start for key, start in self._first.items())
+        spans = sorted((start, self._last[key]) for key, start in self._first.items())
+        total = 0.0
+        start: float | None = None
+        end = 0.0
+        for span_start, span_end in spans:
+            if start is None:
+                start, end = span_start, span_end
+            elif span_start <= end:
+                end = max(end, span_end)
+            else:
+                total += end - start
+                start, end = span_start, span_end
+        if start is not None:
+            total += end - start
         return total if total > 0 else None
 
 
@@ -619,8 +633,9 @@ class _Conversation(Conversation):
                 elif isinstance(payload, ModelReroutedNotification):
                     if (payload.thread_id, payload.turn_id) == (self._thread_id, turn_id):
                         model, effort = payload.to_model, None
-                        usage = None  # The previous window and context belonged to the previous model.
-                        window = _GenerationWindow()
+                        usage = None  # The previous context belonged to the previous model.
+                        # The token totals are still the thread's, so the streamed generation spans keep
+                        # measuring this turn: the output-token delta covers both models' streamed output.
                 elif event.method == "item/agentMessage/delta":
                     if (
                         not isinstance(payload, AgentMessageDeltaNotification)

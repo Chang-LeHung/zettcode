@@ -2221,9 +2221,13 @@ class ZettCodeApp(
         out = tokens(telemetry.output_tokens)
         cached = tokens(telemetry.cached_input_tokens)
         if telemetry.thread_totals:
-            inp = max(0, inp - (before.sent or 0)) if inp is not None else None
-            out = max(0, out - (before.made or 0)) if out is not None else None
-            if before.cache is None and (before.sent or 0) > 0:
+            baseline = before.thread_baseline()
+            if baseline is None:
+                # A snapshot after a gap or an unknown start has no attributable delta for this turn.
+                return Usage()
+            inp = max(0, inp - baseline[0]) if inp is not None else None
+            out = max(0, out - baseline[1]) if out is not None else None
+            if before.cache is None and baseline[0] > 0:
                 cached = None
             elif cached is not None:
                 prev_cached = before.cache.read_tokens if before.cache is not None else 0
@@ -2232,15 +2236,19 @@ class ZettCodeApp(
             return Usage()
         input_total = inp or 0
         cache_ok = cached is not None and input_total > 0 and cached <= input_total
-        # A thread-total snapshot carries the thread's cumulative count, which is not this turn's model
-        # calls; only a per-turn report is shown, else the observed turn keeps tokens visible without a count.
+        # A vendor's cumulative API time is paired only with a known baseline; a per-turn window is used as
+        # reported. A thread-total snapshot carries the thread's cumulative count, which is not this turn's
+        # model calls; only a per-turn report is shown, else the observed turn keeps tokens visible.
+        seconds = generation_seconds(telemetry.generation_seconds)
+        if seconds is None and not telemetry.thread_totals:
+            seconds = before.cumulative_window(generation_seconds(telemetry.generation_total_seconds))
         calls = tokens(telemetry.requests)
         requests = calls if calls is not None and calls > 0 and not telemetry.thread_totals else 1
         return Usage(
             input_tokens=input_total,
             output_tokens=out or 0,
             cache_read_tokens=cached if cache_ok and cached is not None else 0,
-            seconds=generation_seconds(telemetry.generation_seconds) or 0.0,
+            seconds=seconds or 0.0,
             requests=requests,
             cache_reported=cache_ok,
         )

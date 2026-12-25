@@ -501,12 +501,14 @@ class ClaudeConversation(Conversation):
                             # its window for the exact model of this turn's last bound assistant reading.
                             usage_by_model = event.model_usage or {}
                             row = usage_by_model.get(model) if model is not None else None
-                            # duration_api_ms is accumulated API-call time, so it excludes tool execution and
-                            # is the generation window for output tok/s; duration_ms is the whole turn wall
-                            # clock, which would understate the rate whenever a tool ran. num_turns counts the
-                            # model round-trips of this turn. Both describe only the exact turn usage block
-                            # above: an injected or merged result also covers other prompts' calls and time.
-                            api_ms = _positive_int(event.duration_api_ms) if usage is not None else None
+                            # duration_api_ms is the CLI's cost ledger: API-call time accumulated across the whole
+                            # vendor conversation (including retries and subagent requests), restored when a session
+                            # resumes, so it is a running total and never this turn's window. The host pairs only its
+                            # positive increase over the persisted baseline with this turn's output. duration_ms is
+                            # the turn's wall clock, which includes tool execution and is never used here. num_turns
+                            # counts this turn's main-loop model round-trips; both describe only the exact turn usage
+                            # block above: a merged or injected result also covers other prompts' calls and time.
+                            api_ms = _positive_int(event.duration_api_ms)
                             turn_calls = _positive_int(event.num_turns) if usage is not None else None
                             telemetry = TurnTelemetry(
                                 model=model,
@@ -515,8 +517,8 @@ class ClaudeConversation(Conversation):
                                 input_tokens=sent,
                                 cached_input_tokens=read,
                                 output_tokens=_tokens(usage, "output_tokens"),
-                                generation_seconds=api_ms / 1000 if api_ms is not None else None,
                                 requests=turn_calls,
+                                generation_total_seconds=api_ms / 1000 if api_ms is not None else None,
                             )
                         yield TurnEnd(event.result, interrupted=interrupted, telemetry=telemetry)
                     return

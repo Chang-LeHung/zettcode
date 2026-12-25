@@ -420,11 +420,13 @@ def test_external_turn_usage_guards_overflow_and_invalid_counters():
     from zettcode.daemon.external_usage import ExternalUsage
     from zettcode.harness import TurnTelemetry
 
-    before = ExternalUsage(sent=1000, made=100, cache=None)
+    before = ExternalUsage(sent=1000, made=100, cache=None, output_baseline=100)
     telemetry = TurnTelemetry(input_tokens=1100, cached_input_tokens=800, output_tokens=120, thread_totals=True)
     usage = ZettCodeApp._external_turn_usage(before, telemetry)
     assert usage.input_tokens == 100 and usage.output_tokens == 20 and not usage.cache_reported
     assert usage.cache_read_tokens == 0
+    # A thread snapshot after a gap or an unknown start has no attributable delta for the turn line.
+    assert ZettCodeApp._external_turn_usage(ExternalUsage(sent=1000, made=100), telemetry).requests == 0
 
     bogus = TurnTelemetry(input_tokens=-5, cached_input_tokens=10, output_tokens=None)
     assert ZettCodeApp._external_turn_usage(ExternalUsage(), bogus).requests == 0
@@ -435,8 +437,8 @@ def test_external_turn_usage_reports_measured_speed_and_model_calls():
     from zettcode.daemon.external_usage import ExternalUsage
     from zettcode.harness import TurnTelemetry
 
-    # Claude-style per-turn telemetry: output over API generation seconds, plus the vendor call count.
-    claude = ZettCodeApp._external_turn_usage(
+    # A per-turn telemetry window: output over generation seconds, plus the vendor call count.
+    per_turn = ZettCodeApp._external_turn_usage(
         ExternalUsage(),
         TurnTelemetry(
             input_tokens=1000,
@@ -446,11 +448,50 @@ def test_external_turn_usage_reports_measured_speed_and_model_calls():
             requests=3,
         ),
     )
-    assert (claude.output_tokens, claude.cache_hit_rate, claude.output_rate, claude.requests) == (40, 0.5, 20.0, 3)
+    assert (per_turn.output_tokens, per_turn.cache_hit_rate, per_turn.output_rate, per_turn.requests) == (
+        40,
+        0.5,
+        20.0,
+        3,
+    )
+    # Claude-style cumulative API time: a fresh session starts at zero, and a resumed one pairs only the
+    # increase over the baseline the previous turn stored.
+    cumulative = TurnTelemetry(
+        input_tokens=120,
+        cached_input_tokens=60,
+        output_tokens=30,
+        generation_total_seconds=3.5,
+        requests=2,
+    )
+    fresh_total = ZettCodeApp._external_turn_usage(
+        ExternalUsage(complete=True),
+        TurnTelemetry(
+            input_tokens=100,
+            cached_input_tokens=50,
+            output_tokens=40,
+            generation_total_seconds=2.0,
+            requests=3,
+        ),
+    )
+    assert (fresh_total.output_tokens, fresh_total.output_rate, fresh_total.requests) == (40, 20.0, 3)
+    before = ExternalUsage(
+        sent=100,
+        made=40,
+        complete=True,
+        seconds=2.0,
+        timed_output=40,
+        requests=3,
+        generation_total=2.0,
+    )
+    resumed = ZettCodeApp._external_turn_usage(before, cumulative)
+    assert (resumed.output_tokens, resumed.output_rate, resumed.requests) == (30, 20.0, 2)
+    # A cumulative total with no stored baseline (a resumed legacy session) never invents a rate.
+    legacy = ZettCodeApp._external_turn_usage(ExternalUsage(sent=100, made=40), cumulative)
+    assert legacy.output_rate is None and legacy.requests == 2
     # Codex-style thread totals: the settled line uses this turn's deltas and window, never the thread total;
     # the vendor reports no model-call count, so the segment shows no count.
     codex = ZettCodeApp._external_turn_usage(
-        ExternalUsage(sent=1000, made=100),
+        ExternalUsage(sent=1000, made=100, output_baseline=100),
         TurnTelemetry(
             input_tokens=1100,
             cached_input_tokens=600,

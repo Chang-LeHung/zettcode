@@ -137,6 +137,84 @@ async def test_foreground_journal_restores_measured_speed_and_model_calls(setup)
     assert (usage.output_rate, usage.requests, usage.made) == (20.0, 3, 40)
 
 
+async def test_foreground_journal_pairs_cumulative_api_time_and_drops_a_gap_baseline(setup):
+    workspace, adapter = setup
+    adapter.release.set()
+    # The first turn of a fresh session starts from zero accumulated API time.
+    adapter.telemetry = TurnTelemetry(
+        input_tokens=100,
+        cached_input_tokens=50,
+        output_tokens=40,
+        generation_total_seconds=2.0,
+        requests=3,
+    )
+    session = ForegroundSession.create(workspace, "scripted", "model-a")
+    await session.prompt(Prompt("first"))
+    usage, _, _ = ForegroundSession.read(workspace, session.id).saved_status()
+    assert (usage.timed_output, usage.seconds, usage.output_rate, usage.requests, usage.generation_total) == (
+        40,
+        2.0,
+        20.0,
+        3,
+        2.0,
+    )
+    assert usage.complete is True
+    journal = external_session._journal(workspace, session.id)
+    first_end = [event for event in journal.events() if event.kind == "end"][0]
+    assert first_end.payload["usage"]["generation_total"] == 2.0
+    assert first_end.payload["usage"]["output_baseline"] is None
+    # A resumed session keeps the baseline: only the increase in the cumulative total is this turn's window.
+    adapter.telemetry = TurnTelemetry(
+        input_tokens=100,
+        cached_input_tokens=50,
+        output_tokens=30,
+        generation_total_seconds=3.5,
+        requests=2,
+    )
+    resumed = ForegroundSession.read(workspace, session.id)
+    await resumed.prompt(Prompt("second"))
+    usage, _, _ = resumed.saved_status()
+    assert (usage.timed_output, usage.seconds, usage.output_rate, usage.requests, usage.generation_total) == (
+        70,
+        3.5,
+        20.0,
+        5,
+        3.5,
+    )
+    # A merged or injected result has no turn usage block but its reported total still advances the baseline.
+    adapter.telemetry = TurnTelemetry(generation_total_seconds=4.0)
+    merged = ForegroundSession.read(workspace, session.id)
+    await merged.prompt(Prompt("merged"))
+    usage, _, _ = merged.saved_status()
+    assert (usage.timed_output, usage.seconds, usage.generation_total, usage.requests) == (70, 3.5, 4.0, 5)
+    # A turn without a total drops the baseline; the next total re-bases without pairing a window.
+    adapter.telemetry = TurnTelemetry(input_tokens=10, cached_input_tokens=0, output_tokens=5)
+    untimed = ForegroundSession.read(workspace, session.id)
+    await untimed.prompt(Prompt("untimed"))
+    usage, _, _ = untimed.saved_status()
+    assert (usage.timed_output, usage.seconds, usage.generation_total) == (70, 3.5, None)
+    adapter.telemetry = TurnTelemetry(
+        input_tokens=10, cached_input_tokens=0, output_tokens=20, generation_total_seconds=6.0, requests=1
+    )
+    rebased = ForegroundSession.read(workspace, session.id)
+    await rebased.prompt(Prompt("rebased"))
+    usage, _, _ = rebased.saved_status()
+    assert (usage.timed_output, usage.seconds, usage.generation_total, usage.requests) == (70, 3.5, 6.0, 6)
+    adapter.telemetry = TurnTelemetry(
+        input_tokens=10, cached_input_tokens=0, output_tokens=10, generation_total_seconds=7.0, requests=1
+    )
+    following = ForegroundSession.read(workspace, session.id)
+    await following.prompt(Prompt("following"))
+    usage, _, _ = following.saved_status()
+    assert (usage.timed_output, usage.seconds, usage.output_rate, usage.generation_total, usage.requests) == (
+        80,
+        4.5,
+        80 / 4.5,
+        7.0,
+        7,
+    )
+
+
 @pytest.mark.parametrize("workspace_write,collaboration_mode", [(False, "default"), (True, "plan")])
 async def test_effort_is_confirmed_before_and_between_turns_on_the_exact_handle(
     setup, monkeypatch, workspace_write, collaboration_mode

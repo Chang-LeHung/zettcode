@@ -39,3 +39,4 @@ def test_turn_telemetry_speed_and_call_defaults_are_unreported_and_keep_position
     assert telemetry.model == "model" and telemetry.effort == "high"
     assert (telemetry.context_tokens, telemetry.context_window) == (10, 1000)
     assert telemetry.generation_seconds is None and telemetry.requests is None
+    assert telemetry.generation_total_seconds is None

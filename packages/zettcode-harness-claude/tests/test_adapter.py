@@ -347,16 +347,17 @@ async def test_telemetry_uses_bound_main_agent_step_and_result_not_cumulative_mo
                 input_tokens=150 if scope == "single" else None,
                 cached_input_tokens=0 if scope == "single" else None,
                 output_tokens=42 if scope == "single" else None,
-                # duration_api_ms (2.5 s) is API time, not duration_ms (999 s); num_turns is this turn's round-trips.
-                generation_seconds=2.5 if scope == "single" else None,
                 requests=3 if scope == "single" else None,
+                # duration_api_ms (2.5 s) is the conversation's cumulative API time, not duration_ms (999 s);
+                # num_turns is this turn's main-loop round-trips and covers only the exact usage block.
+                generation_total_seconds=2.5,
             ),
         )
     ]
 
 
 @pytest.mark.parametrize(
-    ("duration_api_ms", "num_turns", "seconds", "calls"),
+    ("duration_api_ms", "num_turns", "total_seconds", "calls"),
     [
         (0, 3, None, 3),
         (-1, 3, None, 3),
@@ -370,7 +371,7 @@ async def test_telemetry_uses_bound_main_agent_step_and_result_not_cumulative_mo
         (2_500, 2**53, 2.5, None),
     ],
 )
-async def test_telemetry_ignores_bogus_api_time_and_turn_count(duration_api_ms, num_turns, seconds, calls):
+async def test_telemetry_ignores_bogus_api_time_and_turn_count(duration_api_ms, num_turns, total_seconds, calls):
     client = AsyncMock()
     prompt_id = None
     usage = {"input_tokens": 10, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 5}
@@ -400,7 +401,8 @@ async def test_telemetry_ignores_bogus_api_time_and_turn_count(duration_api_ms, 
     (end,) = [event async for event in conversation.turn(Prompt("hello"))]
     assert end.telemetry is not None
     assert end.telemetry.output_tokens == 5
-    assert end.telemetry.generation_seconds == seconds
+    assert end.telemetry.generation_seconds is None
+    assert end.telemetry.generation_total_seconds == total_seconds
     assert end.telemetry.requests == calls
 
 
@@ -434,9 +436,12 @@ async def test_raw_attribution_never_changes_committed_text_or_telemetry(raw_is_
     client.query = query
     client.receive_messages = events
     expected = (
-        [TurnEnd(telemetry=TurnTelemetry())]
+        [TurnEnd(telemetry=TurnTelemetry(generation_total_seconds=0.001))]
         if raw_is_current
-        else [AssistantText("committed"), TurnEnd(telemetry=TurnTelemetry("model", context_tokens=10))]
+        else [
+            AssistantText("committed"),
+            TurnEnd(telemetry=TurnTelemetry("model", context_tokens=10, generation_total_seconds=0.001)),
+        ]
     )
     for preview_text in (False, True):
         conversation = harness_claude.ClaudeConversation(client, VENDOR_ID, preview_text=preview_text)
