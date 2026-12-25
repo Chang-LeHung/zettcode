@@ -76,6 +76,25 @@ Pinned by `test_structure.py`: the layer table (`engine` imports no `app`, `tui`
 imports no `app`, `tui`, `cli` or `server`) and `test_importing_the_engine_loads_nothing_of_the_application`, which
 reads what a fresh interpreter loads, so a dependency that goes round through the plugins shows up.
 
+## The native session core
+
+`engine/storage/_session_core` is an optional PyO3 extension (`_session_core`, abi3 for Python 3.10+)
+that backs `storage/session_core.py`'s fast paths for large session windows, stored context and ledger
+scans. Its Rust source lives beside `session_core.py`; `cargo test --offline --locked
+--no-default-features` runs its pure-Rust unit tests (the default `extension-module` feature leaves
+Python's symbols unresolved on Linux and Windows), and `make -C packages/zettcode-engine rust` builds it
+locally as `_session_core.abi3.so` (`.pyd` on Windows) for the checkout. When the extension is missing or
+returns an unexpected shape every helper returns `None`, so the Python reader keeps the answer.
+
+A release ships two shapes of the distribution: the pure `py3-none-any` wheel and the sdist remain the
+fallback on any platform, while `release.yml` builds `cp310-abi3-<platform>` wheels for linux-x86_64 and
+linux-arm64 (manylinux_2_17 via `cargo-zigbuild`), windows-x86_64 and windows-arm64, and macOS-arm64 and
+macOS-x86_64 with `.github/scripts/build_engine_wheel.py`. The binary wheel embeds the extension under
+`zettcode/engine/storage/` and omits the crate source; the sdist keeps the crate. The TUI's `_tui_core`
+shares the same builder (`.github/scripts/build_native_wheel.py`), and `ci.yml` runs `cargo fmt --check`,
+`cargo clippy -- -D warnings`, `cargo test --offline --locked` and the native pytest suites on Linux,
+macOS and Windows, besides building and verifying both packages' wheels.
+
 ## What is left
 
 Each its own pull request, `make check-all` green.

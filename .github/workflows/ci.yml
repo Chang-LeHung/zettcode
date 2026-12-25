@@ -313,6 +313,138 @@ jobs:
         working-directory: clients/vscode
         run: npm run build
 
+  rust:
+    name: Rust (${{ matrix.os }})
+    needs: changes
+    if: needs.changes.outputs.python == 'true'
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        # The three platforms the native wheels ship for. One Python version (the 3.10 floor) keeps this focused;
+        # the wheel job below loads and tests the built wheels on both 3.10 and 3.15.
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: astral-sh/setup-uv@v10.2.0
+        with:
+          python-version: "3.10"
+          enable-cache: true
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Sync dependencies
+        run: uv sync --locked --all-packages
+
+      # The crates are built with the default `extension-module` feature; tests pass `--no-default-features` so
+      # the test binary links libpython rather than leaving Python's symbols unresolved on Linux and Windows.
+      - name: Check formatting
+        shell: bash
+        run: |
+          set -euo pipefail
+          for crate in \
+            packages/zettcode-engine/src/zettcode/engine/storage/_session_core \
+            packages/zettcode-tui/src/zettcode/tui/render/_rust_core; do
+            echo "--- $crate"
+            (cd "$crate" && cargo fmt --check)
+          done
+
+      - name: Lint with clippy
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PYO3_PYTHON="$(uv python find --no-project 3.10)"
+          export PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1
+          for crate in \
+            packages/zettcode-engine/src/zettcode/engine/storage/_session_core \
+            packages/zettcode-tui/src/zettcode/tui/render/_rust_core; do
+            echo "--- $crate"
+            if [ "${RUNNER_OS}" = "Windows" ]; then
+              (cd "$crate" && cargo clippy --locked --all-targets --features pyo3/generate-import-lib -- -D warnings)
+            else
+              (cd "$crate" && cargo clippy --locked --all-targets -- -D warnings)
+            fi
+          done
+
+      - name: Test the Rust crates
+        shell: bash
+        run: |
+          set -euo pipefail
+          python="$(uv python find --no-project 3.10)"
+          export PYO3_PYTHON="$python"
+          export PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1
+          libdir="$("$python" -c 'import sysconfig; print(sysconfig.get_config_var("LIBDIR") or "")')"
+          base="$("$python" -c 'import sys; print(sys.base_prefix)')"
+          if [ -z "$libdir" ]; then libdir="$base/lib"; fi
+          case "${RUNNER_OS}" in
+            Linux) export LD_LIBRARY_PATH="$libdir${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}" ;;
+            macOS) export DYLD_LIBRARY_PATH="$libdir${DYLD_LIBRARY_PATH:+:$DYLD_LIBRARY_PATH}" ;;
+            Windows) export PATH="$(cygpath -u "$base"):$PATH" ;;
+          esac
+          for crate in \
+            packages/zettcode-engine/src/zettcode/engine/storage/_session_core \
+            packages/zettcode-tui/src/zettcode/tui/render/_rust_core; do
+            echo "--- $crate"
+            if [ "${RUNNER_OS}" = "Windows" ]; then
+              (cd "$crate" && cargo test --offline --locked --no-default-features --features pyo3/generate-import-lib)
+            else
+              (cd "$crate" && cargo test --offline --locked --no-default-features)
+            fi
+          done
+
+      - name: Build and install the local extensions
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PYO3_PYTHON="$(uv python find --no-project 3.10)"
+          if command -v make >/dev/null 2>&1; then
+            make -C packages/zettcode-engine rust
+            make -C packages/zettcode-tui rust
+          else
+            # `make` is not installed on the Windows runner; run the same steps the Makefile recipes do.
+            build_local() {
+              crate_dir="$1"; crate="$2"; dest_dir="$3"
+              (cd "$crate_dir" && cargo build --release --locked --features pyo3/generate-import-lib)
+              if [ -f "$crate_dir/target/release/lib${crate}.dylib" ]; then
+                cp "$crate_dir/target/release/lib${crate}.dylib" "$dest_dir/${crate}.abi3.so"
+              elif [ -f "$crate_dir/target/release/lib${crate}.so" ]; then
+                cp "$crate_dir/target/release/lib${crate}.so" "$dest_dir/${crate}.abi3.so"
+              elif [ -f "$crate_dir/target/release/${crate}.dll" ]; then
+                cp "$crate_dir/target/release/${crate}.dll" "$dest_dir/${crate}.pyd"
+              else
+                echo "no compiled ${crate} library under $crate_dir/target/release" >&2
+                return 1
+              fi
+            }
+            build_local \
+              packages/zettcode-engine/src/zettcode/engine/storage/_session_core _session_core \
+              packages/zettcode-engine/src/zettcode/engine/storage
+            build_local \
+              packages/zettcode-tui/src/zettcode/tui/render/_rust_core _tui_core \
+              packages/zettcode-tui/src/zettcode/tui/render
+          fi
+
+      - name: Run the native test suites
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd packages/zettcode-engine
+          uv run --no-sync python -c "from zettcode.engine.storage.session_core import RUST_SESSION_CORE_AVAILABLE; assert RUST_SESSION_CORE_AVAILABLE is True"
+          uv run --no-sync pytest \
+            tests/test_session_core_native.py \
+            tests/test_ledger_scan.py \
+            tests/test_records_decode.py \
+            tests/test_stored_context.py \
+            tests/test_session_core_fallback.py -q
+          cd ../zettcode-tui
+          uv run --no-sync python -c "from zettcode.tui.render.canvas import RUST_CORE_AVAILABLE; assert RUST_CORE_AVAILABLE is True"
+          tui_tests=(tests/test_rust_core.py tests/test_render.py)
+          if [ -f tests/test_canvas.py ]; then tui_tests+=(tests/test_canvas.py); fi
+          uv run --no-sync pytest "${tui_tests[@]}" -q
+
   package:
     name: Build and smoke-test the wheels
     needs: changes
@@ -364,8 +496,8 @@ jobs:
           print(f"{program[0]} writes both console scripts; {server[0]} carries the server")
           PY
 
-  rust-tui-wheels:
-    name: Rust TUI wheels (${{ matrix.name }})
+  rust-native-wheels:
+    name: Rust native wheels (${{ matrix.name }})
     needs: changes
     if: needs.changes.outputs.package == 'true'
     runs-on: ${{ matrix.os }}
@@ -424,35 +556,79 @@ jobs:
           set -euo pipefail
           for spec in ${{ matrix.builds }}; do
             IFS=':' read -r cargo_target platform_tag deploy_target <<< "$spec"
-            args=(
-              --platform-tag "$platform_tag"
-              --target "$cargo_target"
-              --out-dir "dist-tui"
-            )
-            if [ "${{ matrix.zigbuild }}" = "true" ]; then
-              args+=(--zigbuild)
-            fi
-            MACOSX_DEPLOYMENT_TARGET="$deploy_target" \
-              uv run --no-project python .github/scripts/build_tui_wheel.py "${args[@]}"
+            for package in tui engine; do
+              args=(
+                --platform-tag "$platform_tag"
+                --target "$cargo_target"
+                --out-dir "dist-$package"
+              )
+              if [ "${{ matrix.zigbuild }}" = "true" ]; then
+                args+=(--zigbuild)
+              fi
+              MACOSX_DEPLOYMENT_TARGET="$deploy_target" \
+                uv run --no-project python ".github/scripts/build_${package}_wheel.py" "${args[@]}"
+            done
           done
 
-      - name: Install and verify built wheel on Python 3.10 and 3.15
+      - name: Install and verify built wheels on Python 3.10 and 3.15
         shell: bash
         run: |
           set -euo pipefail
-          wheel=(dist-tui/zettcode_tui-*-"${{ matrix.verify_tag }}".whl)
+          tui_wheel=(dist-tui/zettcode_tui-*-"${{ matrix.verify_tag }}".whl)
+          engine_wheel=(dist-engine/zettcode_engine-*-"${{ matrix.verify_tag }}".whl)
+          # The engine wheel depends on zettcode-tools; build that wheel from this checkout so verification works
+          # before the matching version is on PyPI.
+          uv build --wheel packages/zettcode-tools --out-dir dist-deps
           for pyver in 3.10 3.15; do
-            echo "::group::Verify ${wheel[0]} on Python $pyver"
-            venv=".verify-venv-$pyver"
+            echo "::group::Verify ${tui_wheel[0]} and ${engine_wheel[0]} on Python $pyver"
+            venv="$PWD/.verify-venv-$pyver"
             uv venv --python "$pyver" "$venv"
-            uv pip install --python "$venv" "${wheel[0]}" pytest
-            "$venv"/bin/python -c "from zettcode.tui.render.canvas import RUST_CORE_AVAILABLE; assert RUST_CORE_AVAILABLE" \
-              || "$venv"/Scripts/python.exe -c "from zettcode.tui.render.canvas import RUST_CORE_AVAILABLE; assert RUST_CORE_AVAILABLE"
-            if [ -x "$venv/bin/pytest" ]; then
-              "$venv/bin/pytest" --noconftest packages/zettcode-tui/tests/test_rust_core.py -v
+            uv pip install --python "$venv" --find-links dist-deps "${tui_wheel[0]}" "${engine_wheel[0]}" pytest pytest-asyncio
+            if [ -x "$venv/bin/python" ]; then
+              py="$venv/bin/python"
             else
-              "$venv/Scripts/pytest.exe" --noconftest packages/zettcode-tui/tests/test_rust_core.py -v
+              py="$venv/Scripts/python.exe"
             fi
+            "$py" - <<'PY'
+          import importlib.util
+          import pathlib
+
+          from zettcode.engine.storage.session_core import RUST_SESSION_CORE_AVAILABLE as ENGINE_AVAILABLE
+          from zettcode.tui.render.canvas import RUST_CORE_AVAILABLE as TUI_AVAILABLE
+
+          assert ENGINE_AVAILABLE is True
+          assert TUI_AVAILABLE is True
+
+          engine_origin = importlib.util.find_spec("zettcode.engine.storage._session_core").origin
+          assert engine_origin is not None
+          engine_path = pathlib.Path(engine_origin)
+          assert engine_path.is_file(), engine_path
+          assert engine_path.name in {"_session_core.abi3.so", "_session_core.pyd"}, engine_path
+          assert not (engine_path.parent / "_session_core").exists(), "crate source must not ship in the wheel"
+
+          tui_origin = importlib.util.find_spec("zettcode.tui.render._tui_core").origin
+          assert tui_origin is not None
+          tui_path = pathlib.Path(tui_origin)
+          assert tui_path.is_file(), tui_path
+          assert tui_path.name in {"_tui_core.abi3.so", "_tui_core.pyd"}, tui_path
+          assert not (tui_path.parent / "_rust_core").exists(), "crate source must not ship in the wheel"
+
+          print("native extensions:", engine_path, tui_path)
+          PY
+            "$py" -m pytest --noconftest packages/zettcode-tui/tests/test_rust_core.py -q
+            (cd packages/zettcode-engine && "$py" -m pytest --noconftest tests/test_session_core_native.py tests/test_session_core_fallback.py -q)
             rm -rf "$venv"
             echo "::endgroup::"
           done
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: tui-wheel-${{ matrix.name }}
+          path: dist-tui/*.whl
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: engine-wheel-${{ matrix.name }}
+          path: dist-engine/*.whl
+          if-no-files-found: error

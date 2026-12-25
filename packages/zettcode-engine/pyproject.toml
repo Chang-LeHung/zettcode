@@ -50,7 +50,9 @@ path = "src/zettcode/version.py"
 [tool.hatch.build.targets.wheel]
 packages = ["src/zettcode"]
 exclude = [
-  # The optional Rust session core is built locally; its crate and native output are not published.
+  # The optional Rust session core ships as its own platform-specific abi3 wheel (built by
+  # `.github/scripts/build_engine_wheel.py`), beside this pure-Python fallback; the base wheel carries neither the
+  # crate source nor a locally built extension.
   "src/zettcode/engine/storage/_session_core",
   "src/zettcode/engine/storage/_session_core*.so",
   "src/zettcode/engine/storage/_session_core*.pyd",
@@ -58,6 +60,7 @@ exclude = [
 
 [tool.hatch.build.targets.sdist]
 include = ["/src", "/pyproject.toml"]
+# The sdist carries the crate source so a source build can compile the extension; build output is left out.
 exclude = [
   "src/zettcode/engine/storage/_session_core/target",
   "src/zettcode/engine/storage/_session_core*.so",

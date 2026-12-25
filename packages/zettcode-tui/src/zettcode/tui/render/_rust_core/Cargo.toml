@@ -8,7 +8,13 @@ name = "_tui_core"
 crate-type = ["cdylib"]
 
 [dependencies]
-pyo3 = { version = "0.24", features = ["extension-module", "abi3-py310"] }
+pyo3 = { version = "0.24", features = ["abi3-py310"] }
+
+[features]
+# Wheels and `make rust` build the extension module (the default); `cargo test` runs with `--no-default-features` so
+# the test binary links libpython instead of leaving Python's symbols unresolved (PyO3's documented workaround).
+default = ["extension-module"]
+extension-module = ["pyo3/extension-module"]
 
 [profile.release]
 opt-level = 3

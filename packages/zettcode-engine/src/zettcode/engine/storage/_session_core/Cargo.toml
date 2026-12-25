@@ -9,12 +9,18 @@ crate-type = ["cdylib"]
 
 [dependencies]
 memchr = "2"
-pyo3 = { version = "0.24", features = ["extension-module", "abi3-py310"] }
+pyo3 = { version = "0.24", features = ["abi3-py310"] }
 rayon = "1"
 serde = { version = "1", features = ["derive"] }
 # No `arbitrary_precision`: it hands every float (and oversized integer) to `deserialize_any` visitors as a map,
 # which would make a number look like a JSON object. `raw_value` keeps such numbers verbatim for the ledger.
 serde_json = { version = "1", features = ["raw_value"] }
+
+[features]
+# Wheels and `make rust` build the extension module (the default); `cargo test` runs with `--no-default-features` so
+# the test binary links libpython instead of leaving Python's symbols unresolved (PyO3's documented workaround).
+default = ["extension-module"]
+extension-module = ["pyo3/extension-module"]
 
 [profile.release]
 opt-level = 3

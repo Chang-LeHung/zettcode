@@ -124,7 +124,8 @@ fn rgb_to_ansi256(r: u8, g: u8, b: u8) -> usize {
     }
     for step in 0..24 {
         let level = 8 + step * 10;
-        let d = (level - ri) * (level - ri) + (level - gi) * (level - gi) + (level - bi) * (level - bi);
+        let d =
+            (level - ri) * (level - ri) + (level - gi) * (level - gi) + (level - bi) * (level - bi);
         if d < best_dist {
             best_dist = d;
             best_idx = idx;
@@ -157,7 +158,12 @@ fn encode_color(rgb: (u8, u8, u8), depth: u32, foreground: bool, out: &mut Strin
     }
 }
 
-fn encode_sgr(fg_rgb: Option<(u8, u8, u8)>, bg_rgb: Option<(u8, u8, u8)>, flags: u8, depth: u32) -> String {
+fn encode_sgr(
+    fg_rgb: Option<(u8, u8, u8)>,
+    bg_rgb: Option<(u8, u8, u8)>,
+    flags: u8,
+    depth: u32,
+) -> String {
     let mut out = String::with_capacity(32);
     out.push_str("\x1b[0");
     if (flags & FLAG_BOLD) != 0 {
@@ -416,7 +422,11 @@ fn char_width_and_replacement(py: Python<'_>, c: char) -> (bool, usize) {
     {
         let cache = width_cache().read().unwrap();
         if let Some(&w) = cache.get(&code) {
-            return if w < 0 { (true, 1) } else { (false, w as usize) };
+            return if w < 0 {
+                (true, 1)
+            } else {
+                (false, w as usize)
+            };
         }
     }
     let w: i8 = match WCWIDTH_FN.get() {
@@ -687,7 +697,14 @@ impl RustCanvas {
         width
     }
 
-    fn set_char_internal(&mut self, py: Python<'_>, x: isize, y: isize, c: char, style_id: u32) -> usize {
+    fn set_char_internal(
+        &mut self,
+        py: Python<'_>,
+        x: isize,
+        y: isize,
+        c: char,
+        style_id: u32,
+    ) -> usize {
         let (replaced, width) = char_width_and_replacement(py, c);
         self.set_char_with_width(x, y, c, replaced, width, style_id)
     }
@@ -782,7 +799,14 @@ impl RustCanvas {
         self.fill_internal(py, x, y, width, height, style_id, character);
     }
 
-    fn set_cell(&mut self, py: Python<'_>, x: isize, y: isize, character: &str, style_id: u32) -> usize {
+    fn set_cell(
+        &mut self,
+        py: Python<'_>,
+        x: isize,
+        y: isize,
+        character: &str,
+        style_id: u32,
+    ) -> usize {
         let mut chars = character.chars();
         if let Some(c) = chars.next() {
             if chars.next().is_none() {
@@ -820,6 +844,7 @@ impl RustCanvas {
         width
     }
 
+    #[allow(clippy::too_many_arguments)]
     #[pyo3(signature = (x, y, text, style_id, max_width=None, tab_size=4))]
     fn draw_text(
         &mut self,
@@ -852,7 +877,7 @@ impl RustCanvas {
                     count = i;
                     break;
                 }
-                if b < 0x20 || b > 0x7e {
+                if !(0x20..=0x7e).contains(&b) {
                     simple = false;
                     break;
                 }
