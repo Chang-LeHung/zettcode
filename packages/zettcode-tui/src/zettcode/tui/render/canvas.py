@@ -408,7 +408,6 @@ class Canvas:
             return
         if (
             self._rust is not None
-            and source is not self
             and source._rust is not None
             and _ISIZE_MIN <= x <= _ISIZE_MAX
             and _ISIZE_MIN <= y <= _ISIZE_MAX
@@ -417,7 +416,10 @@ class Canvas:
             and (width is None or _ISIZE_MIN <= width <= _ISIZE_MAX)
         ):
             self._cells = None
-            self._rust.blit_row(source._rust, x, y, source_x, source_y, width)
+            if source is self:
+                self._rust.blit_row_self(x, y, source_x, source_y, width)
+            else:
+                self._rust.blit_row(source._rust, x, y, source_x, source_y, width)
             return
         count = source.width - source_x if width is None else width
         if count <= 0:

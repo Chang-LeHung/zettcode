@@ -466,6 +466,36 @@ def test_canvas_blit_row_handles_self_blit_on_both_backends():
 
 
 @pytest.mark.skipif(not RUST_CORE_AVAILABLE, reason="Rust _tui_core extension is not compiled")
+def test_rust_and_python_self_blit_row_match_across_clipping_cases():
+    cases = [
+        (0, 0, 0, 0, None),
+        (3, 0, 1, 0, 4),
+        (-2, 0, 0, 0, 6),
+        (8, 0, 1, 0, 5),
+        (0, 2, 0, 1, None),
+        (2, 2, 2, 1, 3),
+        (-3, 1, 1, 2, 4),
+        (0, 1, 0, 1, 3),
+        (0, 0, 9, 2, 5),
+        (0, 0, 0, 0, 0),
+        (0, 0, 0, 0, 100),
+        (-5, 0, 2**63 - 1, 0, 10),
+        (-(2**63), 0, -(2**63), 0, None),
+        (2**100, 0, 0, 0, None),
+        (0, 0, -(2**100), 0, None),
+        (0, 0, 0, 0, 2**63),
+    ]
+    for x, y, source_x, source_y, width in cases:
+        py = _blit_source(False)
+        rs = _blit_source(True)
+        py.blit_row(py, x, y, source_x, source_y, width)
+        rs.blit_row(rs, x, y, source_x, source_y, width)
+        assert rs.cells == py.cells, (x, y, source_x, source_y, width)
+        _assert_wide_glyphs_intact(py)
+        _assert_wide_glyphs_intact(rs)
+
+
+@pytest.mark.skipif(not RUST_CORE_AVAILABLE, reason="Rust _tui_core extension is not compiled")
 def test_rust_and_python_canvas_blit_row_match_including_mixed_backends():
     cases = [
         (0, 0, 0, 0, None),
@@ -540,6 +570,10 @@ def test_canvas_blit_row_clips_rows_beyond_isize_instead_of_overflowing():
     source = Canvas(2, 1, _use_rust=True)
     tall.blit_row(source, 0, sys.maxsize + 1)
     tall.blit_row(source, 0, sys.maxsize)
+    tall.blit_row(tall, 0, sys.maxsize + 1)
+    tall.blit_row(tall, 0, sys.maxsize)
+    tall.blit_row(tall, 0, 0, 0, sys.maxsize + 1)
+    tall.blit_row(tall, 0, 0, 0, sys.maxsize)
 
     destination = Canvas(2, 1, _use_rust=True)
     destination.blit_row(tall, 0, 0, 0, sys.maxsize + 1)

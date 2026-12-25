@@ -772,6 +772,92 @@ impl RustCanvas {
             }
         }
     }
+
+    /// Copy one clipped span into row `dst_y`, keeping wide glyphs whole.
+    ///
+    /// `src_row` holds the source row's cells (its length is the source width) and
+    /// `dst_y` is already inside this canvas. Clipping runs in `i128` so every
+    /// `isize` argument lands on the same cells as the pure-Python `Canvas.blit_row`.
+    fn blit_span(
+        &mut self,
+        src_row: &[u64],
+        x: isize,
+        dst_y: usize,
+        source_x: isize,
+        width: Option<isize>,
+    ) {
+        let dst_width = self.width;
+        let src_width = src_row.len();
+        let dst_limit = dst_width as i128;
+        let src_limit = src_width as i128;
+        let mut count = match width {
+            Some(width) => width as i128,
+            None => src_width as i128 - source_x as i128,
+        };
+        if count <= 0 {
+            return;
+        }
+        let mut src_x = source_x as i128;
+        let mut dst_x = x as i128;
+        if src_x < 0 {
+            let cut = (-src_x).min(count);
+            dst_x += cut;
+            src_x += cut;
+            count -= cut;
+        }
+        if dst_x < 0 {
+            let cut = (-dst_x).min(count);
+            src_x += cut;
+            dst_x += cut;
+            count -= cut;
+        }
+        if count <= 0 || dst_x >= dst_limit || src_x >= src_limit {
+            return;
+        }
+        let mut dst_u = dst_x as usize;
+        let mut src_u = src_x as usize;
+        let mut len = count.min(dst_limit - dst_x).min(src_limit - src_x) as usize;
+        if len == 0 {
+            return;
+        }
+        let dst_row_start = dst_y * dst_width;
+
+        // A span that starts inside a wide glyph drops the glyph's trailing continuation cells.
+        let mut lead = 0usize;
+        while lead < len && cell_is_cont(src_row[src_u + lead]) {
+            lead += 1;
+        }
+        if lead > 0 {
+            if lead >= len {
+                return;
+            }
+            src_u += lead;
+            dst_u += lead;
+            len -= lead;
+        }
+        // A span that stops inside a wide glyph drops its leader as well.
+        let src_end = src_u + len;
+        if src_end < src_width && cell_is_cont(src_row[src_end]) {
+            let mut end = src_end;
+            while end > src_u && cell_is_cont(src_row[end - 1]) {
+                end -= 1;
+            }
+            len = end - src_u - 1;
+            if len == 0 {
+                return;
+            }
+        }
+        let dst_end = dst_u + len;
+        // Clear existing wide glyphs that the copy would cut in half at either edge.
+        if cell_is_cont(self.cells[dst_row_start + dst_u]) {
+            self.clear_glyph_at(dst_row_start, dst_u);
+        }
+        if dst_end < dst_width && cell_is_cont(self.cells[dst_row_start + dst_end]) {
+            self.clear_glyph_at(dst_row_start, dst_end);
+        }
+        let dst_start = dst_row_start + dst_u;
+        self.cells[dst_start..dst_start + len].copy_from_slice(&src_row[src_u..src_u + len]);
+    }
 }
 
 #[pymethods]
@@ -795,89 +881,31 @@ impl RustCanvas {
         source_y: isize,
         width: Option<isize>,
     ) {
+        if y < 0 || (y as usize) >= self.height {
+            return;
+        }
+        if source_y < 0 || (source_y as usize) >= source.height {
+            return;
+        }
+        let src_start = (source_y as usize) * source.width;
+        let src_row = &source.cells[src_start..src_start + source.width];
+        self.blit_span(src_row, x, y as usize, source_x, width);
+    }
+
+    #[pyo3(signature = (x, y, source_x=0, source_y=0, width=None))]
+    fn blit_row_self(&mut self, x: isize, y: isize, source_x: isize, source_y: isize, width: Option<isize>) {
         let dst_width = self.width;
         let dst_height = self.height;
-        let src_width = source.width;
-        let src_height = source.height;
         if y < 0 || (y as usize) >= dst_height {
             return;
         }
-        if source_y < 0 || (source_y as usize) >= src_height {
+        if source_y < 0 || (source_y as usize) >= dst_height {
             return;
         }
-        // Clip in i128 so every `isize` argument matches the Python path: saturating
-        // at `isize::MAX` would overstate `count` and leave the coordinates one off.
-        let mut count = match width {
-            Some(width) => width as i128,
-            None => src_width as i128 - source_x as i128,
-        };
-        if count <= 0 {
-            return;
-        }
-        let mut src_x = source_x as i128;
-        let mut dst_x = x as i128;
-        if src_x < 0 {
-            let cut = (-src_x).min(count);
-            dst_x += cut;
-            src_x += cut;
-            count -= cut;
-        }
-        if dst_x < 0 {
-            let cut = (-dst_x).min(count);
-            src_x += cut;
-            dst_x += cut;
-            count -= cut;
-        }
-        let dst_limit = dst_width as i128;
-        let src_limit = src_width as i128;
-        if count <= 0 || dst_x >= dst_limit || src_x >= src_limit {
-            return;
-        }
-        let mut dst_u = dst_x as usize;
-        let mut src_u = src_x as usize;
-        let mut len = count.min(dst_limit - dst_x).min(src_limit - src_x) as usize;
-        if len == 0 {
-            return;
-        }
-        let src_row_start = (source_y as usize) * src_width;
-        let dst_row_start = (y as usize) * dst_width;
-
-        // A span that starts inside a wide glyph drops the glyph's trailing continuation cells.
-        let mut lead = 0usize;
-        while lead < len && cell_is_cont(source.cells[src_row_start + src_u + lead]) {
-            lead += 1;
-        }
-        if lead > 0 {
-            if lead >= len {
-                return;
-            }
-            src_u += lead;
-            dst_u += lead;
-            len -= lead;
-        }
-        // A span that stops inside a wide glyph drops its leader as well.
-        let src_end = src_u + len;
-        if src_end < src_width && cell_is_cont(source.cells[src_row_start + src_end]) {
-            let mut end = src_end;
-            while end > src_u && cell_is_cont(source.cells[src_row_start + end - 1]) {
-                end -= 1;
-            }
-            len = end - src_u - 1;
-            if len == 0 {
-                return;
-            }
-        }
-        let dst_end = dst_u + len;
-        // Clear existing wide glyphs that the copy would cut in half at either edge.
-        if cell_is_cont(self.cells[dst_row_start + dst_u]) {
-            self.clear_glyph_at(dst_row_start, dst_u);
-        }
-        if dst_end < dst_width && cell_is_cont(self.cells[dst_row_start + dst_end]) {
-            self.clear_glyph_at(dst_row_start, dst_end);
-        }
-        let dst_start = dst_row_start + dst_u;
-        let src_start = src_row_start + src_u;
-        self.cells[dst_start..dst_start + len].copy_from_slice(&source.cells[src_start..src_start + len]);
+        // Snapshot the source row so overlapping cells still read what they held before the copy.
+        let src_start = (source_y as usize) * dst_width;
+        let src_row = self.cells[src_start..src_start + dst_width].to_vec();
+        self.blit_span(&src_row, x, y as usize, source_x, width);
     }
 
     #[pyo3(signature = (x, y, width, height, style_id, character=" "))]
