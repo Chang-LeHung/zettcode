@@ -135,9 +135,43 @@ def replay(
     """
     lines = cast("Session", session).branch()
     start = window_start(lines, max_entries)
+    transcript = replay_window(
+        lines[start:],
+        renderers=renderers,
+        presenters=presenters,
+        frame=frame,
+        max_entries=max_entries,
+    )
+    return Replayed(transcript=transcript, usage=session_usage(lines), lines=lines)
+
+
+def replay_window(
+    window: Sequence[MessageLine],
+    *,
+    renderers: Renderers = DEFAULT_RENDERERS,
+    presenters: Presenters = DEFAULT_PRESENTERS,
+    frame: int = 0,
+    max_entries: int = DEFAULT_TRANSCRIPT_MAX_ENTRIES,
+) -> Transcript:
+    """Rebuild a transcript from the lines one replay window holds.
+
+    The lines are already selected — by :func:`window_start` for the Python full
+    path, or handed over by the native session core — so this walks exactly what
+    it is given, oldest first. It sums no usage: the lines outside the window
+    still count towards the session's totals, and only a caller holding the whole
+    active branch can add those up.
+
+    Args:
+        window: The branch lines to replay, oldest first.
+        renderers: Chain that phrases tool rows.
+        presenters: How each row is drawn.
+        frame: The animation step the rebuilt rows start at.
+        max_entries: How many entries the transcript keeps; the oldest overflow
+            is dropped as the rows are added.
+    """
     transcript = Transcript(renderers=renderers, presenters=presenters, max_entries=max_entries)
     transcript.frame = frame
-    for line in lines[start:]:
+    for line in window:
         # A side question the reader watched is shown again — restoring the session restores the transcript they were
         # looking at — while staying out of ``history``, which is what the next request would carry. One nobody watched
         # is left out whole, question and answer: a plugin's recap is asked with nothing on screen, so restoring it
@@ -198,4 +232,4 @@ def replay(
             case _:
                 continue
     transcript.finish_restored_tools()
-    return Replayed(transcript=transcript, usage=session_usage(lines), lines=lines)
+    return transcript

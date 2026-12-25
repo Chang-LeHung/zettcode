@@ -5,6 +5,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from zett_agent.events import AgentEvent, AgentEventType
+from zett_agent.extensions.events import MessageTiming
 from zett_agent.messages import (
     AssistantMessage,
     ImageBytesSource,
@@ -16,8 +17,9 @@ from zett_agent.messages import (
 )
 
 from zettcode.app.agent.conversation.projection import TranscriptProjector
-from zettcode.app.agent.conversation.replay import replay
+from zettcode.app.agent.conversation.replay import replay, replay_window, window_start
 from zettcode.app.agent.conversation.transcript import Transcript
+from zettcode.engine.extensions.usage import session_usage
 from zettcode.engine.storage import SessionStore
 
 
@@ -297,3 +299,191 @@ async def test_an_image_only_bot_turn_replays_an_empty_prompt_not_the_attached_s
     assert [entry.text for entry in replayed.transcript.entries if entry.kind == "user"] == [""]
     assert [message.content for message in replayed.history] == [content]
     assert replayed.history[0].attributes["prompt"] == ""
+
+
+# -- the window walk on its own -----------------------------------------------
+
+
+def _timing(*, reasoning_ns: int | None = None) -> MessageTiming:
+    """Return a stored timing record, optionally with a completed reasoning span."""
+    from datetime import datetime, timezone
+
+    now = datetime.now(timezone.utc)
+    if reasoning_ns is None:
+        return MessageTiming(started_at=now, completed_at=now, duration_ns=0)
+    return MessageTiming(
+        started_at=now,
+        completed_at=now,
+        duration_ns=reasoning_ns,
+        reasoning_started_at=now,
+        reasoning_completed_at=now,
+        reasoning_duration_ns=reasoning_ns,
+    )
+
+
+#: One hosted search answer, as Anthropic records it in the answer's replay blocks.
+_HOSTED_BLOCKS = (
+    {"type": "server_tool_use", "id": "hosted-1", "name": "web_search", "input": {"query": "zettcode"}},
+    {
+        "type": "web_search_tool_result",
+        "tool_use_id": "hosted-1",
+        "content": [
+            {"type": "web_search_result", "title": "Page", "url": "https://example.com/1", "encrypted_content": "x"}
+        ],
+    },
+    {"type": "text", "text": "Here is the answer."},
+)
+
+
+async def _representative_session(tmp_path: Path) -> SessionStore:
+    """Return a store holding every shape a replayed window has to agree on.
+
+    A fork keeps an abandoned branch out of context, a checkpoint summarizes part of the
+    active one, side exchanges are stored both watched and unwatched, and the replies carry
+    reasoning, tool calls, an image, a relayed message, a hosted search block, and a stop reason.
+    """
+    from zett_agent.extensions.compaction import CompactedMessage
+    from zett_agent.messages import ImageBytesSource, ImageContent, TextContent
+    from zett_agent.model import ModelUsage
+    from zett_agent.stop import StopInfo, StopReason
+
+    from zettcode.engine.dialogue.side import ORIGIN, READER, SIDE, WATCHED, question
+    from zettcode.messaging.relayed import Relayed
+
+    store = SessionStore(tmp_path)
+    sid = "s"
+    await store.append(
+        sid,
+        "r1",
+        UserMessage(
+            content=[
+                TextContent("look at this"),
+                ImageContent(source=ImageBytesSource(data=b"\x89PNG\r\n\x1a\n", media_type="image/png")),
+            ]
+        ),
+    )
+    first = await store.append(
+        sid,
+        "r1",
+        AssistantMessage(reasoning="thinking about it", tool_calls=(ToolCall("c1", "read_file", {"path": "a.py"}),)),
+        timing=_timing(reasoning_ns=500_000_000),
+        usage=ModelUsage(input_tokens=100, output_tokens=20, reasoning_tokens=5, cache_read_tokens=60),
+    )
+    await store.append(sid, "r1", ToolMessage(tool_call_id="c1", name="read_file", content="one\ntwo"))
+    # This first answer sits on the branch the fork below abandons.
+    await store.append(
+        sid,
+        "r1",
+        AssistantMessage(content="abandoned hosted answer", provider="anthropic", replay_blocks=_HOSTED_BLOCKS),
+        usage=ModelUsage(input_tokens=120, output_tokens=10),
+    )
+    # The fork restarts from the first reply, so everything below is the active branch.
+    await store.append(
+        sid,
+        "r2",
+        AssistantMessage(content="forked answer", provider="anthropic", replay_blocks=_HOSTED_BLOCKS),
+        parent=first,
+        timing=_timing(),
+        usage=ModelUsage(input_tokens=80, output_tokens=9),
+    )
+    watched_tags = {SIDE: True, WATCHED: True, ORIGIN: READER}
+    await store.append(sid, "side-1", question("watched side?"), tags=watched_tags)
+    await store.append(
+        sid,
+        "side-1",
+        AssistantMessage(content="watched side answer"),
+        tags=watched_tags,
+        usage=ModelUsage(input_tokens=40, output_tokens=8),
+    )
+    unwatched_tags = {SIDE: True, WATCHED: False, ORIGIN: "recap"}
+    await store.append(sid, "side-2", question("unwatched side?", origin="recap"), tags=unwatched_tags)
+    await store.append(
+        sid,
+        "side-2",
+        AssistantMessage(content="unwatched side answer"),
+        tags=unwatched_tags,
+        usage=ModelUsage(input_tokens=30, output_tokens=4),
+    )
+    relayed = Relayed(sender_id="peer-1", sender="peer", text="relayed prompt")
+    await store.append(
+        sid,
+        "r-relay",
+        UserMessage(content="relayed prompt", attributes={"prompt": "relayed prompt", "relay": relayed.mark()}),
+    )
+    await store.append(
+        sid,
+        "r-relay",
+        AssistantMessage(content="relayed answer"),
+        usage=ModelUsage(input_tokens=50, output_tokens=6),
+    )
+    for index in range(40):
+        await store.append(sid, f"pad-{index}", UserMessage(content=f"padding question {index}"))
+        await store.append(
+            sid,
+            f"pad-{index}",
+            AssistantMessage(content=f"padding answer {index}"),
+            usage=ModelUsage(input_tokens=10 + index, output_tokens=2),
+        )
+    last_pad = store.read(sid).branch()[-1].id
+    await store.append(sid, "r3", UserMessage(content="continue after padding"))
+    await store.append(
+        sid,
+        "r3",
+        AssistantMessage(
+            content="stopped answer",
+            tool_calls=(ToolCall("orphan-1", "read_file", {"path": "orphan.py"}),),
+            stop=StopInfo(reason=StopReason.MAX_OUTPUT),
+        ),
+        usage=ModelUsage(input_tokens=90, output_tokens=12),
+    )
+    await store.checkpoint(sid, CompactedMessage(content="summary"), last_pad, 0)
+    return store
+
+
+async def test_replay_equals_window_selection_plus_replay_window_on_a_representative_branch(tmp_path: Path):
+    """The two halves of the walk compose to the same transcript the full replay builds."""
+    store = await _representative_session(tmp_path)
+    session = store.read("s")
+    branch = session.branch()
+
+    for max_entries in (1, 5, 12, 64, 1024):
+        replayed = replay(session, max_entries=max_entries)
+        start = window_start(branch, max_entries)
+        transcript = replay_window(branch[start:], max_entries=max_entries)
+
+        assert _shape(transcript) == _shape(replayed.transcript)
+        assert len(transcript.entries) == len(replayed.transcript.entries)
+        assert replayed.usage == session_usage(branch)
+        assert replayed.lines == branch
+        if max_entries == 1:
+            assert start > 0, "a small cap starts inside the branch rather than at its first line"
+
+    # The representative branch really covers the shapes this pins: reasoning, tool rows,
+    # hosted tools, images (through the user row), side rows, a relay, a stop notice and a fork.
+    full = replay(session, max_entries=1024).transcript
+    kinds = {entry.kind for entry in full.entries}
+    assert {"user", "thinking", "tool", "answer", "notice", "relay"} <= kinds
+    assert any(getattr(entry, "side", False) for entry in full.entries), "the watched side question is restored"
+    assert not any("unwatched" in getattr(entry, "text", "") for entry in full.entries)
+    assert not any("abandoned hosted answer" in getattr(entry, "text", "") for entry in full.entries)
+    assert any("forked answer" in getattr(entry, "text", "") for entry in full.entries), "the fork is kept"
+    assert sum(1 for entry in full.entries if entry.kind == "tool") >= 2, "a tool call row and the hosted search row"
+
+
+async def test_replay_window_walks_only_the_lines_it_is_given(tmp_path: Path):
+    """The helper selects nothing and sums nothing: a subset replays as that subset alone."""
+    store = await _representative_session(tmp_path)
+    session = store.read("s")
+    branch = session.branch()
+
+    empty = replay_window([])
+    assert empty.entries == []
+
+    tail = replay_window(branch[-2:])
+    full = replay(session, max_entries=1024).transcript
+    # The last two lines are the continuation after the padding: the user row, the answer,
+    # its unfinished tool call (closed as skipped by the restored-tools pass) and the stop notice.
+    assert _shape(tail) == _shape(full)[-4:]
+    assert len(tail.entries) < len(full.entries)
+    skipped = [entry for entry in tail.entries if entry.kind == "tool"]
+    assert [entry.status for entry in skipped] == ["skipped"], "an unfinished stored call never stays running"

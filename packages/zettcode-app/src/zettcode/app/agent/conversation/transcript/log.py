@@ -88,14 +88,20 @@ class EntryLog:
         self._dirty_from = index if self._dirty_from is None else min(self._dirty_from, index)
 
     def _touch_entry(self, entry: Entry) -> None:
-        """Mark one entry changed, checking the tail before searching the list."""
+        """Mark one entry changed, checking the tail before searching the list.
+
+        A request pins its wait row at the bottom, so while an answer or reasoning row streams it
+        sits one entry above the tail. The tail-first walk finds it in a constant number of reads
+        instead of scanning the whole transcript on every delta.
+        """
         last = len(self.entries) - 1
         if last >= 0 and self.entries[last] is entry:
             self._touch(last)
             return
-        index = next((index for index, item in enumerate(self.entries) if item is entry), None)
-        if index is not None:
-            self._touch(index)
+        for index in range(last - 1, -1, -1):
+            if self.entries[index] is entry:
+                self._touch(index)
+                return
 
     def _changed(self, entry: Entry) -> None:
         """Say that an entry was edited in place: mark it, and move the version.
