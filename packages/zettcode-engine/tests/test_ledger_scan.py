@@ -394,6 +394,12 @@ def test_deeply_nested_json_is_a_damaged_ledger_line_not_a_failure(tmp_path: Pat
     scanned = _scan(path, None)
     assert scanned is not None
 
+    # A metadata file Python cannot descend is an unreadable title, not a failed listing.
+    folder = tmp_path / "deep-title"
+    folder.mkdir()
+    (folder / ledger_module.SESSION_METADATA_FILE).write_text("[" * 200_000 + "1" + "]" * 200_000, encoding="utf-8")
+    assert ledger_module._title_of(folder) is None
+
 
 @requires_rust
 def test_scan_ledger_offset_semantics(tmp_path: Path):

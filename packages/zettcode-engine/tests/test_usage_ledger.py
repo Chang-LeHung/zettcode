@@ -1456,6 +1456,43 @@ async def test_global_ledger_ignores_damaged_index_and_rebuilds(tmp_path: Path):
     assert rebuilt["version"] == GLOBAL_INDEX_VERSION and len(rebuilt["workspaces"]) == 1
 
 
+@pytest.mark.parametrize("target", ["index", "rows", "fold", "summary", "global"])
+async def test_deeply_nested_damaged_caches_are_ignored(tmp_path: Path, target: str):
+    """A cache file nested past JSON's recursion limit is damaged and rebuilt, not a failed read."""
+    deep = "[" * 200_000 + "1" + "]" * 200_000
+    if target == "global":
+        root = tmp_path / "sessions"
+        ws = tmp_path / "ws"
+        ws.mkdir()
+        store = SessionStore(root, ws)
+        await answer(store, "s1", "r1", "m", spent(300, 30))
+        (root / GLOBAL_INDEX_FILE).write_text(deep, encoding="utf-8")
+        ledger = GlobalLedgerReader(root).read()
+        assert ledger.total.total == 330
+        rebuilt = json.loads((root / GLOBAL_INDEX_FILE).read_text(encoding="utf-8"))
+        assert rebuilt["version"] == GLOBAL_INDEX_VERSION and len(rebuilt["workspaces"]) == 1
+        return
+
+    await two_sessions(tmp_path)
+    ledgers = reader(tmp_path)
+    expected = ledgers.read().total
+    if target == "index":
+        ledgers.index_path.write_text(deep, encoding="utf-8")
+        assert reader(tmp_path).read().total == expected
+        assert json.loads(ledgers.index_path.read_text(encoding="utf-8"))["version"] == INDEX_VERSION
+    elif target == "rows":
+        ledgers.fold_path.unlink()  # force the per-session reply cache to be read
+        (ledgers.rows_dir / "a.json").write_text(deep, encoding="utf-8")
+        assert reader(tmp_path).read().total == expected
+    elif target == "fold":
+        ledgers.fold_path.write_text(deep, encoding="utf-8")
+        assert reader(tmp_path).read().total == expected
+    else:
+        expected_stats = ledgers.stats(["a"])
+        ledgers.summary_path.write_text(deep, encoding="utf-8")
+        assert reader(tmp_path).stats(["a"]) == expected_stats
+
+
 async def test_global_ledger_drops_deleted_workspace_from_results_and_index(tmp_path: Path):
     import shutil
 

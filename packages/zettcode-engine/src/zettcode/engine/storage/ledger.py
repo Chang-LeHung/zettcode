@@ -923,7 +923,7 @@ class LedgerReader:
             # A missing index costs nothing; a cache directory left behind without it is swept on read.
             self._index_dirty = self.rows_dir.exists()
             return {}
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             self._index_dirty = True
             return {}
         if not isinstance(data, dict):
@@ -1029,7 +1029,7 @@ class LedgerReader:
         """Return the replies one session's cache file holds for this read point, or ``None`` when it is unusable."""
         try:
             data = json.loads(self._rows_path(session_id).read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             return None
         if (
             not isinstance(data, dict)
@@ -1064,7 +1064,7 @@ class LedgerReader:
         """Return the fold cache when it still matches the metadata and cache files, or ``None``."""
         try:
             data = json.loads(self.fold_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             return None
         if not isinstance(data, dict) or data.get("version") != FOLD_VERSION:
             return None
@@ -1389,7 +1389,7 @@ class LedgerReader:
             return {}
         try:
             data = json.loads(self.summary_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             return {}
         if not isinstance(data, dict) or data.get("version") != SUMMARY_VERSION:
             return {}
@@ -2222,7 +2222,7 @@ class GlobalLedgerReader:
     def _load_index(self, expected_tz: str) -> tuple[dict[str, _CachedWorkspace], str | None, bool]:
         try:
             data = json.loads(self.index_path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, RecursionError):
             return {}, None, False
         if not isinstance(data, dict) or data.get("version") != GLOBAL_INDEX_VERSION:
             return {}, None, True
