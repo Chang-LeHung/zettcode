@@ -2364,6 +2364,9 @@ fn compute_snapshot(
     with_context: bool,
 ) -> Option<(Arc<Snapshot>, bool)> {
     let read_start = Instant::now();
+    if !std::fs::metadata(path).ok()?.file_type().is_file() {
+        return None;
+    }
     let mut file = File::open(path).ok()?;
     let metadata = file.metadata().ok()?;
     let identity = FileIdentity::of(&metadata);
@@ -2832,6 +2835,9 @@ fn ledger_row(line: &[u8]) -> Result<Option<LedgerRow>, ()> {
 }
 
 fn scan_ledger_rust(path: &str, start_offset: usize) -> Option<LedgerScan> {
+    if !std::fs::metadata(path).ok()?.file_type().is_file() {
+        return None;
+    }
     let mut file = File::open(path).ok()?;
     let length = file.metadata().ok()?.len();
     let start = u64::try_from(start_offset).ok()?;
