@@ -13,8 +13,17 @@ from zettcode.plugin_api.entries import EntryStatus, ToolEntry
 from zettcode.sdk.history import NativeHistory
 from zettcode.sdk.relay import relayed_of
 from zettcode.sdk.types import IncomingMessage
-from zettcode.tui import SEPARATOR, Canvas, Host, Rect, Style, Widget
+from zettcode.tui import Canvas, Host, Rect, Style, Widget
+from zettcode.tui.render import truncate
+from zettcode.tui.widgets.chrome import KeyHint, draw_key_footer, draw_rule
 from zettcode.wire import HARNESS_ZETTCODE
+
+_HISTORY_FOOTER: tuple[tuple[KeyHint, ...], ...] = (
+    (("Esc", "back"), ("", MESSAGE_JUMP_HINT), ("Drag/Ctrl+C", "copy"), ("Click", "fold")),
+    (("Esc", "back"), ("Drag/Ctrl+C", "copy"), ("Click", "fold")),
+    (("Esc", "back"), ("Ctrl+C", "copy")),
+    (("Esc", "back"),),
+)
 
 if TYPE_CHECKING:
     from zettcode.sdk.external_history import HistoryEvent
@@ -144,23 +153,25 @@ class HistoryView(Widget):
         canvas.fill(rect.x, rect.y, rect.width, rect.height, normal)
         x, width = rect.x + 2, max(0, rect.width - 4)
         title = "ZettCode history" if self.harness == HARNESS_ZETTCODE else "External history"
-        canvas.draw_text(x, rect.y, f"{title} · {self.label}", normal, max_width=width)
+        canvas.draw_text(
+            x,
+            rect.y,
+            truncate(f"{title} \u00b7 {self.label}", width),
+            Style(foreground=theme.text, background=theme.surface, bold=True),
+            max_width=width,
+        )
         if self.error:
-            status = f"r retry · {self.error}"
+            status = f"r retry \u00b7 {self.error}"
         elif self.task is not None:
-            status = "Loading history…"
+            status = "Loading history\u2026"
         elif not self.transcript.entries:
             status = "No recorded turns"
         elif self.older is not None:
-            status = "Snapshot · Scroll up at the top to load older events"
+            status = "Snapshot \u00b7 Scroll up at the top to load older events"
         else:
             status = "Read-only snapshot"
-        canvas.draw_text(x, rect.y + 1, status, muted, max_width=width)
+        canvas.draw_text(x, rect.y + 1, truncate(status, width), muted, max_width=width)
+        if rect.height >= 4:
+            draw_rule(canvas, theme, x, rect.y + 2, width, background=theme.surface)
         self.view.render(canvas)
-        canvas.draw_text(
-            x,
-            rect.bottom - 1,
-            f"Esc back {SEPARATOR} {MESSAGE_JUMP_HINT} {SEPARATOR} drag/Ctrl+C copy {SEPARATOR} click to fold",
-            muted,
-            max_width=width,
-        )
+        draw_key_footer(canvas, theme, x, rect.bottom - 1, width, _HISTORY_FOOTER, background=theme.surface)

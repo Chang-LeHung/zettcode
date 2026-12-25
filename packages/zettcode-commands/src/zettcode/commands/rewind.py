@@ -23,7 +23,7 @@ from zettcode.tui import (
     Style,
     Theme,
 )
-from zettcode.tui.render import display_width, truncate
+from zettcode.tui.render import display_width, truncate, wrap_words
 from zettcode.tui.widgets.chrome import KeyHint, draw_key_footer, draw_rule
 from zettcode.tui.widgets.list import Part
 
@@ -103,9 +103,10 @@ class RewindPage(ListPage):
         ages = [NONE if node.created_at is None else format_ago(node.created_at, now=self._now) for node in prompts]
         age_w = max((display_width(a) for a in ages), default=4)
         items = []
+        preview_cap = max(320, self.list_width * 2)
         for node, age in zip(prompts, ages, strict=True):
             assert node.message is not None
-            preview = " ".join(node.message.text[:160].split()) or "[no text]"
+            preview = " ".join(node.message.text[:preview_cap].split()) or "[no text]"
             is_latest = node.id == self._latest_id
             age_padded = " " * (age_w - display_width(age)) + age
             stamp = node.created_at.astimezone().strftime("%Y-%m-%d %H:%M") if show_stamp and node.created_at else ""
@@ -144,6 +145,25 @@ class RewindPage(ListPage):
             [("Enter", "edit"), ("Esc", "cancel")],
         ]
 
+    def _preview_lines(self, room: int) -> list[str]:
+        """Return wrapped full-prompt preview lines when the selected prompt overflows its list row."""
+        if room < 20 or self.rect.height < 11 or not 0 <= self.list.selected < len(self._nodes):
+            return []
+        node = self._nodes[self.list.selected]
+        if node.message is None:
+            return []
+        full_text = " ".join(node.message.text.split()) or "[no text]"
+        item = self.list.items[self.list.selected]
+        col = max((display_width(it.label) for it in self.list.items), default=0)
+        desc_room = max(0, room - (2 + col + 2))
+        if display_width(item.description) <= desc_room and len(full_text) <= len(item.description):
+            return []
+        stamp = node.created_at.astimezone().strftime("%Y-%m-%d %H:%M") + "  " if node.created_at else ""
+        text = f"{stamp}{full_text}"
+        spare_rows = max(0, self.rect.height - 6 - len(self._nodes))
+        max_lines = min(4, 2 + spare_rows) if self.rect.height >= 13 else 1
+        return wrap_words(text, room)[:max_lines]
+
     def render(self, canvas: Canvas) -> None:
         if self.rect.empty:
             return
@@ -163,11 +183,22 @@ class RewindPage(ListPage):
                 canvas.draw_text(x + room - display_width(count), rect.y + 1, count, muted_style)
         if rect.height > 3 and self.subtitle:
             canvas.draw_text(x, rect.y + 2, truncate(self.subtitle, room), sub_style, max_width=room)
-        if self.list.rect.height > 0:
-            draw_rule(canvas, theme, x, rect.y + 3, room, background=surface)
-            self.list.render(canvas)
         footer_y = rect.bottom - 1
-        if rect.height >= 7 and footer_y - 1 > rect.y + 3:
+        has_bottom_rule = rect.height >= 7 and footer_y - 1 > rect.y + 3
+        preview_lines = self._preview_lines(room)
+        list_avail = (footer_y - (1 if has_bottom_rule else 0)) - (rect.y + 4)
+        if preview_lines and list_avail <= len(preview_lines) + 1:
+            preview_lines = []
+        list_rows = max(0, list_avail - len(preview_lines))
+        if list_rows > 0:
+            draw_rule(canvas, theme, x, rect.y + 3, room, background=surface)
+            self.list.layout(Rect(x, rect.y + 4, room, list_rows))
+            self.list.render(canvas)
+        if preview_lines:
+            preview_y = footer_y - (1 if has_bottom_rule else 0) - len(preview_lines)
+            for idx, line in enumerate(preview_lines):
+                canvas.draw_text(x, preview_y + idx, truncate(line, room), sub_style, max_width=room)
+        if has_bottom_rule:
             draw_rule(canvas, theme, x, footer_y - 1, room, background=surface)
         draw_key_footer(canvas, theme, x, footer_y, room, self._footer_candidates(), background=surface)
 
