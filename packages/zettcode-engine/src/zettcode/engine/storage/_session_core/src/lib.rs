@@ -26,6 +26,9 @@ const MAX_CACHE_ENTRIES: usize = 8;
 const WINDOW_CHUNK: usize = 1024;
 const MESSAGE_MARKS: [&[u8]; 2] = [b"\"kind\": \"message\"", b"\"kind\":\"message\""];
 const UNKNOWN_MODEL: &str = "unknown";
+/// Microseconds either side of the epoch within which `f64` carries every microsecond without rounding across a
+/// second boundary (`2^34` seconds): `int(total_us / 1e6)` is integer division there and nowhere beyond it.
+const SAFE_TIMESTAMP_US: i64 = 17_179_869_184 * 1_000_000;
 
 // -------------------------------------------------------------------------------------------------
 // Date/time parsing (Python ISO-8601 subset, no external time crate)
@@ -87,13 +90,16 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 
 /// Parse a Python `fromisoformat`-style timestamp.
 ///
-/// Supports the extended form the store writes (`YYYY-MM-DD[T| ]HH[:MM[:SS[.fraction]]][Z|±HH[:MM[:SS]]]`),
-/// and returns [`TimeParse::Unsupported`] for forms Python accepts that are not modelled here
-/// (compact dates and ISO week dates), so the caller can ask Python instead of guessing.
+/// Only the canonical extended form the store writes — `YYYY-MM-DD[(T| )HH:MM:SS[.fff|.ffffff][Z|±HH:MM]]` — is
+/// accepted as [`TimeParse::Ok`]. Every other spelling the two Python parsers involved might take (basic and week
+/// dates, another separator, hour 24, other fractional lengths, comma decimals, another time zone offset) is
+/// [`TimeParse::Unsupported`], so the caller asks Python and that version decides: `datetime.fromisoformat` and
+/// pydantic's datetime validator both disagree with each other and across the Python versions this program runs on.
+/// Forms both reject are [`TimeParse::Invalid`].
 fn parse_iso_us(text: &str, require_zone: bool) -> TimeParse {
     let b = text.as_bytes();
     if b.len() >= 8 && b[0..8].iter().all(|c| c.is_ascii_digit()) {
-        // Compact `YYYYMMDD` (and compact forms with time) — Python accepts them.
+        // Compact `YYYYMMDD` (and compact forms with time) — newer Pythons accept them.
         return TimeParse::Unsupported;
     }
     if b.len() < 10 {
@@ -103,11 +109,11 @@ fn parse_iso_us(text: &str, require_zone: bool) -> TimeParse {
         return TimeParse::Invalid;
     }
     if b[4] != b'-' {
-        // Compact `YYYYMMDD` (and compact forms with time) — Python accepts them.
+        // Anything else after a four-digit year is a compact or otherwise exotic date form.
         return TimeParse::Unsupported;
     }
     if b[5] == b'W' || b[5] == b'w' {
-        // ISO week dates (`YYYY-Www-D`) — Python accepts them.
+        // ISO week dates (`YYYY-Www-D`) — newer Pythons accept them.
         return TimeParse::Unsupported;
     }
     if b[7] != b'-' {
@@ -128,7 +134,7 @@ fn parse_iso_us(text: &str, require_zone: bool) -> TimeParse {
     if day < 1 || day > days_in_month(year, month) {
         return TimeParse::Invalid;
     }
-    let mut days = days_from_civil(year, month, day);
+    let days = days_from_civil(year, month, day);
     let mut hour: i64 = 0;
     let mut minute: i64 = 0;
     let mut second: i64 = 0;
@@ -137,200 +143,110 @@ fn parse_iso_us(text: &str, require_zone: bool) -> TimeParse {
     let mut offset_us: i64 = 0;
 
     if b.len() > 10 {
-        // Python accepts any single character as the date/time separator.
+        // Only the separators pydantic accepts are modelled; `fromisoformat` takes any single character, so
+        // another one is left to Python.
+        if b[10] != b'T' && b[10] != b' ' {
+            return TimeParse::Unsupported;
+        }
         let mut pos = 11usize;
-        if b.len() < pos + 2 {
-            return TimeParse::Invalid;
+        // `HH:MM:SS` with both colons; `HH`, `HH:MM` or fractional minutes are left to Python.
+        if b.len() < pos + 8 {
+            return TimeParse::Unsupported;
+        }
+        if b[pos + 2] != b':' || b[pos + 5] != b':' {
+            return TimeParse::Unsupported;
         }
         let Some(value) = parse_digits(&b[pos..pos + 2]) else {
             return TimeParse::Invalid;
         };
         hour = value;
-        pos += 2;
-        if pos < b.len() && b[pos] == b':' {
-            pos += 1;
-            if b.len() < pos + 2 {
-                return TimeParse::Invalid;
-            }
-            let Some(value) = parse_digits(&b[pos..pos + 2]) else {
-                return TimeParse::Invalid;
-            };
-            minute = value;
-            pos += 2;
-            if pos < b.len() && b[pos] == b':' {
-                pos += 1;
-                if b.len() < pos + 2 {
-                    return TimeParse::Invalid;
-                }
-                let Some(value) = parse_digits(&b[pos..pos + 2]) else {
-                    return TimeParse::Invalid;
-                };
-                second = value;
-                pos += 2;
-                if pos < b.len() && (b[pos] == b'.' || b[pos] == b',') {
-                    pos += 1;
-                    let start = pos;
-                    while pos < b.len() && b[pos].is_ascii_digit() {
-                        pos += 1;
-                    }
-                    if pos == start {
-                        return TimeParse::Invalid;
-                    }
-                    let digit_count = pos - start;
-                    let mut value = 0i64;
-                    for i in 0..6 {
-                        value *= 10;
-                        if i < digit_count {
-                            value += (b[start + i] - b'0') as i64;
-                        }
-                    }
-                    micros = value;
-                }
-            }
-        } else if pos < b.len() && (b[pos] == b'.' || b[pos] == b',') {
+        let Some(value) = parse_digits(&b[pos + 3..pos + 5]) else {
+            return TimeParse::Invalid;
+        };
+        minute = value;
+        let Some(value) = parse_digits(&b[pos + 6..pos + 8]) else {
+            return TimeParse::Invalid;
+        };
+        second = value;
+        if hour == 24 {
+            // ISO 8601 allows 24:00:00 and Python 3.14+ accepts it; older versions do not.
+            return TimeParse::Unsupported;
+        }
+        if hour > 23 || minute > 59 || second > 59 {
             return TimeParse::Invalid;
         }
-
+        pos += 8;
+        if pos < b.len() && (b[pos] == b'.' || b[pos] == b',') {
+            if b[pos] == b',' {
+                // A comma decimal mark is accepted by newer Pythons only.
+                return TimeParse::Unsupported;
+            }
+            pos += 1;
+            let start = pos;
+            while pos < b.len() && b[pos].is_ascii_digit() {
+                pos += 1;
+            }
+            let digits = pos - start;
+            if digits == 0 {
+                return TimeParse::Invalid;
+            }
+            if digits != 3 && digits != 6 {
+                // Python 3.10 takes exactly three or six digits; newer versions take any count.
+                return TimeParse::Unsupported;
+            }
+            let mut value = 0i64;
+            for i in 0..6 {
+                value *= 10;
+                if i < digits {
+                    value += (b[start + i] - b'0') as i64;
+                }
+            }
+            micros = value;
+        }
         if pos < b.len() {
             match b[pos] {
                 b'Z' => {
                     has_zone = true;
                     pos += 1;
-                    if pos != b.len() {
-                        return TimeParse::Invalid;
-                    }
                 }
                 b'+' | b'-' => {
                     has_zone = true;
                     let sign = if b[pos] == b'-' { -1i64 } else { 1i64 };
                     pos += 1;
                     let rest = &b[pos..];
-                    if rest.is_empty() {
+                    // Only `±HH:MM` is accepted by every Python version; other offset spellings are left to
+                    // Python, which takes some of them depending on its version.
+                    if rest.len() != 5 || rest[2] != b':' {
+                        return if rest.first().is_some_and(|byte| byte.is_ascii_digit()) {
+                            TimeParse::Unsupported
+                        } else {
+                            TimeParse::Invalid
+                        };
+                    }
+                    let (Some(hh), Some(mm)) =
+                        (parse_digits(&rest[0..2]), parse_digits(&rest[3..5]))
+                    else {
+                        return TimeParse::Invalid;
+                    };
+                    if hh > 23 {
                         return TimeParse::Invalid;
                     }
-                    let hh: i64;
-                    let mut mm: i64 = 0;
-                    let mut ss: i64 = 0;
-                    let mut frac_us: i64 = 0;
-                    if rest.contains(&b':') {
-                        let mut parts = rest.split(|&c| c == b':');
-                        let Some(p0) = parts.next() else {
-                            return TimeParse::Invalid;
-                        };
-                        if p0.len() != 2 {
-                            return TimeParse::Invalid;
-                        }
-                        let Some(value) = parse_digits(p0) else {
-                            return TimeParse::Invalid;
-                        };
-                        hh = value;
-                        let Some(p1) = parts.next() else {
-                            return TimeParse::Invalid;
-                        };
-                        if p1.len() != 2 {
-                            return TimeParse::Invalid;
-                        }
-                        let Some(value) = parse_digits(p1) else {
-                            return TimeParse::Invalid;
-                        };
-                        mm = value;
-                        if let Some(p2) = parts.next() {
-                            if p2.len() < 2 {
-                                return TimeParse::Invalid;
-                            }
-                            let Some(value) = parse_digits(&p2[..2]) else {
-                                return TimeParse::Invalid;
-                            };
-                            ss = value;
-                            if p2.len() > 2 {
-                                if p2[2] != b'.' && p2[2] != b',' {
-                                    return TimeParse::Invalid;
-                                }
-                                let digits = &p2[3..];
-                                if digits.is_empty() || !digits.iter().all(|c| c.is_ascii_digit()) {
-                                    return TimeParse::Invalid;
-                                }
-                                let mut value = 0i64;
-                                for i in 0..6 {
-                                    value *= 10;
-                                    if i < digits.len() {
-                                        value += (digits[i] - b'0') as i64;
-                                    }
-                                }
-                                frac_us = value;
-                            }
-                            if parts.next().is_some() {
-                                return TimeParse::Invalid;
-                            }
-                        }
-                    } else {
-                        if !rest.iter().all(|c| c.is_ascii_digit()) {
-                            return TimeParse::Invalid;
-                        }
-                        match rest.len() {
-                            2 => {
-                                let Some(value) = parse_digits(rest) else {
-                                    return TimeParse::Invalid;
-                                };
-                                hh = value;
-                            }
-                            4 => {
-                                let Some(value) = parse_digits(&rest[0..2]) else {
-                                    return TimeParse::Invalid;
-                                };
-                                hh = value;
-                                let Some(value) = parse_digits(&rest[2..4]) else {
-                                    return TimeParse::Invalid;
-                                };
-                                mm = value;
-                            }
-                            6 => {
-                                let Some(value) = parse_digits(&rest[0..2]) else {
-                                    return TimeParse::Invalid;
-                                };
-                                hh = value;
-                                let Some(value) = parse_digits(&rest[2..4]) else {
-                                    return TimeParse::Invalid;
-                                };
-                                mm = value;
-                                let Some(value) = parse_digits(&rest[4..6]) else {
-                                    return TimeParse::Invalid;
-                                };
-                                ss = value;
-                            }
-                            _ => return TimeParse::Invalid,
-                        }
+                    if mm > 59 {
+                        // Python normalizes an out-of-range offset minute; the newest versions reject it.
+                        return TimeParse::Unsupported;
                     }
-                    if hh > 23 || mm > 59 || ss > 59 {
-                        return TimeParse::Invalid;
-                    }
-                    let total = hh * 3600 + mm * 60 + ss;
-                    if total > 86_399 {
-                        return TimeParse::Invalid;
-                    }
-                    offset_us = sign * (total * 1_000_000 + frac_us);
-                    if offset_us.abs() >= 86_400 * 1_000_000 {
-                        return TimeParse::Invalid;
-                    }
+                    offset_us = sign * (hh * 3600 + mm * 60) * 1_000_000;
+                    pos += 5;
                 }
                 _ => return TimeParse::Invalid,
+            }
+            if pos != b.len() {
+                return TimeParse::Invalid;
             }
         }
     }
 
     if require_zone && !has_zone {
-        return TimeParse::Invalid;
-    }
-    if hour == 24 {
-        if minute != 0 || second != 0 || micros != 0 {
-            return TimeParse::Invalid;
-        }
-        days += 1;
-        hour = 0;
-    } else if hour > 23 {
-        return TimeParse::Invalid;
-    }
-    if minute > 59 || second > 59 {
         return TimeParse::Invalid;
     }
     let seconds = days * 86_400 + hour * 3600 + minute * 60 + second;
@@ -2249,14 +2165,16 @@ fn map_count(map: &RawObject, key: &str) -> Result<u64, ()> {
     }
 }
 
-fn extract_model(raw_message: &str) -> String {
-    let unknown = || UNKNOWN_MODEL.to_string();
+/// Return the model a stored message names (the first envelope's `data.model`), `Ok(UNKNOWN_MODEL)` for a shape
+/// that names none, or `Err(())` when serde cannot decode a string Python's `json` would.
+fn extract_model(raw_message: &str) -> Result<String, ()> {
+    let unknown = || Ok(UNKNOWN_MODEL.to_string());
     let token = raw_message.trim();
     if !token.starts_with('[') {
         return unknown();
     }
     let Ok(items) = serde_json::from_str::<Vec<&RawValue>>(token) else {
-        return unknown();
+        return Err(());
     };
     let Some(first) = items.first() else {
         return unknown();
@@ -2266,7 +2184,7 @@ fn extract_model(raw_message: &str) -> String {
         return unknown();
     }
     let Ok(envelope) = serde_json::from_str::<RawObject>(first_token) else {
-        return unknown();
+        return Err(());
     };
     let Some(data_raw) = envelope.get("data") else {
         return unknown();
@@ -2276,7 +2194,7 @@ fn extract_model(raw_message: &str) -> String {
         return unknown();
     }
     let Ok(data) = serde_json::from_str::<RawObject>(data_token) else {
-        return unknown();
+        return Err(());
     };
     let Some(model_raw) = data.get("model") else {
         return unknown();
@@ -2286,8 +2204,9 @@ fn extract_model(raw_message: &str) -> String {
         return unknown();
     }
     match serde_json::from_str::<String>(model_token) {
-        Ok(name) if !name.is_empty() => name,
-        _ => unknown(),
+        Ok(name) if !name.is_empty() => Ok(name),
+        Ok(_) => unknown(),
+        Err(_) => Err(()),
     }
 }
 
@@ -2303,17 +2222,15 @@ fn ledger_row(line: &[u8]) -> Result<Option<LedgerRow>, ()> {
     let Ok(text) = std::str::from_utf8(line) else {
         return Err(());
     };
-    let record: RawObject = match serde_json::from_str(text) {
-        Ok(record) => record,
-        Err(_) => {
-            // Python's json.loads accepts NaN/Infinity; let it decide if they are present.
-            if line.windows(3).any(|window| window == b"NaN")
-                || memmem::find(line, b"Infinity").is_some()
-            {
-                return Err(());
-            }
-            return Ok(None);
-        }
+    // A line that is not a JSON object — a fragment an offset cut, a scalar, blank, or a BOM prefix — records
+    // nothing to Python either, so it is skipped without the whole scan falling back.
+    if !text.trim_start().starts_with('{') {
+        return Ok(None);
+    }
+    // Python's `json` takes a wider language than serde_json (lone surrogate escapes, NaN and Infinity), so a
+    // document serde cannot read is handed back to Python instead of being dropped as a non-record.
+    let Ok(record) = serde_json::from_str::<RawObject>(text) else {
+        return Err(());
     };
     let Some(kind_raw) = record.get("kind") else {
         return Ok(None);
@@ -2332,11 +2249,15 @@ fn ledger_row(line: &[u8]) -> Result<Option<LedgerRow>, ()> {
         Ok(value) => value,
         Err(_) => return Ok(None),
     };
-    let timestamp = match parse_iso_us(&created_at, false) {
-        TimeParse::Ok(us) => us / 1_000_000,
+    let timestamp_us = match parse_iso_us(&created_at, false) {
+        TimeParse::Ok(us) => us,
         TimeParse::Invalid => return Ok(None),
         TimeParse::Unsupported => return Err(()),
     };
+    if !(-SAFE_TIMESTAMP_US..SAFE_TIMESTAMP_US).contains(&timestamp_us) {
+        return Err(());
+    }
+    let timestamp = timestamp_us / 1_000_000;
     let Some(usage_raw) = record.get("usage") else {
         return Ok(None);
     };
@@ -2345,7 +2266,7 @@ fn ledger_row(line: &[u8]) -> Result<Option<LedgerRow>, ()> {
         return Ok(None);
     }
     let Some(usage) = raw_map(usage_token) else {
-        return Ok(None);
+        return Err(());
     };
     let request_id = python_str_of_raw(record.get("request_id").map(|raw| raw.get()))?;
     let input_tokens = map_count(&usage, "input_tokens")?;
@@ -2368,16 +2289,17 @@ fn ledger_row(line: &[u8]) -> Result<Option<LedgerRow>, ()> {
     if let Some(timing_raw) = record.get("timing") {
         let timing_token = timing_raw.get().trim();
         if timing_token.starts_with('{') {
-            if let Some(timing) = raw_map(timing_token) {
-                duration_ns = map_count(&timing, "duration_ns")?;
-                reasoning_duration_ns = map_count(&timing, "reasoning_duration_ns")?;
-            }
+            let Some(timing) = raw_map(timing_token) else {
+                return Err(());
+            };
+            duration_ns = map_count(&timing, "duration_ns")?;
+            reasoning_duration_ns = map_count(&timing, "reasoning_duration_ns")?;
         }
     }
-    let model = record
-        .get("message")
-        .map(|raw| extract_model(raw.get()))
-        .unwrap_or_else(|| UNKNOWN_MODEL.to_string());
+    let model = match record.get("message") {
+        Some(raw) => extract_model(raw.get())?,
+        None => UNKNOWN_MODEL.to_string(),
+    };
     Ok(Some(LedgerRow {
         request_id,
         created_at,
@@ -2618,8 +2540,16 @@ mod tests {
             TimeParse::Ok(1_767_225_600_000_000 - 2 * 3_600 * 1_000_000)
         );
         assert_eq!(
-            parse_iso_us("2026-01-01T00:00:00.1234567Z", false),
+            parse_iso_us("2026-01-01T00:00:00.123456Z", false),
             TimeParse::Ok(1_767_225_600_123_456)
+        );
+        assert_eq!(
+            parse_iso_us("2026-01-01T00:00:00.123Z", false),
+            TimeParse::Ok(1_767_225_600_123_000)
+        );
+        assert_eq!(
+            parse_iso_us("2026-01-01 00:00:00+05:30", false),
+            TimeParse::Ok(1_767_225_600_000_000 - (5 * 3600 + 30 * 60) * 1_000_000)
         );
         assert_eq!(
             parse_iso_us("2026-01-01T00:00:00", false),
@@ -2644,6 +2574,124 @@ mod tests {
         assert_eq!(parse_iso_us("20260101", false), TimeParse::Unsupported);
         assert_eq!(parse_iso_us("2026-W01-1", false), TimeParse::Unsupported);
         assert_eq!(parse_iso_us("not-a-time", false), TimeParse::Invalid);
+        // Forms Python's parsers disagree on across versions are left to Python.
+        for unsupported in [
+            "2026-01-01T00:00:00.1Z",
+            "2026-01-01T00:00:00.12Z",
+            "2026-01-01T00:00:00.1234Z",
+            "2026-01-01T00:00:00.1234567Z",
+            "2026-01-01T00:00:00,123Z",
+            "2026-01-01X00:00:00Z",
+            "2026-01-01T00:00Z",
+            "2026-01-01T00Z",
+            "2026-01-01T24:00:00Z",
+            "2026-01-01T00:00:00+05",
+            "2026-01-01T00:00:00+0530",
+            "2026-01-01T00:00:00+05:30:00",
+            "2026-01-01T00:00:00+05:30:00.5",
+            "2026-01-01T00:00:00+05:60",
+            "2026-01-01T00:00:00+05:3",
+            "2026-01-01T00:00:00+5:30",
+        ] {
+            assert_eq!(
+                parse_iso_us(unsupported, false),
+                TimeParse::Unsupported,
+                "{unsupported}"
+            );
+        }
+        // Forms both Python parsers reject stay rejected.
+        for invalid in [
+            "2026-01-01T00:00:00z",
+            "2026-01-01T00:00:00+24:00",
+            "2026-01-01T00:00:60Z",
+            "2026-01-01T00:60:00Z",
+            "2026-01-01T25:00:00Z",
+            "2026-01-01T00:00:00.Z",
+            "2026-01-01T00:00:00Z ",
+        ] {
+            assert_eq!(
+                parse_iso_us(invalid, false),
+                TimeParse::Invalid,
+                "{invalid}"
+            );
+        }
+        // A date alone is a midnight UTC timestamp for the ledger, and needs a zone on a record.
+        assert_eq!(
+            parse_iso_us("2026-01-01", false),
+            TimeParse::Ok(1_767_225_600_000_000)
+        );
+        assert_eq!(parse_iso_us("2026-01-01", true), TimeParse::Invalid);
+    }
+
+    #[test]
+    fn numbers_are_not_json_objects() {
+        // Without `arbitrary_precision`, a float never reaches a visitor as a map.
+        assert!(!serde_json::from_str::<Truthy>("0.0").unwrap().0);
+        assert!(!serde_json::from_str::<Truthy>("-0.0").unwrap().0);
+        assert!(!serde_json::from_str::<Truthy>("0").unwrap().0);
+        assert!(!serde_json::from_str::<Truthy>("-0").unwrap().0);
+        assert!(serde_json::from_str::<Truthy>("1.5").unwrap().0);
+        assert!(
+            serde_json::from_str::<Truthy>("123456789012345678901234567890")
+                .unwrap()
+                .0
+        );
+        assert!(!serde_json::from_str::<Truthy>("{}").unwrap().0);
+        assert!(serde_json::from_str::<Truthy>("{\"a\":1}").unwrap().0);
+        for not_an_object in [
+            "1.5",
+            "123456789012345678901234567890",
+            "null",
+            "\"x\"",
+            "[1]",
+        ] {
+            assert!(
+                serde_json::from_str::<ObjectIgnored>(not_an_object).is_err(),
+                "{not_an_object}"
+            );
+            assert!(
+                serde_json::from_str::<TagsStub>(not_an_object).is_err(),
+                "{not_an_object}"
+            );
+        }
+    }
+
+    #[test]
+    fn model_name_decode_failures_are_unmodelled() {
+        assert_eq!(extract_model("[]"), Ok("unknown".to_string()));
+        assert_eq!(
+            extract_model("[{\"data\":{\"model\":\"m\"}}]"),
+            Ok("m".to_string())
+        );
+        assert_eq!(
+            extract_model("[{\"data\":{\"model\":\"\"}}]"),
+            Ok("unknown".to_string())
+        );
+        assert_eq!(extract_model("5"), Ok("unknown".to_string()));
+        assert!(extract_model("[{\"data\":{\"model\":\"\\ud800\"}}]").is_err());
+        assert!(extract_model("[{\"\\ud800\":1,\"data\":{\"model\":\"m\"}}]").is_err());
+    }
+
+    #[test]
+    fn ledger_rows_hand_unmodelled_documents_back() {
+        let row = br#"{"kind":"message","request_id":"r","created_at":"2026-01-01T00:00:00Z","usage":{"input_tokens":2}}"#;
+        assert!(matches!(ledger_row(row), Ok(Some(_))));
+        // A mid-line fragment (an offset that cut a record) records nothing to Python either.
+        assert!(matches!(
+            ledger_row(br#""usage": {"input_tokens":2}}"#),
+            Ok(None)
+        ));
+        assert!(ledger_row(br#"{broken "usage": {"input_tokens":2}}"#).is_err());
+        for unmodelled in [
+            br#"{"kind":"message","request_id":"r","created_at":"2026-01-01T00:00:00Z","usage":{"input_tokens":2},"\ud800":1}"#.as_slice(),
+            br#"{"kind":"message","request_id":"r","created_at":"2026-01-01T00:00:00Z","usage":{"input_tokens":2,"\ud800":1}}"#,
+            br#"{"kind":"message","request_id":"r","created_at":"2026-01-01T00:00:00Z","usage":{"input_tokens":2},"message":[{"data":{"model":"\ud800"}}]}"#,
+            br#"{"kind":"message","request_id":"r","created_at":"2026-01-01T00:00:00Z","usage":{"input_tokens":2},"extra":NaN}"#,
+            br#"{"kind":"message","request_id":"r","created_at":"9999-12-31T23:59:59.999999Z","usage":{"input_tokens":2}}"#,
+            br#"{"kind":"message","request_id":"r","created_at":"2026-01-01T00:00:00-0530","usage":{"input_tokens":2}}"#,
+        ] {
+            assert!(ledger_row(unmodelled).is_err());
+        }
     }
 
     #[test]

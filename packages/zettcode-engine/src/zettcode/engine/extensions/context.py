@@ -415,8 +415,8 @@ def measure(
     )
 
 
-#: A stored report's cache key: file stamp, counter label, window, reported total and tool ids.
-StoredKey: TypeAlias = tuple[object, str, int, int | None, tuple[int, ...]]
+#: A stored report's cache key: file stamp, counter label, window, reported total, tool ids and system prompt.
+StoredKey: TypeAlias = tuple[object, str, int, int | None, tuple[int, ...], str]
 
 
 def _stored_key(
@@ -426,9 +426,15 @@ def _stored_key(
     window: int,
     tokenizer: Tokenizer,
     reported: int | None,
+    prompt: str,
 ) -> StoredKey:
-    """Return what one stored request report depends on besides its messages."""
-    return (stamp, tokenizer.label, window, reported, tuple(id(tool) for tool in tools))
+    """Return what one stored request report depends on besides its file.
+
+    The prompt stands for everything the report builds itself rather than reads from the file: the
+    model's template and name, the role, the workspace and the day the prompt is rendered for. Two
+    models with the same window would otherwise share a report measured with the other's prompt.
+    """
+    return (stamp, tokenizer.label, window, reported, tuple(id(tool) for tool in tools), prompt)
 
 
 class ContextExtension(AgentExtension):
@@ -594,8 +600,9 @@ class ContextExtension(AgentExtension):
         window: int,
         tokenizer: Tokenizer,
         reported: int | None,
+        prompt: str,
     ) -> ContextReport | None:
-        """Return a stored report measured from the same file and counter, if one is cached.
+        """Return a stored report measured from the same file, prompt and counter, if one is cached.
 
         The caller asks this before parsing the stored lines: a hit costs no pydantic
         validation and no token counting.
@@ -603,7 +610,9 @@ class ContextExtension(AgentExtension):
         cached = self._stored.get(session_id)
         if cached is None:
             return None
-        key = _stored_key(stamp=stamp, tools=tools, window=window, tokenizer=tokenizer, reported=reported)
+        key = _stored_key(
+            stamp=stamp, tools=tools, window=window, tokenizer=tokenizer, reported=reported, prompt=prompt
+        )
         return cached[3] if cached[0] == key else None
 
     def stored_report(
@@ -616,8 +625,9 @@ class ContextExtension(AgentExtension):
         window: int,
         tokenizer: Tokenizer,
         reported: int | None,
+        prompt: str,
     ) -> ContextReport:
-        """Measure a request rebuilt from a session file and cache it by stamp and tools.
+        """Measure a request rebuilt from a session file and cache it by stamp, prompt and tools.
 
         Args:
             session_id: Session the request belongs to.
@@ -627,8 +637,11 @@ class ContextExtension(AgentExtension):
             window: Tokens the model can carry.
             tokenizer: Counter that measures the shares.
             reported: Tokens the provider counted for this request, if it did.
+            prompt: The system prompt text the request begins with.
         """
-        key = _stored_key(stamp=stamp, tools=tools, window=window, tokenizer=tokenizer, reported=reported)
+        key = _stored_key(
+            stamp=stamp, tools=tools, window=window, tokenizer=tokenizer, reported=reported, prompt=prompt
+        )
         cached = self._stored.get(session_id)
         if cached is not None and cached[0] == key:
             return cached[3]

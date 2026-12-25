@@ -376,6 +376,65 @@ async def test_stored_context_report_returns_none_when_file_changes_while_readin
     assert await agent.stored_context_report("s1") is None
 
 
+async def test_stored_context_report_cache_hit_restats_the_file(tmp_path, monkeypatch):
+    """A cached report is returned only while the file still has the stamp it was measured at."""
+    runtime, agent, _encoder = make_runtime(tmp_path)
+    path = stored_session(runtime, tmp_path)
+    await runtime.tokenizer.prepare()
+    first = await agent.stored_context_report("s1")
+    assert first is not None
+
+    real = context_module.load_session_context
+    calls = {"count": 0}
+
+    def touched(target):
+        loaded = real(target)
+        if calls["count"] == 0:
+            stat = path.stat()
+            os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns + 1_000_000_000))
+        calls["count"] += 1
+        return loaded
+
+    monkeypatch.setattr(context_module, "load_session_context", touched)
+    # The stamp read before the load is the cached one, so the lookup hits; the restat that follows
+    # notices the file moved and refuses the stale report instead of returning it.
+    assert await agent.stored_context_report("s1") is None
+    assert calls["count"] == 1
+
+
+async def test_stored_context_report_cache_invalidates_when_the_model_prompt_changes(tmp_path):
+    """Models sharing a window must not share a cached report: the prompt names the model."""
+    workspace = tmp_path / "ws"
+    workspace.mkdir()
+    model_a = ModelConfig(
+        model="model-a", token="t", context_window=1000, system_prompt="Prompt A {model} " + "a" * 400
+    )
+    model_b = ModelConfig(model="model-b", token="t", context_window=1000, system_prompt="Prompt B {model}")
+    models = (model_a, model_b)
+    config = ZettCodeConfig(workspace=workspace, store=tmp_path / "store", models=models, harness_dir=tmp_path / "h")
+    persistence = SessionStore(tmp_path / "store", workspace)
+    encoder = _Encoder()
+    tokenizer = Tokenizer(encoding="cl100k_base", loader=lambda _name: encoder.encode)
+    runtime = _Runtime(config=config, persistence=persistence, active_model=model_a, tokenizer=tokenizer, models=models)
+    agent = _Agent(runtime)
+    stored_session(runtime, tmp_path, with_metadata_model="model-a")
+    await tokenizer.prepare()
+
+    first = await agent.stored_context_report("s1")
+    assert first is not None
+    assert first == expected_report(agent, runtime, "s1", model=model_a, tokenizer=tokenizer)
+
+    # A /model switch rewrites the metadata only; the conversation file keeps its stamp.
+    metadata = SessionMetadata(session_id="s1", created_at=now(), updated_at=now(), model="model-b")
+    assert write_session_metadata(persistence.session_dir("s1") / SESSION_METADATA_FILE, metadata)
+
+    second = await agent.stored_context_report("s1")
+    assert second is not None and second is not first
+    assert second.window == model_b.context_window
+    assert second == expected_report(agent, runtime, "s1", model=model_b, tokenizer=tokenizer)
+    assert second.measured != first.measured, "the shorter prompt is counted again, not reused"
+
+
 async def test_stored_context_report_returns_none_for_missing_extension_or_odd_lines(tmp_path, monkeypatch):
     runtime, agent, _encoder = make_runtime(tmp_path)
     stored_session(runtime, tmp_path)
@@ -457,6 +516,7 @@ async def test_stored_report_cache_key_and_live_count_cleanup():
     messages = (UserMessage(content="hello"),)
     tools = (TOOL,)
     stamp = (10, 20)
+    prompt = "system prompt"
 
     # Seed an obsolete id in the shared count cache: a stored report must clean it.
     extension._counts["s1"] = SessionCounts(measured_by=tokenizer.label)
@@ -464,11 +524,20 @@ async def test_stored_report_cache_key_and_live_count_cleanup():
     extension._counts["s1"].counts[id(dead)] = Counted(dead, 9)
 
     report = extension.stored_report(
-        "s1", stamp=stamp, messages=messages, tools=tools, window=100, tokenizer=tokenizer, reported=None
+        "s1",
+        stamp=stamp,
+        messages=messages,
+        tools=tools,
+        window=100,
+        tokenizer=tokenizer,
+        reported=None,
+        prompt=prompt,
     )
     assert id(dead) not in extension._counts["s1"].counts
     assert (
-        extension.cached_stored_report("s1", stamp=stamp, tools=tools, window=100, tokenizer=tokenizer, reported=None)
+        extension.cached_stored_report(
+            "s1", stamp=stamp, tools=tools, window=100, tokenizer=tokenizer, reported=None, prompt=prompt
+        )
         is report
     )
     counted_first = len(encoder.texts)
@@ -477,7 +546,14 @@ async def test_stored_report_cache_key_and_live_count_cleanup():
     # A hit doesn't recount and its stored messages/tools stay referenced.
     encoder.texts.clear()
     again = extension.stored_report(
-        "s1", stamp=stamp, messages=messages, tools=tools, window=100, tokenizer=tokenizer, reported=None
+        "s1",
+        stamp=stamp,
+        messages=messages,
+        tools=tools,
+        window=100,
+        tokenizer=tokenizer,
+        reported=None,
+        prompt=prompt,
     )
     assert again is report and encoder.texts == []
     _key, kept_messages, kept_tools, _stored_report = extension._stored["s1"]
@@ -486,7 +562,7 @@ async def test_stored_report_cache_key_and_live_count_cleanup():
     # Every component of the key changes the lookup.
     assert (
         extension.cached_stored_report(
-            "s1", stamp=(10, 21), tools=tools, window=100, tokenizer=tokenizer, reported=None
+            "s1", stamp=(10, 21), tools=tools, window=100, tokenizer=tokenizer, reported=None, prompt=prompt
         )
         is None
     )
@@ -498,27 +574,38 @@ async def test_stored_report_cache_key_and_live_count_cleanup():
             window=100,
             tokenizer=tokenizer,
             reported=None,
+            prompt=prompt,
         )
         is None
     )
     assert (
-        extension.cached_stored_report("s1", stamp=stamp, tools=tools, window=101, tokenizer=tokenizer, reported=None)
+        extension.cached_stored_report(
+            "s1", stamp=stamp, tools=tools, window=101, tokenizer=tokenizer, reported=None, prompt=prompt
+        )
         is None
     )
     assert (
-        extension.cached_stored_report("s1", stamp=stamp, tools=tools, window=100, tokenizer=tokenizer, reported=5)
+        extension.cached_stored_report(
+            "s1", stamp=stamp, tools=tools, window=100, tokenizer=tokenizer, reported=5, prompt=prompt
+        )
+        is None
+    )
+    assert (
+        extension.cached_stored_report(
+            "s1", stamp=stamp, tools=tools, window=100, tokenizer=tokenizer, reported=None, prompt="other prompt"
+        )
         is None
     )
     other_tokenizer = Tokenizer(encoding="o200k_base", loader=lambda _name: encoder.encode)
     assert (
         extension.cached_stored_report(
-            "s1", stamp=stamp, tools=tools, window=100, tokenizer=other_tokenizer, reported=None
+            "s1", stamp=stamp, tools=tools, window=100, tokenizer=other_tokenizer, reported=None, prompt=prompt
         )
         is None
     )
     assert (
         extension.cached_stored_report(
-            "missing", stamp=stamp, tools=tools, window=100, tokenizer=tokenizer, reported=None
+            "missing", stamp=stamp, tools=tools, window=100, tokenizer=tokenizer, reported=None, prompt=prompt
         )
         is None
     )
@@ -526,7 +613,14 @@ async def test_stored_report_cache_key_and_live_count_cleanup():
     # A different window recomputes the report from cached per-item counts (no encoder calls).
     encoder.texts.clear()
     wider = extension.stored_report(
-        "s1", stamp=stamp, messages=messages, tools=tools, window=101, tokenizer=tokenizer, reported=None
+        "s1",
+        stamp=stamp,
+        messages=messages,
+        tools=tools,
+        window=101,
+        tokenizer=tokenizer,
+        reported=None,
+        prompt=prompt,
     )
     assert wider is not report and wider.window == 101 and encoder.texts == []
 
@@ -535,7 +629,14 @@ async def test_stored_report_cache_key_and_live_count_cleanup():
     new_tokenizer = Tokenizer(encoding="o200k_base", loader=lambda _name: other_encoder.encode)
     await new_tokenizer.prepare()
     recounted = extension.stored_report(
-        "s1", stamp=stamp, messages=messages, tools=tools, window=101, tokenizer=new_tokenizer, reported=None
+        "s1",
+        stamp=stamp,
+        messages=messages,
+        tools=tools,
+        window=101,
+        tokenizer=new_tokenizer,
+        reported=None,
+        prompt=prompt,
     )
     assert recounted.measured_by == new_tokenizer.label
     assert len(other_encoder.texts) == len(messages) + len(tools)
