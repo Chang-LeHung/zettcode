@@ -347,6 +347,37 @@ def test_shell_rows_rebuilds_the_status_shortcut_when_the_modifier_changes(monke
     assert "Option+↑/↓ jump to message" in option.text()
 
 
+def test_shell_rows_rebuilds_when_a_label_constant_changes(monkeypatch):
+    from zettcode.presenters import labels
+    from zettcode.presenters.rows import ShellRows
+
+    rows = ShellRows()
+    base = _shell_context()
+    context = replace(
+        base,
+        session=replace(base.session, name="a session title long enough to be cut at four columns"),
+    )
+    left = rows.render_header_left(context)
+    monkeypatch.setattr(labels, "TITLE_COLUMNS", 4)
+    cut = rows.render_header_left(context)
+    assert cut is not left and "\u2026" in cut.text()
+    monkeypatch.setattr(labels, "ELLIPSIS", "...")
+    narrow = rows.render_header_left(context)
+    assert narrow is not cut
+    monkeypatch.setattr(labels, "compact_path", lambda path, **_kwargs: "patched-workspace")
+    patched = rows.render_header_left(context)
+    assert patched is not narrow and "patched-workspace" in patched.text()
+
+    empty_model = replace(base, model=replace(base.model, name="", effort=""))
+    right = rows.render_header_right(empty_model)
+    monkeypatch.setattr(labels, "NO_MODEL", "nothing configured")
+    newer = rows.render_header_right(empty_model)
+    assert newer is not right and "nothing configured" in newer.text()
+    sentinel = labels.Row(lead=" ")
+    monkeypatch.setattr(labels, "header_right", lambda model, effort: sentinel)
+    assert rows.render_header_right(empty_model) is sentinel
+
+
 def test_output_lines_keeps_the_preview_and_expanded_row_limits():
     from zettcode.plugin_api.entries import EntryStatus, ToolEntry
     from zettcode.presenters.presenters import ToolPresenter
