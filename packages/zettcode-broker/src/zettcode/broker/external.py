@@ -54,6 +54,8 @@ def _escaped_weight(char: str) -> int:
     code = ord(char)
     if 0x20 <= code <= 0x7E:
         return 2 if char in '"\\' else 1
+    if char in "\b\f\n\r\t":
+        return 2
     return 6 if code <= 0xFFFF else 12
 
 
