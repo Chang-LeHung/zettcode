@@ -7,6 +7,7 @@
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs::File;
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, UNIX_EPOCH};
@@ -16,7 +17,8 @@ use memmap2::MmapOptions;
 use pyo3::prelude::*;
 use pyo3::types::{PyBytes, PyDict, PyList};
 use rayon::prelude::*;
-use serde::de::{Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
+use serde::de::value::{MapAccessDeserializer, StringDeserializer};
+use serde::de::{DeserializeSeed, Deserializer, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -26,8 +28,9 @@ const MAX_CACHE_ENTRIES: usize = 8;
 const WINDOW_CHUNK: usize = 1024;
 const MESSAGE_MARKS: [&[u8]; 2] = [b"\"kind\": \"message\"", b"\"kind\":\"message\""];
 const UNKNOWN_MODEL: &str = "unknown";
-/// Microseconds either side of the epoch within which `f64` carries every microsecond without rounding across a
-/// second boundary (`2^34` seconds): `int(total_us / 1e6)` is integer division there and nowhere beyond it.
+/// Microseconds either side of the epoch up to which `f64` carries every microsecond without rounding across a
+/// second boundary (`2^34` seconds, whose endpoints are exact whole seconds): `int(total_us / 1e6)` is integer
+/// division there and nowhere beyond it.
 const SAFE_TIMESTAMP_US: i64 = 17_179_869_184 * 1_000_000;
 
 // -------------------------------------------------------------------------------------------------
@@ -91,48 +94,52 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 /// Parse a Python `fromisoformat`-style timestamp.
 ///
 /// Only the canonical extended form the store writes — `YYYY-MM-DD[(T| )HH:MM:SS[.fff|.ffffff][Z|±HH:MM]]` — is
-/// accepted as [`TimeParse::Ok`]. Every other spelling the two Python parsers involved might take (basic and week
-/// dates, another separator, hour 24, other fractional lengths, comma decimals, another time zone offset) is
-/// [`TimeParse::Unsupported`], so the caller asks Python and that version decides: `datetime.fromisoformat` and
-/// pydantic's datetime validator both disagree with each other and across the Python versions this program runs on.
-/// Forms both reject are [`TimeParse::Invalid`].
+/// accepted as [`TimeParse::Ok`]. Every other spelling either Python parser might take — compact, basic and week
+/// dates, short forms, another separator, hour 24, day 00 normalized through 24:00, other fractional lengths, comma
+/// decimals, zero-digit fractions, whitespace before the zone, another time zone offset — is [`TimeParse::Unsupported`],
+/// so the caller asks Python and that version decides: `datetime.fromisoformat` and pydantic's datetime validator
+/// disagree with each other and across the Python versions this program runs on. Only a value that does not start
+/// with a four-digit year — which no supported version accepts — is [`TimeParse::Invalid`], so the ledger scan can
+/// skip such a row without handing the file to Python.
 fn parse_iso_us(text: &str, require_zone: bool) -> TimeParse {
     let b = text.as_bytes();
+    if b.len() < 4 || !b[0..4].iter().all(|c| c.is_ascii_digit()) {
+        return TimeParse::Invalid;
+    }
     if b.len() >= 8 && b[0..8].iter().all(|c| c.is_ascii_digit()) {
         // Compact `YYYYMMDD` (and compact forms with time) — newer Pythons accept them.
         return TimeParse::Unsupported;
     }
     if b.len() < 10 {
-        return TimeParse::Invalid;
-    }
-    if !b[0..4].iter().all(|c| c.is_ascii_digit()) {
-        return TimeParse::Invalid;
+        // Short forms such as `YYYY-Www` and `YYYYWwwD` — newer Pythons accept them.
+        return TimeParse::Unsupported;
     }
     if b[4] != b'-' {
         // Anything else after a four-digit year is a compact or otherwise exotic date form.
         return TimeParse::Unsupported;
     }
     if b[5] == b'W' || b[5] == b'w' {
-        // ISO week dates (`YYYY-Www-D`) — newer Pythons accept them.
+        // ISO week dates (`YYYY-Www` and `YYYY-Www-D`) — newer Pythons accept them.
         return TimeParse::Unsupported;
     }
     if b[7] != b'-' {
-        return TimeParse::Invalid;
+        return TimeParse::Unsupported;
     }
     let Some(year) = parse_digits(&b[0..4]) else {
-        return TimeParse::Invalid;
+        return TimeParse::Unsupported;
     };
     let Some(month) = parse_digits(&b[5..7]) else {
-        return TimeParse::Invalid;
+        return TimeParse::Unsupported;
     };
     let Some(day) = parse_digits(&b[8..10]) else {
-        return TimeParse::Invalid;
+        return TimeParse::Unsupported;
     };
     if !(1..=9999).contains(&year) || !(1..=12).contains(&month) {
-        return TimeParse::Invalid;
+        // Newer Pythons normalize some out-of-range dates instead of rejecting them, so Python decides.
+        return TimeParse::Unsupported;
     }
     if day < 1 || day > days_in_month(year, month) {
-        return TimeParse::Invalid;
+        return TimeParse::Unsupported;
     }
     let days = days_from_civil(year, month, day);
     let mut hour: i64 = 0;
@@ -157,15 +164,15 @@ fn parse_iso_us(text: &str, require_zone: bool) -> TimeParse {
             return TimeParse::Unsupported;
         }
         let Some(value) = parse_digits(&b[pos..pos + 2]) else {
-            return TimeParse::Invalid;
+            return TimeParse::Unsupported;
         };
         hour = value;
         let Some(value) = parse_digits(&b[pos + 3..pos + 5]) else {
-            return TimeParse::Invalid;
+            return TimeParse::Unsupported;
         };
         minute = value;
         let Some(value) = parse_digits(&b[pos + 6..pos + 8]) else {
-            return TimeParse::Invalid;
+            return TimeParse::Unsupported;
         };
         second = value;
         if hour == 24 {
@@ -173,7 +180,7 @@ fn parse_iso_us(text: &str, require_zone: bool) -> TimeParse {
             return TimeParse::Unsupported;
         }
         if hour > 23 || minute > 59 || second > 59 {
-            return TimeParse::Invalid;
+            return TimeParse::Unsupported;
         }
         pos += 8;
         if pos < b.len() && (b[pos] == b'.' || b[pos] == b',') {
@@ -187,11 +194,9 @@ fn parse_iso_us(text: &str, require_zone: bool) -> TimeParse {
                 pos += 1;
             }
             let digits = pos - start;
-            if digits == 0 {
-                return TimeParse::Invalid;
-            }
             if digits != 3 && digits != 6 {
-                // Python 3.10 takes exactly three or six digits; newer versions take any count.
+                // Python 3.10 takes exactly three or six digits; newer versions take any count, and a
+                // zero-digit fraction before a zone is still accepted by several of them.
                 return TimeParse::Unsupported;
             }
             let mut value = 0i64;
@@ -217,19 +222,15 @@ fn parse_iso_us(text: &str, require_zone: bool) -> TimeParse {
                     // Only `±HH:MM` is accepted by every Python version; other offset spellings are left to
                     // Python, which takes some of them depending on its version.
                     if rest.len() != 5 || rest[2] != b':' {
-                        return if rest.first().is_some_and(|byte| byte.is_ascii_digit()) {
-                            TimeParse::Unsupported
-                        } else {
-                            TimeParse::Invalid
-                        };
+                        return TimeParse::Unsupported;
                     }
                     let (Some(hh), Some(mm)) =
                         (parse_digits(&rest[0..2]), parse_digits(&rest[3..5]))
                     else {
-                        return TimeParse::Invalid;
+                        return TimeParse::Unsupported;
                     };
                     if hh > 23 {
-                        return TimeParse::Invalid;
+                        return TimeParse::Unsupported;
                     }
                     if mm > 59 {
                         // Python normalizes an out-of-range offset minute; the newest versions reject it.
@@ -238,16 +239,16 @@ fn parse_iso_us(text: &str, require_zone: bool) -> TimeParse {
                     offset_us = sign * (hh * 3600 + mm * 60) * 1_000_000;
                     pos += 5;
                 }
-                _ => return TimeParse::Invalid,
+                _ => return TimeParse::Unsupported,
             }
             if pos != b.len() {
-                return TimeParse::Invalid;
+                return TimeParse::Unsupported;
             }
         }
     }
 
     if require_zone && !has_zone {
-        return TimeParse::Invalid;
+        return TimeParse::Unsupported;
     }
     let seconds = days * 86_400 + hour * 3600 + minute * 60 + second;
     let local_us = seconds * 1_000_000 + micros;
@@ -275,6 +276,79 @@ impl<'de> Deserialize<'de> for DateTimeUs {
     }
 }
 
+/// Walk a JSON value that is skipped, refusing a lone `{"__kcs_bytes__": ...}` marker anywhere inside it.
+///
+/// Python's stored-envelope decoder turns every such marker into bytes, and raises when it cannot decode it,
+/// before pydantic sees the envelope — even under a field the model ignores. Skipping the value without this
+/// check would let the native parse accept a record the full read rejects, so such a value is left to Python.
+struct CheckedIgnored;
+
+fn drain_checked_map<'de, A: MapAccess<'de>>(mut map: A) -> Result<(), A::Error> {
+    let mut entries = 0usize;
+    let mut only_marker = true;
+    while let Some(key) = map.next_key::<String>()? {
+        entries += 1;
+        if key != "__kcs_bytes__" {
+            only_marker = false;
+        }
+        let _: CheckedIgnored = map.next_value()?;
+    }
+    // Python's dict keeps the last value for a repeated key, so repeated `__kcs_bytes__` keys still make
+    // the single-key marker object it decodes to bytes.
+    if entries > 0 && only_marker {
+        return Err(serde::de::Error::custom("bytes marker object"));
+    }
+    Ok(())
+}
+
+impl<'de> Deserialize<'de> for CheckedIgnored {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct CheckedVisitor;
+        impl<'de> Visitor<'de> for CheckedVisitor {
+            type Value = CheckedIgnored;
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("any JSON value")
+            }
+            fn visit_bool<E>(self, _value: bool) -> Result<CheckedIgnored, E> {
+                Ok(CheckedIgnored)
+            }
+            fn visit_i64<E>(self, _value: i64) -> Result<CheckedIgnored, E> {
+                Ok(CheckedIgnored)
+            }
+            fn visit_u64<E>(self, _value: u64) -> Result<CheckedIgnored, E> {
+                Ok(CheckedIgnored)
+            }
+            fn visit_f64<E>(self, _value: f64) -> Result<CheckedIgnored, E> {
+                Ok(CheckedIgnored)
+            }
+            fn visit_str<E>(self, _value: &str) -> Result<CheckedIgnored, E> {
+                Ok(CheckedIgnored)
+            }
+            fn visit_borrowed_str<E>(self, _value: &str) -> Result<CheckedIgnored, E> {
+                Ok(CheckedIgnored)
+            }
+            fn visit_string<E>(self, _value: String) -> Result<CheckedIgnored, E> {
+                Ok(CheckedIgnored)
+            }
+            fn visit_unit<E>(self) -> Result<CheckedIgnored, E> {
+                Ok(CheckedIgnored)
+            }
+            fn visit_none<E>(self) -> Result<CheckedIgnored, E> {
+                Ok(CheckedIgnored)
+            }
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<CheckedIgnored, A::Error> {
+                while seq.next_element::<CheckedIgnored>()?.is_some() {}
+                Ok(CheckedIgnored)
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<CheckedIgnored, A::Error> {
+                drain_checked_map(map)?;
+                Ok(CheckedIgnored)
+            }
+        }
+        deserializer.deserialize_any(CheckedVisitor)
+    }
+}
+
 /// Validate a JSON object, skipping everything inside without allocating.
 #[derive(Default)]
 struct ObjectIgnored;
@@ -288,12 +362,143 @@ impl<'de> Deserialize<'de> for ObjectIgnored {
                 formatter.write_str("a JSON object")
             }
             fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<Self::Value, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+                while map.next_entry::<String, CheckedIgnored>()?.is_some() {}
                 Ok(ObjectIgnored)
             }
         }
         deserializer.deserialize_any(ObjectVisitor)
     }
+}
+
+/// A JSON object deserialized as `T`.
+///
+/// Serde's derive also reads a struct from a JSON array positionally, while pydantic and the stored record
+/// models only ever accept an object; this wrapper asks for a map, so an array is refused instead of becoming
+/// a half-filled record.
+struct Object<T>(T);
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for Object<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ObjectVisitor<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for ObjectVisitor<T> {
+            type Value = Object<T>;
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Object<T>, A::Error> {
+                T::deserialize(MapAccessDeserializer::new(map)).map(Object)
+            }
+        }
+        deserializer.deserialize_map(ObjectVisitor(PhantomData))
+    }
+}
+
+fn option_object_field<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<Option<T>, D::Error> {
+    struct OptionVisitor<T>(PhantomData<T>);
+    impl<'de, T: Deserialize<'de>> Visitor<'de> for OptionVisitor<T> {
+        type Value = Option<T>;
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("null or a JSON object")
+        }
+        fn visit_unit<E>(self) -> Result<Option<T>, E> {
+            Ok(None)
+        }
+        fn visit_none<E>(self) -> Result<Option<T>, E> {
+            Ok(None)
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Option<T>, A::Error> {
+            T::deserialize(MapAccessDeserializer::new(map)).map(Some)
+        }
+    }
+    deserializer.deserialize_any(OptionVisitor(PhantomData))
+}
+
+/// A JSON object deserialized as `T` that is not a lone `{"__kcs_bytes__": ...}` marker.
+///
+/// Python's stored-envelope decoder turns every single-key object with that name into bytes before
+/// validation. The fields that use this wrapper all expect an object, so such a marker is always rejected on
+/// the full read too; refusing it here keeps the native parse from accepting a record pydantic refuses.
+struct NonMarkerObject<T>(T);
+
+struct MarkerCheckingMap<A> {
+    inner: A,
+    first: Option<String>,
+    only_marker: bool,
+}
+
+impl<'de, A: MapAccess<'de>> MapAccess<'de> for &mut MarkerCheckingMap<A> {
+    type Error = A::Error;
+    fn next_key_seed<K: DeserializeSeed<'de>>(
+        &mut self,
+        seed: K,
+    ) -> Result<Option<K::Value>, A::Error> {
+        if let Some(first) = self.first.take() {
+            return seed
+                .deserialize(StringDeserializer::<A::Error>::new(first))
+                .map(Some);
+        }
+        if self.only_marker {
+            // Only the rare object that began with the marker key pays for decoding its other keys as text;
+            // it stays a marker candidate until a key other than `__kcs_bytes__` appears.
+            return match self.inner.next_key::<String>()? {
+                Some(key) => {
+                    if key != "__kcs_bytes__" {
+                        self.only_marker = false;
+                    }
+                    seed.deserialize(StringDeserializer::<A::Error>::new(key))
+                        .map(Some)
+                }
+                None => Ok(None),
+            };
+        }
+        self.inner.next_key_seed(seed)
+    }
+    fn next_value_seed<V: DeserializeSeed<'de>>(&mut self, seed: V) -> Result<V::Value, A::Error> {
+        self.inner.next_value_seed(seed)
+    }
+    fn size_hint(&self) -> Option<usize> {
+        self.inner
+            .size_hint()
+            .map(|remaining| remaining + usize::from(self.first.is_some()))
+    }
+}
+
+impl<'de, T: Deserialize<'de>> Deserialize<'de> for NonMarkerObject<T> {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct NonMarkerVisitor<T>(PhantomData<T>);
+        impl<'de, T: Deserialize<'de>> Visitor<'de> for NonMarkerVisitor<T> {
+            type Value = NonMarkerObject<T>;
+            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+                formatter.write_str("a JSON object")
+            }
+            fn visit_map<A: MapAccess<'de>>(
+                self,
+                mut map: A,
+            ) -> Result<NonMarkerObject<T>, A::Error> {
+                let first = map.next_key::<String>()?;
+                let marker_candidate = first.as_deref() == Some("__kcs_bytes__");
+                let mut entries = MarkerCheckingMap {
+                    inner: map,
+                    first,
+                    only_marker: marker_candidate,
+                };
+                let value = T::deserialize(MapAccessDeserializer::new(&mut entries))?;
+                if entries.only_marker && marker_candidate {
+                    return Err(serde::de::Error::custom("bytes marker object"));
+                }
+                Ok(NonMarkerObject(value))
+            }
+        }
+        deserializer.deserialize_map(NonMarkerVisitor(PhantomData))
+    }
+}
+
+fn non_marker_object_field<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
+    deserializer: D,
+) -> Result<T, D::Error> {
+    NonMarkerObject::<T>::deserialize(deserializer).map(|object| object.0)
 }
 
 /// Validate that a JSON value is an array, skipping its contents without allocating.
@@ -503,11 +708,11 @@ fn deserialize_rule<'de, D: Deserializer<'de>>(
             Ok(false)
         }
         fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<bool, A::Error> {
-            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            while seq.next_element::<CheckedIgnored>()?.is_some() {}
             Ok(false)
         }
-        fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<bool, A::Error> {
-            while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<bool, A::Error> {
+            drain_checked_map(map)?;
             Ok(false)
         }
     }
@@ -614,11 +819,11 @@ impl<'de> Deserialize<'de> for AltTextField {
                 Ok(AltTextField(false))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<AltTextField, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<CheckedIgnored>()?.is_some() {}
                 Ok(AltTextField(false))
             }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<AltTextField, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<AltTextField, A::Error> {
+                drain_checked_map(map)?;
                 Ok(AltTextField(false))
             }
         }
@@ -700,11 +905,11 @@ impl<'de> Deserialize<'de> for B64Check {
                 Ok(B64Check(false))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<B64Check, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<CheckedIgnored>()?.is_some() {}
                 Ok(B64Check(false))
             }
-            fn visit_map<A: MapAccess<'de>>(self, mut map: A) -> Result<B64Check, A::Error> {
-                while map.next_entry::<IgnoredAny, IgnoredAny>()?.is_some() {}
+            fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<B64Check, A::Error> {
+                drain_checked_map(map)?;
                 Ok(B64Check(false))
             }
         }
@@ -731,7 +936,7 @@ impl<'de> Deserialize<'de> for MarkerCheck {
                     if key == "__kcs_bytes__" {
                         ok = map.next_value::<B64Check>()?.0;
                     } else {
-                        let _: IgnoredAny = map.next_value()?;
+                        let _: CheckedIgnored = map.next_value()?;
                     }
                 }
                 Ok(MarkerCheck(entries == 1 && ok))
@@ -770,11 +975,20 @@ impl<'de> Deserialize<'de> for SourceCheck {
                         "url" => url = Some(map.next_value::<UrlCheck>()?.0),
                         "data" => {
                             let raw: &'de RawValue = map.next_value()?;
-                            data = Some(check_bytes_marker(raw.get()));
+                            let token = raw.get().trim_start();
+                            if token.starts_with('{') || token.starts_with('[') {
+                                if token.starts_with('{') && check_bytes_marker(raw.get()) {
+                                    data = Some(true);
+                                } else {
+                                    return Err(serde::de::Error::custom("unmodelled bytes data"));
+                                }
+                            } else {
+                                data = Some(false);
+                            }
                         }
                         "media_type" => media = Some(map.next_value::<MediaTypeCheck>()?.0),
                         _ => {
-                            let _: IgnoredAny = map.next_value()?;
+                            let _: CheckedIgnored = map.next_value()?;
                         }
                     }
                 }
@@ -810,7 +1024,7 @@ impl<'de> Deserialize<'de> for SourceCheck {
                 Ok(SourceCheck(false))
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<SourceCheck, A::Error> {
-                while seq.next_element::<IgnoredAny>()?.is_some() {}
+                while seq.next_element::<CheckedIgnored>()?.is_some() {}
                 Ok(SourceCheck(false))
             }
         }
@@ -837,11 +1051,14 @@ impl<'de> Deserialize<'de> for ContentPart {
                 while let Some(key) = map.next_key::<String>()? {
                     match key.as_str() {
                         "text" => text = Some(map.next_value::<AnyStringCheck>()?.0),
-                        "source" => source = Some(map.next_value::<SourceCheck>()?.0),
+                        "source" => {
+                            let checked: NonMarkerObject<SourceCheck> = map.next_value()?;
+                            source = Some((checked.0).0);
+                        }
                         "detail" => detail = Some(map.next_value::<DetailCheck>()?.0),
                         "alt_text" => alt = Some(map.next_value::<AltTextField>()?.0),
                         _ => {
-                            let _: IgnoredAny = map.next_value()?;
+                            let _: CheckedIgnored = map.next_value()?;
                         }
                     }
                 }
@@ -895,13 +1112,14 @@ impl<'de> Deserialize<'de> for ContentField {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 #[allow(dead_code)]
 struct ToolCallInfo {
     #[serde(default)]
     id: Option<String>,
     #[serde(default)]
     name: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "non_marker_object_field")]
     arguments: ObjectIgnored,
     #[serde(default)]
     error: Option<String>,
@@ -920,7 +1138,8 @@ impl<'de> Deserialize<'de> for ToolCallsField {
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<ToolCallsField, A::Error> {
                 let mut count = 0usize;
-                while let Some(info) = seq.next_element::<ToolCallInfo>()? {
+                while let Some(item) = seq.next_element::<Object<ToolCallInfo>>()? {
+                    let info = item.0;
                     if info.id.is_none() || info.name.is_none() {
                         return Err(serde::de::Error::custom("tool call fields"));
                     }
@@ -954,7 +1173,7 @@ impl<'de> Deserialize<'de> for ReplayBlockInfo {
                         "id" => id = Some(map.next_value::<AnyStringCheck>()?.0),
                         "name" => name = Some(map.next_value::<AnyStringCheck>()?.0),
                         _ => {
-                            let _: IgnoredAny = map.next_value()?;
+                            let _: CheckedIgnored = map.next_value()?;
                         }
                     }
                 }
@@ -983,8 +1202,8 @@ impl<'de> Deserialize<'de> for ReplayBlocksField {
                 mut seq: A,
             ) -> Result<ReplayBlocksField, A::Error> {
                 let mut count = 0usize;
-                while let Some(block) = seq.next_element::<ReplayBlockInfo>()? {
-                    if block.0 {
+                while let Some(block) = seq.next_element::<NonMarkerObject<ReplayBlockInfo>>()? {
+                    if (block.0).0 {
                         count += 1;
                     }
                 }
@@ -996,6 +1215,7 @@ impl<'de> Deserialize<'de> for ReplayBlocksField {
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 #[allow(dead_code)]
 struct StopInfoField {
     reason: String,
@@ -1007,7 +1227,7 @@ struct StopInfoField {
     message: Option<String>,
     #[serde(default)]
     recommended_model: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "non_marker_object_field")]
     detail: ObjectIgnored,
 }
 
@@ -1032,6 +1252,7 @@ impl StopInfoField {
 }
 
 #[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
 #[allow(dead_code)]
 struct MessageData {
     #[serde(default)]
@@ -1042,13 +1263,13 @@ struct MessageData {
     tool_calls: ToolCallsField,
     #[serde(default)]
     replay_blocks: ReplayBlocksField,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "option_object_field")]
     stop: Option<StopInfoField>,
     #[serde(default)]
     provider: Option<String>,
     #[serde(default)]
     model: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "non_marker_object_field")]
     attributes: ObjectIgnored,
     #[serde(default = "default_true")]
     persist: bool,
@@ -1116,8 +1337,10 @@ fn message_entries(kind: i64, data: &MessageData) -> Result<usize, &'static str>
 }
 
 #[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
 struct EnvelopeInfo {
     kind: i64,
+    #[serde(deserialize_with = "non_marker_object_field")]
     data: MessageData,
 }
 
@@ -1135,12 +1358,14 @@ impl<'de> Deserialize<'de> for Envelopes {
                 formatter.write_str("a list of message envelopes")
             }
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Envelopes, A::Error> {
-                let first: EnvelopeInfo = seq
+                let first: Object<EnvelopeInfo> = seq
                     .next_element()?
                     .ok_or_else(|| serde::de::Error::custom("empty message array"))?;
+                let first = first.0;
                 let first_entries =
                     message_entries(first.kind, &first.data).map_err(serde::de::Error::custom)?;
-                while let Some(envelope) = seq.next_element::<EnvelopeInfo>()? {
+                while let Some(envelope) = seq.next_element::<Object<EnvelopeInfo>>()? {
+                    let envelope = envelope.0;
                     message_entries(envelope.kind, &envelope.data)
                         .map_err(serde::de::Error::custom)?;
                 }
@@ -1166,7 +1391,8 @@ impl<'de> Deserialize<'de> for CompactionEnvelopes {
                 self,
                 mut seq: A,
             ) -> Result<CompactionEnvelopes, A::Error> {
-                while let Some(envelope) = seq.next_element::<EnvelopeInfo>()? {
+                while let Some(envelope) = seq.next_element::<Object<EnvelopeInfo>>()? {
+                    let envelope = envelope.0;
                     if envelope.kind != 5 {
                         return Err(serde::de::Error::custom("compaction message kind"));
                     }
@@ -1192,8 +1418,8 @@ struct LineForWindow {
 }
 
 fn window_entries_of_line(line: &[u8]) -> Option<usize> {
-    let parsed: LineForWindow = serde_json::from_slice(line).ok()?;
-    Some(parsed.message.first_entries)
+    let parsed: Object<LineForWindow> = serde_json::from_slice(line).ok()?;
+    Some(parsed.0.message.first_entries)
 }
 
 // -------------------------------------------------------------------------------------------------
@@ -1394,9 +1620,9 @@ struct RawLine {
     request_id: Option<String>,
     #[serde(default)]
     message: Option<MessageArrayStub>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "option_object_field")]
     timing: Option<TimingRaw>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "option_object_field")]
     usage: Option<UsageRaw>,
     #[serde(default)]
     metadata: ObjectIgnored,
@@ -1467,7 +1693,7 @@ fn make_stub(raw: RawLine, line: &[u8], start: usize, end: usize) -> Option<Line
             let parent = raw.parent?;
             let version = raw.version?;
             let _message = raw.message?;
-            let _compaction: CompactionRaw = serde_json::from_slice(line).ok()?;
+            let _compaction: Object<CompactionRaw> = serde_json::from_slice(line).ok()?;
             Some(LineStub::Compaction(CompactionStub {
                 id,
                 parent,
@@ -1485,8 +1711,8 @@ fn make_stub(raw: RawLine, line: &[u8], start: usize, end: usize) -> Option<Line
 }
 
 fn parse_line_stub(line: &[u8], start: usize, end: usize) -> Option<LineStub> {
-    let raw: RawLine = serde_json::from_slice(line).ok()?;
-    make_stub(raw, line, start, end)
+    let raw: Object<RawLine> = serde_json::from_slice(line).ok()?;
+    make_stub(raw.0, line, start, end)
 }
 
 fn is_blank(line: &[u8]) -> bool {
@@ -1610,6 +1836,49 @@ struct Snapshot {
     timings: Timings,
 }
 
+/// `microseconds / 1_000_000` rounded once to the nearest `f64`.
+///
+/// Python's `timedelta.total_seconds()` is an exact integer division of the whole microsecond span by one
+/// million; `(micros as f64) / 1e6` rounds the span to `f64` first and can differ in the last bit once the span
+/// passes `2^53` microseconds (a few centuries apart).
+fn micros_to_seconds(microseconds: i128) -> f64 {
+    if microseconds == 0 {
+        return 0.0;
+    }
+    let negative = microseconds < 0;
+    let magnitude = microseconds.unsigned_abs();
+    let quotient = magnitude / 1_000_000;
+    let remainder = magnitude % 1_000_000;
+    let value = if quotient == 0 {
+        remainder as f64 / 1_000_000.0
+    } else {
+        let bits = 128 - quotient.leading_zeros();
+        if bits <= 53 {
+            let shift = 53 - bits;
+            let mut units = (quotient << shift) + ((remainder << shift) / 1_000_000);
+            let rest = (remainder << shift) % 1_000_000;
+            if rest * 2 > 1_000_000 || (rest * 2 == 1_000_000 && units % 2 == 1) {
+                units += 1;
+            }
+            (units as f64) * 2f64.powi(-(shift as i32))
+        } else {
+            let shift = bits - 53;
+            let denominator = 1_000_000u128 << shift;
+            let mut units = magnitude / denominator;
+            let rest = magnitude % denominator;
+            if rest * 2 > denominator || (rest * 2 == denominator && units % 2 == 1) {
+                units += 1;
+            }
+            (units as f64) * 2f64.powi(shift as i32)
+        }
+    };
+    if negative {
+        -value
+    } else {
+        value
+    }
+}
+
 fn generation_seconds(timing: &TimingStub, usage: &UsageStub) -> f64 {
     if let Some(ttft) = usage.ttft_any_ns {
         let delta = (timing.duration_ns as i128 - ttft as i128) as f64 / 1e9;
@@ -1638,7 +1907,7 @@ fn generation_seconds(timing: &TimingStub, usage: &UsageStub) -> f64 {
         }
         let min_start = *starts.iter().min().unwrap();
         let max_end = *ends.iter().max().unwrap();
-        let seconds = (max_end as i128 - min_start as i128) as f64 / 1e6;
+        let seconds = micros_to_seconds(max_end as i128 - min_start as i128);
         if seconds > 0.0 {
             seconds
         } else {
@@ -2254,7 +2523,7 @@ fn ledger_row(line: &[u8]) -> Result<Option<LedgerRow>, ()> {
         TimeParse::Invalid => return Ok(None),
         TimeParse::Unsupported => return Err(()),
     };
-    if !(-SAFE_TIMESTAMP_US..SAFE_TIMESTAMP_US).contains(&timestamp_us) {
+    if !(-SAFE_TIMESTAMP_US..=SAFE_TIMESTAMP_US).contains(&timestamp_us) {
         return Err(());
     }
     let timestamp = timestamp_us / 1_000_000;
@@ -2557,15 +2826,15 @@ mod tests {
         );
         assert_eq!(
             parse_iso_us("2026-01-01T00:00:00", true),
-            TimeParse::Invalid
+            TimeParse::Unsupported
         );
         assert_eq!(
             parse_iso_us("2026-13-01T00:00:00Z", false),
-            TimeParse::Invalid
+            TimeParse::Unsupported
         );
         assert_eq!(
             parse_iso_us("2026-02-29T00:00:00Z", false),
-            TimeParse::Invalid
+            TimeParse::Unsupported
         );
         assert_eq!(
             parse_iso_us("2024-02-29T00:00:00Z", false),
@@ -2592,6 +2861,20 @@ mod tests {
             "2026-01-01T00:00:00+05:60",
             "2026-01-01T00:00:00+05:3",
             "2026-01-01T00:00:00+5:30",
+            // Week and short dates newer Pythons accept.
+            "2026-W01",
+            "2026W01",
+            "2026W011",
+            "2026-W01Z",
+            // Whitespace before a zone is accepted by CPython.
+            "2026-01-01T00:00:00 +05:30",
+            "2026-01-01T00:00:00\tZ",
+            "2026-01-01T00:00:00.123456 +05:30",
+            // Zero-digit fractions before a zone: 3.10-3.14 accept, 3.15 rejects.
+            "2026-01-01T00:00:00.Z",
+            "2026-01-01T00:00:00.+05:30",
+            // Day 00 with 24:00: 3.14+ normalizes it, older versions reject.
+            "2026-01-00T24:00:00",
         ] {
             assert_eq!(
                 parse_iso_us(unsupported, false),
@@ -2599,15 +2882,14 @@ mod tests {
                 "{unsupported}"
             );
         }
-        // Forms both Python parsers reject stay rejected.
+        // A value that does not start with a four-digit year is rejected by every supported Python.
         for invalid in [
-            "2026-01-01T00:00:00z",
-            "2026-01-01T00:00:00+24:00",
-            "2026-01-01T00:00:60Z",
-            "2026-01-01T00:60:00Z",
-            "2026-01-01T25:00:00Z",
-            "2026-01-01T00:00:00.Z",
-            "2026-01-01T00:00:00Z ",
+            "",
+            "bad",
+            "999-01-01",
+            " 2026-01-01T00:00:00Z",
+            "+2026-01-01T00:00:00Z",
+            "٢٠٢٦-01-01T00:00:00Z",
         ] {
             assert_eq!(
                 parse_iso_us(invalid, false),
@@ -2620,7 +2902,29 @@ mod tests {
             parse_iso_us("2026-01-01", false),
             TimeParse::Ok(1_767_225_600_000_000)
         );
-        assert_eq!(parse_iso_us("2026-01-01", true), TimeParse::Invalid);
+        assert_eq!(parse_iso_us("2026-01-01", true), TimeParse::Unsupported);
+    }
+
+    #[test]
+    fn micros_to_seconds_rounds_once_like_python_timedelta() {
+        assert_eq!(micros_to_seconds(0), 0.0);
+        assert_eq!(micros_to_seconds(1_000_000), 1.0);
+        assert_eq!(micros_to_seconds(-1_500_000), -1.5);
+        assert_eq!(micros_to_seconds(999_999), 0.999999);
+        assert_eq!(micros_to_seconds(1_000_001), 1.000001);
+        // Beyond 2^53 microseconds the span is no longer exact in f64: Python divides the exact integer once,
+        // and these literals are the shortest round-trip spellings of its results.
+        assert_eq!(micros_to_seconds(9_007_199_254_740_993), 9007199254.740993);
+        assert_eq!(micros_to_seconds(9_007_199_254_740_995), 9007199254.740995);
+        assert_eq!(
+            micros_to_seconds(3_925_434_048_992_818_972),
+            3925434048992.819
+        );
+        assert_eq!(
+            micros_to_seconds(-3_925_434_048_992_818_972),
+            -3925434048992.819
+        );
+        assert_eq!(micros_to_seconds(315_537_897_600_000_000), 315537897600.0);
     }
 
     #[test]
@@ -2654,6 +2958,56 @@ mod tests {
                 "{not_an_object}"
             );
         }
+    }
+
+    #[test]
+    fn records_require_json_objects_and_reject_bytes_markers() {
+        // Serde derive would read a struct from an array positionally; pydantic never does.
+        assert!(serde_json::from_str::<Object<UsageRaw>>("[]").is_err());
+        assert!(serde_json::from_str::<Object<UsageRaw>>("[1]").is_err());
+        assert_eq!(
+            serde_json::from_str::<Object<UsageRaw>>("{\"input_tokens\":3}")
+                .unwrap()
+                .0
+                .input_tokens,
+            3
+        );
+        assert!(serde_json::from_str::<Object<EnvelopeInfo>>("[3,{}]").is_err());
+        assert!(serde_json::from_str::<Object<LineForWindow>>("[[{\"kind\":3}]]").is_err());
+        // A lone bytes marker becomes bytes in Python before validation, so it is never an object there.
+        assert!(serde_json::from_str::<NonMarkerObject<ObjectIgnored>>(
+            "{\"__kcs_bytes__\":\"YQ==\"}"
+        )
+        .is_err());
+        assert!(serde_json::from_str::<NonMarkerObject<ObjectIgnored>>(
+            "{\"__kcs_bytes__\":\"YQ==\",\"__kcs_bytes__\":\"YQ==\"}"
+        )
+        .is_err());
+        assert!(serde_json::from_str::<NonMarkerObject<ObjectIgnored>>(
+            "{\"__kcs_bytes__\":\"YQ==\",\"x\":1}"
+        )
+        .is_ok());
+        assert!(serde_json::from_str::<NonMarkerObject<MessageData>>(
+            "{\"__kcs_bytes__\":\"YQ==\"}"
+        )
+        .is_err());
+        assert!(serde_json::from_str::<NonMarkerObject<MessageData>>(
+            "{\"content\":\"x\",\"extra\":1}"
+        )
+        .is_err());
+        // A marker hidden in a skipped field is still decoded (and may fail) in Python.
+        for marker in [
+            "{\"__kcs_bytes__\":\"YQ==\"}",
+            "{\"__kcs_bytes__\":\"YQ==\",\"__kcs_bytes__\":\"YQ==\"}",
+            "{\"a\":{\"__kcs_bytes__\":\"YQ==\"}}",
+            "[{\"__kcs_bytes__\":\"YQ==\"}]",
+        ] {
+            assert!(
+                serde_json::from_str::<CheckedIgnored>(marker).is_err(),
+                "{marker}"
+            );
+        }
+        assert!(serde_json::from_str::<CheckedIgnored>("{\"a\":[1,{\"b\":2}]}").is_ok());
     }
 
     #[test]
