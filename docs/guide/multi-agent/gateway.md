@@ -41,7 +41,7 @@ Existing terminal sessions and daemons still appear in **Graph** and remain acce
 
 ### External-harness bots (Codex, Claude Code, AGY)
 
-External-harness bots are built in — do not install a plugin for them. **New bot → Backend** lists every harness the gateway host can run; one this platform cannot host (for example Codex on Windows) is shown as unavailable with a hint and cannot be created.
+External-harness bots are built in — do not install a plugin for them. **New bot → Backend** lists every installed harness; one this platform cannot host (for example Codex on Windows) is shown as unavailable with a hint and cannot be created.
 
 - **Permissions:** each harness offers its own modes, not ZettCode shell levels — Claude Code **Deny / Auto** (default Auto), Codex **Read-only / Workspace write** (default Workspace write on macOS / Linux), AGY **Auto**. The browser never widens them; `--no-full` refuses both creation and restart.
 - **Model:** the picker loads the harness's model catalog for the chosen workspace (it needs a workspace first; a discovery failure falls back to the adapter's static models). **Default** uses the harness's own model configuration; ZettCode does not check a vendor model ID against the native `[[models]]` list.

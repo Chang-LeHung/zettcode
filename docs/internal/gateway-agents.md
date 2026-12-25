@@ -69,8 +69,9 @@ ordinary external script that connects by itself stays `kind="external"` and kee
 The owner explicitly adds online, owned bots through group creation or invitation. Two kinds may be admitted:
 
 - A plugin vendor provider must opt in with `BotProvider.gateway_groups` (Gemini does). It answers group messages from
-  its owning gateway only and does not start a turn from another bot's group message. A turn failure is reported
-  privately, not to the group.
+  its owning gateway only and does not start a turn from another bot's group message. A prompt it refuses is reported
+  to the sender as a rejected send, with nothing posted to the group; a turn that runs and fails answers with its
+  short error sentence in the chat that asked (the group for a group prompt).
 - An online external-harness daemon bot is a daemon thread, not a provider: it may join a group or be invited while it
   is online and listed, and it receives group messages over the broker. It replies through its harness's own broker
   tools (Codex exposes `list_sessions`, `list_groups` and `send_message`; Claude Code and AGY as their adapters allow),

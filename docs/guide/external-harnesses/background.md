@@ -39,7 +39,7 @@ All external daemons register with the same local broker as native sessions:
 
 - **Permissions**: Defaults to Claude Code's **Auto** mode (`--permission auto`). Use Auto only in trusted workspaces. Pass `--permission deny` to expose only broker messaging and question tools without Claude's shell/file tools or workspace settings.
 - **Model & resume**: Pass `--model <name>` from `zettcode daemon model --harness claude-code` to pin a model, or omit it for Claude Code's default. To change permission mode on resume, stop the daemon and pass `--permission auto|deny` with `--resume`.
-- **History**: ZettCode stores local `events.jsonl` and metadata under `~/.zettcode/daemon/external-history/` (or `$ZETTCODE_DAEMON_DIR`). Keep these files so ZettCode can verify resume integrity.
+- **History**: ZettCode stores local `events.jsonl` and metadata under `~/.zettcode/daemon/external-history/` (`$ZETTCODE_DAEMON_DIR` replaces `~/.zettcode/daemon` when set). Keep these files so ZettCode can verify resume integrity.
 
 ### Codex (`--harness codex`)
 

@@ -80,4 +80,4 @@ resume this session: zettcode resume 01a10b75 --workspace ~/projects/api
 
 ### 外部引擎会话 {#external-harness-sessions}
 
-Claude Code、Codex 与 AGY 的前台与 daemon 会话将本地记录保存在另一套日志中：`~/.zettcode/daemon/external-history/<工作区键>/<会话 id>/`（`events.jsonl` 与 `events.jsonl.meta.json`，或 `$ZETTCODE_DAEMON_DIR`）。`/resume` 只列出前台日志；`/hub` 与网页网关浏览 daemon 日志。删除网关引擎 Bot 会移除其 daemon 记录，但该日志仍保留在磁盘上。
+Claude Code、Codex 与 AGY 的前台与 daemon 会话将本地记录保存在另一套日志中：`~/.zettcode/daemon/external-history/<工作区键>/<会话 id>/`（`events.jsonl` 与 `events.jsonl.meta.json`；设置 `$ZETTCODE_DAEMON_DIR` 时会替换 `~/.zettcode/daemon`）。`/resume` 只列出前台日志；`/hub` 与网页网关浏览 daemon 日志。删除网关引擎 Bot 会移除其 daemon 记录，但该日志仍保留在磁盘上。
