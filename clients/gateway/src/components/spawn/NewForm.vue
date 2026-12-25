@@ -3,12 +3,22 @@ import { computed, onMounted, ref, watch } from "vue";
 import { gateway } from "../../api/gateway";
 import { ApiError } from "../../api/http";
 import { t } from "../../i18n";
+import { backendOptions, permissionLabel } from "../../lib/harness";
 import { loadConfig, settings } from "../../stores/config";
 import { prefs, rememberWorkspace } from "../../stores/prefs";
 import { go } from "../../stores/route";
-import { draft, resetDraft, rolePayload, vendor, vendorPayload } from "../../stores/spawn";
+import {
+  draft,
+  harnessPayload,
+  resetDraft,
+  rolePayload,
+  selectBackend,
+  vendor,
+  vendorPayload,
+} from "../../stores/spawn";
 import { applyThreads, loadCreatedBot, loadThreads, lobby, threadOf } from "../../stores/threads";
 import { toast } from "../../stores/ui";
+import type { HarnessInfo, HarnessModel, VendorProvider } from "../../types";
 import PageBar from "../common/PageBar.vue";
 import { confirmAction } from "../sheets/sheets";
 import SpawnExtra from "./SpawnExtra.vue";
@@ -20,44 +30,100 @@ import SpawnWhere from "./SpawnWhere.vue";
 const busy = ref(false);
 const failure = ref("");
 const blankField = ref(false);
-const vendorSelected = computed(() => vendor.provider !== "zettcode");
-const installed = computed(() => settings.data?.vendor_providers);
-const vendorUnavailable = computed(() => {
-  const provider = vendor.provider;
-  return provider !== "zettcode" && (settings.data?.allow_full !== true || installed.value?.includes(provider) === false);
+
+const harnesses = computed<HarnessInfo[]>(() => settings.data?.harnesses ?? []);
+const providers = computed<VendorProvider[]>(() => settings.data?.vendor_providers ?? []);
+const backends = computed(() => backendOptions(harnesses.value, providers.value));
+const nativeSelected = computed(() => vendor.provider === "zettcode");
+const selectedHarness = computed(() => harnesses.value.find((harness) => harness.id === vendor.provider));
+const vendorSelected = computed(() => !nativeSelected.value && !selectedHarness.value);
+const externalSelected = computed(() => !nativeSelected.value);
+const geminiSelected = computed(() => vendorSelected.value && vendor.provider === "gemini");
+const harnessPermissions = computed(() => selectedHarness.value?.permissions ?? []);
+const noBackends = computed(() => !!settings.data && harnesses.value.length === 0 && providers.value.length === 0);
+const backendUnavailable = computed(() => {
+  if (nativeSelected.value) return false;
+  if (selectedHarness.value) return settings.data?.allow_full !== true;
+  return settings.data?.allow_full !== true || !providers.value.includes(vendor.provider as VendorProvider);
 });
 
-const models = ref<{ id: string; label: string }[]>([]);
+const models = ref<HarnessModel[]>([]);
 const modelsLoading = ref(false);
 const modelsError = ref("");
 const modelsAttempt = ref(0);
 
-watch([() => vendor.provider, vendorUnavailable, modelsAttempt], async ([provider, unavailable], _, onCleanup) => {
-  models.value = [];
-  modelsError.value = "";
-  modelsLoading.value = false;
-  if (provider === "zettcode" || unavailable) return;
-  let current = true;
-  onCleanup(() => { current = false; });
-  modelsLoading.value = true;
-  try {
-    const result = await gateway.vendorModels(provider);
-    if (current) models.value = result.models;
-  } catch (error) {
-    if (current) modelsError.value = error instanceof Error ? error.message : String(error);
-  } finally {
-    if (current) modelsLoading.value = false;
-  }
-}, { immediate: true });
+const harnessModelHint = computed(() => {
+  if (modelsLoading.value) return t("Loading models…");
+  if (modelsError.value) return modelsError.value;
+  if (!draft.workspace.trim()) return t("Choose a workspace to load models.");
+  return "";
+});
+
+// Harness models depend on the workspace and may start a vendor runtime, so workspace edits are debounced.
+// A backend change or a Retry loads immediately, and changing backends never leaves the old backend's catalog shown.
+watch(
+  [() => vendor.provider, () => draft.workspace, () => backendUnavailable.value, modelsAttempt],
+  ([backend, workspace, unavailable, attempt], previous, onCleanup) => {
+    const harness = selectedHarness.value;
+    const backendChanged = !previous || previous[0] !== backend;
+    const retried = !!previous && previous[3] !== attempt;
+    const becameAvailable = !!previous && previous[2] !== unavailable;
+    if (!harness && !backendChanged && !retried && !becameAvailable) return;
+    models.value = [];
+    modelsError.value = "";
+    modelsLoading.value = false;
+    if (backend === "zettcode" || unavailable) return;
+    let current = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    onCleanup(() => {
+      current = false;
+      if (timer !== undefined) clearTimeout(timer);
+    });
+    if (!harness) {
+      modelsLoading.value = true;
+      void gateway.vendorModels(backend as VendorProvider)
+        .then((result) => { if (current) models.value = result.models; })
+        .catch((error: unknown) => {
+          if (current) modelsError.value = error instanceof Error ? error.message : String(error);
+        })
+        .finally(() => {
+          if (current) modelsLoading.value = false;
+        });
+      return;
+    }
+    const path = workspace.trim();
+    if (!path) return;
+    modelsLoading.value = true;
+    const load = async (): Promise<void> => {
+      try {
+        const result = await gateway.harnessModels(harness.id, path);
+        if (current) models.value = result.models;
+      } catch (error) {
+        if (current) modelsError.value = error instanceof Error ? error.message : String(error);
+      } finally {
+        if (current) modelsLoading.value = false;
+      }
+    };
+    if (backendChanged || retried || becameAvailable) void load();
+    else timer = setTimeout(() => void load(), 350);
+  },
+  { immediate: true },
+);
 
 onMounted(() => void loadConfig());
+
+function changeBackend(event: Event): void {
+  selectBackend((event.target as HTMLSelectElement).value, harnesses.value);
+  failure.value = "";
+}
 
 async function start(event: SubmitEvent): Promise<void> {
   if (busy.value) return;
   failure.value = "";
   blankField.value = false;
-  const external = vendorPayload(draft, vendor);
-  const body = external ?? rolePayload(draft);
+  const harness = selectedHarness.value;
+  const vendorForm = vendorSelected.value ? vendorPayload(draft, vendor) : null;
+  const body = harness ? harnessPayload(draft, vendor) : vendorForm ?? rolePayload(draft);
   if (!body) {
     // Native required fields catch empty values; do not send fields that contain only whitespace either.
     const key = (["name", "workspace"] as const).find((field) => !draft[field].trim());
@@ -66,7 +132,7 @@ async function start(event: SubmitEvent): Promise<void> {
     (form.elements.namedItem(key ?? "") as HTMLElement | null)?.focus();
     return;
   }
-  if (vendorUnavailable.value) return;
+  if (backendUnavailable.value) return;
   const launch = body;
   busy.value = true;
   try {
@@ -83,17 +149,17 @@ async function start(event: SubmitEvent): Promise<void> {
         danger: true,
       }))
     ) return;
-    if (external) {
-      const { bot } = await gateway.createVendorBot(external);
-      if (external.workspace) rememberWorkspace(external.workspace);
+    if (vendorForm) {
+      const { bot } = await gateway.createVendorBot(vendorForm);
+      if (vendorForm.workspace) rememberWorkspace(vendorForm.workspace);
       await loadCreatedBot(bot.id);
       toast(t("Bot created"));
       resetDraft();
       go("chats", bot.id);
       return;
     }
-    const made = await gateway.spawn(body);
-    rememberWorkspace(made.thread?.workspace ?? body.workspace);
+    const made = await gateway.spawn(launch);
+    rememberWorkspace(made.thread?.workspace ?? launch.workspace);
     // The spawn response already identifies an owned role, even if the list refresh fails.
     await loadThreads().catch(() => {
       if (made.thread && !threadOf(made.thread.id)) applyThreads([made.thread, ...lobby.threads]);
@@ -102,7 +168,7 @@ async function start(event: SubmitEvent): Promise<void> {
     resetDraft();
     go("chats", made.thread?.id ?? "");
   } catch (error) {
-    if (external && error instanceof ApiError && error.code === "start_failed" && error.body.bot_id) {
+    if (vendorForm && error instanceof ApiError && error.code === "start_failed" && error.body.bot_id) {
       // Registration succeeded. Take the person to the saved bot rather than inviting a duplicate create.
       await loadCreatedBot(error.body.bot_id);
       toast(error.message, "bad");
@@ -137,25 +203,46 @@ function saveTemplate(): void {
       <form class="new-form" method="post" :aria-label="t('New bot')" @submit.prevent="start" @input="blankField = false">
         <div class="card">
           <label class="card-title" for="bot-provider">{{ t("Backend") }}</label>
-          <select id="bot-provider" v-model="vendor.provider" name="provider" :disabled="busy" @change="vendor.model = ''; failure = ''">
-            <option value="zettcode">ZettCode</option>
-            <option value="codex" :disabled="installed?.includes('codex') === false">Codex</option>
-            <option value="claude" :disabled="installed?.includes('claude') === false">Claude Code</option>
-            <option value="gemini" :disabled="installed?.includes('gemini') === false">Gemini</option>
+          <select id="bot-provider" :value="vendor.provider" name="provider" :disabled="busy" @change="changeBackend">
+            <option v-for="option in backends" :key="option.value" :value="option.value">{{ option.label }}</option>
           </select>
-          <p v-if="installed?.length === 0" class="card-hint" role="status">
+          <p v-if="noBackends" class="card-hint" role="status">
             {{ t("Install the code-agents plugin on the gateway to use vendor bots.") }}
           </p>
-          <p v-else-if="vendorUnavailable" class="card-hint" role="status">
-            {{ settings.data?.allow_full === false ? t("Vendor bots are disabled by --no-full.") : t("Vendor bot availability could not be confirmed.") }}
+          <p v-else-if="externalSelected && backendUnavailable" class="card-hint" role="status">
+            {{ settings.data?.allow_full === false ? t("External bots are disabled by --no-full.") : t("Vendor bot availability could not be confirmed.") }}
           </p>
         </div>
-        <SpawnTemplates v-if="!vendorSelected" />
+        <SpawnTemplates v-if="nativeSelected" />
         <SpawnExtra />
-        <SpawnWhere v-if="vendor.provider !== 'gemini'" />
-        <template v-if="!vendorSelected">
+        <SpawnWhere v-if="!geminiSelected" />
+        <template v-if="nativeSelected">
           <SpawnModel />
           <SpawnShell />
+        </template>
+        <template v-else-if="selectedHarness">
+          <div class="card">
+            <label class="card-title" for="harness-model">{{ t("Model") }}</label>
+            <select id="harness-model" v-model="vendor.model" name="model" :disabled="busy" aria-describedby="harness-model-hint">
+              <option value="">{{ t("Default") }}</option>
+              <option v-if="vendor.model && !models.some((model) => model.id === vendor.model)" :value="vendor.model">{{ vendor.model }}</option>
+              <option v-for="model in models" :key="model.id" :value="model.id">{{ model.label === model.id ? model.label : `${model.label} (${model.id})` }}</option>
+            </select>
+            <p id="harness-model-hint" class="card-hint" role="status">{{ harnessModelHint }}</p>
+            <button v-if="modelsError" type="button" class="btn sm ghost" :disabled="busy" @click="modelsAttempt++">
+              {{ t("Retry loading models") }}
+            </button>
+            <p class="card-hint">{{ t("Default uses the harness's own model configuration.") }}</p>
+          </div>
+          <div class="card">
+            <label class="card-title" for="harness-permission">{{ t("Permission") }}</label>
+            <select id="harness-permission" v-model="vendor.permission" name="permission" :disabled="busy" aria-describedby="harness-permission-hint">
+              <option v-for="mode in harnessPermissions" :key="mode" :value="mode">{{ t(permissionLabel(mode)) }}</option>
+            </select>
+            <p id="harness-permission-hint" class="card-hint" aria-live="polite">
+              {{ t("This is the harness's own permission mode, not the ZettCode sandbox.") }}
+            </p>
+          </div>
         </template>
         <div v-else class="card">
           <label class="card-title" for="vendor-model">{{ t("Model") }}</label>
@@ -192,12 +279,12 @@ function saveTemplate(): void {
         <div v-if="failure" class="errcard" role="alert">
           <b>{{ t("Could not create the bot.") }}</b> {{ failure }}
         </div>
-        <button class="btn block" type="submit" :disabled="busy || vendorUnavailable">
+        <button class="btn block" type="submit" :disabled="busy || backendUnavailable">
           <span v-if="busy" class="spin" />
           {{ busy ? t("Creating bot…") : t("Create bot") }}
         </button>
         <div class="actions">
-          <button v-if="!vendorSelected" class="btn sm ghost" type="button" @click="saveTemplate">{{ t("Save as template") }}</button>
+          <button v-if="nativeSelected" class="btn sm ghost" type="button" @click="saveTemplate">{{ t("Save as template") }}</button>
           <button class="btn sm ghost" type="button" @click="resetDraft(); blankField = false; failure = ''">{{ t("Clear") }}</button>
         </div>
       </form>

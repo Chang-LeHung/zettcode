@@ -3,6 +3,7 @@
 import type {
   DirectoryListing,
   GatewayConfig,
+  HarnessModel,
   ModelOption,
   GraphData,
   Usage,
@@ -10,8 +11,8 @@ import type {
   Picture,
   GatewayStatus,
   SendReply,
-  SpawnForm,
   SpawnReply,
+  SpawnRequest,
   Thread,
   Timeline,
   ThreadDetail,
@@ -38,7 +39,12 @@ export const gateway = {
       reply,
       ...(pictures.length ? { images: pictures.map(({ media_type, data }) => ({ media_type, data })) } : {}),
     }),
-  spawn: (form: Partial<SpawnForm>) => request<SpawnReply>("POST", "/api/daemons", form),
+  spawn: (form: SpawnRequest) => request<SpawnReply>("POST", "/api/daemons", form),
+  harnessModels: (harnessId: string, workspace: string) =>
+    request<{ models: HarnessModel[]; fallback: boolean }>(
+      "GET",
+      `/api/harnesses/${encodeURIComponent(harnessId)}/models?workspace=${encodeURIComponent(workspace)}`,
+    ),
   vendorModels: (provider: VendorBotForm["provider"]) =>
     request<{ models: { id: string; label: string }[] }>("GET", `/api/bots/vendor/models/${id(provider)}`),
   createVendorBot: (form: VendorBotForm) => request<{ bot: { id: string } }>("POST", "/api/bots/vendor", form),
