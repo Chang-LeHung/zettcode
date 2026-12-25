@@ -12,7 +12,7 @@ ZettCode 默认通过 **OpenAI 兼容接口**（Chat Completions 或 Responses A
 - 每行前缀标明来源（`file` 或 `plugin <host>`）与协议。安装 `zettcode[models]` 后，只要环境中设置了对应厂商密钥即可自动注册官方模型（见[插件](/zh/guide/extend/plugins)）。显示 `needs $VAR` 的行需要先导出该环境变量再重启。
 - `/config` 仅管理 `config.toml` 中的条目；插件提供的模型出现在 `/model` 中。
 
-若要在新的 `/new` 会话中通过 `/model` 使用外部代理（Claude Code、Codex、Antigravity CLI），请参阅[交互式外部代理](/zh/guide/external-harnesses/foreground)。
+若要在新的 `/new` 会话中通过 `/model` 使用外部引擎（Claude Code、Codex、Antigravity CLI），或将其作为后台 daemon 与网关 Bot 使用，请参阅[外部引擎集成](/zh/guide/external-harnesses/)。外部引擎的模型目录独立于 `[[models]]`。
 
 ### 会话恢复时的模型状态
 
@@ -41,7 +41,7 @@ ZettCode 默认通过 **OpenAI 兼容接口**（Chat Completions 或 Responses A
 
 用 `←` / `→` 移动滑块，按 `Enter` 应用（`Esc` 取消）。该选择随会话保存，不写入 `config.toml`。在 Chat Completions 接口上，`/effort off` 会省略 `reasoning_effort` 字段；在 Anthropic（`anthropic = true`）上，`/effort` 映射为 thinking budget（`off` 关闭思考）。
 
-外部代理（Codex、Antigravity CLI、Claude Code）的 `/effort` 支持说明见[交互式外部代理](/zh/guide/external-harnesses/foreground)。
+外部引擎的 `/effort` 支持说明（Codex 与 Antigravity CLI；Claude Code 由引擎自身管理推理强度）见[交互式外部代理](/zh/guide/external-harnesses/foreground)。
 
 ### 限制模型支持的推理档位 {#reasoning-levels}
 

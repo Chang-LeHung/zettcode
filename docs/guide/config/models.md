@@ -12,7 +12,7 @@ Run `/model` to open the model picker, or `/model <name>` to switch directly by 
 - Each row shows its source (`file` or `plugin <host>`) and wire protocol. Installing `zettcode[models]` registers official models automatically when matching vendor keys are set in the environment (see [Plugins](/guide/extend/plugins)). A row marked `needs $VAR` requires exporting that variable and restarting.
 - `/config` manages `config.toml` entries only; plugin-provided models appear in `/model`.
 
-To use external harnesses (Claude Code, Codex, or Antigravity CLI) from `/model` in a fresh `/new` session, see [Interactive external harnesses](/guide/external-harnesses/foreground).
+To use external harnesses (Claude Code, Codex, or Antigravity CLI) from `/model` in a fresh `/new` session, as background daemons, or as Gateway bots, see [External harnesses](/guide/external-harnesses/). Harness model catalogs are separate from `[[models]]`.
 
 ### Session restoration
 
@@ -41,7 +41,7 @@ Run `/effort` (or `/effort <level>`) to set how much reasoning the model perform
 
 Use `←` / `→` to move the knob and `Enter` to apply (`Esc` cancels). The level persists with the session, not in `config.toml`. On Chat Completions, `/effort off` omits `reasoning_effort` rather than sending provider-specific thinking toggles. On Anthropic (`anthropic = true`), `/effort` maps to a thinking budget (`off` disables thinking).
 
-For external harness effort support (Codex, Antigravity CLI, Claude Code), see [Interactive external harnesses](/guide/external-harnesses/foreground).
+For external harness `/effort` support (Codex and Antigravity CLI; Claude Code manages effort itself), see [Interactive external harnesses](/guide/external-harnesses/foreground).
 
 ### Restricting reasoning levels {#reasoning-levels}
 

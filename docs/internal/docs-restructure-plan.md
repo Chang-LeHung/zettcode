@@ -35,11 +35,10 @@ install zettcode`, which leaves out the plugins most of the differentiating feat
 | Groups | `#name`, `manage_group` tool or `POST /groups`; message goes to every connected member; limits 64/20/200. |
 | Graph | Gateway **Graph** page: sessions as nodes, groups as regions, live packets, replay of up to 20,000 stored messages. |
 | Gateway | `zettcode gateway start`; web page for daemons, sessions, groups; token sign-in, read-only token, metrics, audit log; works on a phone; desktop (Electron) and Android shells open it. |
-| Codex / Claude Code | `zettcode-code-agents`: both appear on the gateway's New page, join groups, are addressed with `@`; permission `full` by default (the plugin's choice); settings in `~/.zettcode/code-agents/config.json`. |
+| Codex / Claude Code / AGY | Built-in external harnesses: foreground sessions, `--harness` daemons and Gateway bots via **New bot → Backend**, each with its harness's own permissions and model catalog. `zettcode-code-agents` now adds only the Gemini text-only vendor bot. |
 
-Not claimed anywhere: that raw mode / direct prompts are widely used, that Windows/Linux desktop installers were run by
-us on those systems (only built), or that Codex `workspace`/`read` limits a *resumed* run (the plugin README says it is
-unverified).
+Not claimed anywhere: that raw mode / direct prompts are widely used, or that Windows/Linux desktop installers were
+run by us on those systems (only built).
 
 ## Out of scope here
 

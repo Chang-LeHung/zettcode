@@ -77,3 +77,7 @@ resume this session: zettcode resume 01a10b75 --workspace ~/projects/api
 从未收到过消息的空会话在退出时自动删除（终端异常关闭残留的空目录会在下次启动时清理），但已用 `/title` 命名的会话会保留。
 
 超长工具输出仅向模型展示首尾节选并附带 `tool-output/` 中的完整文件路径。输出保存在会话目录而非项目目录中，不会污染 `git status` 或代码搜索；旧版本遗留的 `.zett-tool-output` 目录可安全删除。
+
+### 外部引擎会话 {#external-harness-sessions}
+
+Claude Code、Codex 与 AGY 的前台与 daemon 会话将本地记录保存在另一套日志中：`~/.zettcode/daemon/external-history/<工作区键>/<会话 id>/`（`events.jsonl` 与 `events.jsonl.meta.json`，或 `$ZETTCODE_DAEMON_DIR`）。`/resume` 只列出前台日志；`/hub` 与网页网关浏览 daemon 日志。删除网关引擎 Bot 会移除其 daemon 记录，但该日志仍保留在磁盘上。

@@ -8,7 +8,7 @@ const cards = [
   },
   {
     title: "后台托管与网关 Bot",
-    description: "将外部引擎作为后台 daemon 启动，在 /hub 或网页网关中管理，并与原生 ZettCode 会话互通消息。",
+    description: "将外部引擎作为后台 daemon 启动，在 /hub 或网页网关的新建机器人表单中管理，并与原生 ZettCode 会话互通消息。",
     link: "/zh/guide/external-harnesses/background",
     badge: "Daemon 与网关",
   },
@@ -17,9 +17,9 @@ const cards = [
 
 # 外部引擎集成
 
-ZettCode 允许你在同一个终端界面、本地会话记录与多智能体通信体系中，直接驱动 **Claude Code**、**Codex** 与 **Antigravity CLI（AGY）**。
+ZettCode 允许你在同一个终端界面、后台 daemon 与网页网关 Bot 中直接驱动 **Claude Code**、**Codex** 与 **Antigravity CLI（AGY）**，共用原生 ZettCode 会话的本地历史与多智能体通信体系。
 
-每个外部引擎继续沿用自身的登录态、模型目录、工具集与原生恢复机制；ZettCode 负责提供统一的终端交互、本地历史记录、审批/提问面板以及跨会话消息互通。
+每个外部引擎继续沿用自身的登录态、模型目录、工具集与原生恢复机制；ZettCode 负责提供统一的终端交互、本地历史记录、审批/提问面板、网关 Bot 管理与跨会话消息互通。
 
 <DocCards :items="cards" :columns="2" />
 
@@ -29,7 +29,8 @@ ZettCode 允许你在同一个终端界面、本地会话记录与多智能体�
 | --- | --- | --- | --- |
 | 终端前台会话（`/model`） | 支持 | 支持 | macOS / Linux |
 | 后台 daemon（`--harness`） | `claude-code` | `codex`（macOS / Linux） | `agy`（macOS / Linux） |
-| 网页网关 Bot（`zettcode[code-agents]`） | 支持 | 支持 | 支持（插件提供 Gemini） |
+| 网页网关 Bot（**新建机器人 → 后端**） | 内置 | 内置（macOS / Linux） | 内置（macOS / Linux） |
+| 遥测（token、缓存、上下文、速度、调用次数） | token、缓存、上下文、速度、调用次数 | token、缓存、上下文、速度（无调用次数） | 仅上下文 |
 | 原生 `/` 命令与 `@` 补全 | 实时 + 按需发现 | `/compact` + `@skill` 发现 | ACP `available_commands_update` |
 | 推理强度（`/effort`） | 由引擎管理 | 按目录动态提供 | 按目录动态提供 |
 | 本地审批与结构化提问 | 工具/shell/文件 + `AskUserQuestion` | 提权审批 + Plan 提问 | 审批 + 结构化提问 |
@@ -48,4 +49,5 @@ ZettCode 不会代为登录第三方引擎，也不会把你的 ZettCode API Key
 
 - [前台会话与命令适配](/zh/guide/external-harnesses/foreground) — 在 `/model` 中切换引擎、使用各自 `/` 与 `@` 补全及模式控制。
 - [后台托管与网关 Bot](/zh/guide/external-harnesses/background) — 启动外部引擎 daemon 与网页网关 Bot。
+- [上下文与用量](/zh/guide/config/context-and-usage#external-harnesses) — 各引擎上报的 token、缓存、速度与调用次数的口径。
 - [审批与安全沙箱](/zh/guide/terminal/approvals) — 了解前台审批面板与后台 `/inbox` 审批机制。

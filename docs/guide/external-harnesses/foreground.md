@@ -47,6 +47,10 @@ New terminal Codex sessions default to `workspace-write` on supported POSIX host
 - **Claude Code**: Uses Claude Code's native tools and permissions. ZettCode renders `AskUserQuestion` prompts and supported tool, shell, or workspace file approvals (including `Subagent: <tool>` attribution) in local panels.
 - **Antigravity CLI (Auto)**: Runs in AGY's **Auto** permission mode (not ZettCode's `safe` sandbox). AGY may run tools without asking; when it does ask or send a structured question, ZettCode opens a local **Deny / Allow once** or question panel. With the broker connected, AGY can also exchange text messages with other sessions via ZettCode messaging tools.
 
+## Usage, speed, and model calls
+
+The status line and turn footer show the usage the vendor reported: tokens and cache, context occupancy, and measured speed and model calls where the harness provides them. Claude Code reports tokens, cache, context, speed, and model calls; Codex reports tokens, cache, context, and speed without a call count; AGY reports context occupancy only. See [External harness usage](/guide/config/context-and-usage#external-harnesses).
+
 ## Reasoning effort (`/effort`)
 
 - **Codex & AGY**: `/effort` populates levels directly from the vendor's model catalog. Set it before the first message or between turns; `/resume` restores the saved choice.
@@ -56,5 +60,6 @@ Press <kbd>Esc</kbd> or <kbd>Ctrl-C</kbd> to dismiss an open panel or interrupt 
 
 ## Next steps
 
-- [Background daemons & gateway bots](/guide/external-harnesses/background) — run Claude Code, Codex, or AGY in the background.
+- [Background daemons & gateway bots](/guide/external-harnesses/background) — run Claude Code, Codex, or AGY in the background or as gateway bots.
 - [Approvals & sandbox](/guide/terminal/approvals) — approval rules across native and external sessions.
+- [Context and usage](/guide/config/context-and-usage#external-harnesses) — what each vendor reports for tokens, cache, speed, and calls.

@@ -33,11 +33,13 @@ zettcode daemon spawn --name builder --title "tool builder" --permission safe
 | `-w DIR` | Working directory (default: current directory). |
 | `--model NAME` | Model from `zettcode daemon model` (default: first configured model). With `--harness <id>`, an ID from `zettcode daemon model --harness <id>` (omitting it uses that harness's default). |
 | `--effort LEVEL` | Reasoning effort (default: middle of the model's supported range). |
+| `--harness ID` | Run an external harness (`codex`, `claude-code`, `agy`) as a daemon instead of a native ZettCode session. See [Background external harnesses](/guide/external-harnesses/background). |
+| `--collaboration-mode MODE` | `default` or `plan` for a harness that supports it (Codex); independent of the sandbox. |
 | `--compact PERCENT` | Auto-compact threshold as a percentage of context window (`> 0` and `<= 100`, e.g., `60` or `60%`). Overrides `compact_percent` for this run only; pass again on `--resume` to keep it. |
 | `-n`, `--name LABEL` | Label shown in `daemon list`. |
 | `--title TEXT` | Session title (default: generated after the first reply). |
 | `--system TEXT` | Role appended to the system prompt on every turn. |
-| `--permission LEVEL` | `deny`, `ask`, `safe`, or `full` (default for new daemons). Resumed daemons keep their saved level unless overridden. |
+| `--permission LEVEL` | For native daemons: `deny`, `ask`, `safe`, or `full` (default for new daemons). An external harness takes its own modes (`read-only`, `workspace-write`, `deny`, `auto`) as listed in its section. Resumed daemons keep their saved level unless overridden. |
 | `--resume SESSION` | Resume an existing stored session instead of starting a new one. |
 | `--parent-session-id SESSION` | Record an online parent session by exact ID. Inside a ZettCode shell, `self` resolves to `ZETTCODE_SESSION_ID`. |
 | `--json` | Output structured JSON. |
@@ -78,7 +80,7 @@ zettcode daemon spawn --resume <id> --system "You build. Run tests before callin
 - **From a session:** reference it with `@<name>` or let the model call `send_message(to="<id>", message="...")`.
 - **From a shell:** run `zettcode daemon prompt <id> "Run the unit tests"` to send one message without opening a session. The daemon does not reply to the shell, but the turn is saved.
 
-A daemon processes one message at a time. While busy, up to 64 queued messages batch into the next turn, each labeled with its sender; beyond 64, the broker buffers messages until space opens. Transient failures (timeouts, dropped connections, rate limits) retry up to three times from the point of failure.
+A daemon processes one message at a time. While busy, up to 64 queued messages batch into the next turn, each labeled with its sender; beyond 64, the broker buffers messages until space opens. Transient failures (timeouts, dropped connections, rate limits) retry up to three times from the point of failure. An external-harness daemon also publishes its running turn to watchers (see [Web gateway](/guide/multi-agent/gateway)), so the gateway shows a live turn and replaces it with the local journal record when the turn ends.
 
 ## Manage daemons
 
@@ -125,7 +127,9 @@ Open `/hub` in the terminal and press `Tab` to switch across **Graph**, **Sessio
 
 - **`CTX`:** latest measured context tokens and percentage of the recorded model window. On **Daemons** and **Subdaemons**, `→ 80%` (or `— · compact at 80%` before the first call) marks the auto-compaction threshold. A `*` indicates a fallback reading from saved native session metadata when the daemon has not yet reported live context.
 - **`MODEL`:** recorded model name plus the last reported reasoning effort (e.g., `GPT-6.2-sol · high`).
-- **`CACHE`:** cache-read tokens divided by total input tokens across the selected conversation branch (including tool loops, excluding ephemeral `/btw` questions, compaction summaries and abandoned rewind branches). `0.00%` is a measured miss; `—` means no measured input or missing cache counters. External harnesses display vendor-reported counters only.
+- **`CACHE`:** cache-read tokens divided by total input tokens across the selected conversation branch (including tool loops, excluding ephemeral `/btw` questions, compaction summaries and abandoned rewind branches). `0.00%` is a measured miss; `—` means no measured input or missing cache counters. External harnesses display vendor-reported counters only, and a cache share only when the snapshot covers the input the record counts.
+
+Row details (`i`) also show **Tokens**, **Speed**, and **Model calls** from the daemon record. External harnesses show only what the vendor reported — Claude Code reports speed and model calls, Codex reports speed without a call count, and AGY reports neither; see [External harness usage](/guide/config/context-and-usage#external-harnesses).
 
 ### Hub Graph tab
 

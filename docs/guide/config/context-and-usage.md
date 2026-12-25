@@ -91,10 +91,26 @@ The status line displays live session metrics such as `↑18.4k ↓900 · 71.2% 
 | --- | --- |
 | `↑` / `↓` | Cumulative input and output tokens reported by the provider for this session. Repeated history counts as input on every call. |
 | `cached` | Cumulative cache-hit input tokens ÷ cumulative input tokens. Omitted when the provider reports no cache reads. |
-| `tok/s` | Output tokens divided by elapsed time from first token to end of reply (excludes time-to-first-token and tool execution). |
+| `tok/s` | Output tokens divided by elapsed time from first token to end of reply (excludes time-to-first-token and tool execution). For external harnesses, the vendor-measured generation window described in [External harness usage](#external-harnesses). |
 | `ctx` | Latest request occupancy as a percentage of the active model's `context_window`. |
 
 Providers cache an identical request *prefix*. Model switches, compaction, tool schema changes, and cache TTL expiration all reduce the hit rate. These figures are estimates, not a bill—check your provider's dashboard for charges.
+
+## External harness usage {#external-harnesses}
+
+External harnesses report their own telemetry. ZettCode stores what the vendor reported: a counter the vendor does not report stays `—` in `/hub` row details, and the status line and turn footer omit a speed or call count that was not measured. The status line shows measured speed, the turn footer shows tokens, cache, speed, and model calls, and `/hub` row details and the Gateway Dashboard show the recorded totals.
+
+| Metric | Claude Code | Codex | Antigravity CLI (AGY) |
+| --- | --- | --- | --- |
+| Input / output tokens and cache | Yes — input includes cache reads and writes | Yes — thread totals | No |
+| Context occupancy | Yes | Yes | Yes (ACP `usage_update`) |
+| Speed (`tok/s`) | Measured: increase of the vendor's cumulative API-call time paired with the turn's output tokens | Measured: union of streamed output-delta spans paired with the thread's output-token increase | No |
+| Model calls | `num_turns` for the turn | No (`—`) | No (`—`) |
+
+- **Claude Code:** the vendor's cumulative API-call time includes request latency and time-to-first-token, retries, and subagent API calls, so the derived `tok/s` is conservative when subagents or retries run. The first turn of a resumed legacy conversation has no baseline and reports no speed. Model calls are that turn's `num_turns` main-loop round-trips, reported only for an exact non-injected, non-interrupted usage block.
+- **Codex:** the measured window excludes tool execution, time-to-first-token, and gaps between streamed items; a turn whose output arrived in a single delta or was never streamed as deltas has no measured window. Vendor-counted output that was never streamed as deltas has no span, so the rate can read high.
+- **AGY:** ACP carries context occupancy only — no token totals, cache, timing, or call count. Occupancy is dropped when the model changes.
+- A turn the vendor did not report contributes nothing to speed or calls, and a gap in measurement re-bases the baseline instead of pairing earlier and later turns.
 
 ## Token usage (`/usage`) {#token-usage}
 
@@ -118,7 +134,7 @@ Run `/usage` to summarize provider-reported usage across all saved sessions in t
 - **`cached`:** Share of input served from provider cache (`-` if no input or incomplete reporting).
 - **`reasoning`:** Provider-reported reasoning tokens (already included in `out`).
 - **Requests:** Model calls recorded with usage, including compaction calls.
-- **Sessions:** Saved conversations in this workspace, excluding subagent sessions and their usage. Forked history is not double-counted.
+- **Sessions:** Saved conversations in this workspace, excluding subagent sessions and their usage. Forked history is not double-counted. `/usage` reads the native session store, so external-harness sessions are not included; their vendor-reported totals appear in the status line, turn footer, `/hub` row details, and the Gateway Dashboard.
 - **Dates:** Grouped in your local time zone.
 
 On first run, `/usage` scans saved sessions and caches an index in `usage.json` (with one cache file per session under the hidden `.usage` folder) alongside them under `~/.zettcode/sessions`. Delete `usage.json` to force a rebuild on the next `/usage`.

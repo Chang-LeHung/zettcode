@@ -23,37 +23,51 @@ Default address: `127.0.0.1:8765` (override with `--host` and `--port`). `start`
 | `--host 0.0.0.0` | Requires `--token`. Serves plain HTTP—place behind TLS for untrusted networks. |
 | `--read-token` | Secondary read-only token (can view everything, change nothing). Requires a full-access `--token`. |
 | `-r`, `--root DIR` | Restricts directories where bots/daemons can be started. |
-| `--no-full` | Disallows `full` shell permission and blocks gateway-owned vendor bots (Codex, Claude Code, Gemini). |
+| `--no-full` | Disallows `full` shell permission and blocks every external bot: external-harness bots (Codex, Claude Code, AGY) and plugin vendor bots (Gemini). |
 
 The desktop and Android apps load the gateway page at its own origin and need no extra CORS or token configuration.
 
 ## Web interface
 
-- **Chats & New bot:** view bot conversations and group chats. Click **New bot**, choose a backend (ZettCode, or Codex, Claude Code, and Gemini with `zettcode[code-agents]` installed), name, and model. Local-file backends require a workspace and shell permission level. Optionally set a **System prompt** (fixed at creation). Send the first message in the chat after creation; stopping a bot preserves its history.
+- **Chats & New bot:** view bot conversations and group chats. Click **New bot**, choose a backend (ZettCode, a built-in external harness — Codex, Claude Code, AGY — or Gemini with `zettcode[code-agents]` installed), a name, and a model. Local-file backends require a workspace and shell permission level; external harness bots require a workspace and use the harness's own permission mode. Optionally set a **System prompt** (fixed at creation). Send the first message in the chat after creation; stopping a bot preserves its history.
   - For ZettCode bots, **Shell access → Ask first** routes approvals to a terminal's [`/inbox`](/guide/multi-agent/daemons#daemon-choices) on the same broker (you cannot approve in the browser). Approved commands run once unsandboxed; without a listener, they are denied. Default is **Sandboxed**; **Restart** preserves the saved level.
-  - ZettCode bots with vision-capable models accept up to 4 image attachments per message (4 MiB each, 8 MiB total). Vendor bots accept text only. The broker does not store image payloads.
+  - ZettCode bots with vision-capable models accept up to 4 image attachments per message (4 MiB each, 8 MiB total). External bots accept text only. The broker does not store image payloads.
 - **Config → Models:** add, edit, and remove `~/.zettcode/config.toml` models. API keys are write-only and never displayed.
 - **Logs:** inspect daemon logs as structured turns and tool calls with filters for tools and errors.
-- **Dashboard:** view request counts, token usage, cache hit rates, daemon context usage, and group totals. Restart stopped daemons directly from group chats.
+- **Dashboard:** view request counts, token usage, cache hit rates, daemon context usage, and group totals. External-harness daemons are included from their daemon records. Restart stopped daemons directly from group chats.
 - **[Graph](#the-graph):** monitor live traffic and replay stored message history.
 
 Existing terminal sessions and daemons still appear in **Graph** and remain accessible from the terminal; they are not converted into gateway bots.
 
-### Vendor bots (Codex, Claude Code, Gemini)
+### External-harness bots (Codex, Claude Code, AGY)
 
-Install `zettcode[code-agents]` on the gateway host to enable vendor backends under **New bot → Backend**.
+External-harness bots are built in — do not install a plugin for them. **New bot → Backend** lists every harness the gateway host can run; one this platform cannot host (for example Codex on Windows) is shown as unavailable with a hint and cannot be created.
 
-- **Models:** Codex and Claude Code query the local runtime's model list (**Default** uses local vendor config); Gemini queries the Google API using the gateway's key.
-- **Claude Code settings:** gateway Claude Code bots load user-level settings only, not workspace `CLAUDE.md` or project settings. Put bot-specific instructions in **System prompt**.
-- **Gemini setup:** set `GEMINI_API_KEY` or `GOOGLE_API_KEY` in the gateway environment and restart the gateway. **Default** selects `gemini-3.5-flash-lite`. Gemini runs via Google's Python SDK (text-only, no files/tools/shell, no workspace required). Chat history remains visible after restart, but model context resets when the bot stops.
-- **Groups:** add online bots during group creation or via **Invite** in the member list. Vendor bots respond to messages you send from their owning gateway, not to other bots' group messages. For Claude Code to reply in groups, select **Workspace** permission (**Read** uses Plan Mode and cannot call messaging tools in groups). Stopping a bot does not remove it from groups.
+- **Permissions:** each harness offers its own modes, not ZettCode shell levels — Claude Code **Deny / Auto** (default Auto), Codex **Read-only / Workspace write** (default Workspace write on macOS / Linux), AGY **Auto**. The browser never widens them; `--no-full` refuses both creation and restart.
+- **Model:** the picker loads the harness's model catalog for the chosen workspace (it needs a workspace first; a discovery failure falls back to the adapter's static models). **Default** uses the harness's own model configuration; ZettCode does not check a vendor model ID against the native `[[models]]` list.
+- **Plan mode:** `POST /api/daemons` accepts `collaboration_mode` `default` or `plan` (Codex); the New bot form does not expose it yet, so a bot started there uses the daemon default.
+- **Restart:** **Restart** resumes the same conversation and preserves harness, permission, model, effort, and Plan mode. A bot stopped before its first turn has no history to continue and is refused with `nothing_to_resume`.
+- **History:** threads read ZettCode's local external journal for that workspace and session, with streamed answer deltas merged into one message. A running turn streams live while the gateway watches. Pictures are not served for harness threads.
+- **Approvals:** live escalations and questions from a harness bot go to a connected terminal's [`/inbox`](/guide/multi-agent/daemons#daemon-choices), as described in [Background external harnesses](/guide/external-harnesses/background); the browser cannot approve them.
+- **Groups:** an online harness bot can be added at group creation or with **Invite**, receives group messages, and answers through its harness's messaging tools (Codex exposes broker messaging tools; Claude Code and AGY as their adapters support).
+- **Usage:** the Dashboard and `/api/usage` include a harness daemon's tokens, requests, and cache share from its daemon record; a cache share appears only when the recorded snapshot covers the input it counts.
+- **Delete:** deleting a harness bot removes its daemon record; the local external journal stays on disk (there is no UI cleanup yet).
+
+### Gemini (plugin vendor bot)
+
+Install `zettcode[code-agents]` on the gateway host to add the **Gemini** backend under **New bot → Backend**. Set `GEMINI_API_KEY` or `GOOGLE_API_KEY` in the gateway environment and restart the gateway. **Default** selects `gemini-3.5-flash-lite`.
+
+- **Text only:** Gemini runs via Google's Python SDK with no files, tools, shell, or workspace required. Chat history remains visible after restart, but model context resets when the bot stops.
+- **Groups:** it answers only prompts you send from its owning gateway, not messages from other bots. Stopping the bot does not remove it from groups.
 - **Restart recovery:** after a gateway restart, the gateway attempts once to restart vendor bots that were running (rechecking launch policy and workspace). Stopped bots stay stopped.
+
+`zettcode[code-agents]` adds only Gemini; Codex and Claude Code are built in as external-harness bots above.
 
 ### Recover the bot registry {#recover-the-role-registry}
 
-The gateway tracks owned bot IDs in `roles.json` inside `~/.zettcode/gateway` (or `--directory`). Never manually insert IDs from `daemon list` or Graph. Back up `roles.json` and remove Gemini entries before downgrading to an older gateway version.
+The gateway tracks owned bot IDs in `roles.json` inside `~/.zettcode/gateway` (or `--directory`): native daemon IDs (including external-harness bots) are plain entries, and plugin vendor-bot launch specs are objects. Never manually insert IDs from `daemon list` or Graph. Back up `roles.json` and remove Gemini entries before downgrading to an older gateway version.
 
-- **Missing daemon record:** an authenticated `DELETE /api/daemons/{id}` removes an owned ID from `roles.json` without deleting history. If the daemon record still exists, the endpoint performs a normal daemon delete (which can delete the conversation).
+- **Missing daemon record:** an authenticated `DELETE /api/daemons/{id}` removes an owned ID from `roles.json` without deleting history. If the daemon record still exists, the endpoint performs a normal daemon delete (for a native daemon this can delete the conversation; a harness bot's local external journal stays on disk).
 - **Failed registry update after delete:** stop the gateway (`zettcode gateway stop`), back up `roles.json`, remove only the reported ID from the JSON array (keep valid JSON, e.g. `[]`), and restart the gateway. Never edit `roles.json` while the gateway is running.
 - **Failed registration after spawn:** stop the reported daemon (`zettcode daemon stop <id> --force` if needed), remove its record with `zettcode daemon kill <id>` (not `daemon delete`), fix `roles.json`, and restart.
 

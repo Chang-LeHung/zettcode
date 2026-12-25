@@ -77,3 +77,7 @@ Sessions live under `~/.zettcode/sessions/`, grouped by workspace key:
 Empty sessions that never received a message are removed on exit (and swept on next startup if a terminal was killed), unless named with `/title`.
 
 Oversized tool outputs are shown to the model as head-and-tail excerpts with a pointer to the full file in `tool-output/`. Storing them inside the session directory keeps them out of `git status` and workspace searches; legacy `.zett-tool-output` directories from older versions can be deleted safely.
+
+### External harness sessions {#external-harness-sessions}
+
+Foreground and daemon sessions of Claude Code, Codex, and AGY keep their local transcript in a separate journal under `~/.zettcode/daemon/external-history/<workspace key>/<session id>/` (`events.jsonl` and `events.jsonl.meta.json`, or `$ZETTCODE_DAEMON_DIR`). `/resume` lists only foreground journals; `/hub` and the Web Gateway browse daemon journals. Deleting a Gateway harness bot removes its daemon record but leaves this journal on disk.
