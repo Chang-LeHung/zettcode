@@ -8,7 +8,7 @@ from time import monotonic
 
 from zettcode.plugin_api.panels import pressed
 from zettcode.tui import Canvas, Host, MouseAction, MouseEvent, Span, Theme, Widget
-from zettcode.tui.render import Style, blend, display_width, relative_luminance, truncate
+from zettcode.tui.render import Style, blend, display_width, relative_luminance, truncate, wrap_words
 from zettcode.tui.widgets.chrome import KeyHint, accent_ink, draw_key_footer, draw_rule
 
 #: Rows the panel takes: top pad, title, rule, knob label, rail, labels, ``now`` marker, note, rule, keys.
@@ -473,11 +473,15 @@ class EffortPage(Widget):
                 max_width=max(0, self.rect.right - 1 - now_column),
             )
         note = self.notes.get(self.level, "")
+        note_end = rail_y + 3
         if note and rail_y + 3 < footer_y:
-            canvas.draw_text(
-                x, rail_y + 3, truncate(note, room), Style(foreground=theme.subtle, background=surface), max_width=room
-            )
-        if footer_y - 1 > rail_y + 3:
+            note_style = Style(foreground=theme.subtle, background=surface)
+            max_note_rows = max(1, (footer_y - 1) - (rail_y + 3))
+            wrapped_note = wrap_words(note, max(1, room))[:max_note_rows]
+            for offset, row_text in enumerate(wrapped_note):
+                canvas.draw_text(x, rail_y + 3 + offset, truncate(row_text, room), note_style, max_width=room)
+            note_end = rail_y + 3 + len(wrapped_note) - 1
+        if footer_y - 1 > note_end:
             draw_rule(canvas, theme, x, footer_y - 1, room, background=surface)
         draw_key_footer(canvas, theme, x, footer_y, room, _FOOTER_CANDIDATES, background=surface)
 

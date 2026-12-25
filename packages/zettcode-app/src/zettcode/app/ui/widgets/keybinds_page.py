@@ -31,7 +31,7 @@ from zettcode.tui import (
     event_key,
     key_id,
 )
-from zettcode.tui.render import display_width, truncate
+from zettcode.tui.render import display_width, truncate, wrap_words
 from zettcode.tui.widgets.chrome import KeyHint, draw_key_footer, draw_rule
 
 CHROME = 7
@@ -40,6 +40,13 @@ MIN_LIST = 4
 LEFT_FOR_CONVERSATION = 8
 KEY_COL_WIDTH = 36
 LABEL_COL_WIDTH = 24
+
+
+def _pad_cell(text: str, width: int) -> str:
+    """Truncate and pad ``text`` to exact ``width`` display columns (CJK/wide-safe)."""
+    shown = truncate(text, max(1, width - 1), ellipsis=ELLIPSIS) if display_width(text) >= width else text
+    return shown + " " * max(0, width - display_width(shown))
+
 
 _IDLE_FOOTER: tuple[tuple[KeyHint, ...], ...] = (
     (
@@ -178,6 +185,63 @@ class KeybindsPage(Widget):
         elif row_idx >= self._scroll + list_height:
             self._scroll = row_idx - list_height + 1
 
+    def _column_widths(self, room: int) -> tuple[int, int, int]:
+        """Compute responsive ``(label_col, key_col, desc_budget)`` from actual spec widths."""
+        natural_label = max((display_width(spec.label) for spec in self._specs), default=18)
+        natural_key = max(
+            (display_width(self._display_keys(spec.action)) for spec in self._specs),
+            default=10,
+        )
+        natural_key = max(natural_key, display_width("press key\u2026"))
+        avail = max(1, room - 2)
+        wanted_label = natural_label + 2
+        wanted_key = natural_key + 2
+        if avail >= wanted_label + wanted_key + 14:
+            return wanted_label, wanted_key, avail - wanted_label - wanted_key
+        if avail >= 36:
+            key_col = min(wanted_key, max(12, avail * 34 // 100))
+            label_col = min(wanted_label, max(16, avail * 42 // 100))
+            desc_budget = max(0, avail - label_col - key_col)
+            if desc_budget < 10:
+                label_col = min(wanted_label, max(14, avail - key_col))
+                desc_budget = max(0, avail - label_col - key_col)
+            return label_col, key_col, desc_budget
+        key_col = min(wanted_key, max(10, avail * 42 // 100))
+        label_col = max(8, avail - key_col)
+        return label_col, key_col, 0
+
+    def _note_text(self) -> tuple[str, str]:
+        """Return the bottom detail note text and its foreground colour."""
+        theme = self.theme
+        spec = self._specs[self._selected]
+        if self._capturing:
+            return (
+                f"Listening for '{spec.action}' \u2014 press any shortcut (Ctrl/Option/Cmd/Shift combos, F1-F12), "
+                "Backspace to unbind, Esc to cancel",
+                theme.warning,
+            )
+        if self._note:
+            return self._note, theme.accent
+        default_keys = self._default_keys(spec.action)
+        default_disp = format_keybind_keys(default_keys)
+        if not default_keys:
+            default_disp = self._chord_label(spec.action) or default_disp
+        return f"{spec.action} (default: {default_disp}) \u2014 {spec.description}", theme.muted
+
+    def _bottom_geometry(self, room: int, height: int) -> tuple[int, list[str], bool, bool]:
+        """Return ``(list_height, note_lines, show_tip, show_bottom_rule)`` for the current size."""
+        note_text, _ = self._note_text()
+        footer_rows = 1
+        show_bottom_rule = height >= 9
+        show_tip = height >= 11
+        max_note = 2 if height >= 13 else 1 if height >= 7 else 0
+        note_lines = wrap_words(note_text, max(1, room))[:max_note] if max_note else []
+        if not note_lines and max_note:
+            note_lines = [""]
+        bottom_rows = footer_rows + (1 if show_bottom_rule else 0) + len(note_lines) + (1 if show_tip else 0)
+        list_height = max(1, height - LIST_TOP - bottom_rows)
+        return list_height, note_lines, show_tip, show_bottom_rule
+
     def render(self, canvas: Canvas) -> None:
         if self.rect.empty:
             return
@@ -186,6 +250,7 @@ class KeybindsPage(Widget):
         y = self.rect.y
         width = self.rect.width
         height = self.rect.height
+        room = max(1, width - 4)
         canvas.fill(x, y, width, height, Style(background=theme.surface))
 
         custom_count = sum(1 for spec in self._specs if self._current.get(spec.action) != KEYBIND_DEFAULTS[spec.action])
@@ -195,10 +260,10 @@ class KeybindsPage(Widget):
             x + 2,
             title_y,
             (Span("Keybinds", Style(foreground=theme.text, background=theme.surface, bold=True)),),
-            max_width=max(1, width - 4),
+            max_width=room,
         )
         summary_w = display_width(summary)
-        if width - 4 > summary_w + 10:
+        if room > summary_w + 10:
             canvas.draw_spans(
                 x + width - 2 - summary_w,
                 title_y,
@@ -208,11 +273,12 @@ class KeybindsPage(Widget):
         draw_rule(canvas, theme, x + 2, title_y + 1, max(0, width - 4), background=theme.surface)
 
         rows = self._rows()
-        list_height = max(1, height - CHROME)
+        list_height, note_lines, show_tip, show_bottom_rule = self._bottom_geometry(room, height)
         sel_row = self._selected_row_index(rows)
         self._ensure_visible(sel_row, list_height)
         self._scroll = max(0, min(self._scroll, max(0, len(rows) - list_height)))
 
+        label_col, key_col, desc_budget = self._column_widths(room)
         for offset in range(list_height):
             idx = self._scroll + offset
             if idx >= len(rows):
@@ -224,7 +290,7 @@ class KeybindsPage(Widget):
                     x + 2,
                     ry,
                     (Span(payload, Style(foreground=theme.muted, background=theme.surface, bold=True)),),
-                    max_width=max(1, width - 4),
+                    max_width=room,
                 )
                 continue
             if not isinstance(payload, KeybindSpec):
@@ -233,75 +299,72 @@ class KeybindsPage(Widget):
             bg = theme.selection if is_sel else theme.surface
             if is_sel:
                 canvas.fill(x + 1, ry, max(1, width - 2), 1, Style(background=bg))
-            marker = "▸ " if is_sel else "  "
+            marker = "\u25b8 " if is_sel else "  "
             is_custom = self._effective_keys(payload.action) != self._default_keys(payload.action)
             if is_sel and self._capturing:
-                key_text = "press key…"
+                key_text = "press key\u2026"
                 key_fg = theme.warning
             else:
                 key_text = self._display_keys(payload.action)
                 key_fg = theme.accent if is_custom else theme.text
-            label = truncate(payload.label, LABEL_COL_WIDTH - 1, ellipsis=ELLIPSIS).ljust(LABEL_COL_WIDTH)
-            key_cell = truncate(key_text, KEY_COL_WIDTH - 1, ellipsis=ELLIPSIS).ljust(KEY_COL_WIDTH)
+            label = _pad_cell(payload.label, label_col)
+            key_cell = _pad_cell(key_text, key_col)
             spans: list[Span] = [
                 Span(marker, Style(foreground=theme.accent if is_sel else theme.muted, background=bg, bold=is_sel)),
                 Span(label, Style(foreground=theme.text, background=bg, bold=is_sel)),
                 Span(key_cell, Style(foreground=key_fg, background=bg, bold=is_custom or (is_sel and self._capturing))),
             ]
-            used_w = 2 + LABEL_COL_WIDTH + KEY_COL_WIDTH
-            desc_budget = width - 4 - used_w
-            if desc_budget >= 12:
+            if desc_budget >= 10:
                 desc = truncate(payload.description, desc_budget, ellipsis=ELLIPSIS)
                 spans.append(Span(desc, Style(foreground=theme.muted, background=bg)))
-            canvas.draw_spans(x + 2, ry, tuple(spans), max_width=max(1, width - 4))
+            canvas.draw_spans(x + 2, ry, tuple(spans), max_width=room)
 
-        spec = self._specs[self._selected]
-        tip = "Tip: shortcuts need an English input method; switch to ABC/English if keys do not respond."
-        canvas.draw_spans(
-            x + 2,
-            y + height - 4,
-            (
-                Span(
-                    truncate(tip, max(1, width - 4), ellipsis=ELLIPSIS),
-                    Style(foreground=theme.muted, background=theme.surface),
-                ),
-            ),
-            max_width=max(1, width - 4),
-        )
-        note_y = y + height - 3
-        if self._capturing:
-            note = (
-                f"Listening for '{spec.action}' — press any shortcut (Ctrl/Option/Cmd/Shift combos, F1-F12), "
-                "Backspace to unbind, Esc to cancel"
+        footer_y = y + height - 1
+        cursor_y = footer_y - 1
+        if show_bottom_rule and cursor_y >= y + LIST_TOP:
+            draw_rule(canvas, theme, x + 2, cursor_y, max(0, width - 4), background=theme.surface)
+            if len(rows) > list_height:
+                shown_end = min(len(rows), self._scroll + list_height)
+                pos_tag = f" {self._scroll + 1}-{shown_end}/{len(rows)} "
+                tag_w = display_width(pos_tag)
+                if tag_w < room:
+                    canvas.draw_text(
+                        x + 2 + room - tag_w,
+                        cursor_y,
+                        pos_tag,
+                        Style(foreground=theme.muted, background=theme.surface),
+                        max_width=tag_w,
+                    )
+            cursor_y -= 1
+        _, note_fg = self._note_text()
+        for line in reversed(note_lines):
+            if cursor_y < y + LIST_TOP:
+                break
+            canvas.draw_spans(
+                x + 2,
+                cursor_y,
+                (Span(truncate(line, room, ellipsis=ELLIPSIS), Style(foreground=note_fg, background=theme.surface)),),
+                max_width=room,
             )
-            note_fg = theme.warning
-        elif self._note:
-            note = self._note
-            note_fg = theme.accent
-        else:
-            default_keys = self._default_keys(spec.action)
-            default_disp = format_keybind_keys(default_keys)
-            if not default_keys:
-                default_disp = self._chord_label(spec.action) or default_disp
-            note = f"{spec.action} (default: {default_disp}) — {spec.description}"
-            note_fg = theme.muted
-        canvas.draw_spans(
-            x + 2,
-            note_y,
-            (
-                Span(
-                    truncate(note, max(1, width - 4), ellipsis=ELLIPSIS),
-                    Style(foreground=note_fg, background=theme.surface),
+            cursor_y -= 1
+        if show_tip and cursor_y >= y + LIST_TOP:
+            tip = "Tip: shortcuts need an English input method; switch to ABC/English if keys do not respond."
+            canvas.draw_spans(
+                x + 2,
+                cursor_y,
+                (
+                    Span(
+                        truncate(tip, room, ellipsis=ELLIPSIS), Style(foreground=theme.muted, background=theme.surface)
+                    ),
                 ),
-            ),
-            max_width=max(1, width - 4),
-        )
+                max_width=room,
+            )
         draw_key_footer(
             canvas,
             theme,
             x + 2,
-            y + height - 2,
-            max(1, width - 4),
+            footer_y,
+            room,
             _CAPTURE_FOOTER if self._capturing else _IDLE_FOOTER,
             background=theme.surface,
         )
@@ -359,9 +422,11 @@ class KeybindsPage(Widget):
             return True
         if event.action is MouseAction.DOWN and event.button in (0, 1):
             rows = self._rows()
+            room = max(1, self.rect.width - 4)
+            list_height, _, _, _ = self._bottom_geometry(room, self.rect.height)
             rel_y = event.y - (self.rect.y + LIST_TOP)
             idx = self._scroll + rel_y
-            if 0 <= idx < len(rows):
+            if 0 <= rel_y < list_height and 0 <= idx < len(rows):
                 kind, payload = rows[idx]
                 if kind == "spec" and isinstance(payload, KeybindSpec):
                     spec_idx = self._specs.index(payload)

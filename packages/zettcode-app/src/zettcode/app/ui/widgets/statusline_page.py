@@ -11,7 +11,7 @@ from zettcode.plugin_api.switch import SWITCH_WIDTH, Rail, draw_switch
 from zettcode.presenters import labels
 from zettcode.presenters.statusline import GAP, PET, Part, Row
 from zettcode.tui import ARROW_DOWN, ARROW_UP, SEPARATOR, Canvas, Host, MouseAction, MouseEvent, Span, Widget
-from zettcode.tui.render import Style, blend, display_width, truncate
+from zettcode.tui.render import Style, blend, display_width, truncate, wrap_words
 from zettcode.tui.widgets.chrome import KeyHint, accent_ink, draw_key_footer, draw_rule
 
 #: Rows the panel needs besides the list: top pad, title, rule, three preview rows, gap, then below the list
@@ -261,13 +261,24 @@ class StatuslinePage(Widget):
             self.mark = part
         return True
 
+    def _name_width(self) -> int:
+        """Return responsive part-name column width: grows for custom plugin parts, shrinks on narrow screens."""
+        room = max(0, self.rect.width - 4)
+        switch_block = SWITCH_WIDTH + 1 + WORD_WIDTH
+        natural = max((display_width(part.name) for part in self.parts), default=NAME_WIDTH)
+        desired = max(NAME_WIDTH, natural + 1) if room >= 72 else NAME_WIDTH
+        avail = room - 2 - switch_block
+        if avail < desired:
+            return max(8, min(desired, avail))
+        return min(desired, 24)
+
     def _view(self) -> int:
         """Return how many rows of the list the panel has room for."""
         return max(1, self.rect.height - CHROME)
 
     def _switch_column(self) -> int:
         """Return the column the first switch cell is in."""
-        return self.rect.x + 2 + 2 + NAME_WIDTH
+        return self.rect.x + 2 + 2 + self._name_width()
 
     def _reveal(self) -> None:
         """Scroll the list the least that shows the marked part, and its heading when it is the first of its row."""
@@ -324,20 +335,36 @@ class StatuslinePage(Widget):
                 right = labels.status_right()
             self._draw_preview(canvas, (left, right), self.rect.y + 3 + offset, active=title == marked_row)
         self._reveal()
-        self._draw_list(canvas)
         part = self.parts[self.mark]
         description = (
             f"{part.name}: {part.summary}" if self.shown[part.name] else f"{part.name} is hidden: {part.summary}"
         )
         head = f"{part.name}:" if self.shown[part.name] else f"{part.name} is hidden:"
-        canvas.draw_text(
-            x,
-            self.rect.bottom - 2,
-            truncate(description, room),
-            Style(foreground=theme.subtle, background=surface),
-            max_width=room,
-        )
-        canvas.draw_text(x, self.rect.bottom - 2, head, bold, max_width=min(room, display_width(head)))
+        desc_lines = wrap_words(description, max(1, room))
+        self._draw_list(canvas)
+        # CHROME reserves rect.bottom - 3 between the list and rect.bottom - 2; reuse it when the summary wraps.
+        if len(desc_lines) > 1 and self.rect.bottom - 3 >= self.rect.y + LIST_TOP + self._view():
+            top_y = self.rect.bottom - 3
+            canvas.draw_text(
+                x, top_y, desc_lines[0], Style(foreground=theme.subtle, background=surface), max_width=room
+            )
+            canvas.draw_text(x, top_y, head, bold, max_width=min(room, display_width(head)))
+            canvas.draw_text(
+                x,
+                self.rect.bottom - 2,
+                truncate(desc_lines[1], room),
+                Style(foreground=theme.subtle, background=surface),
+                max_width=room,
+            )
+        else:
+            canvas.draw_text(
+                x,
+                self.rect.bottom - 2,
+                truncate(description, room),
+                Style(foreground=theme.subtle, background=surface),
+                max_width=room,
+            )
+            canvas.draw_text(x, self.rect.bottom - 2, head, bold, max_width=min(room, display_width(head)))
         draw_key_footer(canvas, theme, x, self.rect.bottom - 1, room, self._FOOTER_CANDIDATES, background=surface)
 
     def _draw_preview(self, canvas: Canvas, sides: tuple[Row, Row], y: int, *, active: bool = False) -> None:
@@ -400,7 +427,9 @@ class StatuslinePage(Widget):
         x = self.rect.x + 2
         right = self.rect.right - 2
         view = self._view()
-        groove = blend(theme.muted, surface, 0.55)
+        name_w = self._name_width()
+        switch = self._switch_column()
+        scrollable = len(self._lines) > view
         now = self._now()
         for offset in range(view):
             index = self.top + offset
@@ -420,32 +449,40 @@ class StatuslinePage(Widget):
             rail = self.switches[part.name]
             on = rail.position(now)
             marked = at == self.mark
-            lit = blend(theme.muted, theme.text, 0.55) if on < 0.5 else theme.text
-            name_style = Style(foreground=lit if on >= 0.5 else blend(theme.muted, surface, 0.25), background=surface)
+            band = theme.selection if marked else surface
+            groove = blend(theme.muted, band, 0.55)
             if marked:
-                name_style = Style(foreground=theme.text, background=surface, bold=True)
-                canvas.draw_text(x, y, "\u25b8", Style(foreground=theme.accent, background=surface, bold=True))
-            canvas.draw_text(x + 2, y, truncate(part.name, NAME_WIDTH), name_style, max_width=NAME_WIDTH)
-            switch = self._switch_column()
-            self._draw_switch(canvas, y, switch, on, groove)
+                canvas.fill(x, y, max(0, right - x), 1, Style(background=band))
+                canvas.draw_text(x, y, "\u25b8", Style(foreground=theme.accent, background=band, bold=True))
+            lit = blend(theme.muted, theme.text, 0.55) if on < 0.5 else theme.text
+            name_style = Style(foreground=lit if on >= 0.5 else blend(theme.muted, band, 0.25), background=band)
+            if marked:
+                name_style = Style(foreground=theme.text, background=band, bold=True)
+            canvas.draw_text(x + 2, y, truncate(part.name, name_w), name_style, max_width=name_w)
+            if switch + SWITCH_WIDTH <= right:
+                draw_switch(canvas, theme, y, switch, on, groove, background=band)
             word = "shown" if rail.selected else "hidden"
-            canvas.draw_text(
-                switch + SWITCH_WIDTH + 1,
-                y,
-                word,
-                Style(
-                    foreground=theme.accent if rail.selected else blend(theme.muted, surface, 0.25),
-                    background=surface,
-                ),
-            )
+            word_x = switch + SWITCH_WIDTH + 1
+            word_room = max(0, min(WORD_WIDTH, right - word_x))
+            if word_room > 0:
+                canvas.draw_text(
+                    word_x,
+                    y,
+                    truncate(word, word_room),
+                    Style(
+                        foreground=theme.accent if rail.selected else blend(theme.muted, band, 0.25),
+                        background=band,
+                    ),
+                    max_width=word_room,
+                )
             start = switch + SWITCH_WIDTH + 1 + WORD_WIDTH + 1
-            room = right - 2 - start
+            room = right - (2 if scrollable else 0) - start
             if room >= MIN_DESCRIPTION:
                 canvas.draw_text(
                     start,
                     y,
                     truncate(part.summary, room),
-                    Style(foreground=blend(theme.muted, surface, 0.15), background=surface),
+                    Style(foreground=blend(theme.muted, band, 0.15), background=band),
                     max_width=room,
                 )
         # A mark at the edge says there is more list than the screen could give it.

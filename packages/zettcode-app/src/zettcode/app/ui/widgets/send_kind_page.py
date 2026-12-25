@@ -8,9 +8,17 @@ from dataclasses import dataclass
 from zettcode._compat import StrEnum
 from zettcode.plugin_api.panels import pressed
 from zettcode.tui import MARKER, PROMPT, SEPARATOR, Canvas, Host, MouseAction, MouseEvent, Widget
-from zettcode.tui.render import Style, truncate
+from zettcode.tui.render import Style, display_width, truncate, wrap_words
+from zettcode.tui.widgets.chrome import KeyHint, draw_key_footer, draw_rule
 
 from .follow_up import one_line
+
+_FOOTER_CANDIDATES: tuple[tuple[KeyHint, ...], ...] = (
+    (("Enter", "choose"), ("f", "follow up"), ("s", "steer"), ("Esc", "keep editing the draft")),
+    (("Enter", "choose"), ("f", "follow up"), ("s", "steer"), ("Esc", "cancel")),
+    (("f", "follow up"), ("s", "steer"), ("Esc", "cancel")),
+    (("Esc", "cancel"),),
+)
 
 
 class SendKind(StrEnum):
@@ -161,33 +169,72 @@ class SendKindPage(Widget):
         return True
 
     def render(self, canvas: Canvas) -> None:
-        """Fill the panel, then draw the question, the draft, the options, and the keys."""
+        """Fill the panel, then draw the question, the draft, the options, optional detail wrap, and the keys."""
         if self.rect.empty:
             return
         theme = self.theme
-        canvas.fill(self.rect.x, self.rect.y, self.rect.width, self.rect.height, Style(background=theme.surface_alt))
+        surface = theme.surface_alt
+        canvas.fill(self.rect.x, self.rect.y, self.rect.width, self.rect.height, Style(background=surface))
         x = self.rect.x + 2
         room = max(0, self.rect.width - 4)
         canvas.draw_text(
-            x, self.rect.y + 1, truncate(self.QUESTION, room), Style(foreground=theme.text, bold=True), max_width=room
+            x,
+            self.rect.y + 1,
+            truncate(self.QUESTION, room),
+            Style(foreground=theme.text, background=surface, bold=True),
+            max_width=room,
         )
-        draft = f"{PROMPT} {one_line(self.message)}"
-        canvas.draw_text(x, self.rect.y + 3, truncate(draft, room), Style(foreground=theme.accent), max_width=room)
+        draft_text = f"{PROMPT} {one_line(self.message)}"
+        canvas.draw_text(
+            x,
+            self.rect.y + 3,
+            truncate(draft_text, room),
+            Style(foreground=theme.accent, background=surface),
+            max_width=room,
+        )
         for index, option in enumerate(self.options):
             self._render_option(canvas, self.rect.y + 5 + index, index, option)
-        hint_y = self.rect.y + 5 + len(self.options) + 1
-        if hint_y < self.rect.bottom:
-            canvas.draw_text(x, hint_y, truncate(self.HINT, room), Style(foreground=theme.muted), max_width=room)
+        footer_y = self.rect.bottom - 1
+        after_options = self.rect.y + 5 + len(self.options)
+        # When taller than SEND_KIND_ROWS and the selected option or draft was truncated, wrap it cleanly below.
+        if footer_y - after_options >= 3 and room >= 16:
+            selected_opt = self.options[self.selected]
+            full_opt = f"{selected_opt.label}: {selected_opt.detail}"
+            detail_lines: list[str] = []
+            if display_width(draft_text) > room:
+                detail_lines.extend(wrap_words(draft_text, room))
+            if display_width(f"  1. {selected_opt.label:<10}{selected_opt.detail} ({selected_opt.key})") > room:
+                detail_lines.extend(wrap_words(full_opt, room))
+            spare = footer_y - 1 - (after_options + 1)
+            if detail_lines and spare >= 1:
+                muted = Style(foreground=theme.subtle, background=surface)
+                for idx, line in enumerate(detail_lines[:spare]):
+                    canvas.draw_text(x, after_options + 1 + idx, truncate(line, room), muted, max_width=room)
+            draw_rule(canvas, theme, x, footer_y - 1, room, background=surface)
+        if footer_y > after_options:
+            draw_key_footer(canvas, theme, x, footer_y, room, _FOOTER_CANDIDATES, background=surface)
 
     def _render_option(self, canvas: Canvas, y: int, index: int, option: SendOption) -> None:
-        """Draw one numbered row, banding the highlighted one."""
+        """Draw one numbered row, banding the highlighted one and always keeping its shortcut key visible."""
         theme = self.theme
+        surface = theme.surface_alt
         selected = index == self.selected
         if selected:
             style = Style(foreground=theme.text, background=theme.selection, bold=True)
             canvas.fill(self.rect.x + 1, y, max(0, self.rect.width - 2), 1, style)
         else:
-            style = Style(foreground=theme.text)
+            style = Style(foreground=theme.text, background=surface)
         marker = f"{MARKER} " if selected else "  "
-        text = f"{index + 1}. {option.label:<10}{option.detail} ({option.key})"
-        canvas.draw_text(self.rect.x + 2, y, marker + text, style, max_width=max(0, self.rect.width - 4))
+        room = max(0, self.rect.width - 4)
+        full = f"{marker}{index + 1}. {option.label:<10}{option.detail} ({option.key})"
+        if display_width(full) <= room:
+            canvas.draw_text(self.rect.x + 2, y, full, style, max_width=room)
+            return
+        head = f"{marker}{index + 1}. {option.label:<10}"
+        tail = f" ({option.key})"
+        detail_room = room - display_width(head) - display_width(tail)
+        if detail_room >= 4:
+            shown = f"{head}{truncate(option.detail, detail_room)}{tail}"
+        else:
+            shown = truncate(f"{marker}{index + 1}. {option.label}{tail}", room)
+        canvas.draw_text(self.rect.x + 2, y, shown, style, max_width=room)
