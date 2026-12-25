@@ -213,12 +213,18 @@ class BotOrchestratorExtension(AgentExtension):
         @tool(
             name=BOT_DISPATCH_TASK_TOOL,
             guidelines=(
-                "Use to delegate a scoped implementation or verification task to an isolated git worktree daemon.",
-                "The call creates the task record, git worktree, worker daemon, and execution brief; the worker's "
-                "final reply arrives as an ordinary message in this conversation when its turn ends, and the daemon "
-                "stays idle for follow-ups via send_message to its daemon_session_id.",
-                "Pass branch or base_ref to choose the worktree's branch and base, permission to override the worker's "
-                "shell permission, and model or effort to override the Bot's configured defaults.",
+                "Use only for a user-assigned task (a deliverable the user asked for): the call records it in the Bot "
+                "task ledger / Bot Tasks panel, creates the git worktree, spawns a worker daemon, and sends the "
+                "execution brief; the worker's final reply arrives as an ordinary message in this conversation when "
+                "its turn ends, and the daemon stays idle for follow-ups via send_message to its daemon_session_id.",
+                "Internal quality steps the Bot starts for itself — independent code review, re-review rounds, "
+                "verification or fix passes on an existing deliverable — are not user tasks: do not call this tool "
+                "and do not create a task record for them. Start a plain daemon directly instead (`daemon spawn "
+                "--name <label> --workspace <worktree> --parent-session-id self`, then send_message to that daemon "
+                "and wait for its reply, just like /code-review does), keep it read-only where appropriate, and "
+                "handle any fixes within the recorded task they belong to.",
+                "Pass branch or base_ref to choose the worktree's branch and base, permission to override the "
+                "worker's shell permission, and model or effort to override the Bot's configured defaults.",
                 "Track the task with bot_list_tasks / bot_get_task and record its outcome yourself with "
                 "bot_update_task.",
             ),
@@ -232,10 +238,10 @@ class BotOrchestratorExtension(AgentExtension):
             model: str | None = None,
             effort: str | None = None,
         ) -> str:
-            """Dispatch a scoped coding or verification task to an isolated git worktree daemon.
+            """Dispatch a user-assigned task to an isolated git worktree daemon.
 
             Args:
-                title: Short human-readable title shown in the Bot Tasks sidebar.
+                title: Short human-readable title shown in the Bot Tasks panel.
                 prompt: Complete instructions for the worktree daemon (context, files, checks to run).
                 branch: Optional git branch name; defaults to ``bot/<bot_id>/<task_id>``.
                 base_ref: Optional git base ref/branch; defaults to the Bot's base_branch or repo HEAD.
@@ -269,7 +275,7 @@ class BotOrchestratorExtension(AgentExtension):
         @tool(
             name=BOT_LIST_TASKS_TOOL,
             guidelines=(
-                "Use to list this Bot's worktree task records, optionally filtered by stored status "
+                "Use to list this Bot's user-assigned task records, optionally filtered by stored status "
                 "(running, completed, failed, or cancelled).",
                 "Tasks are returned in creation order, oldest first; use bot_get_task for live daemon state and the "
                 "worker's latest reply.",
@@ -313,8 +319,8 @@ class BotOrchestratorExtension(AgentExtension):
         @tool(
             name=BOT_GET_TASK_TOOL,
             guidelines=(
-                "Use to inspect one task's stored fields, prompt, live worker daemon state (status, context, tokens, "
-                "speed, model calls), and the worker's latest assistant reply.",
+                "Use to inspect one user-assigned task's stored fields, prompt, live worker daemon state (status, "
+                "context, tokens, speed, model calls), and the worker's latest assistant reply.",
                 "Live daemon fields and last_reply are null when the worker daemon or its transcript is unavailable.",
             ),
         )
