@@ -415,6 +415,22 @@ def measure(
     )
 
 
+#: A stored report's cache key: file stamp, counter label, window, reported total and tool ids.
+StoredKey: TypeAlias = tuple[object, str, int, int | None, tuple[int, ...]]
+
+
+def _stored_key(
+    *,
+    stamp: object,
+    tools: Sequence[ToolDefinition],
+    window: int,
+    tokenizer: Tokenizer,
+    reported: int | None,
+) -> StoredKey:
+    """Return what one stored request report depends on besides its messages."""
+    return (stamp, tokenizer.label, window, reported, tuple(id(tool) for tool in tools))
+
+
 class ContextExtension(AgentExtension):
     """Remember the request the runtime assembled for the last model call.
 
@@ -440,6 +456,13 @@ class ContextExtension(AgentExtension):
         #: opening `/context` twice cost nothing the second time; it is dropped
         #: when the counter changes, because the estimate and the encoder disagree.
         self._counts: dict[str, SessionCounts] = {}
+        #: Per session, the last stored-session report and what it was measured from.
+        #: The messages and tools are kept alive beside it: the count cache is keyed
+        #: by object identity, and a freed message's id could otherwise be reused.
+        self._stored: dict[
+            str,
+            tuple[StoredKey, tuple[AnyMessage, ...], tuple[ToolDefinition, ...], ContextReport],
+        ] = {}
 
     priority = 112  # Observe the request after model-specific tool discovery.
 
@@ -539,7 +562,17 @@ class ContextExtension(AgentExtension):
         if assembled is None:
             return None
         messages, tools = assembled
-        label = tokenizer.label
+        counts = self._counts_for(session_id, tokenizer.label, messages, tools)
+        return measure(messages, tools, window=window, tokenizer=tokenizer, counts=counts, reported=reported)
+
+    def _counts_for(
+        self,
+        session_id: str,
+        label: str,
+        messages: Sequence[AnyMessage],
+        tools: Sequence[ToolDefinition],
+    ) -> Counts:
+        """Return the count cache for this counter, dropping items no longer carried."""
         cached = self._counts.get(session_id)
         if cached is None or cached.measured_by != label:
             cached = SessionCounts(measured_by=label)
@@ -550,4 +583,65 @@ class ContextExtension(AgentExtension):
             # and its key must not outlive the object it stands for.
             del counts[key]
         self._counts[session_id] = cached
-        return measure(messages, tools, window=window, tokenizer=tokenizer, counts=counts, reported=reported)
+        return counts
+
+    def cached_stored_report(
+        self,
+        session_id: str,
+        *,
+        stamp: object,
+        tools: Sequence[ToolDefinition],
+        window: int,
+        tokenizer: Tokenizer,
+        reported: int | None,
+    ) -> ContextReport | None:
+        """Return a stored report measured from the same file and counter, if one is cached.
+
+        The caller asks this before parsing the stored lines: a hit costs no pydantic
+        validation and no token counting.
+        """
+        cached = self._stored.get(session_id)
+        if cached is None:
+            return None
+        key = _stored_key(stamp=stamp, tools=tools, window=window, tokenizer=tokenizer, reported=reported)
+        return cached[3] if cached[0] == key else None
+
+    def stored_report(
+        self,
+        session_id: str,
+        *,
+        stamp: object,
+        messages: Sequence[AnyMessage],
+        tools: Sequence[ToolDefinition],
+        window: int,
+        tokenizer: Tokenizer,
+        reported: int | None,
+    ) -> ContextReport:
+        """Measure a request rebuilt from a session file and cache it by stamp and tools.
+
+        Args:
+            session_id: Session the request belongs to.
+            stamp: File identity ``(size, mtime_ns)`` the messages were read at.
+            messages: System prompt, checkpoint summary and stored tail.
+            tools: Tool schemas the runtime would offer.
+            window: Tokens the model can carry.
+            tokenizer: Counter that measures the shares.
+            reported: Tokens the provider counted for this request, if it did.
+        """
+        key = _stored_key(stamp=stamp, tools=tools, window=window, tokenizer=tokenizer, reported=reported)
+        cached = self._stored.get(session_id)
+        if cached is not None and cached[0] == key:
+            return cached[3]
+        stored_messages = tuple(messages)
+        stored_tools = tuple(tools)
+        counts = self._counts_for(session_id, tokenizer.label, stored_messages, stored_tools)
+        report = measure(
+            stored_messages,
+            stored_tools,
+            window=window,
+            tokenizer=tokenizer,
+            counts=counts,
+            reported=reported,
+        )
+        self._stored[session_id] = (key, stored_messages, stored_tools, report)
+        return report

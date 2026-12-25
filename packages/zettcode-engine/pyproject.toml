@@ -49,9 +49,23 @@ path = "src/zettcode/version.py"
 # `zettcode/__init__.py`, so the namespace is the union of what is installed.
 [tool.hatch.build.targets.wheel]
 packages = ["src/zettcode"]
+exclude = [
+  # The optional Rust session core is built locally; its crate and native output are not published.
+  "src/zettcode/engine/storage/_session_core",
+  "src/zettcode/engine/storage/_session_core*.so",
+  "src/zettcode/engine/storage/_session_core*.pyd",
+]
 
 [tool.hatch.build.targets.sdist]
 include = ["/src", "/pyproject.toml"]
+exclude = [
+  "src/zettcode/engine/storage/_session_core/target",
+  "src/zettcode/engine/storage/_session_core*.so",
+  "src/zettcode/engine/storage/_session_core*.pyd",
+  "src/zettcode/engine/storage/_session_core*.dylib",
+  "src/zettcode/engine/storage/_session_core*.dll",
+  "src/zettcode/engine/storage/_session_core*.pdb",
+]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

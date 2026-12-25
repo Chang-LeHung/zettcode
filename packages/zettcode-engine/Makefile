@@ -5,7 +5,18 @@
 
 UV ?= uv
 
-.PHONY: test lint typecheck
+.PHONY: test lint typecheck rust
+
+# Build the optional Rust session core extension (_session_core.abi3.so).
+rust:
+	@cd src/zettcode/engine/storage/_session_core && PYO3_USE_ABI3_FORWARD_COMPATIBILITY=1 cargo build --release && \
+	if [ -f target/release/lib_session_core.dylib ]; then \
+		rm -f ../_session_core.abi3.so && cp target/release/lib_session_core.dylib ../_session_core.abi3.so; \
+	elif [ -f target/release/lib_session_core.so ]; then \
+		rm -f ../_session_core.abi3.so && cp target/release/lib_session_core.so ../_session_core.abi3.so; \
+	elif [ -f target/release/_session_core.dll ]; then \
+		rm -f ../_session_core.pyd && cp target/release/_session_core.dll ../_session_core.pyd; \
+	fi
 
 # This distribution's tests only, with the pytest configuration in this package's `pyproject.toml`.
 test:

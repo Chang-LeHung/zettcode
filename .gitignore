@@ -48,3 +48,11 @@ packages/zettcode-tui/src/zettcode/tui/render/_tui_core*.dll
 packages/zettcode-tui/src/zettcode/tui/render/_tui_core*.pdb
 dist-tui/
 **/*.rs.bk
+
+# Rust session core build artifacts and compiled native extension.
+packages/zettcode-engine/src/zettcode/engine/storage/_session_core/target/
+packages/zettcode-engine/src/zettcode/engine/storage/_session_core*.so
+packages/zettcode-engine/src/zettcode/engine/storage/_session_core*.pyd
+packages/zettcode-engine/src/zettcode/engine/storage/_session_core*.dylib
+packages/zettcode-engine/src/zettcode/engine/storage/_session_core*.dll
+packages/zettcode-engine/src/zettcode/engine/storage/_session_core*.pdb
