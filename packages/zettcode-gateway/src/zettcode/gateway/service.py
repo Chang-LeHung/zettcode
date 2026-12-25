@@ -2083,12 +2083,15 @@ def _label(value: object) -> str | None:
 def _role_text(value: object) -> str | None:
     """Return a daemon's role prompt from a form field, or ``None`` when it is blank.
 
-    A null character is refused before it reaches a daemon's command line, where it cannot be passed.
+    A character a daemon's command line cannot carry is refused before anything is started: a null character, which
+    no argument can hold, or an unpaired surrogate, which has no UTF-8 encoding for one.
     """
     if value is not None and not isinstance(value, str):
         raise GatewayError(400, "invalid", "A system prompt is text")
     if value is not None and "\x00" in value:
         raise GatewayError(400, "invalid", "A system prompt cannot contain a null character")
+    if value is not None and any(unicodedata.category(char) == "Cs" for char in value):
+        raise GatewayError(400, "invalid", "A system prompt cannot contain an unpaired surrogate")
     return (value or "").strip() or None
 
 
