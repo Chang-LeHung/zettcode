@@ -638,13 +638,8 @@ impl<'de> Deserialize<'de> for TagsStub {
 
 /// `cache_reported` before the Python before-validator: only an actual bool survives; anything else
 /// (missing, null, number, string) becomes `false`.
+#[derive(Default)]
 struct CacheReported(bool);
-
-impl Default for CacheReported {
-    fn default() -> Self {
-        CacheReported(false)
-    }
-}
 
 impl<'de> Deserialize<'de> for CacheReported {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
@@ -2864,7 +2859,7 @@ fn scan_ledger_rust(path: &str, start_offset: usize) -> Option<LedgerScan> {
         line.pop();
         if MESSAGE_MARKS
             .iter()
-            .any(|mark| memmem::find(&line, *mark).is_some())
+            .any(|mark| memmem::find(&line, mark).is_some())
         {
             entries += 1;
         }
@@ -3413,7 +3408,7 @@ mod tests {
             );
         }
         let mut digits = b"{\"x\":\"".to_vec();
-        digits.extend(std::iter::repeat(b'9').take(PYTHON_MIN_INT_DIGITS));
+        digits.extend(std::iter::repeat_n(b'9', PYTHON_MIN_INT_DIGITS));
         digits.extend_from_slice(b"\"}");
         assert!(!line_needs_python(&digits));
         digits.insert(digits.len() - 2, b'9');
