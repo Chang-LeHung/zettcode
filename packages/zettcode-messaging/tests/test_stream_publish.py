@@ -126,6 +126,13 @@ async def test_multibyte_text_is_cut_to_the_escaped_json_weight_and_reassembles_
     assert "".join(texts) == burst
 
 
+def test_escaped_weight_matches_what_a_character_weighs_in_json():
+    from zettcode.messaging.messenger import _escaped_weight
+
+    for char in ("a", '"', "\\", "\b", "\f", "\n", "\r", "\t", "\x00", "\x1f", "\x7f", "汉", "😀", "\ud800"):
+        assert _escaped_weight(char) == len(json.dumps(char)) - 2, repr(char)
+
+
 async def test_empty_text_sends_nothing_and_a_full_ascii_line_stays_one_line():
     wire = Wire()
     messenger = Messenger(wire)  # type: ignore[arg-type]
