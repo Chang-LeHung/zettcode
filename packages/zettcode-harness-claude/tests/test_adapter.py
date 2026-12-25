@@ -10,6 +10,7 @@ from claude_agent_sdk import (
     CLINotFoundError,
     ResultMessage,
     StreamEvent,
+    SystemMessage,
     TextBlock,
     ToolResultBlock,
     ToolUseBlock,
@@ -19,6 +20,7 @@ from claude_agent_sdk import (
 from zettcode import harness_claude
 from zettcode.harness import (
     AssistantText,
+    HarnessCommand,
     HarnessModel,
     HarnessUnavailable,
     OpenOptions,
@@ -68,6 +70,84 @@ async def test_discovery_is_tool_free_and_keeps_the_selectable_alias(tmp_path, m
     client.get_server_info.assert_awaited_once_with()
     client.query.assert_not_called()
     client.disconnect.assert_awaited_once_with()
+
+
+async def test_discovery_tolerates_additive_model_and_server_fields(tmp_path, monkeypatch):
+    client = AsyncMock()
+    client.get_server_info.return_value = {
+        "models": [
+            {
+                "value": "opus",
+                "resolvedModel": "deepseek-v4-pro[1m]",
+                "displayName": "Opus",
+                "family": "opus",
+                "futureField": {"nested": [1, 2]},
+            },
+            {
+                "value": "new-model",
+                "resolvedModel": "claude-new-model",
+                "displayName": "New",
+                "supportedEffortLevels": ["low", "high"],
+            },
+            {"value": "alias-only", "displayName": "Alias", "contextWindow": 200_000},
+            {"value": 7, "unexpected": True},
+            "not-a-row",
+        ],
+        "output_style": "default",
+        "available_output_styles": ["default", "future"],
+        "futureServerInfo": {"capabilities": ["x"]},
+    }
+    monkeypatch.setattr(harness_claude, "ClaudeSDKClient", lambda **_: client)
+    assert await harness_claude.discover_models(tmp_path) == (
+        HarnessModel("opus", "deepseek-v4-pro[1m] (opus)"),
+        HarnessModel("new-model", "claude-new-model (new-model)"),
+        HarnessModel("alias-only", "Alias (alias-only, unresolved alias)"),
+    )
+
+
+class _FutureBlock:
+    pass
+
+
+async def test_turns_tolerate_additive_init_fields_and_unknown_content_blocks():
+    client = AsyncMock()
+    prompt_id = None
+
+    async def query(prompt):
+        nonlocal prompt_id
+        async for frame in prompt:
+            prompt_id = frame["uuid"]
+
+    async def events():
+        yield SystemMessage(
+            "init",
+            {
+                "session_id": VENDOR_ID,
+                "model": "claude-current",
+                "slash_commands": ["/compact"],
+                "skills": [{"name": "my-skill", "description": "Skill", "futureField": True}],
+                "plugins": [{"name": "future-plugin"}],
+                "futureInitField": {"nested": [1]},
+            },
+        )
+        yield AssistantMessage(
+            [_FutureBlock(), TextBlock("answer")],
+            "claude-current",
+            session_id=VENDOR_ID,
+            message_id="message-1",
+            user_message_uuid=prompt_id,
+        )
+        yield StreamEvent("wire", VENDOR_ID, {"type": "future_event", "value": 1}, user_message_uuid=prompt_id)
+        yield ResultMessage("success", 1, 1, False, 1, VENDOR_ID, result="answer", user_message_uuid=prompt_id)
+
+    client.query = query
+    client.receive_messages = events
+    conversation = harness_claude.ClaudeConversation(client, VENDOR_ID)
+    assert [event async for event in conversation.turn(Prompt("hello"))] == [
+        AssistantText("answer"),
+        TurnEnd("answer", telemetry=TurnTelemetry("claude-current", generation_total_seconds=0.001)),
+    ]
+    assert conversation.available_commands == (HarnessCommand("/compact"), HarnessCommand("/my-skill", "Skill", ""))
 
 
 async def test_discovery_disconnects_on_cancelled_startup(tmp_path, monkeypatch):

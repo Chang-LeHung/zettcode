@@ -1,4 +1,4 @@
-"""The pinned SDK's synchronous App Server transport and its restricted request handler."""
+"""The compatible SDK's synchronous App Server transport and its restricted request handler."""
 
 from __future__ import annotations
 
@@ -123,7 +123,7 @@ class DenyClient(CodexClient):
             return tools.finish(call_id, future, result)
 
     def _reader_loop(self) -> None:
-        # SDK 0.174.0 invokes its synchronous approval handler inline, without the wire ID.
+        # SDK 0.174+ invokes its synchronous approval handler inline, without the wire ID.
         # Keep its router, but let interactive replies race with withdrawal under our turn lock.
         try:
             while True:
@@ -274,7 +274,7 @@ class DenyClient(CodexClient):
                     self._commands[ident] = command, cwd
 
     def _read_message(self) -> dict[str, JsonValue]:
-        # SDK 0.174.0 has no sticky reader failure: protect calls made after it has failed the last
+        # SDK 0.174+ has no sticky reader failure: protect calls made after it has failed the last
         # pending waiter, including when an unsolicited request arrived while no call was in flight.
         try:
             message = super()._read_message()
@@ -292,8 +292,9 @@ class DenyClient(CodexClient):
             else:
                 params = message.get("params")
                 thread_id = params.get("threadId") if isinstance(params, dict) else None
-                if self.thread_id is not None and thread_id is not None and thread_id != self.thread_id:
-                    raise self._reject("Codex returned an event for another thread")
+                # Unknown/future notifications are ignored by the turn consumer. Known turn-scoped
+                # events validate their own thread below (terminal events, withdrawals, items and
+                # deltas), so an additive notification mentioning another thread cannot poison us.
                 if message["method"] == "serverRequest/resolved":
                     resolved = request_id(params.get("requestId")) if isinstance(params, dict) else None
                     if resolved is None or not thread_id or thread_id != self.thread_id:

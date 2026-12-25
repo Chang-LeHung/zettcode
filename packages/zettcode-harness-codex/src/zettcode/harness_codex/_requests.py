@@ -1,4 +1,4 @@
-"""Negative replies for the bundled App Server 0.174.0 stdio protocol."""
+"""Negative replies for the bundled App Server 0.174+ stdio protocol."""
 
 from __future__ import annotations
 

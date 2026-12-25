@@ -43,7 +43,9 @@ ZettCode 不会代为登录第三方引擎，也不会把你的 ZettCode API Key
 
 - **Claude Code**：在本地安装并完成 Claude Code 登录配置。
 - **Codex**：配置本地 Codex 服务商（ChatGPT 登录或本地 Responses API 服务商）；ZettCode 不会执行 `codex login`。
-- **Antigravity CLI（AGY）**：在 macOS 或 Linux 安装 Antigravity CLI 1.5.30，使用 `agy` 完成登录，并确保 `agy` 位于 `PATH` 或 `~/.local/bin/agy`。
+- **Antigravity CLI（AGY）**：在 macOS 或 Linux 安装 Antigravity CLI（ACP v1；建议 1.6.4 及以上），使用 `agy` 完成登录，并确保 `agy` 位于 `PATH` 或 `~/.local/bin/agy`。
+
+兼容性按协议与能力协商，而不是绑定某个固定的厂商版本。AGY 适配器接受任何报告了 agent 版本的 ACP v1 引擎（已在 1.5.30 与 1.6.4 上验证），Claude Code 适配器使用 `claude-agent-sdk` 0.2.x 系列，Codex 适配器接受 `openai-codex` 0.174 至 0.199。协议与版本范围内的新版本无需 ZettCode 发布即可使用；不支持的协议版本、未知的审批结构或新的不兼容数据格式会按拒绝处理，而不会放宽权限。
 
 ## 下一步
 

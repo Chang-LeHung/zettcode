@@ -7,7 +7,7 @@ license = "MIT"
 authors = [{name = "Chang-LeHung"}]
 dependencies = [
   "zettcode-harness>=0.7.0,<0.8",
-  "openai-codex==0.174.0",
+  "openai-codex>=0.174,<0.200",
   "pydantic>=2.12",
 ]
 

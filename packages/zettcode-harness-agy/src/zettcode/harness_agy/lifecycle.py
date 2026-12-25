@@ -9,6 +9,7 @@ import shutil
 from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from copy import deepcopy
+from math import isfinite
 from pathlib import Path
 from typing import Any, TypeGuard
 from unicodedata import category
@@ -41,13 +42,20 @@ from ._mcp import McpBridge
 from ._rpc import Answer, Json, Rpc, RpcError, Settlement, connect
 from .catalog import AGY
 
-_SUPPORTED = {"1.5.30"}
+_PROTOCOL_VERSION = 1
+_RECOMMENDED_AGY = "1.6.4"
 _CANCELLED: Json = {"outcome": {"outcome": "cancelled"}}
 _DECLINE: Json = {"action": "decline"}
 _CLOSE_TIMEOUT = 2
 _CANCEL_TIMEOUT = 3
 _BRIDGE_TIMEOUT = 2
 _SCOPE_EXCLUDED = {"toolCallId", "sessionUpdate", "status", "content"}
+_CALL_SCOPE_EXCLUDED = _SCOPE_EXCLUDED | {"_meta"}
+_REVIEW_FIELDS = {"mode", "decision", "trigger"}
+
+
+class _InvalidMetadata(ValueError):
+    pass
 
 
 def _scope(call: Json) -> str:
@@ -61,32 +69,124 @@ def _scope(call: Json) -> str:
     )
 
 
+def _call_scope(call: Json) -> str:
+    # Vendor review metadata is compared separately so additive fields do not alter tool-call scope.
+    return json.dumps(
+        {key: value for key, value in call.items() if key not in _CALL_SCOPE_EXCLUDED},
+        ensure_ascii=True,
+        sort_keys=True,
+        allow_nan=False,
+        separators=(",", ":"),
+    )
+
+
+def _normalized_key(key: str) -> str:
+    return key.replace("_", "").replace("-", "").casefold()
+
+
+def _normalized_metadata(value: object) -> object:
+    """Normalize vendor key spelling; reject ambiguous duplicates and non-JSON values."""
+    if isinstance(value, dict):
+        result: dict[str, object] = {}
+        for key, item in value.items():
+            if not isinstance(key, str):
+                raise _InvalidMetadata
+            name = _normalized_key(key)
+            if not name or name in result:
+                raise _InvalidMetadata
+            result[name] = _normalized_metadata(item)
+        return result
+    if isinstance(value, list):
+        return [_normalized_metadata(item) for item in value]
+    if value is None or type(value) in (str, bool, int):
+        return value
+    if type(value) is float and isfinite(value):
+        return value
+    raise _InvalidMetadata
+
+
+def _compatible(observed: object, reported: object) -> bool:
+    # Shared metadata fields must agree; additive fields on either side are tolerated.
+    if isinstance(observed, dict) and isinstance(reported, dict):
+        return all(_compatible(observed[key], reported[key]) for key in observed.keys() & reported.keys())
+    if isinstance(observed, list) and isinstance(reported, list):
+        return len(observed) == len(reported) and all(
+            _compatible(left, right) for left, right in zip(observed, reported, strict=True)
+        )
+    return type(observed) is type(reported) and observed == reported
+
+
+def _review(metadata: object) -> Json | None:
+    """Find the one Auto review object in `_meta.antigravity`, tolerating renamed container keys."""
+    if not isinstance(metadata, dict):
+        return None
+    candidates = [value for value in metadata.values() if isinstance(value, dict) and _REVIEW_FIELDS <= value.keys()]
+    if _REVIEW_FIELDS <= metadata.keys():
+        candidates.append(metadata)
+    return candidates[0] if len(candidates) == 1 else None
+
+
+def _valid_review(review: object) -> bool:
+    if not isinstance(review, dict):
+        return False
+    trigger = review.get("trigger")
+    return (
+        review.get("mode") == "auto"
+        and _text(review.get("decision"))
+        and isinstance(trigger, dict)
+        and _text(trigger.get("type"))
+    )
+
+
+def _antigravity_review(meta: object) -> Json | None:
+    try:
+        normalized = _normalized_metadata(meta)
+    except (_InvalidMetadata, ValueError, TypeError, RecursionError):
+        return None
+    if not isinstance(normalized, dict):
+        return None
+    review = _review(normalized.get("antigravity"))
+    return review if _valid_review(review) else None
+
+
 def _object(value: object) -> Json:
     return value if isinstance(value, dict) else {}
 
 
 def _approval_scope_matches(observed: Json, call: Json, params: Json) -> bool:
-    """AGY 1.5.30 places the same Auto review metadata on the update and on the request envelope."""
+    """Bind a permission request to the exact pending tool call it reports.
+
+    ACP v1 vendors attach Auto review metadata to both the observed tool call and the request envelope.
+    Tool-call scope is compared exactly. Review metadata is compared on normalized key spelling and
+    shared fields: additive fields are tolerated, while mismatches, ambiguous shapes and any review
+    that is not Auto fail closed.
+    """
     if "_meta" not in params:
         return _scope(observed) == _scope(call)
     if "_meta" in call or "_meta" not in observed:
         return False
-    meta = _object(params["_meta"])
-    agy = _object(meta.get("antigravity"))
-    review = _object(agy.get("autoReview"))
-    trigger = _object(review.get("trigger"))
-    if (
-        meta.keys() != {"antigravity"}
-        or agy.keys() != {"autoReview"}
-        or review.keys() != {"mode", "decision", "trigger"}
-        or review["mode"] != "auto"
-        or trigger.keys() != {"type"}
-        or not _text(review["decision"])
-        or not _text(trigger["type"])
-    ):
+    try:
+        if _call_scope(observed) != _call_scope(call):
+            return False
+        observed_meta = _normalized_metadata(observed["_meta"])
+        reported_meta = _normalized_metadata(params["_meta"])
+    except (_InvalidMetadata, ValueError, TypeError, RecursionError):
         return False
-    # This moves the complete envelope for equality; it does not drop metadata or rewrite what the human sees.
-    return _scope(observed) == _scope({**call, "_meta": meta})
+    if not isinstance(observed_meta, dict) or not isinstance(reported_meta, dict):
+        return False
+    observed_agy = observed_meta.get("antigravity")
+    reported_agy = reported_meta.get("antigravity")
+    if not isinstance(observed_agy, dict) or not isinstance(reported_agy, dict):
+        return False
+    observed_review = _review(observed_agy)
+    reported_review = _review(reported_agy)
+    return (
+        _valid_review(observed_review)
+        and _valid_review(reported_review)
+        and _compatible(observed_review, reported_review)
+        and _compatible(observed_agy, reported_agy)
+        and _compatible(observed_meta, reported_meta)
+    )
 
 
 def _text(value: object, bound: int = 256) -> TypeGuard[str]:
@@ -135,7 +235,9 @@ def _launch() -> tuple[str, dict[str, str]]:
         if candidate.is_file() and os.access(candidate, os.X_OK):
             binary = str(candidate)
     if binary is None:
-        raise HarnessUnavailable("unavailable", "Install Antigravity CLI 1.5.30 and make agy available")
+        raise HarnessUnavailable(
+            "unavailable", f"Install Antigravity CLI (ACP v1; {_RECOMMENDED_AGY}+ recommended) and make agy available"
+        )
     env = {"HOME": str(home), "AGY_CLI_DISABLE_AUTO_UPDATE": "true"}
     # Keep normal vendor auth/config in place. Never pass the parent process's API keys, broker or Python env.
     env.update({key: os.environ[key] for key in ("PATH", "TMPDIR", "LANG", "LC_ALL") if key in os.environ})
@@ -171,14 +273,24 @@ async def _initialize(rpc: Rpc, *, questions: bool) -> Json:
         rpc,
         "initialize",
         {
-            "protocolVersion": 1,
+            "protocolVersion": _PROTOCOL_VERSION,
             "clientCapabilities": {"elicitation": {"form": {}}} if questions else {},
             "clientInfo": {"name": "zettcode", "version": "1"},
         },
     )
+    protocol = reply.get("protocolVersion")
+    if type(protocol) is not int or protocol != _PROTOCOL_VERSION:
+        raise HarnessUnavailable(
+            "unavailable",
+            f"This adapter requires Antigravity CLI ACP protocol v{_PROTOCOL_VERSION} "
+            f"({_RECOMMENDED_AGY}+ recommended); AGY reported {protocol!r}",
+        )
     agent = reply.get("agentInfo")
-    if reply.get("protocolVersion") != 1 or not isinstance(agent, dict) or agent.get("version") not in _SUPPORTED:
-        raise HarnessUnavailable("unavailable", "This adapter requires Antigravity CLI 1.5.30 with ACP v1")
+    if not isinstance(agent, dict) or not _text(agent.get("version")):
+        raise HarnessUnavailable(
+            "unavailable",
+            f"Antigravity CLI did not report a valid ACP agentInfo version ({_RECOMMENDED_AGY}+ recommended)",
+        )
     caps = reply.get("agentCapabilities")
     if not isinstance(caps, dict):
         raise HarnessUnavailable("configuration", "AGY did not report ACP capabilities")
@@ -466,11 +578,12 @@ class AgyConversation(Conversation):
                 or not _approval_scope_matches(observed, call, params)
             ):
                 return rejected
-            auto_review = _object(_object(_object(params.get("_meta")).get("antigravity")).get("autoReview"))
+            auto_review = _antigravity_review(params.get("_meta"))
             bridge = self.bridge
             if (
                 bridge is not None
                 and bridge.is_active_message_tool(request.action)
+                and auto_review is not None
                 and auto_review.get("decision") == "escalated"
                 and _object(auto_review.get("trigger")).get("type") == "default_fallback"
             ):

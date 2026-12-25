@@ -1,4 +1,4 @@
-"""Restricted native Codex conversations through the pinned App Server."""
+"""Restricted native Codex conversations through the compatible App Server (openai-codex 0.174-0.199)."""
 
 from __future__ import annotations
 
@@ -139,7 +139,7 @@ def _check_managed_features(client: DenyClient) -> None:
         raise HarnessUnavailable("permission", "Codex did not report its managed requirements")
     required = response.requirements
     # Most feature values returned by config/read are raw config; managed policy can pin their
-    # runtime values separately. Include the 0.174.0 legacy aliases for the disabled features.
+    # runtime values separately. Include the 0.174+ legacy aliases for the disabled features.
     restricted = (*_DISABLED_FEATURES, "connectors", "collab", "codex_hooks")
     pins = required.feature_requirements if required else None
     if pins and any(key in pins and pins[key] is not False for key in restricted):
@@ -147,7 +147,7 @@ def _check_managed_features(client: DenyClient) -> None:
 
 
 def _reject_inherited_rules(response: ConfigReadResponse) -> None:
-    # In 0.174.0 an enabled user, system or project layer loads .rules from its config folder.
+    # In 0.174+ an enabled user, system or project layer loads .rules from its config folder.
     # A pre-existing allow rule can bypass on-request entirely. Never parse or edit those rules.
     if response.layers is None:
         raise HarnessUnavailable("permission", "Codex did not report the configuration layers needed to check rules")
@@ -207,7 +207,7 @@ def _read_restrictions(client: DenyClient, cwd: Path | None, *, write: bool = Fa
     ):
         raise HarnessUnavailable("permission", "Codex did not confirm the required integration restrictions")
 
-    # In 0.174.0 this is a serialized ConfigToml map. Missing evidence is not an empty map.
+    # In 0.174+ this is a serialized ConfigToml map. Missing evidence is not an empty map.
     servers = extra.get("mcp_servers")
     if not isinstance(servers, dict):
         raise HarnessUnavailable("permission", "Codex did not report its MCP server configuration")
@@ -1047,7 +1047,7 @@ class CodexHarness(Harness):
                         params["dynamicTools"] = specs
                     opened = await asyncio.to_thread(client.thread_start, params)
                 else:
-                    # 0.174.0 restores dynamic definitions from the rollout; resume cannot register new ones.
+                    # 0.174+ restores dynamic definitions from the rollout; resume cannot register new ones.
                     opened = await asyncio.to_thread(client.thread_resume, handle, params)
                 if options.model is not None and (probe or options.effort is not None):
                     if not opened.model_provider or opened.thread.model_provider != opened.model_provider:
