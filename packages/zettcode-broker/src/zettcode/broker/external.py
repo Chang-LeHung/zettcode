@@ -10,7 +10,7 @@ answer. :class:`ExternalSession` is the second one, written for a program that i
 A registered session (an :class:`ExternalSession` of either kind) can also show what its running turn is doing to
 sessions that watch it: :attr:`ExternalSession.watched` says whether anybody is, and :meth:`ExternalSession.stream`
 publishes one piece of the turn (:data:`~.protocol.STREAM_TYPES`) through the client's existing ``op="stream"``
-line. Text is batched and chunked here, just as the native session does, and nothing is stored: the stream is a view,
+line. Text is batched and chunked here as it is for the native session, and nothing is stored: the stream is a view,
 and a piece nobody watches is dropped.
 
 The broker's token is the owner credential, not a per-session password: any local program holding it may claim any
@@ -22,7 +22,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Iterator
 from pathlib import Path
 from typing import Any, TypeAlias
 
@@ -33,7 +33,7 @@ from .choices import Choice, ChoiceAnswer
 from .client import BrokerClient
 from .files import broker_dir, read_note
 from .models import Delivered, GroupDelivered, GroupInfo, Incoming, Receipt, SendError, SessionInfo
-from .protocol import KIND_EXTERNAL, KIND_ZETTCODE, PROTOCOL_VERSION, VIA_AGENT, VIA_EXTERNAL, PeerInfo
+from .protocol import KIND_EXTERNAL, KIND_ZETTCODE, MAX_STREAM, PROTOCOL_VERSION, VIA_AGENT, VIA_EXTERNAL, PeerInfo
 
 logger = logging.getLogger("zettcode.broker")
 
@@ -41,8 +41,37 @@ logger = logging.getLogger("zettcode.broker")
 #: per token; the same cadence the native session streams at.
 STREAM_BATCH = 0.06
 
-#: The most characters of text sent in one stream line, well inside what the broker passes (see ``MAX_STREAM``).
+#: The most characters of text sent in one stream line, which is also cut to the escaped JSON weight the broker passes
+#: (see ``MAX_STREAM``): a non-ASCII character takes up to twelve characters there, so a line is cut sooner.
 STREAM_CHUNK = 4000
+
+#: The most escaped JSON characters one text event may weigh at the broker, with room for the event's own fields.
+_STREAM_BUDGET = MAX_STREAM - 256
+
+
+def _escaped_weight(char: str) -> int:
+    """Return how many characters ``char`` takes in the broker's ASCII-escaped JSON line."""
+    code = ord(char)
+    if 0x20 <= code <= 0x7E:
+        return 2 if char in '"\\' else 1
+    return 6 if code <= 0xFFFF else 12
+
+
+def _stream_chunks(text: str) -> Iterator[str]:
+    """Return the lines a burst of text goes in: at most :data:`STREAM_CHUNK` characters, each within the broker's
+    line limit once it is JSON-escaped."""
+    chunk: list[str] = []
+    weight = 0
+    for char in text:
+        size = _escaped_weight(char)
+        if chunk and (len(chunk) >= STREAM_CHUNK or weight + size > _STREAM_BUDGET):
+            yield "".join(chunk)
+            chunk, weight = [], 0
+        chunk.append(char)
+        weight += size
+    if chunk:
+        yield "".join(chunk)
+
 
 #: What an external session does with a delivered message. ``None`` accepts it without a reply; a string is sent
 #: back to the sender; a :class:`Receipt` is the exact answer. An awaitable is acked ``queued`` before it runs, so
@@ -249,10 +278,11 @@ class ExternalSession:
     def stream(self, kind: str, **fields: object) -> None:
         """Say one thing about the running turn to whoever watches it; a view of the turn, nothing is stored.
 
-        A no-op when this session is closed, not connected or not watched. Text and thinking pieces are gathered for
-        :data:`STREAM_BATCH` seconds and go as one; anything else sends what was gathered first, so the order is the
-        order they happened in. Long text is cut into lines of at most :data:`STREAM_CHUNK` characters, well inside
-        what the broker passes (see ``MAX_STREAM``). Never raises into the caller.
+        A no-op when this session is closed, not connected or not watched. Pieces of ``text`` are gathered for
+        :data:`STREAM_BATCH` seconds and go as one; a run of ``thinking`` pieces goes as one ``thinking`` line without
+        its words; anything else sends what was gathered first, so the order is the order they happened in. Long text
+        is cut into lines of at most :data:`STREAM_CHUNK` characters that also fit within ``MAX_STREAM`` once escaped
+        as JSON. Never raises into the caller.
         """
         try:
             if self._closed or not self._client.watched:
@@ -285,8 +315,8 @@ class ExternalSession:
                 self._client.publish({"t": kind})
                 return
             text = "".join(parts)
-            for start in range(0, len(text), STREAM_CHUNK):
-                self._client.publish({"t": "text", "text": text[start : start + STREAM_CHUNK]})
+            for chunk in _stream_chunks(text):
+                self._client.publish({"t": "text", "text": chunk})
         except Exception:  # noqa: BLE001 - a timer callback's bug must not reach the loop's handler
             logger.exception("external.stream")
 
