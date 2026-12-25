@@ -502,6 +502,8 @@ class Client:
         #: and these keep each model's pending point so the live refresh at the run's end lands on that model even
         #: if another one has since been selected, and several models' edits are all adopted.
         self._pending_compact: dict[ModelConfig, float] = {}
+        #: Last projected model and the engine entry, pending compactions and override it was built from.
+        self._active_model_cache: tuple[tuple[object, ...], ModelInfo | None] | None = None
         self._handles: dict[str, Session] = {}
         self._switching = asyncio.Lock()
         self._messenger: Messenger | None = None
@@ -625,6 +627,7 @@ class Client:
         client._stream = None
         client._side_run = None
         client._pending_compact = {}
+        client._active_model_cache = None
         client._handles = {}
         client._switching = asyncio.Lock()
         # The plugin built the line and provides it by name; a client over an agent the front end built has no
@@ -1388,12 +1391,24 @@ class Client:
 
         entry = self._agent.active_model
         if entry is None:
+            self._active_model_cache = None
             return None
+        runtime = self._agent.runtime
+        pending = tuple(
+            (target.shown_name, target.model, target.base_url, percent)
+            for target, percent in self._pending_compact.items()
+        )
+        key = (entry, pending, getattr(runtime, "compact_percent_override", None))
+        cached = self._active_model_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
         for target, percent in self._pending_compact.items():
             if self._same_compact_model(entry, target):
                 entry = replace(entry, compact_percent=percent)
                 break
-        return model_info(self._agent.runtime.compaction_model(entry), active=True)
+        info = model_info(runtime.compaction_model(entry), active=True)
+        self._active_model_cache = (key, info)
+        return info
 
     @property
     def _compaction_max_tokens(self) -> int:

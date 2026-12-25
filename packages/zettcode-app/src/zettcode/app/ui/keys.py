@@ -61,6 +61,12 @@ class ShortcutHint:
 class KeysMixin(ShellState):
     """Register the keymap and handle the keys the shell owns."""
 
+    #: Shortcut hint results keyed on the cheap state fingerprint they were built from.
+    _shortcut_hints_cache: tuple[tuple[object, ...], tuple[ShortcutHint, ...]] | None = None
+    _sidebar_shortcut_hints_cache: (
+        tuple[tuple[object, ...], tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]]] | None
+    ) = None
+
     def _install_keymap(self) -> None:
         """Register the global commands and their key bindings."""
         self.app.commands.add("interrupt", self._interrupt)
@@ -185,12 +191,75 @@ class KeysMixin(ShellState):
         self.app.keymap.bind("enter", "stop_working_command", priority="capture", when=self._stopping_work)
         self.app.keymap.bind("enter", "complete_accept", priority="capture", when=self._accept_on_enter)
 
+    def _shortcut_state_key(self) -> tuple[object, ...]:
+        """Return a cheap fingerprint of every state the shortcut hint builders read.
+
+        The hints are assembled from keybind labels, transcript flags, focus, the
+        follow-up list, and the workbench rollup. When none of those moved, the
+        cached tuple is reused instead of rebuilding, sorting and deduplicating it
+        for every frame; a change to any input below misses the cache.
+        """
+        app = self.app
+        top = app.screens.top
+        focused = app.focused_widget()
+        sidebar = getattr(self, "_sidebar", None)
+        sidebar_shown_fn = getattr(self, "_sidebar_shown_now", None)
+        sidebar_visible = (
+            bool(sidebar_shown_fn()) if callable(sidebar_shown_fn) else bool(getattr(self, "_sidebar_visible", False))
+        )
+        task = self._task
+        wb = getattr(self, "_workbench", None)
+        summary = wb.global_summary() if wb is not None else (0, 0, 0)
+        return (
+            self._busy,
+            id(task) if task is not None else 0,
+            task.done() if task is not None else None,
+            self._updating,
+            top.name,
+            top is app.screens.base,
+            top.modal,
+            id(focused),
+            focused is sidebar,
+            focused is self.composer,
+            bool(getattr(focused, "capturing", False)),
+            self._sidebar_focused(),
+            self._right_panel_focused(),
+            self._side_pane_focused(),
+            self._menu_open(),
+            self.view.has_selection(),
+            self.view.scrolled_up,
+            self._transcript_scrolled_up(),
+            self._follow_ups_listed(),
+            self._follow_up_selecting,
+            bool(self._follow_ups),
+            self._messages_can_be_walked(),
+            self._secondary_active_busy(),
+            self._escaping_a_run(),
+            self._can_quit(),
+            self._page_text_editor_focused(),
+            self.transcript.presenters.tool_display,
+            self.transcript.has_foldable_tools,
+            sidebar_visible,
+            summary,
+            tuple(sorted(self._keybinds.items())),
+            tuple(sorted(self._unbound_keybinds)),
+        )
+
     def _status_shortcuts(self) -> tuple[str, ...]:
         """Only advertise keys whose described action is available."""
         return tuple(hint.text() for hint in self._shortcut_hints())
 
     def _sidebar_shortcut_hints(self) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]]:
         """Split the current shortcuts into the sidebar footer's fixed row and its enriched flow row."""
+        key = self._shortcut_state_key()
+        cached = self._sidebar_shortcut_hints_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        result = self._build_sidebar_shortcut_hints()
+        self._sidebar_shortcut_hints_cache = (key, result)
+        return result
+
+    def _build_sidebar_shortcut_hints(self) -> tuple[tuple[tuple[str, str], ...], tuple[tuple[str, str], ...]]:
         hints = self._shortcut_hints()
         ranked = sorted(
             (hint for hint in hints if hint.pin_rank is not None),
@@ -219,6 +288,15 @@ class KeysMixin(ShellState):
 
     def _shortcut_hints(self) -> tuple[ShortcutHint, ...]:
         """Return the current shortcuts in display order, marking the keys the sidebar keeps fixed."""
+        key = self._shortcut_state_key()
+        cached = self._shortcut_hints_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        hints = self._build_shortcut_hints()
+        self._shortcut_hints_cache = (key, hints)
+        return hints
+
+    def _build_shortcut_hints(self) -> tuple[ShortcutHint, ...]:
         interrupt = ""
         if self._escaping_a_run():
             interrupt = "Ctrl+C/Esc interrupt"

@@ -9,8 +9,11 @@ from __future__ import annotations
 
 import math
 import re
+from collections.abc import Sequence
 from dataclasses import replace
+from pathlib import Path
 from time import monotonic
+from typing import TYPE_CHECKING
 
 from zettcode.plugin_api.state import (
     ActivityState,
@@ -19,10 +22,12 @@ from zettcode.plugin_api.state import (
     SessionState,
     ShellContext,
     UiRegion,
+    UiSegment,
     UiSide,
 )
 from zettcode.presenters import labels
 from zettcode.presenters.labels import shortcut_slot
+from zettcode.presenters.rows import ShellRows
 from zettcode.presenters.statusline import Row, StatusRow
 from zettcode.tui import HEADER, SEPARATOR, Span, Style, TextLine
 from zettcode.tui.render import blend, display_width
@@ -34,6 +39,9 @@ from .shell import ShellState
 from .turns import plan_rows
 from .widgets.effort_page import bloom_background, heat_colour, overdrive_colour, plasma_colour
 
+if TYPE_CHECKING:  # pragma: no cover - annotations only
+    from zettcode.sdk.types import ModelInfo
+
 #: The columns the status line keeps empty between its two sides, and the parts it gives up first, in order, when
 #: the left side does not fit beside the keys.
 STATUS_GAP = 2
@@ -42,12 +50,33 @@ SPARED_FIRST = ("speed", "cache", "tokens")
 _ULTRA_WORD = re.compile(r"(?:^|[\s\u00b7])(ultra)(?=$|[\s\u00b7])")
 
 
+def _is_static_shell_rows(segments: Sequence[UiSegment]) -> bool:
+    """Return whether every segment is a builtin :class:`ShellRows` slot, safe to cache across frames.
+
+    A plugin segment may read anything it can reach, so a side carrying one is rebuilt on every
+    paint; only the shipped row builders, whose inputs are all covered by
+    :meth:`BarsMixin._bar_state_key`, may reuse a painted line across frames.
+    """
+    for segment in segments:
+        if type(getattr(segment.builder, "__self__", None)) is not ShellRows:
+            return False
+    return True
+
+
 class BarsMixin(ShellState):
     """Paint each row side from the segments the plugins registered."""
 
     #: Whether the last resting header paint carried the standalone ``ultra`` word the breath tints. The
     #: header paint records it and the root reads it, so plugin segment builders still run once per paint.
     _ultra_painted: bool = False
+    #: Per-render-pass caches; a pass is identified by ``TuiApp.render_epoch`` and nothing is reused
+    #: outside the pass that filled it.
+    _model_now_cache: tuple[int, ModelInfo | None] | None = None
+    _shell_context_cache: tuple[int, ShellContext] | None = None
+    _side_epoch_cache: dict[tuple[object, ...], TextLine] | None = None
+    _side_epoch_cache_epoch: int | None = None
+    #: Static builtin header sides keyed by ``(region, side)`` with the full displayed-state key.
+    _static_side_cache: dict[tuple[str, str], tuple[tuple[object, ...], TextLine]] | None = None
 
     def _terminal_title(self) -> str:
         """Keep the brand marker, active harness slug, and app name when the active session changes."""
@@ -271,7 +300,7 @@ class BarsMixin(ShellState):
             row = labels.header_right(model_label, self._foreground_effort or "")
             rendered = row.text(self.agent.runtime.config.statusline_hidden).rstrip()
             return self._breathe_ultra(TextLine((Span(f"{rendered}{collab}{state}  "),)))
-        model = self.model
+        model = self._model_now()
         if gauge is None or model is None:
             # Nothing to animate the model and the gauge around: a machine with no model has no levels to switch
             # between, so the segments a plugin registered stand.
@@ -488,6 +517,27 @@ class BarsMixin(ShellState):
             shortcut = shortcut_slot(self._status_shortcuts(), self.app.width, self.root.shortcut_index)
         return self._side("status", "right", shortcut=shortcut)
 
+    def _render_epoch(self) -> int | None:
+        """Return the current render-pass number, or ``None`` outside a paint."""
+        app = getattr(self, "app", None)
+        if app is None or getattr(app, "rendering", False) is not True:
+            return None
+        epoch = getattr(app, "render_epoch", None)
+        return epoch if isinstance(epoch, int) else None
+
+    def _model_now(self) -> ModelInfo | None:
+        """Return the active model, read once per render pass so all bar sides share it."""
+        epoch = self._render_epoch()
+        if epoch is None:
+            self._model_now_cache = None
+            return self.model
+        cached = self._model_now_cache
+        if cached is not None and cached[0] == epoch:
+            return cached[1]
+        model = self.model
+        self._model_now_cache = (epoch, model)
+        return model
+
     def _side(
         self,
         region: UiRegion,
@@ -508,13 +558,67 @@ class BarsMixin(ShellState):
         reader switched off in ``/statusline``. ``spare`` names parts to leave out as well, for a row that
         has not the room for them. On the right, ``shortcut`` supplies the current text for the reserved
         ``keys`` part; an empty shortcut omits that part, and plugin overrides still apply.
+
+        One render pass reuses a side it already painted for the same arguments; outside a
+        paint every call builds its line fresh.
         """
+        epoch = self._render_epoch()
+        if epoch is None:
+            self._side_epoch_cache = None
+            self._side_epoch_cache_epoch = None
+            return self._draw_side(region, side, spare, shortcut=shortcut, short_context=short_context)
+        if self._side_epoch_cache is None or self._side_epoch_cache_epoch != epoch:
+            self._side_epoch_cache = {}
+            self._side_epoch_cache_epoch = epoch
+        cache = self._side_epoch_cache
+        key = (region, side, spare, shortcut, short_context)
+        line = cache.get(key)
+        if line is not None:
+            return line
+        line = self._draw_side(region, side, spare, shortcut=shortcut, short_context=short_context)
+        cache[key] = line
+        return line
+
+    def _draw_side(
+        self,
+        region: UiRegion,
+        side: UiSide,
+        spare: tuple[str, ...],
+        *,
+        shortcut: str | None,
+        short_context: bool,
+    ) -> TextLine:
         row = next((row for row in self._plugin_rows if row.region == region), None)
         segments = () if row is None else (row.left if side == "left" else row.right)
+        if not segments:
+            return TextLine(())
+        if region == "header" and self._render_epoch() is not None and _is_static_shell_rows(segments):
+            context = self._shell_context()
+            key = (self._bar_state_key(context), region, side, spare, shortcut, short_context)
+            cache = self._static_side_cache
+            if cache is None:
+                cache = {}
+                self._static_side_cache = cache
+            cached = cache.get((region, side))
+            if cached is not None and cached[0] == key:
+                return cached[1]
+            line = self._paint_side(segments, context, spare=spare, shortcut=shortcut, short_context=short_context)
+            cache[(region, side)] = (key, line)
+            return line
+        return self._paint_side(segments, None, spare=spare, shortcut=shortcut, short_context=short_context)
+
+    def _paint_side(
+        self,
+        segments: tuple[UiSegment, ...],
+        context: ShellContext | None,
+        *,
+        spare: tuple[str, ...],
+        shortcut: str | None,
+        short_context: bool,
+    ) -> TextLine:
         style = Style(foreground=self.app.theme.muted)
         hidden = (*self.agent.runtime.config.statusline_hidden, *spare)
         spans: list[Span] = []
-        context: ShellContext | None = None
         for segment in segments:
             if context is None:
                 context = self._shell_context()
@@ -546,8 +650,61 @@ class BarsMixin(ShellState):
             spans.extend(line.spans)
         return TextLine(tuple(spans))
 
+    def _bar_state_key(self, context: ShellContext) -> tuple[object, ...]:
+        """Return every displayed input of a builtin header side, leaving out the animation frame."""
+        session = context.session
+        model = context.model
+        activity = context.activity
+        display = context.display
+        return (
+            tuple(context.config.statusline_hidden),
+            session.id,
+            session.title,
+            session.name,
+            session.workspace,
+            session.handle,
+            session.harness,
+            model.config,
+            model.name,
+            model.effort,
+            model.efforts,
+            activity.busy,
+            activity.status,
+            activity.note,
+            activity.auto_shell,
+            activity.permission,
+            activity.self_compact,
+            activity.usage,
+            activity.tasks,
+            activity.external_usage,
+            activity.external_mode,
+            activity.external_tokens,
+            activity.external_speed,
+            display.theme,
+            display.width,
+            display.height,
+            display.screen,
+            display.scrolled_up,
+            self._plugin_rows,
+            str(Path.home()),
+        )
+
     def _shell_context(self) -> ShellContext:
-        """Snapshot what a plugin's segment builder reads, rebuilt for one paint."""
+        """Snapshot what a plugin's segment builder reads, shared across one render pass."""
+        epoch = self._render_epoch()
+        if epoch is None:
+            self._shell_context_cache = None
+            return self._build_shell_context()
+        cached = self._shell_context_cache
+        if cached is not None and cached[0] == epoch:
+            return cached[1]
+        context = self._build_shell_context()
+        self._shell_context_cache = (epoch, context)
+        return context
+
+    def _build_shell_context(self) -> ShellContext:
+        """Build a fresh snapshot of what a plugin's segment builder reads."""
+        model_now = self._model_now()
         active = self._workbench.active_session() if self._workbench is not None else None
         if active is not None and not active.is_primary_local:
             harness_id = (active.harness_id or "") if active.runtime_kind == "external" else ""
@@ -556,7 +713,7 @@ class BarsMixin(ShellState):
                 if harness_id
                 else next(
                     (m for m in self.client.models if active.model in (m.name, m.model)),
-                    self.model,
+                    model_now,
                 )
             )
             ext_usage = active.external_usage if harness_id else None
@@ -573,7 +730,7 @@ class BarsMixin(ShellState):
                 ),
                 model=ModelState(
                     config=sec_model,
-                    name=active.model or ("" if self.model is None else self.model.name),
+                    name=active.model or ("" if model_now is None else model_now.name),
                     effort=active.effort if active.effort is not None else self.client.effort,
                     efforts=self.client.efforts,
                 ),
@@ -608,7 +765,7 @@ class BarsMixin(ShellState):
                     scrolled_up=self.view.scrolled_up,
                 ),
             )
-        model = self.model
+        model = model_now
         choice = self._foreground_choice
         external = self._foreground_usage if choice is not None else None
         return ShellContext(
