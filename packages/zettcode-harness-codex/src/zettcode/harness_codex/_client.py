@@ -30,7 +30,7 @@ from ._tools import TOOL_METHOD, TurnTools, refused
 class TimedNotification(Notification):
     """An SDK notification stamped with the monotonic time its line reached the transport."""
 
-    received_at: float = 0.0
+    received_at: float | None = None
 
 
 def _set_pipe_blocking(fd: int, blocking: bool) -> None:

@@ -982,7 +982,9 @@ class ExternalSessionDriver(SessionDriver):
             )
             from zettcode.daemon.external_usage import ExternalUsage
 
-            current_usage = self.external_usage if isinstance(self.external_usage, ExternalUsage) else ExternalUsage()
+            current_usage = (
+                self.external_usage if isinstance(self.external_usage, ExternalUsage) else ExternalUsage(complete=True)
+            )
             self.external_usage = current_usage.observe(end.telemetry)
             observed = True
             reported_model = end.telemetry.model if end.telemetry is not None else None

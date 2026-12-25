@@ -212,14 +212,19 @@ class TurnTelemetry:
     counters for the same scope or leave cache unreported. A thread-total snapshot replaces earlier totals;
     a turn delta is counted at most once. ``None`` is unreported, unlike an explicit zero.
 
-    ``generation_seconds`` is the measured model-generation window in seconds for output tokens, never
-    wall-clock time that includes tool execution; ``requests`` is the number of model calls the vendor
-    reported. With ``thread_totals=False`` both describe this turn and the host adds them to the session:
-    ``generation_seconds`` pairs with this turn's ``output_tokens``. With ``thread_totals=True`` the token
-    fields are a thread snapshot instead: ``generation_seconds`` still measures this turn's generation,
-    which the host pairs with the turn's output-token delta from consecutive snapshots, while ``requests``
-    (when reported) is a thread total that replaces the previous count. A zero, negative or invalid window
-    and an invalid count are ignored rather than believed.
+    ``generation_seconds`` is the measured model-generation window in seconds for this turn's output
+    tokens, never wall-clock time that includes tool execution; ``generation_total_seconds`` is the
+    vendor conversation's cumulative API-call time when the vendor reports a running total instead of
+    one turn's window; ``requests`` is the number of model calls the vendor reported. With
+    ``thread_totals=False`` the token fields describe this turn: ``generation_seconds`` pairs with this
+    turn's ``output_tokens``, and ``generation_total_seconds`` is kept by the host as a baseline so
+    only its positive increase since the previous total pairs with this turn's output; a turn with
+    no reported total drops that baseline, so a later total is never attributed across a gap, and a
+    per-turn window wins when both are supplied. With ``thread_totals=True`` the token fields are a
+    thread snapshot instead: ``generation_seconds`` still measures this turn's generation, which the
+    host pairs with the turn's output-token delta from consecutive snapshots, while ``requests``
+    (when reported) is a thread total that replaces the previous count. A zero, negative or invalid
+    window and an invalid count are ignored rather than believed.
     """
 
     model: str | None = None
@@ -232,6 +237,7 @@ class TurnTelemetry:
     thread_totals: bool = False
     generation_seconds: float | None = None
     requests: int | None = None
+    generation_total_seconds: float | None = None
 
 
 @dataclass(frozen=True, slots=True)

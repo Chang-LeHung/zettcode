@@ -795,6 +795,59 @@ async def test_external_daemon_turn_publishes_measured_speed_and_model_calls(tmp
     assert (restored_record.output_rate, restored_record.requests) == (20.0, 3)
 
 
+async def test_external_daemon_pairs_claude_cumulative_api_time_across_a_resume(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    monkeypatch.setenv("ZETTCODE_BROKER_DIR", str(tmp_path / "broker"))
+    harness = _Harness()
+    options = Options(tmp_path, "token", model="requested", permission="deny", harness=harness.id)
+    daemon = external.ExternalDaemon(options, SESSION_ID, harness)
+    daemon.usage = ExternalUsage(complete=True)
+    daemon.history.initialize(SESSION_ID, harness.id, options.model, handle=HANDLE)
+    daemon.mark("starting", starting=True)
+
+    class Cumulative(_Conversation):
+        async def turn(self, prompt):
+            self.prompts.put_nowait(prompt)
+            self._handle = HANDLE
+            yield AssistantText("done")
+            total, made, calls = (2.0, 40, 3) if prompt.text == "first" else (3.0, 20, 1)
+            yield TurnEnd(
+                "done",
+                telemetry=TurnTelemetry(
+                    model="vendor-x",
+                    input_tokens=100,
+                    cached_input_tokens=0,
+                    output_tokens=made,
+                    generation_total_seconds=total,
+                    requests=calls,
+                ),
+            )
+
+    await daemon.turn(Cumulative(HANDLE), _message("first"))
+    daemon.mark("idle")
+    record = state.State.load(daemon.record.folder)
+    assert record is not None and (record.output_rate, record.requests) == (20.0, 3)
+    snapshot, gap = daemon.history.latest_daemon_usage()
+    assert not gap and snapshot is not None
+    restored = ExternalUsage.from_wire(snapshot)
+    assert (restored.timed_output, restored.seconds, restored.generation_total) == (40, 2.0, 2.0)
+    # A resumed daemon restores the cumulative baseline, so the next turn adds only its positive increase.
+    daemon.usage = restored
+    await daemon.turn(Cumulative(HANDLE), _message("second"))
+    daemon.mark("idle")
+    record = state.State.load(daemon.record.folder)
+    assert record is not None and (record.output_rate, record.requests) == (20.0, 4)
+    final, gap = daemon.history.latest_daemon_usage()
+    assert not gap and final is not None
+    final_usage = ExternalUsage.from_wire(final)
+    assert (final_usage.timed_output, final_usage.seconds, final_usage.generation_total, final_usage.requests) == (
+        60,
+        3.0,
+        3.0,
+        4,
+    )
+
+
 def test_resume_reads_the_latest_usage_snapshot_across_legacy_and_unfinished_turns(tmp_path):
     history = ExternalHistory(tmp_path / "events.jsonl")
     history.initialize(SESSION_ID, "agy", None, handle=HANDLE)

@@ -686,6 +686,9 @@ class ExternalDaemon:
                 usage.cache is not None
                 or usage.sent is not None
                 or usage.made is not None
+                or usage.seconds is not None
+                or usage.requests is not None
+                or usage.generation_total is not None
                 or (report is not None and report.thread_totals)
             ):
                 # An invalid thread replacement must not resurrect the old tally on resume.

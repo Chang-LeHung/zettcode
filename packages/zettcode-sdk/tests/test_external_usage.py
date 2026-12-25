@@ -151,6 +151,7 @@ def test_external_usage_old_wire_payloads_have_no_speed_or_call_count():
         None,
         None,
     )
+    assert (restored.generation_total, restored.output_baseline) == (None, None)
     for broken in (
         {"seconds": 2.0},
         {"timed_output": 40},
@@ -168,3 +169,175 @@ def test_external_usage_old_wire_payloads_have_no_speed_or_call_count():
         assert loaded.requests is None, bad_requests
     good = ExternalUsage.from_wire({**old, "seconds": 2.0, "timed_output": 40, "requests": 3})
     assert (good.seconds, good.timed_output, good.output_rate, good.requests) == (2.0, 40, 20.0, 3)
+    for bad_total in (0, -1, -0.5, float("nan"), float("inf"), True, "2", 2**53):
+        loaded = ExternalUsage.from_wire({**old, "generation_total": bad_total})
+        assert loaded.generation_total is None, bad_total
+    for bad_baseline in (-1, True, 2.5, "4", 2**53):
+        loaded = ExternalUsage.from_wire({**old, "output_baseline": bad_baseline})
+        assert loaded.output_baseline is None, bad_baseline
+    zero = ExternalUsage.from_wire({**old, "output_baseline": 0})
+    assert zero.output_baseline == 0
+
+
+def test_external_cumulative_generation_total_pairs_only_its_increase_with_a_turn():
+    one = ExternalUsage(complete=True).observe(
+        TurnTelemetry(
+            input_tokens=100,
+            cached_input_tokens=50,
+            output_tokens=40,
+            requests=3,
+            generation_total_seconds=2.0,
+        )
+    )
+    assert (one.timed_output, one.seconds, one.output_rate, one.generation_total) == (40, 2.0, 20.0, 2.0)
+    restored = ExternalUsage.from_wire(one.to_wire())
+    assert restored == one
+    # Claude's duration_api_ms is the conversation's cumulative API time: only the increase over the stored
+    # total is this turn's window, paired with this turn's output tokens.
+    two = restored.observe(
+        TurnTelemetry(
+            input_tokens=120,
+            cached_input_tokens=60,
+            output_tokens=30,
+            requests=2,
+            generation_total_seconds=3.5,
+        )
+    )
+    assert (two.timed_output, two.seconds, two.output_rate, two.generation_total, two.requests) == (
+        70,
+        3.5,
+        20.0,
+        3.5,
+        5,
+    )
+    # Re-observing the same total adds no window and leaves the accumulated rate alone.
+    repeated = two.observe(
+        TurnTelemetry(input_tokens=0, cached_input_tokens=0, output_tokens=0, generation_total_seconds=3.5)
+    )
+    assert (repeated.timed_output, repeated.seconds, repeated.requests) == (70, 3.5, 5)
+    # A decreased total (a reset vendor conversation) contributes no window and becomes the new baseline.
+    reset = repeated.observe(
+        TurnTelemetry(input_tokens=10, cached_input_tokens=0, output_tokens=5, generation_total_seconds=0.5)
+    )
+    assert (reset.timed_output, reset.seconds, reset.generation_total) == (70, 3.5, 0.5)
+    resumed = reset.observe(
+        TurnTelemetry(input_tokens=10, cached_input_tokens=0, output_tokens=20, generation_total_seconds=2.0)
+    )
+    assert (resumed.timed_output, resumed.seconds, resumed.output_rate, resumed.generation_total) == (
+        90,
+        5.0,
+        18.0,
+        2.0,
+    )
+
+
+def test_external_cumulative_generation_total_without_a_baseline_or_after_a_gap_never_invents_a_rate():
+    # A resumed legacy snapshot has no stored total: its first total is only the new baseline.
+    legacy = ExternalUsage(sent=100, made=40, complete=True)
+    first = legacy.observe(
+        TurnTelemetry(input_tokens=50, cached_input_tokens=10, output_tokens=30, generation_total_seconds=9.0)
+    )
+    assert (first.timed_output, first.seconds, first.output_rate, first.generation_total) == (None, None, None, 9.0)
+    second = first.observe(
+        TurnTelemetry(input_tokens=50, cached_input_tokens=10, output_tokens=20, generation_total_seconds=11.0)
+    )
+    assert (second.timed_output, second.seconds, second.output_rate, second.generation_total) == (20, 2.0, 10.0, 11.0)
+    # A gap drops the baseline while keeping the accumulated rate; the next total re-bases without a window.
+    gap = second.observe(None)
+    assert (gap.generation_total, gap.timed_output, gap.seconds) == (None, 20, 2.0)
+    after_gap = gap.observe(
+        TurnTelemetry(input_tokens=50, cached_input_tokens=10, output_tokens=40, generation_total_seconds=15.0)
+    )
+    assert (after_gap.timed_output, after_gap.seconds, after_gap.generation_total) == (20, 2.0, 15.0)
+    following = after_gap.observe(
+        TurnTelemetry(input_tokens=50, cached_input_tokens=10, output_tokens=10, generation_total_seconds=16.0)
+    )
+    assert (following.timed_output, following.seconds, following.output_rate) == (30, 3.0, 10.0)
+    # A metadata-only turn (merged or injected result) can still advance the baseline for the next exact turn.
+    merged = ExternalUsage(complete=True).observe(TurnTelemetry(generation_total_seconds=1.5))
+    assert (merged.seconds, merged.generation_total) == (None, 1.5)
+    timed = merged.observe(
+        TurnTelemetry(input_tokens=10, cached_input_tokens=0, output_tokens=20, generation_total_seconds=2.0)
+    )
+    assert (timed.timed_output, timed.seconds, timed.output_rate) == (20, 0.5, 40.0)
+    # A fresh session (complete, nothing observed) starts from zero.
+    fresh = ExternalUsage(complete=True).observe(
+        TurnTelemetry(input_tokens=10, cached_input_tokens=0, output_tokens=40, generation_total_seconds=2.0)
+    )
+    assert (fresh.timed_output, fresh.seconds, fresh.output_rate) == (40, 2.0, 20.0)
+
+
+def test_external_cumulative_generation_total_ignores_invalid_values():
+    for bad in (0, -1, -0.5, float("nan"), float("inf"), float("-inf"), True, "2", 2**53, 1e300):
+        usage = ExternalUsage(complete=True).observe(
+            TurnTelemetry(
+                input_tokens=10,
+                cached_input_tokens=0,
+                output_tokens=5,
+                generation_total_seconds=bad,
+            )
+        )
+        assert usage.made == 5
+        assert (usage.generation_total, usage.seconds, usage.timed_output, usage.output_rate) == (
+            None,
+            None,
+            None,
+            None,
+        ), bad
+    # An invalid total on a later turn drops the baseline instead of keeping an older one.
+    one = ExternalUsage(complete=True).observe(
+        TurnTelemetry(input_tokens=10, cached_input_tokens=0, output_tokens=5, generation_total_seconds=2.0)
+    )
+    broken = one.observe(
+        TurnTelemetry(input_tokens=10, cached_input_tokens=0, output_tokens=5, generation_total_seconds=-1.0)
+    )
+    assert (broken.generation_total, broken.seconds, broken.timed_output) == (None, 2.0, 5)
+
+
+def test_external_thread_gap_drops_the_output_baseline_until_rebased():
+    one = ExternalUsage(complete=True).observe(
+        TurnTelemetry(
+            input_tokens=900, cached_input_tokens=200, output_tokens=100, thread_totals=True, generation_seconds=2.0
+        )
+    )
+    assert (one.output_baseline, one.timed_output, one.seconds) == (100, 100, 2.0)
+    # A gap keeps the displayed thread totals but drops the baseline: the next snapshot's delta may include the
+    # unmeasured turn's output, so it re-bases without pairing that delta with its own generation window.
+    gap = one.observe(None)
+    assert (gap.made, gap.output_baseline, gap.timed_output, gap.seconds) == (100, None, 100, 2.0)
+    rebased = gap.observe(
+        TurnTelemetry(
+            input_tokens=1100, cached_input_tokens=300, output_tokens=170, thread_totals=True, generation_seconds=3.0
+        )
+    )
+    assert (rebased.made, rebased.output_baseline, rebased.timed_output, rebased.seconds) == (170, 170, 100, 2.0)
+    after = rebased.observe(
+        TurnTelemetry(
+            input_tokens=1200, cached_input_tokens=350, output_tokens=200, thread_totals=True, generation_seconds=1.0
+        )
+    )
+    assert (after.timed_output, after.seconds, after.output_rate, after.output_baseline) == (130, 3.0, 130 / 3.0, 200)
+    # Resume from the wire keeps the baseline, so the first turn after a clean resume still pairs its delta.
+    resumed = ExternalUsage.from_wire(one.to_wire()).observe(
+        TurnTelemetry(
+            input_tokens=1000, cached_input_tokens=300, output_tokens=160, thread_totals=True, generation_seconds=1.5
+        )
+    )
+    assert (resumed.timed_output, resumed.seconds, resumed.output_rate) == (160, 3.5, 160 / 3.5)
+    # An older snapshot without the baseline re-bases once rather than pairing an unknown delta.
+    old = ExternalUsage.from_wire({"sent": 900, "made": 100, "cache": {**one.cache.to_wire()}, "complete": False})
+    assert old.output_baseline is None
+    first = old.observe(
+        TurnTelemetry(
+            input_tokens=1000, cached_input_tokens=300, output_tokens=160, thread_totals=True, generation_seconds=1.5
+        )
+    )
+    assert (first.timed_output, first.seconds, first.output_baseline) == (None, None, 160)
+
+
+def test_external_usage_output_rate_is_none_when_the_measured_ratio_overflows():
+    usage = ExternalUsage(complete=True).observe(
+        TurnTelemetry(input_tokens=1, cached_input_tokens=0, output_tokens=2**53 - 1, generation_seconds=1e-300)
+    )
+    assert (usage.seconds, usage.timed_output) == (1e-300, 2**53 - 1)
+    assert usage.output_rate is None

@@ -216,6 +216,44 @@ async def test_external_foreground_shows_measured_speed_and_restores_it(tmp_path
         await app.stop_background()
 
 
+async def test_external_foreground_pairs_cumulative_api_time_across_prompts_and_restores_it(tmp_path, monkeypatch):
+    app = build_app()
+    app.adopt(TerminalApp(app.root))
+    app.app.resize(140, 30)
+    drive = Drive(app=app.app, width=115, height=20)
+    totals = iter([2.0, 3.0])
+
+    async def script(_options, prompt):
+        total = next(totals)
+        return TurnTelemetry(
+            model="vendor-model",
+            input_tokens=100,
+            cached_input_tokens=50,
+            output_tokens=40 if total == 2.0 else 30,
+            generation_total_seconds=total,
+            requests=2,
+        )
+
+    _vendor(tmp_path, monkeypatch, app, script, harness="claude-code")
+    try:
+        assert app.submit("first turn")
+        await eventually(lambda: "20 tok/s" in app._status_left().text)
+        assert app.submit("second turn")
+        # The accumulated session rate is (40 + 30) / (2.0 + 1.0) seconds; the second turn line shows its
+        # own increase, 30 output tokens over the 1.0 s the cumulative total advanced.
+        await eventually(lambda: "23 tok/s" in app._status_left().text)
+        assert "30 tok/s" in drive.text()
+        assert "2 model calls" in drive.text()
+        saved = app.foreground_session
+        assert saved is not None
+        app._leave_foreground()
+        assert "tok/s" not in app._status_left().text
+        app.restore_foreground(saved)
+        assert "23 tok/s" in app._status_left().text
+    finally:
+        await app.stop_background()
+
+
 async def test_agy_foreground_uses_local_panels_without_publishing_broker_choices(tmp_path, monkeypatch):
     monkeypatch.setenv("ZETTCODE_INBOX_DB", str(tmp_path / "inbox.sqlite3"))
     broker = _Broker()

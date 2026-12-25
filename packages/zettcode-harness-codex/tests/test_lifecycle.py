@@ -457,7 +457,8 @@ for line in sys.stdin:
             continue
         # Buffer a delta before the reply.
         emit({"method": "item/agentMessage/delta", "params": {"threadId": thread_id, "turnId": turn_id,
-              "itemId": "message", "delta": "mock " if mode == "telemetry-timed" else "mock answer"}})
+              "itemId": "message", "delta": "mock " if mode in ("telemetry-timed", "telemetry-rerouted")
+              else "mock answer"}})
         status = "completed" if mode == "tools-terminal" else "inProgress"
         reply({"turn": {"id": turn_id, "items": [], "status": status}})
         if mode.startswith("tools-"):
@@ -540,7 +541,6 @@ for line in sys.stdin:
             def tokens(sent, cached, made):
                 return {"inputTokens": sent, "cachedInputTokens": cached, "outputTokens": made,
                         "reasoningOutputTokens": 0, "totalTokens": sent + made}
-            time.sleep(0.03)
             emit({"method": "item/agentMessage/delta", "params": {"threadId": thread_id, "turnId": turn_id,
                   "itemId": "message", "delta": "answer"}})
             # Reasoning delta streams measure generation time without adding visible text.
@@ -550,13 +550,34 @@ for line in sys.stdin:
                 ("item/reasoning/textDelta", "contentIndex", "raw "),
                 ("item/reasoning/textDelta", "contentIndex", "text"),
             ):
-                time.sleep(0.03)
                 emit({"method": method, "params": {"threadId": thread_id, "turnId": turn_id,
                       "itemId": "reasoning", index: 0, "delta": delta}})
             emit({"method": "thread/tokenUsage/updated", "params": {"threadId": thread_id, "turnId": turn_id,
                   "tokenUsage": {"last": tokens(75, 0, 25), "total": tokens(600, 0, 100),
                                  "modelContextWindow": 1000}}})
             # Wall time covers tool execution (there is none here) and must never become generation time.
+            completed("completed", duration_ms=60000)
+        elif mode == "telemetry-rerouted":
+            def tokens(sent, cached, made):
+                return {"inputTokens": sent, "cachedInputTokens": cached, "outputTokens": made,
+                        "reasoningOutputTokens": 0, "totalTokens": sent + made}
+            emit({"method": "item/agentMessage/delta", "params": {"threadId": thread_id, "turnId": turn_id,
+                  "itemId": "message", "delta": "pre"}})
+            emit({"method": "model/rerouted", "params": {"threadId": thread_id, "turnId": turn_id,
+                  "fromModel": "opening-model", "toModel": "rerouted-model", "reason": "highRiskCyberActivity"}})
+            emit({"method": "item/agentMessage/delta", "params": {"threadId": thread_id, "turnId": turn_id,
+                  "itemId": "message", "delta": "answer"}})
+            for method, index, delta in (
+                ("item/reasoning/summaryTextDelta", "summaryIndex", "think "),
+                ("item/reasoning/summaryTextDelta", "summaryIndex", "more"),
+                ("item/reasoning/textDelta", "contentIndex", "raw "),
+                ("item/reasoning/textDelta", "contentIndex", "text"),
+            ):
+                emit({"method": method, "params": {"threadId": thread_id, "turnId": turn_id,
+                      "itemId": "reasoning", index: 0, "delta": delta}})
+            emit({"method": "thread/tokenUsage/updated", "params": {"threadId": thread_id, "turnId": turn_id,
+                  "tokenUsage": {"last": tokens(75, 0, 25), "total": tokens(600, 0, 100),
+                                 "modelContextWindow": 1000}}})
             completed("completed", duration_ms=60000)
         elif mode == "item-text":
             for item_id, text in (("message", "mock answer"), ("extra", "second message")):
@@ -611,6 +632,27 @@ def opening(tmp_path, monkeypatch):
     ):
         monkeypatch.delenv(name, raising=False)
     return OpenOptions("host-session", tmp_path, "opening-model", "extra instructions", vendor_managed_tools=True)
+
+
+class _Clock:
+    """A monotonic clock that advances one fixed step per notification the reader stamps."""
+
+    def __init__(self, step: float = 0.25) -> None:
+        self.now = 0.0
+        self.step = step
+
+    def monotonic(self) -> float:
+        self.now += self.step
+        return self.now
+
+
+@pytest.fixture
+def fake_clock(monkeypatch):
+    from zettcode.harness_codex import _client
+
+    clock = _Clock()
+    monkeypatch.setattr(_client, "time", clock)
+    return clock
 
 
 async def test_effort_uses_selected_model_catalog_and_exact_same_thread_ack(opening):
@@ -746,7 +788,7 @@ async def test_telemetry_uses_callback_for_the_exact_turn_and_keeps_totals_separ
         assert repeated.telemetry == replace(end.telemetry, context_tokens=None, context_window=None)
 
 
-async def test_telemetry_measures_streamed_generation_time_not_turn_wall_time(opening):
+async def test_telemetry_measures_streamed_generation_time_not_turn_wall_time(opening, fake_clock):
     async with _FakeServerHarness("telemetry-timed").open(opening) as conversation:
         events = [event async for event in conversation.turn(Prompt("mock prompt"))]
         assert "".join(event.text for event in events if isinstance(event, AssistantText)) == "mock answer"
@@ -761,10 +803,45 @@ async def test_telemetry_measures_streamed_generation_time_not_turn_wall_time(op
             100,
         )
         assert telemetry.thread_totals is True
-        # Codex reports no model-call count; the measured span is streamed time, far below the 60 s wall time.
+        # Codex reports no model-call count. Each of the three streaming items spans two deltas one fake-clock
+        # step (0.25 s) apart, so the window is 0.75 s: streamed receipt time, never the 60 s turn wall time.
         assert telemetry.requests is None
-        assert telemetry.generation_seconds is not None
-        assert 0.05 < telemetry.generation_seconds < 10
+        assert telemetry.generation_seconds == 0.75
+
+
+async def test_telemetry_keeps_the_turn_generation_window_across_a_model_reroute(opening, fake_clock):
+    async with _FakeServerHarness("telemetry-rerouted").open(opening) as conversation:
+        events = [event async for event in conversation.turn(Prompt("mock prompt"))]
+        assert "".join(event.text for event in events if isinstance(event, AssistantText)) == "mock preanswer"
+        end = events[-1]
+        assert isinstance(end, TurnEnd) and end.text == "mock preanswer"
+        telemetry = end.telemetry
+        assert telemetry is not None
+        assert telemetry.model == "rerouted-model" and telemetry.effort is None
+        assert telemetry.context_tokens is None and telemetry.context_window is None
+        assert (telemetry.input_tokens, telemetry.cached_input_tokens, telemetry.output_tokens) == (600, 0, 100)
+        assert telemetry.thread_totals is True and telemetry.requests is None
+        # The thread token totals still cover the whole turn, so the output delta spans both models and the
+        # generation window keeps the pre-reroute streamed span instead of resetting it.
+        assert telemetry.generation_seconds == 1.25
+
+
+def test_generation_window_unions_overlapping_delta_spans_and_ignores_single_deltas():
+    from zettcode.harness_codex.lifecycle import _GenerationWindow
+
+    window = _GenerationWindow()
+    window.delta(("agent", "message"), 1.0)
+    window.delta(("reasoning", "item", "summary", 0), 1.2)
+    window.delta(("agent", "message"), 1.5)
+    window.delta(("reasoning", "item", "summary", 0), 1.7)
+    assert window.seconds() == pytest.approx(0.7)
+    single = _GenerationWindow()
+    single.delta(("agent", "message"), 4.0)
+    assert single.seconds() is None
+    same_instant = _GenerationWindow()
+    same_instant.delta(("agent", "message"), 2.0)
+    same_instant.delta(("agent", "message"), 2.0)
+    assert same_instant.seconds() is None
 
 
 async def test_resumed_thread_uses_first_snapshot_as_baseline_not_fresh_context(opening):
