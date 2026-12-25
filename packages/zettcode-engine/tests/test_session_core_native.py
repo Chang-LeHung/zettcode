@@ -800,7 +800,7 @@ def test_images_and_multimodal_content_match_python(tmp_path: Path):
     assert_context_matches(path)
 
 
-def test_large_session_wrapper_uses_mmap_parallel_and_cache(tmp_path: Path):
+def test_large_session_wrapper_uses_parallel_and_cache(tmp_path: Path):
     lines: list[object] = [support.header("big")]
     parent: str | None = None
     for index in range(140):

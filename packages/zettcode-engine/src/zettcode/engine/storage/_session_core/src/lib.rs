@@ -517,23 +517,32 @@ fn non_marker_object_field<'de, D: Deserializer<'de>, T: Deserialize<'de>>(
     NonMarkerObject::<T>::deserialize(deserializer).map(|object| object.0)
 }
 
-/// Validate that a JSON value is an array, skipping its contents without allocating.
-struct MessageArrayStub;
+/// The `message` field of a record line.
+///
+/// When every envelope is structurally valid the first envelope's window entry count is kept, so window
+/// selection does not parse the same line a second time. A valid JSON array whose envelope shape is not
+/// modelled stays [`MessageField::Unchecked`]: Python's lazy reader accepts such a line off the active
+/// window, and only a window selection that reaches it asks the full parser.
+enum MessageField {
+    Counted(usize),
+    Unchecked,
+}
 
-impl<'de> Deserialize<'de> for MessageArrayStub {
+impl<'de> Deserialize<'de> for MessageField {
     fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
-        struct ArrayVisitor;
-        impl<'de> Visitor<'de> for ArrayVisitor {
-            type Value = MessageArrayStub;
-            fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-                formatter.write_str("a JSON array")
-            }
-            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
-                while seq.next_element::<CheckedValue>()?.is_some() {}
-                Ok(MessageArrayStub)
+        let raw: &'de RawValue = Deserialize::deserialize(deserializer)?;
+        if !raw.get().trim_start().starts_with('[') {
+            return Err(serde::de::Error::custom("a JSON array"));
+        }
+        match serde_json::from_str::<Envelopes>(raw.get()) {
+            Ok(envelopes) => Ok(MessageField::Counted(envelopes.first_entries)),
+            Err(_) => {
+                // Validate the skipped strings and numbers exactly as the unmodelled array did before.
+                serde_json::from_str::<CheckedValue>(raw.get())
+                    .map_err(serde::de::Error::custom)?;
+                Ok(MessageField::Unchecked)
             }
         }
-        deserializer.deserialize_any(ArrayVisitor)
     }
 }
 
@@ -1638,7 +1647,7 @@ struct RawLine {
     #[serde(default)]
     request_id: Option<String>,
     #[serde(default)]
-    message: Option<MessageArrayStub>,
+    message: Option<MessageField>,
     #[serde(default, deserialize_with = "option_object_field")]
     timing: Option<TimingRaw>,
     #[serde(default, deserialize_with = "option_object_field")]
@@ -1658,6 +1667,7 @@ struct MessageStub {
     timing: TimingStub,
     side: bool,
     watched: bool,
+    entries: Option<usize>,
     start: usize,
     end: usize,
 }
@@ -1690,7 +1700,10 @@ fn make_stub(raw: RawLine, line: &[u8], start: usize, end: usize) -> Option<Line
             let id = raw.id?;
             let _session_id = raw.session_id?;
             let _request_id = raw.request_id?;
-            let _message = raw.message?;
+            let entries = match raw.message? {
+                MessageField::Counted(first_entries) => Some(first_entries),
+                MessageField::Unchecked => None,
+            };
             let timing = raw.timing?.validate()?;
             let usage = match raw.usage {
                 Some(usage) => Some(usage.validate()?),
@@ -1703,6 +1716,7 @@ fn make_stub(raw: RawLine, line: &[u8], start: usize, end: usize) -> Option<Line
                 timing,
                 side: raw.tags.side,
                 watched: raw.tags.watched,
+                entries,
                 start,
                 end,
             }))
@@ -1846,7 +1860,7 @@ impl Default for UsageOut {
 
 struct Snapshot {
     window: Vec<u8>,
-    context: Vec<u8>,
+    context: Option<Vec<u8>>,
     usage: UsageOut,
     branch_len: usize,
     window_start: usize,
@@ -1924,8 +1938,12 @@ fn generation_seconds(timing: &TimingStub, usage: &UsageStub) -> f64 {
         if starts.is_empty() || ends.is_empty() {
             return 0.0;
         }
-        let min_start = *starts.iter().min().unwrap();
-        let max_end = *ends.iter().max().unwrap();
+        let Some(&min_start) = starts.iter().min() else {
+            return 0.0;
+        };
+        let Some(&max_end) = ends.iter().max() else {
+            return 0.0;
+        };
         let seconds = micros_to_seconds(max_end as i128 - min_start as i128);
         if seconds > 0.0 {
             seconds
@@ -1991,7 +2009,10 @@ fn select_window(
             if message.side && !message.watched {
                 return Some(0);
             }
-            window_entries_of_line(&data[message.start..message.end])
+            match message.entries {
+                Some(entries) => Some(entries),
+                None => window_entries_of_line(&data[message.start..message.end]),
+            }
         };
         let counts: Vec<Option<usize>> = if parallel {
             (start..end).into_par_iter().map(compute).collect()
@@ -2085,7 +2106,12 @@ fn build_context(
     out
 }
 
-fn build_snapshot(data: &[u8], max_entries: usize, window_slack: usize) -> Option<Snapshot> {
+fn build_snapshot(
+    data: &[u8],
+    max_entries: usize,
+    window_slack: usize,
+    with_context: bool,
+) -> Option<Snapshot> {
     let mut timings = Timings::default();
     let (stubs, total_lines) = parse_all(data, &mut timings)?;
 
@@ -2186,7 +2212,12 @@ fn build_snapshot(data: &[u8], max_entries: usize, window_slack: usize) -> Optio
 
     let copy_start = Instant::now();
     let window = join_message_lines(data, &messages, &branch[window_start..]);
-    let context = build_context(data, &messages, &branch, &compactions);
+    // A window load returns no context; only a context load joins the complete branch.
+    let context = if with_context {
+        Some(build_context(data, &messages, &branch, &compactions))
+    } else {
+        None
+    };
     timings.window_copy_ms = elapsed_ms(copy_start);
 
     Some(Snapshot {
@@ -2330,6 +2361,7 @@ fn compute_snapshot(
     path: &Path,
     max_entries: usize,
     window_slack: usize,
+    with_context: bool,
 ) -> Option<(Arc<Snapshot>, bool)> {
     let read_start = Instant::now();
     let mut file = File::open(path).ok()?;
@@ -2342,17 +2374,20 @@ fn compute_snapshot(
     };
     if let Some(sample) = read_sample(&mut file, identity.length) {
         if let Some(snapshot) = cache_get(&key, &identity, &sample) {
-            // The path must still name the file whose bytes were fingerprinted before the hit is served.
-            let after = std::fs::metadata(path).ok()?;
-            if FileIdentity::of(&after) != identity {
-                return None;
+            if !with_context || snapshot.context.is_some() {
+                // The path must still name the file whose bytes were fingerprinted before the hit is served.
+                let after = std::fs::metadata(path).ok()?;
+                if FileIdentity::of(&after) != identity {
+                    return None;
+                }
+                return Some((snapshot, true));
             }
-            return Some((snapshot, true));
         }
     }
     file.seek(SeekFrom::Start(0)).ok()?;
     let capacity = usize::try_from(identity.length).ok()?;
-    let mut data = Vec::with_capacity(capacity);
+    let mut data = Vec::new();
+    data.try_reserve_exact(capacity).ok()?;
     file.read_to_end(&mut data).ok()?;
     let read_ms = elapsed_ms(read_start);
     // Reading is bounded by the opened file, never a shared mapping: a concurrent truncation or replacement
@@ -2362,7 +2397,7 @@ fn compute_snapshot(
     if FileIdentity::of(&handle_after) != identity || FileIdentity::of(&path_after) != identity {
         return None;
     }
-    let mut snapshot = build_snapshot(&data, max_entries, window_slack)?;
+    let mut snapshot = build_snapshot(&data, max_entries, window_slack, with_context)?;
     snapshot.timings.read_ms = read_ms;
     let snapshot = Arc::new(snapshot);
     cache_put(key, identity, sample_of(&data), snapshot.clone());
@@ -2832,7 +2867,7 @@ fn scan_ledger_rust(path: &str, start_offset: usize) -> Option<LedgerScan> {
             Ok(None) => {}
             Err(()) => return None,
         }
-        offset += read;
+        offset = offset.checked_add(read)?;
     }
     Some(LedgerScan {
         rows,
@@ -2921,7 +2956,7 @@ fn load_session_window(
     window_slack: usize,
 ) -> PyResult<Option<PyObject>> {
     let computed =
-        py.allow_threads(|| compute_snapshot(Path::new(&path), max_entries, window_slack));
+        py.allow_threads(|| compute_snapshot(Path::new(&path), max_entries, window_slack, false));
     let Some((snapshot, _cache_hit)) = computed else {
         return Ok(None);
     };
@@ -2937,7 +2972,7 @@ fn load_session_window_profile(
     window_slack: usize,
 ) -> PyResult<Option<PyObject>> {
     let computed =
-        py.allow_threads(|| compute_snapshot(Path::new(&path), max_entries, window_slack));
+        py.allow_threads(|| compute_snapshot(Path::new(&path), max_entries, window_slack, false));
     let Some((snapshot, cache_hit)) = computed else {
         return Ok(None);
     };
@@ -2955,12 +2990,15 @@ fn load_session_window_profile(
 
 #[pyfunction]
 fn load_session_context(py: Python<'_>, path: String) -> PyResult<Option<PyObject>> {
-    let computed = py.allow_threads(|| compute_snapshot(Path::new(&path), 0, 0));
+    let computed = py.allow_threads(|| compute_snapshot(Path::new(&path), 0, 0, true));
     let Some((snapshot, _cache_hit)) = computed else {
         return Ok(None);
     };
+    let Some(context) = snapshot.context.as_deref() else {
+        return Ok(None);
+    };
     let dict = PyDict::new(py);
-    dict.set_item("context", PyBytes::new(py, &snapshot.context))?;
+    dict.set_item("context", PyBytes::new(py, context))?;
     dict.set_item("context_tokens", snapshot.usage.context_tokens)?;
     Ok(Some(dict.into_any().unbind()))
 }
@@ -3374,6 +3412,21 @@ mod tests {
         assert!(!line_needs_python(&digits));
         digits.insert(digits.len() - 2, b'9');
         assert!(line_needs_python(&digits));
+    }
+
+    #[test]
+    fn message_field_counts_valid_envelopes_and_defers_unchecked() {
+        let valid = br#"{"message":[{"kind":3,"data":{"content":"hi","reasoning":"why"}}]}"#;
+        let parsed: Object<RawLine> = serde_json::from_slice(valid).unwrap();
+        assert!(matches!(parsed.0.message, Some(MessageField::Counted(2))));
+        let unmodelled = br#"{"message":[{"kind":99,"data":{}}]}"#;
+        let parsed: Object<RawLine> = serde_json::from_slice(unmodelled).unwrap();
+        assert!(matches!(parsed.0.message, Some(MessageField::Unchecked)));
+        assert!(serde_json::from_slice::<Object<RawLine>>(br#"{"message":{"a":1}}"#).is_err());
+        assert!(serde_json::from_slice::<Object<RawLine>>(
+            br#"{"message":[{"kind":3,"data":{"content":"\ud800"}}]}"#
+        )
+        .is_err());
     }
 
     #[test]
