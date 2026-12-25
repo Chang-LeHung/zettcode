@@ -559,8 +559,13 @@ class ToolPresenter(Presenter[T]):
             heading.append(Span(timing, muted))
         if disclosure:
             heading.append(Span(disclosure, muted))
-        lines = [TextLine(), TextLine(tuple(heading))]
+        lines = [TextLine(), layout_rich_lines((TextLine(tuple(heading)),), width, wrap=False)[0]]
         lines.extend(self._body_lines(entry, width, theme, muted, compact, running))
+        return lines
+
+    @staticmethod
+    def _fit_body_rows(lines: list[TextLine], width: int) -> list[TextLine]:
+        """Clamp the body rows to the width they are drawn in."""
         return [layout_rich_lines((line,), width, wrap=False)[0] if line.spans else line for line in lines]
 
     def _body_lines(
@@ -577,10 +582,10 @@ class ToolPresenter(Presenter[T]):
         A running row's look includes its duration, so the transcript asks for its
         rows again on every tick; the output and syntax highlighting under the
         heading have not changed, so they are cached by the entry state without the
-        clock fields.
+        clock fields, already fitted to the width they are drawn in.
         """
         if not running:
-            return self._compute_body_lines(entry, width, theme, muted, compact, running)
+            return self._fit_body_rows(self._compute_body_lines(entry, width, theme, muted, compact, running), width)
         try:
             key = (
                 type(self),
@@ -595,10 +600,10 @@ class ToolPresenter(Presenter[T]):
             cached = _RUNNING_BODY_CACHE.get(key)
         except TypeError:
             # An entry a plugin defined may carry an unhashable field: draw it fresh.
-            return self._compute_body_lines(entry, width, theme, muted, compact, running)
+            return self._fit_body_rows(self._compute_body_lines(entry, width, theme, muted, compact, running), width)
         if cached is not None:
             return cached
-        body = self._compute_body_lines(entry, width, theme, muted, compact, running)
+        body = self._fit_body_rows(self._compute_body_lines(entry, width, theme, muted, compact, running), width)
         if len(_RUNNING_BODY_CACHE) >= _RUNNING_BODY_CACHE_LIMIT:
             _RUNNING_BODY_CACHE.clear()
         _RUNNING_BODY_CACHE[key] = body

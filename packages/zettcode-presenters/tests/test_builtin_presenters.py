@@ -226,6 +226,44 @@ def test_a_running_tool_body_is_cached_while_only_its_duration_changes():
         _RUNNING_BODY_CACHE.clear()
 
 
+def test_running_body_cache_returns_the_same_fitted_rows_as_a_fresh_render():
+    from zettcode.plugin_api.entries import EntryStatus, ToolEntry
+    from zettcode.presenters.presenters import _RUNNING_BODY_CACHE, ToolPresenter
+
+    payload = "{" + ", ".join(f'"key{i}": "中' + "x" * 20 + '"' for i in range(8)) + "}"
+    entry = ToolEntry(
+        id=424243,
+        call_id="c",
+        tool="mcp_live",
+        title="Ran live tool",
+        external_arguments=payload,
+        expanded=True,
+        status=EntryStatus.RUNNING,
+    )
+    presenter = ToolPresenter()
+    _RUNNING_BODY_CACHE.clear()
+    try:
+        first = presenter.lines(entry, 24, DARK, 0)
+        entry.duration = 2.0
+        cached = presenter.lines(entry, 24, DARK, 0)
+        assert [line.text for line in cached[2:]] == [line.text for line in first[2:]]
+        assert all(line.width <= 24 for line in cached[2:])
+
+        _RUNNING_BODY_CACHE.clear()
+        fresh = presenter.lines(entry, 24, DARK, 0)
+        assert cached == fresh, "cached rows are exactly what a fresh render builds"
+
+        narrow = presenter.lines(entry, 12, DARK, 0)
+        wide = presenter.lines(entry, 60, DARK, 0)
+        assert all(line.width <= 12 for line in narrow[2:])
+        assert all(line.width <= 60 for line in wide[2:])
+        assert max(line.width for line in wide[2:]) > 12, "widths are not shared across cache keys"
+        _RUNNING_BODY_CACHE.clear()
+        assert narrow == presenter.lines(entry, 12, DARK, 0)
+    finally:
+        _RUNNING_BODY_CACHE.clear()
+
+
 def test_running_body_cache_is_bounded():
     from zettcode.plugin_api.entries import ToolEntry
     from zettcode.presenters.presenters import _RUNNING_BODY_CACHE, _RUNNING_BODY_CACHE_LIMIT, ToolPresenter
