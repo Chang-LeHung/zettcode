@@ -2541,7 +2541,8 @@ class WorkbenchMixin(ShellState):
         if foreground_bound:
             # A foreground conversation is bound to its one vendor conversation. Creating a new
             # session leaves it (its journal stays resumable) and opens an unbound primary draft.
-            if self.client.busy or self._busy:
+            # A hidden primary can still be running its foreground turn while another view is shown.
+            if self.client.busy or self._busy or self._primary_is_busy() or self._primary_running:
                 self.flash("Wait for the current turn to finish before starting a new session", level="info")
                 return
             was_primary_visible = self._visible_is_primary()
@@ -2620,19 +2621,6 @@ class WorkbenchMixin(ShellState):
         self._workbench_activate_seq += 1
         workbench = self._ensure_workbench()
         self._save_current_view_state()
-        if (
-            not target.is_primary_local
-            and target.session_id is None
-            and (
-                getattr(self, "_foreground_choice", None) is not None
-                or getattr(self, "_foreground_session", None) is not None
-            )
-        ):
-            # A draft view must never inherit a hidden foreground conversation's binding.
-            self._reset_foreground_draft()
-            self._primary_transcript.clear()
-            self._primary_transcript.welcome(WELCOME)
-            self._sync_primary_workbench(title=self.client.session.title or UNTITLED_SESSION, usage=self.client.usage)
         workbench.activate_session(target.key)
         self._transcript = target.transcript
         self.view.set_transcript(target.transcript)
