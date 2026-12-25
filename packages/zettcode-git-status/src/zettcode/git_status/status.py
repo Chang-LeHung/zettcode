@@ -40,6 +40,12 @@ REFRESH_SECONDS = 2.0
 MAX_UNTRACKED_FILES = 2000
 MAX_UNTRACKED_BYTES = 4 * 1024 * 1024
 
+#: Most ``(path, mtime_ns, size)`` untracked readings one cache keeps before it is cleared.
+_UNTRACKED_CACHE_LIMIT = 4096
+
+_UntrackedKey = tuple[Path, int, int]
+_UntrackedReadings = dict[_UntrackedKey, tuple[int, int]]
+
 #: Variables that point git at another repository than the workspace's own.
 _REPOSITORY_VARIABLES = frozenset(
     {
@@ -170,11 +176,32 @@ def parse_numstat(output: str) -> tuple[int, int]:
     return added, removed
 
 
-def _count_lines(path: Path, *, budget: _Budget, byte_limit: int) -> tuple[int, int]:
+def _remember_untracked(
+    cache: _UntrackedReadings | None,
+    key: _UntrackedKey,
+    reading: tuple[int, int],
+) -> None:
+    """Store one completed untracked-file reading, clearing the bounded cache when full."""
+    if cache is None:
+        return
+    if len(cache) >= _UNTRACKED_CACHE_LIMIT:
+        cache.clear()
+    cache[key] = reading
+
+
+def _count_lines(
+    path: Path,
+    *,
+    budget: _Budget,
+    byte_limit: int,
+    untracked_cache: _UntrackedReadings | None = None,
+) -> tuple[int, int]:
     """Return ``(lines, bytes)`` for a regular text file, charging the bytes read against the byte cap.
 
     A path over ``byte_limit``, a link or an unreadable path counts as ``(0, 0)``; a binary counts as
-    ``(0, bytes_read)`` so binaries still consume the cap.
+    ``(0, bytes_read)`` so binaries still consume the cap. When ``untracked_cache`` is given, an
+    unchanged ``(path, st_mtime_ns, st_size)`` reuses its completed reading without reopening the
+    file, while ``bytes_read`` still counts against the caller's cap exactly as a fresh read would.
 
     Raises:
         GitStatusError: The reading's deadline expired while this file was being read.
@@ -184,6 +211,11 @@ def _count_lines(path: Path, *, budget: _Budget, byte_limit: int) -> tuple[int, 
         info = path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_size > byte_limit:
             return 0, 0
+        key = (path, info.st_mtime_ns, info.st_size)
+        if untracked_cache is not None:
+            cached = untracked_cache.get(key)
+            if cached is not None:
+                return cached
         lines = 0
         last = b""
         with path.open("rb") as stream:
@@ -192,17 +224,27 @@ def _count_lines(path: Path, *, budget: _Budget, byte_limit: int) -> tuple[int, 
                 if budget.expired:
                     raise GitStatusError("reading untracked files ran out of time")
                 if b"\0" in chunk:
-                    return 0, used
+                    reading = (0, used)
+                    _remember_untracked(untracked_cache, key, reading)
+                    return reading
                 lines += chunk.count(b"\n")
                 last = chunk[-1:]
         if budget.expired:
             raise GitStatusError("reading untracked files ran out of time")
-        return lines + (1 if last and last != b"\n" else 0), used
+        reading = (lines + (1 if last and last != b"\n" else 0), used)
+        _remember_untracked(untracked_cache, key, reading)
+        return reading
     except OSError:
         return 0, used
 
 
-def _untracked_added(workspace: Path, *, budget: _Budget, environment: Mapping[str, str]) -> int:
+def _untracked_added(
+    workspace: Path,
+    *,
+    budget: _Budget,
+    environment: Mapping[str, str],
+    untracked_cache: _UntrackedReadings | None = None,
+) -> int:
     """Return the lines of the workspace's untracked, non-ignored files, within the reading's bounds.
 
     Raises:
@@ -224,7 +266,12 @@ def _untracked_added(workspace: Path, *, budget: _Budget, environment: Mapping[s
             raise GitStatusError("reading untracked files ran out of time")
         if bytes_left <= 0:
             break
-        lines, used = _count_lines(workspace / name, budget=budget, byte_limit=bytes_left)
+        lines, used = _count_lines(
+            workspace / name,
+            budget=budget,
+            byte_limit=bytes_left,
+            untracked_cache=untracked_cache,
+        )
         added += lines
         bytes_left -= used
     if budget.expired:
@@ -232,7 +279,13 @@ def _untracked_added(workspace: Path, *, budget: _Budget, environment: Mapping[s
     return added
 
 
-def _line_changes(workspace: Path, *, budget: _Budget, environment: Mapping[str, str]) -> tuple[int, int]:
+def _line_changes(
+    workspace: Path,
+    *,
+    budget: _Budget,
+    environment: Mapping[str, str],
+    untracked_cache: _UntrackedReadings | None = None,
+) -> tuple[int, int]:
     """Return added and removed line totals for tracked changes in ``workspace`` plus untracked files."""
     common = ("--numstat", "--no-ext-diff", "--no-color")
     whole = _run_git(workspace, ("diff", "HEAD", *common, "--", "."), budget=budget, environment=environment)
@@ -252,7 +305,16 @@ def _line_changes(workspace: Path, *, budget: _Budget, environment: Mapping[str,
             part_added, part_removed = parse_numstat(result.stdout)
             added += part_added
             removed += part_removed
-    return added + _untracked_added(workspace, budget=budget, environment=environment), removed
+    return (
+        added
+        + _untracked_added(
+            workspace,
+            budget=budget,
+            environment=environment,
+            untracked_cache=untracked_cache,
+        ),
+        removed,
+    )
 
 
 def read_git_status(
@@ -261,6 +323,7 @@ def read_git_status(
     timeout: float = GIT_TIMEOUT,
     show_diff: bool = True,
     clock: Callable[[], float] = monotonic,
+    untracked_cache: _UntrackedReadings | None = None,
 ) -> GitStatus | None:
     """Return the branch and line changes at ``workspace``, or ``None`` outside a git checkout.
 
@@ -269,6 +332,8 @@ def read_git_status(
         timeout: Wall-clock budget for the whole reading, shared by every command and file read.
         show_diff: When ``False`` only the branch is read and the line counts stay zero.
         clock: Monotonic clock for the budget; tests inject one.
+        untracked_cache: Optional cache of ``(path, mtime_ns, size) -> (lines, bytes)`` for
+            untracked files; ``None`` reads every file fresh.
 
     Raises:
         GitStatusError: git could not run or did not finish before ``timeout``.
@@ -286,7 +351,12 @@ def read_git_status(
         return None
     if not show_diff:
         return GitStatus(branch)
-    added, removed = _line_changes(root, budget=budget, environment=environment)
+    added, removed = _line_changes(
+        root,
+        budget=budget,
+        environment=environment,
+        untracked_cache=untracked_cache,
+    )
     return GitStatus(branch, added, removed)
 
 
@@ -318,9 +388,15 @@ class GitStatusCache:
         self._workspace: Path | None = None
         self._value: GitStatus | None = None
         self._checked: float | None = None
+        self._untracked_cache: _UntrackedReadings = {}
 
     def _read(self, workspace: Path) -> GitStatus | None:
-        return read_git_status(workspace, timeout=self._timeout, show_diff=self._show_diff)
+        return read_git_status(
+            workspace,
+            timeout=self._timeout,
+            show_diff=self._show_diff,
+            untracked_cache=self._untracked_cache,
+        )
 
     def get(self, workspace: Path) -> GitStatus | None:
         """Return the status for ``workspace``, asking git again once the reading is no longer fresh."""

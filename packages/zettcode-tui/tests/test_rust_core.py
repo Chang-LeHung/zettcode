@@ -300,3 +300,86 @@ def test_scroll_view_row_cache_matches_uncached_python_canvas():
         plain.layout(Rect(0, 0, 12, 1))
         plain.render(c2)
         assert c1.cells == c2.cells
+
+
+def _blit_source(use_rust: bool) -> Canvas:
+    source = Canvas(10, 3, _use_rust=use_rust)
+    source.draw_text(0, 0, "hello", Style(foreground="#ff0000"))
+    source.draw_text(0, 1, "a中文b", Style(bold=True))
+    source.draw_spans(0, 2, (Span("xyz", Style(foreground="#00ff00")), Span("123", Style(italic=True))))
+    return source
+
+
+def _filled(width: int, height: int, use_rust: bool) -> Canvas:
+    canvas = Canvas(width, height, _use_rust=use_rust)
+    canvas.fill(0, 0, width, height, Style(background="#222222"), "X")
+    return canvas
+
+
+def test_canvas_blit_row_copies_crops_and_keeps_wide_glyph_continuations():
+    source = _blit_source(False)
+
+    copied = _filled(14, 3, False)
+    copied.blit_row(source, 2, 1, source_y=1)
+    assert copied.cells[1][2] == source.cells[1][0]
+    assert copied.cells[1][3] == source.cells[1][1]
+    assert copied.cells[1][4] == source.cells[1][2]
+    assert copied.cells[1][4].continuation is True
+    assert copied.cells[1][5] == source.cells[1][3]
+    assert copied.cells[1][13].character == "X", "cells past the copied row are untouched"
+    assert copied.cells[0] == _filled(14, 3, False).cells[0], "other rows are untouched"
+
+    cropped = _filled(12, 1, False)
+    cropped.blit_row(source, -2, 0, width=5)
+    assert "".join(cell.character for cell in cropped.cells[0][:4]) == "lloX"
+    assert cropped.cells[0][4].character == "X"
+
+    clipped = _filled(12, 1, False)
+    clipped.blit_row(source, 10, 0, source_x=1, width=5)
+    assert "".join(cell.character for cell in clipped.cells[0][10:]) == "el"
+
+    shifted = _filled(12, 1, False)
+    shifted.blit_row(source, 3, 0, source_x=2, source_y=1, width=3)
+    assert [span for span in shifted.cells[0][3:6]] == list(source.cells[1][2:5])
+
+    untouched = _filled(12, 2, False)
+    untouched.blit_row(source, 0, 99)
+    untouched.blit_row(source, 0, 0, source_y=99)
+    untouched.blit_row(source, 0, 0, width=0)
+    untouched.blit_row(source, 0, 0, source_x=99)
+    assert untouched.cells == _filled(12, 2, False).cells
+
+
+@pytest.mark.skipif(not RUST_CORE_AVAILABLE, reason="Rust _tui_core extension is not compiled")
+def test_rust_and_python_canvas_blit_row_match_including_mixed_backends():
+    cases = [
+        (0, 0, 0, 0, None),
+        (2, 1, 0, 1, None),
+        (-2, 1, 0, 1, 6),
+        (8, 0, 0, 0, 5),
+        (0, 1, 2, 1, 3),
+        (-3, 1, 1, 1, 4),
+        (0, 1, 0, 1, 3),
+        (0, 2, 9, 2, 5),
+        (0, 0, 0, 99, None),
+        (0, 99, 0, 0, None),
+        (0, 0, 0, 0, 0),
+        (0, 0, 0, 0, 100),
+    ]
+    for x, y, source_x, source_y, width in cases:
+        py_dst = _filled(12, 3, False)
+        py_src = _blit_source(False)
+        py_dst.blit_row(py_src, x, y, source_x, source_y, width)
+
+        rs_dst = _filled(12, 3, True)
+        rs_src = _blit_source(True)
+        rs_dst.blit_row(rs_src, x, y, source_x, source_y, width)
+        assert rs_dst.cells == py_dst.cells, (x, y, source_x, source_y, width)
+
+        mixed_dst = _filled(12, 3, True)
+        mixed_dst.blit_row(py_src, x, y, source_x, source_y, width)
+        assert mixed_dst.cells == py_dst.cells
+
+        mixed_src = _filled(12, 3, False)
+        mixed_src.blit_row(rs_src, x, y, source_x, source_y, width)
+        assert mixed_src.cells == py_dst.cells

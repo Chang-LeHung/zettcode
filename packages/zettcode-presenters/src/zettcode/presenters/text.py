@@ -56,6 +56,11 @@ DECLINED_NOTE = "You declined; the model was told and carries on."
 # Stripping them keeps a coloured compiler message from repainting the canvas.
 _ANSI = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
 
+#: ASCII control characters that need cleaning; a newline is allowed and is the one
+#: control byte the clean fast path may keep. Tab (``\x09``) needs expanding, CR
+#: (``\x0d``) needs normalising, and ESC (``\x1b``) may open an escape sequence.
+_ASCII_UNSAFE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f]")
+
 
 def terminal_safe(value: str) -> str:
     """Strip escape sequences and replace characters the canvas cannot paint.
@@ -71,6 +76,11 @@ def terminal_safe(value: str) -> str:
     replacement glyph at the end of every line, because a carriage return stops
     being a line break the moment it is replaced.
     """
+    if value.isascii() and _ASCII_UNSAFE.search(value) is None:
+        # Printable ASCII with newlines needs no ANSI stripping, tab expansion,
+        # line-ending normalisation, or per-character replacement: it is already
+        # the exact output of the full path below.
+        return value
     cleaned = _ANSI.sub("", value).replace("\r\n", "\n").replace("\r", "\n").expandtabs(4)
     if cleaned.replace("\n", "").isprintable():
         # Nothing to replace, which is the usual output: say so in one pass instead

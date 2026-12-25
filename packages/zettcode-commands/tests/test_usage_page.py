@@ -1768,3 +1768,24 @@ def test_time_window_drops_a_modern_session_with_no_spend_even_when_it_was_touch
     )
     sliced_global = slice_global_usage(global_usage, "today", TODAY)
     assert [row.id for row in sliced_global.sessions] == ["legacy"]
+
+
+def test_style_of_is_cached_per_role_and_rebuilt_when_the_theme_changes(monkeypatch):
+    from zettcode.commands.usage_page import HEAT, heat_colour
+
+    page = page_of(ledger_of(days={TODAY: tally(10)}))
+    first = page.style_of("heat2")
+    assert page.style_of("heat2") is first
+    assert page._style_cache is not None and page._style_cache[0] is page.theme
+
+    selected = page.style_of("sel:heat2")
+    assert page.style_of("sel:heat2") is selected
+    assert selected.foreground == first.foreground
+
+    monkeypatch.setattr(type(page), "theme", property(lambda self: LIGHT))
+    light = page.style_of("heat2")
+    assert light is not first
+    assert light.foreground == blend(LIGHT.surface_alt, heat_colour(LIGHT), HEAT[2])
+    assert light.background == LIGHT.surface_alt
+    assert page._style_cache[0] is LIGHT
+    assert page.style_of("sel:heat2").foreground == light.foreground

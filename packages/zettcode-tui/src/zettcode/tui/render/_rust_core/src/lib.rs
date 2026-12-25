@@ -785,6 +785,57 @@ impl RustCanvas {
         }
     }
 
+    #[pyo3(signature = (source, x, y, source_x=0, source_y=0, width=None))]
+    fn blit_row(
+        &mut self,
+        source: &RustCanvas,
+        x: isize,
+        y: isize,
+        source_x: isize,
+        source_y: isize,
+        width: Option<isize>,
+    ) {
+        if y < 0 || (y as usize) >= self.height {
+            return;
+        }
+        if source_y < 0 || (source_y as usize) >= source.height {
+            return;
+        }
+        let mut count = width.unwrap_or((source.width as isize) - source_x);
+        if count <= 0 {
+            return;
+        }
+        let mut src_x = source_x;
+        let mut dst_x = x;
+        if src_x < 0 {
+            let cut = (-src_x).min(count);
+            dst_x += cut;
+            src_x += cut;
+            count -= cut;
+        }
+        if dst_x < 0 {
+            let cut = (-dst_x).min(count);
+            src_x += cut;
+            dst_x += cut;
+            count -= cut;
+        }
+        if count <= 0 || dst_x >= self.width as isize || src_x >= source.width as isize {
+            return;
+        }
+        let dst_u = dst_x as usize;
+        let src_u = src_x as usize;
+        let len = (count as usize)
+            .min(self.width - dst_u)
+            .min(source.width - src_u);
+        if len == 0 {
+            return;
+        }
+        let dst_start = (y as usize) * self.width + dst_u;
+        let src_start = (source_y as usize) * source.width + src_u;
+        self.cells[dst_start..dst_start + len]
+            .copy_from_slice(&source.cells[src_start..src_start + len]);
+    }
+
     #[pyo3(signature = (x, y, width, height, style_id, character=" "))]
     fn fill(
         &mut self,

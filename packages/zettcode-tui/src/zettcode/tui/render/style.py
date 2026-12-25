@@ -10,7 +10,11 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only, avoids an import cycle
     from .rich_text import Alignment
 
 
-@dataclass(frozen=True, slots=True, eq=False)
+_STYLE_CACHE_LIMIT = 8192
+_STYLE_CACHE: dict[tuple[str | None, str | None, bool, bool, bool, bool, bool], Style] = {}
+
+
+@dataclass(frozen=True, slots=True, eq=False, init=False)
 class Style:
     """Terminal style independent from ANSI encoding.
 
@@ -33,6 +37,45 @@ class Style:
     strike: bool = False
     reverse: bool = False
     _hash_cache: int | None = field(default=None, init=False, repr=False, compare=False)
+
+    def __new__(
+        cls,
+        foreground: str | None = None,
+        background: str | None = None,
+        bold: bool = False,
+        italic: bool = False,
+        dim: bool = False,
+        strike: bool = False,
+        reverse: bool = False,
+    ) -> Style:
+        """Return the shared instance for these seven style fields, bounded by ``_STYLE_CACHE_LIMIT``."""
+        key = (foreground, background, bool(bold), bool(italic), bool(dim), bool(strike), bool(reverse))
+        cached = _STYLE_CACHE.get(key)
+        if cached is not None:
+            return cached
+        if len(_STYLE_CACHE) >= _STYLE_CACHE_LIMIT:
+            _STYLE_CACHE.clear()
+        style = super().__new__(cls)
+        object.__setattr__(style, "foreground", key[0])
+        object.__setattr__(style, "background", key[1])
+        object.__setattr__(style, "bold", key[2])
+        object.__setattr__(style, "italic", key[3])
+        object.__setattr__(style, "dim", key[4])
+        object.__setattr__(style, "strike", key[5])
+        object.__setattr__(style, "reverse", key[6])
+        object.__setattr__(style, "_hash_cache", hash(key))
+        _STYLE_CACHE[key] = style
+        return style
+
+    def __init__(self, *args: object, **kwargs: object) -> None:
+        """The fields are set in ``__new__``; an empty ``__init__`` lets ``dataclasses.replace`` build a copy."""
+
+    def __reduce__(self) -> tuple[type[Style], tuple[str | None, str | None, bool, bool, bool, bool, bool]]:
+        """Rebuild through the constructor, so copying or unpickling reuses the interned instance."""
+        return (
+            type(self),
+            (self.foreground, self.background, self.bold, self.italic, self.dim, self.strike, self.reverse),
+        )
 
     def __eq__(self, other: object) -> bool:
         if self is other:
@@ -92,11 +135,16 @@ class Span:
 
     text: str
     style: Style = DEFAULT_STYLE
+    _width: int | None = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def width(self) -> int:
         """Return the columns this fragment paints, including wide glyphs."""
-        return _display_width()(self.text)
+        cached = self._width
+        if cached is None:
+            cached = _display_width()(self.text)
+            object.__setattr__(self, "_width", cached)
+        return cached
 
 
 @dataclass(frozen=True, slots=True)
@@ -111,6 +159,7 @@ class TextLine:
 
     spans: tuple[Span, ...] = ()
     metadata: object | None = None
+    _width: int | None = field(default=None, init=False, repr=False, compare=False)
 
     @property
     def text(self) -> str:
@@ -120,8 +169,12 @@ class TextLine:
     @property
     def width(self) -> int:
         """Return the displayed column width of this line."""
-        measure = _display_width()
-        return sum(measure(span.text) for span in self.spans)
+        cached = self._width
+        if cached is None:
+            measure = _display_width()
+            cached = sum(measure(span.text) for span in self.spans)
+            object.__setattr__(self, "_width", cached)
+        return cached
 
     def layout(self, width: int, *, wrap: bool = True, align: Alignment = "left") -> tuple[TextLine, ...]:
         """Lay out this line using the same rules as a RichText widget."""

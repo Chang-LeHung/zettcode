@@ -269,6 +269,7 @@ class Presenters:
         ordered = sorted(enumerate(self._registered), key=lambda pair: (pair[1].priority, pair[0]), reverse=True)
         self._chain: tuple[Presenter[Any], ...] = tuple(presenter for _, presenter in ordered)
         self._tool_display = tool_display
+        self._alias_cache: dict[str, ToolRenderingAlias | None] = {}
 
     @property
     def tool_display(self) -> ToolDisplayMode:
@@ -297,11 +298,18 @@ class Presenters:
 
     def tool_rendering_alias(self, name: str) -> ToolRenderingAlias | None:
         """Resolve an explicit alias in priority order, without inferring namespace suffixes."""
+        cache = self._alias_cache
+        try:
+            return cache[name]
+        except KeyError:
+            pass
+        alias: ToolRenderingAlias | None = None
         for presenter in self._chain:
             alias = presenter.tool_rendering_alias(name)
             if alias is not None:
-                return alias
-        return None
+                break
+        cache[name] = alias
+        return alias
 
     def _rendering_entry(self, entry: Entry) -> Entry:
         """Give presenters a rendering-only copy when a plugin supplied an alias."""

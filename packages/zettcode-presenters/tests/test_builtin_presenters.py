@@ -122,3 +122,144 @@ def test_status_left_renders_external_speed_only_when_reported():
     unreported = rows.render_status_left(replace(context, activity=replace(activity, external_speed=None))).text()
     assert "tok/s" not in unreported
     assert "↑100 ↓40" in unreported and "50.0% cached" in unreported and "ctx 18.0%" in unreported
+
+
+def _shell_context(**overrides):
+    from zettcode.plugin_api.state import Activity, ActivityState, DisplayState, ModelState, SessionState, ShellContext
+    from zettcode.sdk.types import Usage
+
+    values = {
+        "config": None,
+        "session": SessionState(id="s", title=None, name="n", workspace=Path("/tmp/ws"), handle="h", harness="codex"),
+        "model": ModelState(config=None, name="model-a", effort="high", efforts=("high",)),
+        "activity": ActivityState(
+            busy=False,
+            status=Activity.READY,
+            note=None,
+            auto_shell=False,
+            usage=Usage(),
+            tasks=(),
+            frame=0,
+        ),
+        "display": DisplayState(theme=DARK, width=120, height=24, screen="main", scrolled_up=False),
+    }
+    values.update(overrides)
+    return ShellContext(**values)
+
+
+def test_shell_rows_reuses_unchanged_header_and_status_right_rows():
+    from zettcode.presenters.rows import ShellRows
+
+    rows = ShellRows()
+    context = _shell_context()
+
+    left = rows.render_header_left(context)
+    assert rows.render_header_left(context) is left
+    assert (
+        rows.render_header_left(replace(context, session=replace(context.session, harness="claude-code"))) is not left
+    )
+    for field in ("workspace", "name", "handle"):
+        changed = replace(
+            context,
+            session=replace(context.session, **{field: Path("/tmp/other") if field == "workspace" else "other"}),
+        )
+        assert rows.render_header_left(changed) is not left
+
+    right = rows.render_header_right(context)
+    assert rows.render_header_right(context) is right
+    assert rows.render_header_right(replace(context, model=replace(context.model, name="model-b"))) is not right
+    assert rows.render_header_right(replace(context, model=replace(context.model, effort="low"))) is not right
+
+    status = rows.render_status_right(context)
+    assert rows.render_status_right(replace(context, session=replace(context.session, id="other"))) is status
+
+
+def test_terminal_safe_fast_path_matches_full_cleaning_for_clean_and_unsafe_text():
+    from zettcode.presenters.text import terminal_safe
+
+    assert terminal_safe("plain ascii\nsecond line") == "plain ascii\nsecond line"
+    assert terminal_safe("") == ""
+    assert terminal_safe("x\ty") == "x   y"
+    assert terminal_safe("a\r\nb\rc") == "a\nb\nc"
+    assert terminal_safe("coloured \x1b[31mred\x1b[0m") == "coloured red"
+    assert terminal_safe("bell\x07") == "bell\ufffd"
+    assert terminal_safe("del\x7f") == "del\ufffd"
+    assert terminal_safe("中文 幅広") == "中文 幅広"
+    assert terminal_safe("nul\x00byte") == "nul\ufffdbyte"
+
+
+def test_a_running_tool_body_is_cached_while_only_its_duration_changes():
+    from zettcode.plugin_api.entries import EntryStatus, ToolEntry
+    from zettcode.presenters.presenters import _RUNNING_BODY_CACHE, ToolPresenter
+
+    class CountingToolPresenter(ToolPresenter):
+        calls = 0
+
+        def body_lines(self, entry, width, theme, muted):
+            type(self).calls += 1
+            return super().body_lines(entry, width, theme, muted)
+
+    _RUNNING_BODY_CACHE.clear()
+    try:
+        presenter = CountingToolPresenter()
+        entry = ToolEntry(
+            id=424242,
+            call_id="c",
+            tool="an-unlisted-tool",
+            title="Ran thing",
+            text="one\ntwo\n",
+            duration=0.1,
+        )
+        first = presenter.lines(entry, 40, DARK, 0)
+        assert CountingToolPresenter.calls == 1
+        entry.duration = 1.25
+        second = presenter.lines(entry, 40, DARK, 0)
+        assert CountingToolPresenter.calls == 1, "a duration change only redraws the heading"
+        assert first[1].text.endswith("0.1 s")
+        assert second[1].text.endswith("1.2 s")
+        assert [line.text for line in first[2:]] == [line.text for line in second[2:]]
+
+        entry.status = EntryStatus.COMPLETED
+        presenter.lines(entry, 40, DARK, 0)
+        assert CountingToolPresenter.calls == 2, "finishing a row leaves the running-body cache path"
+    finally:
+        _RUNNING_BODY_CACHE.clear()
+
+
+def test_running_body_cache_is_bounded():
+    from zettcode.plugin_api.entries import ToolEntry
+    from zettcode.presenters.presenters import _RUNNING_BODY_CACHE, _RUNNING_BODY_CACHE_LIMIT, ToolPresenter
+
+    _RUNNING_BODY_CACHE.clear()
+    try:
+        presenter = ToolPresenter()
+        for index in range(_RUNNING_BODY_CACHE_LIMIT + 5):
+            entry = ToolEntry(id=900000 + index, call_id="c", tool="t", title="Ran t")
+            presenter.lines(entry, 40, DARK, 0)
+        assert len(_RUNNING_BODY_CACHE) <= _RUNNING_BODY_CACHE_LIMIT
+    finally:
+        _RUNNING_BODY_CACHE.clear()
+
+
+def test_output_lines_keeps_the_preview_and_expanded_row_limits():
+    from zettcode.plugin_api.entries import EntryStatus, ToolEntry
+    from zettcode.presenters.presenters import ToolPresenter
+    from zettcode.presenters.text import TOOL_EXPANDED_ROWS, TOOL_PREVIEW_ROWS
+    from zettcode.tui import Style
+
+    entry = ToolEntry(
+        id=7,
+        call_id="c",
+        tool="t",
+        title="Ran t",
+        text="\n".join(f"row {index}" for index in range(60)),
+        status=EntryStatus.COMPLETED,
+    )
+    muted = Style(foreground=DARK.muted)
+
+    preview = ToolPresenter.output_lines(entry, 80, DARK, muted, language=None)
+    assert len(preview) == TOOL_PREVIEW_ROWS + 1, "five rows plus the omitted-rows marker"
+
+    entry.expanded = True
+    expanded = ToolPresenter.output_lines(entry, 80, DARK, muted, language=None)
+    assert len(expanded) == TOOL_EXPANDED_ROWS + 1
