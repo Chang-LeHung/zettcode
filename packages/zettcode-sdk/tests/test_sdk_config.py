@@ -148,6 +148,14 @@ def test_settings_are_laid_over_the_configuration_by_field_name(workspace):
     assert (config.skills_enabled, config.max_iterations, config.reduced_motion) == (False, 7, True)
 
 
+def test_the_turn_budget_defaults_to_1024_rounds_and_an_explicit_one_wins(workspace, config_file):
+    assert build(workspace, models=[MODEL]).max_iterations == 1024
+    assert build(workspace, path=config_file).max_iterations == 1024
+    assert build(workspace, models=[MODEL], max_iterations=30).max_iterations == 30
+    ready = ZettCodeConfig(workspace=workspace, models=(ModelConfig(**MODEL),), max_iterations=40)
+    assert build(workspace, config=ready).max_iterations == 40
+
+
 def test_a_path_may_be_given_as_text(workspace, tmp_path):
     config = build(
         workspace,

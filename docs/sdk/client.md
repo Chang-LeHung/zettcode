@@ -146,7 +146,7 @@ Any other keyword is a field of `ZettCodeConfig`, so everything the config file 
 | Setting | Default | Effect |
 | --- | --- | --- |
 | `store` | `~/.zettcode/sessions` | Where sessions are kept. Point it at a temporary directory in tests. |
-| `max_iterations` | `360` | Tool-call rounds allowed in one turn. |
+| `max_iterations` | `1024` | Tool-call rounds allowed in one turn. |
 | `mcp_enabled` | `True` | Load MCP servers. |
 | `skills_enabled` | `True` | Discover local skills and offer them to the model. |
 | `agents_md_enabled` | `True` | Give the model the `AGENTS.md` files that apply to the workspace. |

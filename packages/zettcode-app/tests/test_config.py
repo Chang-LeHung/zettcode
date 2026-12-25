@@ -179,6 +179,16 @@ def test_config_rejects_invalid_limits(tmp_path: Path, changes, message):
         )
 
 
+def test_the_turn_budget_defaults_to_1024_rounds_and_an_explicit_one_wins(tmp_path: Path):
+    path = tmp_path / "config.toml"
+    path.write_text('[[models]]\nmodel = "a"\ntoken = "t"\n', encoding="utf-8")
+
+    assert ZettCodeConfig(workspace=tmp_path, store=tmp_path / "sessions", models=(_model(),)).max_iterations == 1024
+    assert load_config(tmp_path, path=path).max_iterations == 1024
+    explicit = ZettCodeConfig(workspace=tmp_path, store=tmp_path / "sessions", models=(_model(),), max_iterations=30)
+    assert explicit.max_iterations == 30
+
+
 @pytest.mark.parametrize(
     ("changes", "message"),
     [
