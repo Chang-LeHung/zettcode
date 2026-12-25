@@ -53,10 +53,11 @@ from zettcode.wire import HARNESS_ZETTCODE
 __all__ = ["DaemonEditPage", "DaemonEditTarget", "DaemonPatch", "ModelChoice"]
 
 #: Maximum content column width on ultra-wide terminals so labels and controls stay visually connected.
-_MAX_CONTENT_WIDTH = 96
+_MAX_CONTENT_WIDTH = 160
 _MIN_MARGIN = 2
 _LABEL_WIDTH = 13
 _ROLE_ROWS = 3
+_MAX_ROLE_ROWS = 8
 
 #: Choice markers shared with settings pages.
 _ON, _OFF = "\u25c9", "\u25cb"
@@ -290,6 +291,7 @@ class DaemonEditPage(Widget):
             surface=False,
         )
         self.title_editor.set_text(self._initial_title)
+        self.title_editor.position = 0
         self.title_editor.parent = self
 
         self.role_editor = TextArea(
@@ -300,6 +302,7 @@ class DaemonEditPage(Widget):
             surface=False,
         )
         self.role_editor.set_text(self._initial_role)
+        self.role_editor.position = 0
         self.role_editor.parent = self
 
         # Choice state for model, effort, permission.
@@ -548,14 +551,86 @@ class DaemonEditPage(Widget):
         height = max(0, self.rect.bottom - footer_rows - top)
         return top, height
 
-    def _role_height(self) -> int:
+    def _label_width(self, width: int) -> int:
+        return 11 if width < 56 else _LABEL_WIDTH
+
+    def _badge_reserve_for(self, key: _FieldKey, width: int, patch: DaemonPatch) -> int:
+        cap = 16 if width >= 62 else (10 if width >= 46 else 0)
+        if not cap:
+            return 0
+        if key in ("name", "title", "system_prompt"):
+            # Align the right edges of text inputs while reserving only what their badges actually need.
+            text_keys: tuple[_FieldKey, ...] = ("name", "title", "system_prompt")
+            text_badges = [
+                display_width(self._badge_for(k, self.can_edit(k), self._field_dirty(k, patch))[0]) for k in text_keys
+            ]
+            needed = max(text_badges, default=0)
+            return min(cap, needed)
+        badge_text, _, _ = self._badge_for(key, self.can_edit(key), self._field_dirty(key, patch))
+        return min(cap, display_width(badge_text)) if badge_text else 0
+
+    def _field_val_bounds(self, key: _FieldKey, left: int, width: int, patch: DaemonPatch) -> tuple[int, int, int]:
+        label_w = self._label_width(width)
+        badge_reserve = self._badge_reserve_for(key, width, patch)
+        val_x = left + 2 + label_w
+        val_w = max(0, left + width - badge_reserve - val_x - (1 if badge_reserve else 0))
+        return val_x, val_w, badge_reserve
+
+    @staticmethod
+    def _wrap_pill_rows(pill_widths: Sequence[int], avail: int, gap: int) -> list[list[int]]:
+        """Group option indices into wrapped lines that fit inside ``avail`` columns."""
+        if not pill_widths or avail <= 0:
+            return []
+        rows: list[list[int]] = []
+        current: list[int] = []
+        used = 0
+        for idx, pw in enumerate(pill_widths):
+            step = pw if not current else gap + pw
+            if current and used + step > avail:
+                rows.append(current)
+                current = [idx]
+                used = pw
+            else:
+                current.append(idx)
+                used += step
+        if current:
+            rows.append(current)
+        return rows
+
+    def _effort_row_count(self, width: int, patch: DaemonPatch) -> int:
+        if not self.can_edit("effort"):
+            return 1
+        efforts = self.available_efforts()
+        if not efforts:
+            return 1
+        left, cw = self._content_frame()
+        _, val_w, _ = self._field_val_bounds("effort", left, width or cw, patch)
+        # Account for the selected pill's extra 2 padding columns when focused.
+        pill_widths = [display_width(f" {_ON} {level} ") for level in efforts]
+        return max(1, len(self._wrap_pill_rows(pill_widths, val_w, gap=2)))
+
+    def _permission_row_count(self, width: int, patch: DaemonPatch) -> int:
+        if "permission" not in self._fields or not self.can_edit("permission"):
+            return 1
+        left, cw = self._content_frame()
+        _, val_w, _ = self._field_val_bounds("permission", left, width or cw, patch)
+        pill_widths = [display_width(f" {_ON} {level} ") for level in PERMISSIONS]
+        return max(1, len(self._wrap_pill_rows(pill_widths, val_w, gap=1)))
+
+    def _role_height(self, *, fixed_rows: int = 11) -> int:
         _, body_h = self._body_bounds()
         if body_h <= 0:
             return _ROLE_ROWS
+        if body_h >= fixed_rows + _ROLE_ROWS:
+            return min(_MAX_ROLE_ROWS, body_h - fixed_rows)
         return min(_ROLE_ROWS, max(1, body_h))
 
     def _row_plan(self) -> list[tuple[str, _FieldKey | None, int]]:
         """Return ordered body items as ``(kind, field_key, height)``."""
+        _, width = self._content_frame()
+        patch = self.build_patch()
+        effort_h = self._effort_row_count(width, patch)
+        perm_h = self._permission_row_count(width, patch) if "permission" in self._fields else 0
         items: list[tuple[str, _FieldKey | None, int]] = [
             ("heading", None, 1),  # IDENTITY
             ("field", "name", 1),
@@ -563,15 +638,16 @@ class DaemonEditPage(Widget):
             ("gap", None, 1),
             ("heading", None, 1),  # RUNTIME
             ("field", "model", 1),
-            ("field", "effort", 1),
+            ("field", "effort", effort_h),
         ]
         if "permission" in self._fields:
-            items.append(("field", "permission", 1))
+            items.append(("field", "permission", perm_h))
+        fixed_rows = sum(h for _, _, h in items) + 4  # gap + heading + gap + actions
         items.extend(
             [
                 ("gap", None, 1),
                 ("heading", None, 1),  # ROLE
-                ("field", "system_prompt", self._role_height()),
+                ("field", "system_prompt", self._role_height(fixed_rows=fixed_rows)),
                 ("gap", None, 1),
                 ("field", "actions", 1),
             ]
@@ -610,18 +686,19 @@ class DaemonEditPage(Widget):
         left, width = self._content_frame()
         body_top, body_h = self._body_bounds()
         body_bottom = body_top + body_h
-        label_col = left + 2 + _LABEL_WIDTH
-        badge_reserve = 16 if width >= 62 else (10 if width >= 46 else 0)
-        edit_x = label_col + 2  # room for left focus bar + space
-        edit_w = max(0, left + width - badge_reserve - edit_x - (1 if badge_reserve else 0))
+        patch = self.build_patch()
 
         y = body_top - self._scroll_top
         for _, key, height in self._row_plan():
             editor = self._editor_for(key) if key is not None else None
-            if editor is not None:
+            if editor is not None and key is not None:
+                val_x, val_w, _ = self._field_val_bounds(key, left, width, patch)
+                edit_x = val_x + 2  # room for left focus bar + space
+                edit_w = max(0, val_w - 2)
+                if key == "system_prompt":
+                    self.role_editor.max_height = max(1, height)
                 visible = (
                     not self._model_picker_open
-                    and key is not None
                     and self.can_edit(key)
                     and body_h > 0
                     and y >= body_top
@@ -1139,7 +1216,21 @@ class DaemonEditPage(Widget):
                 max_width=right_w,
             )
         elif target.workspace:
-            ws_text = compact_path(PurePath(target.workspace), limit=max(12, width // 3))
+            state_name_pre = "offline" if target.status in ("dead", "unknown", "offline") else target.status
+            short_id_pre = target.session_id[:8]
+            label_pre = terminal_safe(target.label or target.title or short_id_pre)
+            left_needed = (
+                display_width(f"{state_glyph(state_name_pre)} {state_name_pre}")
+                + 2
+                + display_width(label_pre)
+                + display_width(f" \u00b7 {short_id_pre}")
+                + 2
+                + display_width(f" {target.harness_title} ")
+            )
+            ws_limit = (
+                max(12, min(width // 2, width - left_needed - 2)) if width > left_needed + 14 else max(12, width // 3)
+            )
+            ws_text = compact_path(PurePath(target.workspace), limit=ws_limit)
             right_w = display_width(ws_text)
             canvas.draw_text(
                 left + width - right_w,
@@ -1272,6 +1363,7 @@ class DaemonEditPage(Widget):
         label = labels[key]
 
         # Focus marker & label.
+        label_w = self._label_width(width)
         if here:
             marker_col = theme.accent if editable else theme.muted
             canvas.draw_text(left, y, PROMPT, Style(foreground=marker_col, background=bg, bold=True), max_width=1)
@@ -1279,14 +1371,14 @@ class DaemonEditPage(Widget):
         canvas.draw_text(
             left + 2,
             y,
-            truncate(label, _LABEL_WIDTH - 1),
+            truncate(label, label_w - 1),
             Style(foreground=label_col, background=bg, bold=here and editable),
-            max_width=_LABEL_WIDTH - 1,
+            max_width=label_w - 1,
         )
 
         # Right-side status / diff badge.
         badge_text, badge_col, badge_bold = self._badge_for(key, editable, changed)
-        badge_reserve = 16 if width >= 62 else (10 if width >= 46 else 0)
+        val_x, val_w, badge_reserve = self._field_val_bounds(key, left, width, patch)
         if badge_reserve and badge_text:
             shown_badge = truncate(badge_text, badge_reserve)
             bx = left + width - display_width(shown_badge)
@@ -1297,9 +1389,6 @@ class DaemonEditPage(Widget):
                 Style(foreground=badge_col, background=bg, bold=badge_bold),
                 max_width=badge_reserve,
             )
-
-        val_x = left + 2 + _LABEL_WIDTH
-        val_w = max(0, left + width - badge_reserve - val_x - (1 if badge_reserve else 0))
         if val_w <= 0:
             return
 
@@ -1340,11 +1429,11 @@ class DaemonEditPage(Widget):
             return
 
         if key == "effort":
-            self._render_effort_control(canvas, theme, val_x, y, val_w, here, editable)
+            self._render_effort_control(canvas, theme, val_x, y, val_w, height, here, editable)
             return
 
         if key == "permission":
-            self._render_permission_control(canvas, theme, val_x, y, val_w, here, editable)
+            self._render_permission_control(canvas, theme, val_x, y, val_w, height, here, editable)
 
     def _badge_for(self, key: _FieldKey, editable: bool, changed: bool) -> tuple[str, str, bool]:
         theme = self.theme
@@ -1411,7 +1500,7 @@ class DaemonEditPage(Widget):
             canvas.draw_text(right_x + 1, y, meta, Style(foreground=theme.muted, background=bg), max_width=meta_w)
 
     def _render_effort_control(
-        self, canvas: Canvas, theme: Theme, x: int, y: int, width: int, here: bool, editable: bool
+        self, canvas: Canvas, theme: Theme, x: int, y: int, width: int, height: int, here: bool, editable: bool
     ) -> None:
         bg = theme.surface_alt
         efforts = self.available_efforts()
@@ -1420,36 +1509,43 @@ class DaemonEditPage(Widget):
             canvas.draw_text(x + 2, y, truncate(shown, max(0, width - 2)), Style(foreground=theme.muted, background=bg))
             return
 
-        cx = x
         total = len(efforts)
-        for idx, level in enumerate(efforts):
-            selected = level == self._selected_effort
-            heat = 0.0 if total <= 1 else idx / (total - 1)
-            col = heat_colour(theme, heat)
-            token = f"{_ON if selected else _OFF} {level}"
-            tw = display_width(token)
-            if cx + tw > x + width:
-                break
-            if selected:
-                style = Style(
-                    foreground=accent_ink(theme, col) if here else col,
-                    background=col if here else bg,
-                    bold=True,
-                )
-                pill = f" {token} " if here else token
-                pw = display_width(pill)
-                if cx + pw <= x + width:
-                    canvas.draw_text(cx, y, pill, style, max_width=pw)
-                    self._option_hits.append(_OptionHit("effort", level, cx, y, pw))
-                    cx += pw + 2
-                    continue
-            style = Style(foreground=col if selected else theme.subtle, background=bg, bold=selected)
-            canvas.draw_text(cx, y, token, style, max_width=tw)
-            self._option_hits.append(_OptionHit("effort", level, cx, y, tw))
-            cx += tw + 2
+        pill_widths = [display_width(f" {_ON} {level} ") for level in efforts]
+        rows = self._wrap_pill_rows(pill_widths, width, gap=2)
+        for row_idx, indices in enumerate(rows[:height]):
+            ry = y + row_idx
+            cx = x
+            for idx in indices:
+                level = efforts[idx]
+                selected = level == self._selected_effort
+                heat = 0.0 if total <= 1 else idx / (total - 1)
+                col = heat_colour(theme, heat)
+                token = f"{_ON if selected else _OFF} {level}"
+                avail = x + width - cx
+                if avail <= 0:
+                    break
+                if selected:
+                    style = Style(
+                        foreground=accent_ink(theme, col) if here else col,
+                        background=col if here else bg,
+                        bold=True,
+                    )
+                    pill = f" {token} " if here else token
+                    pw = display_width(pill)
+                    if pw <= avail:
+                        canvas.draw_text(cx, ry, pill, style, max_width=pw)
+                        self._option_hits.append(_OptionHit("effort", level, cx, ry, pw))
+                        cx += pw + 2
+                        continue
+                shown = truncate(token, avail)
+                sw = display_width(shown)
+                style = Style(foreground=col if selected else theme.subtle, background=bg, bold=selected)
+                canvas.draw_text(cx, ry, shown, style, max_width=sw)
+                self._option_hits.append(_OptionHit("effort", level, cx, ry, sw))
+                cx += sw + 2
 
     def _render_permission_control(
-        self, canvas: Canvas, theme: Theme, x: int, y: int, width: int, here: bool, editable: bool
+        self, canvas: Canvas, theme: Theme, x: int, y: int, width: int, height: int, here: bool, editable: bool
     ) -> None:
         bg = theme.surface_alt
         if not editable:
@@ -1457,30 +1553,37 @@ class DaemonEditPage(Widget):
             canvas.draw_text(x + 2, y, truncate(shown, max(0, width - 2)), Style(foreground=theme.muted, background=bg))
             return
 
-        cx = x
-        for level in PERMISSIONS:
-            selected = level == self._selected_permission
-            col = _permission_colour(theme, level)
-            pill = f" {_ON if selected else _OFF} {level} "
-            pw = display_width(pill)
-            if cx + pw > x + width:
-                break
-            if selected:
-                p_bg = col if here else theme.surface
-                p_fg = accent_ink(theme, col) if here else col
-                style = Style(foreground=p_fg, background=p_bg, bold=True)
-            else:
-                style = Style(foreground=theme.subtle, background=bg)
-            canvas.draw_text(cx, y, pill, style, max_width=pw)
-            self._option_hits.append(_OptionHit("permission", level, cx, y, pw))
-            cx += pw + 1
+        pill_widths = [display_width(f" {_ON} {level} ") for level in PERMISSIONS]
+        rows = self._wrap_pill_rows(pill_widths, width, gap=1)
+        for row_idx, indices in enumerate(rows[:height]):
+            ry = y + row_idx
+            cx = x
+            for idx in indices:
+                level = PERMISSIONS[idx]
+                selected = level == self._selected_permission
+                col = _permission_colour(theme, level)
+                pill = f" {_ON if selected else _OFF} {level} "
+                avail = x + width - cx
+                if avail <= 0:
+                    break
+                shown = truncate(pill, avail)
+                pw = display_width(shown)
+                if selected:
+                    p_bg = col if here else theme.surface
+                    p_fg = accent_ink(theme, col) if here else col
+                    style = Style(foreground=p_fg, background=p_bg, bold=True)
+                else:
+                    style = Style(foreground=theme.subtle, background=bg)
+                canvas.draw_text(cx, ry, shown, style, max_width=pw)
+                self._option_hits.append(_OptionHit("permission", level, cx, ry, pw))
+                cx += pw + 1
 
     def _render_actions_row(
         self, canvas: Canvas, theme: Theme, left: int, y: int, width: int, patch: DaemonPatch
     ) -> None:
         bg = theme.surface_alt
         here = self.focused_field == "actions"
-        x = left + 2 + _LABEL_WIDTH
+        x = left + 2 + self._label_width(width)
 
         if here:
             canvas.draw_text(left, y, PROMPT, Style(foreground=theme.accent, background=bg, bold=True), max_width=1)
