@@ -13,7 +13,7 @@ from test_zettcode_app import FakeConfig, _harness, _presented_page, build_app, 
 from zettcode.app.plugins.loader import terminal_context
 from zettcode.app.ui import ZettCodeApp
 from zettcode.app.ui import app as app_module
-from zettcode.app.ui.foreground import ForegroundChoice, foreground_choices
+from zettcode.app.ui.foreground import ForegroundChoice, codex_workspace_write_supported, foreground_choices
 from zettcode.app.ui.widgets.completer import CommandCompleter
 from zettcode.config import ModelConfig
 from zettcode.harness import Capabilities, HarnessDescriptor, HarnessModel, HarnessRegistration, TurnEnd
@@ -766,7 +766,11 @@ async def test_new_session_paths_leave_foreground_and_offer_every_model(monkeypa
         else:
             draft = app._workbench.active_session()
             assert draft is not None and draft.runtime_kind == "external"
-            assert (draft.harness_id, draft.model, draft.workspace_write) == ("codex", "gpt-5.4", True)
+            assert (draft.harness_id, draft.model, draft.workspace_write) == (
+                "codex",
+                "gpt-5.4",
+                codex_workspace_write_supported(),
+            )
 
         if path == "new":
             await _enter(app, terminal, "/model GPT-4o")

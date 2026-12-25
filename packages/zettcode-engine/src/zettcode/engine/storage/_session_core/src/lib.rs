@@ -2638,6 +2638,8 @@ fn has_container_open_byte(word: u64) -> bool {
 /// Most lines are ordinary message records, so the bound is first approximated by counting every `[` and
 /// `{` byte in the same pass as the digit run; only a line with more containers than the bound pays for
 /// the string-aware pass that tells object nesting from brackets inside string values.
+// The suggested `as_chunks` rewrite needs a newer Rust than the local/MSRV toolchain.
+#[allow(unknown_lints, clippy::chunks_exact_to_as_chunks)]
 fn line_needs_python(bytes: &[u8]) -> bool {
     let mut run = 0usize;
     let mut opens = 0usize;
