@@ -2632,8 +2632,6 @@ class WorkspaceSidebar(Widget):
                 (f"{bot.pending_tasks}{icons.task_pending}", Style(foreground=theme.warning, background=bg, bold=True))
             )
         ws_label = labels.get(bot.workspace, bot.workspace.name or str(bot.workspace))
-        if ws_label and self.rect.width >= _TIME_MIN_WIDTH:
-            right_parts.append((f"{icons.folder} {ws_label}", Style(foreground=theme.muted, background=bg)))
 
         lead = "▌ " if active else "  "
         lead_w = display_width(lead) + display_width(glyph) + 1
@@ -2647,6 +2645,22 @@ class WorkspaceSidebar(Widget):
             cursor_x -= piece_w
             drawn_right.append((cursor_x, text, style))
             cursor_x -= 1
+
+        if ws_label and self.rect.width >= _TIME_MIN_WIDTH:
+            folder_prefix = f"{icons.folder} "
+            prefix_w = display_width(folder_prefix)
+            # Keep the bot's name legible (full width when it fits in 60% of the sidebar) while still showing a
+            # meaningful truncated workspace badge when enough spare columns remain on the right.
+            desired_name_w = min(display_width(bot.name), max(14, (width * 3) // 5))
+            ws_avail = cursor_x - (x + lead_w + desired_name_w + 1)
+            ws_text_budget = ws_avail - prefix_w
+            min_readable_ws = min(display_width(ws_label), 6)
+            if ws_text_budget >= min_readable_ws and ws_text_budget >= 2:
+                ws_text = folder_prefix + truncate(ws_label, ws_text_budget, ellipsis=ELLIPSIS)
+                ws_w = display_width(ws_text)
+                cursor_x -= ws_w
+                drawn_right.append((cursor_x, ws_text, Style(foreground=theme.muted, background=bg)))
+                cursor_x -= 1
 
         right_limit = drawn_right[-1][0] - 1 if drawn_right else max(x + lead_w, x + width - 1)
         name_budget = max(1, right_limit - (x + lead_w))
