@@ -3,13 +3,20 @@
 from __future__ import annotations
 
 import asyncio
+import json
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
-from zettcode.messaging.messenger import STREAM_BATCH, Messenger
+from broker_helpers import Host, client_for, eventually, session
+from zettcode.broker.protocol import MAX_STREAM
+from zettcode.messaging.messenger import STREAM_BATCH, STREAM_CHUNK, Messenger
 from zettcode.sdk.client import Client
 from zettcode.sdk.events import ReasoningDelta, TextDelta, ToolFinished, ToolStarted
 from zettcode.sdk.types import brief_of
+
+ME = "01a10b75-aaaa-7000-8000-000000000001"
+WATCHER = "02b20c86-bbbb-7000-8000-000000000002"
 
 
 class Wire:
@@ -89,17 +96,117 @@ def test_the_sdk_says_text_reasoning_and_tool_events_and_nothing_else():
 
 
 async def test_a_long_burst_of_text_is_cut_into_lines_the_broker_will_pass_and_nothing_is_lost():
-    from zettcode.messaging.messenger import STREAM_CHUNK
-
     wire = Wire()
     messenger = Messenger(wire)  # type: ignore[arg-type]
     burst = "x" * (STREAM_CHUNK * 2 + 10)
 
     messenger.stream("text", text=burst)
-    await asyncio.sleep(STREAM_BATCH * 3)
+    messenger.stream("end")
 
-    assert [len(line["text"]) for line in wire.published] == [STREAM_CHUNK, STREAM_CHUNK, 10]
-    assert "".join(line["text"] for line in wire.published) == burst
+    texts = [line["text"] for line in wire.published if line["t"] == "text"]
+    assert [len(line) for line in texts] == [STREAM_CHUNK, STREAM_CHUNK, 10]
+    assert "".join(texts) == burst
+    assert wire.published[-1] == {"t": "end"}
+    assert all(len(json.dumps(line)) <= MAX_STREAM for line in wire.published)
+
+
+async def test_multibyte_text_is_cut_to_the_escaped_json_weight_and_reassembles_exactly():
+    wire = Wire()
+    messenger = Messenger(wire)  # type: ignore[arg-type]
+    burst = "汉" * STREAM_CHUNK + "🙂" * 600 + 'quote " slash \\ newline\n tab\t nul\x00 ' + "tail"
+
+    messenger.stream("text", text=burst)
+    messenger.stream("end")
+
+    assert wire.published[-1] == {"t": "end"}
+    texts = [event["text"] for event in wire.published[:-1]]
+    assert len(texts) > 1 and all(event["t"] == "text" for event in wire.published[:-1])
+    assert all(len(text) <= STREAM_CHUNK for text in texts)
+    assert all(len(json.dumps({"t": "text", "text": text})) <= MAX_STREAM for text in texts)
+    assert "".join(texts) == burst
+
+
+async def test_empty_text_sends_nothing_and_a_full_ascii_line_stays_one_line():
+    wire = Wire()
+    messenger = Messenger(wire)  # type: ignore[arg-type]
+
+    messenger.stream("text", text="")
+    messenger.stream("end")
+    assert wire.published == [{"t": "end"}]
+
+    wire.published.clear()
+    line = "x" * STREAM_CHUNK
+    messenger.stream("text", text=line)
+    messenger.stream("end")
+    assert wire.published == [{"t": "text", "text": line}, {"t": "end"}]
+
+
+async def test_pending_multibyte_text_flushes_before_a_tool_and_thinking_is_still_one_marker():
+    wire = Wire()
+    messenger = Messenger(wire)  # type: ignore[arg-type]
+    left, right = "汉" * 2000, "🙂" * 500
+
+    messenger.stream("text", text=left)
+    messenger.stream("text", text=right)
+    messenger.stream("tool", id="c1", name="bash", brief="ls")
+    messenger.stream("thinking", text="secret one")
+    messenger.stream("thinking", text="secret two")
+    messenger.stream("text", text="after")
+    messenger.stream("end")
+
+    events = wire.published
+    pre_tool = events[:-4]
+    assert len(pre_tool) > 1 and all(event["t"] == "text" for event in pre_tool)
+    assert "".join(event["text"] for event in pre_tool) == left + right
+    assert events[-4:] == [
+        {"t": "tool", "id": "c1", "name": "bash", "brief": "ls"},
+        {"t": "thinking"},
+        {"t": "text", "text": "after"},
+        {"t": "end"},
+    ]
+    assert all(len(json.dumps(event)) <= MAX_STREAM for event in events)
+
+
+async def test_a_watched_long_multibyte_burst_reaches_the_watcher_under_the_broker_limit(tmp_path: Path):
+    host = Host(tmp_path)
+    await host.start()
+    worker = Messenger(client_for(host.directory), workspace="/work/worker")
+    worker.describe(ME, "Worker", busy=True)
+    watcher = client_for(host.directory)
+    watcher.set_session(session(WATCHER, "Watcher"))
+    heard: list[tuple[str, dict[str, Any]]] = []
+    watcher.on_stream = lambda session_id, event: heard.append((session_id, event))
+    try:
+        await worker.start()
+        await watcher.start()
+        assert await worker.client.wait_connected(3), worker.client.last_error
+        assert await watcher.wait_connected(3), watcher.last_error
+        await eventually(lambda: any(entry.session_id == ME for entry in watcher.roster), 3)
+        watcher.watch(ME)
+        await eventually(lambda: worker.client.watched, 3)
+
+        burst = "汉字" * 1200 + "🙂" * 700 + 'quote " slash \\ newline\n tab\t nul\x00 ' + "ascii" * 250
+        worker.stream("text", text=burst)
+        worker.stream("end")
+
+        def received() -> bool:
+            mine = [event for session_id, event in heard if session_id == ME]
+            texts = "".join(event.get("text", "") for event in mine if event.get("t") == "text")
+            return texts == burst and any(event.get("t") == "end" for event in mine)
+
+        await eventually(received, 3)
+    finally:
+        await worker.close()
+        await watcher.close()
+        await host.stop()
+
+    mine = [event for session_id, event in heard if session_id == ME]
+    texts = [event for event in mine if event.get("t") == "text"]
+    assert len(texts) > 1
+    assert all(len(event["text"]) <= STREAM_CHUNK for event in texts)
+    assert all(len(json.dumps(event)) <= MAX_STREAM for event in texts)
+    assert "".join(event["text"] for event in texts) == burst
+    assert mine[-1] == {"t": "end"}
 
 
 async def test_a_timer_left_by_a_turn_nobody_watches_any_more_does_not_hold_up_the_next():

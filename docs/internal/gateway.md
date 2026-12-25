@@ -106,8 +106,9 @@ packages/zettcode-engine/src/zettcode/processes.py     reading a process's comma
   keeps the turn so far for a page that opens mid-turn (`live` in a thread), and on `end` reads the store first, so the
   stored message is there before the live one goes; a turn whose session vanished or fell silent is dropped, and so is
   every live turn when the broker connection comes back (pieces were missed). Text is sent in lines of at most 4000
-  characters; the gateway `unwatch`es sessions that are no longer listed, because the broker caps what one connection
-  watches. A direct turn that ended without an answer is sent back as a marked line (`sdk.types.DIRECT_*`) that the chat
+  characters that also fit the broker's `MAX_STREAM` once JSON-escaped, so non-ASCII text is cut sooner; the gateway
+  `unwatch`es sessions that are no longer listed, because the broker caps what one connection watches. A direct turn
+  that ended without an answer is sent back as a marked line (`sdk.types.DIRECT_*`) that the chat
   shows as a note until the person writes again.
 * **Mobile.** One column under 720px: the list and the conversation slide over each other, the rail becomes a tab bar,
   safe-area insets and the visual viewport are respected, and the send key is Enter only with a fine pointer.

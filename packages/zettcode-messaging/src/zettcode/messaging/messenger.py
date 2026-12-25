@@ -15,12 +15,12 @@ else were running, and a send says so.
 from __future__ import annotations
 
 import asyncio
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Iterator, Sequence
 from typing import TYPE_CHECKING, Any
 
 from zettcode.broker.client import BrokerClient, Delivered, Incoming, Receipt, RosterEntry, SessionInfo
 from zettcode.broker.models import GroupDelivered, GroupInfo
-from zettcode.broker.protocol import VIA_AGENT, ImageData
+from zettcode.broker.protocol import MAX_STREAM, VIA_AGENT, ImageData
 from zettcode.config import ZettCodeConfig
 from zettcode.modes import MODE_STEER
 from zettcode.wire import HARNESS_ZETTCODE
@@ -41,8 +41,40 @@ SESSION_LINK = "session-link"
 #: How long pieces of text are gathered before they are sent as one, so a stream is a few lines a second and not one per token.
 STREAM_BATCH = 0.06
 
-#: The most characters of text sent in one stream line, well inside what the broker passes (see ``MAX_STREAM``).
+#: The most characters of text sent in one stream line, which is also cut to the escaped JSON weight the broker passes
+#: (see ``MAX_STREAM``): a non-ASCII character takes up to twelve characters there, so a line is cut sooner.
 STREAM_CHUNK = 4000
+
+#: The most escaped JSON characters one text event may weigh at the broker, with room for the event's own fields.
+_STREAM_BUDGET = MAX_STREAM - 256
+
+
+def _escaped_weight(char: str) -> int:
+    """Return how many characters ``char`` takes in the broker's ASCII-escaped JSON line."""
+    code = ord(char)
+    if 0x20 <= code <= 0x7E:
+        return 2 if char in '"\\' else 1
+    return 6 if code <= 0xFFFF else 12
+
+
+def _stream_chunks(text: str) -> Iterator[str]:
+    """Return the lines a burst of text goes in: at most :data:`STREAM_CHUNK` characters, each within the broker's
+    line limit once it is JSON-escaped.
+
+    This mirrors the escaped-JSON cut the broker's external-session streaming makes (see ``zettcode.broker.external``);
+    the two small helpers should be unified once that path is shared.
+    """
+    chunk: list[str] = []
+    weight = 0
+    for char in text:
+        size = _escaped_weight(char)
+        if chunk and (len(chunk) >= STREAM_CHUNK or weight + size > _STREAM_BUDGET):
+            yield "".join(chunk)
+            chunk, weight = [], 0
+        chunk.append(char)
+        weight += size
+    if chunk:
+        yield "".join(chunk)
 
 
 class Messenger:
@@ -260,10 +292,11 @@ class Messenger:
         if kind != "text":
             self.client.publish({"t": kind})
             return
-        # A burst of text is cut into lines the broker will pass: one longer than it allows is dropped there, whole.
+        # A burst of text is cut into lines the broker will pass: a line weighs more than its characters once JSON
+        # escapes non-ASCII text, and one over the broker's limit is dropped there, whole.
         text = "".join(parts)
-        for start in range(0, len(text), STREAM_CHUNK):
-            self.client.publish({"t": "text", "text": text[start : start + STREAM_CHUNK]})
+        for chunk in _stream_chunks(text):
+            self.client.publish({"t": "text", "text": chunk})
 
     # -- sending ----------------------------------------------------------------------------------
     async def send(
