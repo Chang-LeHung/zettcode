@@ -31,7 +31,7 @@ zettcode daemon spawn --harness agy --permission auto --name reviewer
 ## 实时轮次与用量
 
 - 有观察者（网页网关）连接时，外部 daemon 会发布当前正在运行的轮次——`begin`、流式 `text`、`thinking`、`tool`/`tool_end` 以及一次 `end`——轮次结束时观察者先用本地日志记录替换实时视图。
-- 厂商上报的用量（token 与缓存、上下文占用，以及厂商提供时的实测速度与模型调用次数）会写入 daemon 记录与本地日志，并在恢复时还原。它显示在 `/hub` 行详情、前台状态行与轮次页脚、以及网页网关仪表盘中；各引擎上报口径与注意事项见[上下文与用量](/zh/guide/config/context-and-usage#external-harnesses)。
+- 厂商上报的用量（token 与缓存、上下文占用，以及厂商提供时的实测速度与模型调用次数）会写入 daemon 记录与本地日志，并在恢复时还原。daemon 的汇总显示在 `/hub` 行详情与网页网关仪表盘中，前台会话的汇总显示在状态行与轮次页脚；各引擎上报口径与注意事项见[上下文与用量](/zh/guide/config/context-and-usage#external-harnesses)。
 
 ## 各引擎 daemon 专项说明
 
@@ -72,7 +72,7 @@ zettcode daemon spawn --harness agy --permission auto --name reviewer
 - **权限：** 各引擎使用自己的模式而非 ZettCode 的 shell 级别——Claude Code **Deny / Auto**（默认 Auto）、Codex **Read-only / Workspace write**（macOS / Linux 默认 Workspace write）、AGY **Auto**。网关无法放宽这些模式；`--no-full` 会同时禁止创建与重启外部 Bot。
 - **模型：** 选择器按所选工作区加载引擎的模型目录，也可保留 **默认** 沿用引擎自身的模型配置。目录探测失败时回退到适配器的静态模型列表。
 - **重启：** 已停止的引擎 Bot 会在同一对话上重启，并保留引擎、权限、模型、推理强度和 Plan 模式。尚未产生首轮对话就停止的 Bot 没有可恢复内容。
-- **群聊：** 在线的引擎 Bot 可加入群组并接收群消息，通过该引擎暴露的消息总线工具回复（Codex 提供这些工具；Claude Code 与 AGY 视适配器支持而定）。
+- **群聊：** 已列出的引擎 Bot 可在建群时添加（选择器只列出在线 Bot）或通过 **邀请** 加入；在线时接收群消息，并通过该引擎暴露的消息总线工具回复（Codex 提供这些工具；Claude Code 与 AGY 视适配器支持而定）。
 - **历史与统计：** 会话读取 ZettCode 本地外部日志，流式回答的增量会合并为一条消息；引擎会话不提供图片；仪表盘使用 daemon 记录中的计数。
 - **删除：** 删除引擎 Bot 会移除其 daemon 记录；本地外部日志仍保留在 `~/.zettcode/daemon/external-history/` 下。
 
