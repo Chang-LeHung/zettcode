@@ -8,7 +8,8 @@ from time import monotonic
 from zettcode.plugin_api.panels import pressed
 from zettcode.plugin_api.switch import Rail
 from zettcode.tui import SEPARATOR, Canvas, Host, MouseAction, MouseEvent, Theme, Widget
-from zettcode.tui.render import Style, blend, display_width, truncate
+from zettcode.tui.render import Style, blend, display_width, truncate, wrap_words
+from zettcode.tui.widgets.chrome import KeyHint, draw_key_footer, draw_rule
 
 #: Rows the panel takes: a blank, the title, a blank, the session rail and its labels, a blank, the default
 #: rail and its labels, a blank, what is in effect, the note, and the keys.
@@ -75,6 +76,12 @@ class SelfCompactPage(Widget):
     """
 
     HINT = f"\u2191 \u2193 row {SEPARATOR} \u2190 \u2192 set {SEPARATOR} enter apply {SEPARATOR} esc cancel"
+    _FOOTER_CANDIDATES: tuple[tuple[KeyHint, ...], ...] = (
+        (("\u2191 \u2193", "row"), ("\u2190 \u2192", "set"), ("Enter", "apply"), ("Esc", "cancel")),
+        (("\u2190 \u2192", "set"), ("Enter", "apply"), ("Esc", "cancel")),
+        (("Enter", "apply"), ("Esc", "cancel")),
+        (("Esc", "cancel"),),
+    )
 
     def __init__(
         self,
@@ -273,6 +280,9 @@ class SelfCompactPage(Widget):
             Style(foreground=theme.accent if self.effective else theme.muted, background=surface, bold=True),
             max_width=room,
         )
+        footer_y = self.rect.bottom - 1
+        if self.rect.height >= 4 and self.rect.y + 2 < footer_y:
+            draw_rule(canvas, theme, x, self.rect.y + 2, room, background=surface)
         left, right = self._rail()
         now = self._now()
         names = self._names()
@@ -280,6 +290,8 @@ class SelfCompactPage(Widget):
             (("This session", self.session_rail), ("Every session", self.default_rail))
         ):
             top = self.rect.y + 3 + row * 3
+            if top >= footer_y:
+                break
             enabled = row == 1 or self.session_open
             active = row == self.row
             mark = "\u25b8 " if active and enabled else "  "
@@ -291,11 +303,26 @@ class SelfCompactPage(Widget):
                 max_width=names,
             )
             self._draw_rail(canvas, rail, top, left, right, now, enabled)
-            self._draw_labels(canvas, rail, top + 1, left, right, now, enabled)
-        summary = self._summary()
-        canvas.draw_text(x, self.rect.y + 9, truncate(summary, room), muted, max_width=room)
-        canvas.draw_text(x, self.rect.y + 10, truncate(self._note(), room), muted, max_width=room)
-        canvas.draw_text(x, self.rect.bottom - 1, truncate(self.HINT, room), muted, max_width=room)
+            if top + 1 < footer_y:
+                self._draw_labels(canvas, rail, top + 1, left, right, now, enabled)
+        has_bottom_rule = footer_y - 1 > self.rect.y + 10
+        text_limit = footer_y - 1 if has_bottom_rule else footer_y
+        cursor_y = self.rect.y + 9
+        for text in (self._summary(), self._note()):
+            if cursor_y >= text_limit:
+                break
+            remaining = text_limit - cursor_y
+            wrapped = wrap_words(text, max(1, room))
+            if len(wrapped) > 1 and remaining >= 2:
+                for piece in wrapped[:remaining]:
+                    canvas.draw_text(x, cursor_y, truncate(piece, room), muted, max_width=room)
+                    cursor_y += 1
+            else:
+                canvas.draw_text(x, cursor_y, truncate(text, room), muted, max_width=room)
+                cursor_y += 1
+        if has_bottom_rule:
+            draw_rule(canvas, theme, x, footer_y - 1, room, background=surface)
+        draw_key_footer(canvas, theme, x, footer_y, room, self._FOOTER_CANDIDATES, background=surface)
 
     def _draw_rail(self, canvas: Canvas, rail: Rail, y: int, left: int, right: int, now: float, enabled: bool) -> None:
         """Draw one rail: lit up to the knob in the colour of where each cell sits, the nodes, and the knob."""

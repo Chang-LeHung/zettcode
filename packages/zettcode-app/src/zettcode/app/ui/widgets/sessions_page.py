@@ -25,7 +25,7 @@ from zettcode.tui import (
     Theme,
     Widget,
 )
-from zettcode.tui.render import blend, display_width
+from zettcode.tui.render import blend, display_width, wrap_words
 from zettcode.tui.render.text import truncate
 from zettcode.tui.widgets.chrome import EMPTY_VALUE, KeyHint, draw_key_footer, draw_rule
 from zettcode.tui.widgets.list import Part, draw_parts
@@ -402,15 +402,65 @@ class SessionsPage(ListPage):
 
         return parts
 
-    def _heading_parts(self, theme: Theme) -> list[Part]:
+    def _heading_parts(self, theme: Theme, *, indent: int | None = None) -> list[Part]:
         """Return the heading over the figures with each heading word in the hue of the column under it."""
-        indent, shown = self._head
-        pieces: list[Part] = [(" " * indent, None)]
+        base_indent, shown = self._head
+        actual_indent = base_indent if indent is None else indent
+        pieces: list[Part] = [(" " * actual_indent, None)]
         for position, figures in enumerate(shown):
             if position:
                 pieces.append((" " * GAP, None))
             pieces.append((figures.head(), figures.head_colour(theme)))
         return pieces
+
+    def _expanded_column(self, room: int) -> int:
+        """Return the rendered label column width, right-aligning figures to the panel edge on wide screens."""
+        _, shown = self._head
+        natural = max((display_width(item.label) for item in self.list.items), default=0)
+        if not shown or not self.list.items:
+            return natural
+        figures_w = sum(col.width for col in shown) + GAP * max(0, len(shown) - 1)
+        return max(natural, room - MARKER - GAP - figures_w)
+
+    def _detail_lines(self, room: int) -> list[str]:
+        """Return full selected-session details when its title was truncated or any figure column was dropped."""
+        if not self._visible or not self.list.items or room < 18 or self.rect.height < HEADER_ROWS + 6:
+            return []
+        idx = self.list.selected
+        if not 0 <= idx < len(self._visible):
+            return []
+        session = self._visible[idx]
+        item = self.list.items[idx]
+        title_truncated = item.label.endswith(ELLIPSIS)
+        _, shown = self._head
+        all_cols = self.columns()
+        dropped_cols = len(shown) < len(all_cols)
+        if not (title_truncated or dropped_cols):
+            return []
+        parts: list[str] = [_session_label(session)]
+        metrics: list[str] = []
+        if dropped_cols:
+            metrics.append(format_ago(session.updated_at, now=self._now))
+            if self._stats is not None:
+                row = self._stats.get(session.id)
+                if row is not None:
+                    metrics.append(f"{compact(row.entries)} entries")
+                    metrics.append(f"in {compact(row.input_tokens)}")
+                    metrics.append(f"out {compact(row.output_tokens)}")
+                    metrics.append(f"cached {_share(row)}")
+            metrics.append(f"id {session.id[:8]}")
+        free_rows = max(0, self.rect.height - HEADER_ROWS - 2 - len(self.list.items))
+        max_lines = min(5, 2 + free_rows) if self.rect.height >= HEADER_ROWS + 8 else 1
+        if metrics and title_truncated and max_lines >= 2:
+            title_lines = wrap_words(parts[0], room)
+            metric_lines = wrap_words(f" {SEPARATOR} ".join(metrics), room)
+            if len(title_lines) + len(metric_lines) <= max_lines:
+                return [*title_lines, *metric_lines]
+            kept_metrics = metric_lines[: max(1, max_lines - 1)]
+            kept_title = title_lines[: max(1, max_lines - len(kept_metrics))]
+            return [*kept_title, *kept_metrics][:max_lines]
+        text = f" {SEPARATOR} ".join([*parts, *metrics])
+        return wrap_words(text, room)[:max_lines]
 
     @staticmethod
     def _room(width: int, columns: Sequence[_Column]) -> int:
@@ -467,17 +517,39 @@ class SessionsPage(ListPage):
                 canvas.draw_text(x + room - count_w, self.rect.y + 1, count_text, count_style, max_width=count_w)
         if self.rect.y + 2 + BOX_ROWS - 1 < bottom:
             self._paint_search(canvas, x, self.rect.y + 2, room)
+        render_col = self._expanded_column(room)
+        heading_indent = MARKER + render_col + GAP if self.list.items else self._head[0]
         heading_y = self.rect.y + 2 + BOX_ROWS
         if heading_y < bottom:
-            draw_parts(canvas, x, heading_y, self._heading_parts(theme), hint, max_width=room)
+            draw_parts(canvas, x, heading_y, self._heading_parts(theme, indent=heading_indent), hint, max_width=room)
+            if heading_indent >= MARKER + display_width("Session") + 2 and self.list.items:
+                canvas.draw_text(
+                    x + MARKER,
+                    heading_y,
+                    "Session",
+                    Style(foreground=theme.muted, background=surface),
+                    max_width=heading_indent - MARKER - 1,
+                )
         rule_y = heading_y + 1
         if rule_y < bottom:
             draw_rule(canvas, theme, x, rule_y, room, background=surface)
+        has_bottom_rule = self.rect.height >= HEADER_ROWS + 4 and bottom - 1 > rule_y
+        detail_lines = self._detail_lines(room)
+        list_avail = (bottom - (1 if has_bottom_rule else 0)) - (rule_y + 1)
+        if detail_lines and list_avail <= len(detail_lines) + 1:
+            detail_lines = []
+        list_rows = max(0, list_avail - len(detail_lines))
+        self.list.layout(Rect(x, rule_y + 1, room, list_rows))
         if self.list.items:
-            self.list.render(canvas)
+            self.list.render_rows(canvas, self.list.items, column=render_col)
         elif self._query and rule_y + 1 < bottom:
             canvas.draw_text(x, rule_y + 1, self._no_match(), hint, max_width=room)
-        if self.rect.height >= HEADER_ROWS + 4 and bottom - 1 > rule_y:
+        if detail_lines:
+            detail_y = bottom - (1 if has_bottom_rule else 0) - len(detail_lines)
+            detail_style = Style(foreground=theme.subtle, background=surface)
+            for idx, line in enumerate(detail_lines):
+                canvas.draw_text(x, detail_y + idx, truncate(line, room), detail_style, max_width=room)
+        if has_bottom_rule:
             draw_rule(canvas, theme, x, bottom - 1, room, background=surface)
         draw_key_footer(
             canvas,

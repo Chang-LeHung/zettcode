@@ -3,14 +3,17 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
+import textwrap
+from collections.abc import Callable, Sequence
 from pathlib import PurePath
 from time import monotonic
 
+from zettcode.budget import CHARS_PER_TOKEN, SOURCES
 from zettcode.presenters.labels import compact_path
+from zettcode.presenters.usage_charts import fit, meter
 from zettcode.sdk.types import ContextReport
-from zettcode.tui import KeyEvent, MouseAction, MouseEvent, Style, Widget
-from zettcode.tui.render import blend, display_width, relative_luminance
+from zettcode.tui import BAR_FULL, KeyEvent, MouseAction, MouseEvent, Style, Widget
+from zettcode.tui.render import blend, display_width, relative_luminance, truncate
 from zettcode.tui.widgets.chrome import KeyHint, accent_ink, draw_key_footer, draw_rule
 
 from . import context_charts as charts
@@ -152,14 +155,223 @@ class ContextPage(Widget):
         return f"Context  {self.report.used:,} / {self.report.window:,} tokens"
 
     def lines(self, width: int) -> list[charts.Line]:
-        """Return the body at ``width`` columns."""
-        return charts.context_lines(
-            self.report,
-            self._trigger(),
-            width,
-            cache_hit_rate=self.cache_hit_rate,
-            cache_read_tokens=self.cache_read_tokens,
-        )
+        """Return the responsive body at ``width`` columns, scaling gauges, bars, and tables to the full page."""
+        body = self._window_lines(width)
+        body.extend(([], *self._makeup_lines(width), [], *self._note_lines(width)))
+        return body
+
+    @staticmethod
+    def _fitted(width: int, candidates: Sequence[charts.Line]) -> charts.Line:
+        for line in candidates:
+            if display_width("".join(text for text, _ in line)) <= width:
+                return line
+        return candidates[-1]
+
+    def _window_lines(self, width: int) -> list[charts.Line]:
+        """Return the full-width window gauge, compaction mark, and responsive window metrics."""
+        report = self.report
+        trigger = self._trigger()
+        cells = max(1, width)
+        used = report.used
+        limit = min(trigger, report.window) if trigger else report.window
+        role = charts.gauge_role(used, limit)
+        lines: list[charts.Line] = [
+            self._fitted(
+                width,
+                [
+                    [
+                        ("\u25c6 ", "accent"),
+                        ("Window", "heading"),
+                        (f"   {used:,} / {report.window:,} tokens", "value"),
+                        (f"   {charts.percent(used, report.window)} full", role),
+                    ],
+                    [
+                        ("Window", "heading"),
+                        (f"   {used:,} / {report.window:,}", "value"),
+                        (f"   {charts.percent(used, report.window)}", role),
+                    ],
+                    [(f"{used:,} / {report.window:,}", "value"), (f"  {charts.percent(used, report.window)}", role)],
+                ],
+            ),
+            meter(used, report.window, cells, role),
+        ]
+        if trigger and report.window > 0:
+            position = min(cells - 1, max(0, round(limit / report.window * cells) - 1))
+            share = charts.percent(limit, report.window)
+            for label in (f"compacts at {limit:,} tokens ({share})", f"compacts at {limit:,}", share):
+                reach = display_width(label)
+                if position + 2 + reach <= cells:
+                    lines.append([(" " * position, "muted"), (charts.MARK + " ", "mark"), (label, "subtle")])
+                    break
+                if reach + 2 <= position + 1:
+                    lines.append(
+                        [(" " * (position + 1 - reach - 2), "muted"), (label + " ", "subtle"), (charts.MARK, "mark")]
+                    )
+                    break
+            else:
+                lines.append([(" " * position, "muted"), (charts.MARK, "mark")])
+        lines.append([])
+
+        metric_rows: list[tuple[str, str, int, str, str]] = [
+            ("\u25cf ", "Used", used, charts.percent(used, report.window), role),
+        ]
+        if trigger:
+            until = max(0, limit - used)
+            metric_rows.append(("\u25d0 ", "Until compaction", until, charts.percent(until, report.window), "mark"))
+        free = max(0, report.window - used)
+        metric_rows.append(("\u25cb ", "Free in window", free, charts.percent(free, report.window), "gauge_calm"))
+        if self.cache_hit_rate is not None:
+            metric_rows.append(
+                ("\u25c6 ", "Cache hit", self.cache_read_tokens, f"{self.cache_hit_rate * 100:.1f}%", "accent")
+            )
+
+        digits = len(f"{report.window:,}")
+        if self.cache_hit_rate is not None:
+            digits = max(digits, len(f"{self.cache_read_tokens:,}"))
+        share_w = charts.SHARE
+        # On wide screens lay metrics out in two neat columns to use width and keep sources visible without scroll.
+        if width >= 96 and len(metric_rows) >= 3:
+            col_gap = 6
+            col_w = (width - col_gap) // 2
+            names = max(8, min(18, col_w - 2 - digits - 2 - share_w - 1))
+
+            def format_cell(item: tuple[str, str, int, str, str]) -> charts.Line:
+                glyph, label, tokens, pct_text, colour = item
+                val_role = "value" if label == "Used" else "text"
+                pct_role = colour if label in ("Used", "Cache hit") else "subtle"
+                return [
+                    (glyph, colour),
+                    (fit(label, names) + " ", "subtle"),
+                    (f"{tokens:>{digits},}", val_role),
+                    (f"  {pct_text:>{share_w}}", pct_role),
+                ]
+
+            for idx in range(0, len(metric_rows), 2):
+                left_cell = format_cell(metric_rows[idx])
+                if idx + 1 < len(metric_rows):
+                    left_w = sum(display_width(t) for t, _ in left_cell)
+                    pad = " " * max(col_gap, col_w + col_gap - left_w)
+                    lines.append([*left_cell, (pad, "text"), *format_cell(metric_rows[idx + 1])])
+                else:
+                    lines.append(left_cell)
+        else:
+            names = max(4, min(17, width - 2 - digits - 2 - share_w - 1))
+            for glyph, label, tokens, pct_text, colour in metric_rows:
+                val_role = "value" if label == "Used" else "text"
+                pct_role = colour if label in ("Used", "Cache hit") else "subtle"
+                lines.append(
+                    [
+                        (glyph, colour),
+                        (fit(label, names) + " ", "subtle"),
+                        (f"{tokens:>{digits},}", val_role),
+                        (f"  {pct_text:>{share_w}}", pct_role),
+                    ]
+                )
+        return lines
+
+    def _makeup_lines(self, width: int) -> list[charts.Line]:
+        """Return the full-width stacked source bar and full-width aligned breakdown table."""
+        report = self.report
+        cells = max(1, width)
+        measured = report.measured
+        tokens = charts.tokens_by_source(report)
+        present = [share for share in report.shares if share.tokens > 0]
+        total = report.used if charts.divides_the_total(report) else report.measured
+        lines: list[charts.Line] = [
+            self._fitted(
+                width,
+                [
+                    [
+                        ("\u25c6 ", "accent"),
+                        ("Where it goes", "heading"),
+                        (f"   how the {total:,} tokens divide between sources", "subtle"),
+                    ],
+                    [("\u25c6 ", "accent"), ("Where it goes", "heading"), (f"   {total:,} tokens", "subtle")],
+                    [("Where it goes", "heading")],
+                ],
+            ),
+            [
+                (BAR_FULL * count, charts.SOURCE_ROLES[share.name])
+                for share, count in zip(
+                    present, charts.allocate([share.tokens for share in present], cells), strict=True
+                )
+                if count
+            ]
+            or [(" " * cells, "track")],
+            [],
+        ]
+
+        counted = {share.name: share for share in report.shares}
+        visible_names = [
+            name for name in SOURCES if name in counted or (report.partial and name in charts.FROM_THE_REQUEST)
+        ]
+        natural_name = max((display_width(name) for name in visible_names), default=charts.NAME)
+        tokens_w = max(charts.TOKENS, *(len(f"{tokens[n]:,}") for n in tokens), 0)
+        share_w = charts.SHARE
+        items_w = charts.ITEMS
+        items_shown = width >= 44
+        others = 2 + 2 + tokens_w + 2 + share_w + (2 + items_w if items_shown else 0)
+        name_width = max(8, min(max(charts.NAME, natural_name), width - others))
+        track = width - (others + name_width + 2)
+        track = track if track >= 6 else 0
+
+        head = " " * 2 + fit("Source", name_width) + "  "
+        head += (" " * (track + 2)) if track else ""
+        head += fit("Tokens", tokens_w, right=True) + "  " + fit("Share", share_w, right=True)
+        head += "  " + fit("Items", items_w, right=True) if items_shown else ""
+        lines.append([(head, "muted")])
+
+        for name in visible_names:
+            share = counted.get(name)
+            role = charts.SOURCE_ROLES[name]
+            line: charts.Line = [
+                (charts.SWATCH if share is not None else "\u00b7", role if share is not None else "muted")
+            ]
+            line.append((" ", "text"))
+            line.append((fit(name, name_width), "text" if share is not None else "muted"))
+            line.append(("  ", "text"))
+            if share is None:
+                if track:
+                    line.append((" " * (track + 2), "text"))
+                line.append((fit("pending", tokens_w, right=True), "muted"))
+                line.append(("  " + fit("\u2014", share_w, right=True), "muted"))
+                if items_shown:
+                    line.append(("  " + fit("\u2014", items_w, right=True), "muted"))
+            else:
+                if track:
+                    line.extend(meter(share.tokens, measured, track, role))
+                    line.append(("  ", "text"))
+                line.append((f"{tokens[name]:>{tokens_w},}", "text"))
+                line.append((f"  {charts.percent(share.tokens, measured):>{share_w}}", f"{role}_share"))
+                if items_shown:
+                    line.append((f"  {share.items:>{items_w}}", "muted"))
+            lines.append(line)
+        return lines
+
+    def _note_lines(self, width: int) -> list[charts.Line]:
+        """Return explanatory notes wrapped to the full available page width."""
+        report = self.report
+        if report.from_provider and not report.partial:
+            words = (
+                "Total from the provider, which counts what it bills. "
+                "Each source gets its share of that total, worked out from a local count."
+            )
+        elif report.from_provider:
+            words = (
+                "Total from the provider, which counts what it bills. The rows are counted here and do not "
+                "add up to it: the environment notes and tool schemas are in the total but cannot be seen "
+                "until a request has been sent."
+            )
+        elif report.partial:
+            words = (
+                "Counted here; the provider has not reported this request yet. The environment notes and "
+                "tool schemas are not counted until a request has been sent."
+            )
+        else:
+            words = "Counted here; the provider has not reported this request yet."
+        if report.estimated:
+            words += f" Counts are estimates, about {CHARS_PER_TOKEN} characters to a token."
+        return [[(row, "muted")] for row in textwrap.wrap(words, max(10, width))]
 
     def _trigger(self) -> int | None:
         """Return the tokens a request is compacted at: where the knob is now, else the point given."""
@@ -384,7 +596,7 @@ class ContextPage(Widget):
                 canvas.draw_text(
                     x + used + 2,
                     rect.y + 1,
-                    self.model,
+                    truncate(self.model, model_room),
                     Style(foreground=theme.subtle, background=surface),
                     max_width=model_room,
                 )
@@ -496,9 +708,10 @@ class ContextPage(Widget):
         # By the clock, not by the flag: the frame after the knob lands is drawn before the tick that clears it.
         travelling = self._moving and now - self._set_off < SLIDE_SECONDS
         canvas.draw_text(x, y, "Compress at", self.style_of("heading"), max_width=room)
-        width = min(RAIL_MAX, room - LABEL_WIDTH - 6 - NOTE_WIDTH)
+        # Scale the rail across the full page width rather than capping at RAIL_MAX on wide terminals.
+        width = room - LABEL_WIDTH - 6 - NOTE_WIDTH
         if width < RAIL_MIN:
-            width = min(RAIL_MAX, room - LABEL_WIDTH - 6)
+            width = room - LABEL_WIDTH - 6
         value = self._shown(self.percent) if not travelling else f"{round(shown)}"
         hue = heat_colour(theme, shown / 100)
         if width < RAIL_MIN:

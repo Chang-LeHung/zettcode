@@ -34,7 +34,7 @@ from zettcode.tui import (
     TextEvent,
     Widget,
 )
-from zettcode.tui.render import Style, blend, display_width, truncate
+from zettcode.tui.render import Style, blend, display_width, truncate, wrap_words
 from zettcode.tui.widgets.chrome import KeyHint, accent_ink, draw_key_footer, draw_rule
 
 from .search_field import BOX_ROWS, draw_search
@@ -532,9 +532,35 @@ class PluginsPage(Widget):
         """Return how many rows of the list the page has room for."""
         return self._layout().view
 
+    def _name_width(self) -> int:
+        """Return responsive plugin-name column width: shrinks on narrow screens, expands on wide ones."""
+        room = max(0, self.rect.width - 4)
+        switch_block = SWITCH_WIDTH + 1 + WORD_WIDTH
+        prefix = 2 + self.digits + NUMBER_GAP + 1
+        avail_for_name = room - prefix - switch_block
+        if avail_for_name < NAME_WIDTH:
+            return max(8, avail_for_name)
+        max_name = max((display_width(row.name) for row in self.rows), default=NAME_WIDTH)
+        if self.rect.width >= 120 and max_name > NAME_WIDTH:
+            # Grow for long plugin names only while keeping full room for Writes + About.
+            reserve = switch_block + 1 + SETTING_WIDTH + COLUMN_GAP + 28 + EDGE
+            extra_cap = max(NAME_WIDTH, room - prefix - reserve)
+            return min(max_name + 1, min(36, extra_cap))
+        return NAME_WIDTH
+
+    def _setting_width(self) -> int:
+        """Return responsive setting/distribution column width, growing on wide terminals when needed."""
+        max_setting = max((display_width(row.setting or row.origin) for row in self.rows), default=SETTING_WIDTH)
+        if self.rect.width >= 120 and max_setting > SETTING_WIDTH:
+            right = self.rect.right - 2
+            room = right - EDGE - self._setting_column()
+            cap = max(SETTING_WIDTH, room - COLUMN_GAP - 28)
+            return min(max_setting, min(40, cap))
+        return SETTING_WIDTH
+
     def _switch_column(self) -> int:
         """Return the column the first switch cell is in, right after the name column."""
-        return self._name_column() + NAME_WIDTH
+        return self._name_column() + self._name_width()
 
     def _setting_column(self) -> int:
         """Return the column the setting or distribution name starts in, after the switch's word."""
@@ -542,12 +568,12 @@ class PluginsPage(Widget):
 
     def _description_column(self) -> int:
         """Return the column what a plugin adds starts in, after the setting column."""
-        return self._setting_column() + SETTING_WIDTH + COLUMN_GAP
+        return self._setting_column() + self._setting_width() + COLUMN_GAP
 
     def _wide(self) -> bool:
         """Return whether the page has room for the setting column and a description beside it."""
         right = self.rect.right - 2
-        return right - EDGE - self._setting_column() >= SETTING_WIDTH + COLUMN_GAP + MIN_DESCRIPTION
+        return right - EDGE - self._setting_column() >= self._setting_width() + COLUMN_GAP + MIN_DESCRIPTION
 
     def _name_column(self) -> int:
         """Return the column the first letter of a name is in: after the marker, the number and the space after it."""
@@ -611,14 +637,45 @@ class PluginsPage(Widget):
         if layout.description is not None and self.rows and self._lines:
             row = self.rows[self.mark]
             head = f"{row.name}:"
-            said = f"{head} {self.note or self._description(row)}"
+            detail = self.note or self._description(row)
+            if not self.note and row.description and self._wide():
+                about_room = self.rect.right - 2 - EDGE - self._description_column()
+                if display_width(row.description) > about_room:
+                    detail = f"{detail} \u2014 {row.description}"
+            said = f"{head} {detail}"
             line_style = Style(
                 foreground=theme.warning if self.note else theme.subtle,
                 background=surface,
             )
             description_y = self.rect.y + layout.description
-            canvas.draw_text(x, description_y, truncate(said, room), line_style, max_width=room)
-            canvas.draw_text(x, description_y, head, bold, max_width=min(room, display_width(head)))
+            wrapped_detail = wrap_words(said, max(1, room))
+            if (
+                len(wrapped_detail) > 1
+                and layout.bottom_rule is not None
+                and self.rect.height >= 16
+                and layout.view >= len(self._lines) + 1
+            ):
+                # When extra vertical room sits unused below the list, use two detail rows so nothing truncates.
+                draw_rule(canvas, theme, x, self.rect.y + layout.bottom_rule - 1, room, background=surface)
+                first_line = wrapped_detail[0]
+                second_line = wrapped_detail[1]
+                canvas.draw_text(x, description_y - 1, first_line, line_style, max_width=room)
+                canvas.draw_text(x, description_y - 1, head, bold, max_width=min(room, display_width(head)))
+                canvas.draw_text(x, description_y, truncate(second_line, room), line_style, max_width=room)
+                layout = _Layout(
+                    layout.list_top,
+                    layout.view,
+                    layout.title,
+                    layout.search,
+                    layout.heading,
+                    layout.rule,
+                    layout.description,
+                    None,
+                    layout.footer,
+                )
+            else:
+                canvas.draw_text(x, description_y, truncate(said, room), line_style, max_width=room)
+                canvas.draw_text(x, description_y, head, bold, max_width=min(room, display_width(head)))
         if layout.bottom_rule is not None:
             draw_rule(canvas, theme, x, self.rect.y + layout.bottom_rule, room, background=surface)
         if layout.footer is not None:
@@ -672,8 +729,9 @@ class PluginsPage(Widget):
         style = Style(foreground=theme.muted, background=surface)
         right = self.rect.right - 2
         name = self._name_column()
+        name_w = self._name_width()
         if right - EDGE - name >= display_width("Plugin"):
-            canvas.draw_text(name, y, "Plugin", style, max_width=NAME_WIDTH)
+            canvas.draw_text(name, y, "Plugin", style, max_width=name_w)
         switch = self._switch_column()
         if right - EDGE - switch >= display_width("Switch"):
             canvas.draw_text(switch, y, "Switch", style, max_width=SWITCH_WIDTH)
@@ -716,6 +774,8 @@ class PluginsPage(Widget):
         view = layout.view
         now = self._now()
         wide = self._wide()
+        name_w = self._name_width()
+        setting_w = self._setting_width()
         setting_column = self._setting_column()
         description_column = self._description_column()
         for offset in range(view):
@@ -743,12 +803,13 @@ class PluginsPage(Widget):
                 Style(foreground=theme.muted, background=band, bold=marked),
                 max_width=self.digits + 1,
             )
+            shown_name = truncate(row.name, max(1, name_w - 1)) if display_width(row.name) > name_w else row.name
             canvas.draw_text(
                 self._name_column(),
                 y,
-                truncate(row.name, NAME_WIDTH),
+                shown_name,
                 Style(foreground=lit, background=band, bold=marked),
-                max_width=NAME_WIDTH,
+                max_width=name_w,
             )
             switch = self._switch_column()
             word_at = switch + SWITCH_WIDTH + 1
@@ -762,24 +823,27 @@ class PluginsPage(Widget):
                 canvas.draw_text(
                     switch,
                     y,
-                    truncate(text, SWITCH_WIDTH + 1 + WORD_WIDTH),
+                    truncate(text, max(1, min(SWITCH_WIDTH + 1 + WORD_WIDTH, right - switch))),
                     Style(foreground=colour, background=band),
-                    max_width=SWITCH_WIDTH + 1 + WORD_WIDTH,
+                    max_width=max(0, min(SWITCH_WIDTH + 1 + WORD_WIDTH, right - switch)),
                 )
             else:
-                draw_switch(canvas, theme, y, switch, on, groove, background=band)
-                canvas.draw_text(
-                    word_at,
-                    y,
-                    "on" if rail.selected else "off",
-                    Style(
-                        foreground=theme.accent if rail.selected else blend(theme.muted, band, 0.25),
-                        background=band,
-                    ),
-                    max_width=WORD_WIDTH,
-                )
+                if switch + SWITCH_WIDTH <= right:
+                    draw_switch(canvas, theme, y, switch, on, groove, background=band)
+                word_room = max(0, min(WORD_WIDTH, right - word_at))
+                if word_room > 0:
+                    canvas.draw_text(
+                        word_at,
+                        y,
+                        truncate("on" if rail.selected else "off", word_room),
+                        Style(
+                            foreground=theme.accent if rail.selected else blend(theme.muted, band, 0.25),
+                            background=band,
+                        ),
+                        max_width=word_room,
+                    )
             room = right - EDGE - setting_column
-            if wide and room >= SETTING_WIDTH + COLUMN_GAP + MIN_DESCRIPTION:
+            if wide and room >= setting_w + COLUMN_GAP + MIN_DESCRIPTION:
                 # Wide enough for both columns: where the switch writes (or which distribution it came from), then
                 # what the plugin does. The setting is the footnote, so it is the dimmer of the two. A row nothing
                 # writes from — a compiled-in plugin that failed, whose setting never loaded — has no second column
@@ -790,9 +854,9 @@ class PluginsPage(Widget):
                     canvas.draw_text(
                         setting_column,
                         y,
-                        truncate(setting, SETTING_WIDTH),
+                        truncate(setting, setting_w),
                         Style(foreground=blend(theme.muted, band, 0.35), background=band),
-                        max_width=SETTING_WIDTH,
+                        max_width=setting_w,
                     )
                     said_at = description_column
                 said = f"could not load: {row.failure}" if row.failure else row.description

@@ -5,10 +5,11 @@ from __future__ import annotations
 from collections.abc import Callable
 from typing import cast
 
+from zettcode.presenters.usage_charts import compact
 from zettcode.sdk.client import Client
 from zettcode.sdk.types import ModelInfo
 from zettcode.tui import SEPARATOR, Canvas, ListItem, ListPage, Rect, Span, Style, Theme
-from zettcode.tui.render import display_width, truncate
+from zettcode.tui.render import display_width, truncate, wrap_words
 from zettcode.tui.widgets.chrome import KeyHint, draw_key_footer, draw_rule
 from zettcode.tui.widgets.list import Part
 
@@ -60,6 +61,7 @@ class ModelPage(ListPage):
         self._heading = "Select Model"
         self._subtitle_note = ""
         self._count = 0
+        self._bound = bound
         self.update_choices(client, external, current=current, bound=bound)
 
     def update_choices(
@@ -71,6 +73,7 @@ class ModelPage(ListPage):
         bound: bool,
     ) -> None:
         """Replace the catalog, preserving the highlighted ID if it still exists."""
+        self._bound = bound
         previous = self.list.current
         models = () if bound else client.models
         if current not in external:
@@ -145,12 +148,76 @@ class ModelPage(ListPage):
         self.list.set_items(rows)
         self.list.select(selected, notify=False)
 
+    def _detail_lines(self, room: int) -> list[str]:
+        """Return wrapped detail lines for the highlighted model when truncated or when spare rows sit below the list."""
+        item = self.list.current
+        if item is None or room < 16 or self.rect.height < 9:
+            return []
+        has_bottom_rule = self.rect.height >= 6
+        list_space = max(0, self.rect.height - 3 - (2 if has_bottom_rule else 1))
+        col = self._balanced_column(room)
+        label_w = self._rendered_label_width(item)
+        desc_room = max(0, room - (2 + col + 2))
+        truncated = label_w > col or display_width(item.description) > desc_room
+        spare = list_space - len(self.list.items)
+        if not truncated and spare <= 0:
+            return []
+        value = item.value
+        if isinstance(value, ForegroundChoice):
+            parts = [value.label, value.title, "session model"]
+            if self._bound:
+                parts.append("fixed for this session")
+            text = f" {SEPARATOR} ".join(parts)
+        elif isinstance(value, ModelInfo):
+            source = f"plugin {value.provider}" if value.provider is not None else "file"
+            parts = [value.name]
+            if value.model and value.model != value.name:
+                parts.append(f"id: {value.model}")
+            if value.context_window:
+                parts.append(f"{compact(value.context_window)} ctx")
+            parts.append(source)
+            parts.append(value.api)
+            parts.append("multimodal" if value.multimodal else "text")
+            if value.token_env is not None:
+                parts.append(f"needs ${value.token_env}")
+            text = f" {SEPARATOR} ".join(parts)
+        else:
+            return []
+        free_rows = max(0, spare)
+        max_lines = min(4, (2 if truncated else 0) + free_rows) if self.rect.height >= 12 else 1
+        if max_lines <= 0:
+            return []
+        return wrap_words(text, room)[:max_lines]
+
+    def _rendered_label_width(self, item: ListItem) -> int:
+        if item.label_parts is not None:
+            return sum(display_width(text) for text, _ in item.label_parts(self.theme))
+        return display_width(item.label)
+
+    def _balanced_column(self, room: int) -> int:
+        """Compute label column width from actual rendered parts, balancing name and metadata on tight widths."""
+        natural_label = max((self._rendered_label_width(item) for item in self.list.items), default=0)
+        natural_desc = max((display_width(item.description) for item in self.list.items), default=0)
+        if not natural_desc or 2 + natural_label + 2 + natural_desc <= room:
+            return natural_label
+        if room >= 44:
+            # Keep metadata visible beside long model names rather than pushing it off the right edge.
+            min_desc = min(natural_desc, max(16, (room - 4) * 38 // 100))
+            return min(natural_label, max(18, room - 4 - min_desc))
+        return min(natural_label, max(1, room - 4))
+
     def layout(self, rect: Rect) -> None:
-        """Reserve top title + rule and bottom rule + key footer around the scrollable list."""
+        """Reserve top title + rule and bottom detail + rule + key footer around the scrollable list."""
         super(ListPage, self).layout(rect)
         top = rect.y + 3
-        bottom = rect.bottom - 2 if rect.height >= 6 else rect.bottom - 1
-        self.list.layout(Rect(rect.x + 2, top, max(0, rect.width - 4), max(0, bottom - top)))
+        room = max(0, rect.width - 4)
+        detail_count = len(self._detail_lines(room))
+        bottom_chrome = (2 if rect.height >= 6 else 1) + detail_count
+        if rect.height - 3 - bottom_chrome < 1:
+            detail_count = 0
+            bottom_chrome = 2 if rect.height >= 6 else 1
+        bottom = rect.bottom - bottom_chrome
+        self.list.layout(Rect(rect.x + 2, top, room, max(0, bottom - top)))
 
     def render(self, canvas: Canvas) -> None:
         """Paint the unified panel chrome around the model list."""
@@ -189,9 +256,24 @@ class ModelPage(ListPage):
 
         if self.rect.height >= 4:
             draw_rule(canvas, theme, x, self.rect.y + 2, room, background=surface)
-        self.list.render(canvas)
+
         footer_y = self.rect.bottom - 1
-        if self.rect.height >= 6 and footer_y - 1 > self.rect.y + 2:
+        detail_lines = self._detail_lines(room)
+        has_bottom_rule = self.rect.height >= 6 and footer_y - 1 > self.rect.y + 2
+        detail_space = (footer_y - (1 if has_bottom_rule else 0)) - (self.rect.y + 3)
+        if detail_lines and detail_space <= len(detail_lines):
+            detail_lines = []
+        list_bottom = footer_y - (1 if has_bottom_rule else 0) - len(detail_lines)
+        self.list.layout(Rect(x, self.rect.y + 3, room, max(0, list_bottom - (self.rect.y + 3))))
+        col = self._balanced_column(room)
+        self.list.render_rows(canvas, self.list.items, column=col)
+
+        if detail_lines:
+            detail_y = footer_y - (1 if has_bottom_rule else 0) - len(detail_lines)
+            detail_style = Style(foreground=theme.subtle, background=surface)
+            for idx, line in enumerate(detail_lines):
+                canvas.draw_text(x, detail_y + idx, truncate(line, room), detail_style, max_width=room)
+        if has_bottom_rule:
             draw_rule(canvas, theme, x, footer_y - 1, room, background=surface)
         draw_key_footer(canvas, theme, x, footer_y, room, _FOOTER_CANDIDATES, background=surface)
 

@@ -25,7 +25,8 @@ from zettcode.tui import (
     event_key,
 )
 from zettcode.tui.core.geometry import Point
-from zettcode.tui.render import blend, display_width, truncate
+from zettcode.tui.render import blend, display_width, truncate, wrap_words
+from zettcode.tui.widgets.chrome import KeyHint, draw_key_footer
 
 from .form_page import LineArea, SecretLine
 
@@ -119,21 +120,22 @@ class _Row(Widget):
     @property
     def column(self) -> int:
         """Return the column the row's value starts at."""
-        return self.rect.x + MARGIN + MARKER_WIDTH + LABEL_WIDTH
+        return self.rect.x + MARGIN + MARKER_WIDTH + self.page.label_width
 
     def draw_label(self, canvas: Canvas) -> None:
         """Draw the marker when the cursor is here, then the label."""
         theme = self.theme
         surface = theme.surface_alt
         x, y = self.rect.x + MARGIN, self.rect.y
+        label_w = self.page.label_width
         if self.here:
             canvas.draw_text(x, y, PROMPT, Style(foreground=theme.accent, background=surface, bold=True))
         canvas.draw_text(
             x + MARKER_WIDTH,
             y,
-            truncate(self.label, LABEL_WIDTH - 1),
+            truncate(self.label, max(1, label_w - 1)),
             Style(foreground=theme.text, background=surface, bold=self.here),
-            max_width=LABEL_WIDTH - 1,
+            max_width=max(1, label_w - 1),
         )
 
 
@@ -302,18 +304,56 @@ class _RailRow(_Row):
             )
             return
         x = self.column
+        limit = max(x, self.rect.right - MARGIN)
+        avail = limit - x
         self._spans = []
-        for index, word in enumerate(self.rail.words):
-            chosen = index == self.rail.selected
-            width = display_width(word) + 2
-            self._spans.append((x, x + width))
-            style = (
-                Style(foreground=theme.accent, background=surface, bold=True)
-                if chosen
-                else Style(foreground=theme.muted, background=surface)
+        if avail <= 0:
+            return
+        widths = [display_width(word) + 2 for word in self.rail.words]
+        gap = CHOICE_GAP
+        for candidate in (CHOICE_GAP, 2, 1):
+            needed = sum(widths) + candidate * max(0, len(widths) - 1)
+            if needed <= avail:
+                gap = candidate
+                break
+        else:
+            gap = 1
+        total_min = sum(widths) + max(0, len(widths) - 1)
+        if total_min <= avail:
+            for index, word in enumerate(self.rail.words):
+                chosen = index == self.rail.selected
+                width = widths[index]
+                self._spans.append((x, x + width))
+                style = (
+                    Style(foreground=theme.accent, background=surface, bold=True)
+                    if chosen
+                    else Style(foreground=theme.muted, background=surface)
+                )
+                canvas.draw_text(x, y, f"{ON if chosen else OFF} {word}", style, max_width=max(0, limit - x))
+                x += width + gap
+            return
+        # Narrow width fallback: always keep the chosen option visible and never clip mid-letter past MARGIN.
+        chosen_word = self.rail.words[self.rail.selected]
+        counter = f" ({self.rail.selected + 1}/{len(self.rail.words)})"
+        counter_w = display_width(counter)
+        word_room = max(4, avail - 2 - counter_w)
+        shown = f"{ON} {truncate(chosen_word, word_room)}"
+        used = canvas.draw_text(
+            x,
+            y,
+            shown,
+            Style(foreground=theme.accent, background=surface, bold=True),
+            max_width=avail,
+        )
+        self._spans.append((x, x + used))
+        if avail - used >= counter_w:
+            canvas.draw_text(
+                x + used,
+                y,
+                counter,
+                Style(foreground=theme.muted, background=surface),
+                max_width=avail - used,
             )
-            canvas.draw_text(x, y, f"{ON if chosen else OFF} {word}", style, max_width=max(0, self.rect.right - x))
-            x += width + CHOICE_GAP
 
 
 class _ActionRow(_Row):
@@ -398,6 +438,12 @@ class ModelSettingsPage(Widget):
     """
 
     KEYS = f"{ARROW_UP} {ARROW_DOWN} row {SEPARATOR} \u2190 \u2192 set {SEPARATOR} enter save {SEPARATOR} esc back"
+    _FOOTER_CANDIDATES: tuple[tuple[KeyHint, ...], ...] = (
+        ((f"{ARROW_UP} {ARROW_DOWN}", "row"), ("\u2190 \u2192", "set"), ("Enter", "save"), ("Esc", "back")),
+        ((f"{ARROW_UP} {ARROW_DOWN}", "row"), ("Enter", "save"), ("Esc", "back")),
+        (("Enter", "save"), ("Esc", "back")),
+        (("Esc", "back"),),
+    )
 
     def __init__(
         self,
@@ -484,6 +530,19 @@ class ModelSettingsPage(Widget):
         """Return the key of the row the cursor is in, if it is in one."""
         return next((key for key, row in self._rows.items() if row.here), None)
 
+    @property
+    def label_width(self) -> int:
+        """Return responsive label column width: shrinks on narrow panels, fits longer labels on wide ones."""
+        natural = max((display_width(row.label) for row in self._order), default=LABEL_WIDTH - 2)
+        if self.rect.width <= 0:
+            return LABEL_WIDTH
+        if self.rect.width < 64:
+            usable = max(0, self.rect.width - 2 * MARGIN - MARKER_WIDTH)
+            return max(10, min(LABEL_WIDTH, usable * 34 // 100))
+        if self.rect.width >= 90 and natural + 2 > LABEL_WIDTH:
+            return min(22, natural + 2)
+        return LABEL_WIDTH
+
     # -- geometry --------------------------------------------------------------------
     def _view(self) -> int:
         """Return how many rows of the list the panel has room for."""
@@ -528,14 +587,26 @@ class ModelSettingsPage(Widget):
         x = self.rect.x + MARGIN
         room = max(0, self.rect.width - 2 * MARGIN)
         muted = Style(foreground=theme.muted, background=surface)
-        canvas.draw_text(
-            x, self.rect.y, truncate(self.title, room), Style(foreground=theme.text, background=surface, bold=True)
-        )
+        title_budget = room
         if self.changed:
             tag = "edited"
-            start = self.rect.right - MARGIN - display_width(tag)
-            if start > x + display_width(self.title) + 2:
-                canvas.draw_text(start, self.rect.y, tag, Style(foreground=theme.accent, background=surface, bold=True))
+            tag_w = display_width(tag)
+            if room >= tag_w + 6:
+                title_budget = room - tag_w - 2
+                canvas.draw_text(
+                    self.rect.right - MARGIN - tag_w,
+                    self.rect.y,
+                    tag,
+                    Style(foreground=theme.accent, background=surface, bold=True),
+                    max_width=tag_w,
+                )
+        canvas.draw_text(
+            x,
+            self.rect.y,
+            truncate(self.title, title_budget),
+            Style(foreground=theme.text, background=surface, bold=True),
+            max_width=title_budget,
+        )
         if self.refusal:
             canvas.draw_text(
                 x,
@@ -552,8 +623,15 @@ class ModelSettingsPage(Widget):
             canvas.draw_text(self.rect.right - MARGIN, first, "\u25b2", muted)
         if self.top + self._view() < len(self._slots):
             canvas.draw_text(self.rect.right - MARGIN, first + self._view() - 1, "\u25bc", muted)
-        canvas.draw_text(x, self.rect.bottom - 2, truncate(self._explanation(), room), muted, max_width=room)
-        canvas.draw_text(x, self.rect.bottom - 1, truncate(self.KEYS, room), muted, max_width=room)
+        explanation = self._explanation()
+        wrapped_exp = wrap_words(explanation, max(1, room)) if explanation else []
+        spare_rows = max(0, self._view() - len(self._slots))
+        if len(wrapped_exp) > 1 and spare_rows >= 1:
+            canvas.draw_text(x, self.rect.bottom - 3, wrapped_exp[0], muted, max_width=room)
+            canvas.draw_text(x, self.rect.bottom - 2, truncate(wrapped_exp[1], room), muted, max_width=room)
+        elif wrapped_exp:
+            canvas.draw_text(x, self.rect.bottom - 2, truncate(explanation, room), muted, max_width=room)
+        draw_key_footer(canvas, theme, x, self.rect.bottom - 1, room, self._FOOTER_CANDIDATES, background=surface)
 
     def _explanation(self) -> str:
         """Return the sentence about the row the cursor is in, or nothing when it is in none."""
