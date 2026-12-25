@@ -390,8 +390,9 @@ class Meta:
     #: A harness thread: whether ``spoken`` counted the journal from its first event, not only the newest window
     #: ``_learn`` reads of a journal longer than :data:`JOURNAL_LEARN_EVENTS`.
     whole: bool = False
-    #: A harness thread: whether the last look could read the journal. A journal that could not be read (or has no
-    #: stamp to find it by) reads as an empty conversation, and its empty count is not a baseline to mark read from.
+    #: A harness thread: whether ``spoken`` is a count a readable journal gave (a refresh's learn, or opening the
+    #: thread). A journal that could not be read (or has no stamp to find it by) reads as an empty conversation, and
+    #: its empty count is not a baseline to mark read from.
     readable: bool = False
 
 
@@ -662,16 +663,17 @@ class Gateway:
             return
         if harness is not None:
             items, whole, found = await self._learned_external(session_id, workspace, harness)
-            meta.whole = whole
             meta.readable = found
             if not found:
                 # An unreadable journal reads as an empty conversation, and its stamp is not taken: the baseline
                 # waits for a journal read and the next refresh tries the record again, so a damaged look neither
-                # turns older answers unread nor hides what arrived once the record can be read.
+                # turns older answers unread nor hides what arrived once the record can be read. Its ``whole`` flag
+                # is left for the next readable look to confirm.
                 meta.preview = ""
                 meta.spoken = 0
                 meta.stamp, meta.updated = before_stamp, before_updated
                 return
+            meta.whole = whole
             if whole:
                 meta.preview = preview(items)
                 meta.spoken = spoken(items)
@@ -1123,19 +1125,26 @@ class Gateway:
         if view is None:
             raise GatewayError(404, "not_found", "No such session is listed")
         meta = self._meta.setdefault(session_id, Meta())
-        stored = meta.stamp is not None
-        if _external_harness(view.get("harness")) is not None and not meta.readable:
-            # The journal could not be read, so its empty count is not a baseline to mark read from: the baseline
-            # waits for a readable journal, as ``_learn`` does, so a damaged record does not make older answers
-            # unread once it is repaired. Without a stamped journal the thread shows only what reached the inbox, and
-            # that is what marking it read counts.
-            if not stored:
+        if _external_harness(view.get("harness")) is not None:
+            # A harness thread's count is its journal's: what a readable journal said, whether a refresh learned it
+            # or opening the thread counted it, is the baseline to mark read. Marking read never lowers a baseline
+            # a journal already set: a window that slid back, or a look that could not count, must not turn answers
+            # already read unread. A journal that could not be read is not a baseline to mark read from: it waits
+            # for a readable journal, as ``_learn`` does, so a damaged record does not make older answers unread
+            # once it is repaired. Without any journal the thread shows only what reached the inbox, and marking it
+            # read counts that without lowering the journal's baseline either.
+            if meta.readable:
+                count = meta.spoken
+            elif meta.stamp is None:
                 count = spoken(self._inbox.get(session_id, ()))
-                if count:
-                    self._seen[session_id] = count
-                    self._save_seen()
+            else:
+                count = 0
+            if count > self._seen.get(session_id, 0):
+                self._seen[session_id] = count
+                self._save_seen()
             await self.refresh()
             return
+        stored = meta.stamp is not None
         self._seen[session_id] = meta.spoken if stored else spoken(self._inbox.get(session_id, ()))
         self._save_seen()
         await self.refresh()
