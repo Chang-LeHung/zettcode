@@ -3425,6 +3425,60 @@ def test_daemon_row_details_show_tokens_speed_and_model_calls(tab):
 
 
 @pytest.mark.parametrize("tab", [DAEMONS, CHILDREN])
+def test_external_harness_row_details_show_reported_speed_and_model_calls(tab):
+    from zettcode.tui.testing import Harness
+
+    daemon = Daemon(
+        "external",
+        "builder",
+        "idle",
+        workspace="/work",
+        title="t",
+        parent_session_id="me",
+        harness="claude-code",
+        input_tokens=12_300,
+        output_tokens=4_500,
+        output_rate=62.0,
+        requests=3,
+    )
+    opened = HubPage(data(daemons=(daemon,), me_id="me"), on_close=lambda: None)
+    opened._show(tab)
+    drive = Harness(opened, width=80, height=50)
+
+    assert drive.write("i")
+    rows = [line.split() for line in drive.text().splitlines()]
+    assert ["Tokens", "12.3k", "in", "\u00b7", "4.5k", "out"] in rows
+    assert ["Speed", "62", "tok/s"] in rows
+    assert ["Model", "calls", "3"] in rows
+
+
+@pytest.mark.parametrize("tab", [DAEMONS, CHILDREN])
+def test_external_harness_without_speed_or_call_count_marks_them_unreported(tab):
+    from zettcode.tui.testing import Harness
+
+    daemon = Daemon(
+        "external",
+        "builder",
+        "idle",
+        workspace="/work",
+        title="t",
+        parent_session_id="me",
+        harness="codex",
+        input_tokens=12_300,
+        output_tokens=4_500,
+    )
+    opened = HubPage(data(daemons=(daemon,), me_id="me"), on_close=lambda: None)
+    opened._show(tab)
+    drive = Harness(opened, width=80, height=50)
+
+    assert drive.write("i")
+    rows = [line.split() for line in drive.text().splitlines()]
+    assert ["Tokens", "12.3k", "in", "\u00b7", "4.5k", "out"] in rows
+    assert ["Speed", NEVER] in rows
+    assert ["Model", "calls", NEVER] in rows
+
+
+@pytest.mark.parametrize("tab", [DAEMONS, CHILDREN])
 def test_daemon_row_details_mark_unreported_usage_without_guessing(tab):
     from zettcode.tui.testing import Harness
 

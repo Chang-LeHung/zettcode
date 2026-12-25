@@ -135,6 +135,8 @@ class ActivityState:
     external_mode: str = ""
     #: External foreground cumulative ``(input_tokens, output_tokens)``, when reported by the adapter.
     external_tokens: tuple[int | None, int | None] | None = None
+    #: External foreground measured generation speed in output tokens per second, when reported.
+    external_speed: float | None = None
 
     @property
     def label(self) -> str:

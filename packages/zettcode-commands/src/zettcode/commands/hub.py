@@ -192,7 +192,8 @@ class Daemon:
     the daemon's record was last written, or for an ``offline`` row when its conversation last changed; the tab is
     sorted by it, newest first. ``input_tokens``, ``output_tokens``, ``output_rate`` and ``requests`` are the record's
     last reported usage. Only daemon records show them: a Sessions or History row has no such lines, while a daemon
-    record that lacks a reading (an older or external record) shows ``—`` rather than inventing a value.
+    record that lacks a reading (an older record, or an external vendor that reports none) shows ``—`` rather than
+    inventing a value.
     """
 
     session_id: str

@@ -26,6 +26,7 @@ from zettcode.harness import (
     Tool,
     TurnEnd,
     TurnEvent,
+    TurnTelemetry,
     UserQuestion,
 )
 from zettcode.sdk import external_session
@@ -37,15 +38,16 @@ from zettcode.sdk.harnesses import ExternalBackend, external_backends
 class ScriptedConversation(Conversation):
     resume_handle = "opaque:vendor-handle"
 
-    def __init__(self, started: asyncio.Event, release: asyncio.Event) -> None:
+    def __init__(self, started: asyncio.Event, release: asyncio.Event, telemetry: TurnTelemetry | None = None) -> None:
         self.started = started
         self.release = release
+        self.telemetry = telemetry
 
     async def turn(self, prompt: Prompt) -> AsyncIterator[TurnEvent]:
         yield AssistantText(f"reply to {prompt.text}")
         self.started.set()
         await self.release.wait()
-        yield TurnEnd()
+        yield TurnEnd(telemetry=self.telemetry)
 
 
 class ScriptedHarness(Harness):
@@ -57,11 +59,12 @@ class ScriptedHarness(Harness):
         self.opened: list[OpenOptions] = []
         self.started = asyncio.Event()
         self.release = asyncio.Event()
+        self.telemetry: TurnTelemetry | None = None
 
     @asynccontextmanager
     async def open(self, options: OpenOptions) -> AsyncIterator[Conversation]:
         self.opened.append(options)
-        yield ScriptedConversation(self.started, self.release)
+        yield ScriptedConversation(self.started, self.release, self.telemetry)
 
 
 @pytest.fixture
@@ -103,6 +106,35 @@ async def test_saved_binding_is_used_for_every_turn_and_cannot_be_replaced(setup
     assert [event.kind for event in journal.events()] == ["open", *expected_turn, *expected_turn]
     with pytest.raises(ValueError, match="reinitialized"):
         journal.initialize(session.id, session.harness, "model-b")
+
+
+async def test_foreground_journal_restores_measured_speed_and_model_calls(setup):
+    workspace, adapter = setup
+    adapter.telemetry = TurnTelemetry(
+        input_tokens=100,
+        cached_input_tokens=50,
+        output_tokens=40,
+        generation_seconds=2.0,
+        requests=3,
+    )
+    adapter.release.set()
+    session = ForegroundSession.create(workspace, "scripted", "model-a")
+    await session.prompt(Prompt("timed"))
+    usage, _, _ = ForegroundSession.read(workspace, session.id).saved_status()
+    assert (usage.sent, usage.made, usage.output_rate, usage.requests) == (100, 40, 20.0, 3)
+    journal = external_session._journal(workspace, session.id)
+    end = [event for event in journal.events() if event.kind == "end"][-1]
+    assert (
+        end.payload["usage"]["seconds"],
+        end.payload["usage"]["timed_output"],
+        end.payload["usage"]["requests"],
+    ) == (2.0, 40, 3)
+    # A later turn without a generation window keeps the accumulated speed and model-call count.
+    adapter.telemetry = TurnTelemetry(input_tokens=20, cached_input_tokens=10, output_tokens=0)
+    restored = ForegroundSession.read(workspace, session.id)
+    await restored.prompt(Prompt("untimed"))
+    usage, _, _ = restored.saved_status()
+    assert (usage.output_rate, usage.requests, usage.made) == (20.0, 3, 40)
 
 
 @pytest.mark.parametrize("workspace_write,collaboration_mode", [(False, "default"), (True, "plan")])

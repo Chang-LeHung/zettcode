@@ -15,6 +15,7 @@ import pytest
 from zettcode.broker.models import Incoming
 from zettcode.broker.protocol import VIA_USER, PeerInfo
 from zettcode.daemon import external, state
+from zettcode.daemon.external_usage import ExternalUsage
 from zettcode.daemon.run import EXIT_OK, EXIT_UNUSABLE, Options
 from zettcode.harness import (
     ApprovalDecision,
@@ -744,6 +745,54 @@ async def test_failed_thread_overflow_clears_usage_from_descriptor_and_resume(tm
     assert state.State.load(daemon.record.folder).session_cache is None
     snapshot, gap = daemon.history.latest_daemon_usage()
     assert not gap and snapshot["cache"] is None
+
+
+async def test_external_daemon_turn_publishes_measured_speed_and_model_calls(tmp_path, monkeypatch):
+    monkeypatch.setenv("ZETTCODE_DAEMON_DIR", str(tmp_path / "daemon"))
+    monkeypatch.setenv("ZETTCODE_BROKER_DIR", str(tmp_path / "broker"))
+    harness = _Harness()
+    options = Options(tmp_path, "token", model="requested", permission="deny", harness=harness.id)
+    daemon = external.ExternalDaemon(options, SESSION_ID, harness)
+    daemon.history.initialize(SESSION_ID, harness.id, options.model, handle=HANDLE)
+    daemon.mark("starting", starting=True)
+
+    class Timed(_Conversation):
+        async def turn(self, prompt):
+            self.prompts.put_nowait(prompt)
+            self._handle = HANDLE
+            yield AssistantText("done")
+            yield TurnEnd(
+                "done",
+                telemetry=TurnTelemetry(
+                    model="vendor-x",
+                    input_tokens=100,
+                    cached_input_tokens=50,
+                    output_tokens=40,
+                    generation_seconds=2.0,
+                    requests=3,
+                ),
+            )
+
+    await daemon.turn(Timed(HANDLE), _message("prompt"))
+    daemon.mark("idle")
+    record = state.State.load(daemon.record.folder)
+    assert record is not None and record.status == "idle"
+    assert (record.input_tokens, record.output_tokens) == (100, 40)
+    assert (record.output_rate, record.requests) == (20.0, 3)
+    snapshot, gap = daemon.history.latest_daemon_usage()
+    assert not gap and snapshot is not None
+    restored = ExternalUsage.from_wire(snapshot)
+    assert (restored.output_rate, restored.requests) == (20.0, 3)
+    # A resumed daemon that restores the usage snapshot republishes its speed and model calls on mark.
+    daemon.usage = ExternalUsage()
+    daemon.mark("idle")
+    cleared = state.State.load(daemon.record.folder)
+    assert cleared is not None and (cleared.output_rate, cleared.requests) == (None, None)
+    daemon.usage = restored
+    daemon.mark("idle")
+    restored_record = state.State.load(daemon.record.folder)
+    assert restored_record is not None
+    assert (restored_record.output_rate, restored_record.requests) == (20.0, 3)
 
 
 def test_resume_reads_the_latest_usage_snapshot_across_legacy_and_unfinished_turns(tmp_path):

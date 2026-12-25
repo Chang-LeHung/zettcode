@@ -428,3 +428,48 @@ def test_external_turn_usage_guards_overflow_and_invalid_counters():
 
     bogus = TurnTelemetry(input_tokens=-5, cached_input_tokens=10, output_tokens=None)
     assert ZettCodeApp._external_turn_usage(ExternalUsage(), bogus).requests == 0
+
+
+def test_external_turn_usage_reports_measured_speed_and_model_calls():
+    from zettcode.app.ui.app import ZettCodeApp
+    from zettcode.daemon.external_usage import ExternalUsage
+    from zettcode.harness import TurnTelemetry
+
+    # Claude-style per-turn telemetry: output over API generation seconds, plus the vendor call count.
+    claude = ZettCodeApp._external_turn_usage(
+        ExternalUsage(),
+        TurnTelemetry(
+            input_tokens=1000,
+            cached_input_tokens=500,
+            output_tokens=40,
+            generation_seconds=2.0,
+            requests=3,
+        ),
+    )
+    assert (claude.output_tokens, claude.cache_hit_rate, claude.output_rate, claude.requests) == (40, 0.5, 20.0, 3)
+    # Codex-style thread totals: the settled line uses this turn's deltas and window, never the thread total;
+    # the vendor reports no model-call count, so the segment shows no count.
+    codex = ZettCodeApp._external_turn_usage(
+        ExternalUsage(sent=1000, made=100),
+        TurnTelemetry(
+            input_tokens=1100,
+            cached_input_tokens=600,
+            output_tokens=140,
+            thread_totals=True,
+            generation_seconds=2.0,
+            requests=7,
+        ),
+    )
+    assert (codex.input_tokens, codex.output_tokens, codex.output_rate, codex.cache_hit_rate) == (
+        100,
+        40,
+        20.0,
+        None,
+    )
+    assert codex.requests == 1, "a thread-total call count is not this turn's model calls"
+    # Missing or invalid generation time never invents a rate.
+    untimed = ZettCodeApp._external_turn_usage(
+        ExternalUsage(),
+        TurnTelemetry(input_tokens=10, cached_input_tokens=0, output_tokens=20, generation_seconds=0),
+    )
+    assert untimed.output_rate is None and untimed.requests == 1

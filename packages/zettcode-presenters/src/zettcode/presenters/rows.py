@@ -72,13 +72,16 @@ class ShellRows(TuiPlugin):
                     *(f"{ARROW_DOWN}{compact_tokens(made)}" for _ in (0,) if made is not None),
                 ]
                 token_parts = " ".join(pieces)
+            speed = activity.external_speed
+            speed_part = "" if speed is None else (f"{speed:.0f} tok/s" if speed >= 10 else f"{speed:.1f} tok/s")
             return labels.status_left(
                 activity.label,
                 icon=icon,
                 permission=activity.external_mode or "ask",
                 tokens=token_parts,
-                ctx=f"ctx {size}" if size else "",
                 cache="" if rate is None else f"{rate:.1%} cached",
+                speed=speed_part,
+                ctx=f"ctx {size}" if size else "",
             )
         counters = usage_parts(activity.usage)
         model = context.model.config

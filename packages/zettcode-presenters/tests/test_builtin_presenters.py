@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+from pathlib import Path
+
 import pytest
 
 from zettcode.plugin_api.entries import EntryKind, TextEntry
@@ -77,3 +80,45 @@ def test_a_text_row_never_draws_wider_than_the_room_it_is_given(kind: EntryKind,
     assert lines, "a row with text draws something"
     for line in lines:
         assert sum(display_width(span.text) for span in line.spans) <= width, (width, line)
+
+
+def test_status_left_renders_external_speed_only_when_reported():
+    from zettcode.plugin_api.state import (
+        Activity,
+        ActivityState,
+        DisplayState,
+        ModelState,
+        SessionState,
+        ShellContext,
+    )
+    from zettcode.presenters.rows import ShellRows
+    from zettcode.sdk.types import Usage
+
+    activity = ActivityState(
+        busy=False,
+        status=Activity.READY,
+        note=None,
+        auto_shell=False,
+        usage=Usage(),
+        tasks=(),
+        frame=0,
+        external_usage=(18_000, 100_000, 0.5),
+        external_mode="codex",
+        external_tokens=(100, 40),
+        external_speed=4.25,
+    )
+    context = ShellContext(
+        config=None,
+        session=SessionState(id="s", title=None, name="n", workspace=Path("."), harness="codex"),
+        model=ModelState(config=None, name="", effort="", efforts=()),
+        activity=activity,
+        display=DisplayState(theme=DARK, width=120, height=24, screen="main", scrolled_up=False),
+    )
+    rows = ShellRows()
+    slow = rows.render_status_left(context).text()
+    assert "↑100 ↓40" in slow and "50.0% cached" in slow and "4.2 tok/s" in slow and "ctx 18.0%" in slow
+    fast = rows.render_status_left(replace(context, activity=replace(activity, external_speed=20.0))).text()
+    assert "20 tok/s" in fast
+    unreported = rows.render_status_left(replace(context, activity=replace(activity, external_speed=None))).text()
+    assert "tok/s" not in unreported
+    assert "↑100 ↓40" in unreported and "50.0% cached" in unreported and "ctx 18.0%" in unreported

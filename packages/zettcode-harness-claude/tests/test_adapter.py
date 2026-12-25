@@ -206,7 +206,22 @@ async def test_aborted_error_result_is_still_an_interruption(reason):
     client = AsyncMock()
 
     async def events():
-        yield ResultMessage("success", 1, 1, True, 1, VENDOR_ID, result="cancelled", terminal_reason=reason)
+        yield ResultMessage(
+            "success",
+            9_000,
+            2_500,
+            True,
+            3,
+            VENDOR_ID,
+            result="cancelled",
+            terminal_reason=reason,
+            usage={
+                "input_tokens": 10,
+                "cache_creation_input_tokens": 0,
+                "cache_read_input_tokens": 0,
+                "output_tokens": 5,
+            },
+        )
 
     client.receive_messages = events
     conversation = harness_claude.ClaudeConversation(client, VENDOR_ID)
@@ -307,10 +322,10 @@ async def test_telemetry_uses_bound_main_agent_step_and_result_not_cumulative_mo
         yield AssistantMessage([], "subagent", parent_tool_use_id="task", session_id=VENDOR_ID)
         yield ResultMessage(
             "success",
-            1,
-            1,
+            999_000,
+            2_500,
             False,
-            1,
+            3,
             VENDOR_ID,
             result="done",
             usage=total,
@@ -332,9 +347,61 @@ async def test_telemetry_uses_bound_main_agent_step_and_result_not_cumulative_mo
                 input_tokens=150 if scope == "single" else None,
                 cached_input_tokens=0 if scope == "single" else None,
                 output_tokens=42 if scope == "single" else None,
+                # duration_api_ms (2.5 s) is API time, not duration_ms (999 s); num_turns is this turn's round-trips.
+                generation_seconds=2.5 if scope == "single" else None,
+                requests=3 if scope == "single" else None,
             ),
         )
     ]
+
+
+@pytest.mark.parametrize(
+    ("duration_api_ms", "num_turns", "seconds", "calls"),
+    [
+        (0, 3, None, 3),
+        (-1, 3, None, 3),
+        (True, 3, None, 3),
+        (1.5, 3, None, 3),
+        (2**53, 3, None, 3),
+        (2_500, 0, 2.5, None),
+        (2_500, -2, 2.5, None),
+        (2_500, True, 2.5, None),
+        (2_500, 2.5, 2.5, None),
+        (2_500, 2**53, 2.5, None),
+    ],
+)
+async def test_telemetry_ignores_bogus_api_time_and_turn_count(duration_api_ms, num_turns, seconds, calls):
+    client = AsyncMock()
+    prompt_id = None
+    usage = {"input_tokens": 10, "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0, "output_tokens": 5}
+
+    async def query(prompt):
+        nonlocal prompt_id
+        async for frame in prompt:
+            prompt_id = frame["uuid"]
+
+    async def events():
+        yield AssistantMessage([], "model", session_id=VENDOR_ID, message_id="new", user_message_uuid=prompt_id)
+        yield ResultMessage(
+            "success",
+            9_999,
+            duration_api_ms,
+            False,
+            num_turns,
+            VENDOR_ID,
+            result="done",
+            usage=usage,
+            user_message_uuids=[prompt_id],
+        )
+
+    client.query = query
+    client.receive_messages = events
+    conversation = harness_claude.ClaudeConversation(client, VENDOR_ID)
+    (end,) = [event async for event in conversation.turn(Prompt("hello"))]
+    assert end.telemetry is not None
+    assert end.telemetry.output_tokens == 5
+    assert end.telemetry.generation_seconds == seconds
+    assert end.telemetry.requests == calls
 
 
 @pytest.mark.parametrize("raw_is_current", [False, True])

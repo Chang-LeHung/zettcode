@@ -4491,6 +4491,8 @@ async def test_switching_to_old_external_session_displays_context_and_cache_hit(
             cached_input_tokens=7_500,
             context_tokens=10_000,
             context_window=200_000,
+            generation_seconds=4.0,
+            requests=2,
         )
     )
     turn = journal.begin(Prompt("earlier"), sender="User", via="user", group=None)
@@ -4516,11 +4518,14 @@ async def test_switching_to_old_external_session_displays_context_and_cache_hit(
     assert row.conversation_bytes == expected_bytes
     assert row.external_usage.cache is not None
     assert row.external_usage.cache.rate == 0.75
+    assert (row.external_usage.output_rate, row.external_usage.requests) == (100.0, 2)
     ctx = app._shell_context()
     assert ctx.activity.external_usage is not None
     assert ctx.activity.external_usage[2] == 0.75
+    assert ctx.activity.external_speed == 100.0
     status_line = "".join(span.text for span in app._status_left().spans)
     assert "75.0% cached" in status_line
+    assert "100 tok/s" in status_line
     await app._stop_workbench()
 
 

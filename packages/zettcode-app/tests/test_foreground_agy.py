@@ -160,6 +160,7 @@ async def test_external_foreground_status_uses_vendor_measurement_and_native_com
         assert app.submit("context only")
         await eventually(lambda: "ctx 12.0%" in app._status_left().text)
         assert "cache" not in app._status_left().text
+        assert "tok/s" not in app._status_left().text
         assert "◈ zettcode · agy" in app._header_left().text
         assert "Processed for" in drive.text()
         assert app.submit("measured zero")
@@ -176,6 +177,41 @@ async def test_external_foreground_status_uses_vendor_measurement_and_native_com
         assert "User: measured zero" not in drive.text()
         assert app.submit("broken stream")
         await eventually(lambda: "ctx" not in app._status_left().text)
+    finally:
+        await app.stop_background()
+
+
+async def test_external_foreground_shows_measured_speed_and_restores_it(tmp_path, monkeypatch):
+    app = build_app()
+    app.adopt(TerminalApp(app.root))
+    app.app.resize(140, 30)
+    drive = Drive(app=app.app, width=115, height=20)
+
+    async def script(_options, prompt):
+        return TurnTelemetry(
+            model="vendor-model",
+            context_tokens=18000,
+            context_window=100000,
+            input_tokens=100,
+            cached_input_tokens=50,
+            output_tokens=40,
+            generation_seconds=2.0,
+            requests=3,
+        )
+
+    _vendor(tmp_path, monkeypatch, app, script)
+    try:
+        assert app.submit("timed turn")
+        await eventually(lambda: "20 tok/s" in app._status_left().text)
+        assert "50.0% cached" in app._status_left().text
+        assert "3 model calls" in drive.text()
+        assert "20 tok/s" in drive.text()
+        saved = app.foreground_session
+        assert saved is not None
+        app._leave_foreground()
+        assert "tok/s" not in app._status_left().text
+        app.restore_foreground(saved)
+        assert "20 tok/s" in app._status_left().text
     finally:
         await app.stop_background()
 
