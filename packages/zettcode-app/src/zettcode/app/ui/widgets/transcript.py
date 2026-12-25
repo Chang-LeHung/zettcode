@@ -14,7 +14,7 @@ from dataclasses import dataclass, replace
 
 from zettcode.app.agent.conversation.transcript import Transcript
 from zettcode.plugin_api.entries import Entry, EntryKind, RelayEntry, ToolEntry
-from zettcode.plugin_api.presenters import Presenters, ToolDisplayMode
+from zettcode.plugin_api.presenters import Presenters, ToolDisplayMode, right_margin
 from zettcode.presenters.groups import (
     StripLeadingBlank,
     ToolGroup,
@@ -47,6 +47,12 @@ from zettcode.tui.render import display_width
 BADGE_ARROW = ARROW_DOWN
 BADGE_LABEL = f" back to bottom {SEPARATOR} Esc"
 BACK_TO_BOTTOM = BADGE_ARROW + BADGE_LABEL
+_BADGE_FALLBACKS = (
+    BADGE_LABEL,
+    f" bottom {SEPARATOR} Esc",
+    " Esc",
+    "",
+)
 
 #: The same jump keys in the live conversation and the read-only snapshot.
 MESSAGE_JUMP_KEYS = {"alt_up": -1, "ctrl_up": -1, "alt_down": 1, "ctrl_down": 1}
@@ -512,6 +518,7 @@ class TranscriptView(ScrollView):
 
     def set_transcript(self, transcript: Transcript) -> None:
         """Bind this view to another ``Transcript`` model without rebuilding the widget."""
+        self._fold_press = None
         self.transcript = transcript
         self.transcript_source = TranscriptSource(
             transcript, theme=self.transcript_source.theme, frame=lambda: transcript.frame
@@ -571,6 +578,21 @@ class TranscriptView(ScrollView):
         self.scroll_end()
         return True
 
+    def _badge_layout(self) -> tuple[Rect, str] | None:
+        """Return the rectangle and label of the return badge, stepping down cleanly on narrow viewports."""
+        if not self._back_badge or not self.scrolled_up or self.rect.empty:
+            return None
+        margin = right_margin(self.rect.width)
+        available = self.rect.width - margin
+        if available < 3:
+            return None
+        for label in _BADGE_FALLBACKS:
+            width = display_width(BADGE_ARROW + label) + 2
+            if width <= available:
+                x = self.rect.x + self.rect.width - width - margin
+                return Rect(x, self.rect.bottom - 1, width, 1), label
+        return None
+
     def badge_rect(self) -> Rect | None:
         """Return the cell rectangle of the return badge, or None while at the tail.
 
@@ -578,30 +600,26 @@ class TranscriptView(ScrollView):
         margin the header, the status bar, and the composer keep, so it lines up
         with the rest of the frame instead of the edge.
         """
-        if not self._back_badge or not self.scrolled_up or self.rect.empty:
-            return None
-        width = display_width(BACK_TO_BOTTOM) + 2
-        if width > self.rect.width:
-            return None
-        x = max(self.rect.x, self.rect.x + self.rect.width - width - 2)
-        return Rect(x, self.rect.bottom - 1, width, 1)
+        layout = self._badge_layout()
+        return None if layout is None else layout[0]
 
     def _render_badge(self, canvas: Canvas) -> None:
         """Paint the return badge in the composer's raised-surface colours."""
-        rect = self.badge_rect()
-        if rect is None:
+        layout = self._badge_layout()
+        if layout is None:
             return
+        rect, label = layout
         style = Style(foreground=self.theme.text, background=self.theme.surface_alt)
         arrow = Style(foreground=self.theme.accent_bright, background=self.theme.surface_alt, bold=True)
+        spans = (
+            (Span(" ", style), Span(BADGE_ARROW, arrow), Span(label, style), Span(" ", style))
+            if label
+            else (Span(" ", style), Span(BADGE_ARROW, arrow), Span(" ", style))
+        )
         canvas.draw_spans(
             rect.x,
             rect.y,
-            (
-                Span(" ", style),
-                Span(BADGE_ARROW, arrow),
-                Span(BADGE_LABEL, style),
-                Span(" ", style),
-            ),
+            spans,
             max_width=rect.width,
         )
 

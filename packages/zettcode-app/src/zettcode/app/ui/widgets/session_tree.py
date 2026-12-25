@@ -377,6 +377,23 @@ class SessionTreePage(ListPage):
         self._fields = {
             row.session.session_id: _fields(row, bool(tree.broker_error), now=self._now) for row in tree.all
         }
+        self._row_session_body = {
+            history: tuple(
+                (
+                    row.depth,
+                    4
+                    + display_width(self._fields[row.session.session_id].title)
+                    + (2 if row.current else 0)
+                    + (
+                        display_width(f" (+{self._descendants[history].get(row.session.session_id, 0)})")
+                        if row.has_children and self._descendants[history].get(row.session.session_id, 0) > 0
+                        else 0
+                    ),
+                )
+                for row in rows
+            )
+            for history, rows in ((True, tree.all), (False, tree.active))
+        }
         self._extra = {
             history: tuple(
                 max((self._fields[row.session.session_id].extra_width(i) for row in rows), default=0)
@@ -452,25 +469,42 @@ class SessionTreePage(ListPage):
         self.list.top = indices.get(top, 0) if top is not None else 0
         self.request_layout()
 
+    def _session_natural_width(self, prefix: int) -> int:
+        """Return the display width needed to show every row's hierarchy, glyphs, and title without truncation."""
+        rows = self._row_session_body[self.include_history]
+        if not rows:
+            return len("SESSION")
+        widest = len("SESSION")
+        for depth, body_w in rows:
+            branch_w = (min(2 * depth, prefix) + 1) if depth else 0
+            total = branch_w + body_w
+            if total > widest:
+                widest = total
+        return widest
+
     def _columns(self, width: int) -> tuple[int, int, tuple[int, ...]]:
-        """Allocate hierarchy-first SESSION column, then progressively add secondary telemetry columns."""
+        """Allocate hierarchy-first SESSION column, progressively add telemetry, and expand capped columns into surplus."""
         full_prefix = 2 * self._max_depth
         prefix = min(max(2 if width >= 6 else 0, width - 8), full_prefix, 14, max(3, width - 24))
-        # Specs: (heading, min_width, max_width)
+        session_natural = self._session_natural_width(prefix)
+        # Specs: (heading, min_width, base_limit, expanded_limit)
         specs = (
-            ("STATE", 5, 10),
-            ("UPDATED", 7, 9),
-            ("HARNESS", 7, 13),
-            ("MODEL", 10, 22),
-            ("CTX", 4, 5),
-            ("WORKSPACE", 9, 18),
-            ("ID", 6, 6),
+            ("STATE", 5, 10, 18),
+            ("UPDATED", 7, 9, 10),
+            ("HARNESS", 7, 13, 24),
+            ("MODEL", 10, 22, 42),
+            ("CTX", 4, 5, 5),
+            ("WORKSPACE", 9, 18, 36),
+            ("ID", 6, 6, 6),
         )
-        # Keep the SESSION column generous so the hierarchy + title always reads naturally.
-        min_session = min(width, max(24, prefix + 20))
+        # Keep the SESSION column generous so hierarchy + title reads naturally without starving on medium screens.
+        base_min_session = max(24, prefix + 20)
+        if width >= 92:
+            base_min_session = max(base_min_session, min(session_natural, width * 30 // 100))
+        min_session = min(width, base_min_session)
         spare = max(0, width - min_session)
         extra: list[int] = []
-        for idx, (heading, minimum, limit) in enumerate(specs):
+        for idx, (heading, minimum, limit, _) in enumerate(specs):
             wanted = self._extra[self.include_history][idx]
             if not wanted:
                 extra.append(0)
@@ -497,6 +531,25 @@ class SessionTreePage(ListPage):
                 extra.append(0)
         used_extra = sum(size + _GAP for size in extra if size)
         session_col = max(0, width - used_extra)
+
+        # On wide terminals where SESSION already fits every title with room to spare,
+        # give surplus width to admitted columns that were capped below their natural content width.
+        surplus = max(0, session_col - max(min_session, session_natural))
+        if surplus > 0:
+            for idx in (3, 5, 2, 0, 1):  # MODEL, WORKSPACE, HARNESS, STATE, UPDATED
+                if surplus <= 0:
+                    break
+                if extra[idx] <= 0:
+                    continue
+                wanted = self._extra[self.include_history][idx]
+                expanded_limit = specs[idx][3]
+                target = min(max(wanted, extra[idx]), expanded_limit)
+                grow = min(surplus, max(0, target - extra[idx]))
+                if grow > 0:
+                    extra[idx] += grow
+                    session_col -= grow
+                    surplus -= grow
+
         return prefix, session_col, tuple(extra)
 
     def _relabel(self) -> None:
@@ -703,13 +756,16 @@ class SessionTreePage(ListPage):
         if self.list.rect.width != previous_width or self._show_scrollbar != previous_scrollbar:
             self._relabel()
 
-    def _status_spans(self, theme: Theme) -> tuple[Span, ...]:
+    def _status_spans(self, theme: Theme, *, budget: int | None = None) -> tuple[Span, ...]:
         rows = self.tree.all if self.include_history else self.tree.active
         total = len(rows)
         fill = theme.surface_alt
         muted = Style(foreground=theme.muted, background=fill)
         if not total:
-            return (Span("No indexed sessions" if self.include_history else "No active sessions", muted),)
+            full = (Span("No indexed sessions" if self.include_history else "No active sessions", muted),)
+            if budget is None or sum(display_width(s.text) for s in full) <= budget:
+                return full
+            return (Span("0", muted),) if budget >= 1 else ()
         working = sum(1 for row in rows if self._fields[row.session.session_id].state == "working")
         folded = self._folded
         spans: list[Span] = []
@@ -724,7 +780,19 @@ class SessionTreePage(ListPage):
         )
         if folded:
             spans.append(Span(f" {SEPARATOR} {folded} folded", muted))
-        return tuple(spans)
+        if budget is None or sum(display_width(s.text) for s in spans) <= budget:
+            return tuple(spans)
+        compact_spans: list[Span] = []
+        if working:
+            compact_spans.append(
+                Span(f"{state_glyph('working')} ", Style(foreground=theme.accent_bright, background=fill, bold=True))
+            )
+            compact_spans.append(Span(str(working), Style(foreground=theme.text, background=fill, bold=True)))
+            compact_spans.append(Span(f" {SEPARATOR} ", muted))
+        compact_spans.append(Span(str(total), Style(foreground=theme.subtle, background=fill)))
+        if sum(display_width(s.text) for s in compact_spans) <= budget:
+            return tuple(compact_spans)
+        return (Span(str(total), Style(foreground=theme.subtle, background=fill)),) if budget >= len(str(total)) else ()
 
     def _footer_candidates(self) -> list[list[KeyHint]]:
         if self.searching:
@@ -781,26 +849,44 @@ class SessionTreePage(ListPage):
         self._sort_hitbox = None
         fill = theme.surface_alt
         muted = Style(foreground=theme.muted, background=fill)
-        sep = Style(foreground=theme.muted, background=fill)
+        sep_text = f" {SEPARATOR} "
+        sep_w = display_width(sep_text)
+        sep = Span(sep_text, Style(foreground=theme.muted, background=fill))
 
-        legend_spans = (
-            Span("*", Style(foreground=theme.accent_bright, background=fill, bold=True)),
-            Span(" current", muted),
-            Span(f" {SEPARATOR} ", sep),
-            Span(state_glyph("working"), Style(foreground=state_colour(theme, "working"), background=fill)),
-            Span(" working", muted),
-            Span(f" {SEPARATOR} ", sep),
-            Span(state_glyph("idle"), Style(foreground=state_colour(theme, "idle"), background=fill)),
-            Span(" idle", muted),
-            Span(f" {SEPARATOR} ", sep),
-            Span(state_glyph("offline"), Style(foreground=state_colour(theme, "offline"), background=fill)),
-            Span(" offline", muted),
-            Span(f" {SEPARATOR} ", sep),
-            Span("?", Style(foreground=state_colour(theme, "unknown"), background=fill)),
-            Span(" unknown", muted),
+        items: tuple[tuple[Span, Span], ...] = (
+            (Span("*", Style(foreground=theme.accent_bright, background=fill, bold=True)), Span(" current", muted)),
+            (
+                Span(state_glyph("working"), Style(foreground=state_colour(theme, "working"), background=fill)),
+                Span(" working", muted),
+            ),
+            (
+                Span(state_glyph("idle"), Style(foreground=state_colour(theme, "idle"), background=fill)),
+                Span(" idle", muted),
+            ),
+            (
+                Span(state_glyph("offline"), Style(foreground=state_colour(theme, "offline"), background=fill)),
+                Span(" offline", muted),
+            ),
+            (
+                Span("?", Style(foreground=state_colour(theme, "unknown"), background=fill)),
+                Span(" unknown", muted),
+            ),
         )
-        reserved = self._draw_sort_right(canvas, theme, x, y, room, min_left=14)
-        canvas.draw_spans(x, y, legend_spans, max_width=max(0, room - reserved))
+        reserved = self._draw_sort_right(canvas, theme, x, y, room, min_left=10)
+        available = max(0, room - reserved)
+        fitted: list[Span] = []
+        used = 0
+        for item in items:
+            item_w = sum(display_width(span.text) for span in item)
+            extra_w = (sep_w if fitted else 0) + item_w
+            if used + extra_w > available:
+                break
+            if fitted:
+                fitted.append(sep)
+            fitted.extend(item)
+            used += extra_w
+        if fitted:
+            canvas.draw_spans(x, y, tuple(fitted), max_width=available)
 
     def _draw_header(self, canvas: Canvas, theme: Theme, x: int, y: int, width: int) -> None:
         if not self._header_cells or width <= 0:
@@ -871,30 +957,37 @@ class SessionTreePage(ListPage):
         ]
         used = sum(display_width(span.text) for span in spans)
 
-        def add(text: str, style: Style, *, tail_clip: bool = False) -> None:
+        def add(text: str, style: Style, *, tail_clip: bool = False) -> bool:
             nonlocal used
             if not text:
-                return
+                return False
             remaining = room - used - sep_w
             if remaining <= 0:
-                return
+                return False
             width = display_width(text)
             if width <= remaining:
                 spans.extend((sep, Span(text, style)))
                 used += sep_w + width
-            elif tail_clip and remaining >= 8:
+                return True
+            if tail_clip and remaining >= 8:
                 clipped = tail_text(text, remaining)
                 spans.extend((sep, Span(clipped, style)))
                 used += sep_w + display_width(clipped)
+                return True
+            return False
 
         if fields.harness != EMPTY_VALUE:
             add(fields.harness, subtle)
         if fields.model_with_effort:
-            add(fields.model_with_effort, Style(foreground=theme.text, background=fill))
+            model_style = Style(foreground=theme.text, background=fill)
+            if not add(fields.model_with_effort, model_style) and fields.model:
+                add(fields.model, model_style)
         if telemetry.context_tokens is not None and telemetry.context_window and telemetry.context_window > 0:
             pct = 100.0 * telemetry.context_tokens / telemetry.context_window
+            ctx_style = Style(foreground=context_colour(theme, pct), background=fill)
             ctx_label = f"ctx {pct:.0f}% ({compact(telemetry.context_tokens)}/{compact(telemetry.context_window)})"
-            add(ctx_label, Style(foreground=context_colour(theme, pct), background=fill))
+            if not add(ctx_label, ctx_style):
+                add(f"ctx {pct:.0f}%", ctx_style)
         if (cache := telemetry.session_cache) is not None and (rate := cache.rate) is not None:
             add(f"cache {rate:.0%}", Style(foreground=cache_colour(theme, rate), background=fill))
         if fields.updated_text:
@@ -920,6 +1013,13 @@ class SessionTreePage(ListPage):
                 TabItem("Active", len(self.tree.active)),
                 TabItem("All", len(self.tree.all)),
             )
+            tab_left_w = (
+                display_width("Session tree")
+                + 2
+                + sum(display_width(f" {tab.label} {tab.count} ") for tab in tabs)
+                + max(0, len(tabs) - 1)
+            )
+            status_budget = max(0, room - tab_left_w - 2)
             draw_tab_bar(
                 canvas,
                 theme,
@@ -930,7 +1030,7 @@ class SessionTreePage(ListPage):
                 short_title="Tree",
                 tabs=tabs,
                 active=1 if self.include_history else 0,
-                right_spans=self._status_spans(theme),
+                right_spans=self._status_spans(theme, budget=status_budget),
                 hitboxes=self._tab_hitboxes,
             )
         if rect.height > 3:

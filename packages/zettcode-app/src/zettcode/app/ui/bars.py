@@ -46,8 +46,94 @@ if TYPE_CHECKING:  # pragma: no cover - annotations only
 #: the left side does not fit beside the keys.
 STATUS_GAP = 2
 SPARED_FIRST = ("speed", "cache", "tokens")
+_EXTRA_SPARED = ("self-compact", "mode")
 #: The standalone ``ultra`` word in the header's right label; a model name like ``gemini-ultra`` never matches.
 _ULTRA_WORD = re.compile(r"(?:^|[\s\u00b7])(ultra)(?=$|[\s\u00b7])")
+
+
+def _fit_header_left_row(context: ShellContext, row: Row, hidden: tuple[str, ...], room: int | None) -> str:
+    """Adapt the builtin header-left row to ``room``: expand title/workspace when wide, avoid tiny stubs when tight."""
+    default_text = row.text(hidden)
+    if room is None or room <= 0 or not default_text:
+        return default_text
+    default_w = display_width(default_text)
+    session = context.session
+    title_shown = "session" not in hidden and bool(session.name)
+    workspace_shown = "workspace" not in hidden
+
+    if room > default_w:
+        # Wide terminal: reclaim unused gap space so long session titles and paths are not cut needlessly.
+        spare = room - default_w
+        title_need = max(0, display_width(session.name) - labels.TITLE_COLUMNS) if title_shown else 0
+        ws_full = labels.compact_path(session.workspace, limit=None) if workspace_shown else ""
+        ws_default = labels.compact_path(session.workspace) if workspace_shown else ""
+        ws_default_w = display_width(ws_default)
+        ws_need = max(0, display_width(ws_full) - ws_default_w) if workspace_shown else 0
+        if title_need == 0 and ws_need == 0:
+            return default_text
+        title_grow = min(spare, title_need)
+        spare -= title_grow
+        ws_grow = min(spare, ws_need)
+        expanded = Row(lead="  ")
+        brand = f"{HEADER} zettcode {SEPARATOR} {session.harness}" if session.harness else f"{HEADER} zettcode"
+        expanded.add("app", "", brand).gap()
+        expanded.add(
+            "session", "", labels._fit(session.name, labels.TITLE_COLUMNS + title_grow) if session.name else ""
+        )
+        expanded.add("handle", "", f"@{session.handle}" if session.handle else "")
+        expanded.add("workspace", "", labels.compact_path(session.workspace, limit=ws_default_w + ws_grow))
+        return expanded.text(hidden)
+
+    if room < default_w:
+        if room < 3:
+            return ""
+        if room <= 4 and "app" not in hidden:
+            return f"  {HEADER}"
+    if room < default_w and workspace_shown:
+        # Tight terminal: prevent a dangling `· …` workspace stub when only a few columns remain after the title.
+        without_ws = row.text((*hidden, "workspace"))
+        ws_glue = 3 if without_ws else 0  # " · "
+        ws_room = room - display_width(without_ws) - ws_glue
+        if 0 <= ws_room < 6:
+            ws_default = labels.compact_path(session.workspace)
+            ws_default_w = display_width(ws_default)
+            # If the title is wide enough to share a few columns so workspace fits cleanly, balance both.
+            if title_shown:
+                title_w = display_width(labels._fit(session.name, labels.TITLE_COLUMNS))
+                without_both = row.text((*hidden, "session", "workspace"))
+                prefix_w = display_width(without_both)
+                # Room for session + " · " + workspace (or "  " if only app precedes session).
+                lead_glue = 2 if without_both.strip() else 0
+                target_ws = min(ws_default_w, 16)
+                rebalanced_title = room - prefix_w - lead_glue - 3 - target_ws
+                if rebalanced_title >= 18 and title_w > rebalanced_title:
+                    balanced = Row(lead="  ")
+                    brand = (
+                        f"{HEADER} zettcode {SEPARATOR} {session.harness}" if session.harness else f"{HEADER} zettcode"
+                    )
+                    balanced.add("app", "", brand).gap()
+                    balanced.add("session", "", labels._fit(session.name, rebalanced_title))
+                    balanced.add("handle", "", f"@{session.handle}" if session.handle else "")
+                    balanced.add("workspace", "", labels.compact_path(session.workspace, limit=target_ws))
+                    fitted = balanced.text(hidden)
+                    if display_width(fitted) <= room:
+                        return fitted
+            # Otherwise drop the tiny workspace stub cleanly and let any freed columns expand the title.
+            if title_shown:
+                free_for_title = room - display_width(without_ws)
+                if free_for_title > 0 and display_width(session.name) > labels.TITLE_COLUMNS:
+                    expanded = Row(lead="  ")
+                    brand = (
+                        f"{HEADER} zettcode {SEPARATOR} {session.harness}" if session.harness else f"{HEADER} zettcode"
+                    )
+                    expanded.add("app", "", brand).gap()
+                    expanded.add("session", "", labels._fit(session.name, labels.TITLE_COLUMNS + free_for_title))
+                    expanded.add("handle", "", f"@{session.handle}" if session.handle else "")
+                    expanded.add("workspace", "", "")
+                    return expanded.text(hidden)
+            return without_ws
+
+    return default_text
 
 
 def _is_static_shell_rows(segments: Sequence[UiSegment]) -> bool:
@@ -76,6 +162,8 @@ class BarsMixin(ShellState):
     _shell_context_cache: tuple[int, ShellContext] | None = None
     _side_epoch_cache: dict[tuple[object, ...], TextLine] | None = None
     _side_epoch_cache_epoch: int | None = None
+    #: Last painted header-right width for the current render pass so header-left can size cleanly into the gap.
+    _header_right_width_cache: tuple[int, int] | None = None
     #: Static builtin header sides keyed by ``(region, side)`` with the full displayed-state key.
     _static_side_cache: dict[tuple[str, str], tuple[tuple[object, ...], TextLine]] | None = None
 
@@ -256,11 +344,21 @@ class BarsMixin(ShellState):
                     parts.append(Span(f" {SEPARATOR} "))
                 parts.extend(badge.spans)
         if not parts:
-            return line
-        if line.width:
-            parts.append(Span(f" {SEPARATOR} "))
-            parts.extend(line.spans)
-        return TextLine(tuple(parts))
+            result = line
+        elif line.width:
+            candidate = TextLine((*parts, Span(f" {SEPARATOR} "), *line.spans))
+            if candidate.width > self.app.width and self._effort_gauge() is None and self._foreground_choice is None:
+                compact_line = self._side("header", "right", spare=("effort",))
+                if compact_line.width and compact_line.width < line.width:
+                    candidate = TextLine((*parts, Span(f" {SEPARATOR} "), *compact_line.spans))
+            result = candidate
+        else:
+            parts.append(Span("  "))
+            result = TextLine(tuple(parts))
+        epoch = self._render_epoch()
+        if epoch is not None:
+            self._header_right_width_cache = (epoch, result.width)
+        return result
 
     def _inbox_badge(self) -> TextLine:
         """One badge shared by the conversation header and the frame above panels."""
@@ -296,11 +394,22 @@ class BarsMixin(ShellState):
                 return self._shimmer_row(gauge, model_label)
             if gauge is not None:
                 return self._gauge_row(gauge, model_label)
-            collab = f" {SEPARATOR} {self._foreground_collaboration.title()}" if choice.harness == "codex" else ""
-            state = " (draft)" if self._harness_draft else ""
             row = labels.header_right(model_label, self._foreground_effort or "")
             rendered = row.text(self.agent.runtime.config.statusline_hidden).rstrip()
-            return self._breathe_ultra(TextLine((Span(f"{rendered}{collab}{state}  "),)))
+            pieces = [
+                piece
+                for piece in (
+                    rendered,
+                    self._foreground_collaboration.title() if choice.harness == "codex" else "",
+                )
+                if piece
+            ]
+            label_text = f" {SEPARATOR} ".join(pieces)
+            if self._harness_draft:
+                label_text = f"{label_text} (draft)" if label_text else "(draft)"
+            if not label_text:
+                return TextLine(())
+            return self._breathe_ultra(TextLine((Span(f"{label_text}  "),)))
         model = self._model_now()
         if gauge is None or model is None:
             # Nothing to animate the model and the gauge around: a machine with no model has no levels to switch
@@ -496,6 +605,14 @@ class BarsMixin(ShellState):
             if line.width <= room:
                 return line
             short = self._side("status", "left", spare=spared, short_context=True)
+        if short.width <= room:
+            return short
+        for count, _ in enumerate(_EXTRA_SPARED, 1):
+            spared = (*SPARED_FIRST, *_EXTRA_SPARED[:count])
+            candidate = self._side("status", "left", spare=spared, short_context=True)
+            if candidate.width <= room:
+                return candidate
+            short = candidate
         return short
 
     def _status_right(self) -> TextLine:
@@ -515,7 +632,13 @@ class BarsMixin(ShellState):
             and not (sidebar is not None and self.app.focused_widget() is sidebar)
         )
         if not footer_owns_shortcuts:
-            shortcut = shortcut_slot(self._status_shortcuts(), self.app.width, self.root.shortcut_index)
+            shortcut_width = self.app.width
+            # On narrow terminals (30..59 cols), reserve room for essential left status (state + ctx)
+            # so a long shortcut hint does not truncate the activity indicator or context share.
+            if 30 <= shortcut_width < 60:
+                min_left = self._side("status", "left", spare=SPARED_FIRST, short_context=True).width
+                shortcut_width = min(shortcut_width, max(15, shortcut_width - min_left - STATUS_GAP))
+            shortcut = shortcut_slot(self._status_shortcuts(), shortcut_width, self.root.shortcut_index)
         return self._side("status", "right", shortcut=shortcut)
 
     def _render_epoch(self) -> int | None:
@@ -580,6 +703,16 @@ class BarsMixin(ShellState):
         cache[key] = line
         return line
 
+    def _header_left_room(self) -> int | None:
+        """Return the column budget available to the header's left side during a render pass, if known."""
+        epoch = self._render_epoch()
+        if epoch is None:
+            return None
+        cached = self._header_right_width_cache
+        if cached is None or cached[0] != epoch:
+            return None
+        return max(0, self.app.width - cached[1] - STATUS_GAP)
+
     def _draw_side(
         self,
         region: UiRegion,
@@ -593,9 +726,10 @@ class BarsMixin(ShellState):
         segments = () if row is None else (row.left if side == "left" else row.right)
         if not segments:
             return TextLine(())
-        if region == "header" and self._render_epoch() is not None and _is_static_shell_rows(segments):
+        header_room = self._header_left_room() if region == "header" and side == "left" else None
+        if region == "header" and not spare and self._render_epoch() is not None and _is_static_shell_rows(segments):
             context = self._shell_context()
-            key = (self._bar_state_key(context), region, side, spare, shortcut, short_context)
+            key = (self._bar_state_key(context), region, side, spare, shortcut, short_context, header_room)
             cache = self._static_side_cache
             if cache is None:
                 cache = {}
@@ -603,10 +737,24 @@ class BarsMixin(ShellState):
             cached = cache.get((region, side))
             if cached is not None and cached[0] == key:
                 return cached[1]
-            line = self._paint_side(segments, context, spare=spare, shortcut=shortcut, short_context=short_context)
+            line = self._paint_side(
+                segments,
+                context,
+                spare=spare,
+                shortcut=shortcut,
+                short_context=short_context,
+                header_room=header_room,
+            )
             cache[(region, side)] = (key, line)
             return line
-        return self._paint_side(segments, None, spare=spare, shortcut=shortcut, short_context=short_context)
+        return self._paint_side(
+            segments,
+            None,
+            spare=spare,
+            shortcut=shortcut,
+            short_context=short_context,
+            header_room=header_room,
+        )
 
     def _paint_side(
         self,
@@ -616,6 +764,7 @@ class BarsMixin(ShellState):
         spare: tuple[str, ...],
         shortcut: str | None,
         short_context: bool,
+        header_room: int | None = None,
     ) -> TextLine:
         style = Style(foreground=self.app.theme.muted)
         hidden = (*self.agent.runtime.config.statusline_hidden, *spare)
@@ -631,7 +780,14 @@ class BarsMixin(ShellState):
             if isinstance(value, tuple):
                 value, overrides = value
             if isinstance(value, Row):
-                if short_context and isinstance(value, StatusRow):
+                if (
+                    header_room is not None
+                    and len(segments) == 1
+                    and type(getattr(segment.builder, "__self__", None)) is ShellRows
+                    and getattr(segment.builder, "__name__", "") == "render_header_left"
+                ):
+                    value = _fit_header_left_row(context, value, hidden, header_room)
+                elif short_context and isinstance(value, StatusRow):
                     value = value.text_without_context_count(hidden)
                 elif shortcut is None:
                     value = value.text(hidden)
