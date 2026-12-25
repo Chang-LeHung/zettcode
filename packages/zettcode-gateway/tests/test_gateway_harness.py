@@ -372,6 +372,82 @@ async def test_marking_read_while_the_journal_has_no_stamp_keeps_the_last_baseli
     assert (view["preview"], view["unread"]) == ("newer", 2), "the answers since last read, not the read ones"
 
 
+@pytest.mark.parametrize("answers", [2, 450])
+async def test_marking_a_working_harness_thread_read_keeps_the_baseline_the_thread_counted(tmp_path, answers):
+    gateway, backend = await make(tmp_path)
+    work = str(tmp_path / "work")
+    backend.add_daemon(DAEMON, work, name="codex", harness="codex", direct=True)
+    backend.set_status(DAEMON, "working")
+    backend.set_external_history(DAEMON, [said(f"line {number}", turn=number + 1) for number in range(answers)])
+    await gateway.refresh()
+
+    opened = await gateway.thread(DAEMON)
+    assert opened["unread_from"] is None and gateway._seen.get(DAEMON) == answers
+
+    await gateway.read(DAEMON)
+
+    view = gateway.threads()[0]
+    assert (view["unread"], view["preview"]) == (0, f"line {answers - 1}"), "what the thread counted stays read"
+
+
+async def test_marking_read_while_the_journal_is_gone_with_an_inbox_message_keeps_the_last_baseline(tmp_path):
+    gateway, backend = await make(tmp_path)
+    work = str(tmp_path / "work")
+    backend.add_daemon(DAEMON, work, name="codex", harness="codex", direct=True)
+    stamp = backend.external_stamp
+    events = [user("hi"), said("one"), said("two", turn=2)]
+    backend.set_external_history(DAEMON, events)
+    await gateway.refresh()
+    await gateway.read(DAEMON)
+    assert gateway._seen.get(DAEMON) == 2
+
+    backend.external_stamp = lambda *args: None  # type: ignore[method-assign]
+    await gateway.refresh()
+    backend.inbound(DAEMON, "codex", "from the inbox")
+    await gateway.refresh()
+    await gateway.read(DAEMON)
+    assert gateway._seen.get(DAEMON) == 2, "one message from the inbox does not lower the journal's baseline"
+
+    backend.external_stamp = stamp  # type: ignore[method-assign]
+    backend.set_external_history(DAEMON, events)
+    await gateway.refresh()
+
+    view = gateway.threads()[0]
+    assert (view["preview"], view["unread"]) == ("two", 0), "the old answers are still read"
+
+
+async def test_opening_and_marking_a_journal_after_a_failed_look_keeps_the_count_it_knows(tmp_path):
+    gateway, backend = await make(tmp_path)
+    work = str(tmp_path / "work")
+    backend.add_daemon(DAEMON, work, name="codex", harness="codex", direct=True)
+    readable = backend.external_history
+    events = [user("hi"), said("first", turn=1), said("second", turn=2)]
+    backend.set_external_history(DAEMON, events)
+    await gateway.refresh()
+    await gateway.read(DAEMON)
+    assert gateway._seen.get(DAEMON) == 2
+
+    events = [*events, said("third", turn=3)]
+    backend.set_external_history(DAEMON, events)
+
+    async def broken(*args: object, **kwargs: object) -> HistoryPage:
+        raise OSError("the journal is busy")
+
+    backend.external_history = broken  # type: ignore[method-assign]
+    await gateway.refresh()
+    assert gateway.threads()[0]["unread"] == 0, "a journal that cannot be read says nothing"
+
+    backend.external_history = readable  # type: ignore[method-assign]
+    opened = await gateway.thread(DAEMON)
+    assert opened["items"][-1] == {"kind": "in", "text": "third"}
+    assert opened["unread_from"] == len(opened["items"]) - 1, "the answer added since last read is still unread"
+
+    await gateway.read(DAEMON)
+
+    view = gateway.threads()[0]
+    assert (view["preview"], view["unread"]) == ("third", 0), "marking read takes the whole journal's count"
+
+
 async def test_a_journal_whose_read_failed_is_read_again_when_it_can_be(tmp_path):
     gateway, backend = await make(tmp_path)
     work = str(tmp_path / "work")
