@@ -2429,13 +2429,17 @@ def discover_workspace_sessions(
 
 
 def is_native_session_locked(workspace: Path, session_id: str, *, store: Path = DEFAULT_STORE) -> bool:
-    """Return whether another ZettCode process holds the OS session lock for ``session_id``."""
+    """Return whether another ZettCode process holds the OS session lock for ``session_id``.
+
+    An id the store refuses names no session that could hold a lock, so the answer is ``False``, as it is for a
+    missing folder.
+    """
     from zettcode.engine.storage import LOCK_FILE, SessionStore
     from zettcode.filelock import is_held
 
     try:
         session_dir = SessionStore(store, normalize_workspace(workspace)).session_dir(session_id)
-    except OSError:
+    except (OSError, ValueError):
         return False
     return is_held(session_dir / LOCK_FILE)
 
