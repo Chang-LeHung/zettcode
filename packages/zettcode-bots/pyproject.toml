@@ -21,7 +21,7 @@ dependencies = [
   "zettcode-engine>=0.7.0,<0.8",
   "zettcode-tui>=0.7.0,<0.8",
   "zettcode-sdk>=0.7.0,<0.8",
-  "zett-agent>=0.3.7,<0.4",
+  "zett-agent>=0.3.8,<0.4",
 ]
 
 # Agent-side part: registers built-in BotRole presets, mode-gated orchestration prompt & worktree task tools,

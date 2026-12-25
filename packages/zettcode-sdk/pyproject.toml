@@ -39,7 +39,7 @@ dependencies = [
   "zettcode-truncation>=0.7.0,<0.8",
   "zettcode-guidance>=0.7.0,<0.8",
   "zettcode-one-system>=0.7.0,<0.8",
-  "zett-agent>=0.3.7,<0.4",
+  "zett-agent>=0.3.8,<0.4",
   "httpx>=0.27,<1",
 ]
 

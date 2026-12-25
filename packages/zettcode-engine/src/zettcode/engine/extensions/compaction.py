@@ -199,7 +199,10 @@ class OnDemandCompaction(CompactionExtension):
     still follows the model's window. ``on_compact`` is only reached by
     ``Agent.compact`` — the call ``/compact`` makes — and a reader who asks wants
     the context small, not merely smaller, so that pass keeps one turn verbatim
-    and summarizes everything before it.
+    and summarizes everything before it. When the whole context is a single
+    oversized turn with local tool exchanges there is no earlier turn to
+    summarize, and zett-agent 0.3.8 splits that turn at a safe boundary instead,
+    keeping its newest messages with each tool result beside its call.
     """
 
     def __init__(self, *args: Any, self_compact: Callable[[str], bool] | None = None, **kwargs: Any) -> None:
@@ -217,24 +220,24 @@ class OnDemandCompaction(CompactionExtension):
         async def compact_context() -> str:
             """Self-compaction: compact your own context by replacing your earlier conversation with a summary you keep
             working from. The user enabled it so that you, not only the size limit, decide when the context is worth
-            shrinking. It runs before your next model call and always keeps the current user turn, with its tool calls
-            and results, exactly as it is; nothing happens if there are no older turns or the summary would not be
-            smaller.
+            shrinking. It runs before your next model call and keeps the current user turn, with its tool calls and
+            results, exactly as it is; if the whole context is one long turn with tool calls, it keeps the newest
+            messages instead, with each result beside its call. Nothing happens if the summary would not be smaller.
 
             Returns:
-                A sentence saying whether compaction was requested for the next model call; the current turn is kept
-                intact.
+                A sentence saying whether compaction was requested for the next model call; the newest messages are
+                kept.
 
             Guidelines:
                 - Call it when earlier work is settled and its detail no longer needs to stay in context, for
                   example after a finished subtask, or before a long unrelated one.
-                - Do not call it repeatedly: one request is enough, and the current turn cannot be compacted.
+                - Do not call it repeatedly: one request is enough, and the newest messages always stay.
                 - Do not call it to finish a turn. Continue the task after requesting it; this is not an answer.
             """
             if not self.self_compact(context.session_id or ""):
                 return "Self-compaction is disabled for this session."
             self._requested.add(context)
-            return "Compaction requested for the next model call; the current turn will be kept intact."
+            return "Compaction requested for the next model call; the newest messages will be kept."
 
         context.register_tool(compact_context)
 
