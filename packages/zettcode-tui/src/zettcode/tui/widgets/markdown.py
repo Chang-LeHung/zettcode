@@ -7,6 +7,7 @@ the number of blocks instead of re-parsing the whole document every frame.
 
 from __future__ import annotations
 
+import math
 import re
 from collections.abc import Sequence
 from dataclasses import replace
@@ -16,8 +17,8 @@ from zettcode.tui import ELLIPSIS, RULE, SEPARATOR
 
 from ..core.theme import DARK, Theme
 from ..layout.scroll import LineSource, ScrollView
-from ..render import Canvas, Span, Style, TextLine, highlight, layout_rich_lines, wrap_spans
-from ..render.text import display_width, wrap_styled_words
+from ..render import Canvas, Span, Style, TextLine, highlight, layout_rich_lines, truncate_spans
+from ..render.text import display_width, expand_tabs, wrap_styled_words
 from ._math import render_formula
 
 FENCE = "```"
@@ -172,7 +173,7 @@ def render_markdown(text: str, width: int, theme: Theme = DARK) -> list[TextLine
             index += 1
             continue
         if in_code:
-            logical.append(TextLine(tuple(code_spans(line, language, theme))))
+            logical.append(TextLine(tuple(code_spans(line, language, theme)), metadata=2))
             index += 1
             continue
         compact = _COMPACT_MATH.fullmatch(stripped) if stripped.startswith(_MATH_FENCE) else None
@@ -233,7 +234,7 @@ def render_markdown(text: str, width: int, theme: Theme = DARK) -> list[TextLine
 def code_spans(line: str, language: str, theme: Theme) -> list[Span]:
     """Highlight one line of a fenced code block, with no background fill."""
     indent = Span("  ", Style(foreground=theme.code.text))
-    return [indent, *highlight(line, language, theme.code)]
+    return [indent, *highlight(expand_tabs(line, tab_size=4), language, theme.code)]
 
 
 def rule_spans(width: int, theme: Theme) -> tuple[Span, ...]:
@@ -461,15 +462,244 @@ def table_alignments(value: str) -> list[str] | None:
     alignments: list[str] = []
     for cell in cells:
         marker = cell.replace(" ", "")
-        if re.fullmatch(r":-{3,}:", marker):
+        if re.fullmatch(r":-+:", marker):
             alignments.append("center")
-        elif re.fullmatch(r"-{3,}:", marker):
+        elif re.fullmatch(r"-+:", marker):
             alignments.append("right")
-        elif re.fullmatch(r":?-{3,}", marker):
+        elif re.fullmatch(r":?-+", marker):
             alignments.append("left")
         else:
             return None
     return alignments
+
+
+def _natural_table_widths(header: list[str], rows: list[list[str]]) -> list[int]:
+    """Return each column's uncapped visible width across header and body cells."""
+    widths: list[int] = []
+    for index, cell in enumerate(header):
+        values = [cell, *(row[index] for row in rows if index < len(row))]
+        widths.append(max(display_width(plain_inline(value)) for value in values))
+    return widths
+
+
+def _column_floors(natural: Sequence[int], fixed: Sequence[int | None], *, base_min: int) -> list[int]:
+    """Return the minimum width each column should hold before wrapping becomes unreadable."""
+    floors: list[int] = []
+    for width, pinned in zip(natural, fixed, strict=True):
+        if pinned is not None:
+            floors.append(max(1, min(base_min, pinned)))
+        elif width <= 0:
+            floors.append(1)
+        else:
+            floors.append(min(base_min, width))
+    return floors
+
+
+def _distribute_column_widths(
+    targets: Sequence[int],
+    floors: Sequence[int],
+    budget: int,
+    *,
+    locked: Sequence[bool],
+) -> list[int]:
+    """Allocate ``budget`` cells across columns, protecting short columns and scaling wide ones smoothly."""
+    count = len(targets)
+    if count == 0:
+        return []
+    if sum(targets) <= budget:
+        return list(targets)
+
+    widths = [0] * count
+    is_locked = list(locked)
+    remaining = budget
+    for index in range(count):
+        if is_locked[index]:
+            widths[index] = targets[index]
+            remaining -= widths[index]
+
+    # If locked columns leave less than the unlocked floors, release fixed locks so everything can shrink fairly.
+    unlocked_floor = sum(floors[i] for i in range(count) if not is_locked[i])
+    if remaining < unlocked_floor:
+        is_locked = [False] * count
+        widths = [0] * count
+        remaining = budget
+
+    # Water-fill: columns whose full natural width already fits inside the current fair share stay single-line.
+    while True:
+        unlocked = [i for i in range(count) if not is_locked[i]]
+        if not unlocked:
+            return widths
+        share = remaining / len(unlocked)
+        newly_locked = [i for i in unlocked if targets[i] <= share]
+        if not newly_locked:
+            break
+        for i in newly_locked:
+            widths[i] = targets[i]
+            is_locked[i] = True
+            remaining -= targets[i]
+
+    unlocked = [i for i in range(count) if not is_locked[i]]
+    if not unlocked:
+        return widths
+
+    # Assign floors to the remaining wide columns, or shrink uniformly if even floors exceed remaining budget.
+    floor_sum = sum(floors[i] for i in unlocked)
+    if remaining <= floor_sum:
+        base = max(1, remaining // len(unlocked))
+        extra = max(0, remaining - base * len(unlocked))
+        for i in unlocked:
+            widths[i] = min(remaining, base)
+        # Distribute any leftover cells to the columns with the largest demand.
+        for i in sorted(unlocked, key=lambda idx: targets[idx], reverse=True):
+            if extra <= 0:
+                break
+            widths[i] += 1
+            extra -= 1
+        # Clamp total strictly to budget on ultra-narrow viewports (e.g. width < columns).
+        while sum(widths) > budget:
+            largest = max(range(count), key=widths.__getitem__)
+            if widths[largest] <= 1:
+                break
+            widths[largest] -= 1
+        return widths
+
+    for i in unlocked:
+        widths[i] = floors[i]
+    surplus = remaining - floor_sum
+
+    # Share remaining surplus proportionally to sqrt(excess demand) so wide prose columns get more room
+    # without crushing medium columns, minimizing wrapped row height across the table.
+    while surplus > 0:
+        hungry = [i for i in unlocked if widths[i] < targets[i]]
+        if not hungry:
+            break
+        weights = [math.sqrt(targets[i] - widths[i]) for i in hungry]
+        total_weight = sum(weights)
+        if total_weight <= 0:
+            break
+        raw = [surplus * weight / total_weight for weight in weights]
+        added = 0
+        remainders: list[tuple[float, int]] = []
+        for idx, amount in zip(hungry, raw, strict=True):
+            whole = min(targets[idx] - widths[idx], int(amount))
+            widths[idx] += whole
+            added += whole
+            if widths[idx] < targets[idx]:
+                remainders.append((amount - int(amount), idx))
+        surplus -= added
+        if surplus <= 0:
+            break
+        if remainders:
+            remainders.sort(key=lambda pair: (pair[0], targets[pair[1]] - widths[pair[1]]), reverse=True)
+            progressed = False
+            for _, idx in remainders:
+                if surplus <= 0:
+                    break
+                if widths[idx] < targets[idx]:
+                    widths[idx] += 1
+                    surplus -= 1
+                    progressed = True
+            if not progressed:
+                break
+        else:
+            break
+
+    return widths
+
+
+def _table_layout(
+    header: list[str],
+    alignments: list[str],
+    rows: list[list[str]],
+    width: int,
+    fixed: list[int | None] | None,
+) -> tuple[list[str], list[str], list[list[str]], list[int], int]:
+    """Compute column slice, widths, and inter-column gap for ``width`` cells."""
+    width = max(1, width)
+    columns = len(header)
+    pinned = list((fixed or [])[:columns]) + [None] * max(0, columns - len(fixed or []))
+    natural = _natural_table_widths(header, rows)
+    desired = [
+        max(TABLE_MIN_COLUMN, pin) if pin is not None else max(TABLE_MIN_COLUMN, nat)
+        for nat, pin in zip(natural, pinned, strict=True)
+    ]
+
+    # Generous path: every column fits at its full uncapped natural width with standard spacing.
+    if columns == 1 or sum(desired) + TABLE_GAP * (columns - 1) <= width:
+        gap = TABLE_GAP if columns > 1 else 0
+        if columns == 1 and desired[0] > width:
+            return header, alignments, rows, [width], gap
+        return header, alignments, rows, desired, gap
+
+    # Tight path: compact gaps and reclaim wasted padding on tiny columns before dropping any column.
+    floors_4 = _column_floors(natural, pinned, base_min=TABLE_MIN_COLUMN)
+    floors_3 = _column_floors(natural, pinned, base_min=3)
+    tight_targets = [
+        max(TABLE_MIN_COLUMN, pin) if pin is not None else max(floor, nat)
+        for nat, pin, floor in zip(natural, pinned, floors_4, strict=True)
+    ]
+
+    if sum(tight_targets) + 2 * (columns - 1) <= width:
+        return header, alignments, rows, tight_targets, 2
+
+    if sum(floors_4) + 2 * (columns - 1) <= width and (width - 2 * (columns - 1)) >= columns * 8:
+        gap = 2
+        floors = floors_4
+        targets = tight_targets
+        locked = [pin is not None for pin in pinned]
+        budget = max(1, width - gap * (columns - 1))
+        widths = _distribute_column_widths(targets, floors, budget, locked=locked)
+        return header, alignments, rows, widths, gap
+
+    header_widths = [display_width(plain_inline(cell)) for cell in header]
+    compact_headers = all(hw <= TABLE_MIN_COLUMN for hw in header_widths)
+
+    if sum(floors_4) + (columns - 1) <= width and (width - (columns - 1) >= columns * 5 or compact_headers):
+        gap = 1
+        floors = floors_4
+        targets = tight_targets
+        locked = [pin is not None for pin in pinned]
+        budget = max(1, width - gap * (columns - 1))
+        widths = _distribute_column_widths(targets, floors, budget, locked=locked)
+        return header, alignments, rows, widths, gap
+
+    if compact_headers and sum(floors_3) + (columns - 1) <= width:
+        gap = 1
+        floors = floors_3
+        targets = [
+            max(TABLE_MIN_COLUMN, pin) if pin is not None else max(floor, nat)
+            for nat, pin, floor in zip(natural, pinned, floors_3, strict=True)
+        ]
+        locked = [pin is not None for pin in pinned]
+        budget = max(1, width - gap * (columns - 1))
+        widths = _distribute_column_widths(targets, floors, budget, locked=locked)
+        return header, alignments, rows, widths, gap
+
+    # Even with gap=1 not all columns fit readably: keep as many real columns as fit plus a 1-cell ellipsis column.
+    gap = 1
+    keep = columns - 1
+    while keep > 1 and (sum(floors_4[:keep]) + 1 + keep > width or width - 1 - keep < keep * 6):
+        keep -= 1
+    if keep == 1 and floors_4[0] + 2 > width:
+        keep = 0
+    if keep == 0:
+        return header[:1], alignments[:1], [row[:1] for row in rows], [width], 0
+
+    kept_header = [*header[:keep], ELLIPSIS]
+    kept_alignments = [*alignments[:keep], "left"]
+    kept_rows = [[*row[:keep], ELLIPSIS] for row in rows]
+    kept_floors = [*floors_4[:keep], 1]
+    kept_targets = [
+        *(
+            max(TABLE_MIN_COLUMN, pin) if pin is not None else max(floor, nat)
+            for nat, pin, floor in zip(natural[:keep], pinned[:keep], floors_4[:keep], strict=True)
+        ),
+        1,
+    ]
+    kept_locked = [*(pin is not None for pin in pinned[:keep]), True]
+    budget = max(1, width - gap * keep)
+    widths = _distribute_column_widths(kept_targets, kept_floors, budget, locked=kept_locked)
+    return kept_header, kept_alignments, kept_rows, widths, gap
 
 
 def render_table(
@@ -490,46 +720,28 @@ def render_table(
         width: Total width the table may occupy, in cells.
         theme: Palette used for the cells and the rule.
         fixed: Per-column pinned widths; ``None`` leaves a column at its natural
-            width. Columns are dropped from the right when they cannot fit.
+            width. Columns are compacted and wrapped before any are dropped.
     """
+    header, alignments, rows, widths, gap = _table_layout(header, alignments, rows, width, fixed)
     columns = len(header)
-    while columns > 1 and columns * (TABLE_MIN_COLUMN + TABLE_GAP) - TABLE_GAP > width:
-        columns -= 1
-    dropped = len(header) - columns
-    header = header[:columns]
-    alignments = alignments[:columns]
-    rows = [row[:columns] for row in rows]
-    if dropped:
-        header[-1] = ELLIPSIS
-        rows = [row[:-1] + [ELLIPSIS] for row in rows]
-
-    widths = table_widths(header, rows)
-    for index, value in enumerate((fixed or [])[:columns]):
-        if value is not None:
-            widths[index] = max(TABLE_MIN_COLUMN, value)
-    budget = max(columns * TABLE_MIN_COLUMN, width - TABLE_GAP * (columns - 1))
-    while sum(widths) > budget:
-        largest = max(range(columns), key=widths.__getitem__)
-        if widths[largest] <= TABLE_MIN_COLUMN:
-            break
-        widths[largest] -= 1
 
     lines = table_row(
-        [wrap_spans(inline_markdown(cell, theme=theme), widths[index]) for index, cell in enumerate(header)],
+        [wrap_styled_words(inline_markdown(cell, theme=theme), widths[index]) for index, cell in enumerate(header)],
         widths,
         alignments,
         theme,
         header=True,
+        gap=gap,
     )
-    lines.append(table_rule(widths, theme))
+    lines.append(table_rule(widths, theme, gap=gap))
     for row in rows:
-        cells = [wrap_spans(inline_markdown(row[index], theme=theme), widths[index]) for index in range(columns)]
-        lines.extend(table_row(cells, widths, alignments, theme))
-        lines.append(table_rule(widths, theme))
+        cells = [wrap_styled_words(inline_markdown(row[index], theme=theme), widths[index]) for index in range(columns)]
+        lines.extend(table_row(cells, widths, alignments, theme, gap=gap))
+        lines.append(table_rule(widths, theme, gap=gap))
     return lines
 
 
-def table_rule(widths: Sequence[int], theme: Theme) -> TextLine:
+def table_rule(widths: Sequence[int], theme: Theme, *, gap: int = TABLE_GAP) -> TextLine:
     """Return the line under a table's header or one of its rows.
 
     A table rule is structure, not a page divider: it is drawn per column, one
@@ -537,18 +749,13 @@ def table_rule(widths: Sequence[int], theme: Theme) -> TextLine:
     only separates sections. Every row is closed by one, so wrapped cells never
     look like they belong to the row above.
     """
-    segments = (" " * TABLE_GAP).join(RULE * width for width in widths)
+    segments = (" " * gap).join(RULE * width for width in widths)
     return TextLine((Span(segments, Style(foreground=theme.subtle)),))
 
 
 def table_widths(header: list[str], rows: list[list[str]]) -> list[int]:
-    """Return a natural width per column, capped but far more generous than before."""
-    widths: list[int] = []
-    for index, cell in enumerate(header):
-        values = [cell, *(row[index] for row in rows if index < len(row))]
-        natural = max(display_width(plain_inline(value)) for value in values)
-        widths.append(max(TABLE_MIN_COLUMN, min(TABLE_MAX_COLUMN, natural)))
-    return widths
+    """Return a natural width per column, floored at ``TABLE_MIN_COLUMN``."""
+    return [max(TABLE_MIN_COLUMN, natural) for natural in _natural_table_widths(header, rows)]
 
 
 def table_row(
@@ -558,6 +765,7 @@ def table_row(
     theme: Theme,
     *,
     header: bool = False,
+    gap: int = TABLE_GAP,
 ) -> list[TextLine]:
     """Lay wrapped cells into one or more lines, padding each column to its width.
 
@@ -567,6 +775,7 @@ def table_row(
         alignments: One alignment name per column.
         theme: Palette used for the padding spans.
         header: Draw the row bold.
+        gap: Columns kept empty between adjacent columns.
     """
     base = Style(foreground=theme.text, bold=header)
     height = max((len(cell) for cell in cells), default=1)
@@ -575,9 +784,12 @@ def table_row(
         spans: list[Span] = []
         for column, width in enumerate(widths):
             if column:
-                spans.append(Span(" " * TABLE_GAP, base))
+                spans.append(Span(" " * gap, base))
             part = cells[column][index] if index < len(cells[column]) else ()
             used = sum(display_width(span.text) for span in part)
+            if used > width:
+                part = truncate_spans(part, width)
+                used = sum(display_width(span.text) for span in part)
             remaining = max(0, width - used)
             alignment = alignments[column]
             left = remaining if alignment == "right" else remaining // 2 if alignment == "center" else 0
