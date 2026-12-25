@@ -244,9 +244,20 @@ class FakeSessions:
             SessionInfo("session-1", "A conversation", WHEN, WHEN),
             SessionInfo("session-2", "Another one", WHEN, WHEN),
         ]
+        #: Sessions another process has open, as the lock probe reports them.
+        self.locked_elsewhere: set[str] = set()
+        #: The ids probed with ``open_elsewhere`` and opened with ``open``, in order.
+        self.elsewhere_checks: list[str] = []
+        self.open_calls: list[str] = []
 
     async def list(self, *, limit: int = 20) -> list[SessionInfo]:
         return self.stored[:limit]
+
+    def open_elsewhere(self, session_id: str, *, workspace: object = None) -> bool:
+        """Return whether another process holds ``session_id``'s lock, recording the probe."""
+        del workspace
+        self.elsewhere_checks.append(session_id)
+        return session_id in self.locked_elsewhere
 
     def new(self, *, mode: str = "general", bot_id: str | None = None) -> FakeSession:
         self.client.session = FakeSession("session-new", None, mode=mode, bot_id=bot_id)
@@ -254,6 +265,7 @@ class FakeSessions:
         return self.client.session
 
     async def open(self, session_id: str) -> FakeSession:
+        self.open_calls.append(session_id)
         found = next((item for item in self.stored if item.id == session_id), None)
         if found is None:
             raise SessionNotFoundError(f"No session {session_id!r} in this workspace")

@@ -111,6 +111,7 @@ from .schemas import (
     SessionOpen,
     SessionOut,
     SessionsOut,
+    SessionStateOut,
     SessionStatsListOut,
     SessionStatsOut,
     SettingsOut,
@@ -580,6 +581,15 @@ def create_app(
                     runner._reconcile_session_settings(session_id, slot.client)
                     runner._apply_session_settings(slot, session_id)
             return current_session_out(slot.client.session)
+
+    @protected.get("/sessions/{session_id}/state", response_model=SessionStateOut, tags=["sessions"])
+    async def session_state(session_id: str, runner: RunnerDep) -> SessionStateOut:
+        """Return whether this server has ``session_id`` open, and its live state when it does.
+
+        A stored session this process holds no slot for is only probed for its lock: nothing is opened or parsed, so a
+        front end can check whether another process has the session before loading it.
+        """
+        return await runner.session_state(session_id)
 
     @protected.post("/sessions/{session_id}/open", response_model=CurrentSessionOut, tags=["sessions"])
     async def open_session(session_id: str, runner: RunnerDep, body: SessionOpen | None = None) -> CurrentSessionOut:

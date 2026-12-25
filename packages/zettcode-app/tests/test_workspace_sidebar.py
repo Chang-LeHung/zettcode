@@ -9,6 +9,7 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+import pytest
 from test_zettcode_app import build_app
 
 from zettcode.app.agent.session_driver import (
@@ -2335,6 +2336,390 @@ async def test_secondary_compact_shows_compaction_row_queues_when_busy_and_lock_
     await asyncio.sleep(0.05)
     assert any(method == "POST" and path == "/sessions/current/compact?session_id=s-cmp" for method, path, _ in calls)
 
+    await app._stop_workbench()
+
+
+async def test_sync_secondary_lock_state_probe_closed_keeps_snapshot_metadata_and_checks_local_lock(
+    tmp_path: Path, monkeypatch
+):
+    """An open=False probe updates only the lock (via the local lock file) and keeps loaded snapshot metadata."""
+    from zettcode.engine.storage import LOCK_FILE
+    from zettcode.engine.storage.store import SessionStore
+    from zettcode.filelock import SingletonLock
+    from zettcode.sdk.types import Usage
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    ws = (tmp_path / "ws-state").resolve()
+    ws.mkdir()
+    store = tmp_path / "store"
+    lock = SingletonLock(SessionStore(store, ws).session_dir("s-closed") / LOCK_FILE)
+
+    class _ClosedWorker:
+        usable = True
+
+        def __init__(self) -> None:
+            self.state_calls: list[str] = []
+
+        async def session_state(self, session_id: str) -> dict[str, object]:
+            self.state_calls.append(session_id)
+            return {"id": session_id, "open": False, "locked": lock.held}
+
+        async def current_session(self, session_id: str | None = None) -> dict[str, object]:
+            raise AssertionError("a closed state probe must not fall back to current_session")
+
+    worker = _ClosedWorker()
+
+    class _Pool:
+        def get(self, workspace: Path):
+            return worker
+
+        async def close_all(self) -> None:
+            return None
+
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.agent.runtime.config.store = store
+    app._worker_pool = _Pool()  # type: ignore[assignment]
+    app.app.resize(120, 30)
+    app.app.mount()
+    wb = app._ensure_workbench()
+    sec = TuiSessionState(
+        key="native:s-closed",
+        workspace=ws,
+        runtime_kind="native",
+        session_id="s-closed",
+        title="Closed Probe",
+        status="idle",
+        mode="bot",
+        bot_id="bot-snapshot",
+        usage=Usage(input_tokens=11, output_tokens=3, requests=2),
+    )
+    wb.add_session(sec)
+
+    assert lock.acquire() is True
+    try:
+        await app._sync_secondary_lock(sec)
+        assert sec.locked is True
+    finally:
+        lock.release()
+    assert sec.mode == "bot" and sec.bot_id == "bot-snapshot"
+    assert sec.usage.input_tokens == 11 and sec.usage.output_tokens == 3 and sec.usage.requests == 2
+
+    await app._sync_secondary_lock(sec)
+    assert sec.locked is False
+    assert sec.mode == "bot" and sec.bot_id == "bot-snapshot"
+    assert sec.usage.input_tokens == 11 and sec.usage.output_tokens == 3 and sec.usage.requests == 2
+    assert worker.state_calls == ["s-closed", "s-closed"]
+    await app._stop_workbench()
+
+
+async def test_sync_secondary_lock_state_probe_open_applies_live_metadata_and_usage(tmp_path: Path, monkeypatch):
+    from zettcode.sdk.types import Usage
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    ws = (tmp_path / "ws-live").resolve()
+    ws.mkdir()
+
+    class _LiveWorker:
+        usable = True
+
+        def __init__(self) -> None:
+            self.state_calls: list[str] = []
+
+        async def session_state(self, session_id: str) -> dict[str, object]:
+            self.state_calls.append(session_id)
+            return {
+                "id": session_id,
+                "open": True,
+                "locked": True,
+                "mode": "bot",
+                "bot_id": "bot-live",
+                "usage": {"input_tokens": 42, "output_tokens": 5, "requests": 2},
+            }
+
+        async def current_session(self, session_id: str | None = None) -> dict[str, object]:
+            raise AssertionError("current_session must not be used when the state probe answers")
+
+    worker = _LiveWorker()
+
+    class _Pool:
+        def get(self, workspace: Path):
+            return worker
+
+        async def close_all(self) -> None:
+            return None
+
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app._worker_pool = _Pool()  # type: ignore[assignment]
+    app.app.resize(120, 30)
+    app.app.mount()
+    wb = app._ensure_workbench()
+    sec = TuiSessionState(
+        key="native:s-live",
+        workspace=ws,
+        runtime_kind="native",
+        session_id="s-live",
+        title="Live Probe",
+        status="idle",
+        mode="general",
+        usage=Usage(input_tokens=1),
+    )
+    wb.add_session(sec)
+    app._switch_active_view(sec)
+
+    await app._sync_secondary_lock(sec)
+
+    assert sec.locked is True
+    assert sec.mode == "bot" and sec.bot_id == "bot-live"
+    assert sec.usage.input_tokens == 42 and sec.usage.output_tokens == 5 and sec.usage.requests == 2
+    assert app._workbench is not None and app._workbench.active_session_key == sec.key
+    assert app._usage.input_tokens == 42 and app._usage.output_tokens == 5 and app._usage.requests == 2
+    assert worker.state_calls == ["s-live"]
+    await app._stop_workbench()
+
+
+async def test_sync_secondary_lock_ignores_usage_from_another_session_id(tmp_path: Path, monkeypatch):
+    from zettcode.sdk.types import Usage
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    ws = (tmp_path / "ws-mismatch").resolve()
+    ws.mkdir()
+
+    class _OtherWorker:
+        usable = True
+
+        async def session_state(self, session_id: str) -> dict[str, object]:
+            return {
+                "id": "someone-else",
+                "open": True,
+                "locked": False,
+                "mode": "bot",
+                "bot_id": "bot-other",
+                "usage": {"input_tokens": 99, "output_tokens": 9, "requests": 9},
+            }
+
+    worker = _OtherWorker()
+
+    class _Pool:
+        def get(self, workspace: Path):
+            return worker
+
+        async def close_all(self) -> None:
+            return None
+
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app._worker_pool = _Pool()  # type: ignore[assignment]
+    app.app.resize(120, 30)
+    app.app.mount()
+    wb = app._ensure_workbench()
+    sec = TuiSessionState(
+        key="native:s-mismatch",
+        workspace=ws,
+        runtime_kind="native",
+        session_id="s-mismatch",
+        title="Mismatch Probe",
+        status="idle",
+        usage=Usage(input_tokens=7, output_tokens=1, requests=1),
+    )
+    wb.add_session(sec)
+    app._switch_active_view(sec)
+    before_usage = app._usage
+
+    await app._sync_secondary_lock(sec)
+
+    assert sec.locked is False
+    assert sec.mode == "bot" and sec.bot_id == "bot-other"
+    assert sec.usage.input_tokens == 7 and sec.usage.output_tokens == 1 and sec.usage.requests == 1
+    assert app._usage is before_usage
+    await app._stop_workbench()
+
+
+@pytest.mark.parametrize("probe", ["missing", "error", "empty"])
+async def test_sync_secondary_lock_falls_back_to_current_session(tmp_path: Path, monkeypatch, probe: str):
+    """Older workers without a usable state probe fall back to current_session and keep applying metadata."""
+    from zettcode.sdk.types import Usage
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    ws = (tmp_path / "ws-legacy").resolve()
+    ws.mkdir()
+
+    class _LegacyWorker:
+        usable = True
+
+        def __init__(self) -> None:
+            self.current_calls: list[str | None] = []
+
+        async def current_session(self, session_id: str | None = None) -> dict[str, object]:
+            self.current_calls.append(session_id)
+            return {
+                "id": session_id,
+                "locked": False,
+                "mode": "bot",
+                "bot_id": "bot-legacy",
+                "usage": {"input_tokens": 21, "output_tokens": 4, "requests": 1},
+            }
+
+    class _Missing(_LegacyWorker):
+        pass
+
+    class _Raising(_LegacyWorker):
+        async def session_state(self, session_id: str) -> dict[str, object]:
+            raise RuntimeError("404 No route")
+
+    class _Empty(_LegacyWorker):
+        async def session_state(self, session_id: str) -> dict[str, object]:
+            return {}
+
+    worker = {"missing": _Missing, "error": _Raising, "empty": _Empty}[probe]()
+
+    class _Pool:
+        def get(self, workspace: Path):
+            return worker
+
+        async def close_all(self) -> None:
+            return None
+
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app._worker_pool = _Pool()  # type: ignore[assignment]
+    app.app.resize(120, 30)
+    app.app.mount()
+    wb = app._ensure_workbench()
+    sec = TuiSessionState(
+        key="native:s-legacy",
+        workspace=ws,
+        runtime_kind="native",
+        session_id="s-legacy",
+        title="Legacy Probe",
+        status="idle",
+        usage=Usage(input_tokens=1),
+    )
+    wb.add_session(sec)
+
+    await app._sync_secondary_lock(sec)
+
+    assert worker.current_calls == ["s-legacy"]
+    assert sec.locked is False
+    assert sec.mode == "bot" and sec.bot_id == "bot-legacy"
+    assert sec.usage.input_tokens == 21 and sec.usage.output_tokens == 4 and sec.usage.requests == 1
+    await app._stop_workbench()
+
+
+async def test_sync_secondary_lock_falls_back_to_raw_request_without_current_session(tmp_path: Path, monkeypatch):
+    from zettcode.app.agent.worker_pool import StdioReply
+    from zettcode.sdk.types import Usage
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    ws = (tmp_path / "ws-raw").resolve()
+    ws.mkdir()
+
+    class _RequestOnlyWorker:
+        usable = True
+
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, str, object]] = []
+
+        async def request(self, method: str, path: str, body: object = None, *, timeout: float | None = 60.0):
+            self.calls.append((method, path, body))
+            return StdioReply(
+                status=200,
+                body={
+                    "id": "s-raw",
+                    "locked": False,
+                    "mode": "bot",
+                    "bot_id": "bot-raw",
+                    "usage": {"input_tokens": 33, "output_tokens": 2, "requests": 1},
+                },
+            )
+
+    worker = _RequestOnlyWorker()
+
+    class _Pool:
+        def get(self, workspace: Path):
+            return worker
+
+        async def close_all(self) -> None:
+            return None
+
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app._worker_pool = _Pool()  # type: ignore[assignment]
+    app.app.resize(120, 30)
+    app.app.mount()
+    wb = app._ensure_workbench()
+    sec = TuiSessionState(
+        key="native:s-raw",
+        workspace=ws,
+        runtime_kind="native",
+        session_id="s-raw",
+        title="Raw Probe",
+        status="idle",
+        usage=Usage(input_tokens=1),
+    )
+    wb.add_session(sec)
+
+    await app._sync_secondary_lock(sec)
+
+    assert worker.calls == [("GET", "/sessions/current?session_id=s-raw", None)]
+    assert sec.locked is False
+    assert sec.mode == "bot" and sec.bot_id == "bot-raw"
+    assert sec.usage.input_tokens == 33 and sec.usage.output_tokens == 2 and sec.usage.requests == 1
+    await app._stop_workbench()
+
+
+async def test_secondary_model_matching_primary_reuses_it_without_building_the_model_list(tmp_path: Path, monkeypatch):
+    from zettcode.sdk.client import Client
+
+    monkeypatch.setattr("zettcode.app.agent.workbench.discover_disk_sessions", lambda **_: [])
+    app = build_app()
+    app._workspaces_file = tmp_path / "workspaces.json"
+    app.app.resize(120, 30)
+    app.app.mount()
+    primary = app.model
+    assert primary is not None
+    built = 0
+    original = Client.models
+
+    def counting(self):
+        nonlocal built
+        built += 1
+        return original.fget(self)
+
+    monkeypatch.setattr(Client, "models", property(counting))
+    ws = tmp_path.resolve()
+
+    def secondary(model: str | None) -> TuiSessionState:
+        return TuiSessionState(
+            key=f"native:{model or 'default'}",
+            workspace=ws,
+            runtime_kind="native",
+            session_id="s-model",
+            model=model,
+        )
+
+    matched = app._session_model_info(secondary(primary.name))
+    assert matched is not None and matched.name == primary.name
+    assert built == 0, "matching the primary model must not build Client.models"
+
+    other = app._session_model_info(secondary("GPT-4o"))
+    assert other is not None and other.name == "GPT-4o" and other.active is False
+    assert built == 1
+
+    fallback = app._session_model_info(secondary(None))
+    assert fallback is not None and fallback.name == primary.name
+    assert built == 1
+
+    external = TuiSessionState(
+        key="ext:codex:e-model",
+        workspace=ws,
+        runtime_kind="external",
+        harness_id="codex",
+        model=primary.name,
+    )
+    assert app._session_model_info(external) is None
+    assert built == 1
     await app._stop_workbench()
 
 

@@ -2533,26 +2533,44 @@ class WorkbenchMixin(ShellState):
         was_locked = session.locked
         worker = self._worker_pool.get(session.workspace) if self._worker_pool is not None else None
         if worker is not None and getattr(worker, "usable", True):
-            current_fn = getattr(worker, "current_session", None)
-            if callable(current_fn):
-                info = await current_fn(session.session_id)
-            else:
-                query = urlencode({"session_id": session.session_id})
-                reply = await worker.request("GET", f"/sessions/current?{query}")
-                info = reply.body if isinstance(reply.body, dict) else {}
+            info: dict[str, Any] | None = None
+            state_fn = getattr(worker, "session_state", None)
+            if callable(state_fn):
+                try:
+                    probed = await state_fn(session.session_id)
+                except Exception:  # noqa: BLE001 - an older worker/server has no state route; use the legacy probe
+                    probed = None
+                if isinstance(probed, dict) and probed:
+                    info = probed
+            if info is None:
+                current_fn = getattr(worker, "current_session", None)
+                if callable(current_fn):
+                    current = await current_fn(session.session_id)
+                    info = current if isinstance(current, dict) else {}
+                else:
+                    query = urlencode({"session_id": session.session_id})
+                    reply = await worker.request("GET", f"/sessions/current?{query}")
+                    info = reply.body if isinstance(reply.body, dict) else {}
             session.locked = bool(info.get("locked", False))
-            if isinstance(info.get("mode"), str) and info["mode"]:
-                session.mode = info["mode"]
-            if "bot_id" in info and (info["bot_id"] is None or isinstance(info["bot_id"], str)):
-                session.bot_id = info["bot_id"]
-            raw_usage = info.get("usage")
-            returned_id = info.get("id") if "id" in info else info.get("session_id")
-            if isinstance(raw_usage, dict) and returned_id in (None, session.session_id):
-                from ..agent.session_driver import _usage_from_dict
+            if info.get("open", True):
+                if isinstance(info.get("mode"), str) and info["mode"]:
+                    session.mode = info["mode"]
+                if "bot_id" in info and (info["bot_id"] is None or isinstance(info["bot_id"], str)):
+                    session.bot_id = info["bot_id"]
+                raw_usage = info.get("usage")
+                returned_id = info.get("id") if "id" in info else info.get("session_id")
+                if isinstance(raw_usage, dict) and returned_id in (None, session.session_id):
+                    from ..agent.session_driver import _usage_from_dict
 
-                session.usage = _usage_from_dict(raw_usage)
-                if self._workbench is not None and self._workbench.active_session_key == session.key:
-                    self._usage = session.usage
+                    session.usage = _usage_from_dict(raw_usage)
+                    if self._workbench is not None and self._workbench.active_session_key == session.key:
+                        self._usage = session.usage
+            else:
+                from ..agent.workbench import is_native_session_locked
+
+                session.locked = await asyncio.to_thread(
+                    is_native_session_locked, session.workspace, session.session_id, store=self._workbench_store()
+                )
         else:
             from ..agent.workbench import is_native_session_locked
 
@@ -2850,11 +2868,14 @@ class WorkbenchMixin(ShellState):
         """Return the configured ``ModelInfo`` for ``session`` (or ``None`` for external/unconfigured)."""
         if session.runtime_kind == "external":
             return None
+        primary = self.model
         if session.model:
+            if primary is not None and (primary.name == session.model or primary.model == session.model):
+                return primary
             for item in self.client.models:
                 if item.name == session.model or item.model == session.model:
                     return item
-        return self.model
+        return primary
 
     def _active_session_model(self):
         workbench = self._workbench

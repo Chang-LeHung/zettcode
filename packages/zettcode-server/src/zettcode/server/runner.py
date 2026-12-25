@@ -37,8 +37,17 @@ from zettcode.sdk.handlers import ApprovalHandler, approve_all, approve_commands
 from zettcode.sdk.types import Receipt
 from zettcode.session_mode import MODE_BOT, MODE_GENERAL, normalize_bot_id, normalize_session_mode
 
-from .schemas import ApprovalPolicy, CommandOut, ContextOut, PendingOut, PromptRequest, ResumeRequest, SteerIn
-from .serialize import context_out, event_payload, result_out
+from .schemas import (
+    ApprovalPolicy,
+    CommandOut,
+    ContextOut,
+    PendingOut,
+    PromptRequest,
+    ResumeRequest,
+    SessionStateOut,
+    SteerIn,
+)
+from .serialize import context_out, event_payload, result_out, usage_out
 
 if TYPE_CHECKING:  # pragma: no cover - annotations only
     from zettcode.config import ZettCodeConfig
@@ -1287,6 +1296,36 @@ class Runner:
         return False
 
     # -- looking at another conversation -------------------------------------
+    async def session_state(self, session_id: str) -> SessionStateOut:
+        """Return whether ``session_id`` is open in this process, and its live state when it is.
+
+        A slot this process already holds answers from itself, retaking a read-only lock first as opening does. A
+        session without a slot is only probed for its lock through ``open_elsewhere``: nothing is spawned and no stored
+        conversation is opened, which is what makes checking a lock cheap.
+        """
+        slot = self._slot_for(session_id)
+        if slot is not None:
+            was_locked = bool(slot.client.session.locked)
+            if was_locked:
+                slot.client.session.retake()
+                if not slot.client.session.locked:
+                    self._reconcile_session_settings(session_id, slot.client)
+                    self._apply_session_settings(slot, session_id)
+            session = slot.client.session
+            return SessionStateOut(
+                id=session.id,
+                open=True,
+                locked=bool(session.locked),
+                usage=usage_out(session.usage),
+                mode=session.mode,
+                bot_id=session.bot_id,
+            )
+        client = self.maybe_client
+        locked = False
+        if client is not None:
+            locked = await asyncio.to_thread(client.sessions.open_elsewhere, session_id)
+        return SessionStateOut(id=session_id, open=False, locked=bool(locked))
+
     async def open_session(self, session_id: str, *, pin: bool = False) -> Session:
         """Make a stored conversation the current one, whatever the current one is doing.
 

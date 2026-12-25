@@ -560,6 +560,174 @@ async def test_get_current_session_with_session_id_does_not_disturb_current_slot
         assert runner._aside == []
 
 
+async def test_session_state_without_a_slot_probes_only_the_lock_and_leaves_current_untouched():
+    """GET /sessions/{id}/state never opens a stored session when this server holds no slot for it."""
+    first = FakeClient()
+    async with serve(Pool(first)) as (http, runner):
+        first.sessions.locked_elsewhere.add("session-2")
+
+        async def forbidden_open(session_id: str):
+            raise AssertionError(f"state probe opened {session_id!r}")
+
+        first.sessions.open = forbidden_open  # type: ignore[method-assign]
+        locked = await http.get("/sessions/session-2/state")
+        unlocked = await http.get("/sessions/session-3/state")
+
+        assert locked.status_code == 200 and unlocked.status_code == 200
+        assert locked.json() == {
+            "id": "session-2",
+            "open": False,
+            "locked": True,
+            "usage": None,
+            "mode": None,
+            "bot_id": None,
+        }
+        assert unlocked.json()["id"] == "session-3"
+        assert unlocked.json()["open"] is False and unlocked.json()["locked"] is False
+        assert first.sessions.open_calls == []
+        assert first.sessions.elsewhere_checks == ["session-2", "session-3"]
+        assert first.session.id == "session-1"
+        assert runner.slot.session_id == "session-1"
+        assert runner._aside == [] and len(runner.slots) == 1
+
+
+async def test_session_state_with_an_open_slot_returns_live_usage_mode_and_bot_id():
+    from zettcode.sdk.types import Usage
+
+    first = FakeClient()
+    first.session = FakeSession("session-1", "A conversation", mode="bot", bot_id="bot-7")
+    first.session.usage = Usage(input_tokens=42, output_tokens=7, cache_read_tokens=5, requests=3)
+    async with serve(Pool(first)) as (http, _runner):
+        reply = await http.get("/sessions/session-1/state")
+
+    assert reply.status_code == 200
+    body = reply.json()
+    assert body["id"] == "session-1" and body["open"] is True and body["locked"] is False
+    assert body["usage"]["input_tokens"] == 42 and body["usage"]["output_tokens"] == 7
+    assert body["usage"]["cache_read_tokens"] == 5 and body["usage"]["requests"] == 3
+    assert body["mode"] == "bot" and body["bot_id"] == "bot-7"
+    assert first.sessions.elsewhere_checks == [], "an open slot answers from itself without a lock probe"
+    assert first.sessions.open_calls == []
+
+
+async def test_session_state_finds_an_aside_slot_without_switching_current():
+    hold = asyncio.Event()
+    first = FakeClient(runs=[FakeRun([TextDelta("session-1", "working")], hold=hold)])
+    async with serve(Pool(first)) as (http, runner):
+        long = asyncio.ensure_future(http.post("/prompts", json={"text": "the long one"}))
+        await until(lambda: first.asked)
+        created = await http.post("/sessions")
+        current_id = created.json()["id"]
+        assert current_id != "session-1"
+        assert runner.slot.session_id == current_id
+        assert any(slot.session_id == "session-1" for slot in runner._aside)
+
+        reply = await http.get("/sessions/session-1/state")
+
+        assert reply.status_code == 200
+        body = reply.json()
+        assert body["id"] == "session-1" and body["open"] is True and body["locked"] is False
+        assert body["usage"]["input_tokens"] == 10 and body["usage"]["requests"] == 1
+        assert runner.slot.session_id == current_id
+        assert first.session.id == "session-1"
+        assert first.sessions.elsewhere_checks == []
+
+        hold.set()
+        assert (await long).status_code == 200
+
+
+async def test_session_state_retakes_a_locked_slot_and_reconciles_settings(tmp_path: Path):
+    """A locked slot is retaken as opening does, and settings are reconciled against what the client loaded."""
+
+    class _LockedSession(FakeSession):
+        def __init__(self, name: str, *, unlock: bool) -> None:
+            super().__init__(name)
+            self.locked = True
+            self.unlock = unlock
+            self.retaken = 0
+
+        def retake(self) -> bool:
+            self.retaken += 1
+            if self.unlock:
+                self.locked = False
+            return self.unlock
+
+    first = FakeClient()
+    first.session = _LockedSession("session-1", unlock=True)
+    first.permission = "deny"
+    first.effort = "low"
+    app = create_app(Settings(workspace=tmp_path, permission=None), client_factory=lambda: first)
+    async with app.router.lifespan_context(app):
+        runner = app.state.runner
+        runner.record_session_settings("session-1", permission="ask", effort="high")
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver", timeout=10) as http:
+            reply = await http.get("/sessions/session-1/state")
+
+        assert reply.status_code == 200
+        body = reply.json()
+        assert body["id"] == "session-1" and body["open"] is True and body["locked"] is False
+        assert first.session.retaken == 1
+        assert first.permission == "deny" and first.effort == "low"
+        overrides = runner._session_settings.get("session-1", {})
+        assert overrides.get("permission") == "deny" and overrides.get("effort") == "low"
+
+
+async def test_session_state_keeps_a_slot_locked_when_retake_is_refused(tmp_path: Path):
+    """A retake that cannot claim the lock leaves the slot read-only and cached settings untouched."""
+
+    class _LockedSession(FakeSession):
+        def __init__(self, name: str) -> None:
+            super().__init__(name)
+            self.locked = True
+            self.retaken = 0
+
+        def retake(self) -> bool:
+            self.retaken += 1
+            return False
+
+    first = FakeClient()
+    first.session = _LockedSession("session-1")
+    first.permission = "deny"
+    first.effort = "low"
+    app = create_app(Settings(workspace=tmp_path, permission=None), client_factory=lambda: first)
+    async with app.router.lifespan_context(app):
+        runner = app.state.runner
+        runner.record_session_settings("session-1", permission="full", effort="high")
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver", timeout=10) as http:
+            reply = await http.get("/sessions/session-1/state")
+
+        assert reply.status_code == 200
+        body = reply.json()
+        assert body["id"] == "session-1" and body["open"] is True and body["locked"] is True
+        assert first.session.retaken == 1
+        assert first.permission == "deny" and first.effort == "low"
+        assert runner._session_settings.get("session-1") == {"permission": "full", "effort": "high"}
+
+
+async def test_session_state_without_a_client_reports_closed_and_unlocked(tmp_path: Path):
+    """A fresh server with no model configured still answers a state probe, with no lock to claim."""
+    app = create_app(
+        Settings(workspace=tmp_path, config_path=tmp_path / "config.toml"),
+        client_factory=lambda: None,
+    )
+    async with app.router.lifespan_context(app):
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(transport=transport, base_url="http://testserver", timeout=10) as http:
+            reply = await http.get("/sessions/session-2/state")
+
+    assert reply.status_code == 200
+    assert reply.json() == {
+        "id": "session-2",
+        "open": False,
+        "locked": False,
+        "usage": None,
+        "mode": None,
+        "bot_id": None,
+    }
+
+
 async def test_failed_sse_cleanup_does_not_clear_subsequent_request_reservation():
     """P1.2: Request A's late finally cannot clear Request B's reservation token on the same slot."""
     from zettcode.server.app import stream_of

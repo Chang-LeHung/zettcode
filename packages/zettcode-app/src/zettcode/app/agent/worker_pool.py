@@ -447,6 +447,13 @@ class StdioServerClient:
         reply = await self.request("GET", f"/sessions/current{suffix}")
         return reply.body if isinstance(reply.body, dict) else {}
 
+    async def session_state(self, session_id: str) -> dict[str, Any]:
+        """Probe ``session_id``'s lock and live state without opening a conversation the server has no slot for."""
+        from urllib.parse import quote
+
+        reply = await self.request("GET", f"/sessions/{quote(session_id, safe='')}/state")
+        return reply.body if isinstance(reply.body, dict) else {}
+
     def run_prompt(
         self,
         session_id: str,
@@ -668,7 +675,11 @@ class WorkspaceWorkerPool:
         return worker if worker is not None and worker.usable else None
 
     def warm(self, workspace: Path) -> asyncio.Task[StdioServerClient] | None:
-        """Pre-spawn the ``StdioServerClient`` for ``workspace`` in the background without blocking."""
+        """Pre-spawn the ``StdioServerClient`` for ``workspace`` in the background without blocking.
+
+        The background task also sends one authorized ``GET /settings`` so the server's routing and auth context is
+        ready before the first session lock probe; a failed prewarm is logged and leaves the worker usable.
+        """
         if self._closed:
             return None
         key = self.normalize(workspace)
@@ -682,7 +693,7 @@ class WorkspaceWorkerPool:
         except RuntimeError:
             return None
 
-        task = asyncio.create_task(self.acquire(key))
+        task = asyncio.create_task(self._warm_worker(key))
 
         def _done(done_task: asyncio.Task[StdioServerClient]) -> None:
             self._warming.pop(key, None)
@@ -694,6 +705,15 @@ class WorkspaceWorkerPool:
         task.add_done_callback(_done)
         self._warming[key] = task
         return task
+
+    async def _warm_worker(self, key: Path) -> StdioServerClient:
+        """Acquire the worker and warm the server's authenticated route context once before the first probe."""
+        worker = await self.acquire(key)
+        try:
+            await worker.request("GET", "/settings", timeout=30.0)
+        except Exception:  # noqa: BLE001 - prewarming is best effort and must not fail warm()
+            logger.debug("worker_pool.prewarm_failed workspace=%s", key, exc_info=True)
+        return worker
 
     async def acquire(self, workspace: Path) -> StdioServerClient:
         """Return a live ``StdioServerClient`` for ``workspace``, evicting dead workers and spawning fresh ones."""
