@@ -20,6 +20,7 @@ from zettcode.harness import (
     Conversation,
     Harness,
     OpenOptions,
+    PlanUpdate,
     Prompt,
     ReasoningText,
     ToolCall,
@@ -67,6 +68,27 @@ class _Conversation(Conversation):
             self.blocking.set()
             await self.block.wait()
             yield TurnEnd("later")
+
+
+class _GatedConversation(Conversation):
+    """A turn that pauses after each piece so a watcher can join and leave between them."""
+
+    resume_handle = None
+
+    def __init__(self) -> None:
+        self.first = asyncio.Event()
+        self.second = asyncio.Event()
+        self.first_gate = asyncio.Event()
+        self.second_gate = asyncio.Event()
+
+    async def turn(self, prompt: Prompt) -> AsyncIterator[TurnEvent]:
+        yield AssistantText("before any watcher")
+        self.first.set()
+        await self.first_gate.wait()
+        yield AssistantText("while watched")
+        self.second.set()
+        await self.second_gate.wait()
+        yield TurnEnd("late")
 
 
 def _message(text: str = "go") -> Incoming:
@@ -248,3 +270,65 @@ async def test_nothing_is_streamed_when_nobody_watches(broker):
             ]
         finally:
             await watcher.close()
+
+
+async def test_failed_or_cancelled_tools_stream_tool_end_not_ok_and_plans_are_not_streamed(broker):
+    async with _daemon(broker) as daemon, _watcher(broker) as heard:
+        await eventually(lambda: daemon.broker.watched)
+        conversation = _Conversation(
+            PlanUpdate((("pending", "write the report"),)),
+            ToolCall("c1", "bash", {"command": "exit 1"}),
+            ToolOutcome("c1", "boom", error=True),
+            ToolCall("c2", "read", {"path": "notes.md"}),
+            ToolOutcome("c2", None, cancelled=True),
+            TurnEnd(""),
+        )
+
+        await daemon.turn(conversation, _message("go"))
+        await eventually(lambda: heard and heard[-1][1].get("t") == "end")
+
+    assert heard == [
+        (SESSION_ID, {"t": "begin"}),
+        (SESSION_ID, {"t": "tool", "id": "c1", "name": "bash", "brief": "exit 1"}),
+        (SESSION_ID, {"t": "tool_end", "id": "c1", "ok": False}),
+        (SESSION_ID, {"t": "tool", "id": "c2", "name": "read", "brief": "notes.md"}),
+        (SESSION_ID, {"t": "tool_end", "id": "c2", "ok": False}),
+        (SESSION_ID, {"t": "end"}),
+    ]
+
+
+async def test_a_watcher_that_leaves_mid_turn_drops_its_pending_piece_at_end(broker, monkeypatch):
+    from zettcode.broker import external as broker_external
+
+    monkeypatch.setattr(broker_external, "STREAM_BATCH", 30.0)
+    async with _daemon(broker) as daemon:
+        conversation = _GatedConversation()
+        turn = asyncio.create_task(daemon.turn(conversation, _message("go")))
+        try:
+            await eventually(lambda: conversation.first.is_set())
+            assert not daemon.broker.watched
+
+            watcher = ExternalSession(WATCHER_ID, "Watcher", directory=broker.directory)
+            heard: list[tuple[str, dict[str, object]]] = []
+            watcher.on_stream(lambda session_id, event: heard.append((session_id, event)))
+            await watcher.connect()
+            try:
+                watcher.watch(SESSION_ID)
+                await eventually(lambda: daemon.broker.watched)
+                conversation.first_gate.set()
+                await eventually(lambda: conversation.second.is_set())
+                assert daemon.broker._piece is not None and daemon.broker._flush is not None
+                watcher.unwatch(SESSION_ID)
+                await eventually(lambda: not daemon.broker.watched)
+            finally:
+                await watcher.close()
+
+            conversation.second_gate.set()
+            await turn
+            assert daemon.broker._piece is None and daemon.broker._flush is None
+            await asyncio.sleep(0)
+            assert heard == []
+        finally:
+            if not turn.done():
+                turn.cancel()
+                await asyncio.gather(turn, return_exceptions=True)

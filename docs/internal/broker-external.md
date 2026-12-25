@@ -69,10 +69,11 @@ its messages use `via="agent"`. Only installed gateway code should use that kind
 
 Any registered session — `external` or `zettcode` — can also show its running turn to the sessions that watch it:
 `watched` says whether anybody does, and `stream(kind, **fields)` publishes one piece of the turn (`begin`, `text`,
-`thinking`, `tool`, `tool_end`, `end`) over the client's existing `op="stream"` line. Pieces of `text` and `thinking`
-are gathered for `STREAM_BATCH` seconds and sent together, a non-text piece sends any pending piece first, and long
-text is cut into `STREAM_CHUNK`-character lines; when nobody watches, `stream` does nothing. The stream is a view of
-the running turn and stores nothing — the journal or the stored conversation is what is true once the turn ends.
+`thinking`, `tool`, `tool_end`, `end`) over the client's existing `op="stream"` line. Pieces of `text` are gathered
+for `STREAM_BATCH` seconds and sent together, a run of `thinking` pieces becomes one `thinking` line without its
+words, anything else sends what was gathered first, and long text is cut into lines that fit the broker's line limit
+(at most `STREAM_CHUNK` characters); when nobody watches, `stream` does nothing. The stream is a view of the running
+turn and stores nothing — the journal or the stored conversation is what is true once the turn ends.
 
 ## Multiple adapters
 

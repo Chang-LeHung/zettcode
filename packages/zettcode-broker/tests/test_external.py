@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import pathlib
 
@@ -21,6 +22,7 @@ from zettcode.broker.external import (
 )
 from zettcode.broker.files import read_note
 from zettcode.broker.models import Incoming, Receipt, SendError, SessionInfo
+from zettcode.broker.protocol import MAX_STREAM
 
 A = "01a10b75-aaaa-7000-8000-000000000001"
 B = "02b20c86-bbbb-7000-8000-000000000002"
@@ -445,3 +447,51 @@ async def test_stream_before_connecting_is_a_no_op(tmp_path):
 
     assert session._piece is None and session._flush is None
     await session.close()
+
+
+async def test_long_multibyte_text_is_cut_into_lines_the_broker_passes(host):
+    async with (
+        ExternalSession(A, "Worker", directory=host.directory) as worker,
+        ExternalSession(B, "Watcher", directory=host.directory) as watcher,
+    ):
+        heard: list[dict[str, object]] = []
+        watcher.on_stream(lambda _session_id, event: heard.append(event))
+        watcher.watch(worker.session_id)
+        await eventually(lambda: worker.watched)
+
+        burst = "汉" * (STREAM_CHUNK + 10) + "😀" * STREAM_CHUNK
+        worker.stream("text", text=burst)
+        worker.stream("end")
+        await eventually(lambda: heard and heard[-1]["t"] == "end")
+
+        lines = heard[:-1]
+        assert lines and all(event["t"] == "text" for event in lines)
+        pieces = [event["text"] for event in lines]
+        assert all(isinstance(piece, str) and piece for piece in pieces)
+        assert all(len(piece) <= STREAM_CHUNK for piece in pieces)
+        assert all(len(json.dumps(event)) <= MAX_STREAM for event in lines)
+        assert "".join(piece for piece in pieces if isinstance(piece, str)) == burst
+
+
+async def test_a_pending_piece_is_dropped_when_the_last_watcher_leaves(host, monkeypatch):
+    from zettcode.broker import external as broker_external
+
+    monkeypatch.setattr(broker_external, "STREAM_BATCH", 30.0)
+    async with (
+        ExternalSession(A, "Worker", directory=host.directory) as worker,
+        ExternalSession(B, "Watcher", directory=host.directory) as watcher,
+    ):
+        heard: list[dict[str, object]] = []
+        watcher.on_stream(lambda _session_id, event: heard.append(event))
+        watcher.watch(worker.session_id)
+        await eventually(lambda: worker.watched)
+
+        worker.stream("text", text="pending when the watcher leaves")
+        assert worker._piece is not None and worker._flush is not None
+        watcher.unwatch(worker.session_id)
+        await eventually(lambda: not worker.watched)
+        worker.stream("end")
+
+        assert worker._piece is None and worker._flush is None
+        await asyncio.sleep(STREAM_BATCH * 3)
+        assert heard == []

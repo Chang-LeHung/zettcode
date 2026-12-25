@@ -655,9 +655,8 @@ class ExternalDaemon:
         # A live view of the turn for whoever watches this session: ``begin`` when it starts, and exactly one
         # ``end`` in the finally, after the journal's own end event is committed on success or on any failure, so a
         # watcher that refreshes on ``end`` reads the finished conversation and a torn turn never stays open.
-        began = self.broker.watched
-        if began:
-            self.broker.stream("begin")
+        # ``stream`` itself is a no-op when nobody watches, the connection is gone or the session is closed.
+        self.broker.stream("begin")
         try:
             visible = Prompt(message.text, tuple(Image(**image.to_wire()) for image in message.images))
             prompt = visible
@@ -704,10 +703,10 @@ class ExternalDaemon:
                 self.confirmed_effort = effort_id(report.effort)
             return end, interrupted
         finally:
-            # Also close a turn a watcher first saw mid-way, after ``begin`` had been skipped; ``stream`` is a
-            # no-op when the connection is gone or nobody watches.
-            if began or self.broker.watched:
-                self.broker.stream("end")
+            # Always called: it closes a turn a watcher first saw mid-way (without a ``begin``), and drops a pending
+            # text batch when the last watcher left mid-turn; it is a no-op when nobody watches or the connection
+            # is gone.
+            self.broker.stream("end")
 
     async def _read_turn(
         self, conversation: Conversation, prompt: Prompt, number: int, message: Incoming
