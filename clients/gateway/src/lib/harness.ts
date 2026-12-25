@@ -60,7 +60,8 @@ export function harnessTitle(harnesses: HarnessInfo[] | undefined, id: string | 
 export function harnessPermission(harness: HarnessInfo, current: string): string {
   const permissions = harness.permissions ?? [];
   if (permissions.includes(current)) return current;
-  return permissions.includes(harness.default_permission) ? harness.default_permission : (permissions[0] ?? "");
+  const preferred = harness.default_permission ?? "";
+  return preferred && permissions.includes(preferred) ? preferred : (permissions[0] ?? "");
 }
 
 /** The permission a backend starts with: a harness gets a valid mode of its own, a vendor provider a vendor mode. */

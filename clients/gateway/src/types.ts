@@ -26,7 +26,8 @@ export interface HarnessInfo {
   id: string;
   title: string;
   permissions: string[];
-  default_permission: string;
+  /** The mode a new daemon starts in, or null when this platform cannot host the harness's daemons. */
+  default_permission: string | null;
   /** Static fallback catalog, used when discovery is unavailable or returns nothing. */
   models: HarnessModel[];
   collaboration_modes: string[];
