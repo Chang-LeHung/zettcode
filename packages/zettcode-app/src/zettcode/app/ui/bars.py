@@ -67,7 +67,8 @@ class BarsMixin(ShellState):
     """Paint each row side from the segments the plugins registered."""
 
     #: Whether the last resting header paint carried the standalone ``ultra`` word the breath tints. The
-    #: header paint records it and the root reads it, so plugin segment builders still run once per paint.
+    #: header paint records it and the root reads it, so the segment builders are not called an extra
+    #: time outside the paint.
     _ultra_painted: bool = False
     #: Per-render-pass caches; a pass is identified by ``TuiApp.render_epoch`` and nothing is reused
     #: outside the pass that filled it.
@@ -661,7 +662,9 @@ class BarsMixin(ShellState):
             session.id,
             session.title,
             session.name,
-            session.workspace,
+            # The displayed text, not the Path: Windows paths compare case-insensitively, so a
+            # workspace shown with different casing would otherwise reuse the old label.
+            str(session.workspace),
             session.handle,
             session.harness,
             model.config,

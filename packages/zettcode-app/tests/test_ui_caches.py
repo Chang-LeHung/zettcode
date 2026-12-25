@@ -252,6 +252,17 @@ def test_bar_state_key_covers_every_displayed_field_and_ignores_the_animation_fr
     assert app._bar_state_key(same_frame) == base_key
 
 
+def test_bar_state_key_compares_the_workspace_as_displayed_text_not_by_path_equality(tmp_path):
+    from pathlib import PureWindowsPath
+
+    app = _shell_app(tmp_path)
+    base = app._shell_context()
+    upper = replace(base, session=replace(base.session, workspace=PureWindowsPath("Q:/ZettCase/Alpha")))
+    lower = replace(base, session=replace(base.session, workspace=PureWindowsPath("q:/zettcase/alpha")))
+    assert upper.session.workspace == lower.session.workspace, "Windows path equality ignores case"
+    assert app._bar_state_key(upper) != app._bar_state_key(lower)
+
+
 # -- effort gauge short-circuit --------------------------------------------------------------------
 
 
