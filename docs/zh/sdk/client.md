@@ -140,7 +140,7 @@ async with zc.Client(
 | 设置 | 默认值 | 作用 |
 | --- | --- | --- |
 | `store` | `~/.zettcode/sessions` | 会话保存的位置。测试里请指向临时目录。 |
-| `max_iterations` | `360` | 一轮里允许的工具调用轮数。 |
+| `max_iterations` | `1024` | 一轮里允许的工具调用轮数。 |
 | `mcp_enabled` | `True` | 加载 MCP 服务器。 |
 | `skills_enabled` | `True` | 发现本地 skills 并提供给模型。 |
 | `agents_md_enabled` | `True` | 把适用于工作区的 `AGENTS.md` 交给模型。 |

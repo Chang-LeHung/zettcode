@@ -562,7 +562,7 @@ class ZettCodeConfig:
     shell_approval: ShellApprovalMode = ShellApprovalMode.REVIEW
     reduced_motion: bool = False
     parallel_tool_call: bool = True
-    max_iterations: int = 360
+    max_iterations: int = 1024
     transcript_max_entries: int = DEFAULT_TRANSCRIPT_MAX_ENTRIES
     mouse_scroll_speed: float = DEFAULT_MOUSE_SCROLL_SPEED
     tips: bool = True
