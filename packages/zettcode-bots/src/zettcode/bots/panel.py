@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -43,6 +44,8 @@ __all__ = [
     "BotTasksPanel",
     "BotTasksWidget",
 ]
+
+logger = logging.getLogger(__name__)
 
 _HintSpec = tuple[str, str, str | None]  # (key, label, optional tone: "error" | "accent" | "muted" | None)
 
@@ -170,6 +173,11 @@ _SECTION_TITLES: dict[_SectionId, str] = {
 #: Row action keys; when wheel scrolling left the selected row out of view, the first such key reveals it first.
 _REVEAL_KEYS = frozenset({"enter", "space", "i", "o", "L", "s", "x", "c", "d", "left", "h", "right", "l"})
 
+#: Seconds between checks of a mounted task list's shared ledger for writes made by another process. The Bot
+#: conversation runs in the workspace's server process (or a worker updates the ledger), so coordinator listeners
+#: in the terminal process never hear those writes; a stat-only poll keeps the panel and BOTS counts in step.
+TASKS_LEDGER_POLL_INTERVAL = 0.5
+
 
 @dataclass(frozen=True, slots=True)
 class _TaskRow:
@@ -240,6 +248,7 @@ class BotTaskDetailWidget(Widget):
         self._load_error: str | None = None
         self._load_gen = 0
         self._load_task: asyncio.Task[None] | None = None
+        self._unmounted = False
         self._scroll = 0
         self._confirm_delete = False
         self._tab_hitboxes: list[tuple[int, int, int, DetailTab]] = []
@@ -355,12 +364,27 @@ class BotTaskDetailWidget(Widget):
         self._load_task = None
 
     def on_unmount(self) -> None:
+        self._unmounted = True
         self._cancel_load()
 
     def _refresh(self) -> None:
+        if self._unmounted:
+            return
         self._confirm_delete = False
         self._ensure_transcript_loaded(reload_task=True)
         self._request_repaint()
+
+    def reload_from_ledger(self) -> bool:
+        """Reload the open task record and worker transcript after the shared ledger changed elsewhere.
+
+        Returns:
+            Whether the detail is still mounted and was reloaded; ``False`` means it was already closed.
+        """
+        if self._unmounted:
+            return False
+        self._ensure_transcript_loaded(reload_task=True)
+        self._request_repaint()
+        return True
 
     def _set_tab(self, tab: DetailTab) -> None:
         if tab != self._tab:
@@ -813,12 +837,14 @@ class BotTasksWidget(Widget):
         coordinator: BotCoordinator,
         on_edit_bot: Callable[[str], None] | None = None,
         store_root_provider: Callable[[Path], Path | None] | None = None,
+        on_tasks_changed: Callable[[str], None] | None = None,
     ) -> None:
         super().__init__()
         self._context = context
         self._coordinator = coordinator
         self._on_edit_bot = on_edit_bot
         self._store_root_provider = store_root_provider
+        self._on_tasks_changed = on_tasks_changed
         self._selected_task_id: str | None = None
         self._selected_section: _SectionId | None = None
         self._pending_delete_id: str | None = None
@@ -835,6 +861,10 @@ class BotTasksWidget(Widget):
         self._loading = True
         self._refresh_task: asyncio.Task[None] | None = None
         self._refresh_requested = False
+        self._ledger_poll_interval = TASKS_LEDGER_POLL_INTERVAL
+        self._ledger_watch_task: asyncio.Task[None] | None = None
+        self._watched_ledger: tuple[str, tuple[int, int, int] | None] | None = None
+        self._detail_widgets: list[BotTaskDetailWidget] = []
         self._unsubscribe: Callable[[], None] | None = coordinator.subscribe(self._on_bot_changed)
         self._refresh_snapshot()
 
@@ -860,6 +890,7 @@ class BotTasksWidget(Widget):
             self._bot = None
             self._tasks = []
             self._loading = True
+            self._watched_ledger = None
             self._refresh_snapshot()
         self.invalidate()
 
@@ -873,6 +904,15 @@ class BotTasksWidget(Widget):
             return None, []
         return bot, self._coordinator.list_tasks(bot.bot_id)
 
+    def _ledger_stamp(self, bot_id: str | None) -> tuple[int, int, int] | None:
+        """Return the shared ledger's cheap change fingerprint for ``bot_id``, or ``None`` when there is none."""
+        if not bot_id:
+            return None
+        try:
+            return self._coordinator.tasks.ledger_stamp(bot_id)
+        except Exception:  # noqa: BLE001 - a transient ledger read failure must not stop the watcher
+            return None
+
     def _refresh_snapshot(self) -> None:
         if self._unmounted:
             return
@@ -883,8 +923,13 @@ class BotTasksWidget(Widget):
             loop = asyncio.get_running_loop()
         except RuntimeError:
             # A stand-alone widget can also be used without an event loop.
+            bot_id = self._context.bot_id
+            # Read the fingerprint before the snapshot: a write landing during the read leaves the recorded stamp
+            # older than the file, so the watcher reloads once more instead of missing the change.
+            stamp = self._ledger_stamp(bot_id)
             try:
-                self._bot, self._tasks = self._load_snapshot(self._context.bot_id)
+                self._bot, self._tasks = self._load_snapshot(bot_id)
+                self._watched_ledger = (bot_id, stamp) if bot_id else None
             except (ZettCodeError, OSError) as error:
                 self._bot, self._tasks = None, []
                 self._context.notify(f"Could not load Bot tasks: {error}")
@@ -896,20 +941,84 @@ class BotTasksWidget(Widget):
                 while self._refresh_requested:
                     self._refresh_requested = False
                     bot_id = self._context.bot_id
+                    stamp = await asyncio.to_thread(self._ledger_stamp, bot_id)
                     bot, tasks = await asyncio.to_thread(self._load_snapshot, bot_id)
                     if not self._unmounted and bot_id == self._context.bot_id and not self._refresh_requested:
                         self._bot, self._tasks = bot, tasks
                         self._loading = False
+                        self._watched_ledger = (bot_id, stamp) if bot_id else None
                         self._context.request_refresh()
                         self.invalidate()
             except (ZettCodeError, OSError) as error:
-                self._loading = False
-                self._context.notify(f"Could not load Bot tasks: {error}")
-                self.invalidate()
+                if not self._unmounted:
+                    self._loading = False
+                    self._context.notify(f"Could not load Bot tasks: {error}")
+                    self.invalidate()
             finally:
                 self._refresh_task = None
 
         self._refresh_task = loop.create_task(_refresh())
+
+    def on_mount(self) -> None:
+        self._start_ledger_watch()
+
+    def _start_ledger_watch(self) -> None:
+        """Start polling the shared ledger for writes from another process while this panel is mounted."""
+        if self._ledger_watch_task is not None or self._unmounted:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return  # A stand-alone widget has no event loop to poll on.
+        self._ledger_watch_task = loop.create_task(self._watch_ledger())
+
+    def _stop_ledger_watch(self) -> None:
+        task, self._ledger_watch_task = self._ledger_watch_task, None
+        if task is not None and not task.done():
+            task.cancel()
+
+    async def _watch_ledger(self) -> None:
+        """Reload the snapshot when the Bot's shared task ledger changed in another process."""
+        try:
+            while not self._unmounted:
+                await asyncio.sleep(self._ledger_poll_interval)
+                if self._unmounted:
+                    return
+                bot_id = self._context.bot_id
+                stamp = await asyncio.to_thread(self._ledger_stamp, bot_id)
+                if self._unmounted or bot_id != self._context.bot_id:
+                    continue  # Unmounted, or the context switched while the fingerprint was read: drop it.
+                watched = self._watched_ledger
+                if watched is None or watched[0] != bot_id:
+                    # First poll for this Bot: record the baseline the next poll compares against.
+                    self._watched_ledger = (bot_id, stamp) if bot_id else None
+                    continue
+                if watched[1] == stamp:
+                    continue
+                # The ledger changed since the snapshot was loaded: reload it and let the shell refresh siblings
+                # (the left-sidebar BOTS running counts) that read the same shared ledger.
+                self._watched_ledger = (bot_id, stamp) if bot_id else None
+                self._refresh_snapshot()
+                self._reload_open_details()
+                self._notify_tasks_changed(bot_id)
+        except asyncio.CancelledError:
+            raise
+
+    def _reload_open_details(self) -> None:
+        """Reload task detail overlays opened from this panel when the shared ledger changed."""
+        for detail in list(self._detail_widgets):
+            if not detail.reload_from_ledger():
+                self._detail_widgets.remove(detail)
+
+    def _notify_tasks_changed(self, bot_id: str) -> None:
+        """Tell the host a background ledger change was picked up, so sibling views can refresh too."""
+        callback = self._on_tasks_changed
+        if callback is None or self._unmounted:
+            return
+        try:
+            callback(bot_id)
+        except Exception:  # noqa: BLE001 - a sibling refresh failure must not stop task auto-refresh
+            logger.warning("bot_tasks_panel.tasks_changed_listener_failed", extra={"bot_id": bot_id}, exc_info=True)
 
     def _clear_pointer_cursor(self, host: Host | None = None) -> None:
         if self._pointer_cursor_active:
@@ -927,8 +1036,10 @@ class BotTasksWidget(Widget):
 
     def on_unmount(self) -> None:
         self._unmounted = True
+        self._stop_ledger_watch()
         if self._refresh_task is not None:
             self._refresh_task.cancel()
+        self._detail_widgets.clear()
         self._pointer = None
         self._clear_pointer_cursor()
         if self._unsubscribe is not None:
@@ -1105,9 +1216,16 @@ class BotTasksWidget(Widget):
         def _load_daemon(item: BotTask) -> DaemonInfo | None:
             return find_daemon(item.daemon_session_id)
 
+        detail: BotTaskDetailWidget | None = None
+
+        def _close() -> None:
+            if detail is not None and detail in self._detail_widgets:
+                self._detail_widgets.remove(detail)
+            self._context.close_modal()
+
         detail = BotTaskDetailWidget(
             task,
-            on_close=self._context.close_modal,
+            on_close=_close,
             on_cancel_task=self._schedule_cancel,
             on_delete_task=self._schedule_delete,
             on_open_worker=self._open_worker,
@@ -1116,6 +1234,7 @@ class BotTasksWidget(Widget):
             transcript_loader=_load_transcript,
             daemon_loader=_load_daemon,
         )
+        self._detail_widgets.append(detail)
         self._context.open_modal(detail)
 
     @staticmethod
@@ -1705,11 +1824,13 @@ class BotTasksPanel(RightPanelProvider):
         on_edit_bot: Callable[[str], None] | None = None,
         store_root_provider: Callable[[Path], Path | None] | None = None,
         on_mount: Callable[[str], None] | None = None,
+        on_tasks_changed: Callable[[str], None] | None = None,
     ) -> None:
         self._coordinator_provider = coordinator_provider
         self._on_edit_bot = on_edit_bot
         self._store_root_provider = store_root_provider
         self._on_mount = on_mount
+        self._on_tasks_changed = on_tasks_changed
         self._widget: BotTasksWidget | None = None
 
     def set_on_mount(self, callback: Callable[[str], None] | None) -> None:
@@ -1724,6 +1845,12 @@ class BotTasksPanel(RightPanelProvider):
         """Install or clear the store-root lookup used when inspecting worker transcripts."""
         self._store_root_provider = provider
 
+    def set_on_tasks_changed(self, callback: Callable[[str], None] | None) -> None:
+        """Install or clear the callback invoked with ``bot_id`` when a background refresh applied a ledger change."""
+        self._on_tasks_changed = callback
+        if self._widget is not None:
+            self._widget._on_tasks_changed = callback
+
     @property
     def title(self) -> str:  # type: ignore[override]
         name = self._widget.bot_name if self._widget is not None else None
@@ -1735,6 +1862,7 @@ class BotTasksPanel(RightPanelProvider):
             coordinator=self._coordinator_provider(),
             on_edit_bot=self._on_edit_bot,
             store_root_provider=self._store_root_provider,
+            on_tasks_changed=self._on_tasks_changed,
         )
         self._widget = widget
         if self._on_mount is not None and context.bot_id:
@@ -1746,6 +1874,7 @@ class BotTasksPanel(RightPanelProvider):
             self._widget = widget
             widget._on_edit_bot = self._on_edit_bot
             widget._store_root_provider = self._store_root_provider
+            widget._on_tasks_changed = self._on_tasks_changed
             widget.update_context(context)
 
     def on_unmount(self, widget: Widget) -> None:
