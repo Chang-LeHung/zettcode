@@ -1135,6 +1135,9 @@ async def test_discover_workspace_sessions_pages_on_demand_and_detects_os_lock(t
         lock.release()
     assert is_native_session_locked(repo, "sess-00", store=store) is False
     assert is_native_session_locked(repo, "../escape", store=store) is False, "an unsafe id has no lock to hold"
+    missing_dir = native_store.session_dir("sess-missing")
+    assert is_native_session_locked(repo, "sess-missing", store=store) is False
+    assert not missing_dir.exists(), "a probe of a missing folder creates nothing in the store"
 
 
 async def test_load_native_session_snapshot_restores_usage_and_cache_hit(tmp_path: Path) -> None:
