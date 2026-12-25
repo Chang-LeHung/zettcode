@@ -64,6 +64,7 @@ let modelsRun = 0;
 onBeforeUnmount(() => { modelsRun += 1; });
 
 const harnessModelHint = computed(() => {
+  if (backendUnavailable.value) return "";
   if (modelsLoading.value) return t("Loading models…");
   if (modelsError.value) return modelsError.value;
   if (!draft.workspace.trim()) return t("Choose a workspace to load models.");

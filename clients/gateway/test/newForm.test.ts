@@ -105,6 +105,7 @@ test("the New bot form disables external backends when the gateway started with 
   const host = mount(t, config({ allow_full: false }));
   await pick(host, "codex");
   assert.match(host.textContent ?? "", /External bots are disabled by --no-full\./);
+  assert.equal(host.querySelector("#harness-model-hint")?.textContent?.trim(), "");
   assert.equal((host.querySelector('button[type="submit"]') as HTMLButtonElement).disabled, true);
   await pick(host, "zettcode");
   assert.equal((host.querySelector('button[type="submit"]') as HTMLButtonElement).disabled, false);
@@ -121,6 +122,7 @@ test("a harness with no permission modes is shown as unavailable instead of post
   const host = mount(t, config({ harnesses: [noModes, claude] }));
   await pick(host, "codex");
   assert.match(host.textContent ?? "", /This harness has no daemon permission modes\./);
+  assert.equal(host.querySelector("#harness-model-hint")?.textContent?.trim(), "");
   assert.equal((host.querySelector('button[type="submit"]') as HTMLButtonElement).disabled, true);
   assert.deepEqual(calls, []);
 });
