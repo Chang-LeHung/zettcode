@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import colorsys
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import date, timedelta
 
 from zettcode.presenters import usage_charts as charts
@@ -14,9 +14,9 @@ from zettcode.sdk.translation import (
     slice_workspace_usage,
     workspace_usage_for,
 )
-from zettcode.sdk.types import GlobalUsage, WorkspaceUsage
-from zettcode.tui import KeyEvent, MouseAction, MouseEvent, Span, Style, Theme, Widget
-from zettcode.tui.render import blend, display_width, parse_hex, relative_luminance
+from zettcode.sdk.types import GlobalUsage, Totals, WorkspaceTotals, WorkspaceUsage
+from zettcode.tui import ELLIPSIS, KeyEvent, MouseAction, MouseEvent, Span, Style, Theme, Widget
+from zettcode.tui.render import blend, display_width, parse_hex, relative_luminance, truncate, wrap_columns, wrap_words
 from zettcode.tui.widgets.chrome import (
     KeyHint,
     TabHitbox,
@@ -79,6 +79,901 @@ def heat_colour(theme: Theme) -> str:
     day and from its own neighbours, and it takes nothing from the green the rest of the page draws.
     """
     return deepened_accent(blend(theme.warning, theme.tools.write, HEAT_ORANGE))
+
+
+def _wrap_chunks(
+    prefix: charts.Line,
+    chunks: Sequence[charts.Line],
+    width: int,
+    *,
+    sep: Sequence[tuple[str, str]] = (("  ", "text"),),
+    indent: str = "  ",
+) -> list[charts.Line]:
+    """Flow ``chunks`` after ``prefix`` into one or more lines fitting ``width`` columns."""
+    lines: list[charts.Line] = []
+    current: charts.Line = list(prefix)
+    used = charts.line_width(current)
+    sep_w = charts.line_width(sep)
+    indent_w = display_width(indent)
+    has_chunk = False
+    for chunk in chunks:
+        chunk_w = charts.line_width(chunk)
+        needed = (sep_w if has_chunk else 0) + chunk_w
+        if has_chunk and used + needed > width:
+            lines.append(current)
+            current = [(indent, "text"), *chunk]
+            used = indent_w + chunk_w
+        else:
+            if has_chunk:
+                current.extend(sep)
+                used += sep_w
+            current.extend(chunk)
+            used += chunk_w
+            has_chunk = True
+    if current:
+        lines.append(current)
+    return lines
+
+
+def _responsive_summary(
+    ledger: WorkspaceUsage | GlobalUsage,
+    width: int,
+    *,
+    label: str = "All models",
+    scope_tag: str | None = None,
+    workspaces: int | None = None,
+) -> list[charts.Line]:
+    """Return the totals strip on one line when it fits, or wrapped cleanly across two lines on narrow screens."""
+    full = charts.summary(ledger, label=label, scope_tag=scope_tag, workspaces=workspaces)
+    if charts.line_width(full) <= width:
+        return [full]
+    total = ledger.total
+    prefix: charts.Line = []
+    if scope_tag is not None:
+        badge_role = "scope_global" if workspaces is not None else "scope_ws"
+        prefix.extend(((f" {scope_tag} ", badge_role), (" ", "text")))
+    else:
+        prefix.append(("\u25c6 ", "accent"))
+    label_cap = max(8, width - charts.line_width(prefix) - 16)
+    shown_label = tail_text(label, label_cap) if display_width(label) > label_cap else label
+    first: charts.Line = [
+        *prefix,
+        (shown_label, "heading"),
+        (f"  {charts.compact(total.total_tokens)} tokens", "value"),
+    ]
+    chunks: list[charts.Line] = [
+        [(f"\u2191 in {charts.compact(total.input_tokens)}", "input")],
+        [(f"\u2193 out {charts.compact(total.output_tokens)}", "output")],
+        [(f"\u26a1 cached {charts.percent(total.cache_share)}", "cached")],
+        [(f"{total.requests:,} req \u00b7 {len(ledger.sessions)} sessions", "subtle")],
+    ]
+    return [first, *_wrap_chunks([("  ", "text")], chunks, width, indent="  ")]
+
+
+def _responsive_pie_legend(
+    slices: Sequence[tuple[str, int, str, str | None]],
+    total: int,
+    room: int,
+    *,
+    title: str,
+    footer_note: str,
+    highlight_key: str | None = None,
+    truncate_tail: bool = True,
+    format_value: Callable[[int], str] = charts.compact,
+    value_width: int = 6,
+) -> list[charts.Line]:
+    """Render a pie legend that grows its label column to use full available ``room``."""
+    lines: list[charts.Line] = [[(title, "subtle")]]
+    has_highlight = highlight_key is not None and any(key == highlight_key for _, _, _, key in slices)
+    suffix_room = 2 if has_highlight else 0
+    max_name = max(8, room - (2 + 2 + 6 + 2 + value_width + suffix_room))
+    natural = max((display_width(label) for label, _, _, _ in slices), default=8)
+    name_budget = min(max_name, max(12, natural))
+    for label, value, role, key in slices:
+        is_highlighted = highlight_key is not None and key == highlight_key
+        pct = f"{value / total * 100:5.1f}%"
+        val = f"{format_value(value):>{value_width}}"
+        if display_width(label) > name_budget:
+            shown = tail_text(label, name_budget) if truncate_tail else truncate(label, name_budget, ellipsis=ELLIPSIS)
+        else:
+            shown = label
+        padded = shown + " " * max(0, name_budget - display_width(shown))
+        row: charts.Line = [
+            ("\u25cf ", role),
+            (padded, "heading" if is_highlighted else "text"),
+            (f"  {pct}", "accent" if is_highlighted else "subtle"),
+            (f"  {val}", "value"),
+        ]
+        if is_highlighted:
+            row.append((" *", "accent"))
+        lines.append(row)
+    lines.append([(footer_note, "muted")])
+    return lines
+
+
+def _responsive_pie_section(
+    slices: Sequence[tuple[str, int, str, str | None]],
+    total: int,
+    width: int,
+    *,
+    title: str,
+    footer_note: str,
+    center_text: str | None = None,
+    highlight_key: str | None = None,
+    truncate_tail: bool = True,
+    format_value: Callable[[int], str] = charts.compact,
+    value_width: int = 6,
+) -> list[charts.Line]:
+    """Render donut + full-width legend on wide screens, or stacked bar + legend on narrow ones."""
+    if not slices or total <= 0:
+        return []
+    body: list[charts.Line] = []
+    if width >= 62:
+        donut = charts.donut_chart(
+            slices, center_text=center_text if center_text is not None else charts.compact(total), cols=18, rows=9
+        )
+        legend_lines = _responsive_pie_legend(
+            slices,
+            total,
+            max(16, width - 24),
+            title=title,
+            footer_note=footer_note,
+            highlight_key=highlight_key,
+            truncate_tail=truncate_tail,
+            format_value=format_value,
+            value_width=value_width,
+        )
+        total_rows = max(len(donut), len(legend_lines))
+        for idx in range(total_rows):
+            row_line: charts.Line = [("  ", "text")]
+            if idx < len(donut):
+                row_line.extend(donut[idx])
+            else:
+                row_line.append((" " * 18, "text"))
+            if idx < len(legend_lines):
+                row_line.append(("   ", "text"))
+                row_line.extend(legend_lines[idx])
+            body.append(row_line)
+    else:
+        bar_width = max(8, width - 2)
+        body.append([(" ", "text"), *charts.stacked_share_bar(slices, bar_width)])
+        body.append([])
+        body.extend(
+            _responsive_pie_legend(
+                slices,
+                total,
+                max(12, width - 2),
+                title=title,
+                footer_note=footer_note,
+                highlight_key=highlight_key,
+                truncate_tail=truncate_tail,
+                format_value=format_value,
+                value_width=value_width,
+            )
+        )
+    body.append([])
+    return body
+
+
+def _responsive_telemetry_strip(total: Totals, width: int) -> list[charts.Line]:
+    """Wrap cache/timing telemetry cleanly when narrow instead of clipping at the right edge."""
+    lines: list[charts.Line] = []
+    if (
+        total.cache_reported
+        and total.input_tokens > 0
+        and (total.cache_read_tokens > 0 or total.cache_write_tokens > 0)
+    ):
+        read_pct = total.cache_read_tokens / total.input_tokens * 100
+        write_pct = total.cache_write_tokens / total.input_tokens * 100
+        fresh_pct = max(0.0, 100.0 - read_pct - write_pct)
+        cache_bar_w = max(10, min(28, width // 4)) if width >= 60 else 10
+        cache_slices = [
+            ("Read", total.cache_read_tokens, "cached", None),
+            ("Write", total.cache_write_tokens, "output", None),
+            ("Fresh", total.uncached_input_tokens, "track", None),
+        ]
+        bar_spans = charts._fine_stacked_bar(cache_slices, cache_bar_w)
+        chunks: list[charts.Line] = [
+            [(f"Read {read_pct:.1f}%", "cached")],
+            [(f"Write {write_pct:.1f}%", "output" if total.cache_write_tokens > 0 else "muted")],
+            [(f"Fresh {fresh_pct:.1f}%", "subtle")],
+        ]
+        lines.extend(
+            _wrap_chunks(
+                [("  Cache   ", "muted"), *bar_spans, ("  ", "text")],
+                chunks,
+                width,
+                sep=[(" \u00b7 ", "muted")],
+                indent="          ",
+            )
+        )
+    has_timing = total.duration_ns > 0 or total.avg_ttft_s is not None or total.tokens_per_second is not None
+    if has_timing:
+        items: list[charts.Line] = []
+        if total.duration_ns > 0:
+            items.append([(f"{charts.format_duration(total.duration_s)} total", "value")])
+        if total.reasoning_duration_ns > 0:
+            items.append([(f"{charts.format_duration(total.reasoning_duration_s)} thinking", "reasoning")])
+        if total.avg_ttft_s is not None:
+            items.append([(f"avg TTFT {charts.format_duration(total.avg_ttft_s)}", "accent")])
+        if total.tokens_per_second is not None:
+            items.append([(f"{charts.format_speed(total.tokens_per_second)} decode", "input")])
+        lines.extend(
+            _wrap_chunks([("  Timing  ", "muted")], items, width, sep=[(" \u00b7 ", "muted")], indent="          ")
+        )
+    if lines:
+        lines.append([])
+    return lines
+
+
+def _responsive_models_tab(
+    ledger: WorkspaceUsage | GlobalUsage,
+    width: int,
+    *,
+    scope_label: str = "All models",
+    scope_tag: str | None = None,
+    workspaces: int | None = None,
+    sort_by: str = "tokens",
+) -> tuple[list[charts.Line], list[charts.Line]]:
+    """Render ``Models``/``All Models`` filling full width with overflow detail rows when columns narrow."""
+    head = _responsive_summary(ledger, width, label=scope_label, scope_tag=scope_tag, workspaces=workspaces)
+    if not ledger.models:
+        empty_msg = (
+            "No model replies have been recorded in any workspace yet."
+            if workspaces is not None
+            else "No model replies have been recorded in this workspace yet."
+        )
+        return head, [[(empty_msg, "muted")]]
+
+    ranked = sorted(
+        ((entry.model, entry.tokens) for entry in ledger.models),
+        key=lambda item: charts._model_sort_key(item, sort_by),
+    )
+    pie_mode = sort_by
+    if pie_mode in ("time", "speed") and sum(charts._model_metric(tally, pie_mode) for _, tally in ranked) <= 0:
+        pie_mode = "tokens"
+    pie_ranked = (
+        ranked if pie_mode == sort_by else sorted(ranked, key=lambda item: charts._model_sort_key(item, pie_mode))
+    )
+    pie_slices, slice_roles = charts._model_pie_slices(pie_ranked, pie_mode)
+    metric_total = sum(charts._model_metric(tally, pie_mode) for _, tally in ranked)
+    metric_max = max((charts._model_metric(tally, pie_mode) for _, tally in ranked), default=0)
+    model_word = "model" if len(ranked) == 1 else "models"
+    scope_note = (
+        f"{len(ranked)} {model_word} across {workspaces} workspaces"
+        if workspaces is not None
+        else f"{len(ranked)} {model_word} in this workspace"
+    )
+    if pie_mode == "time":
+        center_label = charts.format_duration(metric_total / 1000.0)
+        format_value: Callable[[int], str] = charts._format_duration_metric
+        value_width = 6
+    elif pie_mode == "speed":
+        timed_output = sum(tally.timed_output_tokens for _, tally in ranked)
+        timed_ns = sum(tally.timed_duration_ns for _, tally in ranked)
+        aggregate_speed = timed_output / (timed_ns / 1_000_000_000) if timed_ns > 0 and timed_output > 0 else None
+        center_label = charts.format_speed(aggregate_speed)
+        format_value = charts._format_speed_metric
+        value_width = 7
+    else:
+        center_label = charts.compact(metric_total)
+        format_value = charts.compact
+        value_width = 6
+
+    body = _responsive_pie_section(
+        pie_slices,
+        metric_total,
+        width,
+        title=f"Share by model ({charts._model_metric_unit(pie_mode)})",
+        footer_note=scope_note,
+        center_text=center_label,
+        truncate_tail=False,
+        format_value=format_value,
+        value_width=value_width,
+    )
+    body.extend(_responsive_telemetry_strip(ledger.total, width))
+
+    has_timing = any(
+        tally.duration_ns > 0 or tally.avg_ttft_s is not None or tally.tokens_per_second is not None
+        for _, tally in ranked
+    )
+    rank_w = max(2, len(str(len(ranked))))
+    natural_name = max((display_width(name) for name, _ in ranked), default=12)
+
+    show_time = has_timing and width >= 118
+    show_perf = has_timing and width >= 102
+    show_req = width >= 94
+    show_reason = width >= 84
+    show_io = width >= 74
+    show_cache = width >= 54
+
+    def fixed_cols(bar_w: int) -> int:
+        cols = (rank_w + 3) + 2 + (bar_w + 1 if bar_w else 0) + 6 + 2 + charts.NUMBER
+        if show_io:
+            cols += 2 * (charts.NUMBER + 2)
+        if show_cache:
+            cols += charts.SHARE + 2
+        if show_reason:
+            cols += charts.NUMBER + 2
+        if show_perf:
+            cols += (6 + 2) + (7 + 2)
+        if show_time:
+            cols += 6 + 2
+        if show_req:
+            cols += 6 + 2
+        return cols
+
+    # Fill the full width: first satisfy the natural model name width, then grow the share bar up to 24 cells.
+    bar_w = 0
+    for candidate in (24, 20, 16, 12, 10, 8, 6, 0):
+        if width - fixed_cols(candidate) >= max(16, natural_name):
+            bar_w = candidate
+            break
+    else:
+        for candidate in (12, 10, 8, 6, 0):
+            if width - fixed_cols(candidate) >= min(max(12, natural_name), 22):
+                bar_w = candidate
+                break
+    name_room = max(8, width - fixed_cols(bar_w))
+
+    def col_head(label: str, col_w: int, sort_key: str, *, default_role: str = "subtle") -> tuple[str, str]:
+        active = sort_by == sort_key
+        text = f"{label}\u25bc" if active and display_width(label) + 1 <= col_w else label
+        return (charts.fit(text, col_w, right=True), "accent" if active else default_role)
+
+    share_col = (bar_w + 1 if bar_w else 0) + 6
+    header: charts.Line = [
+        (f"{'#':>{rank_w}}   ", "muted"),
+        (charts.fit("Model", name_room), "subtle"),
+        ("  ", "text"),
+        (charts.fit("Share", share_col, right=True), "subtle"),
+        ("  ", "text"),
+        col_head("Total", charts.NUMBER, "tokens"),
+    ]
+    if show_io:
+        header.extend((("  ", "text"), col_head("Input", charts.NUMBER, "input", default_role="input_label")))
+        header.extend((("  ", "text"), col_head("Output", charts.NUMBER, "output", default_role="output_label")))
+    if show_cache:
+        header.extend((("  ", "text"), (charts.fit("Cached", charts.SHARE, right=True), "cached_label")))
+    if show_reason:
+        header.extend((("  ", "text"), (charts.fit("Reason", charts.NUMBER, right=True), "subtle")))
+    if show_perf:
+        header.extend((("  ", "text"), (charts.fit("TTFT", 6, right=True), "muted")))
+        header.extend((("  ", "text"), col_head("Speed", 7, "speed", default_role="subtle")))
+    if show_time:
+        header.extend((("  ", "text"), col_head("Time", 6, "time", default_role="muted")))
+    if show_req:
+        header.extend((("  ", "text"), col_head("Req", 6, "requests", default_role="muted")))
+
+    table_w = min(width, charts.line_width(header))
+    body.append(header)
+    body.append([(charts.FINE_EMPTY * table_w, "track")])
+
+    detail_indent = " " * (rank_w + 3)
+    for rank, (name, tally) in enumerate(ranked, start=1):
+        rank_role = "rank_top" if rank == 1 else "accent" if rank == 2 else "muted"
+        dot_role = slice_roles.get(name, "muted")
+        metric_val = charts._model_metric(tally, pie_mode)
+        pct = f"{metric_val / metric_total * 100:4.1f}%" if metric_total > 0 else " 0.0%"
+        name_truncated = display_width(name) > name_room
+        shown_name = truncate(name, name_room, ellipsis=ELLIPSIS) if name_truncated else name
+        name_pad = " " * max(0, name_room - display_width(shown_name))
+        row: charts.Line = [
+            (f"{rank:>{rank_w}} ", rank_role),
+            ("\u25cf ", dot_role),
+            (shown_name, "heading"),
+            (name_pad, "text"),
+            ("  ", "text"),
+        ]
+        if bar_w:
+            row.extend(charts.fine_meter(metric_val, metric_max, bar_w, dot_role))
+            row.append((" ", "text"))
+        row.extend(
+            [
+                (f"{pct:>6}", "accent" if rank == 1 else "subtle"),
+                ("  ", "text"),
+                (f"{charts.compact(tally.total_tokens):>{charts.NUMBER}}", "value"),
+            ]
+        )
+        if show_io:
+            row.extend(
+                [
+                    ("  ", "text"),
+                    (
+                        f"{charts.compact(tally.input_tokens):>{charts.NUMBER}}",
+                        "text" if tally.input_tokens else "muted",
+                    ),
+                    ("  ", "text"),
+                    (
+                        f"{charts.compact(tally.output_tokens):>{charts.NUMBER}}",
+                        "text" if tally.output_tokens else "muted",
+                    ),
+                ]
+            )
+        if show_cache:
+            row.extend(
+                [
+                    ("  ", "text"),
+                    (
+                        f"{charts.percent(tally.cache_share):>{charts.SHARE}}",
+                        "cached_value" if tally.cache_share else "muted",
+                    ),
+                ]
+            )
+        if show_reason:
+            reason_text = charts.compact(tally.reasoning_tokens) if tally.reasoning_tokens > 0 else "\u2014"
+            row.extend(
+                [
+                    ("  ", "text"),
+                    (f"{reason_text:>{charts.NUMBER}}", "reasoning" if tally.reasoning_tokens > 0 else "muted"),
+                ]
+            )
+        if show_perf:
+            ttft_text = charts.format_duration(tally.avg_ttft_s) if tally.avg_ttft_s is not None else "\u2014"
+            speed_text = charts._format_speed_metric(charts._model_metric(tally, "speed"))
+            row.extend(
+                [
+                    ("  ", "text"),
+                    (f"{ttft_text:>6}", "accent" if tally.avg_ttft_s is not None else "muted"),
+                    ("  ", "text"),
+                    (f"{speed_text:>7}", "input" if tally.tokens_per_second is not None else "muted"),
+                ]
+            )
+        if show_time:
+            time_text = charts.format_duration(tally.duration_s) if tally.duration_ns > 0 else "\u2014"
+            row.extend([("  ", "text"), (f"{time_text:>6}", "subtle" if tally.duration_ns > 0 else "muted")])
+        if show_req:
+            row.extend([("  ", "text"), (f"{charts.compact(tally.requests):>6}", "subtle")])
+        body.append(row)
+
+        # Surface any truncated model name or omitted columns on compact indented detail lines so nothing is lost.
+        extras: list[charts.Line] = []
+        if name_truncated:
+            extras.append([(name, "subtle")])
+        if not show_io:
+            extras.append([(f"in {charts.compact(tally.input_tokens)}", "input")])
+            extras.append([(f"out {charts.compact(tally.output_tokens)}", "output")])
+        if not show_cache and tally.cache_share is not None:
+            extras.append([(f"cached {charts.percent(tally.cache_share)}", "cached")])
+        if not show_reason and tally.reasoning_tokens > 0:
+            extras.append([(f"reason {charts.compact(tally.reasoning_tokens)}", "reasoning")])
+        if not show_perf:
+            if tally.avg_ttft_s is not None:
+                extras.append([(f"TTFT {charts.format_duration(tally.avg_ttft_s)}", "accent")])
+            if tally.tokens_per_second is not None:
+                extras.append([(f"{charts.format_speed(tally.tokens_per_second)}", "input")])
+        if not show_time and tally.duration_ns > 0:
+            extras.append([(f"time {charts.format_duration(tally.duration_s)}", "subtle")])
+        if not show_req:
+            extras.append([(f"{charts.compact(tally.requests)} req", "muted")])
+        if extras and width >= 24:
+            body.extend(
+                _wrap_chunks(
+                    [(detail_indent, "text")],
+                    extras,
+                    width,
+                    sep=[(" \u00b7 ", "muted")],
+                    indent=detail_indent,
+                )
+            )
+    return head, body
+
+
+def _responsive_sessions_tab(
+    ledger: WorkspaceUsage | GlobalUsage,
+    width: int,
+    *,
+    show_workspace: bool | None = None,
+    scope_label: str = "All models",
+    scope_tag: str | None = None,
+    workspaces: int | None = None,
+) -> tuple[list[charts.Line], list[charts.Line]]:
+    """Render ``Sessions`` filling full width without artificial title/workspace caps, 1 row per session."""
+    head = _responsive_summary(ledger, width, label=scope_label, scope_tag=scope_tag, workspaces=workspaces)
+    if not ledger.sessions:
+        empty_msg = (
+            "No sessions have been recorded in any workspace yet."
+            if workspaces is not None
+            else "This workspace has no sessions yet."
+        )
+        return head, [[(empty_msg, "muted")]]
+
+    most_in = max(row.tokens.input_tokens for row in ledger.sessions)
+    most_out = max(row.tokens.output_tokens for row in ledger.sessions)
+    has_ws = any(row.workspace for row in ledger.sessions) if show_workspace is None else show_workspace
+    stamp, count = charts.stamp_columns(width)
+    prefix = count * (stamp + 2)
+    share = charts.shows_share(width)
+
+    natural_title = max((display_width(row.title or "(untitled)") for row in ledger.sessions), default=18)
+    natural_ws = (
+        max(
+            (display_width(charts.workspace_short_name(row.workspace)) for row in ledger.sessions if row.workspace),
+            default=9,
+        )
+        if has_ws
+        else 0
+    )
+
+    def spare(track_w: int) -> int:
+        col = track_w + 1 + charts.NUMBER if track_w else charts.NUMBER
+        extra = charts.cache_column(track_w) + 2 if share else 0
+        return width - (prefix + 2 + 2 * (col + 2) + extra)
+
+    ws_room = 0
+    track = 0
+    if has_ws:
+        # Prefer showing full titles and workspace names before widening bars unnecessarily.
+        desired_ws = max(10, min(28, natural_ws))
+        desired_combined = min(max(36, natural_title + desired_ws + 2), max(36, width // 2))
+        for candidate in (16, 12, 8, 6, 0):
+            avail = spare(candidate)
+            if avail >= desired_combined:
+                track = candidate
+                break
+        else:
+            for candidate in (12, 8, 6, 0):
+                if spare(candidate) >= 30:
+                    track = candidate
+                    break
+        avail = spare(track)
+        if avail >= 30:
+            ws_room = max(10, min(desired_ws, avail // 3))
+            title_room = max(12, avail - ws_room - 2)
+        else:
+            ws_room = 0
+            title_room = max(0, avail)
+    else:
+        desired_title = min(max(24, natural_title), max(24, width - prefix - 32))
+        for candidate in (18, 14, 10, 6, 0):
+            if spare(candidate) >= desired_title:
+                track = candidate
+                break
+        else:
+            for candidate in (14, 10, 6, 0):
+                if spare(candidate) >= 18:
+                    track = candidate
+                    break
+        title_room = max(0, spare(track))
+
+    column = track + 1 + charts.NUMBER if track else charts.NUMBER
+    heading_line: charts.Line = []
+    if count == 2:
+        heading_line.append((charts.fit("Began", stamp) + "  ", "muted"))
+    heading_line.append((charts.fit("Updated", stamp) + "  ", "muted"))
+    if ws_room:
+        heading_line.append((f"{charts.fit('Workspace', ws_room)}  ", "subtle"))
+    heading_line.append((f"{charts.fit('Title', title_room)}  ", "subtle"))
+    heading_line.append((charts.fit("Input", column, right=not track) + "  ", "input_label"))
+    heading_line.append((charts.fit("Output", column, right=not track) + "  ", "output_label"))
+    if share:
+        heading_line.append((charts.fit("Cached", charts.cache_column(track), right=not track), "cached_label"))
+    else:
+        text, role = heading_line[-1]
+        heading_line[-1] = (text.rstrip(), role)
+    head.append(heading_line)
+    if track:
+        head.append(
+            [
+                (
+                    truncate(
+                        "Token bars: log scale against the busiest session. Cached bar: 0\u2013100%, full is all of it.",
+                        width,
+                        ellipsis=ELLIPSIS,
+                    ),
+                    "muted",
+                )
+            ]
+        )
+
+    body: list[charts.Line] = []
+    for row in ledger.sessions:
+        body.append(
+            charts._session_line(row, title_room, track, most_in, most_out, stamp, count, share, ws_room=ws_room)
+        )
+    return head, body
+
+
+def _responsive_workspaces_tab(
+    ledger: GlobalUsage,
+    width: int,
+    *,
+    current_workspace: str | None = None,
+    scope_tag: str | None = "Global",
+    sort_by: str = "tokens",
+    selected_index: int | None = None,
+) -> tuple[list[charts.Line], list[charts.Line], tuple[WorkspaceTotals, bool, bool] | None]:
+    """Render ``Workspaces`` filling full width and report whether the selected row needs a detail strip."""
+    ws_count = len(ledger.workspaces)
+    ws_word = "workspace" if ws_count == 1 else "workspaces"
+    head = _responsive_summary(ledger, width, label=f"{ws_count} {ws_word}", scope_tag=scope_tag, workspaces=ws_count)
+    if not ledger.workspaces:
+        return head, [[("No model replies have been recorded in any workspace yet.", "muted")]], None
+
+    ranked = charts.ranked_workspaces(ledger, sort_by)
+    metric_mode = "tokens" if sort_by == "recent" else sort_by
+    pie_sort = "tokens" if sort_by == "recent" else sort_by
+    pie_ranked = ranked if pie_sort == sort_by else charts.ranked_workspaces(ledger, pie_sort)
+    pie_slices, slice_roles = charts._pie_slices(pie_ranked, pie_sort)
+    metric_total = sum(charts._metric_of(entry, metric_mode) for entry in ranked)
+    metric_max = max((charts._metric_of(entry, metric_mode) for entry in ranked), default=0)
+
+    has_current = current_workspace is not None and any(entry.workspace == current_workspace for entry in ranked)
+    note_parts = [f"{len(ranked)} active {ws_word}"]
+    if has_current:
+        note_parts.append("* current")
+    body = _responsive_pie_section(
+        pie_slices,
+        metric_total,
+        width,
+        title=f"Share by workspace ({charts._metric_unit(metric_mode)})",
+        footer_note="  \u00b7  ".join(note_parts),
+        highlight_key=current_workspace,
+        truncate_tail=True,
+    )
+
+    rank_w = max(2, len(str(len(ranked))))
+    natural_name = max(
+        (
+            display_width(charts.workspace_display_path(entry.workspace))
+            + (2 if current_workspace is not None and entry.workspace == current_workspace else 0)
+            for entry in ranked
+        ),
+        default=16,
+    )
+    show_updated = width >= 96
+    show_sess = width >= 86
+    show_io = width >= 76
+    show_cache = width >= 56
+
+    def fixed_cols(bar_w: int) -> int:
+        cols = (rank_w + 5) + 2 + (bar_w + 1 if bar_w else 0) + 6 + 2 + charts.NUMBER
+        if show_io:
+            cols += 2 * (charts.NUMBER + 2)
+        if show_cache:
+            cols += charts.SHARE + 2
+        if show_sess:
+            cols += 5 + 2
+        if show_updated:
+            cols += 6 + 2
+        return cols
+
+    bar_w = 0
+    for candidate in (24, 20, 16, 12, 10, 8, 6, 0):
+        if width - fixed_cols(candidate) >= max(16, natural_name):
+            bar_w = candidate
+            break
+    else:
+        for candidate in (12, 10, 8, 6, 0):
+            if width - fixed_cols(candidate) >= 16:
+                bar_w = candidate
+                break
+    name_room = max(8, width - fixed_cols(bar_w))
+    share_col = (bar_w + 1 if bar_w else 0) + 6
+
+    def col_head(label: str, col_w: int, sort_key: str, *, default_role: str = "subtle") -> tuple[str, str]:
+        active = sort_by == sort_key
+        text = f"{label}\u25bc" if active and display_width(label) + 1 <= col_w else label
+        return (charts.fit(text, col_w, right=True), "accent" if active else default_role)
+
+    header: charts.Line = [
+        (f"  {'#':>{rank_w}}   ", "muted"),
+        (charts.fit("Workspace", name_room), "subtle"),
+        ("  ", "text"),
+        (charts.fit("Share", share_col, right=True), "subtle"),
+        ("  ", "text"),
+        col_head("Total", charts.NUMBER, "tokens"),
+    ]
+    if show_io:
+        header.extend((("  ", "text"), col_head("Input", charts.NUMBER, "input", default_role="input_label")))
+        header.extend((("  ", "text"), col_head("Output", charts.NUMBER, "output", default_role="output_label")))
+    if show_cache:
+        header.extend((("  ", "text"), (charts.fit("Cached", charts.SHARE, right=True), "cached_label")))
+    if show_sess:
+        header.extend((("  ", "text"), col_head("Sess", 5, "sessions", default_role="subtle")))
+    if show_updated:
+        header.extend((("  ", "text"), col_head("Date", 6, "recent", default_role="muted")))
+
+    table_w = min(width, charts.line_width(header))
+    body.append(header)
+    body.append([(charts.FINE_EMPTY * table_w, "track")])
+
+    dropped_cols = not (show_io and show_cache and show_sess and show_updated)
+    selected_detail: tuple[WorkspaceTotals, bool, bool] | None = None
+    for idx, entry in enumerate(ranked):
+        rank = idx + 1
+        is_selected = selected_index is not None and idx == selected_index
+        is_current = current_workspace is not None and entry.workspace == current_workspace
+        dot_role = slice_roles.get(entry.workspace, "muted")
+        rank_role = "rank_top" if rank == 1 else "accent" if rank == 2 else "muted"
+        display = charts.workspace_display_path(entry.workspace)
+        path_budget = max(4, name_room - (2 if is_current else 0))
+        path_truncated = display_width(display) > path_budget
+        shown_path = tail_text(display, path_budget) if path_truncated else display
+        used_name = display_width(shown_path) + (2 if is_current else 0)
+        name_pad = " " * max(0, name_room - used_name)
+
+        metric_val = charts._metric_of(entry, metric_mode)
+        pct = f"{metric_val / metric_total * 100:4.1f}%" if metric_total > 0 else " 0.0%"
+        pointer = "\u25b8 " if is_selected else "  "
+        row: charts.Line = [
+            (pointer, "accent" if is_selected else "text"),
+            (f"{rank:>{rank_w}} ", rank_role),
+            ("\u25cf ", dot_role),
+            (shown_path, "heading" if (is_current or is_selected) else "text"),
+        ]
+        if is_current:
+            row.append((" *", "accent"))
+        row.append((name_pad + "  ", "text"))
+        if bar_w:
+            row.extend(charts.fine_meter(metric_val, metric_max, bar_w, dot_role))
+            row.append((" ", "text"))
+        row.extend(
+            [
+                (f"{pct:>6}", "accent" if (rank == 1 or is_current or is_selected) else "subtle"),
+                ("  ", "text"),
+                (f"{charts.compact(entry.tokens.total_tokens):>{charts.NUMBER}}", "value"),
+            ]
+        )
+        if show_io:
+            row.extend(
+                [
+                    ("  ", "text"),
+                    (
+                        f"{charts.compact(entry.tokens.input_tokens):>{charts.NUMBER}}",
+                        "text" if entry.tokens.input_tokens else "muted",
+                    ),
+                    ("  ", "text"),
+                    (
+                        f"{charts.compact(entry.tokens.output_tokens):>{charts.NUMBER}}",
+                        "text" if entry.tokens.output_tokens else "muted",
+                    ),
+                ]
+            )
+        if show_cache:
+            row.extend(
+                [
+                    ("  ", "text"),
+                    (
+                        f"{charts.percent(entry.tokens.cache_share):>{charts.SHARE}}",
+                        "cached_value" if entry.tokens.cache_share else "muted",
+                    ),
+                ]
+            )
+        if show_sess:
+            row.extend([("  ", "text"), (f"{entry.sessions:>5}", "subtle")])
+        if show_updated:
+            date_str = charts._stamp(entry.updated.astimezone(), 6).strip() if entry.updated is not None else "\u2014"
+            row.extend([("  ", "text"), (f"{date_str:>6}", "muted")])
+        if is_selected:
+            row = [(text, f"sel:{role}") for text, role in row]
+            selected_detail = (entry, path_truncated, dropped_cols)
+        body.append(row)
+
+    return head, body, selected_detail
+
+
+def _responsive_calendar_tab(
+    ledger: WorkspaceUsage | GlobalUsage,
+    width: int,
+    today: date,
+    selected: date,
+    *,
+    scope_label: str = "All models",
+    scope_tag: str | None = None,
+    workspaces: int | None = None,
+    window: str = "all",
+) -> tuple[list[charts.Line], list[charts.Line]]:
+    """Render ``Calendar`` with wrapped day facts and full-width model/workspace breakdowns."""
+    _, base_body, _, _ = charts.calendar_tab(
+        ledger,
+        width,
+        today,
+        selected,
+        scope_label=scope_label,
+        scope_tag=scope_tag,
+        workspaces=workspaces,
+        window=window,
+    )
+    head = _responsive_summary(ledger, width, label=scope_label, scope_tag=scope_tag, workspaces=workspaces)
+    # Keep the exact calendar heatmap grid + legend (first 11 lines: months + 7 weekday rows + blank + legend + blank).
+    body: list[charts.Line] = list(base_body[:11])
+
+    # Selected day facts & streaks, wrapped cleanly on narrow screens.
+    days = charts._days(ledger)
+    tally = days.get(selected)
+    name = f"{charts.WEEKDAYS[(selected.weekday() + 1) % 7]} {selected.day} {charts.MONTHS[selected.month - 1]} {selected.year}"
+    if tally is None or tally.total_tokens == 0:
+        body.append([("\u25c7 ", "muted"), (name, "heading"), ("   nothing spent", "muted")])
+    else:
+        day_chunks: list[charts.Line] = [
+            [(f"{charts.compact(tally.total_tokens)} tokens", "value")],
+            [(f"\u2191 in {charts.compact(tally.input_tokens)}", "input")],
+            [(f"\u2193 out {charts.compact(tally.output_tokens)}", "output")],
+            [(f"\u26a1 cached {charts.percent(tally.cache_share)}", "cached")],
+            [(f"{tally.requests:,} requests", "subtle")],
+        ]
+        body.extend(
+            _wrap_chunks(
+                [("\u25c6 ", "accent"), (name, "heading"), ("   ", "text")], day_chunks, width, sep=[("   ", "text")]
+            )
+        )
+    if days:
+        busiest = max(days.items(), key=lambda item: (item[1].total_tokens, item[0]))
+        longest, current = charts.streaks(days, today)
+        active = sum(1 for item in days.values() if item.total_tokens > 0)
+        busiest_date = f"{busiest[0].day} {charts.MONTHS[busiest[0].month - 1]} {busiest[0].year}"
+        streak_chunks: list[charts.Line] = [
+            [(f"{active}", "accent"), (" active days", "muted")],
+            [("longest streak ", "muted"), (f"{longest}", "rank_top")],
+            [("current streak ", "muted"), (f"{current}", "input" if current > 0 else "muted")],
+            [
+                ("busiest ", "muted"),
+                (busiest_date, "subtle"),
+                (f" ({charts.compact(busiest[1].total_tokens)})", "reasoning"),
+            ],
+        ]
+        body.extend(_wrap_chunks([], streak_chunks, width, sep=[(" \u00b7 ", "muted")], indent="  "))
+
+    # Full-width selected-day breakdown (no artificial 28-col label cap; wraps cleanly when narrow).
+    entry = next((item for item in ledger.days if item.day == selected), None)
+    if entry is not None and entry.tokens.total_tokens > 0:
+        day_total = entry.tokens.total_tokens
+        label_cap = max(16, width - 34)
+
+        def breakdown_lines(prefix: str, items: Sequence[tuple[str, int]], *, tail: bool) -> list[charts.Line]:
+            chunks: list[charts.Line] = []
+            for idx, (raw_name, tokens) in enumerate(items[:3]):
+                pct = tokens / day_total * 100
+                shown = tail_text(raw_name, label_cap) if tail else truncate(raw_name, label_cap, ellipsis=ELLIPSIS)
+                chunks.append(
+                    [
+                        ("\u25cf ", f"pie{idx}"),
+                        (shown, "text"),
+                        (f" {pct:.1f}%", "subtle"),
+                        (f" ({charts.compact(tokens)})", "muted"),
+                    ]
+                )
+            return _wrap_chunks(
+                [(prefix, "muted")],
+                chunks,
+                width,
+                sep=[("  \u00b7  ", "muted")],
+                indent=" " * display_width(prefix),
+            )
+
+        if entry.models:
+            body.extend(
+                breakdown_lines("  Models      ", [(m.model, m.tokens.total_tokens) for m in entry.models], tail=False)
+            )
+        if entry.workspaces:
+            body.extend(
+                breakdown_lines(
+                    "  Workspaces  ",
+                    [(charts.workspace_display_path(p), t.total_tokens) for p, t in entry.workspaces],
+                    tail=True,
+                )
+            )
+
+    # Trend micro-charts from charts._calendar_trends, wrapping any wide metric suffix cleanly on narrow widths.
+    for trend_line in charts._calendar_trends(ledger, today, selected, width, window=window):
+        if charts.line_width(trend_line) <= width:
+            body.append(trend_line)
+            continue
+        split_at = next(
+            (i for i, (txt, _role) in enumerate(trend_line) if txt.strip().startswith(("avg ", "peak "))),
+            None,
+        )
+        if split_at is not None and split_at > 0:
+            body.append(trend_line[:split_at])
+            tail_line = list(trend_line[split_at:])
+            first_txt, first_role = tail_line[0]
+            tail_line[0] = (" " * 10 + first_txt.lstrip(), first_role)
+            body.append(tail_line)
+        else:
+            body.append(trend_line)
+
+    return head, body
 
 
 class UsagePage(Widget):
@@ -157,6 +1052,7 @@ class UsagePage(Widget):
         self._body_rows = 0
         self._tab_hitboxes: list[TabHitbox] = []
         self._scope_hitbox: tuple[int, int] | None = None
+        self._selected_workspace_detail: tuple[WorkspaceTotals, bool, bool] | None = None
         self._closed = False
         self._load_task: asyncio.Task[None] | None = None
         self._load_error: str | None = None
@@ -264,12 +1160,14 @@ class UsagePage(Widget):
     # -- content ------------------------------------------------------------
     def lines(self, width: int) -> tuple[list[charts.Line], list[charts.Line]]:
         """Return the open tab's fixed heading lines and its scrolling body."""
+        self._selected_workspace_detail = None
         if self._is_global_view():
             self._ensure_global_loaded()
             global_data = self._effective_global_ledger()
             if global_data is None:
                 if self._load_error is not None:
-                    return [], [[(f"Could not load global usage: {self._load_error} (press g to retry).", "muted")]]
+                    msg = f"Could not load global usage: {self._load_error} (press g to retry)."
+                    return [], [[(row, "muted")] for row in wrap_words(msg, max(12, width))]
                 return [], [[("Loading usage across all workspaces\u2026", "muted")]]
             ws_count = len(global_data.workspaces)
             ws_word = "workspace" if ws_count == 1 else "workspaces"
@@ -280,7 +1178,7 @@ class UsagePage(Widget):
                     self.selected_workspace = min(max(0, self.selected_workspace), ws_count - 1)
                 else:
                     self.selected_workspace = 0
-                return charts.workspaces_tab(
+                head, body, detail = _responsive_workspaces_tab(
                     global_data,
                     width,
                     current_workspace=self.workspace_path,
@@ -288,8 +1186,10 @@ class UsagePage(Widget):
                     sort_by=self.sort_by,
                     selected_index=self.selected_workspace if ws_count else None,
                 )
+                self._selected_workspace_detail = detail
+                return head, body
             if self.tab_name == "All Models":
-                return charts.models_tab(
+                return _responsive_models_tab(
                     global_data,
                     width,
                     scope_label=global_label,
@@ -298,7 +1198,7 @@ class UsagePage(Widget):
                     sort_by=self.model_sort_by,
                 )
             if self.tab_name == "Sessions":
-                return charts.sessions_tab(
+                return _responsive_sessions_tab(
                     global_data,
                     width,
                     show_workspace=True,
@@ -306,7 +1206,7 @@ class UsagePage(Widget):
                     scope_tag=badge,
                     workspaces=ws_count,
                 )
-            head, body, _, _ = charts.calendar_tab(
+            return _responsive_calendar_tab(
                 global_data,
                 width,
                 self.today,
@@ -316,22 +1216,21 @@ class UsagePage(Widget):
                 workspaces=ws_count,
                 window=self.window,
             )
-            return head, body
 
         ws_ledger = self._effective_workspace_ledger()
         if self.inspected_workspace is not None:
             ws_title = charts.workspace_display_path(self.inspected_workspace)
             scope_tag: str | None = self._scope_badge("Inspect")
-            scope_label = tail_text(ws_title, max(12, min(40, width // 2)))
+            scope_label = tail_text(ws_title, max(12, min(60, width // 2)))
         elif self._has_global:
             ws_title = self.workspace or "This workspace"
             scope_tag = self._scope_badge("Workspace")
-            scope_label = tail_text(ws_title, max(12, min(40, width // 2)))
+            scope_label = tail_text(ws_title, max(12, min(60, width // 2)))
         else:
             scope_tag = self.window_label if self.window != "all" else None
             scope_label = "All models"
         if self.tab_name == "Models":
-            return charts.models_tab(
+            return _responsive_models_tab(
                 ws_ledger,
                 width,
                 scope_label=scope_label,
@@ -339,14 +1238,14 @@ class UsagePage(Widget):
                 sort_by=self.model_sort_by,
             )
         if self.tab_name == "Sessions":
-            return charts.sessions_tab(
+            return _responsive_sessions_tab(
                 ws_ledger,
                 width,
                 show_workspace=None if self.inspected_workspace is None else False,
                 scope_label=scope_label,
                 scope_tag=scope_tag,
             )
-        head, body, _, _ = charts.calendar_tab(
+        return _responsive_calendar_tab(
             ws_ledger,
             width,
             self.today,
@@ -355,7 +1254,6 @@ class UsagePage(Widget):
             scope_tag=scope_tag,
             window=self.window,
         )
-        return head, body
 
     # -- input --------------------------------------------------------------
     def _stop_loading(self) -> None:
@@ -762,12 +1660,19 @@ class UsagePage(Widget):
         top = head_y + len(head) + 1
         footer_y = rect.bottom - 1
         bottom_rule_y = footer_y - 1
-        has_bottom_rule = bottom_rule_y > top + 2
-        body_end = bottom_rule_y if has_bottom_rule else footer_y
+        detail_lines = self._workspace_detail_lines(room) if rect.height >= 12 else []
+        if detail_lines and bottom_rule_y - len(detail_lines) <= top + 2:
+            detail_lines = []
+        has_bottom_rule = bottom_rule_y - len(detail_lines) > top + 2
+        detail_top = (bottom_rule_y - len(detail_lines)) if detail_lines else bottom_rule_y
+        body_end = detail_top if detail_lines else (bottom_rule_y if has_bottom_rule else footer_y)
         self._body_rows = max(0, body_end - top)
         self.offset = min(self.offset, max(0, len(body) - self._body_rows))
         for row, line in enumerate(body[self.offset : self.offset + self._body_rows]):
             self._draw(canvas, x, top + row, line, room)
+        if detail_lines:
+            for row, line in enumerate(detail_lines):
+                self._draw(canvas, x, detail_top + row, line, room)
         if has_bottom_rule:
             draw_rule(canvas, theme, x, bottom_rule_y, room, background=surface)
             if len(body) > self._body_rows:
@@ -792,8 +1697,52 @@ class UsagePage(Widget):
             background=surface,
         )
 
+    def _workspace_detail_lines(self, room: int) -> list[charts.Line]:
+        """Return a compact detail strip for the selected workspace when its path or columns were clipped."""
+        detail = self._selected_workspace_detail
+        if detail is None or room < 20:
+            return []
+        entry, path_truncated, dropped_cols = detail
+        if not (path_truncated or dropped_cols):
+            return []
+        display = charts.workspace_display_path(entry.workspace)
+        max_lines = 3 if self.rect.height >= 20 else 2
+        lines: list[charts.Line] = []
+        if path_truncated:
+            path_room = max(8, room - 2)
+            path_budget = max_lines - (1 if dropped_cols else 0)
+            wrapped_path = wrap_columns(display, path_room)
+            if len(wrapped_path) > path_budget:
+                shown_tail = tail_text(display, path_room)
+                lines.append([("\u25b8 ", "accent"), (shown_tail, "heading")])
+            else:
+                for idx, part in enumerate(wrapped_path):
+                    prefix = "\u25b8 " if idx == 0 else "  "
+                    lines.append([(prefix, "accent" if idx == 0 else "text"), (part, "heading")])
+        if dropped_cols and len(lines) < max_lines:
+            date_str = charts._stamp(entry.updated.astimezone(), 6).strip() if entry.updated is not None else "\u2014"
+            chunks: list[charts.Line] = [
+                [(f"in {charts.compact(entry.tokens.input_tokens)}", "input")],
+                [(f"out {charts.compact(entry.tokens.output_tokens)}", "output")],
+                [(f"cached {charts.percent(entry.tokens.cache_share)}", "cached")],
+                [(f"{entry.sessions} sess", "subtle")],
+                [(date_str, "muted")],
+            ]
+            lead = "  " if lines else "\u25b8 "
+            lead_role = "text" if lines else "accent"
+            lines.extend(
+                _wrap_chunks(
+                    [(lead, lead_role)],
+                    chunks,
+                    room,
+                    sep=[(" \u00b7 ", "muted")],
+                    indent="  ",
+                )
+            )
+        return lines[:max_lines]
+
     def _right_header_spans(self, theme: Theme, surface: str, room: int) -> tuple[Span, ...]:
-        ws_budget = max(12, min(36, room // 3))
+        ws_budget = max(12, min(72, room // 2))
         win_suffix = f" \u00b7 {self.window_label}" if self.window != "all" else ""
         if self._has_global:
             if self.inspected_workspace is not None:
