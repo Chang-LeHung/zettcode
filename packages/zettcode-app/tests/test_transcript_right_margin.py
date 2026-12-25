@@ -36,9 +36,9 @@ from zettcode.plugin_api.presenters import (
     ToolDisplayMode,
     right_margin,
 )
-from zettcode.presenters.presenters import DEFAULT_PRESENTERS
-from zettcode.tui import DARK, MouseAction, MouseEvent, Rect, TuiApp
-from zettcode.tui.render import DEFAULT_STYLE
+from zettcode.presenters.presenters import DEFAULT_PRESENTERS, MESSAGE_FOLLOW_HINT
+from zettcode.tui import DARK, SEPARATOR, MouseAction, MouseEvent, Rect, TuiApp
+from zettcode.tui.render import DEFAULT_STYLE, display_width
 
 LONG_EN = "The quick brown fox jumps over the lazy dog and keeps running far past the edge of the frame. " * 3
 LONG_ZH = "中文文本继续延伸并且需要换行而不能碰到右边缘，还要保持左侧同样的留白。" * 5
@@ -348,6 +348,63 @@ def test_relay_surface_and_text_wrap_inside_the_right_margin():
     body = content[1:]
     assert len(body) == 2
     assert "".join(row.text[2:].rstrip() for row in body) == text
+
+
+def test_session_message_outcome_and_follow_hint_spend_the_whole_inner_width():
+    outcome = "Delivered to worker: " + "reason " * 30
+    long = MessageEntry(
+        id=1,
+        call_id="c1",
+        tool="send_message",
+        title="Message to worker",
+        to="worker",
+        message="word " * 40,
+        text=outcome,
+        duration=1.0,
+        status=EntryStatus.COMPLETED,
+        expanded=True,
+    )
+    transcript = Transcript(clock=lambda: 0.0)
+    transcript.replace([long])
+    width = 80
+    source = TranscriptSource(transcript, theme=DARK)
+    rows = [source.line(index, width) for index in range(source.count(width))]
+    limit = width - CONTENT_RIGHT_MARGIN
+
+    assert all(row.width <= limit for row in rows)
+    outcomes = [row for row in rows if row.text.lstrip().startswith("\u2192")]
+    assert outcomes and max(row.width for row in outcomes) == limit, [row.text for row in outcomes]
+
+    # The inline follow hint fills the same body width as the message and outcome rows at the exact fit,
+    # and moves to its own row one column narrower instead of intruding on the right margin.
+    hint = MessageEntry(
+        id=2,
+        call_id="c2",
+        tool="send_message",
+        title="Message to worker",
+        to="worker",
+        message="hi",
+        text="ok",
+        duration=1.0,
+        status=EntryStatus.COMPLETED,
+        expanded=True,
+    )
+    transcript = Transcript(clock=lambda: 0.0)
+    transcript.replace([hint])
+    suffix = display_width(f" {SEPARATOR} {MESSAGE_FOLLOW_HINT}")
+    fit = CONTENT_RIGHT_MARGIN + CONTENT_INDENT * 2 + display_width("ok") + suffix
+    source = TranscriptSource(transcript, theme=DARK)
+    rows = [source.line(index, fit) for index in range(source.count(fit))]
+    outcome = next(row for row in rows if "\u2192 ok" in row.text)
+    assert "Follow in /hub" in outcome.text
+    assert outcome.width == fit - CONTENT_RIGHT_MARGIN
+
+    source = TranscriptSource(transcript, theme=DARK)
+    rows = [source.line(index, fit - 1) for index in range(source.count(fit - 1))]
+    outcome = next(row for row in rows if "\u2192 ok" in row.text)
+    assert "Follow in /hub" not in outcome.text
+    assert rows[-1].text.strip() == MESSAGE_FOLLOW_HINT
+    assert all(row.width <= fit - 1 - CONTENT_RIGHT_MARGIN for row in rows)
 
 
 def test_compact_tool_groups_and_the_expand_hint_keep_the_right_margin():

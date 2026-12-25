@@ -555,10 +555,11 @@ quadratic.
 
 `Presenter.block` lays every row out inside the transcript's breathing room: a non-gutter row is indented by
 `CONTENT_INDENT` and every row (the gutter ones included) keeps `CONTENT_RIGHT_MARGIN`, the same two columns,
-clear on the right. `content_width(width, left=...)` is the shared sum of both margins, `ReservedRight` narrows a
-width-sensitive source such as streamed Markdown by the same reserve, and the full-width user and relay surfaces
-end before it; both margins shrink on a narrow row so at least one column of content remains. The boot frame's
-welcome banner uses the same box so the placeholder and the shell paint the same row.
+clear on the right. `content_width(width, left=...)` returns the columns left after both margins, `ReservedRight`
+narrows a width-sensitive source such as streamed Markdown by the same reserve, and the full-width user and relay
+surfaces end before it; both margins shrink on a narrow row so at least one column of content remains. A
+presenter's `lines` receives that inner width, so a built-in or plugin presenter never reserves the right margin a
+second time. The boot frame's welcome banner uses the same box so the placeholder and the shell paint the same row.
 
 These components share `render/rich_text.py` with the `RichText` widget, so
 wrapping, indentation, alignment, and clipping live in the framework instead of

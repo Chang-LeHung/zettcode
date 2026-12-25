@@ -101,7 +101,11 @@ def _tree_lead(index: int, total: int, has_more: bool = False) -> str:
 
 
 class BotToolsPresenter(Presenter[ToolEntry]):
-    """Renders Bot orchestration tool calls as clean tables and structured cards in the transcript."""
+    """Renders Bot orchestration tool calls as clean tables and structured cards in the transcript.
+
+    Rows fill the width the transcript hands in, which already excludes the transcript's right margin, so only the
+    tree hook's own columns come off before a table or a card takes the rest.
+    """
 
     gutter = True
     priority = 20
@@ -289,7 +293,7 @@ class BotToolsPresenter(Presenter[ToolEntry]):
 
     @staticmethod
     def _error_rows(message: str, width: int, theme: Theme, muted: Style) -> list[TextLine]:
-        room = max(12, width - CONTENT_INDENT * 2 - 2)
+        room = max(12, width - CONTENT_INDENT * 2)
         wrapped = wrap_words(message, room) or [message]
         err_style = Style(foreground=theme.error)
         return [
@@ -317,7 +321,7 @@ class BotToolsPresenter(Presenter[ToolEntry]):
         shown = tasks[:limit]
         omitted = max(0, len(tasks) - len(shown))
 
-        avail = max(32, width - CONTENT_INDENT * 2 - 2)
+        avail = max(32, width - CONTENT_INDENT * 2)
         id_w = min(10, max(6, max(display_width(str(t.get("task_id", ""))) for t in shown)))
         status_w = 10
         show_branch = avail >= 52
@@ -396,7 +400,7 @@ class BotToolsPresenter(Presenter[ToolEntry]):
 
     @staticmethod
     def _dispatch_card_rows(payload: dict[str, Any], width: int, theme: Theme, muted: Style) -> list[TextLine]:
-        room = max(20, width - CONTENT_INDENT * 2 - 2)
+        room = max(20, width - CONTENT_INDENT * 2)
         items: list[tuple[str, str, str]] = []
         tid = str(payload.get("task_id", ""))
         branch = str(payload.get("branch") or "")
@@ -451,7 +455,7 @@ class BotToolsPresenter(Presenter[ToolEntry]):
         *,
         expanded: bool,
     ) -> list[TextLine]:
-        room = max(20, width - CONTENT_INDENT * 2 - 2)
+        room = max(20, width - CONTENT_INDENT * 2)
         rows_spec: list[tuple[str, str, str]] = []
         meta_bits: list[str] = []
         if payload.get("branch"):
@@ -512,7 +516,7 @@ class BotToolsPresenter(Presenter[ToolEntry]):
 
     @staticmethod
     def _cancel_card_rows(payload: dict[str, Any], width: int, theme: Theme, muted: Style) -> list[TextLine]:
-        room = max(20, width - CONTENT_INDENT * 2 - 2)
+        room = max(20, width - CONTENT_INDENT * 2)
         status = str(payload.get("status") or "cancelled")
         items: list[tuple[str, str, str]] = [
             ("Status", status, theme.addition if status == "cancelled" else theme.warning)
@@ -524,7 +528,7 @@ class BotToolsPresenter(Presenter[ToolEntry]):
 
     @staticmethod
     def _delete_card_rows(payload: dict[str, Any], width: int, theme: Theme, muted: Style) -> list[TextLine]:
-        room = max(20, width - CONTENT_INDENT * 2 - 2)
+        room = max(20, width - CONTENT_INDENT * 2)
         tid = str(payload.get("task_id", ""))
         title = str(payload.get("title", ""))
         subject = f"{tid} · {title}" if tid and title else (tid or title)
@@ -536,7 +540,7 @@ class BotToolsPresenter(Presenter[ToolEntry]):
 
     @staticmethod
     def _fallback_rows(text: str, width: int, theme: Theme, muted: Style) -> list[TextLine]:
-        room = max(16, width - CONTENT_INDENT * 2 - 2)
+        room = max(16, width - CONTENT_INDENT * 2)
         raw_lines = [line for line in text.splitlines() if line.strip()][:5]
         return [
             TextLine(
