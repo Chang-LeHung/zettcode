@@ -1299,27 +1299,31 @@ class Runner:
     async def session_state(self, session_id: str) -> SessionStateOut:
         """Return whether ``session_id`` is open in this process, and its live state when it is.
 
-        A slot this process already holds answers from itself, retaking a read-only lock first as opening does. A
-        session without a slot is only probed for its lock through ``open_elsewhere``: nothing is spawned and no stored
+        A slot this process already holds answers from itself, retaking a read-only lock first as opening does, under
+        the switch lock so a probe cannot retake or apply settings while that slot is being switched away. A session
+        without a slot is only probed for its lock through ``open_elsewhere``: nothing is spawned and no stored
         conversation is opened, which is what makes checking a lock cheap.
         """
-        slot = self._slot_for(session_id)
-        if slot is not None:
-            was_locked = bool(slot.client.session.locked)
-            if was_locked:
-                slot.client.session.retake()
-                if not slot.client.session.locked:
-                    self._reconcile_session_settings(session_id, slot.client)
-                    self._apply_session_settings(slot, session_id)
-            session = slot.client.session
-            return SessionStateOut(
-                id=session.id,
-                open=True,
-                locked=bool(session.locked),
-                usage=usage_out(session.usage),
-                mode=session.mode,
-                bot_id=session.bot_id,
-            )
+        async with self._switch_lock:
+            if self._closing:
+                raise SessionBusyError("Server is shutting down")
+            slot = self._slot_for(session_id)
+            if slot is not None:
+                was_locked = bool(slot.client.session.locked)
+                if was_locked:
+                    slot.client.session.retake()
+                    if not slot.client.session.locked:
+                        self._reconcile_session_settings(session_id, slot.client)
+                        self._apply_session_settings(slot, session_id)
+                session = slot.client.session
+                return SessionStateOut(
+                    id=session.id,
+                    open=True,
+                    locked=bool(session.locked),
+                    usage=usage_out(session.usage),
+                    mode=session.mode,
+                    bot_id=session.bot_id,
+                )
         client = self.maybe_client
         locked = False
         if client is not None:

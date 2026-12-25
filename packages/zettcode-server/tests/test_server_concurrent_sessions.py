@@ -706,6 +706,52 @@ async def test_session_state_keeps_a_slot_locked_when_retake_is_refused(tmp_path
         assert runner._session_settings.get("session-1") == {"permission": "full", "effort": "high"}
 
 
+async def test_session_state_waits_for_an_in_flight_switch_before_retaking_the_old_slot():
+    """A probe cannot retake or apply settings for a slot another request is switching away from."""
+
+    class _LockedSession(FakeSession):
+        def __init__(self, name: str) -> None:
+            super().__init__(name)
+            self.locked = True
+            self.retaken = 0
+
+        def retake(self) -> bool:
+            self.retaken += 1
+            self.locked = False
+            return True
+
+    gate = asyncio.Event()
+    entered = asyncio.Event()
+    first = FakeClient()
+    locked = _LockedSession("session-1")
+    first.session = locked
+    async with serve(Pool(first)) as (_http, runner):
+        original_open = first.sessions.open
+
+        async def gated_open(session_id: str):
+            entered.set()
+            await gate.wait()
+            return await original_open(session_id)
+
+        first.sessions.open = gated_open  # type: ignore[method-assign]
+        switching = asyncio.ensure_future(runner.open_session("session-2"))
+        await entered.wait()
+
+        probe = asyncio.ensure_future(runner.session_state("session-1"))
+        await asyncio.sleep(0)
+
+        assert not probe.done(), "the probe must wait for the switch that holds the slot"
+        assert locked.retaken == 0, "a probe must not retake the slot mid-switch"
+        gate.set()
+        await switching
+        state = await probe
+
+    assert state.id == "session-1" and state.open is False and state.locked is False
+    assert locked.retaken == 0
+    assert first.session.id == "session-2"
+    assert first.sessions.open_calls == ["session-2"]
+
+
 async def test_session_state_without_a_client_reports_closed_and_unlocked(tmp_path: Path):
     """A fresh server with no model configured still answers a state probe, with no lock to claim."""
     app = create_app(
