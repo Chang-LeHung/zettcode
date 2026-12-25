@@ -846,6 +846,7 @@ async def test_right_panel_ctrl_x_shift_r_ctrl_d_hover_body_click_and_modal_esca
 
     # Right panel width persists to workspaces.json even when left sidebar was never opened.
     app._workbench_adjust_right_panel(4)
+    app._flush_resize_save()  # A resize defers its write; shutdown/focus loss flushes it too.
     loaded = WorkbenchState(app.client.workspace, now=1.0)
     load_workbench_prefs(loaded, app._workspaces_file)
     assert loaded.right_panel_width == app._right_panel_width

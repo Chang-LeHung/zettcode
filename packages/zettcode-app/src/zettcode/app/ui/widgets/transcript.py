@@ -7,6 +7,7 @@ handling, so the dependency arrow points one way (ui reads agent).
 
 from __future__ import annotations
 
+import asyncio
 from bisect import bisect_right
 from collections.abc import Callable
 from dataclasses import dataclass, replace
@@ -51,6 +52,12 @@ BACK_TO_BOTTOM = BADGE_ARROW + BADGE_LABEL
 MESSAGE_JUMP_KEYS = {"alt_up": -1, "ctrl_up": -1, "alt_down": 1, "ctrl_down": 1}
 MESSAGE_JUMP_HINT = "Alt/Ctrl+↑/↓ jump"
 
+#: Seconds the transcript waits after the last interactive width change before rewrapping every block.
+#: Each sidebar `[`/`]` step or divider drag changes the transcript width, and a full rewrap of a long
+#: conversation costs far more than a frame. The view keeps painting its settled width while steps are
+#: arriving and rebuilds once when the user stops; headless renders and the first layout are immediate.
+RESIZE_SETTLE_SECONDS = 0.12
+
 
 @dataclass(slots=True)
 class _WidthLayout:
@@ -83,7 +90,9 @@ class TranscriptSource(LineSource):
     """
 
     #: How many alternate-width layouts are kept so a sidebar toggle rewraps back from the cache.
-    _CACHED_WIDTHS = 2
+    #: A few steps back is enough to cover toggling the sidebar/right panel in sequence; the lists hold
+    #: references to the blocks, not rendered lines, so the bound stays cheap.
+    _CACHED_WIDTHS = 3
 
     def __init__(self, transcript: Transcript, *, theme: Theme, frame: Callable[[], int] = lambda: 0) -> None:
         """Serve ``transcript`` as lines, caching blocks per width and version.
@@ -415,6 +424,91 @@ class TranscriptView(ScrollView):
         self._fold_press: _FoldPress | None = None
         self._back_badge = back_badge
         self._on_scroll_above = on_scroll_above
+        #: Width whose layout is currently shown; the outgoing width is kept while an interactive resize settles.
+        self._settled_width = 0
+        #: Width the last layout step asked for while the settle timer is pending, or None when settled.
+        self._pending_width: int | None = None
+        self._resize_timer: asyncio.TimerHandle | None = None
+
+    @property
+    def line_width(self) -> int:
+        """Return the width lines are wrapped to, holding the settled width while an interactive resize settles.
+
+        The sidebar, right panel and terminal can change the viewport every keypress or drag step. Rewrapping
+        every block is far more expensive than painting a frame, so while a resize is pending the view keeps
+        serving its previous layout (the renderer clips it to the new viewport) and switches to the final width
+        once the steps stop.
+        """
+        if self._pending_width is not None and self._settled_width > 0:
+            return self._settled_width
+        return max(1, self.rect.width)
+
+    def _presenting(self) -> bool:
+        """Return whether a live runner is painting this view, so a resize may defer its rewrap."""
+        app = self.app
+        return app is not None and app.presenting
+
+    def _note_width(self, width: int) -> None:
+        """Record a layout width, settling now or scheduling one rewrap after the steps stop."""
+        if self._settled_width == 0 or not self._presenting():
+            self._cancel_resize_settle()
+            self._pending_width = None
+            self._settled_width = width
+            return
+        if self._pending_width is None:
+            if width == self._settled_width:
+                return
+            self._pending_width = width
+        elif width == self._settled_width:
+            # The divider came back to the settled width: the layout already on screen is correct.
+            self._cancel_resize_settle()
+            self._pending_width = None
+            return
+        elif width == self._pending_width:
+            return
+        else:
+            self._pending_width = width
+        self._schedule_resize_settle()
+
+    def _schedule_resize_settle(self) -> None:
+        """Restart the quiet-period timer that switches to the final width."""
+        self._cancel_resize_settle()
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            # No event loop (static renders and headless callers): there can be no further steps to merge.
+            self._settle_resize()
+            return
+        self._resize_timer = loop.call_later(RESIZE_SETTLE_SECONDS, self._on_resize_settle_timer)
+
+    def _on_resize_settle_timer(self) -> None:
+        """Switch to the width the resize stopped at, or settle immediately if painting ended."""
+        self._resize_timer = None
+        self._settle_resize()
+
+    def _cancel_resize_settle(self) -> None:
+        timer, self._resize_timer = self._resize_timer, None
+        if timer is not None:
+            timer.cancel()
+
+    def _settle_resize(self, *, repaint: bool = True) -> None:
+        """Adopt the current viewport width and repaint the blocks wrapped for it."""
+        self._cancel_resize_settle()
+        self._pending_width = None
+        previous, self._settled_width = self._settled_width, max(1, self.rect.width)
+        if self._settled_width == previous or not repaint:
+            return
+        self.invalidate()
+        app = self.app
+        if app is not None and self._mounted:
+            app.invalidate()
+
+    def on_unmount(self) -> None:
+        """Drop any pending rewrap so a closed view cannot wake the frame loop."""
+        self._cancel_resize_settle()
+        self._pending_width = None
+        self._settled_width = 0
+        super().on_unmount()
 
     def set_transcript(self, transcript: Transcript) -> None:
         """Bind this view to another ``Transcript`` model without rebuilding the widget."""
@@ -430,7 +524,10 @@ class TranscriptView(ScrollView):
         super().scroll_by(amount)
 
     def render(self, canvas: Canvas) -> None:
-        """Refresh the source theme, then float the return badge over the rows."""
+        """Refresh the source theme, settle a deferred width if painting stopped, then float the return badge."""
+        if self._pending_width is not None and not self._presenting():
+            # This frame already paints the new width, so settle without asking for another frame.
+            self._settle_resize(repaint=False)
         self.transcript_source.theme = self.theme
         super().render(canvas)
         self._render_badge(canvas)
@@ -533,9 +630,10 @@ class TranscriptView(ScrollView):
         super().clear_selection()
 
     def on_resize(self, rect: Rect) -> None:
-        """A rewrap cancels a press even if the original size is restored."""
+        """A rewrap cancels a press even if the original size is restored, and coalesces interactive widths."""
         self._fold_press = None
         super().on_resize(rect)
+        self._note_width(max(1, rect.width))
 
     def scroll_end(self) -> None:
         """Following the tail cancels a pending fold click."""
