@@ -34,7 +34,7 @@ from zettcode.tui import (
     Widget,
     event_key,
 )
-from zettcode.tui.render import blend, display_width, truncate, wrap_words
+from zettcode.tui.render import blend, display_width, expand_tabs, truncate, wrap_columns, wrap_words
 
 from .runtime import get_bot_coordinator
 from .task_info import find_daemon, latest_assistant_reply
@@ -70,6 +70,16 @@ def _status_color(theme: Theme, status: str) -> str:
     return theme.muted
 
 
+def _permission_tone(permission: str) -> str:
+    if permission == "full":
+        return "warning"
+    if permission == "safe":
+        return "addition"
+    if permission == "deny":
+        return "error"
+    return "accent"
+
+
 def _status_tone(status: str) -> str:
     if status in ("running", "working"):
         return "accent"
@@ -78,6 +88,67 @@ def _status_tone(status: str) -> str:
     if status in ("failed", "dead"):
         return "error"
     return "muted"
+
+
+def _format_elapsed(seconds: float) -> str:
+    total = max(0, int(seconds))
+    if total < 60:
+        return f"{total}s"
+    if total < 3600:
+        minutes, rem = divmod(total, 60)
+        return f"{minutes}m {rem:02d}s" if rem else f"{minutes}m"
+    if total < 86_400:
+        hours, rem = divmod(total, 3600)
+        minutes = rem // 60
+        return f"{hours}h {minutes:02d}m" if minutes else f"{hours}h"
+    days, rem = divmod(total, 86_400)
+    hours = rem // 3600
+    return f"{days}d {hours}h" if hours else f"{days}d"
+
+
+def _is_preformatted_line(raw: str) -> bool:
+    """Detect structured JSON, code, table, or indented lines whose spacing should be preserved."""
+    if raw.startswith(("  ", "\t")):
+        return True
+    stripped = raw.lstrip()
+    if not stripped:
+        return False
+    return stripped.startswith(
+        ("{", "}", "[", "]", "|", "```", "$ ", ">>> ", "+ ", "- ", "@@ ", "Traceback ", 'File "')
+    )
+
+
+def _scrollbar_thumb(height: int, total: int, scroll: int) -> tuple[int, int]:
+    """Return ``(thumb_top, thumb_height)`` inside ``height`` rows for ``total`` logical rows."""
+    if height <= 0 or total <= height:
+        return 0, max(0, height)
+    size = max(1, min(height - 1, round(height * height / total)))
+    travel = height - size
+    max_scroll = max(1, total - height)
+    clamped = max(0, min(scroll, max_scroll))
+    return round(travel * clamped / max_scroll), size
+
+
+def _paint_scrollbar(
+    canvas: Canvas,
+    bar_x: int,
+    top_y: int,
+    height: int,
+    total: int,
+    scroll: int,
+    theme: Theme,
+    *,
+    background: str | None = None,
+) -> None:
+    """Paint a 1-column vertical scrollbar matching the left workspace sidebar."""
+    if height <= 0 or total <= height:
+        return
+    track = Style(foreground=theme.muted, background=background)
+    thumb = Style(foreground=theme.accent, background=background)
+    thumb_y, thumb_h = _scrollbar_thumb(height, total, scroll)
+    for row in range(height):
+        in_thumb = thumb_y <= row < thumb_y + thumb_h
+        canvas.draw_text(bar_x, top_y + row, "┃" if in_thumb else "│", thumb if in_thumb else track, max_width=1)
 
 
 def _compact_shortcut_key(key: str) -> str:
@@ -89,7 +160,12 @@ def _hint_spec_width(spec: _HintSpec) -> int:
     return display_width(key) + (1 + display_width(label) if label else 0)
 
 
-def _fit_hint_specs(specs: Sequence[_HintSpec], width: int) -> tuple[tuple[_HintSpec, ...], str]:
+def _fit_hint_specs(
+    specs: Sequence[_HintSpec],
+    width: int,
+    *,
+    preserve_last: bool = False,
+) -> tuple[tuple[_HintSpec, ...], str]:
     """Fit keycap shortcut hints into ``width`` columns, tightening gap and compacting keys before dropping items."""
     budget = max(0, width - 2 if width >= 4 else width)
     if budget <= 0 or not specs:
@@ -116,6 +192,13 @@ def _fit_hint_specs(specs: Sequence[_HintSpec], width: int) -> tuple[tuple[_Hint
             kept.append(item)
         else:
             break
+    if preserve_last and len(compacted) >= 2:
+        last = compacted[-1]
+        if last not in kept:
+            for trim_len in range(len(kept), -1, -1):
+                candidate = (*kept[:trim_len], last)
+                if _total(candidate, 1) <= budget:
+                    return candidate, " "
     return tuple(kept), " "
 
 
@@ -129,37 +212,53 @@ def _paint_key_hints(
     *,
     background: str,
     focused: bool,
+    preserve_last: bool = False,
+    right_note: str = "",
 ) -> None:
     """Paint tactile keycap shortcut hints matching the left workspace sidebar style."""
     canvas.fill(x, y, width, 1, Style(background=background))
-    fitted, gap_str = _fit_hint_specs(specs, width)
-    if not fitted:
-        return
-    pad = Style(foreground=theme.muted, background=background)
-    spans: list[Span] = [Span(" ", pad)]
-    for idx, (key, label, tone) in enumerate(fitted):
-        if idx:
-            spans.append(Span(gap_str, pad))
-        if tone == "error":
-            key_fg = theme.error
-            key_bg = blend(background, theme.error, 0.18)
-            label_fg = theme.subtle
-        elif tone == "muted":
-            key_fg = theme.muted
-            key_bg = theme.surface_alt
-            label_fg = theme.muted
-        elif focused or tone == "accent":
-            key_fg = theme.accent_bright
-            key_bg = theme.surface_alt
-            label_fg = theme.subtle
-        else:
-            key_fg = blend(theme.subtle, theme.accent_bright, 0.45)
-            key_bg = theme.surface_alt
-            label_fg = theme.subtle
-        spans.append(Span(key, Style(foreground=key_fg, background=key_bg, bold=tone != "muted")))
-        if label:
-            spans.append(Span(f" {label}", Style(foreground=label_fg, background=background)))
-    canvas.draw_spans(x, y, tuple(spans), max_width=max(1, width - 1 if width >= 4 else width))
+    note_w = display_width(right_note) if right_note else 0
+    hints_width = width
+    draw_note = False
+    if note_w > 0 and width >= note_w + 10:
+        draw_note = True
+        hints_width = width - note_w - 2
+    fitted, gap_str = _fit_hint_specs(specs, hints_width, preserve_last=preserve_last)
+    if fitted:
+        pad = Style(foreground=theme.muted, background=background)
+        spans: list[Span] = [Span(" ", pad)]
+        for idx, (key, label, tone) in enumerate(fitted):
+            if idx:
+                spans.append(Span(gap_str, pad))
+            if tone == "error":
+                key_fg = theme.error
+                key_bg = blend(background, theme.error, 0.18)
+                label_fg = theme.subtle
+            elif tone == "muted":
+                key_fg = theme.muted
+                key_bg = theme.surface_alt
+                label_fg = theme.muted
+            elif focused or tone == "accent":
+                key_fg = theme.accent_bright
+                key_bg = theme.surface_alt
+                label_fg = theme.subtle
+            else:
+                key_fg = blend(theme.subtle, theme.accent_bright, 0.45)
+                key_bg = theme.surface_alt
+                label_fg = theme.subtle
+            spans.append(Span(key, Style(foreground=key_fg, background=key_bg, bold=tone != "muted")))
+            if label:
+                spans.append(Span(f" {label}", Style(foreground=label_fg, background=background)))
+        canvas.draw_spans(x, y, tuple(spans), max_width=max(1, hints_width - 1 if hints_width >= 4 else hints_width))
+    if draw_note:
+        note_x = x + width - note_w - 1
+        canvas.draw_text(
+            note_x,
+            y,
+            right_note,
+            Style(foreground=theme.muted, background=background),
+            max_width=note_w,
+        )
 
 
 _SectionId = Literal["running", "completed", "failed", "cancelled"]
@@ -193,19 +292,26 @@ class _TaskRow:
 
 @dataclass(frozen=True, slots=True)
 class _DetailLine:
-    kind: Literal["blank", "kv", "heading", "body"]
+    kind: Literal["blank", "kv", "heading", "body", "log"]
     label: str = ""
     value: str = ""
     tone: str = "text"
+    meta: str = ""
+    pairable: bool = False
 
 
 @dataclass(frozen=True, slots=True)
 class _RenderLine:
-    kind: Literal["blank", "kv", "heading", "body"]
+    kind: Literal["blank", "kv", "kv_pair", "heading", "body", "log"]
     label: str = ""
     text: str = ""
     tone: str = "text"
     bold: bool = False
+    meta: str = ""
+    right_label: str = ""
+    right_text: str = ""
+    right_tone: str = "text"
+    right_col: int = 0
 
 
 DetailTab = Literal["overview", "log"]
@@ -252,7 +358,16 @@ class BotTaskDetailWidget(Widget):
         self._scroll = 0
         self._confirm_delete = False
         self._tab_hitboxes: list[tuple[int, int, int, DetailTab]] = []
-        self._overview_lines = self._build_overview_lines(task)
+        self._scrollbar_visible = False
+        self._scrollbar_grab: int | None = None
+        self._body_top = 0
+        self._body_h = 0
+        self._total_lines = 0
+        self._log_line_count = 0
+        self._overview_lines = self._build_overview_lines(
+            task,
+            can_open_worker=bool(task.daemon_session_id and on_open_worker is not None),
+        )
         self._log_lines: list[_DetailLine] = []
         self._ensure_transcript_loaded()
 
@@ -277,7 +392,7 @@ class BotTaskDetailWidget(Widget):
         self._loading = False
         self._load_error = None
         self._rebuild_overview()
-        self._log_lines = self._build_log_lines(task, transcript)
+        self._log_lines, self._log_line_count = self._build_log_lines(task, transcript, daemon=daemon)
 
     def _rebuild_overview(self) -> None:
         self._overview_lines = self._build_overview_lines(
@@ -286,6 +401,7 @@ class BotTaskDetailWidget(Widget):
             transcript=self._transcript,
             loading=self._loading,
             load_error=self._load_error,
+            can_open_worker=bool(self._task.daemon_session_id and self._on_open_worker is not None),
         )
 
     def _load_transcript_sync(
@@ -319,6 +435,7 @@ class BotTaskDetailWidget(Widget):
                 self._load_error = str(error) or type(error).__name__
                 self._rebuild_overview()
                 self._log_lines = []
+                self._log_line_count = 0
                 return
             self._apply_transcript(task, transcript, daemon)
             return
@@ -342,6 +459,7 @@ class BotTaskDetailWidget(Widget):
                     self._load_error = str(error) or type(error).__name__
                     self._rebuild_overview()
                     self._log_lines = []
+                    self._log_line_count = 0
                     self._request_repaint()
                 return
             if gen == self._load_gen:
@@ -365,6 +483,7 @@ class BotTaskDetailWidget(Widget):
 
     def on_unmount(self) -> None:
         self._unmounted = True
+        self._scrollbar_grab = None
         self._cancel_load()
 
     def _refresh(self) -> None:
@@ -390,6 +509,7 @@ class BotTaskDetailWidget(Widget):
         if tab != self._tab:
             self._tab = tab
             self._scroll = 0
+            self._scrollbar_grab = None
         if tab == "log" and self._transcript is None and self._load_error is None:
             self._ensure_transcript_loaded()
         self._request_repaint()
@@ -417,35 +537,57 @@ class BotTaskDetailWidget(Widget):
         transcript: WorkerTranscript | None = None,
         loading: bool = False,
         load_error: str | None = None,
+        can_open_worker: bool = False,
     ) -> list[_DetailLine]:
         """Build structured semantic display lines for the Overview tab."""
         lines: list[_DetailLine] = [
-            _DetailLine("kv", "Title", task.title, "text"),
-            _DetailLine("kv", "Status", task.status, _status_tone(task.status)),
+            _DetailLine("kv", "Title", task.title, "text", pairable=False),
+            _DetailLine("kv", "Status", task.status, _status_tone(task.status), pairable=True),
         ]
+        if task.bot_id:
+            lines.append(_DetailLine("kv", "Bot", task.bot_id, "subagent", pairable=True))
+        model_bits = " · ".join(part for part in (task.model, task.effort) if part)
+        lines.append(
+            _DetailLine("kv", "Model", model_bits or "(default)", "subagent" if model_bits else "muted", pairable=True)
+        )
+        permission = task.permission or (daemon.permission if daemon is not None and daemon.permission else None)
+        if permission:
+            lines.append(_DetailLine("kv", "Permission", permission, _permission_tone(permission), pairable=True))
+        if task.branch:
+            lines.append(_DetailLine("kv", "Branch", task.branch, "subagent", pairable=True))
+        if task.base_ref:
+            lines.append(_DetailLine("kv", "Base", task.base_ref, "subtle", pairable=True))
+        if task.worktree_path is not None:
+            lines.append(_DetailLine("kv", "Worktree", str(task.worktree_path), "read", pairable=False))
+        if task.daemon_session_id:
+            lines.append(_DetailLine("kv", "Daemon", task.daemon_session_id, "message", pairable=True))
+            fallback_status = transcript.daemon_status if transcript is not None else None
+            lines.extend(BotTaskDetailWidget._daemon_lines(daemon, fallback_status))
+        created_text = BotTaskDetailWidget._format_timestamp(task.created_at)
+        updated_text = BotTaskDetailWidget._format_timestamp(task.updated_at)
+        if task.created_at > 0 and task.updated_at - task.created_at >= 1.0:
+            updated_text = f"{updated_text} (+{_format_elapsed(task.updated_at - task.created_at)})"
+        lines.append(_DetailLine("kv", "Created", created_text, "subtle", pairable=True))
+        lines.append(_DetailLine("kv", "Updated", updated_text, "subtle", pairable=True))
+
         if task.note.strip():
             lines.append(_DetailLine("blank"))
             lines.append(_DetailLine("heading", "Note", tone="warning"))
             for raw in task.note.strip().splitlines() or ("",):
                 lines.append(_DetailLine("body", value=raw, tone="text"))
-        model_bits = " · ".join(part for part in (task.model, task.effort) if part)
-        lines.append(_DetailLine("kv", "Model", model_bits or "(default)", "subagent" if model_bits else "muted"))
-        if task.branch:
-            lines.append(_DetailLine("kv", "Branch", task.branch, "subagent"))
-        if task.worktree_path is not None:
-            lines.append(_DetailLine("kv", "Worktree", str(task.worktree_path), "read"))
-        if task.daemon_session_id:
-            lines.append(_DetailLine("kv", "Daemon", task.daemon_session_id, "message"))
-            fallback_status = transcript.daemon_status if transcript is not None else None
-            lines.extend(BotTaskDetailWidget._daemon_lines(daemon, fallback_status))
-        lines.append(_DetailLine("kv", "Created", BotTaskDetailWidget._format_timestamp(task.created_at), "subtle"))
-        lines.append(_DetailLine("kv", "Updated", BotTaskDetailWidget._format_timestamp(task.updated_at), "subtle"))
+
         lines.append(_DetailLine("blank"))
         lines.append(_DetailLine("heading", "Prompt", tone="accent"))
         for raw in task.prompt.splitlines() or ("",):
             lines.append(_DetailLine("body", value=raw, tone="text"))
+
         lines.append(_DetailLine("blank"))
-        lines.append(_DetailLine("heading", "Last reply", tone="addition"))
+        reply_meta = ""
+        if transcript is not None and transcript.messages:
+            msg_count = len(transcript.messages)
+            noun = "msg" if msg_count == 1 else "msgs"
+            reply_meta = f"{msg_count} {noun} · s worker" if can_open_worker else f"{msg_count} {noun}"
+        lines.append(_DetailLine("heading", "Last reply", tone="addition", meta=reply_meta))
         if loading and transcript is None:
             lines.append(_DetailLine("body", value="Loading worker reply…", tone="muted"))
         elif load_error is not None:
@@ -470,7 +612,7 @@ class BotTaskDetailWidget(Widget):
         lines: list[_DetailLine] = []
         if daemon is None:
             status = fallback_status or "not running"
-            lines.append(_DetailLine("kv", "Worker", status, _status_tone(status)))
+            lines.append(_DetailLine("kv", "Worker", status, _status_tone(status), pairable=True))
             return lines
         state_bits = [daemon.status]
         if daemon.pid:
@@ -479,12 +621,21 @@ class BotTaskDetailWidget(Widget):
             state_bits.append(daemon.model)
         if daemon.effort:
             state_bits.append(daemon.effort)
-        lines.append(_DetailLine("kv", "Worker", " · ".join(state_bits), _status_tone(daemon.status)))
+        lines.append(_DetailLine("kv", "Worker", " · ".join(state_bits), _status_tone(daemon.status), pairable=True))
         usage: list[str] = []
+        usage_tone = "subtle"
         if daemon.context_tokens is not None or daemon.context_window is not None:
             context_tokens = daemon.context_tokens if daemon.context_tokens is not None else "?"
             context_window = daemon.context_window if daemon.context_window is not None else "?"
-            usage.append(f"{context_tokens}/{context_window} ctx")
+            pct_suffix = ""
+            if daemon.context_tokens is not None and daemon.context_window is not None and daemon.context_window > 0:
+                pct = min(999, round(daemon.context_tokens * 100 / daemon.context_window))
+                pct_suffix = f" ({pct}%)"
+                if pct >= 90:
+                    usage_tone = "error"
+                elif pct >= 75:
+                    usage_tone = "warning"
+            usage.append(f"{context_tokens}/{context_window} ctx{pct_suffix}")
         if daemon.input_tokens is not None:
             usage.append(f"{daemon.input_tokens} in")
         if daemon.output_tokens is not None:
@@ -494,18 +645,41 @@ class BotTaskDetailWidget(Widget):
         if daemon.requests is not None:
             usage.append(f"{daemon.requests} calls")
         if usage:
-            lines.append(_DetailLine("kv", "Usage", " · ".join(usage), "subtle"))
+            lines.append(_DetailLine("kv", "Usage", " · ".join(usage), usage_tone, pairable=False))
         return lines
 
     @staticmethod
-    def _build_log_lines(task: BotTask, transcript: WorkerTranscript) -> list[_DetailLine]:
+    def _log_line_tone(raw: str) -> str:
+        lower = raw.lower()
+        if any(tok in lower for tok in ("error", "traceback", "failed", "exception", "fatal", "assertionerror")):
+            return "error"
+        if any(tok in lower for tok in (" warn", "[warn", "warning")):
+            return "warning"
+        if any(tok in lower for tok in (" debug", "[debug", " trace", "[trace")):
+            return "muted"
+        return "subtle"
+
+    @staticmethod
+    def _build_log_lines(
+        task: BotTask,
+        transcript: WorkerTranscript,
+        *,
+        daemon: DaemonInfo | None = None,
+    ) -> tuple[list[_DetailLine], int]:
         """Format live daemon stderr/stdout log tail for the Daemon Log tab."""
         lines: list[_DetailLine] = []
+        raw_lines = transcript.log_tail.splitlines() if transcript.log_tail.strip() else []
+        line_count = len(raw_lines)
         if task.daemon_session_id:
-            status_text = transcript.daemon_status or "not running"
-            lines.append(_DetailLine("kv", "Daemon", f"{task.daemon_session_id}  [{status_text}]", "message"))
+            status_text = (daemon.status if daemon is not None else None) or transcript.daemon_status or "not running"
+            header_bits = [f"{task.daemon_session_id}  [{status_text}]"]
+            if daemon is not None and daemon.pid:
+                header_bits.append(f"pid {daemon.pid}")
+            if line_count:
+                header_bits.append(f"{line_count} {'line' if line_count == 1 else 'lines'}")
+            lines.append(_DetailLine("kv", "Daemon", " · ".join(header_bits), "message", pairable=False))
             lines.append(_DetailLine("blank"))
-        if not transcript.log_tail.strip():
+        if not raw_lines:
             lines.append(
                 _DetailLine(
                     "body",
@@ -513,71 +687,207 @@ class BotTaskDetailWidget(Widget):
                     tone="muted",
                 )
             )
-            return lines
-        for raw in transcript.log_tail.splitlines():
-            tone = "error" if any(tok in raw.lower() for tok in ("error", "traceback", "failed")) else "subtle"
-            lines.append(_DetailLine("body", value=raw, tone=tone))
-        return lines
+            return lines, 0
+        num_w = max(2, len(str(line_count)))
+        for idx, raw in enumerate(raw_lines, start=1):
+            lines.append(
+                _DetailLine(
+                    "log",
+                    value=raw,
+                    tone=BotTaskDetailWidget._log_line_tone(raw),
+                    meta=f"{idx:>{num_w}}",
+                )
+            )
+        return lines, line_count
+
+    @staticmethod
+    def _layout_kv(entry: _DetailLine, inner_w: int) -> list[_RenderLine]:
+        label_text = f"{entry.label}: "
+        label_w = display_width(label_text)
+        value = expand_tabs(entry.value, tab_size=4) if entry.value else "—"
+        budget = inner_w - label_w
+        is_title = entry.label == "Title"
+        if budget < 10:
+            body_w = max(1, inner_w - 2)
+            out = [_RenderLine("kv", label=label_text, tone=entry.tone, bold=is_title)]
+            for piece in wrap_words(value, body_w):
+                out.append(_RenderLine("body", text=piece, tone=entry.tone, bold=is_title))
+            return out
+        # When narrow (< 54 cols) and the value wraps, switch continuation lines to a compact 2-space indent
+        # instead of repeating a wide 10+ column label gutter.
+        if inner_w < 54 and display_width(value) > budget:
+            first_chunks = wrap_words(value, budget)
+            first_line = first_chunks[0]
+            out = [_RenderLine("kv", label=label_text, text=first_line, tone=entry.tone, bold=is_title)]
+            remainder = value[len(first_line) :].lstrip(" ") if value.startswith(first_line) else ""
+            if remainder:
+                cont_w = max(1, inner_w - 2)
+                for piece in wrap_words(remainder, cont_w):
+                    out.append(_RenderLine("kv", label="  ", text=piece, tone=entry.tone, bold=is_title))
+            elif len(first_chunks) > 1:
+                for piece in first_chunks[1:]:
+                    out.append(_RenderLine("kv", label="  ", text=piece, tone=entry.tone, bold=is_title))
+            return out
+        out = []
+        for index, piece in enumerate(wrap_words(value, budget)):
+            if index == 0:
+                out.append(_RenderLine("kv", label=label_text, text=piece, tone=entry.tone, bold=is_title))
+            else:
+                out.append(_RenderLine("kv", label=" " * label_w, text=piece, tone=entry.tone, bold=is_title))
+        return out
 
     @staticmethod
     def _layout_lines(lines: Sequence[_DetailLine], inner_w: int) -> list[_RenderLine]:
         rendered: list[_RenderLine] = []
-        body_w = max(1, inner_w - 2)
-        for entry in lines:
+        body_w = max(1, inner_w - 1)
+        idx = 0
+        total = len(lines)
+        while idx < total:
+            entry = lines[idx]
             if entry.kind == "blank":
                 rendered.append(_RenderLine("blank"))
+                idx += 1
                 continue
             if entry.kind == "heading":
-                label = truncate(entry.label, max(1, inner_w - 2), ellipsis=ELLIPSIS)
-                rendered.append(_RenderLine("heading", label=label, tone=entry.tone, bold=True))
+                rendered.append(
+                    _RenderLine(
+                        "heading",
+                        label=truncate(entry.label, max(1, inner_w - 2), ellipsis=ELLIPSIS),
+                        tone=entry.tone,
+                        bold=True,
+                        meta=entry.meta,
+                    )
+                )
+                idx += 1
                 continue
             if entry.kind == "kv":
-                label_text = f"{entry.label}: "
-                label_w = display_width(label_text)
-                budget = inner_w - label_w
-                value = entry.value if entry.value else "—"
-                if budget < 8:
-                    rendered.append(_RenderLine("kv", label=label_text, tone=entry.tone, bold=entry.label == "Title"))
-                    for piece in wrap_words(value, body_w):
-                        rendered.append(_RenderLine("body", text=piece, tone=entry.tone))
-                    continue
-                for index, piece in enumerate(wrap_words(value, budget)):
-                    if index == 0:
+                # Pair consecutive pairable metadata entries into 2 aligned columns whenever both fit cleanly.
+                if (
+                    entry.pairable
+                    and inner_w >= 52
+                    and idx + 1 < total
+                    and lines[idx + 1].kind == "kv"
+                    and lines[idx + 1].pairable
+                ):
+                    nxt = lines[idx + 1]
+                    l_lbl = f"{entry.label}: "
+                    l_val = expand_tabs(entry.value, tab_size=4) if entry.value else "—"
+                    r_lbl = f"{nxt.label}: "
+                    r_val = expand_tabs(nxt.value, tab_size=4) if nxt.value else "—"
+                    l_w = display_width(l_lbl) + display_width(l_val)
+                    r_w = display_width(r_lbl) + display_width(r_val)
+                    if l_w + 3 + r_w <= inner_w:
+                        half = (inner_w - 3) // 2
+                        sep_col = half if (l_w <= half and r_w <= inner_w - 3 - half) else (l_w + 1)
                         rendered.append(
                             _RenderLine(
-                                "kv",
-                                label=label_text,
-                                text=piece,
+                                "kv_pair",
+                                label=l_lbl,
+                                text=l_val,
                                 tone=entry.tone,
-                                bold=entry.label == "Title",
+                                right_label=r_lbl,
+                                right_text=r_val,
+                                right_tone=nxt.tone,
+                                right_col=sep_col,
                             )
                         )
-                    else:
-                        rendered.append(_RenderLine("kv", label=" " * label_w, text=piece, tone=entry.tone))
+                        idx += 2
+                        continue
+                rendered.extend(BotTaskDetailWidget._layout_kv(entry, inner_w))
+                idx += 1
+                continue
+            if entry.kind == "log":
+                expanded = expand_tabs(entry.value, tab_size=4)
+                if inner_w >= 54 and entry.meta:
+                    gutter = f"{entry.meta} │ "
+                    cont_gutter = (" " * display_width(entry.meta)) + " · "
+                    log_w = max(1, inner_w - display_width(gutter))
+                    for chunk_idx, piece in enumerate(wrap_columns(expanded, log_w)):
+                        rendered.append(
+                            _RenderLine(
+                                "log",
+                                label=gutter if chunk_idx == 0 else cont_gutter,
+                                text=piece,
+                                tone=entry.tone,
+                            )
+                        )
+                else:
+                    for piece in wrap_columns(expanded, inner_w):
+                        rendered.append(_RenderLine("log", text=piece, tone=entry.tone))
+                idx += 1
                 continue
             for raw in entry.value.splitlines() or [""]:
-                if not raw.strip():
+                expanded = expand_tabs(raw, tab_size=4)
+                if not expanded.strip():
                     rendered.append(_RenderLine("blank"))
                     continue
-                for piece in wrap_words(raw, body_w):
+                chunks = (
+                    wrap_columns(expanded, body_w) if _is_preformatted_line(expanded) else wrap_words(expanded, body_w)
+                )
+                for piece in chunks:
                     rendered.append(_RenderLine("body", text=piece, tone=entry.tone))
+            idx += 1
         return rendered
 
     def _rendered_lines(self, inner_w: int) -> list[_RenderLine]:
         return self._layout_lines(self._semantic_lines(), inner_w)
 
-    def _inner_width(self) -> int:
-        width = self.rect.width if not self.rect.empty else 70
-        return max(1, width - 2)
+    def _footer_hint_groups(self) -> tuple[list[_HintSpec], list[_HintSpec]]:
+        navigation: list[_HintSpec] = [
+            ("Tab/←→", "tab", None),
+            ("↑↓/PgUpDn", "scroll", None),
+            ("r", "refresh", None),
+        ]
+        actions: list[_HintSpec] = []
+        if self._task.daemon_session_id and self._on_open_worker is not None:
+            actions.append(("s", "worker", None))
+        if self._task.status == "running" and self._on_cancel_task is not None:
+            actions.append(("x", "stop", "error"))
+        if self._on_delete_task is not None:
+            actions.append(
+                (
+                    "d",
+                    "confirm" if self._confirm_delete else "delete",
+                    "error" if self._confirm_delete else None,
+                )
+            )
+        actions.append(("Esc", "close", None))
+        return navigation, actions
+
+    def _footer_row_count(self, width: int, height: int) -> int:
+        if height < 5:
+            return 0
+        if height < 10:
+            return 1
+        navigation, actions = self._footer_hint_groups()
+        combined = [*navigation, *actions]
+        fitted, _ = _fit_hint_specs(combined, width)
+        if len(fitted) == len(combined):
+            return 1
+        return 2
+
+    def _layout_for_viewport(self, width: int, height: int) -> tuple[list[_RenderLine], int, int, int, bool]:
+        """Compute laid-out lines, body_top offset, body_h, inner_w, and scrollbar visibility."""
+        show_tabs = height >= 6
+        footer_rows = self._footer_row_count(width, height)
+        header_and_tabs = 2 if show_tabs else 1
+        body_h = max(0, height - header_and_tabs - footer_rows)
+        inner_w = max(1, width - 2)
+        lines = self._rendered_lines(inner_w)
+        show_scrollbar = len(lines) > body_h and width >= 20 and body_h > 0
+        if show_scrollbar:
+            inner_w = max(1, width - 3)
+            lines = self._rendered_lines(inner_w)
+        return lines, header_and_tabs, body_h, inner_w, show_scrollbar
 
     def measure(self, constraints: Constraints) -> Size:
-        w = min(constraints.max_width or 88, 92)
-        rendered = self._rendered_lines(max(1, max(44, w) - 2))
-        h = min(constraints.max_height or 26, max(14, len(rendered) + 5))
-        return constraints.constrain(Size(max(44, w), max(11, h)))
+        w = constraints.max_width if constraints.max_width is not None else 100
+        h = constraints.max_height if constraints.max_height is not None else 30
+        return constraints.constrain(Size(max(40, w), max(11, h)))
 
     def render(self, canvas: Canvas) -> None:
         self._tab_hitboxes.clear()
+        self._scrollbar_visible = False
         if self.rect.empty:
             return
         theme = self.theme
@@ -586,35 +896,81 @@ class BotTaskDetailWidget(Widget):
         canvas.fill(x, y, w, h, Style(background=theme.surface))
         canvas.fill(x, y, w, 1, Style(background=theme.surface_alt))
 
+        lines, header_and_tabs, body_h, inner_w, show_scrollbar = self._layout_for_viewport(w, h)
+        body_top = y + header_and_tabs
+        footer_rows = self._footer_row_count(w, h)
+        max_scroll = max(0, len(lines) - body_h)
+        self._scroll = max(0, min(self._scroll, max_scroll))
+        self._scrollbar_visible = show_scrollbar
+        self._body_top = body_top
+        self._body_h = body_h
+        self._total_lines = len(lines)
+
+        # Header row: icon + task_id + status pill + optional title snippet + right-aligned bot badge.
         status_fg = _status_color(theme, self._task.status)
         status_pill = f" {self._task.status.upper()} "
         status_bg = blend(theme.surface_alt, status_fg, 0.22)
-        header_spans = (
-            Span(f" {icons.panel} ", Style(foreground=theme.tools.subagent, background=theme.surface_alt, bold=True)),
-            Span(
-                truncate(f"Task {self._task.task_id}", max(1, w - display_width(status_pill) - 5), ellipsis=ELLIPSIS),
-                Style(foreground=theme.text, background=theme.surface_alt, bold=True),
-            ),
+        right_end = x + w
+        if self._task.bot_id and w >= 52:
+            bot_badge = f" {icons.bot} {self._task.bot_id} "
+            bot_w = display_width(bot_badge)
+            if bot_w + display_width(status_pill) + 18 <= w:
+                bx = right_end - bot_w
+                canvas.draw_text(
+                    bx,
+                    y,
+                    bot_badge,
+                    Style(foreground=theme.tools.subagent, background=theme.surface_alt),
+                    max_width=bot_w,
+                )
+                right_end = bx - 1
+
+        left_budget = max(1, right_end - x)
+        lead_text = f" {icons.panel} "
+        lead_w = display_width(lead_text)
+        pill_w = display_width(status_pill)
+        id_label = f"Task {self._task.task_id}"
+        id_budget = max(1, left_budget - lead_w - pill_w - 2)
+        shown_id = truncate(id_label, id_budget, ellipsis=ELLIPSIS)
+        header_spans: list[Span] = [
+            Span(lead_text, Style(foreground=theme.tools.subagent, background=theme.surface_alt, bold=True)),
+            Span(shown_id, Style(foreground=theme.text, background=theme.surface_alt, bold=True)),
             Span(" ", Style(background=theme.surface_alt)),
             Span(status_pill, Style(foreground=status_fg, background=status_bg, bold=True)),
-        )
-        canvas.draw_spans(x, y, header_spans, max_width=w)
+        ]
+        used_header = lead_w + display_width(shown_id) + 1 + pill_w
+        title_room = left_budget - used_header - 3
+        if title_room >= 10 and self._task.title:
+            header_spans.append(Span(" · ", Style(foreground=theme.muted, background=theme.surface_alt)))
+            header_spans.append(
+                Span(
+                    truncate(self._task.title, title_room, ellipsis=ELLIPSIS),
+                    Style(foreground=theme.subtle, background=theme.surface_alt),
+                )
+            )
+        canvas.draw_spans(x, y, tuple(header_spans), max_width=left_budget)
 
+        # Tab bar row: tabs on the left, live status / scroll position on the right.
         tab_y = y + 1
-        show_tabs = h >= 6
+        show_tabs = header_and_tabs == 2
         if show_tabs:
             tab_bar_bg = blend(theme.surface, theme.surface_alt, 0.45)
             canvas.fill(x, tab_y, w, 1, Style(background=tab_bar_bg))
+            log_label = f"2 Log ({self._log_line_count})" if self._log_line_count > 0 else "2 Log"
             tabs: tuple[tuple[DetailTab, str], ...] = (
                 ("overview", "1 Overview"),
-                ("log", "2 Log"),
+                ("log", log_label),
             )
             tx = x + 1
             for tab_id, label in tabs:
                 pill = f" {label} "
                 pw = display_width(pill)
                 if tx + pw > x + w - 1:
-                    break
+                    fallback = " 2 Log " if tab_id == "log" else pill
+                    pw = display_width(fallback)
+                    if tx + pw > x + w - 1:
+                        break
+                    pill = fallback
                 active = tab_id == self._tab
                 bg = blend(tab_bar_bg, theme.accent, 0.30) if active else tab_bar_bg
                 fg = theme.accent_bright if active else theme.subtle
@@ -622,13 +978,36 @@ class BotTaskDetailWidget(Widget):
                 self._tab_hitboxes.append((tab_y, tx, tx + pw, tab_id))
                 tx += pw + 1
 
-        body_top = y + (2 if show_tabs else 1)
-        footer_rows = 2 if h >= 10 else (1 if h >= 5 else 0)
-        body_h = max(0, h - (2 if show_tabs else 1) - footer_rows)
-        inner_w = max(1, w - 2)
-        lines = self._rendered_lines(inner_w)
-        max_scroll = max(0, len(lines) - body_h)
-        self._scroll = max(0, min(self._scroll, max_scroll))
+            status_note = ""
+            status_note_fg = theme.muted
+            if self._loading:
+                status_note = "Loading…"
+                status_note_fg = theme.accent
+            elif self._load_error is not None:
+                status_note = "Load error"
+                status_note_fg = theme.error
+            elif len(lines) > body_h and body_h > 0:
+                first_vis = self._scroll + 1
+                last_vis = min(len(lines), self._scroll + body_h)
+                pct = 100 if max_scroll == 0 else round(self._scroll * 100 / max_scroll)
+                status_note = f"{first_vis}–{last_vis}/{len(lines)} ({pct}%)"
+            elif lines:
+                status_note = f"{len(lines)} lines"
+            if status_note:
+                note_w = display_width(status_note)
+                if tx + 2 + note_w > x + w - 1 and len(lines) > body_h and body_h > 0:
+                    pct = 100 if max_scroll == 0 else round(self._scroll * 100 / max_scroll)
+                    status_note = f"{pct}%"
+                    note_w = display_width(status_note)
+                if tx + 2 + note_w <= x + w - 1:
+                    canvas.draw_text(
+                        x + w - 1 - note_w,
+                        tab_y,
+                        status_note,
+                        Style(foreground=status_note_fg, background=tab_bar_bg),
+                        max_width=note_w,
+                    )
+
         tone_colors = {
             "accent": theme.accent_bright,
             "addition": theme.addition,
@@ -642,6 +1021,7 @@ class BotTaskDetailWidget(Widget):
             "muted": theme.muted,
             "text": theme.text,
         }
+        rule_style = Style(foreground=theme.border, background=theme.surface)
         for offset in range(body_h):
             idx = self._scroll + offset
             if idx >= len(lines):
@@ -651,7 +1031,42 @@ class BotTaskDetailWidget(Widget):
             if entry.kind == "blank":
                 continue
             fg = tone_colors.get(entry.tone, theme.text)
-            if entry.kind == "kv":
+            if entry.kind == "kv_pair":
+                sep_col = entry.right_col
+                left_max = max(1, sep_col)
+                left_text_budget = max(0, left_max - display_width(entry.label))
+                canvas.draw_spans(
+                    x + 1,
+                    ry,
+                    (
+                        Span(entry.label, Style(foreground=theme.subtle, background=theme.surface)),
+                        Span(
+                            truncate(entry.text, left_text_budget, ellipsis=ELLIPSIS) if entry.text else "",
+                            Style(foreground=fg, background=theme.surface),
+                        ),
+                    ),
+                    max_width=left_max,
+                )
+                sep_x = x + 1 + sep_col
+                right_fg = tone_colors.get(entry.right_tone, theme.text)
+                right_budget = max(1, inner_w - sep_col - 3)
+                right_text_budget = max(0, right_budget - display_width(entry.right_label))
+                canvas.draw_spans(
+                    sep_x,
+                    ry,
+                    (
+                        Span(" │ ", rule_style),
+                        Span(entry.right_label, Style(foreground=theme.subtle, background=theme.surface)),
+                        Span(
+                            truncate(entry.right_text, right_text_budget, ellipsis=ELLIPSIS)
+                            if entry.right_text
+                            else "",
+                            Style(foreground=right_fg, background=theme.surface),
+                        ),
+                    ),
+                    max_width=max(1, inner_w - sep_col),
+                )
+            elif entry.kind == "kv":
                 text_budget = max(1, inner_w - display_width(entry.label))
                 canvas.draw_spans(
                     x + 1,
@@ -666,51 +1081,73 @@ class BotTaskDetailWidget(Widget):
                     max_width=inner_w,
                 )
             elif entry.kind == "heading":
-                canvas.draw_spans(
-                    x + 1,
-                    ry,
-                    (
-                        Span("▌ ", Style(foreground=fg, background=theme.surface, bold=True)),
-                        Span(
-                            truncate(entry.label, max(1, inner_w - 2), ellipsis=ELLIPSIS),
-                            Style(foreground=fg, background=theme.surface, bold=True),
+                head_spans: list[Span] = [
+                    Span("▌ ", Style(foreground=fg, background=theme.surface, bold=True)),
+                    Span(entry.label, Style(foreground=fg, background=theme.surface, bold=True)),
+                ]
+                used_h = 2 + display_width(entry.label)
+                if entry.meta and used_h + 3 + display_width(entry.meta) <= inner_w:
+                    meta_chunk = f"  ({entry.meta})"
+                    head_spans.append(Span(meta_chunk, Style(foreground=theme.muted, background=theme.surface)))
+                    used_h += display_width(meta_chunk)
+                rem_rule = inner_w - used_h - 1
+                if rem_rule >= 3:
+                    head_spans.append(Span(" " + ("─" * rem_rule), rule_style))
+                canvas.draw_spans(x + 1, ry, tuple(head_spans), max_width=inner_w)
+            elif entry.kind == "log":
+                if entry.label:
+                    gutter_w = display_width(entry.label)
+                    text_budget = max(1, inner_w - gutter_w)
+                    canvas.draw_spans(
+                        x + 1,
+                        ry,
+                        (
+                            Span(entry.label, Style(foreground=theme.muted, background=theme.surface)),
+                            Span(
+                                truncate(entry.text, text_budget, ellipsis=ELLIPSIS),
+                                Style(foreground=fg, background=theme.surface),
+                            ),
                         ),
-                    ),
-                    max_width=inner_w,
-                )
+                        max_width=inner_w,
+                    )
+                else:
+                    canvas.draw_text(
+                        x + 1,
+                        ry,
+                        truncate(entry.text, inner_w, ellipsis=ELLIPSIS),
+                        Style(foreground=fg, background=theme.surface),
+                        max_width=inner_w,
+                    )
             else:
                 canvas.draw_text(
-                    x + 3,
+                    x + 2,
                     ry,
-                    truncate(entry.text, max(1, inner_w - 2), ellipsis=ELLIPSIS),
-                    Style(foreground=fg, background=theme.surface),
-                    max_width=max(1, inner_w - 2),
+                    truncate(entry.text, max(1, inner_w - 1), ellipsis=ELLIPSIS),
+                    Style(foreground=fg, background=theme.surface, bold=entry.bold),
+                    max_width=max(1, inner_w - 1),
                 )
+
+        if show_scrollbar:
+            _paint_scrollbar(
+                canvas, x + w - 1, body_top, body_h, len(lines), self._scroll, theme, background=theme.surface
+            )
 
         if footer_rows:
             footer_y = self.rect.bottom - footer_rows
-            navigation: list[_HintSpec] = [
-                ("Tab/←→", "tab", None),
-                ("↑↓", "scroll", None),
-                ("r", "refresh", None),
-            ]
-            actions: list[_HintSpec] = []
-            if self._task.daemon_session_id and self._on_open_worker is not None:
-                actions.append(("s", "worker", None))
-            if self._task.status == "running" and self._on_cancel_task is not None:
-                actions.append(("x", "stop", "error"))
-            if self._on_delete_task is not None:
-                actions.append(
-                    (
-                        "d",
-                        "confirm" if self._confirm_delete else "delete",
-                        "error" if self._confirm_delete else None,
-                    )
-                )
-            actions.append(("Esc", "close", None))
+            navigation, actions = self._footer_hint_groups()
             if footer_rows >= 2:
                 _paint_key_hints(canvas, x, footer_y, w, theme, navigation, background=theme.surface_alt, focused=True)
-                _paint_key_hints(canvas, x, footer_y + 1, w, theme, actions, background=theme.surface_alt, focused=True)
+                _paint_key_hints(
+                    canvas,
+                    x,
+                    footer_y + 1,
+                    w,
+                    theme,
+                    actions,
+                    background=theme.surface_alt,
+                    focused=True,
+                    preserve_last=True,
+                )
             else:
                 _paint_key_hints(
                     canvas,
@@ -721,17 +1158,37 @@ class BotTaskDetailWidget(Widget):
                     [*navigation, *actions],
                     background=theme.surface_alt,
                     focused=True,
+                    preserve_last=True,
                 )
 
     def _max_scroll(self) -> int:
         if self.rect.empty:
             return 0
-        footer_rows = 2 if self.rect.height >= 10 else (1 if self.rect.height >= 5 else 0)
-        body_h = max(0, self.rect.height - (2 if self.rect.height >= 6 else 1) - footer_rows)
-        return max(0, len(self._rendered_lines(self._inner_width())) - body_h)
+        lines, _header_and_tabs, body_h, _inner_w, _show_sb = self._layout_for_viewport(
+            self.rect.width, self.rect.height
+        )
+        return max(0, len(lines) - body_h)
+
+    def _scroll_to_thumb(self, top: int) -> None:
+        height = self._body_h
+        total = self._total_lines
+        if height <= 0 or total <= height:
+            return
+        _thumb_top, size = _scrollbar_thumb(height, total, self._scroll)
+        travel = height - size
+        if travel > 0:
+            self._scroll = round(min(travel, max(0, top)) * (total - height) / travel)
 
     def handle(self, event: AnyEvent, host: Host) -> bool:
         if isinstance(event, MouseEvent):
+            if self._scrollbar_grab is not None:
+                if event.action is MouseAction.UP or (event.action is MouseAction.MOVE and event.button == 3):
+                    self._scrollbar_grab = None
+                    return True
+                if event.action is MouseAction.MOVE:
+                    self._scroll_to_thumb(event.y - self._body_top - self._scrollbar_grab)
+                    host.invalidate()
+                    return True
             if event.action is MouseAction.SCROLL_UP:
                 self._confirm_delete = False
                 self._scroll = max(0, self._scroll - 3)
@@ -739,7 +1196,7 @@ class BotTaskDetailWidget(Widget):
                 return True
             if event.action is MouseAction.SCROLL_DOWN:
                 self._confirm_delete = False
-                self._scroll += 3
+                self._scroll = min(self._max_scroll(), self._scroll + 3)
                 host.invalidate()
                 return True
             if event.action is MouseAction.DOWN and event.button in (0, 1):
@@ -749,6 +1206,20 @@ class BotTaskDetailWidget(Widget):
                         self._set_tab(tab_id)
                         host.invalidate()
                         return True
+                if (
+                    self._scrollbar_visible
+                    and self._body_h > 0
+                    and event.x >= self.rect.right - 2
+                    and self._body_top <= event.y < self._body_top + self._body_h
+                ):
+                    rel_y = event.y - self._body_top
+                    thumb_top, size = _scrollbar_thumb(self._body_h, self._total_lines, self._scroll)
+                    if thumb_top <= rel_y < thumb_top + size:
+                        self._scrollbar_grab = rel_y - thumb_top
+                    else:
+                        self._scroll_to_thumb(rel_y - size // 2)
+                    host.invalidate()
+                    return True
             return False
 
         if isinstance(event, (KeyEvent, TextEvent)):
@@ -761,27 +1232,34 @@ class BotTaskDetailWidget(Widget):
                 self._on_close()
                 return True
             if key in ("down", "j"):
-                self._scroll += 1
+                self._scroll = min(self._max_scroll(), self._scroll + 1)
                 host.invalidate()
                 return True
             if key in ("up", "k"):
                 self._scroll = max(0, self._scroll - 1)
                 host.invalidate()
                 return True
-            if key == "page_down":
-                self._scroll += max(1, self.rect.height - 4)
+            if key in ("page_down", "space"):
+                step = max(1, (self._body_h or max(1, self.rect.height - 4)) - 1)
+                self._scroll = min(self._max_scroll(), self._scroll + step)
                 host.invalidate()
                 return True
-            if key == "page_up":
-                self._scroll = max(0, self._scroll - max(1, self.rect.height - 4))
+            if key in ("page_up", "b"):
+                step = max(1, (self._body_h or max(1, self.rect.height - 4)) - 1)
+                self._scroll = max(0, self._scroll - step)
                 host.invalidate()
                 return True
-            if key == "home":
-                self._scroll = 0
-                host.invalidate()
-                return True
-            if key == "end":
+            is_shift_g = (
+                key == "shift_g"
+                or (isinstance(event, TextEvent) and event.text == "G")
+                or (isinstance(event, KeyEvent) and event.key == "G")
+            )
+            if key == "end" or is_shift_g:
                 self._scroll = self._max_scroll()
+                host.invalidate()
+                return True
+            if key in ("home", "g"):
+                self._scroll = 0
                 host.invalidate()
                 return True
             if key in ("tab", "right", "l"):
@@ -854,6 +1332,11 @@ class BotTasksWidget(Widget):
         self._row_hitboxes: dict[int, _TaskRow] = {}
         self._pointer: tuple[int, int] | None = None
         self._pointer_cursor_active = False
+        self._scrollbar_visible = False
+        self._scrollbar_grab: int | None = None
+        self._last_row_heights: list[int] = []
+        self._last_list_y = 0
+        self._last_list_h = 0
         self._background_tasks: set[asyncio.Task[object]] = set()
         self._unmounted = False
         self._bot: BotRecord | None = None
@@ -1041,6 +1524,7 @@ class BotTasksWidget(Widget):
             self._refresh_task.cancel()
         self._detail_widgets.clear()
         self._pointer = None
+        self._scrollbar_grab = None
         self._clear_pointer_cursor()
         if self._unsubscribe is not None:
             self._unsubscribe()
@@ -1257,22 +1741,63 @@ class BotTasksWidget(Widget):
         parts = [f"{counts.get(status, 0)} {status}" for status in _SECTION_ORDER if counts.get(status, 0)]
         return " · ".join(parts) if parts else "No tasks yet"
 
+    def _compact_summary_spans(self, counts: dict[str, int], *, bg: str) -> tuple[Span, ...]:
+        theme = self.theme
+        icons = self.icons
+        status_meta: tuple[tuple[_SectionId, str, str], ...] = (
+            ("running", icons.task_running, theme.accent_bright),
+            ("completed", icons.task_completed, theme.addition),
+            ("failed", icons.task_failed, theme.error),
+            ("cancelled", icons.task_cancelled, theme.muted),
+        )
+        spans: list[Span] = []
+        for status, glyph, fg in status_meta:
+            count = counts.get(status, 0)
+            if not count:
+                continue
+            if spans:
+                spans.append(Span(" ", Style(background=bg)))
+            spans.append(Span(f"{count}{glyph}", Style(foreground=fg, background=bg, bold=status == "running")))
+        if not spans:
+            return (Span("No tasks yet", Style(foreground=theme.muted, background=bg)),)
+        return tuple(spans)
+
     def _paint_summary(
-        self, canvas: Canvas, x: int, y: int, w: int, counts: dict[str, int], *, available: bool
+        self,
+        canvas: Canvas,
+        x: int,
+        y: int,
+        w: int,
+        counts: dict[str, int],
+        *,
+        available: bool,
+        scroll_note: str = "",
     ) -> None:
         theme = self.theme
         bg = theme.surface
         canvas.fill(x, y, w, 1, Style(background=bg))
         if not available:
             return
-        text = truncate(self._summary_text(counts), max(1, w - 1), ellipsis=ELLIPSIS)
-        canvas.draw_text(
-            x + 1,
-            y,
-            text,
-            Style(foreground=theme.muted, background=bg),
-            max_width=max(1, w - 1),
-        )
+        right_end = x + w
+        if scroll_note:
+            note_w = display_width(scroll_note)
+            if w >= note_w + 10:
+                nx = right_end - note_w - 1
+                canvas.draw_text(nx, y, scroll_note, Style(foreground=theme.muted, background=bg), max_width=note_w)
+                right_end = nx - 1
+        left_budget = max(1, right_end - (x + 1))
+        full = self._summary_text(counts)
+        if display_width(full) <= left_budget:
+            canvas.draw_text(
+                x + 1,
+                y,
+                full,
+                Style(foreground=theme.muted, background=bg),
+                max_width=left_budget,
+            )
+            return
+        compact = self._compact_summary_spans(counts, bg=bg)
+        canvas.draw_spans(x + 1, y, compact, max_width=left_budget)
 
     def _section_accent(self, section: _SectionId | None) -> str:
         theme = self.theme
@@ -1348,8 +1873,8 @@ class BotTasksWidget(Widget):
                 bottom_hints = [("r", "sync", None)]
             if self._on_edit_bot is not None and self._context.bot_id:
                 bottom_hints.append(("e", "edit", None))
-            bottom_hints.append(("Esc", "back", None))
             bottom_hints.append(("[ ]", "size", None))
+            bottom_hints.append(("Esc", "back", None))
         else:
             top_hints = [
                 ("Ctrl+X i", "focus", "accent"),
@@ -1364,25 +1889,100 @@ class BotTasksWidget(Widget):
 
         if content_rows >= 2:
             _paint_key_hints(canvas, x, content_y, w, theme, top_hints, background=footer_bg, focused=focused)
-            _paint_key_hints(canvas, x, content_y + 1, w, theme, bottom_hints, background=footer_bg, focused=focused)
+            _paint_key_hints(
+                canvas,
+                x,
+                content_y + 1,
+                w,
+                theme,
+                bottom_hints,
+                background=footer_bg,
+                focused=focused,
+                preserve_last=focused,
+            )
         else:
             _paint_key_hints(canvas, x, content_y, w, theme, top_hints, background=footer_bg, focused=focused)
 
     @staticmethod
-    def _visible_scroll(rows: Sequence[_TaskRow], sel_idx: int, scroll: int, height: int) -> int:
-        scroll = max(0, min(scroll, max(0, len(rows) - 1)))
+    def _format_task_meta(task: BotTask, content_w: int) -> str:
+        """Format ``id · model · effort`` preserving effort when a long model name would crowd it out."""
+        meta_parts = [task.task_id]
+        if task.model:
+            meta_parts.append(task.model)
+        if task.effort:
+            meta_parts.append(task.effort)
+        meta = " · ".join(meta_parts)
+        if display_width(meta) > content_w and task.model and task.effort:
+            fixed_w = display_width(f"{task.task_id} ·  · {task.effort}")
+            model_budget = content_w - fixed_w
+            if model_budget >= 5:
+                meta = f"{task.task_id} · {truncate(task.model, model_budget, ellipsis=ELLIPSIS)} · {task.effort}"
+        return truncate(meta, content_w, ellipsis=ELLIPSIS)
+
+    @staticmethod
+    def _task_row_layout(
+        task: BotTask,
+        row_w: int,
+        *,
+        selected: bool,
+    ) -> tuple[list[str], str, list[str], bool, bool]:
+        """Lay out one task row into ``(title_lines, meta, note_lines, title_clipped, note_clipped)``."""
+        content_w = max(1, row_w - 4)
+        wrapped_title = wrap_words(task.title, content_w) or [""]
+        title_clipped = False
+        if len(wrapped_title) > 2:
+            title_clipped = True
+            title_lines = [wrapped_title[0], truncate(" ".join(wrapped_title[1:]), content_w, ellipsis=ELLIPSIS)]
+        else:
+            title_lines = wrapped_title
+
+        meta = BotTasksWidget._format_task_meta(task, content_w)
+
+        note_lines: list[str] = []
+        note_clipped = False
+        clean_note = " ".join(task.note.strip().split())
+        if clean_note and content_w >= 8:
+            note_w = max(1, content_w - 2)
+            wrapped_note = wrap_words(clean_note, note_w) or [""]
+            max_note_lines = 2 if (selected and row_w >= 26) else 1
+            if len(wrapped_note) > max_note_lines:
+                note_clipped = True
+                kept = wrapped_note[: max_note_lines - 1]
+                tail = truncate(" ".join(wrapped_note[max_note_lines - 1 :]), note_w, ellipsis=ELLIPSIS)
+                note_lines = [*kept, tail]
+            else:
+                note_lines = wrapped_note
+        return title_lines, meta, note_lines, title_clipped, note_clipped
+
+    @classmethod
+    def _row_height(cls, row: _TaskRow, row_w: int, *, selected_task_id: str | None) -> int:
+        if row.kind != "task" or row.task is None:
+            return 1
+        is_sel = selected_task_id is not None and row.task.task_id == selected_task_id
+        title_lines, _meta, note_lines, _tc, _nc = cls._task_row_layout(row.task, row_w, selected=is_sel)
+        return len(title_lines) + 1 + len(note_lines)
+
+    @classmethod
+    def _row_heights(cls, rows: Sequence[_TaskRow], row_w: int, *, selected_task_id: str | None) -> list[int]:
+        return [cls._row_height(row, row_w, selected_task_id=selected_task_id) for row in rows]
+
+    @staticmethod
+    def _visible_scroll(row_heights: Sequence[int], sel_idx: int, scroll: int, height: int) -> int:
+        if not row_heights:
+            return 0
+        scroll = max(0, min(scroll, len(row_heights) - 1))
         if sel_idx < scroll:
             return sel_idx
-        used = sum(rows[i].height for i in range(scroll, sel_idx))
-        sel_h = rows[sel_idx].height
+        used = sum(row_heights[i] for i in range(scroll, sel_idx))
+        sel_h = row_heights[sel_idx]
         if used + sel_h <= height:
             return scroll
         remaining = height - sel_h
         new_scroll = sel_idx
         j = sel_idx - 1
         while j >= 0 and remaining > 0:
-            if rows[j].height <= remaining:
-                remaining -= rows[j].height
+            if row_heights[j] <= remaining:
+                remaining -= row_heights[j]
                 new_scroll = j
                 j -= 1
             else:
@@ -1390,13 +1990,13 @@ class BotTasksWidget(Widget):
         return new_scroll
 
     @staticmethod
-    def _max_scroll(rows: Sequence[_TaskRow], height: int) -> int:
+    def _max_scroll(row_heights: Sequence[int], height: int) -> int:
         """Return the largest first-row index whose suffix still fills ``height`` cells."""
-        if height <= 0 or not rows:
+        if height <= 0 or not row_heights:
             return 0
         used = 0
-        for index in range(len(rows) - 1, -1, -1):
-            used += rows[index].height
+        for index in range(len(row_heights) - 1, -1, -1):
+            used += row_heights[index]
             if used >= height:
                 return index
         return 0
@@ -1477,11 +2077,17 @@ class BotTasksWidget(Widget):
         *,
         selected: bool,
         hovered: bool,
-    ) -> None:
+        max_rows: int | None = None,
+    ) -> tuple[int, bool, bool]:
         theme = self.theme
+        title_lines, meta, note_lines, title_clipped, note_clipped = self._task_row_layout(task, w, selected=selected)
+        full_h = len(title_lines) + 1 + len(note_lines)
+        row_h = min(full_h, max_rows) if max_rows is not None else full_h
+        if row_h <= 0:
+            return 0, title_clipped, note_clipped
         row_bg = theme.selection if selected else (theme.surface_alt if hovered else None)
         if row_bg is not None:
-            canvas.fill(x, ry, w, 2, Style(background=row_bg))
+            canvas.fill(x, ry, w, row_h, Style(background=row_bg))
         glyph, glyph_fg = self._task_glyph(task)
         lead_span = (
             Span("▌ ", Style(foreground=theme.accent_bright, background=row_bg, bold=True))
@@ -1493,46 +2099,152 @@ class BotTasksWidget(Widget):
             if (selected or hovered or task.status == "running")
             else (theme.error if task.status == "failed" else theme.subtle)
         )
-        canvas.draw_spans(
-            x,
-            ry,
-            (
-                lead_span,
-                Span(glyph, Style(foreground=glyph_fg, background=row_bg, bold=True)),
-                Span(" ", Style(background=row_bg)),
-                Span(
-                    truncate(task.title, max(1, w - 4), ellipsis=ELLIPSIS),
-                    Style(
-                        foreground=title_fg,
-                        background=row_bg,
-                        bold=selected or task.status == "running",
+        title_style = Style(foreground=title_fg, background=row_bg, bold=selected or task.status == "running")
+        content_w = max(1, w - 4)
+        cur_y = ry
+        limit_y = ry + row_h
+        for t_idx, title_line in enumerate(title_lines):
+            if cur_y >= limit_y:
+                return row_h, True, note_clipped
+            if t_idx == 0:
+                canvas.draw_spans(
+                    x,
+                    cur_y,
+                    (
+                        lead_span,
+                        Span(glyph, Style(foreground=glyph_fg, background=row_bg, bold=True)),
+                        Span(" ", Style(background=row_bg)),
+                        Span(truncate(title_line, content_w, ellipsis=ELLIPSIS), title_style),
                     ),
-                ),
-            ),
-            max_width=w,
-        )
-        meta_parts = [task.task_id]
-        if task.model:
-            meta_parts.append(task.model)
-        if task.effort:
-            meta_parts.append(task.effort)
-        meta = " · ".join(meta_parts)
+                    max_width=w,
+                )
+            else:
+                canvas.draw_spans(
+                    x,
+                    cur_y,
+                    (
+                        lead_span,
+                        Span("  ", Style(background=row_bg)),
+                        Span(truncate(title_line, content_w, ellipsis=ELLIPSIS), title_style),
+                    ),
+                    max_width=w,
+                )
+            cur_y += 1
+
+        if cur_y >= limit_y:
+            return row_h, title_clipped, bool(note_lines) or note_clipped
+        meta_fg = blend(theme.subtle, theme.text, 0.45) if selected else theme.muted
         canvas.draw_spans(
             x,
-            ry + 1,
+            cur_y,
             (
                 lead_span,
                 Span("  ", Style(background=row_bg)),
-                Span(
-                    truncate(meta, max(1, w - 4), ellipsis=ELLIPSIS),
-                    Style(foreground=theme.muted, background=row_bg),
-                ),
+                Span(meta, Style(foreground=meta_fg, background=row_bg)),
             ),
             max_width=w,
         )
+        cur_y += 1
+
+        note_fg = (
+            theme.error
+            if task.status == "failed"
+            else (blend(theme.subtle, theme.text, 0.55) if selected else theme.subtle)
+        )
+        for n_idx, note_line in enumerate(note_lines):
+            if cur_y >= limit_y:
+                return row_h, title_clipped, True
+            prefix = "↳ " if n_idx == 0 else "  "
+            canvas.draw_spans(
+                x,
+                cur_y,
+                (
+                    lead_span,
+                    Span("  ", Style(background=row_bg)),
+                    Span(
+                        prefix,
+                        Style(foreground=theme.muted if task.status != "failed" else theme.error, background=row_bg),
+                    ),
+                    Span(
+                        truncate(note_line, max(1, content_w - 2), ellipsis=ELLIPSIS),
+                        Style(foreground=note_fg, background=row_bg),
+                    ),
+                ),
+                max_width=w,
+            )
+            cur_y += 1
+        return row_h, title_clipped, note_clipped
+
+    def _paint_selected_preview(
+        self,
+        canvas: Canvas,
+        x: int,
+        top_y: int,
+        w: int,
+        spare_h: int,
+        task: BotTask,
+        *,
+        title_clipped: bool,
+        note_clipped: bool,
+    ) -> None:
+        """Use leftover vertical space below a short task list for a compact selected-task preview."""
+        if spare_h < 4 or w < 18:
+            return
+        theme = self.theme
+        preview_bg = theme.surface
+        canvas.fill(x, top_y, w, spare_h, Style(background=preview_bg))
+        header_label = f" {task.task_id} "
+        header_w = display_width(header_label)
+        rule_rem = max(0, w - header_w - 2)
+        canvas.draw_spans(
+            x,
+            top_y,
+            (
+                Span("─", Style(foreground=theme.border, background=preview_bg)),
+                Span(header_label, Style(foreground=theme.subtle, background=preview_bg, bold=True)),
+                Span("─" * rule_rem, Style(foreground=theme.border, background=preview_bg)),
+            ),
+            max_width=w,
+        )
+        inner_w = max(1, w - 2)
+        preview_lines: list[tuple[str, str]] = []
+        if title_clipped and task.title.strip():
+            for piece in wrap_words(task.title.strip(), inner_w):
+                preview_lines.append((piece, "text"))
+        if note_clipped and task.note.strip():
+            note_text = " ".join(task.note.strip().split())
+            for i, piece in enumerate(wrap_words(f"Note: {note_text}", inner_w)):
+                preview_lines.append((piece, "error" if task.status == "failed" else "warning" if i == 0 else "subtle"))
+        prompt_clean = " ".join(task.prompt.strip().split())
+        if prompt_clean:
+            for piece in wrap_words(f"Prompt: {prompt_clean}", inner_w):
+                preview_lines.append((piece, "subtle"))
+        if not preview_lines:
+            return
+        max_body = spare_h - 1
+        truncated_more = len(preview_lines) > max_body
+        shown = preview_lines[:max_body]
+        for idx, (text, tone) in enumerate(shown):
+            if truncated_more and idx == max_body - 1:
+                text = truncate(text, max(1, inner_w - 1), ellipsis=ELLIPSIS)
+                if not text.endswith(ELLIPSIS):
+                    text = truncate(text, inner_w, ellipsis=ELLIPSIS)
+            fg = (
+                theme.text
+                if tone == "text"
+                else (theme.error if tone == "error" else (theme.warning if tone == "warning" else theme.subtle))
+            )
+            canvas.draw_text(
+                x + 1,
+                top_y + 1 + idx,
+                truncate(text, inner_w, ellipsis=ELLIPSIS),
+                Style(foreground=fg, background=preview_bg),
+                max_width=inner_w,
+            )
 
     def render(self, canvas: Canvas) -> None:
         self._row_hitboxes.clear()
+        self._scrollbar_visible = False
         if self.rect.empty:
             return
         theme = self.theme
@@ -1542,35 +2254,80 @@ class BotTasksWidget(Widget):
         selected = sel_row.task if sel_row is not None and sel_row.kind == "task" else None
         focused = self.app is not None and self.app.focused_widget() is self
         guide_fg = blend(theme.border, theme.muted, 0.55)
+        sel_task_id = selected.task_id if (focused and selected is not None) else None
 
-        self._paint_summary(canvas, x, y, w, counts, available=available)
         header_rows = 1
         footer_rows = self._footer_rows(h)
         list_y = y + header_rows
         list_h = max(0, h - header_rows - footer_rows)
 
+        row_heights = self._row_heights(rows, w, selected_task_id=sel_task_id)
+        total_h = sum(row_heights)
+        show_scrollbar = total_h > list_h and w >= 18 and list_h > 0
+        row_w = max(1, w - 2) if show_scrollbar else w
+        if show_scrollbar:
+            row_heights = self._row_heights(rows, row_w, selected_task_id=sel_task_id)
+            total_h = sum(row_heights)
+        self._scrollbar_visible = show_scrollbar
+        self._last_row_heights = row_heights
+        self._last_list_y = list_y
+        self._last_list_h = list_h
+
         sel_idx = self._row_index(rows, sel_row)
         if sel_idx is not None and list_h > 0 and self._follow_selection:
-            self._scroll = self._visible_scroll(rows, sel_idx, self._scroll, list_h)
-        self._scroll = max(0, min(self._scroll, self._max_scroll(rows, list_h)))
+            self._scroll = self._visible_scroll(row_heights, sel_idx, self._scroll, list_h)
+        max_scroll = self._max_scroll(row_heights, list_h)
+        self._scroll = max(0, min(self._scroll, max_scroll))
+
+        scroll_note = ""
+        if show_scrollbar and rows:
+            total_tasks = sum(1 for r in rows if r.kind == "task")
+            if total_tasks > 0:
+                if sel_row is not None and sel_row.kind == "task" and sel_row.task is not None:
+                    task_rows = [r for r in rows if r.kind == "task" and r.task is not None]
+                    pos = next(
+                        (
+                            i + 1
+                            for i, r in enumerate(task_rows)
+                            if r.task is not None and r.task.task_id == sel_row.task.task_id
+                        ),
+                        1,
+                    )
+                    scroll_note = f"{pos}/{total_tasks}"
+                else:
+                    pct = 100 if max_scroll == 0 else round(self._scroll * 100 / max_scroll)
+                    scroll_note = f"{pct}%"
+
+        self._paint_summary(canvas, x, y, w, counts, available=available, scroll_note=scroll_note)
 
         pointer_inside = self._pointer is not None and self.rect.contains(self._pointer[0], self._pointer[1])
         idx = self._scroll
         ry = list_y
+        sel_title_clipped = False
+        sel_note_clipped = False
         while idx < len(rows) and ry < list_y + list_h:
             row = rows[idx]
-            row_h = row.height
-            if ry + row_h > list_y + list_h:
-                break
+            row_h = row_heights[idx]
+            avail_h = (list_y + list_h) - ry
+            if row_h > avail_h:
+                if row.kind == "task" and row.task is not None and avail_h >= 2:
+                    row_h = avail_h
+                else:
+                    break
             for offset in range(row_h):
                 self._row_hitboxes[ry + offset] = row
-            hovered = pointer_inside and self._pointer is not None and self._row_hitboxes.get(self._pointer[1]) == row
+            hovered = (
+                pointer_inside
+                and self._pointer is not None
+                and (not show_scrollbar or self._pointer[0] < x + row_w)
+                and self._row_hitboxes.get(self._pointer[1]) == row
+            )
             if row.kind == "section":
                 self._paint_section_row(
                     canvas,
                     x,
                     ry,
-                    w,
+                    row_w,
                     row,
                     focused=focused,
                     selected_row=sel_row,
@@ -1583,26 +2340,49 @@ class BotTasksWidget(Widget):
                     (
                         Span(" │ ", Style(foreground=guide_fg)),
                         Span(
-                            truncate(row.label, max(1, w - 4), ellipsis=ELLIPSIS),
+                            truncate(row.label, max(1, row_w - 4), ellipsis=ELLIPSIS),
                             Style(foreground=theme.muted),
                         ),
                     ),
-                    max_width=w,
+                    max_width=row_w,
                 )
             elif row.kind == "task" and row.task is not None:
                 is_sel = focused and selected is not None and row.task.task_id == selected.task_id
-                self._paint_task_row(
+                painted_h, t_clip, n_clip = self._paint_task_row(
                     canvas,
                     x,
                     ry,
-                    w,
+                    row_w,
                     row.task,
                     guide_fg,
                     selected=is_sel,
                     hovered=hovered,
+                    max_rows=avail_h,
                 )
+                row_h = painted_h
+                if selected is not None and row.task.task_id == selected.task_id:
+                    sel_title_clipped = t_clip
+                    sel_note_clipped = n_clip
             idx += 1
             ry += row_h
+
+        if show_scrollbar:
+            scroll_units_total = max(list_h + 1, total_h)
+            scroll_units_top = sum(row_heights[: self._scroll])
+            _paint_scrollbar(canvas, x + w - 1, list_y, list_h, scroll_units_total, scroll_units_top, theme)
+        elif selected is not None and self._scroll == 0:
+            spare_h = (list_y + list_h) - ry
+            if spare_h >= 4:
+                self._paint_selected_preview(
+                    canvas,
+                    x,
+                    ry,
+                    row_w,
+                    spare_h,
+                    selected,
+                    title_clipped=sel_title_clipped,
+                    note_clipped=sel_note_clipped,
+                )
 
         if footer_rows:
             self._paint_footer(canvas, x, w, footer_rows, focused=focused, selected=selected)
@@ -1618,11 +2398,34 @@ class BotTasksWidget(Widget):
             return icons.task_failed, theme.error
         return icons.task_cancelled, theme.muted
 
+    def _scroll_to_thumb(self, top: int) -> None:
+        height = self._last_list_h
+        heights = self._last_row_heights
+        if height <= 0 or not heights:
+            return
+        total_h = sum(heights)
+        if total_h <= height:
+            return
+        _thumb_top, size = _scrollbar_thumb(height, total_h, sum(heights[: self._scroll]))
+        travel = height - size
+        if travel <= 0:
+            return
+        target_unit = round(min(travel, max(0, top)) * (total_h - height) / travel)
+        acc = 0
+        max_sc = self._max_scroll(heights, height)
+        for i, rh in enumerate(heights):
+            if acc >= target_unit or i >= max_sc:
+                self._follow_selection = False
+                self._scroll = min(i, max_sc)
+                return
+            acc += rh
+
     def _update_hover(self, event: MouseEvent, host: Host) -> None:
         inside = self.rect.contains(event.x, event.y)
         prev = self._pointer
         self._pointer = (event.x, event.y) if inside else None
-        row = self._row_hitboxes.get(event.y) if inside else None
+        on_sb = self._scrollbar_visible and event.x >= self.rect.right - 2
+        row = self._row_hitboxes.get(event.y) if (inside and not on_sb) else None
         clickable = row is not None and row.kind in ("section", "task")
         if clickable != self._pointer_cursor_active:
             self._pointer_cursor_active = clickable
@@ -1632,6 +2435,14 @@ class BotTasksWidget(Widget):
 
     def handle(self, event: AnyEvent, host: Host) -> bool:
         if isinstance(event, MouseEvent):
+            if self._scrollbar_grab is not None:
+                if event.action is MouseAction.UP or (event.action is MouseAction.MOVE and event.button == 3):
+                    self._scrollbar_grab = None
+                    return True
+                if event.action is MouseAction.MOVE:
+                    self._scroll_to_thumb(event.y - self._last_list_y - self._scrollbar_grab)
+                    host.invalidate()
+                    return True
             if event.action is MouseAction.SCROLL_UP:
                 self._pending_delete_id = None
                 self._follow_selection = False
@@ -1651,6 +2462,23 @@ class BotTasksWidget(Widget):
                 if not self.rect.contains(event.x, event.y):
                     return False
                 host.focus(self)
+                if (
+                    self._scrollbar_visible
+                    and self._last_list_h > 0
+                    and event.x >= self.rect.right - 2
+                    and self._last_list_y <= event.y < self._last_list_y + self._last_list_h
+                ):
+                    total_h = sum(self._last_row_heights)
+                    rel_y = event.y - self._last_list_y
+                    thumb_top, size = _scrollbar_thumb(
+                        self._last_list_h, total_h, sum(self._last_row_heights[: self._scroll])
+                    )
+                    if thumb_top <= rel_y < thumb_top + size:
+                        self._scrollbar_grab = rel_y - thumb_top
+                    else:
+                        self._scroll_to_thumb(rel_y - size // 2)
+                    host.invalidate()
+                    return True
                 row = self._row_hitboxes.get(event.y)
                 if row is not None:
                     if row.kind == "section" and row.section is not None:
@@ -1693,8 +2521,14 @@ class BotTasksWidget(Widget):
                 sel_idx = self._row_index(rows, sel_row)
                 list_h = self._list_height()
                 if sel_idx is not None and list_h > 0:
-                    self._scroll = min(self._scroll, self._max_scroll(rows, list_h))
-                    target = self._visible_scroll(rows, sel_idx, self._scroll, list_h)
+                    focused = self.app is not None and self.app.focused_widget() is self
+                    sel_tid = selected.task_id if (focused and selected is not None) else None
+                    eff_w = (
+                        max(1, self.rect.width - (2 if self._scrollbar_visible else 0)) if not self.rect.empty else 34
+                    )
+                    heights = self._row_heights(rows, eff_w, selected_task_id=sel_tid)
+                    self._scroll = min(self._scroll, self._max_scroll(heights, list_h))
+                    target = self._visible_scroll(heights, sel_idx, self._scroll, list_h)
                     if target != self._scroll:
                         # The first row action after scrolling reveals its target rather than acting blindly.
                         self._scroll = target

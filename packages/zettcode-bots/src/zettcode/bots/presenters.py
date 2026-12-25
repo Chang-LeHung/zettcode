@@ -322,12 +322,31 @@ class BotToolsPresenter(Presenter[ToolEntry]):
         omitted = max(0, len(tasks) - len(shown))
 
         avail = max(32, width - CONTENT_INDENT * 2)
-        id_w = min(10, max(6, max(display_width(str(t.get("task_id", ""))) for t in shown)))
+        id_w = min(18, max(6, max(display_width(str(t.get("task_id", ""))) for t in shown)))
         status_w = 10
+        branch_values = [(str(t.get("branch") or "").rsplit("/", 1)[-1] or "-") for t in shown]
+        note_values = [" ".join(str(t.get("note") or "").split()) for t in shown]
         show_branch = avail >= 52
-        branch_w = 12 if show_branch else 0
-        gaps = 2 * (2 + int(show_branch))
-        title_w = max(10, avail - id_w - status_w - branch_w - gaps)
+        branch_w = 0
+        if show_branch:
+            max_branch = max(display_width("BRANCH"), *(display_width(b) for b in branch_values))
+            branch_w = min(max_branch, max(12, avail // 4))
+        show_note = avail >= 100 and any(note_values)
+        note_w = 0
+        if show_note:
+            max_note = max(display_width("NOTE"), *(display_width(n) for n in note_values))
+            note_w = min(max_note, max(16, avail // 4))
+        gaps = 2 * (2 + int(show_branch) + int(show_note))
+        title_w = avail - id_w - status_w - branch_w - note_w - gaps
+        if show_note and title_w < 24:
+            note_w = 0
+            show_note = False
+            gaps = 2 * (2 + int(show_branch))
+            title_w = avail - id_w - status_w - branch_w - gaps
+        if show_branch and title_w < 12:
+            branch_w = max(8, branch_w - (12 - title_w))
+            title_w = avail - id_w - status_w - branch_w - gaps
+        title_w = max(10, title_w)
 
         hdr_style = Style(foreground=theme.subtle, bold=True)
         rule_style = Style(foreground=theme.border)
@@ -345,6 +364,9 @@ class BotToolsPresenter(Presenter[ToolEntry]):
         if show_branch:
             header_spans.extend([sep, Span(_pad_cell("BRANCH", branch_w), hdr_style)])
             rule_parts.append("─" * branch_w)
+        if show_note:
+            header_spans.extend([sep, Span(_pad_cell("NOTE", note_w), hdr_style)])
+            rule_parts.append("─" * note_w)
 
         lines: list[TextLine] = [
             TextLine(tuple(header_spans)),
@@ -357,8 +379,8 @@ class BotToolsPresenter(Presenter[ToolEntry]):
             tid = str(task.get("task_id", ""))
             status = str(task.get("status", ""))
             title = str(task.get("title", ""))
-            branch_raw = str(task.get("branch") or "")
-            branch = branch_raw.rsplit("/", 1)[-1] if branch_raw else "-"
+            branch = branch_values[idx]
+            note = note_values[idx] or "-"
             badge_txt, badge_fg = _status_badge(status, theme)
             is_last = idx == len(shown) - 1 and omitted == 0
             lead = (" " * CONTENT_INDENT) + ("└ " if is_last else "│ ")
@@ -385,6 +407,20 @@ class BotToolsPresenter(Presenter[ToolEntry]):
                         Span(
                             _pad_cell(branch, branch_w),
                             Style(foreground=theme.tools.subagent if branch != "-" else theme.muted),
+                        ),
+                    ]
+                )
+            if show_note:
+                row_spans.extend(
+                    [
+                        sep,
+                        Span(
+                            _pad_cell(note, note_w),
+                            Style(
+                                foreground=theme.error
+                                if (status == "failed" and note != "-")
+                                else (theme.subtle if note != "-" else theme.muted)
+                            ),
                         ),
                     ]
                 )
@@ -418,6 +454,8 @@ class BotToolsPresenter(Presenter[ToolEntry]):
         model_bits = " · ".join(part for part in (payload.get("model"), payload.get("effort")) if part)
         if model_bits:
             items.append(("Model", model_bits, theme.tools.subagent))
+        if payload.get("permission"):
+            items.append(("Permission", str(payload["permission"]), theme.subtle))
         if wt:
             items.append(("Worktree", wt, theme.tools.read))
         if payload.get("error"):
@@ -430,11 +468,25 @@ class BotToolsPresenter(Presenter[ToolEntry]):
         room: int,
         theme: Theme,
         muted: Style,
+        *,
+        max_lines_per_item: int = 4,
     ) -> list[TextLine]:
-        lines: list[TextLine] = []
-        for idx, (label, val, fg) in enumerate(items):
-            lead = _tree_lead(idx, len(items))
+        expanded_rows: list[tuple[str, str, str]] = []
+        for label, val, fg in items:
             lbl = f"{label}: "
+            lbl_w = display_width(lbl)
+            val_budget = max(8, room - lbl_w)
+            wrapped = wrap_words(val, val_budget) or [val]
+            if len(wrapped) > max_lines_per_item:
+                kept = wrapped[: max_lines_per_item - 1]
+                tail = truncate(" ".join(wrapped[max_lines_per_item - 1 :]), val_budget, ellipsis=ELLIPSIS)
+                wrapped = [*kept, tail]
+            cont_lbl = " " * lbl_w
+            for idx, piece in enumerate(wrapped):
+                expanded_rows.append((lbl if idx == 0 else cont_lbl, piece, fg))
+        lines: list[TextLine] = []
+        for idx, (lbl, val, fg) in enumerate(expanded_rows):
+            lead = _tree_lead(idx, len(expanded_rows))
             lines.append(
                 TextLine(
                     (
@@ -456,19 +508,23 @@ class BotToolsPresenter(Presenter[ToolEntry]):
         expanded: bool,
     ) -> list[TextLine]:
         room = max(20, width - CONTENT_INDENT * 2)
-        rows_spec: list[tuple[str, str, str]] = []
+        rows_spec: list[tuple[str, str, str, int]] = []
         meta_bits: list[str] = []
         if payload.get("branch"):
             meta_bits.append(f"branch: {payload['branch']}")
+        if payload.get("base_ref"):
+            meta_bits.append(f"base: {payload['base_ref']}")
         if payload.get("daemon_session_id"):
             meta_bits.append(f"worker: {payload['daemon_session_id']}")
         model_bits = " · ".join(part for part in (payload.get("model"), payload.get("effort")) if part)
         if model_bits:
             meta_bits.append(f"model: {model_bits}")
+        if payload.get("permission"):
+            meta_bits.append(f"perm: {payload['permission']}")
         if meta_bits:
-            rows_spec.append(("Meta", "  ·  ".join(meta_bits), theme.tools.subagent))
+            rows_spec.append(("Meta", "  ·  ".join(meta_bits), theme.tools.subagent, 8))
         if payload.get("worktree_path"):
-            rows_spec.append(("Worktree", str(payload["worktree_path"]), theme.tools.read))
+            rows_spec.append(("Worktree", str(payload["worktree_path"]), theme.tools.read, 3))
         daemon_bits: list[str] = []
         if payload.get("daemon_status"):
             daemon_bits.append(str(payload["daemon_status"]))
@@ -483,26 +539,37 @@ class BotToolsPresenter(Presenter[ToolEntry]):
         if payload.get("requests") is not None:
             daemon_bits.append(f"{payload['requests']} calls")
         if daemon_bits:
-            rows_spec.append(("Daemon", "  ·  ".join(daemon_bits), theme.accent_bright))
+            rows_spec.append(("Daemon", "  ·  ".join(daemon_bits), theme.accent_bright, 3))
         note = str(payload.get("note") or "").strip()
         if note:
-            for i, line in enumerate(wrap_words(note, max(16, room - 8))[: (6 if expanded else 2)]):
-                rows_spec.append(("Note" if i == 0 else "    ", line, theme.text))
+            rows_spec.append(("Note", note, theme.text, 6 if expanded else 3))
         prompt = str(payload.get("prompt") or "").strip()
         if prompt:
-            for i, line in enumerate(wrap_words(prompt, max(16, room - 10))[: (8 if expanded else 2)]):
-                rows_spec.append(("Prompt" if i == 0 else "      ", line, theme.subtle))
+            rows_spec.append(("Prompt", prompt, theme.subtle, 8 if expanded else 3))
         reply = str(payload.get("last_reply") or "").strip()
         if reply:
-            for i, line in enumerate(wrap_words(reply, max(16, room - 10))[: (8 if expanded else 3)]):
-                rows_spec.append(("Reply" if i == 0 else "     ", line, theme.text))
+            rows_spec.append(("Reply", reply, theme.text, 8 if expanded else 4))
         if payload.get("error"):
-            for i, line in enumerate(wrap_words(str(payload["error"]), max(16, room - 8))[: (6 if expanded else 2)]):
-                rows_spec.append(("Error" if i == 0 else "     ", line, theme.error))
+            rows_spec.append(("Error", str(payload["error"]), theme.error, 6 if expanded else 3))
+
+        expanded_rows: list[tuple[str, str, str]] = []
+        for label, val, fg, max_lines in rows_spec:
+            lbl = f"{label}: "
+            lbl_w = display_width(lbl)
+            prose_pad = 2 if label in ("Note", "Prompt", "Reply", "Error") else 0
+            val_budget = max(8, room - lbl_w - prose_pad)
+            wrapped = wrap_words(val, val_budget) or [val]
+            if len(wrapped) > max_lines:
+                kept = wrapped[: max_lines - 1]
+                tail = truncate(" ".join(wrapped[max_lines - 1 :]), val_budget, ellipsis=ELLIPSIS)
+                wrapped = [*kept, tail]
+            cont_lbl = " " * lbl_w
+            for idx, piece in enumerate(wrapped):
+                expanded_rows.append((lbl if idx == 0 else cont_lbl, piece, fg))
+
         lines: list[TextLine] = []
-        for idx, (label, val, fg) in enumerate(rows_spec):
-            lead = _tree_lead(idx, len(rows_spec))
-            lbl = f"{label}: " if label.strip() else (" " * (len(label) + 2))
+        for idx, (lbl, val, fg) in enumerate(expanded_rows):
+            lead = _tree_lead(idx, len(expanded_rows))
             lines.append(
                 TextLine(
                     (
