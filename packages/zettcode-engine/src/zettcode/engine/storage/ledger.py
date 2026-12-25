@@ -380,7 +380,7 @@ def _row_of(line: str | bytes) -> Row | None:
         return None
     try:
         record = json.loads(line)
-    except ValueError:
+    except (ValueError, RecursionError):
         return None
     if not isinstance(record, dict) or record.get("kind") != "message":
         return None
@@ -494,7 +494,7 @@ def _header_of(first: bytes) -> tuple[str | None, bool]:
     """Return when a session began, as stored, and whether it is one the reader had."""
     try:
         header = json.loads(first.decode("utf-8", errors="replace"))
-    except ValueError:
+    except (ValueError, RecursionError):
         return None, True
     if not isinstance(header, dict):
         return None, True
@@ -571,7 +571,7 @@ def _title_of(folder: Path) -> str | None:
     """Return the title a session's metadata file holds, if there is one."""
     try:
         data = json.loads((folder / SESSION_METADATA_FILE).read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+    except (OSError, ValueError, RecursionError):
         return None
     title = data.get("title") if isinstance(data, dict) else None
     return title if isinstance(title, str) and title.strip() else None

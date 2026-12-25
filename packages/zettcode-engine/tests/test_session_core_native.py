@@ -946,6 +946,67 @@ def test_cache_invalidation_after_append_and_rewrite(tmp_path: Path):
     assert b'"id": "x2"' in third["window"]
 
 
+def test_cache_detects_same_size_same_mtime_rewrite_and_replacement(tmp_path: Path):
+    path = support.write_session(
+        support.session_file(tmp_path),
+        [
+            support.header(),
+            support.message("m1", None, [UserMessage(content="q1")]),
+            support.message("m2", "m1", [AssistantMessage(content="AAAA")]),
+        ],
+    )
+    first = assert_window_matches(path, 2, 0)
+    assert b"AAAA" in first["window"]
+    original = path.stat()
+
+    # Rewrite in place with the same size and restored mtime: only the bytes say the file changed.
+    rewritten = path.read_bytes().replace(b"AAAA", b"BBBB")
+    assert len(rewritten) == original.st_size
+    path.write_bytes(rewritten)
+    os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+    second = assert_window_matches(path, 2, 0)
+    assert b"BBBB" in second["window"]
+
+    # A new inode with the same size and mtime is a different file even if the bytes had matched.
+    path.unlink()
+    replaced = rewritten.replace(b"BBBB", b"CCCC")
+    assert len(replaced) == original.st_size
+    path.write_bytes(replaced)
+    os.utime(path, ns=(original.st_atime_ns, original.st_mtime_ns))
+    third = assert_window_matches(path, 2, 0)
+    assert b"CCCC" in third["window"]
+
+
+def test_native_follows_symlinks_and_rejects_non_file_paths(tmp_path: Path):
+    path = support.write_session(
+        support.session_file(tmp_path),
+        [
+            support.header(),
+            support.message("m1", None, [UserMessage(content="q1")]),
+            support.message("m2", "m1", [AssistantMessage(content="a1")]),
+        ],
+    )
+    link = tmp_path / "linked.jsonl"
+    try:
+        link.symlink_to(path)
+    except (OSError, NotImplementedError):
+        pass  # Symlinks need a privilege this runner does not have (Windows without developer mode).
+    else:
+        assert_window_matches(link, 2, 0)
+        assert_context_matches(link)
+        broken = tmp_path / "broken.jsonl"
+        broken.symlink_to(tmp_path / "missing.jsonl")
+        assert direct_window(broken, 2, 0) is None
+        assert direct_context(broken) is None
+
+    assert direct_window(tmp_path / "missing.jsonl", 2, 0) is None
+    assert direct_context(tmp_path / "missing.jsonl") is None
+    directory = tmp_path / "directory"
+    directory.mkdir()
+    assert direct_window(directory, 2, 0) is None
+    assert direct_context(directory) is None
+
+
 def test_final_line_without_newline_and_blank_trailing_bytes(tmp_path: Path):
     lines = [
         support.header(),

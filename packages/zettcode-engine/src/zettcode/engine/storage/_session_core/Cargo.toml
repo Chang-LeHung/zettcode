@@ -9,7 +9,6 @@ crate-type = ["cdylib"]
 
 [dependencies]
 memchr = "2"
-memmap2 = "0.5"
 pyo3 = { version = "0.24", features = ["extension-module", "abi3-py310"] }
 rayon = "1"
 serde = { version = "1", features = ["derive"] }
