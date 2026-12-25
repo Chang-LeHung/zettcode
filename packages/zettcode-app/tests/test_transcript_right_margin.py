@@ -1,0 +1,391 @@
+"""The transcript keeps the same breathing margin on its right edge as on its left.
+
+A long line wraps inside the inner width instead of running into or being clipped by the frame's edge; the last two
+columns of the viewport stay empty at every width wide enough to hold the margin, and a narrow terminal clamps the
+margin rather than squeezing the content away.
+"""
+
+from __future__ import annotations
+
+from unittest.mock import MagicMock
+
+import pytest
+
+from zettcode.app import Transcript, TranscriptSource, TranscriptView
+from zettcode.plugin_api.entries import (
+    ChangesEntry,
+    EditEntry,
+    EntryKind,
+    EntryStatus,
+    FileSummary,
+    MarkdownEntry,
+    MessageEntry,
+    NoticeLevel,
+    ReadEntry,
+    RelayEntry,
+    ShellEntry,
+    TaskEntry,
+    TextEntry,
+    ThinkingEntry,
+    ToolEntry,
+    WaitEntry,
+)
+from zettcode.plugin_api.presenters import (
+    CONTENT_INDENT,
+    CONTENT_RIGHT_MARGIN,
+    ToolDisplayMode,
+    right_margin,
+)
+from zettcode.presenters.presenters import DEFAULT_PRESENTERS
+from zettcode.tui import DARK, MouseAction, MouseEvent, Rect, TuiApp
+from zettcode.tui.render import DEFAULT_STYLE
+
+LONG_EN = "The quick brown fox jumps over the lazy dog and keeps running far past the edge of the frame. " * 3
+LONG_ZH = "中文文本继续延伸并且需要换行而不能碰到右边缘，还要保持左侧同样的留白。" * 5
+MARKDOWN = """# Heading with a long title 中文文本 and more words
+
+A paragraph with **bold** and `code` and a [link](https://example.com/very/long/path) with 中文 wide characters and many words to wrap across rows.
+
+| Name | Description | Count |
+| --- | --- | --- |
+| alpha | a long cell describing something 中文 | 1234567890 |
+| beta | another long cell with even more words | 42 |
+
+```python
+def a_very_long_function_name(argument_one, argument_two, argument_three):
+    payload = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+    return "中文" * 60
+```
+
+> A quote with a long body that should wrap and keep its bar on every row 中文文本继续。
+
+---
+
+- list item with a long body that wraps under its text and has 中文 characters
+"""
+
+
+def _markdown_entry() -> MarkdownEntry:
+    entry = MarkdownEntry(id=900, kind=EntryKind.ANSWER)
+    entry.markdown.append(MARKDOWN)
+    entry.text = MARKDOWN
+    return entry
+
+
+def _sample_entries() -> list:
+    """One entry of every kind, with long English, wide characters, tables, code, diff and prompt text."""
+    return [
+        TextEntry(id=1, kind=EntryKind.WELCOME, text="Welcome 欢迎使用 " + LONG_EN),
+        TextEntry(id=2, kind=EntryKind.NOTICE, text="Notice " + LONG_EN + LONG_ZH),
+        TextEntry(id=3, kind=EntryKind.NOTICE, text="Error " + LONG_ZH, level=NoticeLevel.ERROR),
+        TextEntry(
+            id=4,
+            kind=EntryKind.ANNOUNCEMENT,
+            text="Model changed from a long name to another long name 中文文本 " + LONG_EN,
+        ),
+        TextEntry(id=5, kind=EntryKind.USER, text=LONG_EN + LONG_ZH),
+        TextEntry(id=6, kind=EntryKind.USER, text=LONG_EN, side=True),
+        RelayEntry(id=7, peer="fix-the-parser-and-more", text=LONG_EN + LONG_ZH, by_agent=True, outgoing=False),
+        RelayEntry(id=8, peer="worker", text=LONG_EN, outgoing=True, note="queued"),
+        WaitEntry(
+            id=9, started_at=0.0, duration=12.3, tips=("a very long tip sentence with English and 中文 words " * 4,)
+        ),
+        WaitEntry(
+            id=10,
+            started_at=0.0,
+            duration=8.0,
+            text="Processed for 8s " + LONG_ZH + " · 09:41",
+            status=EntryStatus.COMPLETED,
+        ),
+        ThinkingEntry(id=11, text=LONG_EN + LONG_ZH, expanded=True, duration=12.3, status=EntryStatus.COMPLETED),
+        ReadEntry(
+            id=12,
+            call_id="c1",
+            tool="read_file",
+            title="Read " + "a/very/long/path/" * 8 + "app.py",
+            language="python",
+            lines=12,
+            text="\n".join(["def f(): pass", "x" * 250, "中文" * 80]),
+            duration=1.2,
+            status=EntryStatus.COMPLETED,
+            expanded=True,
+        ),
+        ShellEntry(
+            id=13,
+            call_id="c2",
+            tool="bash",
+            title="Bash " + "long title " * 12,
+            description="Run a very long command description " + "b" * 100,
+            command="echo " + "a" * 200,
+            text=LONG_EN + "\n" + LONG_ZH,
+            duration=2.0,
+            status=EntryStatus.COMPLETED,
+            expanded=True,
+        ),
+        EditEntry(
+            id=14,
+            call_id="c3",
+            tool="edit",
+            title="Edit " + "d/" * 60 + "app.py",
+            path="src/app.py",
+            added=3,
+            removed=2,
+            diff=(("+", "x" * 250), ("-", "y" * 250), ("@", "context line " * 30), (" ", "中文" * 80)),
+            text="Updated",
+            duration=1.0,
+            status=EntryStatus.COMPLETED,
+            expanded=True,
+        ),
+        MessageEntry(
+            id=15,
+            call_id="c4",
+            tool="send_message",
+            title="Message to worker",
+            to="worker",
+            message="word " * 60 + "中文" * 30,
+            text="Delivered to worker (id abc); it started a turn.",
+            duration=1.0,
+            status=EntryStatus.COMPLETED,
+            expanded=True,
+        ),
+        TaskEntry(
+            id=16,
+            call_id="c5",
+            tool="task",
+            title="Subagent " + "very long task title " * 8,
+            activity="subagent activity " + "z" * 150,
+            text=LONG_EN,
+            duration=1.0,
+            status=EntryStatus.RUNNING,
+        ),
+        ToolEntry(
+            id=17,
+            call_id="c6",
+            tool="custom-tool",
+            title="Ran " + "custom " * 30,
+            text=LONG_EN,
+            duration=1.0,
+            status=EntryStatus.COMPLETED,
+            expanded=True,
+        ),
+        ChangesEntry(id=18, files=(FileSummary("very/deep/" * 20 + "file.py", added=2, removed=1),)),
+        ChangesEntry(
+            id=19,
+            files=tuple(
+                FileSummary(f"very/deep/path/number/{i}/" * 4 + f"file{i}.py", added=2, removed=1) for i in range(12)
+            ),
+        ),
+        _markdown_entry(),
+    ]
+
+
+def _transcript() -> Transcript:
+    transcript = Transcript(clock=lambda: 0.0)
+    transcript.replace(_sample_entries())
+    return transcript
+
+
+def _limit(entry, width: int) -> int:
+    """Return the widest row this entry may paint at a viewport ``width`` columns wide."""
+    presenter = DEFAULT_PRESENTERS.for_entry(entry)
+    left = 0 if presenter.gutter else min(CONTENT_INDENT, max(0, width - 1))
+    return width - right_margin(width, left=left)
+
+
+@pytest.mark.parametrize("width", [120, 60, 32, 16, 8, 5, 1])
+def test_no_transcript_row_paints_inside_the_right_margin(width: int):
+    transcript = _transcript()
+    source = TranscriptSource(transcript, theme=DARK)
+
+    rows = source.count(width)
+    assert rows > 0
+    for index in range(rows):
+        row = source.line(index, width)
+        entry = source.entry_at(index, width)
+        assert entry is not None
+        assert row.width <= _limit(entry, width), (width, index, type(entry).__name__, row.text)
+
+
+@pytest.mark.parametrize("width", [1, 2, 3, 4, 5, 6, 7])
+def test_the_right_margin_clamps_on_narrow_widths_without_overrunning_the_viewport(width: int):
+    assert right_margin(width) <= max(0, width - 1)
+    assert width - right_margin(width) >= 1
+    transcript = _transcript()
+    source = TranscriptSource(transcript, theme=DARK)
+
+    for index in range(source.count(width)):
+        row = source.line(index, width)
+        assert 0 <= row.width <= width, (width, index, row.text)
+
+
+@pytest.mark.parametrize("width", [100, 48, 24, 12])
+def test_the_rendered_viewport_leaves_the_last_two_columns_untouched(width: int):
+    transcript = _transcript()
+    height = max(1, TranscriptSource(transcript, theme=DARK).count(width))
+    view = TranscriptView(transcript, theme=DARK)
+    app = TuiApp(view, width=width, height=height, theme=DARK)
+    app.mount()
+    canvas = app.render()
+
+    assert (canvas.width, canvas.height) == (width, height)
+    for y, row in enumerate(canvas.cells):
+        for x in (width - 2, width - 1):
+            cell = row[x]
+            assert cell.character == " " and cell.style == DEFAULT_STYLE and not cell.continuation, (
+                width,
+                y,
+                x,
+                cell,
+            )
+    assert any(row[width - 3].character != " " for row in canvas.cells), "content uses the inner width"
+
+
+def test_markdown_prose_wraps_at_the_inner_width_and_keeps_every_character():
+    paragraph = " ".join(f"word{index:02d}" for index in range(80))
+    entry = MarkdownEntry(id=1, kind=EntryKind.ANSWER)
+    entry.markdown.append(paragraph)
+    entry.text = paragraph
+    transcript = Transcript(clock=lambda: 0.0)
+    transcript.replace([entry])
+
+    for width in (60, 32, 16):
+        source = TranscriptSource(transcript, theme=DARK)
+        content = [source.line(index, width) for index in range(source.count(width))]
+        content = [row for row in content if row.text.strip()]
+
+        assert len(content) > 1
+        assert all(row.width <= width - CONTENT_RIGHT_MARGIN for row in content)
+        assert "".join(row.text[CONTENT_INDENT:] for row in content) == paragraph
+        assert all("…" not in row.text for row in content)
+
+
+def test_wide_markdown_wraps_without_splitting_glyphs_or_passing_the_margin():
+    chinese = "中文宽字符" * 20
+    entry = MarkdownEntry(id=1, kind=EntryKind.ANSWER)
+    entry.markdown.append(chinese)
+    entry.text = chinese
+    transcript = Transcript(clock=lambda: 0.0)
+    transcript.replace([entry])
+
+    for width in (40, 24, 12):
+        source = TranscriptSource(transcript, theme=DARK)
+        content = [source.line(index, width) for index in range(source.count(width))]
+        content = [row for row in content if row.text.strip()]
+
+        assert len(content) > 1
+        assert all(row.width <= width - CONTENT_RIGHT_MARGIN for row in content)
+        assert "".join(row.text[CONTENT_INDENT:] for row in content) == chinese
+        assert all("…" not in row.text for row in content)
+
+
+def test_markdown_tables_code_rules_and_quotes_fit_and_wrap():
+    transcript = Transcript(clock=lambda: 0.0)
+    transcript.replace([_markdown_entry()])
+
+    for width in (80, 40, 24):
+        source = TranscriptSource(transcript, theme=DARK)
+        content = [source.line(index, width) for index in range(source.count(width))]
+        content = [row for row in content if row.text.strip()]
+
+        assert all(row.width <= width - CONTENT_RIGHT_MARGIN for row in content)
+        # The thematic rule fills the inner width exactly, leaving both margins clear.
+        rules = [row for row in content if set(row.text.strip()) == {"─"} and row.text.strip()]
+        assert any(row.width == width - CONTENT_RIGHT_MARGIN for row in rules), (width, [row.text for row in rules])
+        # The code block wraps instead of cutting: every z in the long payload survives across rows.
+        assert sum(row.text.count("z") for row in content) == 80
+        assert any("Name" in row.text for row in content)
+        assert any("中" in row.text for row in content)
+        if width >= 40:
+            assert any("alpha" in row.text for row in content)
+        quote = [row for row in content if row.text.strip().startswith("│")]
+        assert len(quote) > 1 and all(row.width <= width - CONTENT_RIGHT_MARGIN for row in quote)
+
+
+def test_long_notice_wraps_between_words_inside_the_inner_width():
+    notice = " ".join(f"note{index:02d}" for index in range(40))
+    transcript = Transcript(clock=lambda: 0.0)
+    transcript.notice(notice)
+
+    width = 30
+    source = TranscriptSource(transcript, theme=DARK)
+    rows = [source.line(index, width) for index in range(source.count(width)) if source.line(index, width).text.strip()]
+
+    assert len(rows) > 1
+    assert all(row.width <= width - CONTENT_RIGHT_MARGIN for row in rows)
+    assert " ".join(row.text.strip() for row in rows) == notice
+    assert all("…" not in row.text for row in rows)
+
+
+def test_user_prompt_wraps_at_the_inner_width_and_keeps_the_surface_margin():
+    text = "u" * 28
+    transcript = Transcript(clock=lambda: 0.0)
+    transcript.user_message(text)
+
+    width = 30
+    source = TranscriptSource(transcript, theme=DARK)
+    rows = [source.line(index, width) for index in range(source.count(width))]
+
+    assert all(row.width == width - CONTENT_RIGHT_MARGIN for row in rows if row.spans)
+    content = [row for row in rows if row.text.strip()]
+    # The prompt used to fit on one row at the full width; the two-cell right margin
+    # narrows both the surface and the text it wraps, so it now takes two rows.
+    assert len(content) == 2
+    assert "".join(row.text[2:].rstrip() for row in content) == text
+
+
+def test_relay_surface_and_text_wrap_inside_the_right_margin():
+    text = "r" * 28
+    entry = RelayEntry(id=1, peer="peer", text=text, by_agent=True, outgoing=False)
+    transcript = Transcript(clock=lambda: 0.0)
+    transcript.replace([entry])
+
+    width = 30
+    source = TranscriptSource(transcript, theme=DARK)
+    rows = [source.line(index, width) for index in range(source.count(width))]
+
+    assert all(row.width == width - CONTENT_RIGHT_MARGIN for row in rows if row.spans)
+    content = [row for row in rows if row.text.strip()]
+    body = content[1:]
+    assert len(body) == 2
+    assert "".join(row.text[2:].rstrip() for row in body) == text
+
+
+def test_compact_tool_groups_and_the_expand_hint_keep_the_right_margin():
+    transcript = Transcript(clock=lambda: 0.0)
+    for index in range(4):
+        transcript.start_tool(
+            f"s{index}", "bash", {"command": f"echo {index}", "description": "Run " + "very long description " * 6}
+        )
+        transcript.complete_tool(f"s{index}", "output " * 40, wait=False)
+    transcript.set_tool_display(ToolDisplayMode.COMPACT)
+
+    for width in (120, 60, 32, 12):
+        source = TranscriptSource(transcript, theme=DARK)
+        rows = [source.line(index, width) for index in range(source.count(width))]
+        assert all(row.width <= width - right_margin(width) for row in rows), (width, [row.text for row in rows])
+    source = TranscriptSource(transcript, theme=DARK)
+    wide = [source.line(index, 120) for index in range(source.count(120))]
+    assert any("(ctrl+o to expand)" in row.text for row in wide)
+
+    transcript.start_tool("r", "bash", {"command": "echo running", "description": "Run " + "single " * 30})
+    for width in (120, 60, 32):
+        source = TranscriptSource(transcript, theme=DARK)
+        rows = [source.line(index, width) for index in range(source.count(width))]
+        assert all(row.width <= width - right_margin(width) for row in rows), (width, [row.text for row in rows])
+
+
+def test_dragging_and_copying_keeps_only_the_row_text_inside_the_margin():
+    text = "abcdefghij"
+    transcript = Transcript(clock=lambda: 0.0)
+    transcript.user_message(text)
+    view = TranscriptView(transcript, theme=DARK)
+    view.layout(Rect(0, 0, 20, 6))
+    host = MagicMock()
+
+    row_y = 2
+    view.handle(MouseEvent(action=MouseAction.DOWN, x=2, y=row_y, button=0), host)
+    view.handle(MouseEvent(action=MouseAction.MOVE, x=12, y=row_y), host)
+    view.handle(MouseEvent(action=MouseAction.UP, x=12, y=row_y, button=0), host)
+
+    assert view.selected_text() == text
+    host.copy.assert_called_once_with(text)

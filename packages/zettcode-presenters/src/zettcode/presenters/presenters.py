@@ -47,6 +47,7 @@ from zettcode.plugin_api.presenters import (
     NextPresenter,
     Presenter,
     Presenters,
+    ReservedRight,
     ToolDisplayMode,
     current_tool_display,
 )
@@ -215,14 +216,12 @@ class AnnouncementPresenter(Presenter[TextEntry]):
         return self if entry.kind is EntryKind.ANNOUNCEMENT else next(entry)
 
     def lines(self, entry: TextEntry, width: int, theme: Theme, frame: int) -> list[TextLine]:
-        """Center the label inside the padded content box.
+        """Center the label inside the box the transcript hands this row.
 
-        The transcript gutter already insets the row on the left, so the rule
-        keeps the same two cells free on the right; the header, the status bar,
-        and the composer all pad both edges by that amount.
+        The transcript gutter already insets the row on the left and keeps the same
+        two cells free on the right, so the rule simply fills the width it is given.
         """
-        margin = min(CONTENT_INDENT, max(0, width - 1))
-        available = max(1, width - margin)
+        available = max(1, width)
         if available <= 2:
             return [TextLine(), TextLine((Span("─" * available, Style(foreground=theme.border)),)), TextLine()]
         heading = TextLine(
@@ -438,7 +437,8 @@ class WaitPresenter(Presenter[WaitEntry]):
             text = self.text_lines(f"Tip: {tip}", max(1, width - TIP_INDENT * 2), ink, words=True)
             for index, row in enumerate(text):
                 lead = f"{' ' * CONTENT_INDENT}\u2514 " if index == 0 else " " * (CONTENT_INDENT * 2)
-                rows.append(TextLine((Span(lead, gutter), *row.spans)))
+                line = TextLine((Span(lead, gutter), *row.spans))
+                rows.append(layout_rich_lines((line,), width, wrap=False)[0])
         return rows
 
 
@@ -858,7 +858,9 @@ class FileChangePresenter(NamedToolPresenter[F]):
         colour its line has, and nothing is set in bold.
         """
         limit = TOOL_EXPANDED_ROWS if entry.expanded else TOOL_PREVIEW_ROWS
-        room = max(1, width - CONTENT_INDENT * 2 - 2)
+        # The transcript's right margin is already reserved around this row, so the band runs the
+        # whole room the row has left past its hook rather than keeping a second margin of its own.
+        room = max(1, width - CONTENT_INDENT * 2)
         # A row is cleaned before it is cut into runs, not after: an escape sequence the model wrote would
         # otherwise be split across two of them, and the half without the escape would reach the canvas as
         # its own parameter bytes. Every row is paired and only then bounded, so a window that stops in the
@@ -1035,13 +1037,14 @@ class ChangesPresenter(Presenter[ChangesEntry]):
         room = max(1, width)
         files = entry.files
         if len(files) == 1:
-            return [TextLine(), self._row("Changed ", files[0], theme, muted, room)]
-        shown = files[:MAX_CHANGED_ROWS]
-        rows = [TextLine(), TextLine((Span(f"Changed {len(files)} files", Style(foreground=theme.subtle)),))]
-        rows.extend(self._row("  ", item, theme, muted, room) for item in shown)
-        if len(files) > len(shown):
-            rows.append(TextLine((Span(f"  {ELLIPSIS} and {len(files) - len(shown)} more", muted),)))
-        return rows
+            rows = [TextLine(), self._row("Changed ", files[0], theme, muted, room)]
+        else:
+            shown = files[:MAX_CHANGED_ROWS]
+            rows = [TextLine(), TextLine((Span(f"Changed {len(files)} files", Style(foreground=theme.subtle)),))]
+            rows.extend(self._row("  ", item, theme, muted, room) for item in shown)
+            if len(files) > len(shown):
+                rows.append(TextLine((Span(f"  {ELLIPSIS} and {len(files) - len(shown)} more", muted),)))
+        return [layout_rich_lines((row,), room, wrap=False)[0] if row.spans else row for row in rows]
 
     @staticmethod
     def _row(lead: str, item: FileSummary, theme: Theme, muted: Style, room: int) -> TextLine:
@@ -1079,10 +1082,15 @@ class MarkdownPresenter(Presenter[MarkdownEntry]):
         return [source.line(index, width) for index in range(source.count(width))]
 
     def block(self, entry: MarkdownEntry, width: int, theme: Theme, frame: int, owner: Presenters) -> LineSource:
-        """Keep streamed Markdown virtualized instead of re-rendering it per frame."""
+        """Keep streamed Markdown virtualized instead of re-rendering it per frame.
+
+        The document is indented past the gutter and laid out narrower by the
+        transcript's right-hand breathing margin, so it wraps inside the same box
+        as every other row.
+        """
         entry.markdown.theme = theme
         if entry.block is None:
-            entry.block = Indented(LeadingGap(MarkdownSource(entry.markdown)))
+            entry.block = Indented(ReservedRight(LeadingGap(MarkdownSource(entry.markdown))))
         return entry.block
 
 

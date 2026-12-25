@@ -181,10 +181,10 @@ def test_golden_transcript_blocks():
         "-- styles --\n"
         "0:0-6 fg#a7c080\n"
         "0:6-8 b,fg#f2f5f3\n"
-        "2:0-44 fg#f2f5f3,bg#343f44\n"
+        "2:0-42 fg#f2f5f3,bg#343f44\n"
         "3:0-1 b,fg#a7c080,bg#343f44\n"
-        "3:1-44 fg#f2f5f3,bg#343f44\n"
-        "4:0-44 fg#f2f5f3,bg#343f44\n"
+        "3:1-42 fg#f2f5f3,bg#343f44\n"
+        "4:0-42 fg#f2f5f3,bg#343f44\n"
         "6:0-17 fg#83c092\n"
         "8:0-2 fg#a7c080\n"
         "8:2-6 b,fg#f9e2af\n"
@@ -203,15 +203,16 @@ def test_golden_transcript_blocks():
     )
 
 
-def test_user_prompt_surface_wraps_and_keeps_full_width():
+def test_user_prompt_surface_wraps_and_keeps_the_right_margin():
     transcript = Transcript(clock=lambda: 0.0)
     transcript.begin_turn("abcdef" * 2)
     source = TranscriptView(transcript, theme=DARK).transcript_source
     user_rows = [source.line(index, 12) for index in range(5)]
 
-    # The arrow sits flush left and the text under it uses the full width.
-    assert [line.text.strip() for line in user_rows] == ["", "", "\u203a abcdefabcd", "ef", ""]
-    assert all(len(line.text) == 12 for line in user_rows[1:])
+    # The arrow sits flush left and the surface ends two cells before the right
+    # edge, matching the breathing margin the rest of the transcript keeps.
+    assert [line.text.strip() for line in user_rows] == ["", "", "\u203a abcdefab", "cdef", ""]
+    assert all(len(line.text) == 10 for line in user_rows[1:])
     assert all(line.spans[0].style.background == DARK.surface_alt for line in user_rows[1:])
 
 

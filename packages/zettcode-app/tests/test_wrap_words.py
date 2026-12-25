@@ -110,7 +110,9 @@ def test_the_readers_own_message_still_wraps_at_the_column_as_it_did():
 
     rows = [row.rstrip() for row in _rows(transcript, 8)]
 
-    assert rows[2:6] == ["› abcdef", "  ghij k", "  lmnopq", "  rst"], "'klmnopqrst' is cut in the middle, as before"
+    # The viewport keeps two cells clear on the right, so the prompt wraps at six
+    # columns (four for the text past the arrow) and still cuts mid-word.
+    assert rows[2:8] == ["› abcd", "  efgh", "  ij k", "  lmno", "  pqrs", "  t"], "'klmnopqrst' is cut in the middle"
 
 
 def test_a_tools_output_still_wraps_at_the_column_because_a_space_in_it_is_a_character():

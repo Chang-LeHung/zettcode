@@ -411,8 +411,6 @@
 <rect x="950" y="140" width="10" height="20" fill="#343f44"/>
 <rect x="960" y="140" width="10" height="20" fill="#343f44"/>
 <rect x="970" y="140" width="10" height="20" fill="#343f44"/>
-<rect x="980" y="140" width="10" height="20" fill="#343f44"/>
-<rect x="990" y="140" width="10" height="20" fill="#343f44"/>
 <rect x="0" y="160" width="10" height="20" fill="#343f44"/>
 <text x="0" y="176" fill="#a7c080" font-weight="700">›</text>
 <rect x="10" y="160" width="10" height="20" fill="#343f44"/>
@@ -569,8 +567,6 @@
 <rect x="950" y="160" width="10" height="20" fill="#343f44"/>
 <rect x="960" y="160" width="10" height="20" fill="#343f44"/>
 <rect x="970" y="160" width="10" height="20" fill="#343f44"/>
-<rect x="980" y="160" width="10" height="20" fill="#343f44"/>
-<rect x="990" y="160" width="10" height="20" fill="#343f44"/>
 <rect x="0" y="180" width="10" height="20" fill="#343f44"/>
 <rect x="10" y="180" width="10" height="20" fill="#343f44"/>
 <rect x="20" y="180" width="10" height="20" fill="#343f44"/>
@@ -669,8 +665,6 @@
 <rect x="950" y="180" width="10" height="20" fill="#343f44"/>
 <rect x="960" y="180" width="10" height="20" fill="#343f44"/>
 <rect x="970" y="180" width="10" height="20" fill="#343f44"/>
-<rect x="980" y="180" width="10" height="20" fill="#343f44"/>
-<rect x="990" y="180" width="10" height="20" fill="#343f44"/>
 <text x="0" y="236" fill="#83c092">▸</text>
 <text x="20" y="236" fill="#83c092">T</text>
 <text x="30" y="236" fill="#83c092">h</text>

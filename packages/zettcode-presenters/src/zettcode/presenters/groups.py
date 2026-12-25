@@ -23,6 +23,7 @@ from zettcode.plugin_api.entries import (
     ToolEntry,
     WriteEntry,
 )
+from zettcode.plugin_api.presenters import content_width
 from zettcode.tui import DONE, MARKER, LineSource, Span, StaticLines, Style, TextLine, Theme
 from zettcode.tui.render import display_width, layout_rich_lines, truncate
 
@@ -362,7 +363,9 @@ class WithTrailingHint(LineSource):
         row = self.source.line(index, width)
         heading_index = 1 if self.source.count(width) > 1 and not self.source.line(0, width).spans else 0
         if index == heading_index:
-            return append_expand_hint(row, width, self.theme)
+            # The tool row was laid out inside the transcript's right margin; the
+            # hint may only use the room that margin leaves, never the margin itself.
+            return append_expand_hint(row, content_width(width), self.theme)
         return row
 
 
@@ -374,5 +377,6 @@ def tool_group_block(
     leading_gap: bool = True,
     show_hint: bool = False,
 ) -> LineSource:
-    """Build a :class:`LineSource` for one collapsed tool group."""
-    return StaticLines(render_tool_group(group, width, theme, leading_gap=leading_gap, show_hint=show_hint))
+    """Build a :class:`LineSource` for one collapsed tool group inside the transcript's right margin."""
+    inner = content_width(width)
+    return StaticLines(render_tool_group(group, inner, theme, leading_gap=leading_gap, show_hint=show_hint))

@@ -21,7 +21,7 @@ from collections.abc import Collection
 from pathlib import Path
 
 from zettcode.plugin_api.entries import EntryKind, TextEntry
-from zettcode.plugin_api.presenters import CONTENT_INDENT
+from zettcode.plugin_api.presenters import CONTENT_INDENT, content_width
 from zettcode.presenters import labels
 from zettcode.presenters.presenters import WelcomePresenter
 from zettcode.tui import PROMPT, Canvas, Constraints, Rule, Size, StatusBar, Text, TextArea, TextLine, VBox, Widget
@@ -116,7 +116,8 @@ class Welcome(Widget):
     def _lines(self, width: int) -> list[TextLine]:
         """Return the rows the banner paints at this width."""
         entry = TextEntry(id=0, kind=EntryKind.WELCOME, text=WELCOME)
-        return WelcomePresenter().lines(entry, max(1, width - CONTENT_INDENT), self.theme, 0)
+        left = min(CONTENT_INDENT, max(0, width - 1))
+        return WelcomePresenter().lines(entry, content_width(width, left=left), self.theme, 0)
 
     def measure(self, constraints: Constraints) -> Size:
         """Ask for the rows the banner needs at the width it was offered."""
@@ -128,8 +129,9 @@ class Welcome(Widget):
         """Paint the banner's rows into the assigned rectangle, bottom-aligned when clipped like the transcript."""
         if self.rect.empty:
             return
-        width = max(1, self.rect.width - CONTENT_INDENT)
+        left = min(CONTENT_INDENT, max(0, self.rect.width - 1))
+        width = content_width(self.rect.width, left=left)
         lines = self._lines(self.rect.width)
         visible = lines[-self.rect.height :] if len(lines) > self.rect.height else lines
         for offset, line in enumerate(visible):
-            canvas.draw_spans(self.rect.x + CONTENT_INDENT, self.rect.y + offset, line.spans, max_width=width)
+            canvas.draw_spans(self.rect.x + left, self.rect.y + offset, line.spans, max_width=width)

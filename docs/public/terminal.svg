@@ -942,8 +942,6 @@
 <rect x="1160" y="160" width="10" height="20" fill="#343f44"/>
 <rect x="1170" y="160" width="10" height="20" fill="#343f44"/>
 <rect x="1180" y="160" width="10" height="20" fill="#343f44"/>
-<rect x="1190" y="160" width="10" height="20" fill="#343f44"/>
-<rect x="1200" y="160" width="10" height="20" fill="#343f44"/>
 <text x="1210" y="176" fill="#3d484d">│</text>
 <text x="1220" y="176" fill="#5f6965">│</text>
 <text x="1240" y="176" fill="#a7c080" font-weight="700">✓</text>
@@ -1133,8 +1131,6 @@
 <rect x="1160" y="180" width="10" height="20" fill="#343f44"/>
 <rect x="1170" y="180" width="10" height="20" fill="#343f44"/>
 <rect x="1180" y="180" width="10" height="20" fill="#343f44"/>
-<rect x="1190" y="180" width="10" height="20" fill="#343f44"/>
-<rect x="1200" y="180" width="10" height="20" fill="#343f44"/>
 <text x="1210" y="196" fill="#3d484d">│</text>
 <text x="1220" y="196" fill="#5f6965">│</text>
 <text x="1260" y="196" fill="#7a8478">t</text>
@@ -1273,8 +1269,6 @@
 <rect x="1160" y="200" width="10" height="20" fill="#343f44"/>
 <rect x="1170" y="200" width="10" height="20" fill="#343f44"/>
 <rect x="1180" y="200" width="10" height="20" fill="#343f44"/>
-<rect x="1190" y="200" width="10" height="20" fill="#343f44"/>
-<rect x="1200" y="200" width="10" height="20" fill="#343f44"/>
 <text x="1210" y="216" fill="#3d484d">│</text>
 <rect x="1220" y="200" width="10" height="20" fill="#403c42"/>
 <rect x="1230" y="200" width="10" height="20" fill="#403c42"/>

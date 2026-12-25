@@ -2187,7 +2187,8 @@ def test_row_durations_count_tenths_of_a_second_under_a_minute():
     now[0] = 1.25
     transcript.advance_frame()
 
-    assert f"Processing (1s {SEPARATOR} {STOP_HINT})" in "\n".join(_rendered(transcript, 40))
+    # 44 columns leave the transcript's two-cell right margin and still hold the whole line.
+    assert f"Processing (1s {SEPARATOR} {STOP_HINT})" in "\n".join(_rendered(transcript, 44))
 
     # The reasoning row is read the same way, running or finished.
     now[0] = 0.0

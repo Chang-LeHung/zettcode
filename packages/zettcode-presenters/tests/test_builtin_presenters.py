@@ -82,6 +82,134 @@ def test_a_text_row_never_draws_wider_than_the_room_it_is_given(kind: EntryKind,
         assert sum(display_width(span.text) for span in line.spans) <= width, (width, line)
 
 
+def _long_entries():
+    """One entry per built-in presenter, carrying long English and wide text that must fit the margin."""
+    from zettcode.plugin_api.entries import (
+        ChangesEntry,
+        EditEntry,
+        EntryStatus,
+        FileSummary,
+        MarkdownEntry,
+        ReadEntry,
+        RelayEntry,
+        ShellEntry,
+        TaskEntry,
+        ThinkingEntry,
+        ToolEntry,
+        WaitEntry,
+        WriteEntry,
+    )
+
+    answer = MarkdownEntry(id=1, kind=EntryKind.ANSWER)
+    markdown = (
+        "# Heading 中文\n\n"
+        + "A long English sentence with many words that must wrap and 中文宽字符 continuing. " * 3
+        + "\n\n| a | b |\n| --- | --- |\n| longer cell text | 中文单元格 |\n\n```python\n"
+        + "x = '"
+        + "word " * 30
+        + "'\n```\n\n---\n"
+    )
+    answer.markdown.append(markdown)
+    answer.text = markdown
+    return (
+        TextEntry(id=2, kind=EntryKind.WELCOME, text="Welcome 中文 " + "sentence " * 20),
+        TextEntry(id=3, kind=EntryKind.NOTICE, text="Notice " + "English " * 20 + "中文" * 10),
+        TextEntry(id=4, kind=EntryKind.ANNOUNCEMENT, text="Model changed " + "very " * 30 + "中文"),
+        TextEntry(id=5, kind=EntryKind.USER, text="User " + "prompt " * 30 + "中文" * 10),
+        TextEntry(id=6, kind=EntryKind.USER, text="Side " + "question " * 20, side=True),
+        WaitEntry(id=7, started_at=0.0, duration=12.3, tips=("tip " * 30,)),
+        WaitEntry(
+            id=8, started_at=0.0, duration=8.0, status=EntryStatus.COMPLETED, text="Processed for 8s " + "中文" * 20
+        ),
+        ThinkingEntry(id=9, text="reasoning " * 40 + "中文", expanded=True, duration=1.5, status=EntryStatus.COMPLETED),
+        ReadEntry(
+            id=10,
+            call_id="c1",
+            tool="read_file",
+            title="Read " + "a/" * 40 + "f.py",
+            language="python",
+            text="def f():\n" + "x" * 200 + "\n" + "中文" * 40,
+            status=EntryStatus.COMPLETED,
+            expanded=True,
+        ),
+        ShellEntry(
+            id=11,
+            call_id="c2",
+            tool="bash",
+            title="Bash long title " * 5,
+            command="echo " + "a" * 150,
+            description="Run " + "long " * 30,
+            text="output " * 60 + "中文" * 20,
+            status=EntryStatus.COMPLETED,
+            expanded=True,
+        ),
+        EditEntry(
+            id=12,
+            call_id="c3",
+            tool="edit",
+            title="Edit a.py",
+            path="a.py",
+            added=2,
+            removed=1,
+            diff=(("+", "plus " * 50), ("-", "minus " * 50), (" ", "中文" * 60)),
+            text="ok",
+            status=EntryStatus.COMPLETED,
+            expanded=True,
+        ),
+        WriteEntry(
+            id=13,
+            call_id="c4",
+            tool="write_file",
+            title="Write b.py",
+            path="b.py",
+            added=2,
+            diff=(("+", "content " * 40),),
+            text="ok",
+            status=EntryStatus.COMPLETED,
+            expanded=True,
+        ),
+        ToolEntry(
+            id=14,
+            call_id="c5",
+            tool="custom",
+            title="Ran " + "long title " * 20,
+            text="output " * 50,
+            status=EntryStatus.COMPLETED,
+            expanded=True,
+        ),
+        TaskEntry(
+            id=15,
+            call_id="c6",
+            tool="task",
+            title="Subagent",
+            activity="subagent " * 30,
+            status=EntryStatus.RUNNING,
+            started_at=0.0,
+            duration=1.2,
+        ),
+        ChangesEntry(id=16, files=(FileSummary("some/very/long/path/" * 10 + "x.py", added=2, removed=1),)),
+        RelayEntry(id=17, peer="other-session-name", text="Relayed " * 40 + "中文" * 20, by_agent=True),
+        answer,
+    )
+
+
+@pytest.mark.parametrize("theme", [DARK, LIGHT], ids=["dark", "light"])
+@pytest.mark.parametrize("width", [120, 60, 32, 12, 5, 1])
+def test_every_builtin_block_keeps_the_right_margin_clear(width: int, theme):
+    from zettcode.plugin_api.presenters import CONTENT_INDENT, right_margin
+    from zettcode.presenters.presenters import DEFAULT_PRESENTERS
+
+    for entry in _long_entries():
+        presenter = DEFAULT_PRESENTERS.for_entry(entry)
+        left = 0 if presenter.gutter else min(CONTENT_INDENT, max(0, width - 1))
+        limit = width - right_margin(width, left=left)
+        block = DEFAULT_PRESENTERS.block(entry, width, theme, 0)
+        for index in range(block.count(width)):
+            row = block.line(index, width)
+            assert row.width <= limit, (type(presenter).__name__, width, index, row.text)
+            assert row.width >= 0
+
+
 def test_status_left_renders_external_speed_only_when_reported():
     from zettcode.plugin_api.state import (
         Activity,

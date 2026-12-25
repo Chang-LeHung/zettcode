@@ -32,6 +32,7 @@ _EXPORTS = {
     "BotRole": "zettcode.session_mode",
     "BusyPolicy": ".commands",
     "CONTENT_INDENT": ".presenters",
+    "CONTENT_RIGHT_MARGIN": ".presenters",
     "ContextReport": "zettcode.engine.extensions.context",
     "ContextShare": "zettcode.engine.extensions.context",
     "Ledger": "zettcode.engine.storage.ledger",
@@ -361,6 +362,7 @@ if TYPE_CHECKING:  # pragma: no cover - for type checkers, not the runtime
     from .plugin import TuiPlugin, TuiPlugins
     from .presenters import (
         CONTENT_INDENT,
+        CONTENT_RIGHT_MARGIN,
         NextPresenter,
         Presenter,
         Presenters,
@@ -415,6 +417,7 @@ __all__ = [
     "AgentBuild",
     "BusyPolicy",
     "CONTENT_INDENT",
+    "CONTENT_RIGHT_MARGIN",
     "CONTEXT_PAGE",
     "CONTEXT_REPORT",
     "SESSION_STORE",
