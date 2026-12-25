@@ -232,6 +232,7 @@ struct StyleTable {
     index: HashMap<StyleKey, u32>,
     keep_bg: HashMap<(u32, u32), u32>,
     invert: HashMap<u32, u32>,
+    blank: HashMap<u32, u32>,
 }
 
 impl StyleTable {
@@ -248,6 +249,7 @@ impl StyleTable {
             index,
             keep_bg: HashMap::new(),
             invert: HashMap::new(),
+            blank: HashMap::new(),
         }
     }
 
@@ -294,6 +296,25 @@ impl StyleTable {
         };
         let resolved = self.intern(new_key);
         self.invert.insert(style_id, resolved);
+        resolved
+    }
+
+    /// Return the style a blank cell left by clearing a wide glyph takes: only the
+    /// background of `style_id` survives, every other attribute is dropped.
+    fn blank_id(&mut self, style_id: u32) -> u32 {
+        if let Some(&cached) = self.blank.get(&style_id) {
+            return cached;
+        }
+        let background = self.entries[style_id as usize].key.bg.clone();
+        let resolved = match background {
+            None => 0,
+            Some(background) => self.intern(StyleKey {
+                fg: None,
+                bg: Some(background),
+                flags: 0,
+            }),
+        };
+        self.blank.insert(style_id, resolved);
         resolved
     }
 }
@@ -436,6 +457,51 @@ fn keep_background(base_id: u32, existing_id: u32) -> u32 {
     tbl.keep_bg_id(base_id, existing_id)
 }
 
+/// Return the style id of a blank cell left behind when a wide glyph is cleared:
+/// only the background of `style_id` survives.
+fn blank_style_id(style_id: u32) -> u32 {
+    if style_id == 0 {
+        return 0;
+    }
+    {
+        let tbl = styles().read().unwrap();
+        let entry = &tbl.entries[style_id as usize];
+        if entry.key.bg.is_none() {
+            return 0;
+        }
+        if let Some(&cached) = tbl.blank.get(&style_id) {
+            return cached;
+        }
+    }
+    let mut tbl = styles().write().unwrap();
+    tbl.blank_id(style_id)
+}
+
+/// Return the columns `glyph` occupies on screen, summed over its characters.
+fn text_display_width(py: Python<'_>, glyph: &str) -> usize {
+    let mut chars = glyph.chars();
+    match (chars.next(), chars.next()) {
+        (None, _) => 0,
+        (Some(c), None) => {
+            let (_, width) = char_width_and_replacement(py, c);
+            width
+        }
+        _ => glyph
+            .chars()
+            .map(|c| {
+                let (_, width) = char_width_and_replacement(py, c);
+                width
+            })
+            .sum(),
+    }
+}
+
+/// Return the columns a fill glyph occupies, never less than one cell.
+fn fill_glyph_width(py: Python<'_>, character: &str) -> usize {
+    let width = text_display_width(py, character);
+    width.max(1)
+}
+
 #[pyfunction]
 fn register_style(
     foreground: Option<String>,
@@ -487,6 +553,84 @@ struct RustCanvas {
 }
 
 impl RustCanvas {
+    /// Return the inclusive `(lead, end)` column span of the wide glyph touching `col`.
+    ///
+    /// `None` when the cell is an ordinary one-column cell. A continuation cell walks
+    /// left to the cell that leads it; a leader with continuation cells to its right
+    /// ends at the last of them. A stray run of continuation cells with no leader in
+    /// front of it (which no Canvas write leaves) is still reported so it can be cleared.
+    fn glyph_span_at(&self, row_start: usize, col: usize) -> Option<(usize, usize)> {
+        let cell = self.cells[row_start + col];
+        let lead = if cell_is_cont(cell) {
+            let mut lead = col;
+            while lead > 0 && cell_is_cont(self.cells[row_start + lead]) {
+                lead -= 1;
+            }
+            lead
+        } else if col + 1 < self.width && cell_is_cont(self.cells[row_start + col + 1]) {
+            col
+        } else {
+            return None;
+        };
+        let mut end = col;
+        while end + 1 < self.width && cell_is_cont(self.cells[row_start + end + 1]) {
+            end += 1;
+        }
+        Some((lead, end))
+    }
+
+    /// Blank every cell of the wide glyph spanning `lead..=end`.
+    fn clear_span(&mut self, row_start: usize, lead: usize, end: usize) {
+        for col in lead..=end {
+            let idx = row_start + col;
+            let sid = cell_style_id(self.cells[idx]);
+            self.cells[idx] = pack_cell(GLYPH_SPACE, blank_style_id(sid), false);
+        }
+    }
+
+    /// Blank the whole wide glyph touching `col`, including a half outside a rectangle.
+    fn clear_glyph_at(&mut self, row_start: usize, col: usize) {
+        if let Some((lead, end)) = self.glyph_span_at(row_start, col) {
+            self.clear_span(row_start, lead, end);
+        }
+    }
+
+    /// Blank every wide glyph whose leading or continuation cell overlaps `[x, x + width)`.
+    fn clear_overlapping_glyphs(&mut self, row_start: usize, x: usize, width: usize) {
+        for col in x..x + width {
+            if self.glyph_span_at(row_start, col).is_some() {
+                self.clear_glyph_at(row_start, col);
+            }
+        }
+    }
+
+    /// Return whether the cell immediately left of `col` is a wide glyph whose span reaches `col`.
+    fn wide_lead_covers(&self, py: Python<'_>, row_start: usize, col: usize) -> bool {
+        if col == 0 {
+            return false;
+        }
+        let mut lead = col - 1;
+        while lead > 0 && cell_is_cont(self.cells[row_start + lead]) {
+            lead -= 1;
+        }
+        let lead_cell = self.cells[row_start + lead];
+        if cell_is_cont(lead_cell) {
+            return false;
+        }
+        for chain_col in lead + 1..col {
+            if !cell_is_cont(self.cells[row_start + chain_col]) {
+                return false;
+            }
+        }
+        let glyph = {
+            let gid = cell_glyph_id(lead_cell);
+            let gtbl = glyphs().read().unwrap();
+            gtbl.glyphs[gid as usize].clone()
+        };
+        let width = text_display_width(py, &glyph);
+        width > 1 && lead + width > col
+    }
+
     fn set_char_with_width(
         &mut self,
         x: isize,
@@ -532,6 +676,7 @@ impl RustCanvas {
                 gtbl.intern_char(c)
             }
         };
+        self.clear_overlapping_glyphs(row_start, xu, width);
         self.cells[row_start + xu] = pack_cell(gid, resolved_sid, false);
         if width > 1 {
             let cont_cell = pack_cell(GLYPH_EMPTY, resolved_sid, true);
@@ -547,7 +692,16 @@ impl RustCanvas {
         self.set_char_with_width(x, y, c, replaced, width, style_id)
     }
 
-    fn fill_internal(&mut self, x: isize, y: isize, width: isize, height: isize, style_id: u32, character: &str) {
+    fn fill_internal(
+        &mut self,
+        py: Python<'_>,
+        x: isize,
+        y: isize,
+        width: isize,
+        height: isize,
+        style_id: u32,
+        character: &str,
+    ) {
         if width <= 0 || height <= 0 {
             return;
         }
@@ -558,6 +712,7 @@ impl RustCanvas {
         if y0 >= y1 || x0 >= x1 {
             return;
         }
+        let glyph_width = fill_glyph_width(py, character);
         let gid = if character == " " {
             GLYPH_SPACE
         } else if character.len() == 1 && (0x20..=0x7e).contains(&character.as_bytes()[0]) {
@@ -567,10 +722,37 @@ impl RustCanvas {
             gtbl.intern(character)
         };
         let packed = pack_cell(gid, style_id, false);
+        let blank = pack_cell(GLYPH_SPACE, style_id, false);
+        let cont_cell = pack_cell(GLYPH_EMPTY, style_id, true);
         for row in y0..y1 {
-            let start = row * self.width + x0;
-            let end = row * self.width + x1;
-            self.cells[start..end].fill(packed);
+            let row_start = row * self.width;
+            // A wide glyph cut by either edge of the rectangle is cleared whole,
+            // including the half that lies outside the rectangle.
+            if cell_is_cont(self.cells[row_start + x0]) {
+                self.clear_glyph_at(row_start, x0);
+            }
+            if x1 < self.width && cell_is_cont(self.cells[row_start + x1]) {
+                self.clear_glyph_at(row_start, x1);
+            }
+            if glyph_width <= 1 {
+                let start = row_start + x0;
+                let end = row_start + x1;
+                self.cells[start..end].fill(packed);
+                continue;
+            }
+            let mut col = x0;
+            while col + glyph_width <= x1 {
+                self.cells[row_start + col] = packed;
+                for offset in 1..glyph_width {
+                    self.cells[row_start + col + offset] = cont_cell;
+                }
+                col += glyph_width;
+            }
+            if col < x1 {
+                let start = row_start + col;
+                let end = row_start + x1;
+                self.cells[start..end].fill(blank);
+            }
         }
     }
 }
@@ -587,8 +769,17 @@ impl RustCanvas {
     }
 
     #[pyo3(signature = (x, y, width, height, style_id, character=" "))]
-    fn fill(&mut self, x: isize, y: isize, width: isize, height: isize, style_id: u32, character: &str) {
-        self.fill_internal(x, y, width, height, style_id, character);
+    fn fill(
+        &mut self,
+        py: Python<'_>,
+        x: isize,
+        y: isize,
+        width: isize,
+        height: isize,
+        style_id: u32,
+        character: &str,
+    ) {
+        self.fill_internal(py, x, y, width, height, style_id, character);
     }
 
     fn set_cell(&mut self, py: Python<'_>, x: isize, y: isize, character: &str, style_id: u32) -> usize {
@@ -602,9 +793,13 @@ impl RustCanvas {
         if character.is_empty() {
             return 0;
         }
-        // Multi-char: match Python wcwidth (returns -1 for len != 1? No, wcwidth takes 1 char; treat as glyph width 1)
-        if y < 0 || (y as usize) >= self.height || x < 0 || (x as usize) >= self.width {
-            return 1;
+        // A multi-character glyph occupies its display width, like any other wide glyph.
+        let width = text_display_width(py, character).max(1);
+        if y < 0 || (y as usize) >= self.height || x >= (self.width as isize) {
+            return width;
+        }
+        if x < 0 || (x as usize) + width > self.width {
+            return width;
         }
         let row_start = (y as usize) * self.width;
         let xu = x as usize;
@@ -614,8 +809,15 @@ impl RustCanvas {
             let mut gtbl = glyphs().write().unwrap();
             gtbl.intern(character)
         };
+        self.clear_overlapping_glyphs(row_start, xu, width);
         self.cells[row_start + xu] = pack_cell(gid, resolved_sid, false);
-        1
+        if width > 1 {
+            let cont_cell = pack_cell(GLYPH_EMPTY, resolved_sid, true);
+            for offset in 1..width {
+                self.cells[row_start + xu + offset] = cont_cell;
+            }
+        }
+        width
     }
 
     #[pyo3(signature = (x, y, text, style_id, max_width=None, tab_size=4))]
@@ -656,7 +858,21 @@ impl RustCanvas {
                 }
             }
             if simple {
-                let row_start = (y as usize) * self.width + (x as usize);
+                if count == 0 {
+                    return 0;
+                }
+                let row_base = (y as usize) * self.width;
+                let xu = x as usize;
+                // Every cell of the chunk is rewritten as a one-column cell, so only a
+                // wide glyph cut by either edge of the chunk can be left half-written.
+                if cell_is_cont(self.cells[row_base + xu]) {
+                    self.clear_glyph_at(row_base, xu);
+                }
+                let after = xu + count;
+                if after < self.width && cell_is_cont(self.cells[row_base + after]) {
+                    self.clear_glyph_at(row_base, after);
+                }
+                let row_start = row_base + xu;
                 // Check if base style already has a background (avoid keep_bg completely)
                 let base_has_bg = {
                     let tbl = styles().read().unwrap();
@@ -698,7 +914,7 @@ impl RustCanvas {
                 let tab = tab_size.max(1) as isize;
                 let rem = col.rem_euclid(tab);
                 let spaces = ((tab - rem) as usize).min(limit_u.saturating_sub(used));
-                self.fill_internal(x + (used as isize), y, spaces as isize, 1, style_id, " ");
+                self.fill_internal(py, x + (used as isize), y, spaces as isize, 1, style_id, " ");
                 used += spaces;
                 continue;
             }
@@ -784,15 +1000,63 @@ impl RustCanvas {
         out
     }
 
-    fn set_cell_raw(&mut self, x: usize, y: usize, glyph: &str, style_id: u32, continuation: bool) {
+    /// Write one raw cell while keeping the row's wide-glyph invariant.
+    ///
+    /// `Canvas.restyle` drives this for style-only rewrites: rewriting an existing
+    /// cell with the same glyph keeps its continuation span untouched. Writing a
+    /// different glyph clears every wide glyph the write would split and gives a
+    /// wide glyph its continuation cells; a continuation write keeps an existing
+    /// continuation in place and only attaches to a wide leader that already covers
+    /// the column.
+    fn set_cell_raw(
+        &mut self,
+        py: Python<'_>,
+        x: usize,
+        y: usize,
+        glyph: &str,
+        style_id: u32,
+        continuation: bool,
+    ) {
         if y >= self.height || x >= self.width {
             return;
         }
-        let gid = {
+        let row_start = y * self.width;
+        let idx = row_start + x;
+        let new_gid = {
             let mut gtbl = glyphs().write().unwrap();
             gtbl.intern(glyph)
         };
-        self.cells[y * self.width + x] = pack_cell(gid, style_id, continuation);
+        if continuation {
+            if cell_is_cont(self.cells[idx]) {
+                self.cells[idx] = pack_cell(new_gid, style_id, true);
+                return;
+            }
+            if self.glyph_span_at(row_start, x).is_some() {
+                self.clear_glyph_at(row_start, x);
+            }
+            let attached = self.wide_lead_covers(py, row_start, x);
+            self.cells[idx] = pack_cell(new_gid, style_id, attached);
+            return;
+        }
+        let old = self.cells[idx];
+        if !cell_is_cont(old) && cell_glyph_id(old) == new_gid {
+            // A style-only rewrite of the cell already there: keep its glyph and,
+            // when it is a wide leader, its continuation cells as they are.
+            self.cells[idx] = pack_cell(new_gid, style_id, false);
+            return;
+        }
+        let width = text_display_width(py, glyph).max(1);
+        if width > 1 && x + width > self.width {
+            // A wide glyph that does not fit is not placed, matching set_cell.
+            return;
+        }
+        self.clear_overlapping_glyphs(row_start, x, width);
+        self.cells[idx] = pack_cell(new_gid, style_id, false);
+        if width > 1 {
+            for offset in 1..width {
+                self.cells[row_start + x + offset] = pack_cell(GLYPH_EMPTY, style_id, true);
+            }
+        }
     }
 
     fn dump(&self) -> Vec<Vec<(String, u32, bool)>> {

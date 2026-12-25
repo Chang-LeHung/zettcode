@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import replace
+from io import StringIO
 
 import pytest
 from test_statusline import config_file, hidden_in, notices, open_panel  # noqa: F401 - the fixture is used by name
@@ -15,6 +17,8 @@ from zettcode.config import ModelConfig, ZettCodeConfig
 from zettcode.config_edit import set_pet_position
 from zettcode.pets import GLAD, IDLE, WORKING, PetCatalog, bundled_pets
 from zettcode.presenters.statusline import NAMES, PET, unknown
+from zettcode.tui import DifferentialRenderer
+from zettcode.tui.render import display_width
 
 #: The pet a shell starts with when nothing says otherwise.
 CAT = PetCatalog(bundled_pets()).load("cat")
@@ -142,6 +146,78 @@ def test_the_conversation_shows_through_the_cells_the_pet_leaves_empty():
         if not (rect.y <= y < rect.bottom and rect.x <= x < rect.right)
     ]
     assert all(with_pet[y][x] == without[y][x] for y, x in outside), "and nothing else is touched"
+
+
+def _frame_rows(canvas) -> dict[int, str]:
+    """Return the text the real renderer paints on each row of a fresh frame.
+
+    A fresh renderer repaints the whole canvas, so every row is present and starts at its first column.
+    """
+    output = StringIO()
+    DifferentialRenderer(output).render(canvas)
+    frame = output.getvalue()
+    starts = list(re.finditer(r"\x1b\[(\d+);(\d+)H", frame))
+    rows: dict[int, str] = {}
+    for index, match in enumerate(starts):
+        end = starts[index + 1].start() if index + 1 < len(starts) else len(frame)
+        rows[int(match.group(1)) - 1] = re.sub(r"\x1b\[[0-9;?]*[A-Za-z]", "", frame[match.end() : end])
+    return rows
+
+
+def _assert_wide_cells_clean(canvas) -> None:
+    """Every continuation cell belongs to a wide leader in front of it, and every wide glyph has its span."""
+    for y, row in enumerate(canvas.cells):
+        x = 0
+        while x < len(row):
+            cell = row[x]
+            assert not cell.continuation, f"orphan continuation cell at ({x}, {y})"
+            span = 0
+            while x + span + 1 < len(row) and row[x + span + 1].continuation:
+                span += 1
+            width = display_width(cell.character)
+            assert span == (width - 1 if width > 1 else 0), f"wide glyph {cell.character!r} at ({x}, {y}) is incomplete"
+            x += span + 1
+
+
+def test_the_pet_over_chinese_text_leaves_no_orphan_wide_cells_and_no_short_rows():
+    """The pet's block glyphs overwrite wide glyphs in the conversation; a torn glyph would shift a row's columns."""
+    app, harness, _ = shell()
+    app.transcript.append_answer("中文测试内容" * 400)
+    harness.render()
+    rect = stands(app, harness)
+
+    app.agent.runtime.config = replace(app.agent.runtime.config, statusline_hidden=("pet",))
+    app.app.request_layout()
+    harness.render()
+    without_pet = app.app.render()
+
+    # The sprite really does paint over cells holding a wide glyph (a leader or its tail).
+    sprite_cells = sprite(IDLE)
+    assert any(
+        sprite_cells[row][col] is not None
+        and (
+            without_pet.cells[rect.y + row][rect.x + col].continuation
+            or display_width(without_pet.cells[rect.y + row][rect.x + col].character) > 1
+        )
+        for row in range(rect.height)
+        for col in range(rect.width)
+    ), "the conversation must put wide glyphs under the pet for this regression to mean anything"
+
+    app.agent.runtime.config = replace(app.agent.runtime.config, statusline_hidden=())
+    app.app.request_layout()
+    harness.render()
+    rect = stands(app, harness)
+    with_pet = app.app.render()
+
+    assert shows(app, rect, IDLE), "the pet is painted over the conversation"
+    _assert_wide_cells_clean(with_pet)
+    rows = _frame_rows(with_pet)
+    assert sorted(rows) == list(range(with_pet.height)), "a fresh frame paints every row"
+    assert all(display_width(text) == with_pet.width for text in rows.values()), "no row is truncated or stretched"
+    for y in range(with_pet.height):
+        for x in range(with_pet.width):
+            if not (rect.y <= y < rect.bottom and rect.x <= x < rect.right):
+                assert with_pet.cells[y][x] == without_pet.cells[y][x], "nothing outside the pet changes"
 
 
 def test_another_pet_stands_where_the_last_one_did():
