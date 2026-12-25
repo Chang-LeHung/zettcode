@@ -122,9 +122,18 @@ class Toast(Widget):
             "error": theme.error,
         }[self.level]
         width = self.rect.width
+        if width < 4 or self.rect.height < 2:
+            canvas.draw_text(
+                self.rect.x,
+                self.rect.y,
+                truncate(self.message, width),
+                Style(foreground=color),
+                max_width=width,
+            )
+            return
         rule = RULE * max(0, width - 2)
-        canvas.draw_text(self.rect.x, self.rect.y, f"\u250c{rule}\u2510", Style(foreground=color))
-        canvas.draw_text(self.rect.x, self.rect.y + 1, "\u2502", Style(foreground=color))
+        canvas.draw_text(self.rect.x, self.rect.y, f"\u250c{rule}\u2510", Style(foreground=color), max_width=width)
+        canvas.draw_text(self.rect.x, self.rect.y + 1, "\u2502", Style(foreground=color), max_width=1)
         canvas.draw_text(
             self.rect.x + 2,
             self.rect.y + 1,
@@ -132,6 +141,8 @@ class Toast(Widget):
             Style(foreground=theme.text),
             max_width=max(0, width - 4),
         )
-        canvas.draw_text(self.rect.x + width - 1, self.rect.y + 1, "\u2502", Style(foreground=color))
+        canvas.draw_text(self.rect.x + width - 1, self.rect.y + 1, "\u2502", Style(foreground=color), max_width=1)
         if self.rect.height > 2:
-            canvas.draw_text(self.rect.x, self.rect.y + 2, f"\u2514{rule}\u2518", Style(foreground=color))
+            canvas.draw_text(
+                self.rect.x, self.rect.y + 2, f"\u2514{rule}\u2518", Style(foreground=color), max_width=width
+            )

@@ -147,7 +147,13 @@ class ProgressBar(Widget):
         width = self.rect.width
         prefix = ""
         if self.label:
-            prefix = truncate(f"{self.label} ", max(0, width - 1))
+            full = f"{self.label} "
+            if display_width(full) <= width - 1:
+                prefix = full
+            elif width >= 3:
+                prefix = f"{truncate(self.label, width - 2)} "
+            else:
+                prefix = truncate(full, max(0, width - 1))
             width -= display_width(prefix)
         if width <= 0:
             canvas.draw_text(self.rect.x, self.rect.y, prefix, Style(foreground=theme.text), max_width=self.rect.width)

@@ -55,18 +55,16 @@ def test_golden_table():
     table = Table([Column("Name"), Column("N", align="right")], [["alpha", "1"]])
 
     assert render_block(table, width=18, height=5, theme=DARK) == (
-        "Name       N\n"
-        "─────   ────\n"
-        "alpha      1\n"
-        "─────   ────\n"
+        "Name             N\n"
+        "───────────   ────\n"
+        "alpha            1\n"
+        "───────────   ────\n"
         "\n"
         "-- styles --\n"
-        "0:0-4 fg#f2f5f3\n"
-        "0:4-11 b,fg#f2f5f3\n"
-        "0:11-12 fg#f2f5f3\n"
-        "1:0-12 fg#9da9a0\n"
-        "2:0-12 fg#f2f5f3\n"
-        "3:0-12 fg#9da9a0"
+        "0:0-18 b,fg#f2f5f3\n"
+        "1:0-18 fg#9da9a0\n"
+        "2:0-18 fg#f2f5f3\n"
+        "3:0-18 fg#9da9a0"
     )
 
 

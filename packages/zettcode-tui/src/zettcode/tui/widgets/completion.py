@@ -159,6 +159,27 @@ class CompletionPopup(Widget):
         elif self.selected >= self.top + rows:
             self.top = self.selected - rows + 1
 
+    def _description_column(self, width: int) -> int:
+        """Return the column where descriptions begin, balancing long names against descriptions."""
+        natural = 1 + self.name_width + 2
+        widest_desc = max((display_width(item.description) for item in self.items if item.description), default=0)
+        widest_cat = max((display_width(f"[{item.type}]") + 2 for item in self.items if item.type), default=0)
+        if not widest_desc and not widest_cat:
+            return width
+        if natural + widest_desc + widest_cat <= width:
+            return natural
+        usable = width - widest_cat - 3
+        if width >= 28 and usable >= 16 and self.name_width > 0:
+            min_desc = min(widest_desc, max(10, usable // 3))
+            min_name = min(self.name_width, max(10, usable // 3))
+            if self.name_width + min_desc <= usable:
+                name_col = self.name_width
+            else:
+                share = round(usable * self.name_width / (self.name_width + max(1, widest_desc)))
+                name_col = min(self.name_width, max(min_name, min(share, usable - min_desc)))
+            return 1 + name_col + 2
+        return natural
+
     def render(self, canvas: Canvas) -> None:
         """Draw the visible candidates, banding the selected row full width."""
         if not self.items or self.rect.empty:
@@ -167,7 +188,7 @@ class CompletionPopup(Widget):
         width = self.rect.width
         # Every description starts at the same column, so the command column
         # stays aligned no matter which candidate is highlighted.
-        description_column = 1 + self.name_width + 2
+        description_column = self._description_column(width)
         self._scroll_into_view()
         for row in range(min(self.rect.height, len(self.items) - self.top)):
             item = self.items[self.top + row]
@@ -181,18 +202,20 @@ class CompletionPopup(Widget):
                 # A band across the whole row, not just behind the text: that is
                 # what makes the current choice readable at a glance.
                 canvas.fill(self.rect.x, self.rect.y + row, width, 1, base, " ")
-            canvas.draw_text(
-                self.rect.x,
-                self.rect.y + row,
-                truncate(f" {item.display}", width),
-                base,
-                max_width=width,
-            )
             category = f"[{item.type}]" if item.type else ""
             category_width = display_width(category)
             category_column = width - category_width - 1
             show_category = bool(category) and category_column > description_column
             room = (category_column - 1 if show_category else width) - description_column
+            has_right = (bool(item.description) and room > 3) or show_category
+            name_limit = max(0, description_column - 2) if has_right else width
+            canvas.draw_text(
+                self.rect.x,
+                self.rect.y + row,
+                truncate(f" {item.display}", name_limit),
+                base,
+                max_width=name_limit,
+            )
             if item.description and room > 3:
                 canvas.draw_text(
                     self.rect.x + description_column,

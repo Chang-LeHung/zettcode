@@ -14,7 +14,7 @@ from ..core.widget import Widget
 from ..glyphs import ELLIPSIS
 from ..layout import Border, Slot, VBox
 from ..render import Canvas, Span, Style
-from ..render.color import blend
+from ..render.color import blend, contrast
 from ..render.text import display_width, truncate, wrap_words
 from .chrome import accent_ink
 
@@ -40,30 +40,48 @@ class _ActionRow(Widget):
         """Bind the row to the dialog that owns the actions."""
         super().__init__()
         self.dialog = dialog
+        self.hitboxes: list[tuple[int, int, int, int]] = []
 
     def measure(self, constraints: Constraints) -> Size:
-        """Claim a minimal cell; the parent box supplies the real width."""
-        return constraints.constrain(Size(1, 1))
+        """Request enough width for every action button and its spacing."""
+        if not self.dialog.actions:
+            return constraints.constrain(Size(1, 1))
+        width = sum(display_width(action.label) + 2 for action in self.dialog.actions) + max(
+            0, len(self.dialog.actions) - 1
+        )
+        return constraints.constrain(Size(max(1, width), 1))
 
     def render(self, canvas: Canvas) -> None:
         """Paint the actions along the last row of the assigned rectangle."""
+        self.hitboxes.clear()
         if self.rect.empty:
             return
         theme = self.theme
         y = self.rect.y + self.rect.height - 1
         x = self.rect.x
+        right = self.rect.x + self.rect.width
         for index, action in enumerate(self.dialog.actions):
-            if x >= self.rect.x + self.rect.width:
+            if x >= right:
                 break
             label = f" {action.label} "
             selected = index == self.dialog.action_index
+            fg = theme.surface if contrast(theme.surface, theme.accent) >= 4.5 else accent_ink(theme, theme.accent)
             style = (
-                Style(foreground=theme.surface, background=theme.accent, bold=True)
-                if selected
-                else Style(foreground=theme.muted)
+                Style(foreground=fg, background=theme.accent, bold=True) if selected else Style(foreground=theme.muted)
             )
-            canvas.draw_text(x, y, label, style, max_width=self.rect.x + self.rect.width - x)
-            x += display_width(label) + 1
+            used = canvas.draw_text(x, y, truncate(label, right - x), style, max_width=right - x)
+            if used > 0:
+                self.hitboxes.append((y, x, x + used, index))
+            x += used + 1
+
+    def handle(self, event, host: Host) -> bool:
+        """Activate a clicked action button."""
+        if isinstance(event, MouseEvent) and event.action is MouseAction.DOWN and event.button in (0, 1):
+            for by, bx0, bx1, index in self.hitboxes:
+                if event.y == by and bx0 <= event.x < bx1:
+                    self.dialog.action_index = index
+                    return self.dialog.activate()
+        return False
 
 
 class Dialog(Widget):
@@ -104,8 +122,12 @@ class Dialog(Widget):
         self.actions = tuple(actions)
         self.action_index = 0
         self.on_cancel = on_cancel
-        row = _ActionRow(self)
-        inner = VBox([Slot(body, flex=1), Slot(row, size=1)]) if body is not None else VBox([Slot(row, flex=1)])
+        self._action_row = _ActionRow(self)
+        inner = (
+            VBox([Slot(body, flex=1), Slot(self._action_row, size=1)])
+            if body is not None
+            else VBox([Slot(self._action_row, flex=1)])
+        )
         self.frame = Border(inner, title=title)
 
     @property
@@ -199,7 +221,7 @@ class ConfirmDialog(Widget):
         tone: ConfirmTone = "warning",
         on_cancel: Callable[[], None] | None = None,
         default_index: int | None = None,
-        max_width: int = 58,
+        max_width: int = 78,
     ) -> None:
         super().__init__()
         self.message = message
@@ -223,6 +245,9 @@ class ConfirmDialog(Widget):
         self._has_rendered = False
         self._too_small = False
         self._pointer_cursor_active = False
+        self._body_offset = 0
+        self._body_total = 0
+        self._body_visible = 0
 
     @property
     def focusable(self) -> bool:
@@ -385,8 +410,26 @@ class ConfirmDialog(Widget):
         body_gap = 1 if avail_content >= len(body_lines) + 3 else 0
         body_end = max(cur_y, buttons_y - body_gap)
         top_pad = 1 if (body_end - cur_y) >= len(body_lines) + 1 else 0
+        visible_body = max(0, body_end - (cur_y + top_pad))
+        self._body_total = len(body_lines)
+        self._body_visible = visible_body
+        max_offset = max(0, self._body_total - visible_body)
+        self._body_offset = min(max(0, self._body_offset), max_offset)
 
-        for idx, line in enumerate(body_lines):
+        # Show scroll position in the header right edge when body overflows short terminals.
+        if self._body_total > visible_body > 0:
+            scroll_tag = f"{self._body_offset + 1}-{self._body_offset + visible_body}/{self._body_total}"
+            tag_w = display_width(scroll_tag)
+            if inner_w > tag_w + 10:
+                canvas.draw_text(
+                    x + 1 + inner_w - tag_w - 2,
+                    header_y,
+                    scroll_tag,
+                    Style(foreground=theme.muted, background=header_bg),
+                    max_width=tag_w,
+                )
+
+        for idx, line in enumerate(body_lines[self._body_offset : self._body_offset + visible_body]):
             ly = cur_y + top_pad + idx
             if ly >= body_end:
                 break
@@ -441,19 +484,58 @@ class ConfirmDialog(Widget):
             key_style = Style(foreground=theme.subtle, background=theme.surface_alt, bold=True)
             lbl_style = Style(foreground=theme.muted, background=hint_bg)
             gap_style = Style(foreground=theme.muted, background=hint_bg)
-            parts: tuple[Span, ...] = (
-                Span("←→", key_style),
-                Span(" select", lbl_style),
-                Span("  ", gap_style),
-                Span("Enter", key_style),
-                Span(" confirm", lbl_style),
-                Span("  ", gap_style),
-                Span("Esc", key_style),
-                Span(" cancel", lbl_style),
+            scrollable = self._body_total > self._body_visible > 0
+            hint_groups: list[tuple[Span, ...]] = []
+            if scrollable:
+                hint_groups.append(
+                    (
+                        Span("↑↓", key_style),
+                        Span(" scroll", lbl_style),
+                        Span("  ", gap_style),
+                        Span("←→", key_style),
+                        Span(" select", lbl_style),
+                        Span("  ", gap_style),
+                        Span("Enter", key_style),
+                        Span(" confirm", lbl_style),
+                        Span("  ", gap_style),
+                        Span("Esc", key_style),
+                        Span(" cancel", lbl_style),
+                    )
+                )
+            hint_groups.extend(
+                (
+                    (
+                        Span("←→", key_style),
+                        Span(" select", lbl_style),
+                        Span("  ", gap_style),
+                        Span("Enter", key_style),
+                        Span(" confirm", lbl_style),
+                        Span("  ", gap_style),
+                        Span("Esc", key_style),
+                        Span(" cancel", lbl_style),
+                    ),
+                    (
+                        Span("←→", key_style),
+                        Span("  ", gap_style),
+                        Span("Enter", key_style),
+                        Span("  ", gap_style),
+                        Span("Esc", key_style),
+                    ),
+                    (
+                        Span("Enter", key_style),
+                        Span("  ", gap_style),
+                        Span("Esc", key_style),
+                    ),
+                )
             )
-            parts_w = sum(display_width(s.text) for s in parts)
-            hx = x + 1 + max(2, (inner_w - parts_w) // 2)
-            canvas.draw_spans(hx, hints_y, parts, max_width=max(1, x + w - 1 - hx))
+            chosen_parts = hint_groups[-1]
+            for group in hint_groups:
+                if sum(display_width(s.text) for s in group) <= max(1, inner_w - 2):
+                    chosen_parts = group
+                    break
+            parts_w = sum(display_width(s.text) for s in chosen_parts)
+            hx = x + 1 + max(1, (inner_w - parts_w) // 2)
+            canvas.draw_spans(hx, hints_y, chosen_parts, max_width=max(1, x + w - 1 - hx))
 
     def _hit_button(self, px: int, py: int) -> int | None:
         for by, bx0, bx1, idx in self._button_hitboxes:
@@ -481,10 +563,35 @@ class ConfirmDialog(Widget):
                     self.activate()
                     return True
                 return False
+            if event.action in (MouseAction.SCROLL_UP, MouseAction.SCROLL_DOWN):
+                if self._scroll_body(-3 if event.action is MouseAction.SCROLL_UP else 3):
+                    host.invalidate()
+                    return True
+                return False
             return False
 
         if isinstance(event, (KeyEvent, TextEvent)):
             key = event_key(event)
+            if key in ("up", "k"):
+                if self._scroll_body(-1):
+                    host.invalidate()
+                    return True
+                return False
+            if key in ("down", "j"):
+                if self._scroll_body(1):
+                    host.invalidate()
+                    return True
+                return False
+            if key == "page_up":
+                if self._scroll_body(-max(1, self._body_visible - 1)):
+                    host.invalidate()
+                    return True
+                return False
+            if key == "page_down":
+                if self._scroll_body(max(1, self._body_visible - 1)):
+                    host.invalidate()
+                    return True
+                return False
             if key in ("left", "h", "backtab"):
                 self._move(-1)
                 host.invalidate()
@@ -502,6 +609,17 @@ class ConfirmDialog(Widget):
                 self.on_cancel()
                 return True
         return False
+
+    def _scroll_body(self, delta: int) -> bool:
+        """Scroll overflowing confirmation body text when the card is height-constrained."""
+        if self._body_total <= self._body_visible or self._body_visible <= 0:
+            return False
+        limit = max(0, self._body_total - self._body_visible)
+        updated = min(limit, max(0, self._body_offset + delta))
+        if updated == self._body_offset:
+            return False
+        self._body_offset = updated
+        return True
 
     def _move(self, amount: int) -> None:
         if not self.actions:

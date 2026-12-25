@@ -237,10 +237,19 @@ class DiffView(Widget):
         return cls(build_unified(old, new, context=context))
 
     @property
+    def _number_width(self) -> int:
+        """Digits reserved for each line-number column, growing beyond 4 when files exceed 9,999 lines."""
+        largest = max(
+            (n for line in self.lines for n in (line.old_number, line.new_number) if n is not None),
+            default=0,
+        )
+        return max(4, len(str(largest)))
+
+    @property
     def gutter(self) -> int:
         """Reserve line numbers only when the diff actually carries them."""
         if any(line.old_number is not None or line.new_number is not None for line in self.lines):
-            return 11
+            return self._number_width * 2 + 3
         return 0
 
     def measure(self, constraints: Constraints) -> Size:
@@ -267,6 +276,7 @@ class DiffView(Widget):
             "remove": replace(styles["remove"], background=theme.deletion_emphasis_fill),
         }
         gutter = self.gutter
+        num_w = self._number_width if gutter else 0
         limit = self.rect.x + self.rect.width
         for row, line in enumerate(self.lines[: self.rect.height]):
             y = self.rect.y + row
@@ -278,7 +288,7 @@ class DiffView(Widget):
                 x += canvas.draw_text(
                     x,
                     y,
-                    f"{old:>4} {new:>4} ",
+                    f"{old:>{num_w}} {new:>{num_w}} ",
                     Style(foreground=theme.muted, dim=True),
                     max_width=gutter,
                 )
